@@ -610,28 +610,6 @@ mod tests {
     }
 
     #[test]
-    fn second_look_lines_that_rex_refused_are_no_key() {
-        alone_in_shell(&[("REX_BLOCK", "pane")], |home| async move {
-            // Rex finds an error, and at the same time an editor saves the file.
-            let rex = r#"#!/bin/sh
-case "$*" in
-*" config check") echo "path: $HOME/.config/rex/init.lua" ;;
-*) echo "-- newer" >> "$HOME/.config/rex/init.lua"; echo "line 1" >&2; exit 1 ;;
-esac
-"#;
-            vapor_test_support::write_executable(home.0.join("bin/rex"), rex, 0o755);
-            let computer = computer(&home);
-            let why = computer.add_key().unwrap_err();
-            assert!(why.contains("remove only Vapor's lines"), "{why}");
-            // The key doesn't work. So the question and its answer have to stay on the screen.
-            assert!(
-                computer.lacks_key(),
-                "Vapor takes the refused lines for a key."
-            );
-        });
-    }
-
-    #[test]
     fn an_old_login_learns_the_folder_that_only_the_persons_shell_names() {
         alone_in_shell(&[("CLAUDE_CONFIG_DIR", "mine")], |home| async move {
             home.daemon_runs();

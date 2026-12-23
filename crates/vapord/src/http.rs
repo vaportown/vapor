@@ -9,8 +9,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, RawQuery, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, RawQuery, Request, State};
 use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -22,12 +23,13 @@ use vapor_core::{RemoveAccountError, Renewal};
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
-    AttachTaskRequest, ClaimResetResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
-    FocusTaskResponse, HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
-    PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
-    TaskState,
+    ClaimResetResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
+    HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken, PoolEvent,
+    PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord, TaskState,
+    dispatch::Attachment,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
+use vapor_providers::session_options::WithOptions;
 
 use crate::events_v2::{Guard, HostRule, record_harness_changed};
 use crate::logins::{By, ByThePerson, read_new};
@@ -177,6 +179,7 @@ fn scoped_router(
             .route("/v1/accounts/{id}/activate", post(activate_account_slot));
     }
     let guard = Guard::new(state.clone(), rule, auth_token.clone());
+    let callers = Extension(guard.clone());
     let mut protected = Router::new()
         .merge(crate::events_v2::guarded(
             login_changes,
@@ -217,8 +220,8 @@ fn scoped_router(
             )),
         )
         .merge(person_actions)
-        .route("/v1/tasks", get(list_tasks))
-        .route("/v1/tasks/{id}", get(get_task))
+        .route("/v1/tasks", get(list_tasks).layer(callers.clone()))
+        .route("/v1/tasks/{id}", get(get_task).layer(callers.clone()))
         .route(
             "/v1/tasks/{id}/attach",
             post(attach_task).layer(axum::Extension(rule)),
@@ -232,7 +235,7 @@ fn scoped_router(
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
         .route("/v1/events/emit", post(emit_event))
-        .route("/v1/events", get(events_ws))
+        .route("/v1/events", get(events_ws).layer(callers))
         .nest(
             "/v2",
             crate::events_v2::routes(state.clone(), rule, auth_token.clone()),
@@ -1045,15 +1048,72 @@ async fn dispatch_task(
     Ok(Json(state.presented_dispatch(response)))
 }
 
-async fn list_tasks(State(state): State<DaemonState>) -> Json<Vec<TaskRecord>> {
-    Json(state.presented_tasks())
+/// Whether the caller sent the person's token, or a session's from inside that session. What the
+/// person asked for and what a client asks the person can hold a password. Other programs read
+/// the record of a session without them.
+struct Known(bool);
+
+impl FromRequestParts<DaemonState> for Known {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _: &DaemonState,
+    ) -> Result<Self, Self::Rejection> {
+        let guard = parts.extensions.get::<Arc<Guard>>().cloned();
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<Peer>>()
+            .map(|peer| peer.0);
+        let headers = parts.headers.clone();
+        // Finding the program behind a session's token can take long on a busy computer.
+        let known = crate::blocking::run(move || {
+            let peer = peer.map(|peer| peer.named_by(&headers));
+            guard.is_some_and(|guard| guard.authenticated_writer(&headers, peer).is_ok())
+        });
+        Ok(Self(known.await.unwrap_or(false)))
+    }
+}
+
+impl Known {
+    /// Takes out of `task` what this caller doesn't read.
+    fn limit(&self, task: &mut TaskRecord) {
+        if self.0 {
+            return;
+        }
+        task.prompt.clear();
+        if let Some(asks) = &mut task.attention {
+            asks.message.clear();
+        }
+        // It repeats the question, also after the person has answered.
+        task.headline = vapor_core::activity::shorten_message(&task.headline);
+        let resume = task.facets.get_mut(vapor_proto::RESUME_FACET);
+        if let Some(resume) = resume.and_then(serde_json::Value::as_object_mut) {
+            resume.remove("prompt");
+        }
+    }
+}
+
+async fn list_tasks(State(state): State<DaemonState>, caller: Known) -> Json<Vec<TaskRecord>> {
+    let mut tasks = state.list_tasks();
+    for task in &mut tasks {
+        caller.limit(task);
+        state.present_browser(task);
+    }
+    Json(tasks)
 }
 
 async fn get_task(
     State(state): State<DaemonState>,
+    caller: Known,
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    task_reply(&state, &id, state.get_task(&id))
+    let mut task = state.get_task(&id);
+    // A new pane's wrapper has no token yet. It reads here what to send to its client.
+    if let Some(task) = task.as_mut().filter(|task| task.session_id.is_some()) {
+        caller.limit(task);
+    }
+    task_reply(&state, &id, task)
 }
 
 // Clients apply a control reply like a task event. A command such as Stop
@@ -1093,13 +1153,20 @@ async fn attach_task(
     Path(id): Path<String>,
     axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(mut req): PrivateJson<AttachTaskRequest>,
+    PrivateJson(WithOptions {
+        request: Attachment {
+            mut request,
+            launch,
+        },
+        options,
+    }): PrivateJson<WithOptions<Attachment>>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     let sender = peer.as_ref().map(|peer| peer.0.0);
-    let wrapper = (&req.session_id, req.pid);
-    req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
+    let wrapper = (&request.session_id, request.pid);
+    request.host_id =
+        crate::connections::registering_host(&state, rule, sender, wrapper, request.host_id)?;
     let task = state
-        .attach_task(&id, req)
+        .attach_launch(&id, request, launch, options)
         .await
         .map_err(registration_error)?;
     if let Some(task) = &task {
@@ -1145,12 +1212,18 @@ async fn adopt_session(
     State(state): State<DaemonState>,
     axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(mut req): PrivateJson<AdoptSessionRequest>,
+    PrivateJson(WithOptions {
+        request: mut req,
+        options,
+    }): PrivateJson<WithOptions<AdoptSessionRequest>>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     let sender = peer.as_ref().map(|peer| peer.0.0);
     let wrapper = (&req.session_id, req.pid);
     req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
-    let mut task = state.adopt_session(req).await.map_err(registration_error)?;
+    let mut task = state
+        .adopt_with_options(req, options)
+        .await
+        .map_err(registration_error)?;
     crate::prompt_history::registration(&state, &task, peer).await;
     state.present_browser(&mut task);
     Ok(Json(task))
@@ -1241,12 +1314,16 @@ async fn list_projects(State(state): State<DaemonState>) -> Json<Vec<ProjectInfo
     Json(state.list_projects().await)
 }
 
-async fn events_ws(ws: WebSocketUpgrade, State(state): State<DaemonState>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+async fn events_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<DaemonState>,
+    caller: Known,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_ws(socket, state, caller))
         .into_response()
 }
 
-async fn handle_ws(mut socket: WebSocket, state: DaemonState) {
+async fn handle_ws(mut socket: WebSocket, state: DaemonState, caller: Known) {
     // Subscribe before taking the snapshot so no event between snapshot and stream is dropped.
     let mut rx = state.subscribe();
 
@@ -1260,6 +1337,9 @@ async fn handle_ws(mut socket: WebSocket, state: DaemonState) {
             recv = rx.recv() => {
                 match recv {
                     Ok(mut event) => {
+                        if let PoolEvent::TaskUpdated(task) = &mut event {
+                            caller.limit(task);
+                        }
                         state.present_event(&mut event);
                         if send_event(&mut socket, &event).await.is_err() {
                             break;
@@ -1722,18 +1802,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_known_caller_reads_the_texts_of_a_session() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        use vapor_proto::{AttentionKind, SessionActivity, TaskAttention};
+
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let read = async |path: &str, token: &str, program: u32| {
+            let request = Request::get(format!("/v1/tasks{path}"))
+                .header("authorization", format!("Bearer {token}"))
+                .extension(ConnectInfo(Peer::Process(program)))
+                .body(Body::empty())
+                .unwrap();
+            let reply = router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        let (here, elsewhere) = (std::process::id(), 1);
+        let texts = ["the first request", "the next request", "hunter2"];
+        let held = |body: &str| texts.map(|text| body.contains(text));
+
+        // The wrapper of a new pane has no token, and needs what it sends to its client.
+        let mut task = crate::missions::bench::task("one");
+        task.prompt = texts[0].into();
+        let resume = serde_json::json!({"id": "c", "prompt": texts[1]});
+        task.facets.insert(vapor_proto::RESUME_FACET.into(), resume);
+        state.hold_tasks().upsert(task);
+        assert_eq!(held(&read("/one", "", here).await), [true, true, false]);
+        assert_eq!(held(&read("", "", here).await), [false; 3]);
+
+        let attach = local_wrapper(&state);
+        let session = attach.session_id.clone();
+        state.attach_task("one", attach).await.unwrap().unwrap();
+        let (wrapper, _) = state.tokens().issue(&session.0, "report").unwrap().unwrap();
+        let asks = TaskAttention {
+            kind: AttentionKind::Permission,
+            message: "Allow Bash: mysql --password=hunter2".into(),
+            since_secs: 1,
+        };
+        for (activity, attention) in [
+            (SessionActivity::NeedsYou, Some(asks)),
+            // The status line keeps the question.
+            (SessionActivity::Working, None),
+        ] {
+            state.emit_event(PoolEvent::SessionStatus {
+                session_id: session.clone(),
+                activity,
+                attention,
+                detail: None,
+            });
+            for path in ["", "/one"] {
+                for (token, program) in [("", here), ("guess", here), (&*wrapper, elsewhere)] {
+                    let body = read(path, token, program).await;
+                    assert_eq!(held(&body), [false; 3], "{body}");
+                    assert!(body.contains("Allow Bash: mysql"), "{body}");
+                }
+                for (token, program) in [("person", elsewhere), (&*wrapper, here)] {
+                    let body = read(path, token, program).await;
+                    assert_eq!(held(&body), [true; 3], "{body}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn registering_the_same_wrapper_leaves_the_browser_request_visible() {
         let state = DaemonState::new(Default::default(), None, None);
         state.browser_fixture(true).await;
         let id = "session-wrapper";
         let mut wrapper = local_wrapper(&state);
         wrapper.session_id = vapor_proto::SessionId("wrapper".into());
+        let mut body = serde_json::to_value(&wrapper).unwrap();
+        body["options"] = serde_json::json!(vapor_providers::rex_recovery::Options {
+            permissions: "off".into(),
+            effort: Some("high".into()),
+            ..Default::default()
+        });
         let Json(attached) = attach_task(
             State(state.clone()),
             Path(id.into()),
             axum::Extension(HostRule::Socket),
             None,
-            PrivateJson(wrapper.clone()),
+            PrivateJson(serde_json::from_value(body).unwrap()),
         )
         .await
         .unwrap();
@@ -1741,16 +1893,19 @@ mod tests {
             State(state.clone()),
             axum::Extension(HostRule::Socket),
             None,
-            PrivateJson(AdoptSessionRequest {
-                pid: wrapper.pid,
-                host_id: wrapper.host_id,
-                session_id: wrapper.session_id,
-                account_id: wrapper.account_id,
-                provider: ProviderKind::Codex,
-                cwd: "/w".into(),
-                rex_block: wrapper.rex_block,
-                rex_session: None,
-                native_session_id: None,
+            PrivateJson(WithOptions {
+                options: None,
+                request: AdoptSessionRequest {
+                    pid: wrapper.pid,
+                    host_id: wrapper.host_id,
+                    session_id: wrapper.session_id,
+                    account_id: wrapper.account_id,
+                    provider: ProviderKind::Codex,
+                    cwd: "/w".into(),
+                    rex_block: wrapper.rex_block,
+                    rex_session: None,
+                    native_session_id: None,
+                },
             }),
         )
         .await
@@ -1759,6 +1914,9 @@ mod tests {
         assert!(!task.facets.contains_key("vapor.browser"));
         let started = state.presented_dispatch(DispatchResponse { task });
         for reply in [attached, adopted, started.task] {
+            let options = &reply.facets[vapor_providers::session_options::FACET];
+            assert_eq!(options["permissions"], "off");
+            assert_eq!(options["effort"], "high");
             assert_eq!(reply.facets["vapor.browser"]["kind"], "handoff");
             assert!(reply.attention.is_some());
         }

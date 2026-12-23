@@ -96,6 +96,23 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     assert!(rows.iter().all(|row| row.key == "s0" && row.tap == open));
 }
 
+/// Second look at start-fixes. A tile keeps both lines about its work when the session runs what
+/// the person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
+    let ran = Session {
+        launch: Some(vapor_proto::dispatch::Launched {
+            client: vapor_proto::home::Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(vapor_proto::home::Effort::High),
+            changed: false,
+        }),
+        ..session(SessionState::Working)
+    };
+    let rows = tile(&ran, Some(&upload()), &busy(), &cx(49, 15));
+    assert_eq!(text(&rows), text(&upload_tile(15)));
+}
+
 #[test]
 fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
     let has = |rows, words: &str| {

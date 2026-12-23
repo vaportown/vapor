@@ -593,6 +593,57 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         let target = &frame.rows[frame.target().unwrap()];
         let first = (Which::Queue, queue::key(&needs[0]));
         assert_eq!((target.which, target.key.clone()), first);
+        assert!(!screen.board && !screen.parts[Which::Sessions as usize].open());
+    }
+}
+
+// [screen.tap] [screen.guard]
+#[test]
+fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request() {
+    let key = |code| Input::Key(Key::plain(code));
+    let find = Input::Key(Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    });
+    for cols in [40, 60, 80] {
+        let mut home = sample::many(40);
+        let mut needs = std::mem::take(&mut home.needs);
+        needs.truncate(1);
+        let feed = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.resize(cols, 20);
+        screen.daemon(feed(home.clone()), 0);
+        screen.input(find.clone(), 1_000);
+        screen.input(Input::Paste("test".into()), 1_100);
+        screen.frame();
+        home.needs = needs;
+        home.version += 1;
+        screen.daemon(feed(home), 2_000);
+        let foot = screen.frame().rows.last().unwrap();
+        let count = foot.spots.iter().find(|spot| {
+            matches!(&spot.what, What::Words(text, _) if text.as_str().trim() == "1 needs you")
+        }).unwrap();
+        let tap = Input::Tap {
+            col: count.x + 1,
+            row: foot.y,
+        };
+        screen.input(tap.clone(), 2_399);
+        assert_eq!(screen.focus, Which::Sessions);
+        screen.input(tap, 3_000);
+        let after = screen.frame().clone();
+        assert_eq!(after.rows[after.target().unwrap()].which, Which::Queue);
+        assert!(!screen.parts[Which::Sessions as usize].open());
+        assert!(!screen.effects().iter().any(|effect| matches!(
+            effect,
+            Effect::Ask(_, HomeRequest::Answer { .. } | HomeRequest::Open { .. })
+        )));
+
+        // The same rows, including the gaps, as closing the list and moving up.
+        screen.input(find.clone(), 4_000);
+        screen.input(key(Code::Esc), 5_000);
+        screen.input(key(Code::Up), 6_000);
+        assert_eq!(&after, screen.frame(), "{cols} columns");
     }
 }
 
@@ -623,4 +674,76 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
     assert!(rows.any(|row| row.contains("Opus  high")), "{after}");
     assert!(rows.next().unwrap().contains("Fable"), "{after}");
+}
+
+// [screen.way-back] [sessions.reopen]
+#[test]
+fn the_last_closed_session_returns_to_the_prompt_without_sending() {
+    for cols in [60, 240] {
+        let mut home = sample::busy();
+        let session = home.sessions.remove(13);
+        home.sessions.clear();
+        home.needs.clear();
+        home.missions.clear();
+        home.recently_closed = 1;
+        let choice = home.choices.default.clone();
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.resize(cols, 30);
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        screen.frame();
+        assert!(screen.shows(Which::Sessions));
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Ask(_, HomeRequest::FindClosed { .. })))
+        );
+        screen.move_to(Which::Sessions);
+        screen.stale = true;
+        screen.frame();
+        let enter = || Input::Key(Key::plain(Code::Enter));
+        screen.input(enter(), 1000);
+        screen.frame();
+        let asked = screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::FindClosed { .. }) => Some(n),
+                _ => None,
+            })
+            .expect("Enter on the count asks for Closed");
+        let found = HomeReply::Found {
+            sessions: vec![session],
+            chapters: vec![],
+        };
+        screen.daemon(FromDaemon::Reply(asked, found), 1500);
+        screen.frame();
+        screen.input(enter(), 2500);
+        let opened = screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::Open { .. }) => Some(n),
+                _ => None,
+            })
+            .expect("Enter on the closed session asks to open it");
+        let draft = HomeReply::Draft {
+            prompt: "Check the build".into(),
+            choice,
+        };
+        screen.daemon(FromDaemon::Reply(opened, draft), 3500);
+        screen.frame();
+        assert_eq!(screen.focus, Which::Prompt);
+        screen.input(enter(), 3501);
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Started))
+        );
+        screen.input(enter(), 4500);
+        assert!(screen.effects().iter().any(|effect| matches!(effect,
+            Effect::Ask(_, HomeRequest::Start {prompt, from: Some(_), ..}) if prompt == "Check the build")));
+    }
 }

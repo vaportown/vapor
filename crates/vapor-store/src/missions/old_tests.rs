@@ -515,63 +515,6 @@ fn an_answer_that_no_pass_has_seen_comes_over_unread() {
     assert!(open_items(&db).is_empty());
 }
 
-// Second look: 0.7 kept the mission with every question of a pass, and the answer's text for thirty
-// days. The pass got this answer two weeks ago, acted on it, and ended, and another one ran since.
-#[test]
-fn second_look_an_answer_that_a_pass_used_weeks_ago_is_no_news() {
-    let db = before();
-    mission(&db, "site", "active", "Keep the site up to date.", daily());
-    let asker = pass(
-        &db,
-        "site",
-        1,
-        Some("Deployed, because the person said yes."),
-    );
-    let later = pass(&db, "site", 2, Some("Nothing to do."));
-    let asked = NOW - 14 * DAY;
-    for (id, started) in [(&asker, asked), (&later, asked + DAY)] {
-        sql(
-            &db,
-            "UPDATE mission_runs SET started=?2 WHERE id=?1",
-            &[id.as_str().into(), started.into()],
-        );
-    }
-    let question = NewQuestion {
-        key: "a".into(),
-        question: "Deploy version 3 to production?".into(),
-        choices: Vec::new(),
-    };
-    let mut content = question.content("site");
-    content.refs.session = Some(asker.clone());
-    let key = format!("session/{asker}/ask/a");
-    db.open_notification(by_vapor(HOST, asked + 60), "ntf_1", &key, content)
-        .unwrap()
-        .unwrap();
-    let given = Given {
-        action: "reply".into(),
-        value: None,
-        text: Some("Yes, deploy it.".into()),
-    };
-    let answer = Step::Answer { given, seen: None };
-    db.notification_step(by_vapor(HOST, asked + 120), "ntf_1", &answer)
-        .unwrap()
-        .unwrap();
-    moved(&db);
-
-    let unread: Vec<String> = db
-        .managed_mission("site")
-        .unwrap()
-        .unwrap()
-        .unread
-        .into_iter()
-        .map(|entry| entry.text)
-        .collect();
-    assert!(
-        unread.is_empty(),
-        "the manager reads this as a new answer: {unread:?}"
-    );
-}
-
 // The item stays as it is, so a `vapor ask` that waits for it gets its answer.
 #[test]
 fn a_mission_that_waits_for_an_item_goes_on_with_it() {

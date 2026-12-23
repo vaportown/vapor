@@ -419,22 +419,41 @@ fn parse_reviewed_pr(out: &str, pr: u64) -> Result<PrView, String> {
     Ok(view)
 }
 
+struct CheckRun<'a> {
+    // A workflow can run the same job on a push and on a pull request.
+    key: (&'a str, &'a str, &'a str),
+    started: u64,
+}
+
 /// The rollup contains both Actions runs and statuses posted by other services.
-fn check_context(node: &Value) -> Result<Check, String> {
+fn check_context(node: &Value) -> Result<(Check, Option<CheckRun<'_>>), String> {
     let what = "a check";
-    let (name, result, link, workflow) = match text(node, "__typename", what)? {
+    let (name, result, link, workflow, run) = match text(node, "__typename", what)? {
         "CheckRun" => {
             let result = match text(node, "status", what)? {
                 "COMPLETED" => text(node, "conclusion", what)?,
                 _ => "PENDING",
             };
-            let workflow = node
-                .pointer("/checkSuite/workflowRun/workflow/name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            ("name", result, "detailsUrl", workflow)
+            let name = text(node, "name", what)?;
+            let source = &node["checkSuite"]["workflowRun"];
+            let workflow = source["workflow"]["name"].as_str().unwrap_or_default();
+            let event = source["event"].as_str().unwrap_or_default();
+            let run = node["startedAt"]
+                .as_str()
+                .and_then(crate::forge_client::parse_rfc3339_secs)
+                .map(|started| CheckRun {
+                    key: (name, workflow, event),
+                    started,
+                });
+            (name, result, "detailsUrl", workflow, run)
         }
-        "StatusContext" => ("context", text(node, "state", what)?, "targetUrl", ""),
+        "StatusContext" => (
+            text(node, "context", what)?,
+            text(node, "state", what)?,
+            "targetUrl",
+            "",
+            None,
+        ),
         _ => return Err("GitHub returned an unknown check type".into()),
     };
     let bucket = match result {
@@ -446,12 +465,13 @@ fn check_context(node: &Value) -> Result<Check, String> {
         }
         _ => Bucket::Pending,
     };
-    Ok(Check {
-        name: text(node, name, what)?.to_owned(),
+    let check = Check {
+        name: name.to_owned(),
         bucket,
         workflow: workflow.into(),
         link: node[link].as_str().unwrap_or_default().into(),
-    })
+    };
+    Ok((check, run))
 }
 
 fn page_nodes<'a>(
@@ -480,7 +500,8 @@ fn parse_commit_checks(out: &str, expected: &str) -> Result<CommitChecks, String
         .as_array()
         .filter(|p| !p.is_empty())
         .ok_or(incomplete)?;
-    let mut checks = Vec::new();
+    let mut contexts = Vec::new();
+    let mut newest = HashMap::new();
     let mut required = Vec::new();
     let mut observed = None;
     let mut total = None;
@@ -499,16 +520,30 @@ fn parse_commit_checks(out: &str, expected: &str) -> Result<CommitChecks, String
             break;
         }
         for node in page_nodes(&rollup["contexts"], index + 1 < pages.len(), &mut total)? {
-            let check = check_context(node)?;
-            if node["isRequired"].as_bool().ok_or(incomplete)? {
+            let (check, run) = check_context(node)?;
+            if node["isRequired"].as_bool().ok_or(incomplete)? && !required.contains(&check.name) {
                 required.push(check.name.clone());
             }
-            checks.push(check);
+            if let Some(run) = &run {
+                let latest = newest.entry(run.key).or_insert(run.started);
+                *latest = (*latest).max(run.started);
+            }
+            contexts.push((check, run));
         }
     }
-    if checks.len() as u64 != total.unwrap_or_default() {
+    if contexts.len() as u64 != total.unwrap_or_default() {
         return Err(incomplete.into());
     }
+    // Count every page and collect required names before dropping replaced
+    // runs. Keep tied or undated results when we cannot prove which ran last.
+    let checks = contexts
+        .into_iter()
+        .filter(|(_, run)| {
+            run.as_ref()
+                .is_none_or(|run| run.started == newest[&run.key])
+        })
+        .map(|(check, _)| check)
+        .collect();
     Ok(CommitChecks {
         sha: observed.ok_or(incomplete)?.into(),
         checks,
@@ -560,8 +595,8 @@ const COMMIT_CHECKS: &str = r#"query($owner:String!, $name:String!, $oid:GitObje
             nodes {
               __typename
               ... on CheckRun {
-                name status conclusion detailsUrl isRequired(pullRequestId:$pr)
-                checkSuite { workflowRun { workflow { name } } }
+                name status conclusion startedAt detailsUrl isRequired(pullRequestId:$pr)
+                checkSuite { workflowRun { event workflow { name } } }
               }
               ... on StatusContext {
                 context state targetUrl isRequired(pullRequestId:$pr)
@@ -649,9 +684,16 @@ fn merge_method_flag(method: MergeMethod) -> &'static str {
 const AUTO_MERGE_FIELDS: &str = r#"
   number state isDraft headRefOid
   labels(first:100) { totalCount nodes { name } }
-  autoMergeRequest { enabledAt }
-  timelineItems(last:1, itemTypes:[AUTO_MERGE_ENABLED_EVENT]) {
-    nodes { ... on AutoMergeEnabledEvent { id createdAt } }
+  autoMergeRequest { enabledAt mergeMethod }
+  timelineItems(last:1, itemTypes:[
+    AUTO_MERGE_ENABLED_EVENT, AUTO_SQUASH_ENABLED_EVENT, AUTO_REBASE_ENABLED_EVENT
+  ]) {
+    nodes {
+      __typename
+      ... on AutoMergeEnabledEvent { id createdAt }
+      ... on AutoSquashEnabledEvent { id createdAt }
+      ... on AutoRebaseEnabledEvent { id createdAt }
+    }
   }"#;
 
 fn merge_args(id: &str, sha: &str, method: MergeMethod) -> Vec<String> {
@@ -674,12 +716,27 @@ fn merge_args(id: &str, sha: &str, method: MergeMethod) -> Vec<String> {
     ]
 }
 
-fn merge_event(value: &Value) -> Option<String> {
-    let enabled = value["autoMergeRequest"]["enabledAt"].as_str()?;
+fn merge_event(value: &Value, expected: Option<MergeMethod>) -> Option<String> {
+    use crate::forge_client::parse_rfc3339_secs;
+
+    let request = &value["autoMergeRequest"];
+    let method = MergeMethod::parse(request["mergeMethod"].as_str()?)?;
+    if expected.is_some_and(|asked| asked != method) {
+        return None;
+    }
     let [event] = value["timelineItems"]["nodes"].as_array()?.as_slice() else {
         return None;
     };
-    if enabled.is_empty() || event["createdAt"].as_str()? != enabled {
+    let kind = match method {
+        MergeMethod::Merge => "AutoMergeEnabledEvent",
+        MergeMethod::Squash => "AutoSquashEnabledEvent",
+        MergeMethod::Rebase => "AutoRebaseEnabledEvent",
+    };
+    // GitHub can record the timeline event a second after enabling the
+    // request. The event ID must still match exactly on the recall read.
+    let enabled = parse_rfc3339_secs(request["enabledAt"].as_str()?)?;
+    let created = parse_rfc3339_secs(event["createdAt"].as_str()?)?;
+    if event["__typename"].as_str()? != kind || created.abs_diff(enabled) > 3 {
         return None;
     }
     event["id"]
@@ -688,16 +745,15 @@ fn merge_event(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn merge_receipt(reply: &Value, pr: u64, sha: &str) -> Option<String> {
+fn merge_receipt(reply: &Value, pr: u64, sha: &str, method: MergeMethod) -> Option<String> {
     let value = &reply["data"]["enablePullRequestAutoMerge"]["pullRequest"];
     if !reply["errors"].is_null() || !parse_view(value, pr).ok()?.still_queued(sha) {
         return None;
     }
-    merge_event(value)
+    merge_event(value, Some(method))
 }
 
-/// The arguments of the direct-merge fallback when the repository does not allow
-/// auto-merge or the pull request is already clean. Still pinned to `sha`.
+/// Both an immediate merge and a fallback stay pinned to `sha`.
 fn merge_args_direct<'a>(
     number: &'a str,
     repo: &'a str,
@@ -716,8 +772,17 @@ fn merge_args_direct<'a>(
     ]
 }
 
-/// Whether a `gh pr merge --auto` refusal means the repository does not allow
-/// auto-merge or the pull request is already clean and ready to merge directly.
+/// Like `gh pr merge --auto`, merge now if GitHub already allows it.
+/// UNSTABLE includes a running check that the repository does not require.
+fn immediately_mergeable(pr: &Value) -> bool {
+    matches!(
+        pr["mergeStateStatus"].as_str(),
+        Some("CLEAN" | "UNSTABLE" | "HAS_HOOKS")
+    )
+}
+
+/// The repository may disable auto-merge, or the pull request may have
+/// become ready between the last read and the mutation.
 /// Policy, review, and head-SHA mismatch refusals return `false`.
 fn should_fallback_direct_merge(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
@@ -725,6 +790,8 @@ fn should_fallback_direct_merge(stderr: &str) -> bool {
         || lower.contains("auto-merge is not enabled")
         || lower.contains("auto-merge is not allowed")
         || lower.contains("pull request is in clean status")
+        || lower.contains("pull request is in unstable status")
+        || lower.contains("pull request is in has_hooks status")
 }
 
 /// The arguments of the call that withdraws a queued merge.
@@ -804,26 +871,29 @@ impl GhForge {
                 "The pull request changed before the merge.".into(),
             ));
         }
-        let id = text(&value, "id", "a pull request").map_err(MergeFailure::Refused)?;
-        let args = merge_args(id, sha, method);
-        let args: Vec<_> = args.iter().map(String::as_str).collect();
-        let out = gh_json_on_host(host, &args)
-            .await
-            .map_err(MergeFailure::Unanswered)?;
-        if out.status.success() {
-            let reply = json(&out.stdout, "a merge reply").map_err(MergeFailure::Unanswered)?;
-            return Ok(merge_receipt(&reply, pr, sha));
-        }
-        if should_fallback_direct_merge(&out.stderr) {
-            let direct = gh_json_on_host(host, &merge_args_direct(&number, repo, sha, method))
+        if !immediately_mergeable(&value) {
+            let id = text(&value, "id", "a pull request").map_err(MergeFailure::Refused)?;
+            let args = merge_args(id, sha, method);
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let out = gh_json_on_host(host, &args)
                 .await
                 .map_err(MergeFailure::Unanswered)?;
-            if direct.status.success() {
-                return Ok(None);
+            if out.status.success() {
+                let reply = json(&out.stdout, "a merge reply").map_err(MergeFailure::Unanswered)?;
+                return Ok(merge_receipt(&reply, pr, sha, method));
             }
-            return Err(MergeFailure::Refused(gh_failure(&direct)));
+            if !should_fallback_direct_merge(&out.stderr) {
+                return Err(MergeFailure::Refused(gh_failure(&out)));
+            }
         }
-        Err(MergeFailure::Refused(gh_failure(&out)))
+        let direct = gh_json_on_host(host, &merge_args_direct(&number, repo, sha, method))
+            .await
+            .map_err(MergeFailure::Unanswered)?;
+        if direct.status.success() {
+            Ok(None)
+        } else {
+            Err(MergeFailure::Refused(gh_failure(&direct)))
+        }
     }
 
     async fn recall_merge_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<(), String> {
@@ -965,7 +1035,7 @@ impl Forge for GhForge {
                 return Err("GitHub could not verify the auto-merge request.".into());
             }
             let value = &reply["data"]["repository"]["pullRequest"];
-            Ok((parse_view(value, pr)?, merge_event(value)))
+            Ok((parse_view(value, pr)?, merge_event(value, None)))
         })
     }
 
@@ -4011,6 +4081,65 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_a_newer_run_replaced_cannot_fail_the_commit() {
+        assert!(COMMIT_CHECKS.contains("startedAt"));
+        assert!(COMMIT_CHECKS.contains("workflowRun { event"));
+        let run = |id: u64, workflow: &str, event: &str, conclusion: &str, at: &str| {
+            serde_json::json!({
+                "__typename":"CheckRun", "name":"changelog", "status":"COMPLETED",
+                "conclusion":conclusion, "startedAt":at, "isRequired":id == 1,
+                "detailsUrl":format!("https://github.com/o/r/actions/runs/{id}/job/{id}"),
+                "checkSuite":{"workflowRun":{"event":event,"workflow":{"name":workflow}}}
+            })
+        };
+        let page = |node: &Value, more: bool| {
+            serde_json::json!({"data":{"repository":{"object":{
+                "oid":HEAD, "statusCheckRollup":{"contexts":{
+                    "nodes":[node], "totalCount":2, "pageInfo":{"hasNextPage":more}
+                }}
+            }}}})
+        };
+        let read = |first: &Value, second: &Value| {
+            let pages = serde_json::json!([page(first, true), page(second, false)]);
+            parse_commit_checks(&pages.to_string(), HEAD).unwrap()
+        };
+        let before = "2026-12-11T14:56:00Z";
+        let after = "2026-12-11T16:30:23Z";
+        let pass = run(2, "Checks", "pull_request", "SUCCESS", after);
+        for replaced in ["FAILURE", "CANCELLED"] {
+            let old = run(1, "Checks", "pull_request", replaced, before);
+            for checks in [read(&old, &pass), read(&pass, &old)] {
+                assert_eq!(checks.required, ["changelog"]);
+                assert_eq!(checks.checks.len(), 1);
+                assert_eq!(job_ref(&checks.checks[0].link), Some((2, 2)));
+                let mut state = LandingState::new("o/r", 20, "", true, 0);
+                step(
+                    &mut state,
+                    checks.into_poll(parse_pr(PR_OPEN, 20).unwrap()),
+                    10,
+                );
+                assert_eq!(state.phase, LandingPhase::Merging, "{replaced}");
+            }
+            // Only a strictly newer run of the same workflow and event can replace a failure.
+            for other in [
+                run(1, "Other", "pull_request", replaced, before),
+                run(1, "Checks", "push", replaced, before),
+                run(1, "Checks", "pull_request", replaced, after),
+                run(1, "Checks", "pull_request", replaced, ""),
+            ] {
+                let checks = read(&pass, &other);
+                assert_eq!(checks.checks.len(), 2);
+                assert!(checks.checks.iter().any(|check| check.bucket.failed()));
+            }
+            let failed = run(1, "Checks", "pull_request", replaced, after);
+            let previous = run(2, "Checks", "pull_request", "SUCCESS", before);
+            let checks = read(&failed, &previous);
+            assert_eq!(checks.checks.len(), 1);
+            assert!(checks.checks[0].bucket.failed());
+        }
+    }
+
+    #[test]
     fn only_an_explicit_empty_rollup_means_no_checks() {
         let mut reply = serde_json::json!([{"data":{"repository":{"object":{"oid":HEAD}}}}]);
         assert!(parse_commit_checks(&reply.to_string(), HEAD).is_err());
@@ -4053,6 +4182,26 @@ mod tests {
         assert!(
             ghe_host_for_url("https://git.example/team/api/pull/7/-/merge_requests/8").is_err()
         );
+    }
+
+    #[test]
+    fn a_pull_request_that_github_could_merge_now_is_merged_directly() {
+        let refusal = |status: &str| {
+            format!(
+                "GraphQL: Pull request Pull request is in {status} status (enablePullRequestAutoMerge)"
+            )
+        };
+        let view =
+            |status: &str| serde_json::json!({"mergeStateStatus":status.to_ascii_uppercase()});
+        for status in ["clean", "unstable", "has_hooks"] {
+            assert!(immediately_mergeable(&view(status)), "{status}");
+            assert!(should_fallback_direct_merge(&refusal(status)), "{status}");
+        }
+        for status in ["blocked", "behind", "dirty", "draft", "unknown"] {
+            assert!(!immediately_mergeable(&view(status)), "{status}");
+            assert!(!should_fallback_direct_merge(&refusal(status)), "{status}");
+        }
+        assert!(!immediately_mergeable(&Value::Null));
     }
 
     #[test]
@@ -4144,25 +4293,75 @@ mod tests {
         );
     }
 
+    // GitHub emits only the event for the selected method. An itemTypes
+    // filter that misses it returns no nodes, even for a successful mutation.
+    fn github_merge_pr(query: &str, method: MergeMethod, created: &str) -> Value {
+        let (item, kind) = match method {
+            MergeMethod::Squash => ("AUTO_SQUASH_ENABLED_EVENT", "AutoSquashEnabledEvent"),
+            MergeMethod::Merge => ("AUTO_MERGE_ENABLED_EVENT", "AutoMergeEnabledEvent"),
+            MergeMethod::Rebase => ("AUTO_REBASE_ENABLED_EVENT", "AutoRebaseEnabledEvent"),
+        };
+        let mut nodes = Vec::new();
+        if query.contains(item) {
+            assert!(query.contains("autoMergeRequest { enabledAt mergeMethod }"));
+            assert!(query.contains("__typename"));
+            assert!(query.contains(&format!("... on {kind} {{ id createdAt }}")));
+            nodes.push(serde_json::json!({"__typename":kind,"id":"event-1","createdAt":created}));
+        }
+        let mut value: Value = serde_json::from_str(PR_OPEN).unwrap();
+        value["autoMergeRequest"] = serde_json::json!({
+            "enabledAt":"2026-01-02T03:04:59Z", "mergeMethod":method.as_str().to_ascii_uppercase()
+        });
+        value["timelineItems"] = serde_json::json!({"nodes":nodes});
+        value
+    }
+
+    fn github_merge_reply(method: MergeMethod, created: &str) -> Value {
+        let args = merge_args("PR_20", HEAD, method);
+        let pr = github_merge_pr(&args[3], method, created);
+        serde_json::json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":pr}}})
+    }
+
+    #[test]
+    fn each_merge_method_can_be_recalled_when_its_event_arrives_a_second_later() {
+        for method in [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase] {
+            let reply = github_merge_reply(method, "2026-01-02T03:05:00Z");
+            let saved = merge_receipt(&reply, 20, HEAD, method);
+            assert_eq!(saved.as_deref(), Some("event-1"), "{method:?}");
+
+            let pr = github_merge_pr(AUTO_MERGE_FIELDS, method, "2026-01-02T03:05:00Z");
+            let current = merge_event(&pr, None);
+            assert!(parse_view(&pr, 20).unwrap().can_recall(
+                HEAD,
+                saved.as_deref(),
+                current.as_deref()
+            ));
+        }
+    }
+
     #[test]
     fn only_the_enable_event_for_the_requested_head_can_authorize_recall() {
-        let mut value: Value = serde_json::from_str(PR_OPEN).unwrap();
-        let enabled = "2026-01-02T03:04:05Z";
-        value["autoMergeRequest"] = serde_json::json!({"enabledAt":enabled});
-        value["timelineItems"] =
-            serde_json::json!({"nodes":[{"id":"event-1","createdAt":enabled}]});
-        let mut reply =
-            serde_json::json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":value}}});
-        assert_eq!(merge_receipt(&reply, 20, HEAD).as_deref(), Some("event-1"));
-        assert_eq!(merge_receipt(&reply, 21, HEAD), None);
-        assert_eq!(merge_receipt(&reply, 20, SHA_NEXT), None);
+        let method = MergeMethod::Squash;
+        let mut reply = github_merge_reply(method, "2026-01-02T03:04:59Z");
+        let receipt = |reply: &Value| merge_receipt(reply, 20, HEAD, method);
+        assert_eq!(receipt(&reply).as_deref(), Some("event-1"));
+        assert_eq!(merge_receipt(&reply, 21, HEAD, method), None);
+        assert_eq!(merge_receipt(&reply, 20, SHA_NEXT, method), None);
+        assert_eq!(merge_receipt(&reply, 20, HEAD, MergeMethod::Rebase), None);
         reply["errors"] = serde_json::json!([{"message":"incomplete"}]);
-        assert_eq!(merge_receipt(&reply, 20, HEAD), None);
+        assert_eq!(receipt(&reply), None);
         reply["errors"] = Value::Null;
-        let event = &mut reply["data"]["enablePullRequestAutoMerge"]["pullRequest"]["timelineItems"]
-            ["nodes"][0];
-        event["createdAt"] = "2026-01-01T01:02:03Z".into();
-        assert_eq!(merge_receipt(&reply, 20, HEAD), None);
+        let path = "/data/enablePullRequestAutoMerge/pullRequest/timelineItems/nodes/0";
+        for time in ["2026-01-02T03:04:55Z", "2026-01-02T03:05:03Z", "invalid"] {
+            reply.pointer_mut(path).unwrap()["createdAt"] = time.into();
+            assert_eq!(receipt(&reply), None);
+        }
+        let event = reply.pointer_mut(path).unwrap();
+        event["createdAt"] = "2026-01-02T03:04:59Z".into();
+        event["__typename"] = "AutoRebaseEnabledEvent".into();
+        assert_eq!(receipt(&reply), None);
+        let missing = github_merge_pr("AUTO_MERGE_ENABLED_EVENT", method, "2026-01-02T03:04:59Z");
+        assert_eq!(merge_event(&missing, None), None);
     }
 
     #[tokio::test]

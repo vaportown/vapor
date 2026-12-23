@@ -1509,7 +1509,8 @@ exit 8
         }
 
         // The native transcript can end at the last edit, without an error record.
-        let refusal = frame.replace("\x1b[H", "\x1b[H  Edited parser.rs\r\n\r\n");
+        let edit = "\x1b[H  Edited parser.rs with DB_PASS=hunter2\r\n\r\n";
+        let refusal = frame.replace("\x1b[H", edit);
         let first = dir.join("first.sh");
         let second = dir.join("second.sh");
         let (split, cue) = if matches!(turn, AgyTurn::Interrupted) {
@@ -1830,6 +1831,7 @@ perl -MTime::HiRes=sleep -e '
         assert!(!String::from_utf8(json).unwrap().contains("private answer"));
         assert!(bundle.recent_turns.is_empty());
         assert!(bundle.redacted_screen_tail.contains("Edited parser.rs"));
+        assert!(!bundle.redacted_screen_tail.contains("hunter2"));
         assert_eq!(
             vapor_providers::stage::is_recap_prompt(&prompt),
             !matches!(

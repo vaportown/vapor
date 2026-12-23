@@ -88,6 +88,7 @@ impl Bench {
             repair: false,
         });
         let session = |doing, turn: Option<(&str, &str)>| SeenSession {
+            elsewhere: None,
             doing,
             turn: turn.map(|(id, answer)| (id.into(), answer.into())),
             silent: 0,
@@ -136,6 +137,7 @@ impl Bench {
             family,
             release: None,
             newest: None,
+            by_effort: Vec::new(),
             order: Vec::new(),
             efforts: Vec::new(),
             room,
@@ -203,6 +205,7 @@ impl Bench {
             mission: None,
             role: None,
             login: None,
+            launch: None,
             branch: None,
         }];
         let logins = [Login {

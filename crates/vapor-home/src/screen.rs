@@ -52,6 +52,8 @@ const GLANCE: u64 = 2_000;
 const LOOK: u64 = 100;
 /// From this height on, an open list or the board leaves the last row to what it hides.
 const FOOT: u16 = 12;
+/// The count at the foot of a list leads out of it to the first request.
+const HIDDEN_COUNT: &str = "needs-you";
 
 /// The parts that ship.
 pub fn parts() -> Parts {
@@ -590,10 +592,9 @@ impl Screen {
         ];
         let line = Line {
             tap: first.tap,
-            ..Line::new("", Vec::new()).right(words)
+            ..Line::new(HIDDEN_COUNT, Vec::new()).right(words)
         };
         self.frame.foot(self.columns.main, self.rows - 1, line);
-        // A tap leads to the first request, and the list makes room for it.
         if let Some(row) = self.frame.rows.last_mut() {
             (row.region, row.which) = (Region::Main, Which::Queue);
         }
@@ -1119,7 +1120,9 @@ impl Screen {
         }
         let row = &self.frame.rows[hit.row];
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
-        let lists = region == Region::Main && hit.which != Which::Prompt && !row.key.is_empty();
+        let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
+        let lists =
+            region == Region::Main && hit.which != Which::Prompt && !count && !row.key.is_empty();
         let mut item = self.frame.rows.iter().filter(|r| r.item() == row.item());
         let tapped = item.next().filter(|_| lists).map(|first| {
             let y = usize::from(first.y) + self.scroll.offset;
@@ -1148,6 +1151,15 @@ impl Screen {
             self.side.pointed = None;
         }
         self.hush();
+        if count && let Some(open) = self.open.filter(|which| *which != Which::Queue) {
+            // Moving the highlight alone leaves the list open. The first Esc can
+            // clear a search or go back from a question about a login.
+            let esc = Key::plain(Code::Esc);
+            self.offer(open, esc);
+            if self.parts[open as usize].open() {
+                self.offer(open, esc);
+            }
+        }
         self.move_to(hit.which);
         let cx = self.cx(hit.which);
         let did = self.parts[hit.which as usize].tap_at(&tap, hit.cell, &self.home, &cx);
@@ -1277,8 +1289,14 @@ impl Screen {
             return;
         };
         (self.by_daemon, self.stale) = (true, true);
+        let draft = matches!(reply, HomeReply::Draft { .. });
+        let part = if draft { Which::Prompt } else { part };
         let cx = self.cx(part);
         let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
+        if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
+            self.return_to_prompt();
+            return;
+        }
         if let Did::And(Then::Say(words)) = did {
             self.say(words, self.ms + READ);
             self.keep_focus();
@@ -1431,6 +1449,7 @@ fn only_words(from: &FromDaemon) -> bool {
         gone,
         chapters,
         closed: None,
+        recently_closed: None,
         summaries: None,
         needs: None,
         missions: None,

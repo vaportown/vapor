@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
 use vapor_proto::home::{Family, Secs};
 use vapor_proto::missions::{Act, Author, MissionRecord, Status};
-use vapor_store::missions::Managed;
+use vapor_store::missions::{Delivery, Managed};
 
 /// The clock is compared this often, not counted down. So a computer that slept notices what
 /// it missed.
@@ -70,6 +70,17 @@ pub(super) fn manager(state: &DaemonState, found: &Managed, now: Secs) -> Result
             // archived it between looks. The old close no longer covers its chat.
             if found.busy && !manager.busy(found.mission.status) {
                 manager.archived = false;
+            }
+            for worker in &mut manager.workers {
+                if let (Some(session), Some(tell)) = (&worker.session, &mut worker.tell)
+                    && tell.at.is_some()
+                    && !tell.delivered
+                {
+                    let db = state.vapor_store().map_err(|e| e.to_string())?;
+                    let delivery = db.mission_delivery(session, &tell.key, now)?;
+                    tell.claimed = delivery == Delivery::Claimed;
+                    tell.delivered = delivery == Delivery::Delivered;
+                }
             }
             return Ok(manager);
         }

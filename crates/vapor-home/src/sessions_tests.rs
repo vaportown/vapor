@@ -103,6 +103,51 @@ fn answer(part: &mut Sessions, home: &Home, words: &str, found: &[(&str, &str)])
     assert_eq!(did, Did::Done);
 }
 
+// [screen.way-back]
+#[test]
+fn only_the_recent_count_is_shown_until_enter_or_a_tap() {
+    let mut home = Home::empty();
+    home.recently_closed = 12;
+    for tiles in [false, true] {
+        for tap in [false, true] {
+            let mut part = Sessions::default();
+            let cx = Cx {
+                tiles,
+                room: Some(20),
+                ..cx(60)
+            };
+            let lines = if tiles {
+                let wall = part.tiles(&home, &cx);
+                let key = &wall.groups[0].items[0];
+                part.go_to(key, &home, &cx);
+                part.tile(key, &home, &cx)
+            } else {
+                part.lines(&home, &cx)
+            };
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].text(), "12 closed");
+            assert!(matches!(
+                lines[0].left[0],
+                Piece::Text {
+                    tone: Tone::Dim,
+                    ..
+                }
+            ));
+            assert_eq!(part.wants(&home, &cx), None);
+            if tap {
+                part.tap(lines[0].tap.as_ref().unwrap(), &home, &cx);
+            } else {
+                part.key(Key::plain(Code::Enter), &home, &cx);
+            }
+            assert!(part.open());
+            assert_eq!(part.show, Show::Closed);
+            assert_eq!(part.wants(&home, &cx), Some(closed("")));
+        }
+    }
+    home.recently_closed = 0;
+    assert!(Sessions::default().lines(&home, &cx(60)).is_empty());
+}
+
 // [sessions.count]
 #[test]
 fn the_count_opens_the_list() {
@@ -192,6 +237,44 @@ fn the_open_list_follows_a_group_and_its_panes_when_they_move() {
     assert_eq!(after[1], before[7]);
     assert_eq!(after[2..4], before[9..11]);
     assert_eq!(after[4..11], before[..7]);
+}
+
+// [prompt.newest]
+#[test]
+fn a_changed_launch_names_the_actual_model_effort_and_login() {
+    let mut home = busy();
+    let row = &mut home.sessions[0];
+    row.login = Some("work".into());
+    row.launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Codex,
+        model: "gpt-6-sol".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: true,
+    });
+    let part = opened(&home);
+    for width in [40, 60, 80] {
+        let list = draw(&part, &home, width);
+        assert!(
+            list.contains("Using Codex gpt-6-sol high on work"),
+            "{list}"
+        );
+    }
+}
+
+/// Second look at start-fixes. The line is for a session that runs something else than the
+/// person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_adds_no_line() {
+    let mut home = busy();
+    let part = opened(&home);
+    let before = draw(&part, &home, 75);
+    home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: false,
+    });
+    assert_eq!(draw(&part, &home, 75), before);
 }
 
 #[test]

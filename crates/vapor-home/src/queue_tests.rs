@@ -215,14 +215,14 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
     let home = home([keys(), store(), name(), login()]);
     let mut queue = entered(&home);
     let wide = "\
->Rotate the signing keys |Codex  waiting 4m
+>◆ Rotate the signing keys |Codex  waiting 4m
  Run ./scripts/rotate-keys.sh --env staging --dry-run
  [Allow once]   Reject    Later  | Open
 
  3 more need you";
     assert_eq!(draw(&queue, &home, WIDE), wide);
     let phone = "\
->Rotate the signing keys |4m
+>◆ Rotate the signing keys |4m
  Run ./scripts/rotate-keys.sh --env
      staging --dry-run
 
@@ -235,17 +235,17 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
     assert!(queue.open(), "it has the whole screen");
     let list = " 4 need you
 
->Rotate the signing keys |Codex  waiting 4m
+>◆ Rotate the signing keys |Codex  waiting 4m
  Run ./scripts/rotate-keys.sh --env staging --dry-run
  [Allow once]   Reject    Later  | Open
 
- Add rate limits |Codex  waiting 4m
+ ◆ Add rate limits |Codex  waiting 4m
  Which store should hold the counters?
 
- Name the new page |Codex  waiting 4m
+ ◆ Name the new page |Codex  waiting 4m
  What should the page be called?
 
- Compare two libraries |Codex  waiting 4m
+ ◆ Compare two libraries |Codex  waiting 4m
  Signed out. Sign in to continue. | Open";
     assert_eq!(draw(&queue, &home, WIDE), list);
     press(&mut queue, &home, &[Code::Down, Code::Down]);
@@ -284,7 +284,7 @@ fn a_long_answer_has_rows_of_its_own_and_is_not_cut() {
     let mut queue = entered(&home);
     press(&mut queue, &home, &[Code::Right]);
     let phone = "\
->Move the parser |4m
+>◆ Move the parser |4m
  Which one stays?
 
   Keep both
@@ -306,7 +306,7 @@ fn enter_sends_the_highlighted_answer_and_the_next_item_follows() {
     let reject = answer("keys", Given::One("reject_once".into()));
     assert_eq!(press(&mut queue, &all, &[Code::Right, Code::Enter]), reject);
     let next = "\
->Add rate limits |Codex  waiting 4m
+>◆ Add rate limits |Codex  waiting 4m
  Which store should hold the counters?
  [Redis]   Postgres    Other…    Later  | Open";
     assert_eq!(draw(&queue, &all, WIDE), next);
@@ -335,7 +335,7 @@ fn a_person_can_answer_in_their_own_words() {
         &"Usage".chars().map(Code::Char).collect::<Vec<_>>(),
     );
     let drawn = "\
->Name the new page |Codex  waiting 4m
+>◆ Name the new page |Codex  waiting 4m
  What should the page be called?
 _Usage
   Later  | Open";
@@ -375,7 +375,7 @@ fn a_tap_takes_the_highlight_to_what_it_hit() {
 
     tap(&mut queue, &home, "2 more need you");
     tap(&mut queue, &home, "Add rate limits");
-    assert!(draw(&queue, &home, WIDE).contains(">Add rate limits"));
+    assert!(draw(&queue, &home, WIDE).contains(">◆ Add rate limits"));
     // This opens the field, and nothing goes out.
     assert_eq!(tap(&mut queue, &home, "Other…"), Did::Done);
     assert!(draw(&queue, &home, WIDE).contains("\n_"));
@@ -452,7 +452,7 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     let home = home([long, store()]);
     let mut queue = entered(&home);
     let start = "\
->Rotate the signing keys |Codex  waiting 4m
+>◆ Rotate the signing keys |Codex  waiting 4m
  Run ./scripts/rotate-keys.sh --env staging --dry-run
  + line 0
  59 more lines
@@ -892,11 +892,11 @@ fn later_puts_an_item_last_at_once() {
     let later = |id: &str| ask(HomeRequest::Later { need: id.into() });
     let keys = [Code::Right, Code::Right, Code::Enter];
     assert_eq!(press(&mut queue, &home, &keys), later("keys"));
-    assert!(first_row(&queue, &home).starts_with(">Add rate limits"));
+    assert!(first_row(&queue, &home).starts_with(">◆ Add rate limits"));
     assert!(draw(&queue, &home, WIDE).ends_with("1 more needs you"));
     let keys = [Code::Right, Code::Right, Code::Right, Code::Enter];
     assert_eq!(press(&mut queue, &home, &keys), later("store"));
-    assert!(first_row(&queue, &home).starts_with(">Rotate the signing keys"));
+    assert!(first_row(&queue, &home).starts_with(">◆ Rotate the signing keys"));
 }
 
 #[test]
@@ -913,7 +913,10 @@ fn a_refusal_names_its_item_and_brings_it_back() {
     let said = say("Rotate the signing keys: It changed. Open the session.");
     assert_eq!(queue.reply_to(&to, refused, &home, &cx(WIDE)), said);
     let here = first_row(&queue, &home);
-    assert!(here.starts_with(">Add rate limits"), "the highlight stays");
+    assert!(
+        here.starts_with(">◆ Add rate limits"),
+        "the highlight stays"
+    );
     queue.leave();
     assert!(first_row(&queue, &home).contains("Rotate the signing keys"));
 }
@@ -943,7 +946,7 @@ fn what_arrives_does_not_change_what_the_person_does() {
     now.needs.insert(0, keys());
     queue.changed(&now, &cx(WIDE));
     press(&mut queue, &now, &[Code::Char('B')]);
-    assert!(first_row(&queue, &now).starts_with(">Name the new page"));
+    assert!(first_row(&queue, &now).starts_with(">◆ Name the new page"));
     assert!(draw(&queue, &now, WIDE).contains("_AB"));
     // Even if the title stays the same, a new version ends the old question.
     now.needs[1].seen = "2".into();
@@ -1137,6 +1140,38 @@ fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
 
 /// Nothing was answered.
 const NONE: [&str; 0] = [];
+
+// [queue.first] [screen.widths]
+#[test]
+fn the_red_mark_precedes_the_request_even_in_a_short_or_narrow_pane() {
+    // At 51 columns the title and the full wait fit exactly without the mark.
+    let title = "Rotate the signing keys today";
+    for size in [
+        (40, 20),
+        (51, 20),
+        (60, 20),
+        (80, 24),
+        (95, 30),
+        (120, 15),
+        (220, 60),
+    ] {
+        let mut need = keys();
+        need.from = title.into();
+        let mut screen = at_the_queue(size, feed([need]));
+        let frame = screen.frame();
+        let row = &frame.rows[frame.main().unwrap()];
+        assert_eq!(row.which, Which::Queue);
+        assert!(
+            matches!(&row.spots[0].what, What::Words(mark, Tone::NeedsYou) if mark.as_str() == "◆"),
+            "{size:?}"
+        );
+        assert!(
+            matches!(&row.spots[2].what, What::Words(name, Tone::Title) if name.as_str() == title),
+            "{size:?}"
+        );
+        assert_eq!(row.spots[2].x, row.spots[0].x + 2);
+    }
+}
 
 // [queue.person-answers] [queue.changed]
 #[test]
