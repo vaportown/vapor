@@ -17,7 +17,7 @@ without one it works for three seconds and says "Done.".
 `Home.tell` replaces the steps while it runs.
 
 Who is signed in and how much is used comes from trial.json in the login's own folder."""
-import base64, codecs, contextlib, datetime, fcntl, json, os, random, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
+import base64, codecs, contextlib, datetime, fcntl, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
 HOME = os.environ["HOME"]
@@ -1454,7 +1454,7 @@ class Client:
                     self.ask_terminal()
                 self.report()
                 if self.late:
-                    time.sleep(random.uniform(0.07, 0.1))
+                    time.sleep(0.07 + secrets.randbelow(31) / 1000)
                     late, self.late = self.late, None
                     for row in late:
                         self.write(*row)
@@ -1465,7 +1465,7 @@ class Client:
                     self.unmark(good=True)
                 due = [at for at in (self.since + 0.6, self.closed + 0.1) if self.refusal and at > time.time()]  # The next report.
                 # The real one writes something in the very moment of a key. Vapor's comes after a fifth of a second of quiet.
-                stir = self.question and self.stirs and self.wrote + random.uniform(0.2, 0.21)
+                stir = self.question and self.stirs and self.wrote + 0.2 + secrets.randbelow(100) / 10000
                 for at in (self.marked, stir, *due, *(ends for ends, _, _ in self.helpers[:1])):
                     until = min(until or at, at) if at else until
                 if until:
