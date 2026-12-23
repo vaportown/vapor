@@ -274,15 +274,20 @@ fn a_session_that_waits_says_when_usage_returns() {
 
 // ---- Chapters ----
 
+/// The ID that a client gives a conversation.
+pub(crate) fn native(number: u32) -> String {
+    format!("{number:08}-1111-1111-1111-111111111111")
+}
+
 /// A daemon whose conversations have summaries.
-struct Book {
-    state: DaemonState,
-    index: SearchIndex,
+pub(crate) struct Book {
+    pub(crate) state: DaemonState,
+    pub(crate) index: SearchIndex,
     _dir: tempfile::TempDir,
 }
 
 impl Book {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let pool = dir.path().join("pool.json");
         let state = DaemonState::new(RoutingPolicy::default(), Some(pool), None);
@@ -296,20 +301,22 @@ impl Book {
 
     /// Adds a session and returns the ID of its conversation.
     fn talk(&self, task: &mut TaskRecord, number: u32) -> String {
-        let native = format!("{number:08}-1111-1111-1111-111111111111");
-        let facet = json!({"provider": "claude", "id": native});
+        let facet = json!({"provider": "claude", "id": native(number)});
         task.facets.insert(NATIVE_SESSION_FACET.into(), facet);
         put(&self.state, task);
         conversation(task).unwrap()
     }
 
     /// Registers a session the way its wrapper does, and returns the ID of its conversation.
-    async fn register(&self, task: &mut TaskRecord, client: ProviderKind, number: u32) -> String {
-        let account = format!("{}:one", client.as_str());
-        let native = format!("{number:08}-1111-1111-1111-111111111111");
-        let facet = json!({"provider": client, "id": native, "account_id": account});
+    pub(crate) async fn register(
+        &self,
+        task: &mut TaskRecord,
+        (client, login): (ProviderKind, &str),
+        number: u32,
+    ) -> String {
+        let facet = json!({"provider": client, "id": native(number), "account_id": login});
         task.facets.insert(NATIVE_SESSION_FACET.into(), facet);
-        (task.provider, task.account_id) = (client, Some(AccountId(account)));
+        (task.provider, task.account_id) = (client, Some(AccountId(login.into())));
         task.host_id = Some(self.state.host_id().clone());
         task.pid = Some(std::process::id());
         put(&self.state, task);
@@ -319,26 +326,15 @@ impl Book {
         conversation(task).unwrap()
     }
 
-    /// The wrapper reports that its session goes on with another client.
-    fn switch(&self, wrapper: &str, from: ProviderKind, to: ProviderKind) {
-        let login = |client: ProviderKind| AccountId(format!("{}:one", client.as_str()));
-        let receipt = HandoffReceipt {
-            session_id: SessionId(wrapper.into()),
-            swap_epoch: SwapEpoch(1),
-            from_account: login(from),
-            to_account: login(to),
-            to_provider: to,
-            committed_at_secs: 30,
-            reason: None,
-        };
-        let event = PoolEvent::HandoffCommitted(receipt);
-        let id = format!("report/{wrapper}/1");
-        self.state.record_report(&event, Some("a"), &id).unwrap();
+    /// The wrapper of the session "a" reports something about it.
+    pub(crate) fn report(&self, event: &PoolEvent) {
+        let id = format!("report/wrapper/{}", event.event_name());
+        self.state.record_report(event, Some("a"), &id).unwrap();
     }
 
     /// Writes the summary of a conversation's next turn, which started that many seconds in.
     /// `ends` gives the chapter before this turn its last title, and starts a new one.
-    fn write(&self, conversation: &str, turn: u64, title: &str, ends: Option<&str>) {
+    pub(crate) fn write(&self, conversation: &str, turn: u64, title: &str, ends: Option<&str>) {
         self.write_at(conversation, turn, turn, title, ends);
     }
 
@@ -422,7 +418,7 @@ async fn a_session_keeps_its_chapters_when_it_moves_to_another_client() {
     let state = &book.state;
     let mut task = task("a");
     task.session_id = Some(SessionId("wrapper".into()));
-    let first = book.register(&mut task, Claude, 1).await;
+    let first = book.register(&mut task, (Claude, "claude:one"), 1).await;
     book.write(&first, 1, "Find the race", None);
     book.write(&first, 2, "Fix it", Some("Found the race"));
     let shown = || {
@@ -438,8 +434,16 @@ async fn a_session_keeps_its_chapters_when_it_moves_to_another_client() {
     put(state, &task);
     assert_eq!(book.chapters(), of_claude);
 
-    book.switch("wrapper", Claude, Codex);
-    let second = book.register(&mut task, Codex, 2).await;
+    book.report(&PoolEvent::HandoffCommitted(HandoffReceipt {
+        session_id: SessionId("wrapper".into()),
+        swap_epoch: SwapEpoch(1),
+        from_account: AccountId("claude:one".into()),
+        to_account: AccountId("codex:one".into()),
+        to_provider: Codex,
+        committed_at_secs: 3,
+        reason: None,
+    }));
+    let second = book.register(&mut task, (Codex, "codex:one"), 2).await;
     assert_eq!(shown(), (of_claude.to_vec(), "Turn 2 ended.".into()));
     for turn in 1..=3 {
         book.write_at(&second, turn, 10 + turn, "Release it", None);

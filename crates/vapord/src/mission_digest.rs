@@ -37,12 +37,14 @@ use vapor_store::{
     },
 };
 
+#[path = "summary_copy.rs"]
+mod copy;
 #[path = "summary_fallback.rs"]
 mod fallback;
 #[path = "summary_limit.rs"]
 mod limit;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Segment {
     prompt: Option<String>,
     final_reply: Option<String>,
@@ -1028,6 +1030,9 @@ impl Job<'_> {
                 previous_chapter_summary.unwrap_or_default(),
             ),
         };
+        if self.reuse(&record, generation, prev).await? {
+            return Ok(Publication::Cached);
+        }
         // Wait using metadata only. Re-read the pool at admission after opening
         // the turn, so a login change during the read cannot authorize a call.
         let automatic = matches!(self.authority, Authority::Automatic(_));
