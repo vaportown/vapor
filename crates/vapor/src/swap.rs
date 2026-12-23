@@ -956,7 +956,7 @@ type ActiveSpawnCallback =
     Arc<dyn Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync>;
 
 /// A conversation to resume on the first launch, last written under `account`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResumeConversation {
     pub id: String,
     pub account: AccountId,
@@ -3179,7 +3179,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
 }
 
 /// Reads the daemon roles a wrapper holds, for the release it hands its session to.
-pub(crate) type ReportCarrySource = Box<dyn Fn() -> crate::client::ReportCarry + Send + Sync>;
+pub(crate) type ReportCarrySource =
+    Box<dyn Fn() -> (crate::client::ReportCarry, Option<handover::Opening>) + Send + Sync>;
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     pub fn new(config: RunnerConfig, transport: T) -> Self {
@@ -3624,6 +3625,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .collect(),
         );
         self.kept.replace(handed.kept.clone());
+        self.chosen.replace(handed.chosen.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
         if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
@@ -3907,7 +3909,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             });
         }
 
-        self.report_first(&active.account, &mut host_out);
+        if handover.is_some() {
+            // Refresh the registration without repeating the launch notice in the pane.
+            self.report_first(&active.account, &mut io::sink());
+        } else {
+            self.report_first(&active.account, &mut host_out);
+        }
         // Report the wrapper's own pid: it lives for the whole session, while the provider
         // child is replaced on every account switch.
         if let Some(cb) = &self.on_spawn {
@@ -5451,6 +5458,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let typed_ago = router.since_last_typed();
             if let Some(carry) = &self.report_carry
                 && handover_at <= now
+                && !awaiting_codex_launch
                 && !active.reserved()
                 && rotation.phase() == RotationPhase::Running
                 && pending_pty.is_none()
@@ -5475,15 +5483,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && followup.is_quiet()
             {
                 handover_at = now + handover_timing.check_every;
+                // The release check can take long enough for a key or a new question.
+                let input = router.input_generation();
                 if let (Some(lease), Some(master_fd), Some(child_pid)) = (
                     heartbeat.current(),
                     vapor_os::pty_handover::master_fd(active.master.as_ref()),
                     active.child.process_id(),
                 ) && let Some(program) = handover::target(env!("CARGO_PKG_VERSION"))
                     .or_else(|| self.login_is_back(&active.account))
-                    && active.drain_before_key(&mut host_out, self.config.answer_status_query)?
                     && active.output_current()
                 {
+                    let (reports, mut opening) = carry();
+                    if let Some(resume) = opening.as_mut().and_then(|o| o.resume.as_mut())
+                        && let Some(copy) = self.copied.borrow().as_ref()
+                    {
+                        resume.clone_from(copy);
+                    }
                     let handed = handover::Handover {
                         protocol: handover::PROTOCOL,
                         from_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -5495,7 +5510,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         swap_epoch: rotation.swap_epoch().0,
                         client: active.client_carry(),
                         host: host_tty::host_carry(),
-                        reports: carry(),
+                        reports,
+                        opening,
+                        chosen: self.chosen.borrow().clone(),
                         access_key: active
                             .session_access
                             .as_ref()
@@ -5509,9 +5526,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         kept: self.kept.borrow().clone(),
                     };
                     let _ = host_out.flush();
-                    // Returns only when the new release did not start.
-                    let _failed = handover::exec(&program, &handed);
-                    handover_at = now + handover_timing.check_every * 60;
+                    if router.input_current(input) && active.output_current() {
+                        // Returns only when the new release did not start.
+                        let _failed = handover::exec(&program, &handed);
+                        handover_at = now + handover_timing.check_every * 60;
+                    }
                 }
             }
             let mut selection = router.selection();
