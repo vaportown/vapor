@@ -6,10 +6,9 @@
 
 use crate::cursor::{Field, Typed};
 use crate::names::{Word, last, words};
-use crate::view::{CHOICE, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
+use crate::view::{CHOICE, CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
 use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
-use unicode_width::UnicodeWidthStr;
 use vapor_core::choice;
 use vapor_core::usage_outlook::{client_left, when};
 use vapor_proto::home::{
