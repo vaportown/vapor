@@ -173,6 +173,20 @@ impl Snapshot {
         !self.own_only && (!other_client || (config.allow_cross_provider && !self.same_client))
     }
 
+    /// Whether this login is left to the person. Nobody presses Enter for a mission's worker, so
+    /// it costs money only where no other login could take it, not even a full one.
+    pub(super) fn person_only(&self, config: &RunnerConfig, login: &AccountRecord) -> bool {
+        let could = |other: &&AccountRecord| {
+            let pin = other.pinned_host.as_ref();
+            pin.is_none_or(|pin| pin == &config.host_id)
+                && (other.provider == config.provider
+                    || config.allow_cross_provider && !self.same_client)
+        };
+        config.worker
+            && ranking::per_token(login)
+            && !self.accounts.iter().filter(could).all(ranking::per_token)
+    }
+
     // Use the pool reading that prompted this decision, both while watching
     // for room and when the worker actually requests a lease.
     fn still_limited<T: PoolTransport>(&self, runner: &PtySessionRunner<T>) -> Vec<AccountId> {
@@ -246,6 +260,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let opens = initial && self.starts_from().is_some();
         let needs_list = opens
             || (initial && self.config.first_login.is_some())
+            || self.config.worker
             || self.config.started.is_some()
             || req.provider == ProviderKind::Claude
             || req.allow_cross_provider;
@@ -457,6 +472,7 @@ fn eligible<T: PoolTransport + 'static>(
     let mut reserve = false;
     for login in &sample.accounts {
         if login.id == current.id
+            || sample.person_only(&runner.config, login)
             || !sample.allows_switch(&runner.config, current.provider != login.provider)
             || !vapor_core::ranking::is_account_eligible(
                 login,
@@ -521,6 +537,35 @@ mod tests {
         let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
         config.allow_cross_provider = false;
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
+    }
+
+    // [missions.wait]
+    #[test]
+    fn a_waiting_worker_does_not_wake_for_a_login_billed_per_token() {
+        let now = 1_800_000_000;
+        let mut full = account("codex:full");
+        full.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 300_000),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        });
+        let sample = Snapshot {
+            accounts: vec![full.clone(), account("codex:paid")],
+            at: now,
+            ..Default::default()
+        };
+        let mut runner = runner();
+        let ready = |runner: &PtySessionRunner<LocalPoolStore>| {
+            let (ready, _) = eligible(runner, &full, false, &sample, &[]);
+            ready.len()
+        };
+        assert_eq!(ready(&runner), 1);
+        runner.config.worker = true;
+        assert_eq!(ready(&runner), 0);
     }
 
     // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.
