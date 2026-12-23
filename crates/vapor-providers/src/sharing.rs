@@ -6,18 +6,19 @@
 //! The folder of a login that shares has links to the files of the person's first login. The
 //! clients also write through them, so a permission rule that the person gives in one login
 //! counts in every one. What the login had before stands beside the links in `before-sharing`,
-//! and [`undo`] brings it back. Nothing that a login had is ever deleted. That folder is there
-//! as long as the login shares, also when it is empty.
+//! and [`undo`] brings it back. Nothing that a login had is ever deleted, and no link that the
+//! person made. That folder is there as long as the login shares, also when it is empty.
 //!
 //! Sign-ins, histories, and conversations stay with each login.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, TryLockError};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use toml_edit::{Document, Item};
 use vapor_core::usage_outlook::series;
 use vapor_os::private_file;
@@ -39,13 +40,15 @@ pub use servers::only_in as own_servers;
 pub(crate) const BEFORE: &str = "before-sharing";
 /// Has what appeared in the login while it shared and stood in the way.
 const WHILE: &str = "while-sharing";
-/// There from the first step of a change to the last one.
-const UNDER_WAY: &str = ".vapor-sharing";
+/// Has the login's [`Mark`].
+const MARK: &str = ".vapor-sharing";
 const SKILLS: &str = "skills";
 const PLUGINS: &str = "plugins";
 
 /// Another start on the same login does the same work, which takes a moment.
 const WAIT: Duration = Duration::from_secs(2);
+/// How many days Claude Code keeps a conversation when its settings don't say.
+const USUAL_DAYS: u64 = 30;
 /// A larger file, or a deeper folder, counts as the login's own without being compared.
 const LARGEST: u64 = 1024 * 1024;
 const DEEPEST: usize = 6;
@@ -116,7 +119,7 @@ pub struct Own {
     /// Whether Claude Code learned something here that the first login's notes lack.
     pub memory: bool,
     /// Settings that each login keeps, because one of the two files has something for one login
-    /// only, such as a key or a service.
+    /// only, such as a key or a service, or because this login keeps its conversations longer.
     pub apart: Vec<String>,
 }
 
@@ -195,6 +198,11 @@ fn usual_folder(client: ProviderKind, home: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether the client uses this folder without being told so.
+pub fn is_usual(client: ProviderKind, folder: &Path, home: &Path) -> bool {
+    usual_folder(client, home).is_some_and(|usual| same_folder(folder, &usual))
+}
+
 /// Where the client of this login keeps its files.
 pub fn folder(login: &AccountRecord, home: &Path) -> Option<PathBuf> {
     let usual = usual_folder(login.provider, home)?;
@@ -222,8 +230,29 @@ pub fn is_shared(folder: &Path) -> bool {
 
 /// Whether [`share`] or [`undo`] has done everything, as `shares` says. After one that was
 /// interrupted, the login has some of its files aside and others not, and either starts again.
-pub fn is_done(folder: &Path, shares: bool) -> bool {
-    is_shared(folder) == shares && !is_there(&folder.join(UNDER_WAY))
+pub fn is_done(client: ProviderKind, folder: &Path, from: &Path, shares: bool) -> bool {
+    Login::new(client, folder, from).is_done(shares)
+}
+
+/// Whether the folder says that the person keeps its login separate. Vapor 0.7 forgets that in
+/// its own list when it saves the login.
+pub fn is_noted_separate(folder: &Path) -> bool {
+    !is_shared(folder) && Mark::read(folder).is_some_and(|mark| mark.separate)
+}
+
+/// Writes that into the folder, or takes it away.
+pub fn note_separate(folder: &Path, separate: bool) -> io::Result<()> {
+    if separate == is_noted_separate(folder) || is_shared(folder) {
+        return Ok(());
+    }
+    let mark = Mark {
+        separate,
+        ..Mark::default()
+    };
+    match separate {
+        true => mark.write(folder),
+        false => fs::remove_file(folder.join(MARK)),
+    }
 }
 
 /// The folder with the files that gave way to shared ones while the login shared, if there are
@@ -237,19 +266,27 @@ pub fn put_aside(folder: &Path) -> Option<PathBuf> {
 /// Code learned in it is added there, and what else it has of its own goes aside first. After a
 /// failure it has its own things back.
 pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
-    let login = Login::new(client, folder, from);
+    let mut login = Login::new(client, folder, from);
     if login.is_same() {
         return Ok(());
     }
     fs::read_dir(from)?;
-    login.change(|| {
+    let _lock = login.lock()?;
+    if is_shared(folder) && login.mark.from != from {
+        // Links to the files of the login before this one would stay.
+        login.leave()?;
+        login = Login::new(client, folder, from);
+    }
+    if !is_shared(folder) {
+        login.mark.theirs = login.links();
+    }
+    login.change(|login| {
         let made = make_folder(&folder.join(BEFORE));
         let brought = made.and_then(|()| notes::bring(folder, from));
-        brought
-            .and_then(|()| login.link_all(true))
-            .inspect_err(|_| {
-                let _ = login.give_back();
-            })
+        let linked = brought.and_then(|()| login.link_all(true));
+        linked.inspect_err(|_| {
+            let _ = login.give_back();
+        })
     })
 }
 
@@ -260,12 +297,12 @@ pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()>
 /// A session can ask for this long after the person separated the two logins, so nothing
 /// happens to a folder that doesn't share. An interrupted change is for whoever began it.
 pub fn refresh(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
-    let login = Login::new(client, folder, from);
+    let mut login = Login::new(client, folder, from);
     if login.is_same() || !from.is_dir() {
         return Ok(());
     }
     let _lock = login.lock()?;
-    match is_done(login.folder, true) {
+    match login.is_done(true) {
         true => login.link_all(false),
         false => Ok(()),
     }
@@ -273,11 +310,12 @@ pub fn refresh(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<(
 
 /// Takes the links away, and brings back what the login had before it shared.
 pub fn undo(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
-    let login = Login::new(client, folder, from);
+    let mut login = Login::new(client, folder, from);
     if login.is_same() {
         return Ok(());
     }
-    login.change(|| login.give_back())
+    let _lock = login.lock()?;
+    login.leave()
 }
 
 /// What the login in `folder` has of its own. A login that shares can have something, too, when
@@ -291,20 +329,86 @@ pub fn lacks(client: ProviderKind, folder: &Path, from: &Path) -> Own {
     Login::new(client, folder, from).more_in(from)
 }
 
+/// What Vapor wrote down in the folder of a login that shares, before it changed anything there.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Mark {
+    /// The folder whose files the login uses.
+    from: PathBuf,
+    /// A change began and didn't end yet. The daemon can end in the middle.
+    changes: bool,
+    /// Links that the person made before. They look like Vapor's own ones.
+    theirs: BTreeSet<PathBuf>,
+    /// Settings that the login had before and uses, because the first login's are for one only.
+    own: BTreeSet<PathBuf>,
+    /// Whether it had conversations. Claude Code deletes them after a while.
+    conversations: bool,
+    /// The login doesn't share, because the person keeps it separate.
+    separate: bool,
+}
+
+impl Mark {
+    fn read(folder: &Path) -> Option<Self> {
+        serde_json::from_slice(&fs::read(folder.join(MARK)).ok()?).ok()
+    }
+
+    fn write(&self, folder: &Path) -> io::Result<()> {
+        let text = serde_json::to_vec(self)?;
+        crate::stage::stage_atomic_with(&folder.join(MARK), |file| file.write_all(&text))
+    }
+}
+
 /// A login, and the folder whose instructions and tools it uses.
 struct Login<'a> {
     client: ProviderKind,
     folder: &'a Path,
     from: &'a Path,
+    mark: Mark,
 }
 
 impl<'a> Login<'a> {
     fn new(client: ProviderKind, folder: &'a Path, from: &'a Path) -> Self {
-        Self {
+        let mut login = Self {
             client,
             folder,
             from,
+            mark: Mark::default(),
+        };
+        login.mark = login.read_mark();
+        login
+    }
+
+    /// What is written down about the login, or what holds for one that doesn't share.
+    fn read_mark(&self) -> Mark {
+        let written = Mark::read(self.folder);
+        if !is_shared(self.folder) {
+            return Mark {
+                from: self.from.to_owned(),
+                changes: written.is_some_and(|mark| mark.changes),
+                conversations: !names(&self.folder.join("projects")).is_empty(),
+                ..Mark::default()
+            };
         }
+        written.unwrap_or_else(|| {
+            // Vapor 0.8.0 and 0.8.1 wrote nothing down, and their links say where they lead.
+            let from = self.known().always.iter().find_map(|place| {
+                let target = fs::read_link(self.folder.join(place)).ok()?;
+                let from = target.parent().filter(|_| target.ends_with(place))?;
+                Some(from.to_owned())
+            });
+            Mark {
+                from: from.unwrap_or_else(|| self.from.to_owned()),
+                // Nobody can read what is there after the power failed.
+                changes: is_there(&self.folder.join(MARK)),
+                ..Mark::default()
+            }
+        })
+    }
+
+    fn is_done(&self, shares: bool) -> bool {
+        is_shared(self.folder) == shares
+            && !self.mark.changes
+            && (!shares || self.mark.from == self.from)
     }
 
     fn known(&self) -> &'static Places {
@@ -322,12 +426,16 @@ impl<'a> Login<'a> {
 
     /// Two programs must not move the same files at once. The lock is on the login's folder, so
     /// it leaves no file there.
-    fn lock(&self) -> io::Result<File> {
+    fn lock(&mut self) -> io::Result<File> {
         let folder = File::open(self.folder)?;
         let until = Instant::now() + WAIT;
         loop {
             match folder.try_lock() {
-                Ok(()) => return Ok(folder),
+                Ok(()) => {
+                    // Whoever had it before can have changed this.
+                    self.mark = self.read_mark();
+                    return Ok(folder);
+                }
                 Err(TryLockError::Error(e)) => return Err(e),
                 Err(TryLockError::WouldBlock) if Instant::now() >= until => {
                     return Err(io::Error::new(
@@ -342,17 +450,31 @@ impl<'a> Login<'a> {
     }
 
     /// Carries out all of [`share`] or [`undo`]. The daemon can end in the middle, and then the
-    /// file that stays there says so.
-    fn change(&self, change: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-        let _lock = self.lock()?;
-        let under_way = self.folder.join(UNDER_WAY);
-        private_file::open(&under_way, private_file::Create::OpenOrCreate)?;
-        let changed = change();
-        // Without the folder of its own things, the login has them all back.
-        if changed.is_ok() || !is_shared(self.folder) {
-            fs::remove_file(under_way)?;
+    /// mark says so.
+    fn change(&mut self, change: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
+        self.mark.changes = true;
+        self.mark.write(self.folder)?;
+        let changed = change(self);
+        if !is_shared(self.folder) {
+            // The login has all of its own things back.
+            fs::remove_file(self.folder.join(MARK))?;
+        } else if changed.is_ok() {
+            self.mark.changes = false;
+            self.mark.write(self.folder)?;
         }
         changed
+    }
+
+    /// Carries out all of [`undo`], also when the login uses other files than the ones asked for.
+    fn leave(&self) -> io::Result<()> {
+        let from = self.mark.from.clone();
+        let mut login = Login {
+            client: self.client,
+            folder: self.folder,
+            from: &from,
+            mark: self.mark.clone(),
+        };
+        login.change(|login| login.give_back())
     }
 
     /// Everything in either folder that the logins can have in common, as paths below it.
@@ -403,7 +525,7 @@ impl<'a> Login<'a> {
         places
     }
 
-    fn link_all(&self, everything: bool) -> io::Result<()> {
+    fn link_all(&mut self, everything: bool) -> io::Result<()> {
         let skills = Path::new(SKILLS);
         let is_link = self.folder.join(skills).is_symlink();
         if everything && is_link && !self.leads_there(skills) {
@@ -417,8 +539,12 @@ impl<'a> Login<'a> {
         result
     }
 
-    fn link(&self, place: &Path, everything: bool) -> io::Result<()> {
+    fn link(&mut self, place: &Path, everything: bool) -> io::Result<()> {
         let (here, there) = (self.folder.join(place), self.from.join(place));
+        // Such a name can't be written down.
+        if place.to_str().is_none() {
+            return Ok(());
+        }
         let mut above = place.ancestors().skip(1);
         // Behind a link the folder is somebody else's.
         if above.any(|above| self.folder.join(above).is_symlink() && above != Path::new("")) {
@@ -437,11 +563,14 @@ impl<'a> Login<'a> {
             .always
             .iter()
             .any(|name| place == Path::new(name));
-        if !usable || (!always && !there.exists()) {
+        if !usable {
+            return self.use_own(place, ours, taken && everything);
+        }
+        if !always && !there.exists() {
             if ours {
                 return fs::remove_file(&here);
             }
-            if taken && usable && everything && !plugin {
+            if taken && everything && !plugin {
                 return self.put_aside(place, BEFORE);
             }
             return Ok(());
@@ -460,7 +589,13 @@ impl<'a> Login<'a> {
             return Ok(());
         }
         if taken {
-            self.put_aside(place, if everything { BEFORE } else { WHILE })?;
+            let kept = is_there(&self.folder.join(BEFORE).join(place));
+            let was_own = self.mark.own.remove(place);
+            let before = everything || (was_own && !kept);
+            self.put_aside(place, if before { BEFORE } else { WHILE })?;
+            if was_own {
+                self.mark.write(self.folder)?;
+            }
         }
         make_parent(&here)?;
         match private_file::link(&there, &here) {
@@ -470,11 +605,30 @@ impl<'a> Login<'a> {
         }
     }
 
+    /// Each login has its own settings at `place`, so the ones that this login had before count
+    /// there. `stays` says that they are there, in the first pass.
+    fn use_own(&mut self, place: &Path, ours: bool, stays: bool) -> io::Result<()> {
+        let here = self.folder.join(place);
+        let before = self.folder.join(BEFORE).join(place);
+        let comes_back = is_there(&before) && (ours || !is_there(&here));
+        if (stays || comes_back) && self.mark.own.insert(place.to_owned()) {
+            self.mark.write(self.folder)?;
+        }
+        if ours {
+            fs::remove_file(&here)?;
+        }
+        match comes_back {
+            true => fs::rename(before, here),
+            false => Ok(()),
+        }
+    }
+
     /// Whether both logins can have one thing at `place`. Settings of either that name an
     /// account, a key, or another service stay with their login. So do those of the first login
     /// that say where Codex keeps its record of conversations, or both logins would use that
-    /// one. An error when they can't be read, because somebody writes them right now or made a
-    /// mistake in them.
+    /// one, and those with which Claude Code would delete conversations earlier than before. An
+    /// error when they can't be read, because somebody writes them right now or made a mistake
+    /// in them.
     fn usable(&self, place: &Path) -> io::Result<bool> {
         if !is_settings(place) {
             return Ok(true);
@@ -503,13 +657,43 @@ impl<'a> Login<'a> {
                 return Ok(false);
             }
         }
-        Ok(true)
+        if self.client != ProviderKind::Claude {
+            return Ok(true);
+        }
+        let first = fs::read_to_string(self.from.join(place));
+        let first = first.map_or(USUAL_DAYS, |text| days(&text));
+        Ok(self.own_days().is_none_or(|own| own <= first))
     }
 
-    /// Whether `place` has the link that [`share`] makes.
+    /// For how many days this login keeps conversations by itself, if it has any or its settings
+    /// say so. They are gone for good when Claude Code deletes them.
+    fn own_days(&self) -> Option<u64> {
+        let settings = Path::new("settings.json");
+        let here = self.folder.join(settings);
+        let own = match self.is_ours(settings) || !is_there(&here) {
+            true => self.before(settings),
+            false => here,
+        };
+        let own = fs::read_to_string(own).map(|text| days(&text));
+        own.ok()
+            .or_else(|| self.mark.conversations.then_some(USUAL_DAYS))
+    }
+
+    /// The file that the login had at `place` before it shared. A relative link leads nowhere
+    /// from the folder where it waits, so this follows it from the login's own one.
+    fn before(&self, place: &Path) -> PathBuf {
+        let kept = self.folder.join(BEFORE).join(place);
+        let target = fs::read_link(&kept).ok();
+        let target = target.and_then(|to| Some(self.folder.join(place).parent()?.join(to)));
+        target.unwrap_or(kept)
+    }
+
+    /// Whether `place` has a link that [`share`] made.
     fn is_ours(&self, place: &Path) -> bool {
         let link = fs::read_link(self.folder.join(place));
         link.is_ok_and(|target| target == self.from.join(place))
+            && place.to_str().is_some()
+            && !self.mark.theirs.contains(place)
     }
 
     /// Whether both logins have one thing at `place`, over whatever links the person made. A
@@ -584,12 +768,9 @@ impl<'a> Login<'a> {
 
     fn give_back(&self) -> io::Result<()> {
         servers::forget_all(self.folder);
-        if self.client == ProviderKind::Codex {
-            for place in self.named_in_settings() {
-                self.unlink(&place)?;
-            }
+        for place in self.links() {
+            fs::remove_file(self.folder.join(place))?;
         }
-        self.unlink_below(Path::new(""))?;
         self.bring_back(Path::new(""))?;
         // The Finder's file can keep the folder there, which says that the login shares.
         match is_shared(self.folder) {
@@ -598,29 +779,38 @@ impl<'a> Login<'a> {
         }
     }
 
-    fn unlink(&self, place: &Path) -> io::Result<()> {
-        match self.is_ours(place) {
-            true => fs::remove_file(self.folder.join(place)),
-            false => Ok(()),
+    /// Every place with a link that Vapor made.
+    fn links(&self) -> BTreeSet<PathBuf> {
+        let known = self.known();
+        let known = known.always.iter().chain(known.others).chain(&[SKILLS]);
+        let mut links = BTreeSet::new();
+        for place in known {
+            self.find_links(Path::new(place), &mut links);
         }
+        if self.client == ProviderKind::Codex {
+            self.find_links(Path::new(PLUGINS), &mut links);
+            let named = profiles(self.folder).chain(self.named_in_settings());
+            links.extend(named.filter(|place| self.is_ours(place)));
+        }
+        links
     }
 
-    fn unlink_below(&self, place: &Path) -> io::Result<()> {
-        for name in names(&self.folder.join(place)) {
-            let place = place.join(name);
-            self.unlink(&place)?;
-            let depth = place.iter().count();
-            let can_have_links = match place.iter().next().and_then(OsStr::to_str) {
-                Some(SKILLS) => depth == 1,
-                Some(PLUGINS) => depth < 4,
-                Some(top) => self.known().others.contains(&top),
-                None => false,
-            };
-            if can_have_links && is_folder(&self.folder.join(&place)) {
-                self.unlink_below(&place)?;
+    fn find_links(&self, place: &Path, links: &mut BTreeSet<PathBuf>) {
+        let depth = place.iter().count();
+        // Whether Vapor links this place itself, and whether it can link something below.
+        let (itself, below) = match place.iter().next().and_then(OsStr::to_str) {
+            Some(SKILLS) => (depth == 2, depth == 1),
+            Some(PLUGINS) => (depth == 4, depth < 4),
+            Some(top) => (true, self.known().others.contains(&top)),
+            None => (false, false),
+        };
+        if itself && self.is_ours(place) {
+            links.insert(place.to_owned());
+        } else if below && is_folder(&self.folder.join(place)) {
+            for name in names(&self.folder.join(place)) {
+                self.find_links(&place.join(name), links);
             }
         }
-        Ok(())
     }
 
     fn bring_back(&self, place: &Path) -> io::Result<()> {
@@ -747,6 +937,12 @@ fn says_nothing(client: ProviderKind, text: &str) -> bool {
     })
 }
 
+/// After how many days Claude Code deletes a conversation with these settings.
+fn days(settings: &str) -> u64 {
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap_or_default();
+    settings["cleanupPeriodDays"].as_u64().unwrap_or(USUAL_DAYS)
+}
+
 /// Whether Claude Code's settings say who signs in, who pays, or which service answers. `None`
 /// when they can't be read.
 fn claude_names_account(text: &str) -> Option<bool> {
@@ -754,11 +950,7 @@ fn claude_names_account(text: &str) -> Option<bool> {
     Some(settings.iter().any(|(key, value)| match key.as_str() {
         "apiKeyHelper" | "forceLoginGatewayUrl" | "forceLoginMethod" | "forceLoginOrgUUID" => true,
         "env" => value.as_object().is_some_and(|variables| {
-            variables.keys().any(|name| {
-                crate::judge::API_KEY_VARS.contains(&name.as_str())
-                    || name == "ANTHROPIC_CUSTOM_HEADERS"
-                    || name == "CLAUDE_CODE_USE_FOUNDRY"
-            })
+            (crate::judge::account_variables()).any(|name| variables.contains_key(name))
         }),
         _ => false,
     }))

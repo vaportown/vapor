@@ -3,8 +3,7 @@
 
 //! What a link can't carry into another login goes along with each start of its client: the
 //! person's servers, the project's memory, where the plugins are, and which hooks they trust.
-//! Where Codex keeps its record of conversations stays as the login had it, and how long Claude
-//! Code keeps them never gets shorter.
+//! Where Codex keeps its record of conversations stays as the login had it.
 
 use std::collections::BTreeMap;
 
@@ -20,7 +19,6 @@ const RECORD: &str = "sqlite_home=";
 /// Claude Code calls it a cache, but it is the whole folder with the plugins.
 const PLUGIN_FOLDER: &str = "CLAUDE_CODE_PLUGIN_CACHE_DIR";
 const MEMORY: &str = "autoMemoryDirectory";
-const PERIOD: &str = "cleanupPeriodDays";
 
 /// Prepares the start of a client on a login that shares. A problem here never stops the start.
 pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
@@ -29,7 +27,9 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
         return;
     };
     let login = Login::new(account.provider, Path::new(folder), Path::new(from));
-    if login.is_same() || !login.from.is_dir() || !is_shared(login.folder) {
+    // After the person chose another first login, the files change once no session runs here.
+    let is_ready = is_shared(login.folder) && login.mark.from == login.from;
+    if login.is_same() || !login.from.is_dir() || !is_ready {
         return;
     }
     let _ = refresh(login.client, login.folder, login.from);
@@ -48,9 +48,6 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
             let servers = servers::option(&login, options, project(cwd).as_deref(), &company);
             if let Some(memory) = memory(&login, cwd) {
                 claude_settings::put(&mut spec.argv, MEMORY, memory.into());
-            }
-            if let Some(days) = own_period(&login, cwd) {
-                claude_settings::put(&mut spec.argv, PERIOD, days.into());
             }
             servers.into_iter().collect()
         }
@@ -112,21 +109,6 @@ pub(super) fn memory(login: &Login, cwd: &Path) -> Option<String> {
     memory.to_str().map(str::to_owned)
 }
 
-/// How many days this login's own settings kept its conversations, if that is longer than what
-/// counts there since it uses the first one's. Claude Code deletes older ones by itself.
-fn own_period(login: &Login, cwd: &Path) -> Option<u64> {
-    let named = |file: &Path| {
-        let settings = fs::read(file).ok()?;
-        let settings: serde_json::Value = serde_json::from_slice(&settings).ok()?;
-        settings[PERIOD].as_u64()
-    };
-    let own = named(&login.folder.join(BEFORE).join("settings.json"))?;
-    let files = claude_settings::files(Some(login.folder.to_owned()), cwd);
-    // Without a number it keeps them for 30 days.
-    let days = files.iter().filter_map(|file| named(file)).max();
-    (own > days.unwrap_or(30)).then_some(own)
-}
-
 /// The setting that says for this login which hooks the person trusts in the first one. Codex
 /// writes that down for each path, and in another login the same file has another path. It
 /// compares the hook with what the person saw, so this never makes it trust a changed one.
@@ -166,11 +148,12 @@ fn trusted_hooks(login: &Login) -> Option<String> {
 /// The setting that keeps Codex's record of conversations where the login's own settings had it.
 /// Those are aside while the login uses the ones of the first.
 fn own_record(login: &Login) -> Option<String> {
-    let named = |folder: &Path| record(&fs::read_to_string(folder.join("config.toml")).ok()?);
-    if named(login.folder).is_some() {
+    let settings = Path::new("config.toml");
+    let named = |file: PathBuf| record(&fs::read_to_string(file).ok()?);
+    if named(login.folder.join(settings)).is_some() {
         return None;
     }
-    let place = named(&login.folder.join(BEFORE))?;
+    let place = named(login.before(settings))?;
     let place = match place.strip_prefix("~") {
         Ok(below) => vapor_os::paths::local_client_home()?.join(below),
         Err(_) => login.folder.join(place),

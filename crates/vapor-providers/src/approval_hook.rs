@@ -349,10 +349,9 @@ pub fn apply(
 }
 
 /// Returns whether a `--settings` JSON string contains only what Vapor itself puts there: its
-/// `PermissionRequest` hook, Ultra on or off, the folder of the memory, how long conversations
-/// stay, or several of these (and optionally `skipWorkflowUsageWarning: true`). None of them
-/// changes what a launch is billed as or which conversation it opens, so such a launch counts as
-/// one without settings.
+/// `PermissionRequest` hook, Ultra on or off, the folder of the memory, or several of these (and
+/// optionally `skipWorkflowUsageWarning: true`). None of them changes what a launch is billed as
+/// or which conversation it opens, so such a launch counts as one without settings.
 pub fn is_vapor_claude_settings(raw: &str) -> bool {
     let Ok(obj) = serde_json::from_str::<Map<String, Value>>(raw) else {
         return false;
@@ -364,7 +363,6 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
             "ultracode" if v.is_boolean() => from_vapor = true,
             // Where the first login keeps the project's memory.
             "autoMemoryDirectory" if v.is_string() => from_vapor = true,
-            "cleanupPeriodDays" if v.is_u64() => from_vapor = true,
             "hooks" => {
                 let Some(hooks_obj) = v.as_object() else {
                     return false;
@@ -533,8 +531,6 @@ mod tests {
                 true,
             ),
             (r#"{"autoMemoryDirectory":["/a/memory"]}"#, false),
-            (r#"{"cleanupPeriodDays":90}"#, true),
-            (r#"{"cleanupPeriodDays":"90"}"#, false),
             (
                 r#"{"autoMemoryDirectory":"/a/memory","apiKeyHelper":"key"}"#,
                 false,
