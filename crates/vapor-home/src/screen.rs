@@ -1688,6 +1688,13 @@ impl Screen {
         self.effects.push(Effect::Ask(self.asked_so_far, request));
     }
 
+    pub(crate) fn draft_lost(&mut self) {
+        self.say(
+            "Vapor couldn't keep your draft.".into(),
+            Some(Since::Pending),
+        );
+    }
+
     fn say(&mut self, words: String, reply: Option<Since>) {
         self.said = Some(Said {
             key: CHOICE,
