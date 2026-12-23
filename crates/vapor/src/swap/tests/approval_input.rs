@@ -591,7 +591,7 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     tracker.set_hold(None);
     pty.sync_permission(
         &mut tracker,
-        Some(ScreenQuestion::Permission("Folder")),
+        Some(ScreenQuestion::Permission("Folder".into())),
         None,
         &mut output,
         &mut last,
@@ -620,7 +620,9 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     assert!(written.text().is_empty());
 }
 
-const UNNAMED: Option<ScreenQuestion> = Some(ScreenQuestion::Permission("Waiting for your answer"));
+const UNNAMED: Option<ScreenQuestion> = Some(ScreenQuestion::Permission(
+    std::borrow::Cow::Borrowed("Waiting for your answer"),
+));
 
 /// `menu` in a pane that has room only for its rows from `from` on.
 fn cut(menu: &str, from: &str) -> String {

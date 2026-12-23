@@ -20,6 +20,7 @@
 //! under the same rules as [`Continuation`].
 
 use crate::approvals::ApprovalNotice;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
@@ -1152,21 +1153,21 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
 }
 
 /// A menu read off the screen. An answer is never an authorization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
-    Permission(&'static str),
+    Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
-    pub(crate) fn kind(self) -> AttentionKind {
+    pub(crate) fn kind(&self) -> AttentionKind {
         match self {
             Self::Answer => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
 
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Answer => "Answer the question in the terminal.",
             Self::Permission(message) => message,
@@ -3318,7 +3319,7 @@ mod tests {
         assert_eq!(attention.unwrap().message, "Review timed out");
         assert!(tracker.poll(start, 2, false).is_none());
         tracker.sync_permission(
-            Some(ScreenQuestion::Permission("Folder question")),
+            Some(ScreenQuestion::Permission("Folder question".into())),
             None,
             true,
         );
@@ -3406,7 +3407,7 @@ mod tests {
         let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
         tracker.set_base(Status::idle());
         tracker.sync_permission(
-            Some(ScreenQuestion::Permission("Folder question")),
+            Some(ScreenQuestion::Permission("Folder question".into())),
             None,
             true,
         );

@@ -1619,26 +1619,20 @@ impl LivePty {
             None
         } else if view.model_change {
             Some(ScreenQuestion::Permission(
-                "This model is unavailable. Review the change in the Codex terminal.",
+                "This model is unavailable. Review the change in the Codex terminal.".into(),
             ))
         } else if let Some(question) = &view.folder_question {
-            Some(ScreenQuestion::Permission(
-                if question.repository.is_some() {
-                    "Asking whether to trust this repository"
-                } else {
-                    "Asking whether to work in this folder"
-                },
-            ))
+            Some(ScreenQuestion::Permission(folder_request(question).into()))
         } else if view.account_copy.is_some() {
             Some(ScreenQuestion::Permission(
-                "Asking whether to copy this conversation from another account",
+                "Asking whether to copy this conversation from another account".into(),
             ))
         } else if view.menu
             // A report that names the wait says more. Claude Code's "dialog open" doesn't.
             && (self.reported.as_ref())
                 .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
         {
-            Some(ScreenQuestion::Permission("Waiting for your answer"))
+            Some(ScreenQuestion::Permission("Waiting for your answer".into()))
         } else {
             None
         }
@@ -1669,15 +1663,15 @@ impl LivePty {
         } else {
             approval
         };
-        tracker.sync_permission(question, approval, drawn);
+        tracker.sync_permission(question.clone(), approval, drawn);
         if self.native_status {
             return Ok(());
         }
         if let Some(question) = question
             && approval.is_none()
         {
-            let notice = TerminalNotice::Question(question.message());
-            if *last != Some(notice) && tracker.hold_kind() == Some(question.kind()) {
+            let notice = TerminalNotice::Question(question.message().to_owned());
+            if last.as_ref() != Some(&notice) && tracker.hold_kind() == Some(question.kind()) {
                 emit_osc_force(host_out, ProgramStatus::Blocked, question.message(), last)?;
                 *last = Some(notice);
             }
@@ -8715,6 +8709,23 @@ fn screen_status(cls: ScreenClassification) -> Option<Status> {
     }
 }
 
+/// What Claude Code says under the folder it asks about. It is as true of the other clients.
+const RUNS_CODE: &str = "Files here can run code without asking.";
+
+/// A launch question as the person reads it away from the terminal: what an answer covers,
+/// where the session works, and what the answer allows.
+fn folder_request(question: &FolderQuestion) -> String {
+    let asks = match (&question.repository, &question.folder) {
+        (Some(root), Some(folder)) => {
+            format!("Trust the repository {root}? This session works in {folder}.")
+        }
+        (Some(root), None) => format!("Trust the repository {root}?"),
+        (None, Some(folder)) => format!("Trust the folder {folder}?"),
+        (None, None) => "Trust this folder?".to_owned(),
+    };
+    format!("{asks} {RUNS_CODE}")
+}
+
 /// What a launch question about a session's folder may name.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SessionFolders {
@@ -10495,10 +10506,10 @@ fn osc_status_for_screen(cls: ScreenClassification) -> Option<ProgramStatus> {
 
 /// The terminal also uses Blocked for limits and handoffs. Only withdraw
 /// permission notices when a menu leaves the screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TerminalNotice {
     Status(ProgramStatus),
-    Question(&'static str),
+    Question(String),
     Approval,
 }
 
@@ -12338,6 +12349,37 @@ mod tests {
             shown.matches("[vapor] The client exited, but its last output did not arrive within 2 ms and may be missing.").count(),
             1,
             "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_launch_question_tells_the_person_what_an_answer_covers() {
+        let ask = |repository: Option<&str>, folder: Option<&str>| {
+            folder_request(&FolderQuestion {
+                provider: vapor_vt::ProviderKind::ClaudeCode,
+                folder: folder.map(str::to_owned),
+                repository: repository.map(str::to_owned),
+                selected: 0,
+                accept: 1,
+                choice_count: 2,
+            })
+        };
+        assert_eq!(
+            ask(Some("/src/app"), Some("/trees/one")),
+            "Trust the repository /src/app? This session works in /trees/one. Files here can run \
+             code without asking."
+        );
+        assert_eq!(
+            ask(Some("/src/app"), None),
+            "Trust the repository /src/app? Files here can run code without asking."
+        );
+        assert_eq!(
+            ask(None, Some("/src/app")),
+            "Trust the folder /src/app? Files here can run code without asking."
+        );
+        assert_eq!(
+            ask(None, None),
+            "Trust this folder? Files here can run code without asking."
         );
     }
 

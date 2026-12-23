@@ -450,27 +450,54 @@ mod unix_e2e {
         path.to_string_lossy().into_owned()
     }
 
-    /// Claude Code's folder question about `folder`, with the pointer on the given choice.
-    fn claude_folder_question(folder: &str, pointer_on_accept: bool) -> String {
+    /// Claude Code's folder question about `folder`.
+    fn claude_folder_question(folder: &str) -> String {
         let frame = samples::CLAUDE_FOLDER_QUESTION.replace(samples::FOLDER, folder);
         assert!(frame.contains(folder));
-        if pointer_on_accept {
-            let moved = frame
-                .replace(" ❯ No, exit", "   No, exit")
-                .replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
-            assert_ne!(moved, frame);
-            moved
-        } else {
-            frame
-        }
+        frame
     }
 
-    /// A mock Claude Code that asks the folder question the way the real client does: the
-    /// pointer starts on "No, exit" and moves only when an arrow key arrives. It records the
-    /// exact keys it was sent, then runs `after`.
-    fn folder_question_script(dir: &Path, folder: &str, after: &str) -> String {
-        let on_no = frame_file(dir, "question-no", &claude_folder_question(folder, false));
-        let on_yes = frame_file(dir, "question-yes", &claude_folder_question(folder, true));
+    /// Claude Code's question about the repository at `root`, asked in the worktree
+    /// `opened_from`, or in a folder below the root.
+    fn claude_repository_question(root: &Path, opened_from: Option<&Path>) -> String {
+        let frame = samples::CLAUDE_REPOSITORY_QUESTION;
+        let frame = match opened_from {
+            Some(tree) => frame.replace(samples::WORKTREE, &tree.to_string_lossy()),
+            None => frame.replace(&format!(" Opened from {}\r\n", samples::WORKTREE), ""),
+        };
+        assert!(!frame.contains(samples::WORKTREE));
+        frame.replace(samples::FOLDER, &root.to_string_lossy())
+    }
+
+    /// A repository in `dir`, as Git's own files tell a client about it: its root, a folder
+    /// below the root, and a worktree beside it.
+    fn repository(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = dir.canonicalize().unwrap();
+        let (root, tree) = (dir.join("project"), dir.join("tree"));
+        let (below, entry) = (root.join("crates"), root.join(".git/worktrees/tree"));
+        for folder in [&below, &entry, &tree] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(entry.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            entry.join("gitdir"),
+            format!("{}\n", tree.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", entry.display())).unwrap();
+        (root, below, tree)
+    }
+
+    /// A mock Claude Code that asks `question` the way the real client does: the pointer
+    /// starts on "No, exit" and moves only when an arrow key arrives. It records the exact
+    /// keys it was sent, then runs `after`.
+    fn folder_question_script(dir: &Path, question: &str, after: &str) -> String {
+        let moved = question
+            .replace(" ❯ No, exit", "   No, exit")
+            .replace("   Yes, I trust", " ❯ Yes, I trust");
+        assert_ne!(moved, question);
+        let on_no = frame_file(dir, "question-no", question);
+        let on_yes = frame_file(dir, "question-yes", &moved);
         format!(
             "#!/bin/sh\n\
              {WATCHDOG}\n\
@@ -5115,19 +5142,40 @@ perl -0777 -MIO::Select -e '
     /// Claude Code opens that question with the pointer on "No, exit", so Enter declined it.
     fn real_pty_answers_the_replacements_folder_question_with_arrow_then_enter() {
         let dir = unique_temp_dir("trust-dialog");
+        let cwd = dir.to_string_lossy().into_owned();
+        answers_the_replacements_question(&dir, &cwd, &claude_folder_question(&cwd));
+    }
+
+    /// Below a repository's root Claude Code asks about the repository and names its root.
+    /// The session worked there before the move, so nobody has to answer again.
+    fn real_pty_a_move_below_the_root_answers_for_the_repository() {
+        let dir = unique_temp_dir("trust-below");
+        let (root, below, _) = repository(&dir);
+        let question = claude_repository_question(&root, None);
+        answers_the_replacements_question(&dir, &below.to_string_lossy(), &question);
+    }
+
+    /// In a worktree the question names the main repository's root, and the worktree too.
+    fn real_pty_a_move_in_a_worktree_answers_for_the_main_repository() {
+        let dir = unique_temp_dir("trust-worktree");
+        let (root, _, tree) = repository(&dir);
+        let question = claude_repository_question(&root, Some(&tree));
+        answers_the_replacements_question(&dir, &tree.to_string_lossy(), &question);
+    }
+
+    fn answers_the_replacements_question(dir: &Path, cwd: &str, question: &str) {
         let cfg_a = dir.join("cfg-a");
         let cfg_b = dir.join("cfg-b");
         let handoff_dir = dir.join("handoffs");
         fs::create_dir_all(&cfg_a).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
-        let cwd = dir.to_string_lossy().into_owned();
 
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(
             &script_a,
             &format!(
                 "#!/bin/sh\ncat '{}'\nsleep 30\n",
-                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU)
+                frame_file(dir, "limit", samples::CLAUDE_LIMIT_MENU)
             ),
         );
 
@@ -5137,9 +5185,9 @@ perl -0777 -MIO::Select -e '
              IFS= read -r line\n\
              printf \"\\033[2J\\033[HKEYS=%s,%s RECEIVED_HANDOFF: %s\\r\\n\" \"$k1\" \"$k2\" \"$line\"\n\
              exit 0",
-            frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+            frame_file(dir, "idle", samples::CLAUDE_IDLE)
         );
-        write_executable_script(&script_b, &folder_question_script(&dir, &cwd, &after));
+        write_executable_script(&script_b, &folder_question_script(dir, question, &after));
 
         let store = LocalPoolStore::in_memory();
         store
@@ -5186,21 +5234,46 @@ perl -0777 -MIO::Select -e '
 
     fn real_pty_answers_the_launch_folder_question_for_its_own_folder() {
         let dir = unique_temp_dir("launch-question");
-        let cfg = dir.join("cfg");
-        fs::create_dir_all(&cfg).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
+        answers_the_launch_question(&dir, &cwd, &claude_folder_question(&cwd));
+    }
 
+    /// The person trusts the repository on another login. That login's own record says so.
+    fn real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login() {
+        let dir = unique_temp_dir("launch-trusted");
+        let (root, _, tree) = repository(&dir);
+        fs::create_dir_all(dir.join("cfg-b")).unwrap();
+        fs::write(
+            dir.join("cfg-b/.claude.json"),
+            serde_json::json!({
+                "projects": {root.to_string_lossy(): {"hasTrustDialogAccepted": true}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let question = claude_repository_question(&root, Some(&tree));
+        answers_the_launch_question(&dir, &tree.to_string_lossy(), &question);
+    }
+
+    fn answers_the_launch_question(dir: &Path, cwd: &str, question: &str) {
         let script = dir.join("mock_claude.sh");
         let after = format!(
             "cat '{}'\nprintf \"\\033[2J\\033[HKEYS=%s,%s\\r\\n\" \"$k1\" \"$k2\"\nexit 0",
-            frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+            frame_file(dir, "idle", samples::CLAUDE_IDLE)
         );
-        write_executable_script(&script, &folder_question_script(&dir, &cwd, &after));
+        write_executable_script(&script, &folder_question_script(dir, question, &after));
 
         let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
-            .unwrap();
+        for (id, label, folder) in [
+            ("claude:a", "Account A", "cfg"),
+            ("claude:b", "Account B", "cfg-b"),
+        ] {
+            let folder = dir.join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            store
+                .upsert_account(make_claude_account(id, label, &folder))
+                .unwrap();
+        }
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-launch-1".to_string());
         config.cols = 200;
@@ -5306,21 +5379,33 @@ perl -0777 -MIO::Select -e '
         assert_eq!(titles, vec!["Claude Code", "Router lint cleanup"]);
     }
 
+    /// The question names a folder the session was not started in.
     fn real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you() {
         let dir = unique_temp_dir("other-folder");
+        let question = claude_folder_question("/srv/somewhere-else");
+        let named = "Trust the folder /srv/somewhere-else?";
+        leaves_the_question_to_the_person(&dir, &dir.to_string_lossy(), &question, named);
+    }
+
+    /// A new session in a repository that no login trusts: its root is for the person.
+    fn real_pty_leaves_a_repository_nobody_trusts_and_reports_it_needs_you() {
+        let dir = unique_temp_dir("untrusted");
+        let (root, below, _) = repository(&dir);
+        let question = claude_repository_question(&root, None);
+        let named = format!("Trust the repository {}?", root.display());
+        leaves_the_question_to_the_person(&dir, &below.to_string_lossy(), &question, &named);
+    }
+
+    fn leaves_the_question_to_the_person(dir: &Path, cwd: &str, question: &str, named: &str) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
 
-        // The question names a folder the session was not started in. The mock keeps it on
-        // screen until Vapor reports that it needs the person, then reports every key
-        // queued by then or sent in the next 0.1 s. A fixed wait here was shorter than a
-        // loaded runner takes to report, so the session ended before the report.
+        // The mock keeps the question on screen until Vapor reports that it needs the
+        // person, then reports every key queued by then or sent in the next 0.1 s. A fixed
+        // wait here was shorter than a loaded runner takes to report, so the session ended
+        // before the report.
         let script = dir.join("mock_claude.sh");
-        let question = frame_file(
-            &dir,
-            "question",
-            &claude_folder_question("/srv/somewhere-else", false),
-        );
+        let question = frame_file(dir, "question", question);
         let fifo = dir.join("needs-you.fifo");
         assert!(
             std::process::Command::new("mkfifo")
@@ -5354,7 +5439,7 @@ perl -0777 -MIO::Select -e '
         store
             .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
             .unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-other-1".to_string());
         config.cols = 200;
         config.pace = fast_pace();
@@ -5387,17 +5472,26 @@ perl -0777 -MIO::Select -e '
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert!(
             captured.contains("DONE keys=[]"),
-            "no key may be sent for another folder:\n{captured}"
+            "no key may be sent for what the session may not answer for:\n{captured}"
         );
         // Left to the person, so the terminal is told the session is blocked.
         assert!(
             captured.contains("\x1b]7501;state=blocked:app=vapor"),
             "captured:\n{captured}"
         );
+        let events = events.lock().unwrap();
         assert_eq!(
-            needs_you_kinds(&events.lock().unwrap()),
+            needs_you_kinds(&events),
             vec![AttentionKind::Permission],
             "the unanswered question is reported once"
+        );
+        // The person reads what the answer would cover.
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                PoolEvent::SessionStatus { attention: Some(why), .. } if why.message.starts_with(named)
+            )),
+            "no report names it: {events:?}"
         );
     }
 
@@ -12456,11 +12550,13 @@ exit 8
         real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
         real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
         real_pty_permission_changes_apply_between_two_requests,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
+        real_pty_leaves_a_repository_nobody_trusts_and_reports_it_needs_you,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
@@ -12579,6 +12675,8 @@ exit 8
         real_pty_a_request_taller_than_its_pane_needs_the_person,
         real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
+        real_pty_a_move_below_the_root_answers_for_the_repository,
+        real_pty_a_move_in_a_worktree_answers_for_the_main_repository,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
         real_pty_rotation_reports_a_codex_refusal_after_enter,
         real_pty_resizes_the_attached_replacement_for_a_full_redraw,
