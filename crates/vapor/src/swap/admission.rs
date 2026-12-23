@@ -1,0 +1,360 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Only an empty, ready client can take over. A failed launch can be
+//! retried once before the original session falls back to its reset timer.
+
+use super::*;
+
+/// Escapes sent to close a recap card before admission waits it out.
+const MAX_RECAP_ESCAPES: u8 = 3;
+/// Time for the client to redraw after an Escape before sending another.
+const RECAP_ESCAPE_GAP: Duration = Duration::from_secs(1);
+/// How long a new client may draw nothing. A computer that is busy with other sessions and
+/// their builds needs that long to start one.
+const SLOWEST_START: Duration = Duration::from_secs(45);
+/// How long after its end the last words of a client can come.
+const LAST_WORDS: Duration = Duration::from_millis(250);
+
+pub(super) enum AdmissionResult {
+    Admitted,
+    /// The person typed in the old client, or switched off moving to another login.
+    Unwanted,
+    /// Nobody sees this terminal, and the answer is the person's.
+    Asks(StartQuestion),
+    Limited(String),
+    TimedOut,
+    Exited,
+}
+
+/// What a client asks before its first prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StartQuestion {
+    /// Codex asks it again for every folder with a new or changed hook.
+    Hooks,
+    Folder,
+    Model,
+    Other,
+}
+
+impl StartQuestion {
+    /// Follows the name of the login that asks.
+    pub(super) fn words(self) -> &'static str {
+        match self {
+            Self::Hooks => "asks whether to trust its hooks",
+            Self::Folder => "asks whether to trust this folder",
+            Self::Model => "asks to change its model",
+            Self::Other => "asks a question at its start",
+        }
+    }
+
+    fn read(rep: &LivePty, view: &ScreenView) -> Option<Self> {
+        if rep
+            .reported
+            .as_ref()
+            .is_some_and(|r| r.asks("startup/hooks"))
+        {
+            Some(Self::Hooks)
+        } else if view.model_change || is_codex_warning(view.classification) {
+            Some(Self::Model)
+        } else {
+            view.person_question().then_some(Self::Other)
+        }
+    }
+}
+
+/// Waits for a replacement client to reach an empty prompt, for `timeout` from its first
+/// words and as long as it is `wanted`, which sees the client at each turn. It is not attached
+/// to the host terminal yet, so nothing but this loop can answer its capability query or the
+/// folder question it asks at launch.
+pub(super) fn wait_for_replacement_admission(
+    rep: &mut LivePty,
+    timeout: Duration,
+    gate: &SessionApproval,
+    mut answerer: FolderAnswerer,
+    mut wanted: impl FnMut(&mut LivePty, &ScreenView) -> bool,
+) -> AdmissionResult {
+    let begun = Instant::now();
+    why(format_args!("a hidden client starts"));
+    let mut looked_up = Duration::ZERO;
+    let (mut drew, mut ended) = (None, None);
+    let mut view = ScreenView::default();
+    let mut last = Instant::now();
+    let admitted_policy = gate.current();
+    let mut starting = true;
+    let mut pending_output = None;
+    let mut switching = settings::Watch::default();
+    let mut resumes = answerer.beside::<vapor_vt::ResumeQuestion>();
+    let mut recap_escapes = 0u8;
+    let mut last_recap_escape: Option<Instant> = None;
+
+    loop {
+        if !wanted(rep, &view) {
+            return AdmissionResult::Unwanted;
+        }
+        let now = Instant::now();
+        if let Some(reader) = &rep.settings
+            && switching
+                .poll(reader, now)
+                .is_some_and(|s| !s.switch_logins)
+        {
+            return AdmissionResult::Unwanted;
+        }
+        // The time spent looking up the login the copy question may be answered for is
+        // not the client's: the deadline moves by it. The lookup ends on its own timeout.
+        if rep.copier.awaits_login() {
+            looked_up += now.saturating_duration_since(last);
+        }
+        last = now;
+        if drew.is_none() && rep.has_text() {
+            drew = Some(now);
+        }
+        if ended.is_none() && !matches!(rep.child.try_wait(), Ok(None)) {
+            ended = Some(now);
+        }
+        let ready_by = drew.map_or(begun + SLOWEST_START, |at| at + timeout) + looked_up;
+        let deadline = ended.map_or(ready_by, |at| ready_by.min(at + LAST_WORDS));
+        if now >= deadline {
+            let recognized = view.folder_question.is_some() || view.account_copy.is_some();
+            return if !recognized && rep.native_activity() == SessionActivity::NeedsYou {
+                AdmissionResult::Asks(StartQuestion::Other)
+            } else {
+                AdmissionResult::TimedOut
+            };
+        }
+        let remaining = deadline.saturating_duration_since(now).min(POLL_INTERVAL);
+
+        match pending_output
+            .take()
+            .map_or_else(|| rep.rx.recv_timeout(remaining), Ok)
+        {
+            Ok(PtyEvent::Output(chunk)) => {
+                rep.absorb(&chunk, true);
+                view = ScreenView::read(rep);
+                why(format_args!(
+                    "out {} {:?} copy {:?}",
+                    chunk.len(),
+                    String::from_utf8_lossy(&chunk),
+                    view.account_copy
+                ));
+                // A later clear must not turn an earlier choice, draft or
+                // working client into an interrupted startup.
+                starting &= matches!(
+                    view.classification,
+                    ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+                        | ScreenClassification::Codex(CodexState::Unknown)
+                        | ScreenClassification::Antigravity(AntigravityState::Unknown)
+                ) && !view.model_change
+                    && rep.native_activity() == SessionActivity::Idle
+                    && rep.delivery_refusal(false, false).is_none();
+            }
+            Ok(PtyEvent::Wake) => {}
+            Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // One read may include work or a question followed by a
+                // clear. On a fresh VT, each non-space cell requires one
+                // change. Overwrites, erases and scrolling cost extra.
+                // Check once at EOF. Native progress also survives idle.
+                let drawn = rep
+                    .screen
+                    .grid()
+                    .iter()
+                    .flatten()
+                    .filter(|&&ch| ch != ' ')
+                    .count();
+                return if starting
+                    && rep.native_progress.is_none()
+                    && rep.native_dialog_progress.is_none()
+                    && rep.screen.frame_complete()
+                    && rep.screen.screen_epoch() == drawn as u64
+                {
+                    AdmissionResult::Exited
+                } else {
+                    AdmissionResult::TimedOut
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        let now = Instant::now();
+        if rep.end_answered_question(now) {
+            view = ScreenView::read(rep);
+        }
+        rep.observe_launch_choice(gate, &view, 0);
+        if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
+            continue;
+        }
+        let permitted = gate.if_current(admitted_policy, || {
+            rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
+            rep.answer_copy(now, view.account_copy.as_ref(), None);
+        });
+        // No person can answer on the hidden terminal. Wait for a redraw
+        // after Enter and consume any newer output before giving up.
+        let cannot_answer_folder = view.folder_question.is_some()
+            && !answerer.engaged()
+            && !answerer.answered()
+            && rep.output_current();
+        if (permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()))
+            || cannot_answer_folder
+            || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
+        {
+            rep.choice_audit.waiting();
+            why(format_args!(
+                "given up: permitted {} left {:?} reads {} absorbed {}",
+                permitted.is_some(),
+                rep.copier.left_to_person(),
+                rep.reads.load(Ordering::Acquire),
+                rep.absorbed_reads
+            ));
+            return if view.folder_question.is_some() {
+                AdmissionResult::Asks(StartQuestion::Folder)
+            } else {
+                AdmissionResult::TimedOut
+            };
+        }
+        // The conversation goes on, however long it is.
+        let question = vapor_vt::read_resume_question(&rep.screen);
+        let quiet = now.duration_since(rep.last_output);
+        if let Some(key) = resumes.observe(now, question.as_ref(), quiet, false, &rep.modes) {
+            let mut unread = false;
+            match rep.send_keys_or_defer(key, || true, || unread = true) {
+                Ok(true) if key == b"\r" => rep.pressed_enter(),
+                Ok(true) => {}
+                _ if unread => resumes.key_deferred_for_output(),
+                _ => resumes.key_withheld(),
+            }
+        }
+        if question.is_some() && resumes.answering(now) {
+            continue;
+        }
+        if let Some(question) = StartQuestion::read(rep, &view) {
+            if rep.output_current() {
+                return AdmissionResult::Asks(question);
+            }
+            continue;
+        }
+        if view.account_copy.is_some() {
+            // Nobody else will answer it: a replacement left to wait cannot take over.
+            if !rep.copier.enabled() {
+                return AdmissionResult::TimedOut;
+            }
+            continue;
+        }
+        if view.folder_question.is_some() {
+            continue;
+        }
+        if let Some(reason) = is_limit_state(view.classification) {
+            return AdmissionResult::Limited(reason.to_string());
+        }
+        // A fresh login can open Codex's yearly recap over the editor. Enter
+        // would pick one of its choices instead of sending the handoff, and no
+        // person watches this hidden terminal. Escape only closes the card.
+        if view.recap_card && rep.output_current() {
+            if recap_escapes < MAX_RECAP_ESCAPES
+                && last_recap_escape.is_none_or(|at| now.duration_since(at) >= RECAP_ESCAPE_GAP)
+            {
+                recap_escapes += 1;
+                last_recap_escape = Some(now);
+                let _ = rep.write_bytes(b"\x1b");
+            }
+            continue;
+        }
+        if view.at_empty_prompt && rep.delivery_refusal(false, false).is_none() {
+            return AdmissionResult::Admitted;
+        }
+    }
+}
+
+impl WalkEvidence<'_> {
+    /// EOF alone must withdraw a switch. A client can also fail after
+    /// we have already staged its refused request. Finish that transfer
+    /// only if EOF was the only new read, a normal error exit is confirmed
+    /// and the same checked conversation ends in a fresh hard refusal.
+    pub(super) fn failed_at_refusal(
+        &self,
+        active: &mut LivePty,
+        reads_at_refusal: u64,
+        staged: Option<&HandoffBundle>,
+    ) -> bool {
+        if !active.eof_seen
+            || active.absorbed_reads != reads_at_refusal
+            || active.reads.load(Ordering::Acquire) != reads_at_refusal.wrapping_add(1)
+            || self.warning
+            || self.failure_id.is_some()
+            || self.checkpoint.is_none()
+            || !matches!(active.provider, ProviderKind::Codex | ProviderKind::Claude)
+            || staged
+                .and_then(|b| b.active_prompt.as_deref())
+                .is_none_or(|p| p.trim().is_empty())
+        {
+            return false;
+        }
+        let Ok(Some(status)) = active.child.try_wait() else {
+            return false;
+        };
+        if status.signal().is_some() || !(1..=125).contains(&status.exit_code()) {
+            return false;
+        }
+        self.source
+            .path
+            .and_then(|path| read_limit_tail(active.provider, path).ok())
+            .is_some_and(|tail| {
+                let Some(records) = tail.for_automation() else {
+                    return false;
+                };
+                let started = unix_ms(active.started_at);
+                if active.provider == ProviderKind::Codex
+                    && vapor_providers::interrupted::codex_exit_matches_notice(records, started)
+                {
+                    return true;
+                }
+                self.reader.parse_failure(records).is_some_and(|failure| {
+                    failure.kind == FailureKind::UsageLimit && failure.at_ms > started
+                })
+            })
+    }
+}
+
+/// How many walks at this limit missed a login that can have room. Lives on the original limit
+/// latch, across redraws and pool changes. A retry always re-enters normal selection and
+/// admission. It cannot send input to a previous replacement or claim a second reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StartupRetry(u32);
+
+impl StartupRetry {
+    #[cfg(test)]
+    pub(super) const NONE: Self = Self(0);
+    /// How soon the first retry follows a client that ended at its start, a pool that did not
+    /// answer, or a conversation that changed.
+    pub(super) const QUICK: Duration = Duration::from_secs(3);
+
+    /// When to try again after a walk that missed a login for another reason than its limit.
+    /// Such a login has its room still, so no change in the pool wakes the session for it. Each
+    /// time it waits twice as long.
+    pub(super) fn after(
+        &mut self,
+        misses: &[(String, SwitchMiss)],
+        pace: Pace,
+    ) -> Option<Duration> {
+        let any = |is: fn(&SwitchMiss) -> bool| misses.iter().any(|(_, miss)| is(miss));
+        if !any(|miss| *miss != SwitchMiss::Limited) {
+            return None;
+        }
+        let before = self.0;
+        self.0 = before.saturating_add(1);
+        if before == 0
+            && any(|miss| {
+                matches!(
+                    miss,
+                    SwitchMiss::StartupFailed | SwitchMiss::NoAnswer | SwitchMiss::Changed
+                )
+            })
+            && !any(|miss| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::Asks(..)))
+        {
+            return Some(Self::QUICK);
+        }
+        let longer = pace
+            .rewalk_floor
+            .saturating_mul(2u32.saturating_pow(before));
+        Some(longer.min(pace.rewalk_unknown.max(pace.rewalk_floor)))
+    }
+}
