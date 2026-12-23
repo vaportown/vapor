@@ -41,7 +41,7 @@ use axum::{
 };
 use serde::Deserialize;
 use vapor_core::messaging::{
-    DeliveryDecision, can_deliver, format_courteous_message, max_inbox_text_chars,
+    DeliveryDecision, SENDERS, can_deliver, format_courteous_message, max_inbox_text_chars,
 };
 use vapor_proto::{
     InboxMessage, InboxSettle, MessageDeliveryMode, ReplySessionMessageRequest,
@@ -71,6 +71,15 @@ pub use vapor_store::landings::Queued;
 
 fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY && !key.chars().any(char::is_control)
+}
+
+/// Who sent a line, the first segment of its key. The list of senders keeps the
+/// rule for what a session does with a line after a limit complete, so a test
+/// that queues a line for a sender missing there fails.
+fn sender(key: &str) -> &str {
+    let sender = key.split('/').next().unwrap_or(key);
+    debug_assert!(SENDERS.contains(&sender), "`{sender}` is not in `SENDERS`");
+    sender
 }
 
 /// Refuse the whole line if it cannot be typed with its prefix.
@@ -226,7 +235,7 @@ impl DaemonState {
             session: record_id,
             wrapper_session: &wrapper,
             text: &text,
-            source: key.split('/').next().unwrap_or(key),
+            source: sender(key),
         };
         let db = self.vapor_store()?;
         if put.source == "ask" {
@@ -333,7 +342,7 @@ impl DaemonState {
             session: &record_id,
             wrapper_session: &wrapper,
             text: &text,
-            source: key.split('/').next().unwrap_or(key),
+            source: sender(key),
         };
         let db = self.vapor_store()?;
         let added = db
@@ -821,7 +830,7 @@ mod tests {
     };
 
     /// A sender other than a landing, whose messages are typed as they were queued.
-    const KEY: &str = "notice/l1/failed/aaa1/1";
+    const KEY: &str = "shepherd/l1/failed/aaa1/1";
 
     /// A daemon with one harness and one session adopted from wrapper `wrapper`.
     async fn adopted(wrapper: &str) -> (DaemonState, String) {
@@ -1049,7 +1058,7 @@ mod tests {
         // The same event again, as after a daemon restart: still one message.
         let again = state.queue_session_message(&record, KEY, "A check failed again.");
         assert_eq!(again.unwrap(), Queued::AlreadyQueued);
-        let second = state.queue_session_message(&record, "notice/l1/merged", "Merged.");
+        let second = state.queue_session_message(&record, "shepherd/l1/merged", "Merged.");
         assert_eq!(second.unwrap(), Queued::Queued);
 
         // Another wrapper session gets nothing.
@@ -1068,7 +1077,7 @@ mod tests {
         assert_eq!(held, (StatusCode::OK, "null".into()));
 
         // The key holds slashes, so the wrapper sends it as one encoded segment.
-        let settle_path = "/v1/sessions/wrapper-1/inbox/notice%2Fl1%2Ffailed%2Faaa1%2F1";
+        let settle_path = "/v1/sessions/wrapper-1/inbox/shepherd%2Fl1%2Ffailed%2Faaa1%2F1";
         for (path, body, status) in [
             (settle_path, r#"{"outcome":""}"#, StatusCode::BAD_REQUEST),
             (
@@ -1077,7 +1086,7 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (
-                "/v1/sessions/wrapper-2/inbox/notice%2Fl1%2Ffailed%2Faaa1%2F1",
+                "/v1/sessions/wrapper-2/inbox/shepherd%2Fl1%2Ffailed%2Faaa1%2F1",
                 r#"{"outcome":"sent"}"#,
                 StatusCode::NOT_FOUND,
             ),
@@ -1101,7 +1110,7 @@ mod tests {
         let message: InboxMessage = serde_json::from_str(&body).unwrap();
         assert_eq!(message.text, "Merged.");
         let left = post(
-            "/v1/sessions/wrapper-1/inbox/notice%2Fl1%2Fmerged",
+            "/v1/sessions/wrapper-1/inbox/shepherd%2Fl1%2Fmerged",
             r#"{"outcome":"left_in_editor"}"#,
         );
         assert_eq!(call(&router, left).await.0, StatusCode::NO_CONTENT);
@@ -1121,10 +1130,10 @@ mod tests {
         assert_eq!(
             seen,
             [
-                (KEY, "notice", "delivered", Some("sent")),
+                (KEY, "shepherd", "delivered", Some("sent")),
                 (
-                    "notice/l1/merged",
-                    "notice",
+                    "shepherd/l1/merged",
+                    "shepherd",
                     "failed",
                     Some("left_in_editor")
                 ),
@@ -1184,13 +1193,13 @@ mod tests {
             MessageDeliveryMode::BtwSideChat,
             MessageDeliveryMode::UrgentInterrupt,
         ] {
-            let key = mode.as_str();
+            let key = format!("shepherd/{}", mode.as_str());
             let meta = InboxMessageMeta {
                 delivery_mode: mode,
                 ..Default::default()
             };
             state
-                .queue_session_message_with_meta(&record, key, "Next.", meta)
+                .queue_session_message_with_meta(&record, &key, "Next.", meta)
                 .unwrap();
             for path in [idle, working] {
                 assert_eq!(
@@ -1211,7 +1220,7 @@ mod tests {
         let aware = format!("{idle}&supports_leave=true");
         let (_, body) = call(&router, get(&aware)).await;
         let first: InboxMessage = serde_json::from_str(&body).unwrap();
-        assert_eq!(first.id, "main_turn");
+        assert_eq!(first.id, "shepherd/main_turn");
         assert!(
             state
                 .settle_session_message("wrapper-1", &first.id, InboxSettle::SENT)
@@ -1222,7 +1231,7 @@ mod tests {
         assert_eq!(call(&router, get(idle)).await.1, "null");
         login.usage.as_mut().unwrap().weekly.as_mut().unwrap().used = BasisPoints(8_000);
         state.upsert_account(login).await.unwrap();
-        for key in ["btw_side_chat", "urgent_interrupt"] {
+        for key in ["shepherd/btw_side_chat", "shepherd/urgent_interrupt"] {
             let (_, body) = call(&router, get(working)).await;
             let next: InboxMessage = serde_json::from_str(&body).unwrap();
             assert_eq!(next.id, key);

@@ -109,7 +109,7 @@ pub fn classify_lines(
 /// usage, pay-as-you-go, billing, overage, buying or a plan upgrade. Broad on purpose: they
 /// are only looked for in the choices of a menu, where a false match costs an automated
 /// key, and a miss could cost money.
-const PAID_USAGE_STEMS: [&str; 12] = [
+const PAID_USAGE_STEMS: [&str; 13] = [
     "credit",
     "upgrade",
     "extra usage",
@@ -117,6 +117,7 @@ const PAID_USAGE_STEMS: [&str; 12] = [
     "pay-as-you-go",
     "pay as you go",
     "billing",
+    "monthly spend limit",
     "overage",
     "purchase",
     "buy ",
@@ -171,6 +172,12 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     if crate::account_copy::read(lines, None).is_some() {
         return false;
     }
+    // Claude's reset timer says "esc to cancel". Only rows below its live
+    // editor can be choices, even if the conversation contains a numbered list.
+    let lines = match claude_screen::composer_with_status(lines) {
+        Some((editor, status)) if editor.limit_notice => status,
+        _ => lines,
+    };
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
         return false;
     };
@@ -490,8 +497,8 @@ pub fn claude_limited_model_lines(lines: &[String]) -> Option<LimitedModel> {
     claude_screen::limited_model(lines)
 }
 
-/// Claude Code's limit menu, when the screen ends in it: where the pointer is and where
-/// the choice to wait here is. A screen between frames shows no menu.
+/// Where to move the pointer to wait for Claude Code's automatic continuation.
+/// A limit dialog can lack this choice. It then yields no keyboard action.
 #[must_use]
 pub fn read_claude_limit_menu(screen: &VtScreen) -> Option<LimitMenu> {
     if !settled(screen) {
@@ -633,12 +640,7 @@ pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> b
                 return false;
             }
             let text = &row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)];
-            [
-                "⚠ Individual quota reached.",
-                "⚠ You've reached your Google AI Pro quota limit.",
-            ]
-            .into_iter()
-            .any(|prefix| {
+            antigravity_screen::limit_openings().any(|prefix| {
                 text.iter()
                     .copied()
                     .map(crate::rows::norm_char)
@@ -783,7 +785,7 @@ mod tests {
     fn a_named_claude_composer_keeps_the_inline_limit_after_a_redraw() {
         let frame = format!(
             "❯ Finish the build\r\n  ⎿  You've hit your Fable limit · resets Dec 21 at\r\n     11pm (America/New_York)\r\n\r\n \
-             Build and verify the last changes in a narrow t… ─\r\n❯ \r\n{RULE}\r\n  ▶▶ auto mode on (shift+tab to cycle)"
+             Build and verify the last changes in a narrow terminal w… ─\r\n❯ \r\n{RULE}\r\n  ▶▶ auto mode on (shift+tab to cycle)"
         );
         let state = |rows: &str| {
             let mut screen = VtScreen::new(14, 60, 0);
@@ -793,7 +795,9 @@ mod tests {
         assert_eq!(state(&frame), ClaudeCodeState::ClientResetWait);
         for other in [
             frame.replace("❯ \r", "❯ draft\r"),
-            frame.replace("… ─", "…"),
+            frame.replace("❯ \r", "> \r"),
+            frame.replace("terminal w…", "t…"),
+            frame.replace("… ─", "… x"),
             frame.replace("You've hit", "A tool printed: You've hit"),
             frame.replace("▶▶ auto mode on", "esc to interrupt"),
             frame.replace("11pm (America/New_York)", "11pm\r\n⏺ Done."),
@@ -1308,6 +1312,60 @@ mod tests {
     }
 
     #[test]
+    fn input_during_a_partial_antigravity_refusal_keeps_the_editor_a_draft() {
+        let previous = "11111111-2222-4333-8444-555555555555-1";
+        let id = "11111111-2222-4333-8444-555555555555-2";
+        for notice in [
+            "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 1h.",
+            "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 1h.",
+            "⚠ You have exhausted your quota on this model.",
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ Your AI credits balance is too low to continue.",
+            "⚠ You’ve reached your Google AI Ultra quota limit.",
+        ] {
+            let (opening, rest) = notice.split_at(notice.char_indices().nth(12).unwrap().0);
+            let mut screen = feed_screen(16, 160, &format!("\x1b[?2026h{opening}"));
+            // The wrapper records the input count here, before the editor echoes the keys.
+            assert!(
+                antigravity_limit_started(&screen, Some(previous)),
+                "{opening}"
+            );
+            assert_eq!(antigravity_limit_id(&screen), None);
+            let draft = format!(
+                "{rest}\r\nError ID: {id}\r\n\r\n{RULE}\r\n> keep this\r\n{RULE}\r\n? for shortcuts"
+            );
+            screen.feed(draft.as_bytes());
+            assert!(
+                antigravity_limit_started(&screen, Some(previous)),
+                "{notice}"
+            );
+            assert_eq!(antigravity_limit_id(&screen), None);
+            screen.feed(b"\x1b[?2026l");
+            assert!(shows_draft(ProviderKind::Antigravity, &screen));
+            assert_eq!(classify_antigravity(&screen), AntigravityState::Unknown);
+            assert_eq!(antigravity_limit_id(&screen), None);
+            assert!(!antigravity_limit_started(&screen, Some(id)));
+
+            screen.feed(b"\x1b[5;2H\x1b[K");
+            assert_eq!(
+                antigravity_limit_id(&screen).as_deref(),
+                Some(id),
+                "{notice}"
+            );
+        }
+        for other in [
+            "  ⚠ Third-party quota",
+            "> ⚠ You have exhausted",
+            "⚠ Your files changed",
+        ] {
+            assert!(!antigravity_limit_started(
+                &feed_screen(16, 160, other),
+                None
+            ));
+        }
+    }
+
+    #[test]
     fn only_a_visible_gemini_footer_can_select_the_other_allowance() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
         let draft = frame.replace(
@@ -1623,18 +1681,25 @@ mod tests {
         assert!(offers_paid_usage_lines(&long));
     }
 
-    /// While Claude waits for its reset, its editor has the keyboard. The row under it says
-    /// "esc to cancel" about the wait, and the rows above it are conversation, such as a past
-    /// request or a list in a reply.
+    /// Claude's "esc to cancel" stops the wait. It cannot select anything in
+    /// an earlier request, a numbered reply, or a previous offer of credits.
     #[test]
     fn words_above_the_editor_of_a_waiting_session_are_no_paid_choices() {
-        const RULE: &str = "────────────────────────────────────────────────────────────";
         for said in [
             &["❯ Upgrade the dependencies and run the tests."][..],
             &[
                 "⏺ Next steps:",
                 "  1. Upgrade the parser",
                 "  2. Fix the billing page",
+            ],
+            &[
+                "❯ Go on.",
+                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
+                "     /usage-credits to finish what you’re working on.",
+            ],
+            &[
+                "  ❯ 1. Wait for limit to reset",
+                "    2. Adjust monthly spend limit: remove limit",
             ],
         ] {
             let rows: Vec<String> = said
@@ -1653,8 +1718,20 @@ mod tests {
                 ])
                 .map(|row| (*row).to_string())
                 .collect();
+            assert_eq!(
+                classify_claude_code_lines(&rows),
+                ClaudeCodeState::ClientResetWait
+            );
             assert!(!offers_paid_usage_lines(&rows), "{said:?}");
         }
+    }
+
+    #[test]
+    fn a_paid_choice_below_a_waiting_editor_still_blocks_input() {
+        let mut screen = feed_screen(18, 80, crate::samples::CLAUDE_LIMIT_WAIT);
+        assert!(!offers_paid_usage(&screen));
+        screen.feed("\r\n  ❯ 1. Adjust monthly spend\r\n       limit: remove limit".as_bytes());
+        assert!(offers_paid_usage(&screen));
     }
 
     #[test]
