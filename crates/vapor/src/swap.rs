@@ -644,6 +644,15 @@ pub struct SessionOutcome {
     pub handoff_receipts: Vec<HandoffReceipt>,
 }
 
+/// What became of a key for a question at a client's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchKey {
+    Sent,
+    /// The client had written something that nobody has read yet.
+    Deferred,
+    Withheld,
+}
+
 enum PtyEvent {
     Output(Vec<u8>),
     /// Wakes the session loop immediately when an off-thread approval verdict arrives.
@@ -1348,12 +1357,13 @@ impl LivePty {
         }
     }
 
-    fn send_launch_key(
-        &mut self,
-        key: &[u8],
-        selection: Option<MenuSelection<'_>>,
-    ) -> io::Result<bool> {
-        let result = self.send_keys_if(key, || selection.is_none_or(MenuSelection::current));
+    fn send_launch_key(&mut self, key: &[u8], selection: Option<MenuSelection<'_>>) -> LaunchKey {
+        let mut unread = false;
+        let current = || selection.is_none_or(MenuSelection::current);
+        let result = self.send_keys_or_defer(key, current, || unread = true);
+        if unread {
+            return LaunchKey::Deferred;
+        }
         if key == b"\r" {
             if matches!(result, Ok(true)) {
                 self.pressed_enter();
@@ -1361,7 +1371,11 @@ impl LivePty {
             self.choice_audit
                 .entered(&result, selection.map_or(0, |seen| seen.generation));
         }
-        result
+        if matches!(result, Ok(true)) {
+            LaunchKey::Sent
+        } else {
+            LaunchKey::Withheld
+        }
     }
 
     /// Both the visible client and a hidden replacement can ask these questions.
@@ -1415,9 +1429,12 @@ impl LivePty {
             now.duration_since(self.last_output),
             selection.is_some_and(|seen| seen.generation != 0 || !seen.current()),
             &self.modes,
-        ) && !matches!(self.send_launch_key(key, selection), Ok(true))
-        {
-            answerer.key_withheld();
+        ) {
+            match self.send_launch_key(key, selection) {
+                LaunchKey::Sent => {}
+                LaunchKey::Deferred => answerer.key_deferred_for_output(),
+                LaunchKey::Withheld => answerer.key_withheld(),
+            }
         }
     }
 
@@ -1457,9 +1474,12 @@ impl LivePty {
             person_typed,
             &self.modes,
         ) && let Some(question) = question
-            && !matches!(self.send_launch_key(key, selection), Ok(true))
         {
-            self.copier.key_withheld(question.stage);
+            match self.send_launch_key(key, selection) {
+                LaunchKey::Sent => {}
+                LaunchKey::Deferred => self.copier.key_deferred_for_output(question.stage),
+                LaunchKey::Withheld => self.copier.key_withheld(question.stage),
+            }
         }
     }
 
@@ -4664,6 +4684,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if finished && active.paid.waits() {
                     active.paid.forget_stop();
                     view = ScreenView::read(&active);
+                    continue;
+                }
+                // Claude Code can draw a refusal before it saves the request. The file ends with an
+                // older answer then, and a move from there would have to start again.
+                if active.provider == ProviderKind::Claude
+                    && transcript_failure_id.is_none()
+                    && was_answered
+                    && misses < 4
+                {
+                    writer_recheck = look_again();
                     continue;
                 }
                 if codex_limit
