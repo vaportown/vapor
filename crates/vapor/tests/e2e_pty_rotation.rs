@@ -14154,6 +14154,182 @@ exit(-e 'known' ? 0 : 57);
         .collect()
     }
 
+    /// What else runs below a client when it reaches its limit.
+    #[derive(Clone, Copy, Debug)]
+    enum Below {
+        Programs(usize),
+        AnotherCodex,
+    }
+
+    /// Vapor finds the conversation of Codex and Antigravity by the record that the client holds
+    /// open, and looks for it in every program below the client. A server, a browser, and a
+    /// build are easily a hundred. The next login gets the request, whatever runs there.
+    fn work_goes_along_with(provider: ProviderKind, below: Below) {
+        const ID: &str = "11111111-2222-4333-8444-000000000001";
+        const OTHER: &str = "11111111-2222-4333-8444-000000000002";
+        const REQUEST: &str = "verify release budgets";
+        let dir = unique_temp_dir("below-a-client");
+        let cwd = dir.to_string_lossy().into_owned();
+        let store = LocalPoolStore::in_memory();
+        let first = if provider == ProviderKind::Codex {
+            dir.join("a")
+        } else {
+            dir.join(".gemini/antigravity-cli")
+        };
+        for (id, provider, profile) in [
+            ("client:a", provider, &first),
+            ("codex:b", ProviderKind::Codex, &dir.join("b")),
+        ] {
+            fs::create_dir_all(profile).unwrap();
+            let mut account = make_claude_account(id, id, profile);
+            account.provider = provider;
+            store.upsert_account(account).unwrap();
+        }
+        let (folder, file, rows, refusal) = if provider == ProviderKind::Codex {
+            let row = |kind: &str, payload: serde_json::Value| serde_json::json!({"timestamp": "NOW", "type": kind, "payload": payload});
+            let rows = vec![
+                row(
+                    "session_meta",
+                    serde_json::json!({"id": ID, "cwd": cwd, "source": "cli", "model_provider": "openai"}),
+                ),
+                row(
+                    "response_item",
+                    serde_json::json!({"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": REQUEST}]}),
+                ),
+                row(
+                    "event_msg",
+                    serde_json::json!({"type": "user_message", "message": REQUEST}),
+                ),
+                row(
+                    "event_msg",
+                    serde_json::json!({"type": "task_complete", "last_agent_message": null,
+                    "error": {"message": "You hit your usage limit.", "codex_error_info": "usage_limit_exceeded"}}),
+                ),
+            ];
+            let folder = first.join("sessions/2026/12/23");
+            let file = format!("rollout-2026-12-23T12-00-00-{ID}.jsonl");
+            (folder, file, rows, samples::CODEX_USAGE_LIMIT)
+        } else {
+            let row = |step: u8, kind: &str, source: &str, text: &str| {
+                serde_json::json!({"step_index": step, "created_at": "NOW", "type": kind,
+                    "source": source, "status": "DONE", "content": text})
+            };
+            let rows = vec![
+                row(1, "USER_INPUT", "USER_EXPLICIT", REQUEST),
+                row(2, "PLANNER_RESPONSE", "MODEL", "Two budgets are left."),
+            ];
+            let folder = first.join(format!("brain/{ID}/.system_generated/logs"));
+            (
+                folder,
+                "transcript.jsonl".into(),
+                rows,
+                samples::ANTIGRAVITY_USAGE_LIMIT,
+            )
+        };
+        fs::create_dir_all(&folder).unwrap();
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(dir.join("rows"), rows).unwrap();
+        let others = match below {
+            Below::Programs(count) => format!(
+                "i=0\nwhile [ $i -lt {count} ]; do sleep 20 & others=\"$others $!\"; i=$((i+1)); done"
+            ),
+            // `codex exec` keeps a record of its own, and its request came later.
+            Below::AnotherCodex => {
+                let later = "2099-01-01T00:00:00.000Z";
+                let other = [
+                    serde_json::json!({"timestamp": later, "type": "session_meta",
+                        "payload": {"id": OTHER, "cwd": cwd, "source": "exec", "model_provider": "openai"}}),
+                    serde_json::json!({"timestamp": later, "type": "event_msg",
+                        "payload": {"type": "user_message", "message": "review the diff"}}),
+                ];
+                let other: String = other.iter().map(|row| format!("{row}\n")).collect();
+                fs::write(dir.join("other"), other).unwrap();
+                let file = folder.join(format!("rollout-2026-12-23T12-00-01-{OTHER}.jsonl"));
+                format!(
+                    "( exec 4>>'{}'; cat other >&4; : > started; exec sleep 20 ) & others=$!\n\
+                     while [ ! -e started ]; do sleep 0.01; done",
+                    file.display()
+                )
+            }
+        };
+        let (a, b) = (dir.join("a.sh"), dir.join("b.sh"));
+        write_executable_script(
+            &a,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\ntrap 'kill $others $watchdog 2>/dev/null' EXIT\n\
+                 trap 'exit 1' HUP TERM INT\necho \"$*\" >> starts\nstty raw -echo min 0 time 80\n{others}\n\
+                 exec 3>>'{}'\nsed \"s/NOW/$({STAMP})/\" rows >&3\ncat '{}'\n\
+                 dd bs=1 count=1 > unexpected 2>/dev/null\n",
+                folder.join(file).display(),
+                frame_file(&dir, "refusal", refusal)
+            ),
+        );
+        write_executable_script(
+            &b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\necho \"$*\" >> starts\nstty raw -echo\ncat '{}'\n\
+                 perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\ncat '{}'\n",
+                frame_file(&dir, "idle", samples::CODEX_IDLE),
+                frame_file(&dir, "working", samples::CODEX_WORKING)
+            ),
+        );
+        let mut config = RunnerConfig::new(provider, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.pin_initial_provider = true;
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "codex:b" { &b } else { &a };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        let starts = fs::read_to_string(dir.join("starts")).unwrap();
+        let notes: String = fs::read_dir(dir.join("handoffs"))
+            .into_iter()
+            .flatten()
+            .filter_map(|file| fs::read_to_string(file.ok()?.path()).ok())
+            .collect();
+        let seen = format!("with {below:?} below it\nstarts: {starts}\nnotes: {notes}\n{screen}");
+        assert_eq!(
+            outcome.active_account_id.0, "codex:b",
+            "it stands still at its limit {seen}"
+        );
+        assert_eq!(starts.lines().count(), 2, "{seen}");
+        assert!(!starts.contains(OTHER), "{seen}");
+        assert!(
+            provider == ProviderKind::Antigravity
+                || starts.trim_end().ends_with(&format!("resume {ID}"))
+                || notes.contains(REQUEST),
+            "the next login doesn't get the request {seen}"
+        );
+    }
+
+    fn real_pty_codex_takes_its_conversation_along_with_a_few_programs_below_it() {
+        work_goes_along_with(ProviderKind::Codex, Below::Programs(5));
+    }
+
+    fn real_pty_codex_takes_its_conversation_along_with_a_hundred_programs_below_it() {
+        work_goes_along_with(ProviderKind::Codex, Below::Programs(100));
+    }
+
+    fn real_pty_codex_takes_its_conversation_along_while_it_runs_another_codex() {
+        work_goes_along_with(ProviderKind::Codex, Below::AnotherCodex);
+    }
+
+    fn real_pty_antigravity_moves_at_its_limit_with_a_few_programs_below_it() {
+        work_goes_along_with(ProviderKind::Antigravity, Below::Programs(5));
+    }
+
+    fn real_pty_antigravity_moves_at_its_limit_with_a_hundred_programs_below_it() {
+        work_goes_along_with(ProviderKind::Antigravity, Below::Programs(100));
+    }
+
     /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
@@ -14179,6 +14355,11 @@ exit(-e 'known' ? 0 : 57);
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_codex_takes_its_conversation_along_with_a_few_programs_below_it,
+        real_pty_codex_takes_its_conversation_along_with_a_hundred_programs_below_it,
+        real_pty_codex_takes_its_conversation_along_while_it_runs_another_codex,
+        real_pty_antigravity_moves_at_its_limit_with_a_few_programs_below_it,
+        real_pty_antigravity_moves_at_its_limit_with_a_hundred_programs_below_it,
         real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit,
         real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit,
         real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit,
