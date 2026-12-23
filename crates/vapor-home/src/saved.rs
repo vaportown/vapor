@@ -5,7 +5,7 @@
 
 use crate::theme::Colors;
 use serde::{Deserialize, Serialize};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -56,7 +56,64 @@ impl Saved {
     /// unsent prompt stays, also when the rest can't be read.
     pub fn read(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
-        let mut all: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        Self::decode(serde_json::from_slice(&bytes).ok()?).map(Self::shared)
+    }
+
+    /// A fresh start never inherits another screen's cursor or its answers.
+    /// Apply this on read too, for files written by earlier versions.
+    fn shared(mut self) -> Self {
+        self.parts.remove("focus");
+        self.parts.remove("queue");
+        if let Some(field) = self
+            .parts
+            .get_mut("prompt")
+            .and_then(|p| p.get_mut("field"))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            field.remove("at");
+        }
+        self
+    }
+
+    /// The replacement runs in the same process. Only this name is accepted.
+    pub fn restart_name() -> String {
+        format!("home-screen.restart-{}.json", std::process::id())
+    }
+
+    pub(crate) fn write_restart(&self, path: &Path) -> io::Result<()> {
+        let path = path.with_file_name(Self::restart_name());
+        if let Some(folder) = path.parent().filter(|f| !f.exists()) {
+            private_file::create_dir(folder, true)?;
+        }
+        Self::replace(&path, &serde_json::to_vec(&(std::process::id(), self))?)
+    }
+
+    pub(crate) fn take_restart(path: &Path, name: &str) -> Option<Self> {
+        if name != Self::restart_name() {
+            return None;
+        }
+        let path = path.with_file_name(name);
+        let mut file = private_file::open_regular(&path).ok()?;
+        if !private_file::owned_private_regular(&file).ok()? {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let read = file.read_to_end(&mut bytes);
+        let modified = file.metadata().and_then(|m| m.modified());
+        drop(file);
+        std::fs::remove_file(path).ok()?;
+        read.ok()?;
+        if modified.ok()?.elapsed().ok()? > Duration::from_secs(60) {
+            return None;
+        }
+        let (pid, all): (u32, _) = serde_json::from_slice(&bytes).ok()?;
+        if pid != std::process::id() {
+            return None;
+        }
+        Self::decode(all)
+    }
+
+    fn decode(mut all: serde_json::Value) -> Option<Self> {
         if !all.is_object() {
             return None;
         }
@@ -76,19 +133,20 @@ impl Saved {
 
     /// Replaces the file in one step, so a crash leaves the old one or the new one.
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        self.store(path, true)
+        self.clone().store(path, true)
     }
 
     /// A screen with only daemon updates can supply the first picture, but never
     /// replace an existing screen. An older edit cannot authorize a start either.
-    pub(crate) fn store(&self, path: &Path, active: bool) -> io::Result<()> {
+    pub(crate) fn store(self, path: &Path, active: bool) -> io::Result<()> {
         if !active && (self.home.is_none() || path.exists()) {
             return Ok(());
         }
         if let Some(folder) = path.parent().filter(|f| !f.exists()) {
             private_file::create_dir(folder, true)?;
         }
-        let bytes = serde_json::to_vec(self)?;
+        let shared = self.shared();
+        let bytes = serde_json::to_vec(&shared)?;
         // The lock must survive a rename. A suspended screen must not keep
         // another one from giving back its terminal on a signal.
         let lock = private_file::open(&path.with_added_extension("lock"), Create::OpenOrCreate)?;
@@ -100,13 +158,17 @@ impl Saved {
             std::thread::sleep(Duration::from_millis(2));
         }
         if let Some(previous) = Self::read(path) {
-            if !active || previous == *self {
+            if !active || previous == shared {
                 return Ok(());
             }
-            if previous.edited > self.edited {
+            if previous.edited > shared.edited {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
         }
+        Self::replace(path, &bytes)
+    }
+
+    fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         let mut new = std::ffi::OsString::from(".");
         new.push(name);
@@ -115,7 +177,7 @@ impl Saved {
         // A file of a program that crashed with the same number.
         let _ = std::fs::remove_file(&new);
         let done = private_file::open(&new, Create::New)
-            .and_then(|mut file| file.write_all(&bytes))
+            .and_then(|mut file| file.write_all(bytes))
             .and_then(|()| std::fs::rename(&new, path));
         if done.is_err() {
             let _ = std::fs::remove_file(&new);
@@ -135,7 +197,7 @@ pub fn keep(path: std::path::PathBuf) -> (Sender<Saved>, std::thread::JoinHandle
             }
             // Nothing depends on it, and there is no place to report it while the screen
             // is up. The next start then draws without it.
-            let _ = saved.write(&path);
+            let _ = saved.store(&path, true);
         }
     });
     (into, thread)
@@ -168,6 +230,52 @@ mod tests {
         let lock = std::fs::metadata(path.with_added_extension("lock")).unwrap();
         assert_ne!(private_file::is_private(&lock), Some(false));
         assert_eq!(left.len(), 2, "only the screen and its lock stay");
+    }
+
+    // [screen.restart] [screen.letters]
+    #[test]
+    fn only_the_same_process_can_take_a_fresh_answer_once() {
+        let dir = folder();
+        let path = dir.path().join("home-screen.json");
+        let name = Saved::restart_name();
+        let file = dir.path().join(&name);
+        let take = || Saved::take_restart(&path, &name);
+        assert!(take().is_none());
+        let mut screen = saved("draft");
+        screen.parts.insert("focus".into(), "queue".into());
+        screen.parts.insert("queue".into(), "answer".into());
+        screen.write_restart(&path).unwrap();
+        assert_ne!(
+            private_file::is_private(&file.metadata().unwrap()),
+            Some(false)
+        );
+        assert!(Saved::take_restart(&path, "another.json").is_none());
+        assert_eq!(take(), Some(screen.clone()));
+        assert!(!file.exists());
+        assert!(take().is_none());
+
+        let other = std::process::id().wrapping_add(1);
+        Saved::replace(&file, &serde_json::to_vec(&(other, &screen)).unwrap()).unwrap();
+        assert!(take().is_none());
+        assert!(!file.exists());
+        Saved::replace(&file, b"{").unwrap();
+        assert!(take().is_none());
+        assert!(!file.exists());
+
+        screen.write_restart(&path).unwrap();
+        let old = std::time::UNIX_EPOCH;
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(take().is_none());
+        assert!(!file.exists());
+
+        // An older copy wrote its focus and answer to the shared file.
+        std::fs::write(&path, serde_json::to_vec(&screen).unwrap()).unwrap();
+        assert_eq!(Saved::read(&path), Some(saved("draft")));
     }
 
     #[test]

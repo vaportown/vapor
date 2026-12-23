@@ -9,7 +9,6 @@ use std::{
     process::{Child, ChildStdout, Command},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use vapor_core::mission_routing::ModelFamily;
 use vapor_os::{
     command_output::Handshake,
     process::{kill_group, wait_readable},
@@ -46,9 +45,7 @@ pub(super) fn qualified(account: &AccountRecord, route: &ModelRoute, cap: u64, n
         && account.readiness == AccountReadiness::Ready
         && antigravity::native_owner(std::iter::once(account)).is_some()
         && route.matches_account(account)
-        && route.family == ModelFamily::Hydrogen
         && route.effort == "low"
-        && route.model == "gemini-4-hydrogen-low"
         && route.summary_efforts().any(|effort| effort == route.effort)
         && !vapor_core::ranking::account_limit(account, now)
         && now

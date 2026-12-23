@@ -88,9 +88,10 @@ pub struct Pace {
     pub rewalk_unknown: Duration,
     /// The longest a session at its limit waits before walking the pool again.
     pub rewalk_ceiling: Duration,
-    /// How long Claude's limit menu must stay on screen before background work the client
-    /// still reports as running stops holding the session at the limit. Background agents
-    /// on the same harness usually stop at the same limit.
+    /// How long a refusal must stay on the screen before Vapor takes it for the limit while
+    /// the client says that it works. A turn that began after the refusal says so before it is
+    /// painted, and a busy machine can need seconds for that. Background work says the same for
+    /// as long as it runs, and never paints over the refusal.
     pub limit_background_grace: Duration,
 }
 
@@ -114,7 +115,7 @@ impl Default for Pace {
             rewalk_floor: Duration::from_secs(60),
             rewalk_unknown: Duration::from_secs(30 * 60),
             rewalk_ceiling: Duration::from_secs(6 * 3600),
-            limit_background_grace: Duration::from_secs(60),
+            limit_background_grace: Duration::from_secs(5),
         }
     }
 }

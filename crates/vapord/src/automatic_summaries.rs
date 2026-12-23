@@ -143,7 +143,10 @@ impl Change {
                     model: model.unwrap_or(default.model),
                     effort: effort.unwrap_or(default.effort),
                 };
-                if !Fallback::valid(fallbacks.as_deref().unwrap_or_default(), &source, &choice) {
+                let destinations = fallbacks.as_deref().unwrap_or_default();
+                if !destinations.iter().all(|f| Fallback::SUPPORTED.contains(f))
+                    || !Fallback::valid(destinations, &source, &choice)
+                {
                     return Err(StatusCode::BAD_REQUEST);
                 }
                 // A default preference can wait for a sign-in. Adding or
@@ -945,6 +948,7 @@ fn explicit_fallback_updates_require_the_current_host_default_preference_and_ord
         ("effort", json!("medium")),
         ("host_id", json!("other")),
         ("fallbacks", json!(["opencode", "agy"])),
+        ("fallbacks", json!(["codex", "helium"])),
         ("fallbacks", json!(["codex", "codex"])),
         ("fallbacks", json!(["openrouter"])),
         ("fallbacks", json!(["astra"])),
