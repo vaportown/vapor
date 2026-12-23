@@ -43,8 +43,8 @@ impl Place {
         self.1.upsert_account(login).await.unwrap();
     }
 
-    /// Adds a Claude login whose week is used up until then.
-    async fn used_up(&self, id: &str, until: Secs) {
+    /// Adds a Claude login that used this much of the week that ends then.
+    async fn week(&self, id: &str, used: BasisPoints, until: Secs) {
         self.login(id, ProviderKind::Claude, AccountReadiness::Ready)
             .await;
         let now = DaemonState::now_secs();
@@ -53,7 +53,7 @@ impl Place {
         login.usage = Some(UsageSnapshot {
             observed_at_secs: now,
             weekly: Some(QuotaWindow {
-                used: BasisPoints::FULL,
+                used,
                 resets_at_secs: Some(until),
                 window_secs: 604_800,
             }),
@@ -148,8 +148,8 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
     let place = Place::new();
     let now = DaemonState::now_secs();
     let (soon, late) = (now + 3_600, now + 90_000);
-    place.used_up("claude:a", late).await;
-    place.used_up("claude:b", soon).await;
+    place.week("claude:a", BasisPoints::FULL, late).await;
+    place.week("claude:b", BasisPoints::FULL, soon).await;
     place.answers(&[
         ("claude:a", "opus", "claude-opus-5-6"),
         ("claude:b", "opus", "claude-opus-5-6"),
@@ -166,6 +166,24 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
         .await;
     assert_eq!(place.board(), ["Claude: Opus claude-opus-5-6 Ready"]);
     assert_eq!(launch(&place.1, Family::Opus).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_last_tenth_is_no_room_while_a_mission_is_active() {
+    let place = Place::new();
+    let reset = DaemonState::now_secs() + 90_000;
+    place.week("claude:a", BasisPoints(9_200), reset).await;
+    place.answers(&[("claude:a", "opus", "claude-opus-5-6")]);
+    let mut shelf = Shelf::read(&place.1);
+    let room = |shelf: &Shelf| shelf.model(Family::Opus).unwrap().room;
+    assert_eq!(room(&shelf), Room::Ready, "no mission is active");
+
+    shelf.reserve = Some(Vec::new());
+    let until = Some(reset - RESERVE_ENDS_SECS);
+    assert_eq!(room(&shelf), Room::UsedUp { until });
+    // The manager can go on with the other login.
+    shelf.reserve = Some(vec![AccountId("codex:b".into())]);
+    assert_eq!(room(&shelf), Room::Ready);
 }
 
 #[tokio::test]

@@ -312,6 +312,11 @@ fn a_refusal_can_replace_work_before_the_approval_reread() {
         pty.provider = provider;
         let router = InputRouter::new(Arc::clone(&pty.writer));
         let mut turns = LimitTurns::default();
+        let mut approver = Approver::new(
+            crate::approvals::ApprovalMode::Off,
+            SessionId("s".into()),
+            Pace::default(),
+        );
         let start = Instant::now();
         pty.draw(menu.as_bytes());
         let mut view = ScreenView::read(&pty);
@@ -332,7 +337,7 @@ fn a_refusal_can_replace_work_before_the_approval_reread() {
             if !queued {
                 pty.reads.fetch_add(1, Ordering::Release);
             }
-            turns.absorb_output(&mut pty, text.as_bytes(), false);
+            turns.absorb_output(&mut pty, text.as_bytes(), false, &mut approver);
             view = ScreenView::read(&pty);
             let frame = pty.approval_frame(&view, now);
             turns.finish_approval(frame, &view, &router, &pty, now);

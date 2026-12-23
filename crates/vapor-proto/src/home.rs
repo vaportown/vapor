@@ -568,6 +568,9 @@ pub struct Usage {
     pub outlook: Outlook,
     /// Grouped by client, the soonest reset first. That is the order Vapor uses them in.
     pub logins: Vec<Login>,
+    /// At a limit, a session waits for a login of its own client and never moves to another.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub same_client: bool,
 }
 
 // ---- The whole screen ----
@@ -662,6 +665,7 @@ impl Home {
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
+                same_client: false,
             },
             models: Vec::new(),
             choices: Choices {
@@ -852,6 +856,10 @@ pub enum HomeRequest {
     /// Opens the sign-in that adds a login for this client.
     AddLogin {
         client: Client,
+    },
+    /// Whether a session stays with its own client at a limit.
+    SameClient {
+        on: bool,
     },
     /// Searches closed sessions. The screen already holds the open ones.
     FindClosed {

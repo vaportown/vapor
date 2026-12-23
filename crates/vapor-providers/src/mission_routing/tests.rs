@@ -506,7 +506,8 @@ printf 'gemini-9-carbon-high\tGemini Carbon\ngemini-9-neon-low\tNeon\ngemini-9-n
         taste: vec![Neon, Opus],
         ..Default::default()
     };
-    save_preferences(&env.0, &updated).unwrap();
+    let original = load_preferences(&env.0).unwrap();
+    assert!(save_reviewed_preferences(&env.0, &original, &updated).unwrap());
     assert_eq!(routes(WorkClass::Taste)[0].family, Neon);
     fs::write(preference_path(&env.0), b"{ bad preferences").unwrap();
     assert!(

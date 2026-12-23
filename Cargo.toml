@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/vapor-proto",
     "crates/vapor-events",
-    "crates/vapor-triggers",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
@@ -36,7 +35,6 @@ repository = "https://github.com/vaportown/vapor"
 [workspace.dependencies]
 vapor-proto = { version = "0.7.84", path = "crates/vapor-proto" }
 vapor-events = { version = "0.7.84", path = "crates/vapor-events" }
-vapor-triggers = { version = "0.7.84", path = "crates/vapor-triggers" }
 vapor-notify = { version = "0.7.84", path = "crates/vapor-notify" }
 vapor-core = { version = "0.7.84", path = "crates/vapor-core" }
 vapor-library = { version = "0.7.84", path = "crates/vapor-library" }

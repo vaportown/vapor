@@ -369,24 +369,6 @@ impl SqliteConn {
         vapor_os::sqlite_files_current(&self.0, &[c"main", c"view_witness"]).map_err(text)
     }
 
-    /// An upload choice is local to this database file, even if its witness
-    /// is copied with lookup tables. Never store the path or file numbers.
-    pub(crate) fn upload_instance(&self) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let path = self.0.path()?;
-        if path.is_empty() {
-            return Some(String::new());
-        }
-        let metadata = std::fs::metadata(path).ok()?;
-        let identity = vapor_os::private_file::file_identity(&metadata);
-        let born = metadata.created().ok();
-        if identity.is_none() && born.is_none() {
-            return None;
-        }
-        let bytes = serde_json::to_vec(&(path, identity, born)).ok()?;
-        Some(crate::hex_encode(&Sha256::digest(bytes)))
-    }
-
     pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>, String> {
         self.0.unchecked_transaction().map_err(text)
     }
@@ -400,33 +382,6 @@ impl SqliteConn {
         self.0
             .blob_open(rusqlite::MAIN_DB, table, column, rowid, true)
             .map_err(text)
-    }
-
-    /// Opens an existing file for inspection without creating it or running a migration.
-    pub(crate) fn open_read_only(path: &Path, immutable: bool) -> Result<Self, String> {
-        use std::fmt::Write;
-        sqlite_init();
-        let mut uri = String::from("file:");
-        for &byte in path.as_os_str().as_encoded_bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
-                uri.push(char::from(byte));
-            } else {
-                write!(&mut uri, "%{byte:02X}").expect("writing to a string");
-            }
-        }
-        uri.push_str(if immutable {
-            "?mode=ro&immutable=1"
-        } else {
-            "?mode=ro&readonly_shm=1"
-        });
-        Connection::open_with_flags(
-            &uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )
-        .map(Self)
-        .map_err(text)
     }
 
     /// Observation writers must never queue behind a lock held by the workload.

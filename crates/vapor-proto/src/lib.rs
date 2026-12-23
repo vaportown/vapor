@@ -1318,27 +1318,6 @@ pub struct RenewSignInResponse {
     pub reason: Option<String>,
 }
 
-/// Stdin JSON payload sent by `vapord` to a capability plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum PluginActionRequest {
-    ClaimReset {
-        idempotency_key: String,
-        account: AccountRecord,
-        claim_url: Option<String>,
-    },
-}
-
-/// Stdout JSON payload returned by a capability plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginActionResponse {
-    pub status: ClaimResetStatus,
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub claim_url: Option<String>,
-}
-
 /// Public summary of a discovered plugin returned by `GET /v1/plugins`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginInfo {

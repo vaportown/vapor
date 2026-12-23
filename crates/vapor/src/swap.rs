@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vapor_core::approval::{OversightLevel, oversight_for_model};
 use vapor_core::contracts::{
     OscStatus, PoolTransport, RotationEffect, RotationInput, RotationPhase, SpawnSpec,
 };
@@ -949,8 +950,7 @@ pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId, Option<&str>) +
 type ActiveSpawnCallback =
     Arc<dyn Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync>;
 
-/// A Claude conversation the first launch resumes instead of typing a prompt, last written
-/// under `account`.
+/// A conversation to resume on the first launch, last written under `account`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeConversation {
     pub id: String,
@@ -1014,7 +1014,7 @@ pub struct RunnerConfig {
     pub spare_capacity: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
-    /// Resume this conversation at the first launch (Claude only).
+    /// Resume this conversation at the first launch.
     pub resume: Option<ResumeConversation>,
     /// The model the session was started with, and the home folder that lists what
     /// each login offers. Each launch names it for the login it got.
@@ -1350,6 +1350,8 @@ impl CopyWatch {
 /// The parts of a client's launch the PTY keeps reading after it starts.
 #[derive(Debug, Clone)]
 struct Launch {
+    /// The model this child received, even if the login's catalog changes later.
+    model: Option<String>,
     explicit_id: Option<String>,
     named: Option<String>,
     started_at: SystemTime,
@@ -1455,6 +1457,7 @@ impl LivePty {
             pair.master,
             child,
             Launch {
+                model: model_argument(&spec.argv).map(str::to_owned),
                 explicit_id,
                 named,
                 started_at,
@@ -1485,6 +1488,7 @@ impl LivePty {
             master,
             child,
             Launch {
+                model: carry.model.clone(),
                 explicit_id: carry.explicit_id.clone(),
                 named: carry.native_id.clone(),
                 started_at,
@@ -1508,6 +1512,7 @@ impl LivePty {
             cwd: self.cwd.clone(),
             home: self.cwd_program.1.clone(),
             started_at_ms: unix_ms(self.started_at),
+            model: self.launch.model.clone(),
             explicit_id: self.launch.explicit_id.clone(),
             native_id: self.native_id.clone(),
             collect: self.launch.collect,
@@ -1537,6 +1542,7 @@ impl LivePty {
             started_at,
             collect,
             index_metadata,
+            ..
         } = launch.clone();
         let mut reader = master
             .try_clone_reader()
@@ -2966,95 +2972,68 @@ fn unquote_toml_str(value: &str) -> &str {
     }
 }
 
-/// Resolves auto-approval oversight from the effective model and provider flags that will
-/// actually be passed to the active client (matching `build_spawn_spec` precedence).
-fn resolve_session_oversight(
-    configured_provider: ProviderKind,
-    active_provider: ProviderKind,
-    routed_model: Option<&str>,
-    config_model: Option<&str>,
-    config_tier: ModelTier,
-    extra_args: &[String],
-) -> vapor_core::approval::OversightLevel {
-    if let Some(model) = routed_model {
-        return vapor_core::approval::oversight_for_model(Some(model));
+/// A login's default can change without the wrapper knowing which model it runs.
+fn model_oversight(model: Option<&str>) -> OversightLevel {
+    match model {
+        Some(id) if !id.trim().is_empty() => oversight_for_model(Some(id)),
+        _ => OversightLevel::Elevated,
     }
-    if active_provider != configured_provider {
-        return if config_tier == ModelTier::Hydrogen {
-            vapor_core::approval::OversightLevel::Elevated
-        } else {
-            vapor_core::approval::OversightLevel::Fast
-        };
-    }
-    let Ok(last_arg_model) = model_argument(extra_args) else {
-        return vapor_core::approval::OversightLevel::Elevated;
-    };
-    // `extra_args` appear after `--model <config_model>` on the spawned command line, so
-    // an explicit model in `extra_args` overrides `config_model`.
-    let active_model = last_arg_model.or(config_model);
-    if active_model.is_none() && config_tier == ModelTier::Hydrogen {
-        return vapor_core::approval::OversightLevel::Elevated;
-    }
-    vapor_core::approval::oversight_for_model(active_model)
 }
 
-/// An unknown local model provider must keep the elevated oversight floor.
-/// Share argument precedence with the model dimension in Health.
-fn model_argument(extra_args: &[String]) -> Result<Option<&str>, ()> {
-    let mut last_arg_model: Option<&str> = None;
-    let mut i = 0;
-    while let Some(arg) = extra_args.get(i) {
-        if arg == "--" {
-            break;
+/// Read the final command line. The last model option wins, but a local provider
+/// can use the name of a hosted model, so its name cannot establish the review level.
+fn model_argument(argv: &[String]) -> Option<&str> {
+    let mut options = argv
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--");
+    let mut model = None;
+    while let Some(arg) = options.next() {
+        if matches!(arg, "--oss" | "--local-provider") || arg.starts_with("--local-provider=") {
+            return None;
         }
-        if arg == "--oss" || arg == "--local-provider" || arg.starts_with("--local-provider=") {
-            return Err(());
-        }
-        if matches!(arg.as_str(), "--model" | "-m") {
-            if let Some(val) = extra_args.get(i + 1) {
-                last_arg_model = Some(val.as_str());
-                i += 2;
-                continue;
-            }
-        } else if let Some(val) = arg
+        if matches!(arg, "--model" | "-m") {
+            model = Some(options.next()?);
+        } else if let Some(value) = arg
             .strip_prefix("--model=")
             .or_else(|| arg.strip_prefix("-m="))
+            .or_else(|| arg.strip_prefix("-m"))
         {
-            last_arg_model = Some(val);
-        } else if matches!(arg.as_str(), "-c" | "--config") {
-            if let Some(kv) = extra_args.get(i + 1) {
-                if let Some((k, v)) = kv.split_once('=') {
-                    let key = k.trim();
-                    let val = unquote_toml_str(v);
-                    if key == "model_provider" {
-                        let provider = val.to_ascii_lowercase();
-                        if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
-                            return Err(());
-                        }
-                    } else if key == "model" && !val.is_empty() {
-                        last_arg_model = Some(val);
-                    }
+            model = Some(value);
+        } else if matches!(
+            arg,
+            "--prompt-interactive" | "-i" | "--append-system-prompt" | "--system-prompt"
+        ) {
+            options.next()?;
+        } else {
+            let setting = match arg {
+                "-c" | "--config" => options.next()?,
+                _ => match arg
+                    .strip_prefix("--config=")
+                    .or_else(|| arg.strip_prefix("-c="))
+                    .or_else(|| arg.strip_prefix("-c"))
+                {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            let (key, value) = setting.split_once('=')?;
+            let value = unquote_toml_str(value);
+            match unquote_toml_str(key) {
+                "model" => model = Some(value),
+                "model_provider"
+                    if !matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "openai" | "anthropic" | "google"
+                    ) =>
+                {
+                    return None;
                 }
-                i += 2;
-                continue;
-            }
-        } else if let Some(kv) = arg.strip_prefix("--config=")
-            && let Some((k, v)) = kv.split_once('=')
-        {
-            let key = k.trim();
-            let val = unquote_toml_str(v);
-            if key == "model_provider" {
-                let provider = val.to_ascii_lowercase();
-                if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
-                    return Err(());
-                }
-            } else if key == "model" && !val.is_empty() {
-                last_arg_model = Some(val);
+                _ => {}
             }
         }
-        i += 1;
     }
-    Ok(last_arg_model)
+    model
 }
 
 struct InboxAtExit<'a> {
@@ -3465,6 +3444,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
+    fn session_oversight(&self, active: &LivePty) -> OversightLevel {
+        let model = active.launch.model.as_deref();
+        self.health.model(model);
+        model_oversight(model)
+    }
+
     fn guard_approver(&self, approver: Approver) -> ApproverAtExit {
         ApproverAtExit {
             approver,
@@ -3608,7 +3593,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     fn lease_and_spawn(&self) -> Result<(vapor_proto::Lease, LivePty), String> {
-        let mut initial_req = AcquireLeaseRequest {
+        let initial_req = AcquireLeaseRequest {
             session_id: self.config.session_id.clone(),
             host_id: self.config.host_id.clone(),
             provider: self.config.provider,
@@ -3625,28 +3610,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ttl_secs: self.config.lease_ttl_secs,
         };
 
-        if let Some(item) = &self.restore {
-            initial_req.allow_cross_provider = false;
-            initial_req.exclude_accounts = self
-                .transport
-                .list_accounts()?
-                .into_iter()
-                .map(|a| a.id)
-                .filter(|id| id != &item.account)
-                .collect();
-        } else if let Some(resume) = &self.config.resume
-            && self.config.provider != ProviderKind::Claude
-        {
-            // Only Claude can copy a conversation to another harness.
-            initial_req.allow_cross_provider = false;
-            initial_req.exclude_accounts = self
-                .transport
-                .list_accounts()?
-                .into_iter()
-                .map(|a| a.id)
-                .filter(|id| id != &resume.account)
-                .collect();
-        }
         let initial_lease = self.acquire(initial_req, None)?.ok_or_else(|| {
             let mut accounts = self.transport.list_accounts().unwrap_or_default();
             let signed_out = self.signed_out_claude.borrow();
@@ -3868,31 +3831,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut view = ScreenView::default();
         let mut context = ConversationContext::new(&self.config);
         // Requests for permission: judged off this thread, answered here.
-        let session_oversight =
-            |active_provider: ProviderKind| -> vapor_core::approval::OversightLevel {
-                let routed = self
-                    .mission_route
-                    .borrow()
-                    .as_ref()
-                    .map(|r| r.model.clone());
-                self.health.model(routed.as_deref().or_else(|| {
-                    if active_provider != self.config.provider {
-                        return None;
-                    }
-                    model_argument(&self.config.extra_args)
-                        .ok()?
-                        .or(self.config.model.as_deref())
-                }));
-                resolve_session_oversight(
-                    self.config.provider,
-                    active_provider,
-                    routed.as_deref(),
-                    self.config.model.as_deref(),
-                    self.config.tier,
-                    &self.config.extra_args,
-                )
-            };
-        let mut oversight = session_oversight(active.provider);
+        let mut oversight = self.session_oversight(&active);
         let judge_deadline = self
             .config
             .approvals
@@ -4003,6 +3942,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut active,
                         &chunk,
                         self.config.answer_status_query,
+                        &mut approver,
                     );
                     context.titles.feed(&chunk);
 
@@ -4906,7 +4846,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(record) = approver.client_switched(now_secs()) {
                         approver.emit(record);
                     }
-                    oversight = session_oversight(active.provider);
+                    oversight = self.session_oversight(&active);
                     approver.set_oversight(oversight);
                     let updated_judges = self.config.approvals.judges.effective_for(oversight);
                     approver.set_judge_deadline(updated_judges.review_deadline());
@@ -5422,7 +5362,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &context.facts,
                     &active.modes,
                 ) {
-                    let written = active.send_keys_if(key, || selection.current());
+                    let written = active.send_keys_if(key, || {
+                        selection.current() && approver.person_key_current(Instant::now)
+                    });
                     approver.person_key_written(written);
                 }
                 if let Some((approval_id, prompt)) =
@@ -7156,21 +7098,85 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         )
     }
 
+    // Only Claude can copy a conversation to another login. Rex recovery
+    // always requires the login named in the checkpoint.
+    fn initial_account(&self) -> Option<&AccountId> {
+        if let Some(item) = &self.restore {
+            return Some(&item.account);
+        }
+        self.config
+            .resume
+            .as_ref()
+            .filter(|_| self.config.provider != ProviderKind::Claude)
+            .map(|resume| &resume.account)
+    }
+
     fn acquire(
         &self,
         mut req: AcquireLeaseRequest,
         replacement: Option<&mut availability::Snapshot>,
     ) -> Result<Option<vapor_proto::Lease>, String> {
+        // The pool keeps the requested tier across clients. A switch can also
+        // bring us back to the client that will run the picked model.
+        let picked = self
+            .config
+            .started
+            .as_ref()
+            .filter(|_| self.config.mission_class.is_none());
+        if let Some((_, started)) = picked {
+            use vapor_proto::home::Family;
+            req.tier = match started.family {
+                Family::Fable | Family::Astra | Family::Carbon => ModelTier::Frontier,
+                Family::Opus | Family::Sol | Family::Neon => ModelTier::Standard,
+                Family::Sonnet | Family::Terra | Family::Helium => ModelTier::Hydrogen,
+                // OpenCode runs outside the pool.
+                Family::Kimi | Family::DeepSeek | Family::Mistral | Family::Local => {
+                    return Ok(None);
+                }
+            };
+            req.allow_model_fallback = false;
+        }
         let initial = replacement.is_none();
+        let required = if initial {
+            self.initial_account()
+        } else {
+            None
+        };
         let mut launch = availability::Snapshot::default();
         let before = replacement.unwrap_or(&mut launch);
         let mut checked: Vec<AccountId> = Vec::new();
         loop {
             self.sample_for_lease(&req, initial, before)?;
+            if let Some(id) = required {
+                req.allow_cross_provider = false;
+                for account in &before.accounts {
+                    if &account.id != id && !req.exclude_accounts.contains(&account.id) {
+                        req.exclude_accounts.push(account.id.clone());
+                    }
+                }
+            }
             let prior_route = self.mission_route.borrow().clone();
             let Some(lease) = self.acquire_once(req.clone(), &before.accounts)? else {
                 return Ok(None);
             };
+            // A new login can win between listing accounts and taking the lease.
+            // Exclude it and try again, unless the pool ignored an exclusion.
+            if required.is_some_and(|id| id != &lease.account_id) {
+                self.transport.release_lease(lease.token)?;
+                self.mission_route.replace(prior_route);
+                if req.exclude_accounts.contains(&lease.account_id) {
+                    return Ok(None);
+                }
+                req.exclude_accounts.push(lease.account_id);
+                continue;
+            }
+            // An older daemon can return a smaller lease. Do not stage a
+            // handoff or start the picked model against the wrong count.
+            if picked.is_some() && lease.provider == self.config.provider && lease.tier != req.tier
+            {
+                self.transport.release_lease(lease.token)?;
+                return Ok(None);
+            }
             if lease.provider != ProviderKind::Claude {
                 return Ok(Some(lease));
             }
@@ -7318,13 +7324,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The session's model binds its own client: a login of it that doesn't offer the
         // model can't take the session. Another client's login still can, at a limit.
         if let Some((home, started)) = &self.config.started {
+            let lists = vapor_providers::model_cache::Lists::read(home);
             req.exclude_accounts.extend(
                 accounts
                     .iter()
                     .filter(|a| {
                         a.provider == self.config.provider
-                            && vapor_providers::model_cache::offer(home, &a.id, started.family)
-                                .is_none()
+                            && lists.offer(&a.id, started.family).is_none()
                     })
                     .map(|a| a.id.clone()),
             );
@@ -7922,19 +7928,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         } else {
             ReviewRoute::Terminal
         };
+        // The daemon's hook sees the task record, which can omit the picked
+        // model or name a previous client. Keep stricter reviews in this wrapper.
         if review_route == ReviewRoute::Native
-            && !std::env::current_exe().is_ok_and(|vapor_exe| {
-                matches!(
-                    vapor_providers::approval_hook::apply(
-                        account.provider,
-                        &mut spec,
-                        &vapor_exe,
-                        home.as_deref().map(Path::new),
-                    ),
-                    vapor_providers::approval_hook::Applied::Added
-                        | vapor_providers::approval_hook::Applied::Merged
-                )
-            })
+            && (model_oversight(model_argument(&spec.argv)) == OversightLevel::Elevated
+                || !std::env::current_exe().is_ok_and(|vapor_exe| {
+                    matches!(
+                        vapor_providers::approval_hook::apply(
+                            account.provider,
+                            &mut spec,
+                            &vapor_exe,
+                            home.as_deref().map(Path::new),
+                        ),
+                        vapor_providers::approval_hook::Applied::Added
+                            | vapor_providers::approval_hook::Applied::Merged
+                    )
+                }))
         {
             review_route = ReviewRoute::Terminal;
         }
@@ -11721,6 +11730,7 @@ mod tests {
             cwd: "/tmp/example".into(),
             cwd_program: ("claude".into(), None),
             launch: Launch {
+                model: None,
                 explicit_id: None,
                 named: None,
                 started_at: SystemTime::now(),
@@ -12587,6 +12597,74 @@ mod tests {
                             .is_some()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_replaced_and_restored_in_one_read_needs_another_answer() {
+        use crate::approvals::{ApprovalMode, answers::Answers};
+        use vapor_notify::menu::Answer;
+        use vapor_vt::samples::{CLAUDE_COMMAND_APPROVAL as MENU, CLAUDE_WORKING};
+
+        for (chunk, replaced) in [
+            (format!("{CLAUDE_WORKING}{MENU}"), true),
+            (format!("{}{MENU}", different_menu(MENU)), true),
+            (
+                format!("\x1b[?2026h{CLAUDE_WORKING}\x1b[?2026l{MENU}"),
+                true,
+            ),
+            ("\x1b[5;2Htest\x1b[5;2Hecho".to_owned(), true),
+            // The terminal never displayed this work frame.
+            (
+                format!("\x1b[?2026h{CLAUDE_WORKING}{MENU}\x1b[?2026l"),
+                false,
+            ),
+        ] {
+            let (mut pty, _reader, written, pace) = idle_handoff_client();
+            let answers = Answers::default();
+            let reports = answers.subscribe();
+            let mut approver = Approver::new(ApprovalMode::Off, SessionId("s".into()), pace)
+                .with_answers(answers.clone());
+            let start = Instant::now();
+            pty.draw(MENU.as_bytes());
+            let pass = |pty: &mut LivePty, approver: &mut Approver, ms| {
+                let at = start + Duration::from_millis(ms);
+                terminal_step(approver, pty, at);
+                let view = ScreenView::read(pty);
+                let frame = pty.approval_frame(&view, at);
+                if let Some(key) =
+                    approver.person_key(at, frame, true, &SessionFacts::default(), &pty.modes)
+                {
+                    let sent = pty.send_keys_if(key, || {
+                        assert!(pty.writer.try_lock().is_err());
+                        approver.person_key_current(|| at)
+                    });
+                    approver.person_key_written(sent);
+                }
+            };
+            pass(&mut pty, &mut approver, 0);
+            pass(&mut pty, &mut approver, 50);
+            let first = reports.borrow().menu.as_ref().unwrap().id;
+            answers.give(Answer {
+                id: first,
+                allow: true,
+            });
+            pty.reads.fetch_add(1, Ordering::Release);
+            LimitTurns::default().absorb_output(&mut pty, chunk.as_bytes(), false, &mut approver);
+            pass(&mut pty, &mut approver, 60);
+            pass(&mut pty, &mut approver, 110);
+            let report = reports.borrow();
+            assert_eq!(
+                report.took.map(|t| (t.id, t.pressed)),
+                Some((first, !replaced))
+            );
+            if replaced {
+                assert_eq!(written.text(), "");
+                assert!(report.menu.as_ref().unwrap().id > first);
+            } else {
+                assert_eq!(written.text(), "\r");
+                assert!(report.menu.is_none());
             }
         }
     }
@@ -14450,6 +14528,97 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     }
 
     #[test]
+    fn the_picked_model_decides_whether_cargo_test_needs_a_judge_on_each_launch() {
+        use vapor_core::approval::{FloorFacts, fast_allow_for_oversight};
+        use vapor_proto::{ApprovalActionKind::Command, dispatch::Started, home::Family};
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = dir.path().join("client");
+        write_script(&client, "#!/bin/sh\nexit 0\n");
+        let codex = codex_account("codex:a", "A", dir.path(), false);
+        let claude = claude_account("claude:b", dir.path(), AccountReadiness::Ready);
+        for (family, fast) in [(Family::Terra, false), (Family::Astra, true)] {
+            let mut config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_string_lossy());
+            config.primer = false;
+            config.started = Some((
+                dir.path().to_owned(),
+                Started {
+                    family,
+                    effort: None,
+                },
+            ));
+            config.initial_prompt = Some("--model=astra".into());
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            for (login, first, allowed) in [
+                (&codex, true, fast),
+                (&claude, false, false),
+                (&codex, false, fast),
+            ] {
+                let mut spec = runner.build_spawn_spec(login, first).unwrap();
+                spec.program = client.to_string_lossy().into_owned();
+                let mut active = LivePty::spawn(
+                    &spec,
+                    login.clone(),
+                    login.provider,
+                    runner.size.get(),
+                    ClientIdentity::default(),
+                    None,
+                    false,
+                )
+                .unwrap();
+                active.child.wait().unwrap();
+                let facts = FloorFacts {
+                    cwd: &spec.cwd,
+                    ..Default::default()
+                };
+                let decision = fast_allow_for_oversight(
+                    Command,
+                    "cargo test",
+                    &facts,
+                    runner.session_oversight(&active),
+                );
+                assert_eq!(
+                    decision.is_some(),
+                    allowed,
+                    "{family:?} {:?} {first}",
+                    login.provider
+                );
+                assert_eq!(active.client_carry().model, active.launch.model);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hook_without_the_picked_model_cannot_weaken_terminal_checks() {
+        use vapor_proto::{dispatch::Started, home::Family};
+        let dir = tempfile::tempdir().unwrap();
+        let claude = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+        for (family, expected) in [
+            (Some(Family::Opus), ReviewRoute::Native),
+            (Some(Family::Sonnet), ReviewRoute::Terminal),
+            (None, ReviewRoute::Terminal),
+        ] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/fixture");
+            config.approvals.mode = crate::approvals::ApprovalMode::Auto;
+            config.native_auto_review = true;
+            config.started = family.map(|family| {
+                (
+                    dir.path().to_owned(),
+                    Started {
+                        family,
+                        effort: None,
+                    },
+                )
+            });
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            for first in [true, false] {
+                let (_, route) = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
+                assert_eq!(route, expected);
+            }
+        }
+    }
+
+    #[test]
     fn every_launch_names_the_model_the_session_was_started_with() {
         use vapor_proto::{dispatch::Started, home::Family};
         let dir = tempfile::tempdir().unwrap();
@@ -14690,6 +14859,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             config.approvals.mode = crate::approvals::ApprovalMode::Auto;
             config.native_auto_review = true;
             config.primer = false;
+            config
+                .extra_args
+                .push(if account.provider == ProviderKind::Claude {
+                    "--model=opus".into()
+                } else {
+                    "--model=gemini-4-neon".into()
+                });
             let control = SessionApproval::watched("wrapper", Arc::default());
             control.set_enabled(true);
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
@@ -15322,40 +15498,44 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(runner.transport.snapshot().unwrap().leases.len(), 1);
     }
 
+    // A pool that returns the same login and tier regardless of the request.
+    struct StickyTransport {
+        account: AccountRecord,
+        tier: ModelTier,
+        requests: Mutex<Vec<AcquireLeaseRequest>>,
+        released: Mutex<Vec<LeaseToken>>,
+    }
+    impl PoolTransport for StickyTransport {
+        fn acquire_lease(
+            &self,
+            req: AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            self.requests.lock().unwrap().push(req.clone());
+            Ok(Some(vapor_proto::Lease {
+                token: LeaseToken(7),
+                session_id: req.session_id,
+                host_id: req.host_id,
+                account_id: self.account.id.clone(),
+                provider: self.account.provider,
+                tier: self.tier,
+                acquired_at_secs: 1,
+                expires_at_secs: 60,
+            }))
+        }
+        fn renew_lease(&self, _token: LeaseToken, _ttl_secs: u64) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+            self.released.lock().unwrap().push(token);
+            Ok(())
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            Ok(vec![self.account.clone()])
+        }
+    }
+
     #[test]
     fn claude_launch_guard_terminates_if_transport_ignores_exclusions() {
-        struct StickyTransport {
-            account: AccountRecord,
-            released: Mutex<Vec<LeaseToken>>,
-        }
-        impl PoolTransport for StickyTransport {
-            fn acquire_lease(
-                &self,
-                req: AcquireLeaseRequest,
-            ) -> Result<Option<vapor_proto::Lease>, String> {
-                Ok(Some(vapor_proto::Lease {
-                    token: LeaseToken(7),
-                    session_id: req.session_id,
-                    host_id: req.host_id,
-                    account_id: self.account.id.clone(),
-                    provider: ProviderKind::Claude,
-                    tier: req.tier,
-                    acquired_at_secs: 1,
-                    expires_at_secs: 60,
-                }))
-            }
-            fn renew_lease(&self, _token: LeaseToken, _ttl_secs: u64) -> Result<bool, String> {
-                Ok(true)
-            }
-            fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
-                self.released.lock().unwrap().push(token);
-                Ok(())
-            }
-            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
-                Ok(vec![self.account.clone()])
-            }
-        }
-
         let mut account =
             codex_account("claude:stuck", "stuck", Path::new("/fixture/claude"), false);
         account.provider = ProviderKind::Claude;
@@ -15373,6 +15553,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         };
         let transport = StickyTransport {
             account,
+            tier: config.tier,
+            requests: Mutex::default(),
             released: Mutex::new(Vec::new()),
         };
         let runner =
@@ -15603,6 +15785,237 @@ exit 1
             matches!(events.as_slice(), [PoolEvent::SessionStarted { .. }]),
             "{events:?}"
         );
+    }
+
+    fn picked_codex(home: &Path, family: vapor_proto::home::Family) -> RunnerConfig {
+        let mut config = RunnerConfig::new(ProviderKind::Codex, home.to_string_lossy());
+        config.pin_initial_provider = true;
+        config.primer = false;
+        config.started = Some((
+            home.to_owned(),
+            vapor_proto::dispatch::Started {
+                family,
+                effort: None,
+            },
+        ));
+        config
+    }
+
+    #[test]
+    fn a_pinned_codex_launch_skips_the_first_login_when_only_the_second_offers_terra() {
+        use vapor_proto::home::Family;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(".cache/vapor");
+        fs::create_dir_all(&cache).unwrap();
+        let store = LocalPoolStore::in_memory();
+        let mut lists = serde_json::json!({});
+        for (id, family, release) in [
+            ("codex:a", Family::Sol, "gpt-6.2-sol"),
+            ("codex:b", Family::Terra, "gpt-6.1-terra"),
+        ] {
+            store
+                .upsert_account(codex_account(id, id, home.path(), false))
+                .unwrap();
+            lists[id] = serde_json::json!({
+                "folder": "", "program": "", "asked": 1, "read": 1,
+                "offers": [{"login": id, "family": family, "release": release, "efforts": []}]
+            });
+        }
+        fs::write(cache.join("models.json"), lists.to_string()).unwrap();
+        let client = home.path().join("client");
+        write_script(&client, "#!/bin/sh\nexit 0\n");
+        let config = picked_codex(home.path(), Family::Terra);
+        let runner =
+            PtySessionRunner::new(config, store).with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            });
+        let (lease, mut active) = runner.lease_and_spawn().unwrap();
+        active.child.wait().unwrap();
+        runner.transport.release_lease(lease.token).unwrap();
+        assert_eq!(lease.account_id.0, "codex:b");
+        assert_eq!(active.launch.model.as_deref(), Some("gpt-6.1-terra"));
+        assert!(runner.transport.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn the_picked_model_gets_its_own_tier_even_after_a_switch() {
+        use vapor_proto::home::Family;
+        let home = tempfile::tempdir().unwrap();
+        for (family, tier) in [
+            (Family::Astra, ModelTier::Frontier),
+            (Family::Sol, ModelTier::Standard),
+            (Family::Terra, ModelTier::Hydrogen),
+        ] {
+            let store = LocalPoolStore::in_memory();
+            let codex = codex_account("codex:a", "A", home.path(), false);
+            let claude = claude_account("claude:b", home.path(), AccountReadiness::Ready);
+            store.upsert_account(codex.clone()).unwrap();
+            store.upsert_account(claude.clone()).unwrap();
+            let config = picked_codex(home.path(), family);
+            let mut req = AcquireLeaseRequest {
+                session_id: config.session_id.clone(),
+                host_id: config.host_id.clone(),
+                provider: config.provider,
+                tier: config.tier,
+                exclude_accounts: vec![],
+                allow_model_fallback: true,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 60,
+            };
+            let runner =
+                PtySessionRunner::new(config, store).with_claude_auth_check(|_| Some(true));
+            let first = runner.acquire(req.clone(), None).unwrap().unwrap();
+            assert_eq!(first.tier, tier);
+            let login = runner.find_account(&codex.id).unwrap();
+            assert_eq!(
+                login.active_frontier_sessions,
+                u32::from(tier == ModelTier::Frontier)
+            );
+            runner.transport.release_lease(first.token).unwrap();
+
+            req.allow_cross_provider = true;
+            req.exclude_accounts.push(codex.id.clone());
+            let mut before = availability::Snapshot::default();
+            let away = runner
+                .acquire(req.clone(), Some(&mut before))
+                .unwrap()
+                .unwrap();
+            assert_eq!(away.account_id, claude.id);
+            runner.transport.release_lease(away.token).unwrap();
+            req.provider = ProviderKind::Claude;
+            req.exclude_accounts = vec![claude.id];
+            let back = runner.acquire(req, Some(&mut before)).unwrap().unwrap();
+            assert_eq!(back.account_id, codex.id);
+            assert_eq!(back.tier, tier);
+            runner.transport.release_lease(back.token).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_smaller_lease_is_returned_before_astra_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let config = picked_codex(home.path(), vapor_proto::home::Family::Astra);
+        let transport = StickyTransport {
+            account: codex_account("codex:a", "A", home.path(), false),
+            tier: ModelTier::Standard,
+            requests: Mutex::default(),
+            released: Mutex::default(),
+        };
+        let runner = PtySessionRunner::new(config, transport)
+            .with_spawn_customizer(|_, _| panic!("Astra cannot use a Standard lease"));
+        assert!(runner.lease_and_spawn().is_err());
+        let requests = runner.transport.requests.lock().unwrap();
+        assert_eq!(requests[0].tier, ModelTier::Frontier);
+        assert!(!requests[0].allow_model_fallback);
+        assert_eq!(*runner.transport.released.lock().unwrap(), [LeaseToken(7)]);
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn a_resume_retries_the_original_login_after_a_new_login_wins_the_lease() {
+        struct LateLogin {
+            store: LocalPoolStore,
+            arriving: Mutex<Option<AccountRecord>>,
+        }
+        impl PoolTransport for LateLogin {
+            fn acquire_lease(
+                &self,
+                req: AcquireLeaseRequest,
+            ) -> Result<Option<vapor_proto::Lease>, String> {
+                let arriving = self.arriving.lock().unwrap().take();
+                if let Some(account) = &arriving {
+                    self.store.upsert_account(account.clone())?;
+                } else {
+                    assert!(self.store.snapshot()?.leases.is_empty());
+                    assert!(req.exclude_accounts.contains(&AccountId("codex:a".into())));
+                }
+                let lease = self.store.acquire_lease(req)?;
+                if let Some(account) = arriving {
+                    assert_eq!(lease.as_ref().unwrap().account_id, account.id);
+                }
+                Ok(lease)
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                self.store.list_accounts()
+            }
+            fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+                self.store.release_lease(token)
+            }
+            fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+                self.store.renew_lease(token, ttl_secs)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let id = "0198f0aa-1111-7222-8333-444455556666";
+        // Both logins have a copy. A file lookup alone would accept the wrong one.
+        let login = |name: &str| {
+            let profile = dir.path().join(name);
+            let day = profile.join("sessions/2026/12/22");
+            fs::create_dir_all(&day).unwrap();
+            let header = serde_json::json!({
+                "type": "session_meta", "payload": {"id": id, "cwd": cwd, "model_provider": "openai"}
+            });
+            fs::write(
+                day.join(format!("rollout-2026-12-22T00-00-00-{id}.jsonl")),
+                header.to_string(),
+            )
+            .unwrap();
+            codex_account(&format!("codex:{name}"), name, &profile, false)
+        };
+        let store = LocalPoolStore::in_memory();
+        let original = login("b");
+        let mut config = RunnerConfig::new(ProviderKind::Codex, cwd);
+        config.primer = false;
+        config.resume = Some(ResumeConversation {
+            id: id.into(),
+            account: original.id.clone(),
+        });
+        store.upsert_account(original).unwrap();
+        let transport = LateLogin {
+            store,
+            arriving: Mutex::new(Some(login("a"))),
+        };
+        let client = dir.path().join("client");
+        write_script(&client, "#!/bin/sh\nexit 0\n");
+        let runner = PtySessionRunner::new(config, transport).with_spawn_customizer(
+            move |account, mut spec| {
+                assert_eq!(account.id.0, "codex:b");
+                assert!(spec.argv.windows(2).any(|w| w == ["resume", id]));
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            },
+        );
+        let (lease, mut active) = runner.lease_and_spawn().unwrap();
+        active.child.wait().unwrap();
+        runner.transport.release_lease(lease.token).unwrap();
+        assert!(runner.transport.store.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn a_resume_stops_if_the_pool_ignores_the_excluded_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Antigravity, dir.path().to_string_lossy());
+        config.resume = Some(ResumeConversation {
+            id: "0198f0aa-1111-7222-8333-444455556666".into(),
+            account: AccountId("agy:b".into()),
+        });
+        let mut account = codex_account("agy:a", "A", dir.path(), false);
+        account.provider = ProviderKind::Antigravity;
+        let transport = StickyTransport {
+            account,
+            tier: config.tier,
+            requests: Mutex::default(),
+            released: Mutex::default(),
+        };
+        let runner = PtySessionRunner::new(config, transport)
+            .with_spawn_customizer(|_, _| panic!("wrong login"));
+        let err = runner.lease_and_spawn().err().unwrap();
+        assert!(err.contains("No eligible harness"), "{err}");
+        assert_eq!(*runner.transport.released.lock().unwrap(), [LeaseToken(7)]);
     }
 
     #[test]
@@ -17238,81 +17651,44 @@ esac
     }
 
     #[test]
-    fn resolve_session_oversight_respects_extra_args_precedence_and_local_providers() {
+    fn oversight_follows_the_last_model_option_and_fails_closed() {
         use vapor_core::approval::OversightLevel::{Elevated, Fast};
-
-        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-
-        // extra_args override config.model, and the LAST --model/-m wins.
+        let level = |args: &[&str]| {
+            let argv = args.iter().map(ToString::to_string).collect::<Vec<_>>();
+            model_oversight(model_argument(&argv))
+        };
+        assert_eq!(level(&["--model", "opus", "-m", "sonnet"]), Elevated);
         assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Claude,
-                ProviderKind::Claude,
-                None,
-                Some("opus"),
-                ModelTier::Standard,
-                &args(&["--model", "opus", "-m", "sonnet"]),
-            ),
-            Elevated
-        );
-        // Flags after `--` are prompt text, not model flags.
-        assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Claude,
-                ProviderKind::Claude,
-                None,
-                Some("opus"),
-                ModelTier::Standard,
-                &args(&["--", "--model", "sonnet", "--oss"]),
-            ),
+            level(&["--model=opus", "--", "--model", "sonnet", "--oss"]),
             Fast
         );
-        // Codex `-c model=...` and `-c model_provider=...` are respected.
+        assert_eq!(level(&["-m=sonnet"]), Elevated);
         assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Codex,
-                ProviderKind::Codex,
-                None,
-                Some("gpt-6.2-sol"),
-                ModelTier::Standard,
-                &args(&["-c", r#"model="gpt-6.1-terra""#]),
-            ),
+            level(&["--model=terra", "--prompt-interactive", "--model=astra"]),
             Elevated
         );
+        assert_eq!(level(&["-mgpt-6.2-sol"]), Fast);
         assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Codex,
-                ProviderKind::Codex,
-                None,
-                Some("gpt-6.2-sol"),
-                ModelTier::Standard,
-                &args(&["-c", "model_provider=ollama"]),
-            ),
+            level(&["-m", "sol", "-c", r#"model="gpt-6.1-terra""#]),
             Elevated
         );
-        // `-m=sonnet` form is handled.
+        assert_eq!(level(&["-m", "terra", "--config=model='sol'"]), Fast);
+        assert_eq!(level(&["-m", "sol", "-cmodel=terra"]), Elevated);
         assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Claude,
-                ProviderKind::Claude,
-                None,
-                Some("opus"),
-                ModelTier::Standard,
-                &args(&["-m=sonnet"]),
-            ),
+            level(&["-m", "sol", "-c", "model_provider=ollama"]),
             Elevated
         );
-        // Foreign provider swap does not apply original provider's extra_args.
-        assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Claude,
-                ProviderKind::Antigravity,
-                None,
-                Some("sonnet"),
-                ModelTier::Standard,
-                &args(&["--model", "sonnet"]),
-            ),
-            Fast
-        );
+        assert_eq!(level(&["--oss", "-m", "sol"]), Elevated);
+        assert_eq!(level(&["--model=gemini-4-neon-high"]), Fast);
+        assert_eq!(level(&["--model=gemini-helium-high"]), Elevated);
+        for tail in [
+            "--model=",
+            "--model",
+            "--config=model=''",
+            "--model=unknown",
+        ] {
+            assert_eq!(level(&["--model=opus", tail]), Elevated, "{tail}");
+        }
+        assert_eq!(level(&[]), Elevated);
     }
 }
