@@ -10,8 +10,18 @@ case "$*" in
     *'model_provider="openai"'*'forced_login_method="chatgpt"'*'chatgpt_base_url="https://chatgpt.com/backend-api/"'*'--disable shell_tool'*'--disable hooks'*'app-server --listen stdio://') ;;
     *) exit 82 ;;
 esac
-test "$HOME" != "$CODEX_HOME"
-test "$HOME" = "$TMPDIR"
+test . -ef "$TMPDIR"
+test "$TMPDIR" != "$CODEX_HOME"
+test "${HOME-}" != "$CODEX_HOME"
+test "$DO_NOT_TRACK" = 1
+test -z "${VAPOR_TEST_CODEX_SUMMARY+x}"
+if test "$mode" = keyring; then
+    test "$HOME" = "${CODEX_HOME%/*}/home"
+    test "$CFFIXED_USER_HOME" = "${CODEX_HOME%/*}/fixed"
+elif test -f "$CODEX_HOME/auth.json"; then
+    test "$HOME" = "$TMPDIR"
+    test "$CFFIXED_USER_HOME" = "$TMPDIR"
+fi
 receive() {
     IFS= read -r packet || exit 0
     case "$packet" in *'"method":"'"$1"'"'*) ;; *) exit 83 ;; esac

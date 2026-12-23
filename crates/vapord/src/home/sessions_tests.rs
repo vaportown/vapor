@@ -654,6 +654,50 @@ fn withdrawn_text_is_gone_at_the_next_read() {
 
 // ---- Closed sessions ----
 
+// [sessions.reopen]
+#[test]
+fn closed_shortens_old_headlines_and_shows_an_interruption_only_once() {
+    let book = Book::new();
+    let mut old = task("old");
+    let summary = || matching(&book.state, "", false).0.remove(0).summary;
+    for (state, headline, expected) in [
+        (TaskState::Exited, "Exited with status 0", ""),
+        (
+            TaskState::Failed,
+            "Exited with status 130",
+            "Ended with an error",
+        ),
+        (
+            TaskState::Failed,
+            "Exited with status unknown",
+            "Exited with status unknown",
+        ),
+        (
+            TaskState::Failed,
+            "Interrupted: resume with `vapor sessions resume old`",
+            "Cut off",
+        ),
+    ] {
+        old.state = state;
+        old.headline = headline.into();
+        put(&book.state, &old);
+        assert_eq!(summary(), expected);
+    }
+    old.rex_block = Some("block".into());
+    old.facets
+        .insert(vapor_proto::LOST_FACET.into(), json!({"working": true}));
+    for headline in [old.headline.clone(), "Cut off".into()] {
+        old.headline = headline;
+        put(&book.state, &old);
+        let (rows, _) = matching(&book.state, "", false);
+        assert!(rows[0].cut_off);
+        assert!(rows[0].summary.is_empty());
+    }
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Find the race", None);
+    assert_eq!(summary(), "Turn 1 ended.");
+}
+
 #[test]
 fn the_chapters_of_a_closed_session_can_be_read() {
     let book = Book::new();
@@ -667,6 +711,20 @@ fn the_chapters_of_a_closed_session_can_be_read() {
     let chapters = chapters_of(&book.state, &[task("new"), worker]);
     let of: Vec<_> = chapters.iter().map(|c| (&*c.session, &*c.title)).collect();
     assert_eq!(of, [("worker", "Find the race")]);
+}
+
+#[test]
+fn search_can_read_an_old_conversation_without_offering_to_reopen_it() {
+    let book = Book::new();
+    let mut old = task("pager");
+    old.state = TaskState::Exited;
+    old.prompt.clear();
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Rebuild index", None);
+
+    assert_eq!(search(&book.state, "rebuild").0[0].id, old.id);
+    assert!(matching(&book.state, "", false).0.is_empty());
+    assert_eq!(open_at(&book.state, None, old.updated_at_secs).4, 0);
 }
 
 #[test]
@@ -736,10 +794,14 @@ fn the_snapshot_counts_a_week_of_closed_sessions_without_their_contents() {
         ("old", WEEK),
         ("last", WEEK - 1),
         ("worker", 1),
+        ("empty", 1),
     ] {
         let mut row = task(id);
         row.state = TaskState::Exited;
         row.updated_at_secs = now - age;
+        if id == "empty" {
+            row.prompt = " \n".into();
+        }
         if id == "worker" {
             row.facets.insert(
                 missions::FACET.into(),

@@ -331,6 +331,9 @@ pub struct Session {
     /// Rex ended during work or a request, and nobody has visited or resumed work since.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cut_off: bool,
+    /// An older wrapper left no settings for this closed session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uses_current_settings: bool,
     pub place: Place,
     pub started: Secs,
     pub updated: Secs,
@@ -1197,6 +1200,7 @@ mod tests {
             login: None,
             launch: None,
             cut_off: false,
+            uses_current_settings: false,
             branch: None,
         }
     }

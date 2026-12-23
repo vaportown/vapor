@@ -1012,6 +1012,8 @@ pub struct RunnerConfig {
     pub cwd: String,
     pub model: Option<String>,
     pub extra_args: Vec<String>,
+    /// The prefix of extra_args supplied by Vapor when reopening a task.
+    saved_args: usize,
     pub initial_prompt: Option<String>,
     /// Resume this conversation at the first launch.
     pub resume: Option<ResumeConversation>,
@@ -1055,6 +1057,16 @@ pub struct RunnerConfig {
 }
 
 impl RunnerConfig {
+    pub(crate) fn use_saved_args(&mut self, mut saved: Vec<String>) {
+        if self.resume.is_some() {
+            let typed = running::choice_args(self.provider, &self.extra_args);
+            running::omit_set_choices(self.provider, &mut saved, &typed);
+            self.saved_args = saved.len();
+            saved.extend(typed);
+        }
+        self.extra_args = saved;
+    }
+
     fn defaults_to_auto_review(&self) -> bool {
         self.native_auto_review && self.approvals.mode == crate::approvals::ApprovalMode::Auto
     }
@@ -1081,6 +1093,7 @@ impl RunnerConfig {
             cwd: cwd.into(),
             model: None,
             extra_args: Vec::new(),
+            saved_args: 0,
             initial_prompt: None,
             resume: None,
             started: None,
@@ -5107,7 +5120,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         session_id: self.config.session_id.clone(),
                         account_id: active.account.id.clone(),
                         provider: active.provider,
-                        reason: reason.to_string(),
+                        reason: if active.provider == ProviderKind::Antigravity
+                            && active
+                                .screen
+                                .antigravity_limit()
+                                .is_some_and(|limit| limit.third_party_only())
+                        {
+                            "Antigravity third-party usage limit reached".into()
+                        } else {
+                            reason.to_string()
+                        },
                         resolved_by_reset: false,
                     });
                     let pool = Arc::clone(&self.transport);
@@ -6693,7 +6715,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let _ = emit_osc_force(
             &mut host_out,
             final_status,
-            &format!("Exited with status {exit_code}"),
+            vapor_proto::dispatch::exit_message(exit_code),
             &mut last_osc_status,
         );
 
@@ -8137,17 +8159,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             extra.extend([command.into(), resume.id.clone()]);
         }
-        // A restore carries options that Vapor saved, so the record is newer than they are.
-        let person_wins = include_initial_prompt && self.restore.is_none();
+        // A restore or task reopen carries saved arguments. Only a fresh command
+        // can override a choice made later inside the conversation.
+        let typed = if include_initial_prompt && self.restore.is_none() && !foreign {
+            &self.config.extra_args[self.config.saved_args..]
+        } else {
+            &[]
+        };
         let lists = self.lists();
         if let Some(kept) = self.kept.borrow_mut().get_mut(&account.provider) {
             kept.fit(account.provider, &account.id, &lists);
         }
         let kept = self.kept.borrow().get(&account.provider).cloned();
-        let kept = kept.map(|kept| match person_wins && !foreign {
-            true => kept.unless_set_by(account.provider, &self.config.extra_args),
-            false => kept,
-        });
+        let kept = kept.map(|kept| kept.unless_set_by(account.provider, typed));
         if !foreign && let Some(started) = &self.picked() {
             // The meters and offers can change after the lease.
             if model_cache::room(account, started.family, now_secs()) != Room::Ready {
@@ -8159,7 +8183,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let offer = lists
                 .offer(&account.id, started.family)
                 .ok_or("This harness doesn't offer the session's model.")?;
-            extra.splice(0..0, offer.args(started.effort));
+            let mut defaults = offer.args(started.effort);
+            running::omit_set_choices(account.provider, &mut defaults, &extra);
+            extra.splice(0..0, defaults);
             if kept.is_none()
                 && let Some(first) = running::Kept::first_fallback(started, account, &lists)
             {
@@ -11898,6 +11924,10 @@ mod tests {
             true,
         );
         assert_eq!(outcome.exit_code, 7);
+        assert!(shown.contains(&encode_osc_7501(
+            ProgramStatus::Error,
+            "Ended with an error"
+        )));
         assert!(shown.contains("last line"), "{shown}");
         assert!(!shown.contains("may be missing"), "{shown}");
         assert_eq!(titles, ["Last topic"]);
@@ -15739,6 +15769,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             .unwrap();
         let config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         let (printed, told) = run_printing_claude(&dir, store, config);
+        assert!(printed.contains(&encode_osc_7501(ProgramStatus::Done, "")));
         let id = told.expect("the wrapper knows the conversation it started");
         assert!(vapor_providers::claude::is_conversation_id(&id));
         assert!(
@@ -15941,6 +15972,67 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     .any(|pair| pair == ["--effort", level.name()]),
                 "{args:?}"
             );
+        }
+    }
+
+    // [sessions.options]
+    #[test]
+    fn a_reopen_fills_missing_choices_once_and_honors_a_typed_model() {
+        use vapor_proto::{
+            dispatch::Started,
+            home::{Effort, Family},
+        };
+        use vapor_providers::rex_recovery::Options;
+        let dir = tempfile::tempdir().unwrap();
+        let login = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let path = vapor_providers::claude::conversation_path(dir.path(), "/work", id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "{\"type\":\"user\"}\n").unwrap();
+        let saved = Options {
+            model: Some("claude-opus-5-2".into()),
+            effort: Some("high".into()),
+            permissions: "off".into(),
+            ..Default::default()
+        };
+        for (typed, recorded, expected) in [
+            (false, false, "claude-opus-5-2"),
+            (false, true, "claude-opus-5-6"),
+            (true, true, "opus"),
+        ] {
+            let mut config = RunnerConfig::new(login.provider, "/work");
+            config.started = Some((
+                dir.path().into(),
+                Started {
+                    family: Family::Opus,
+                    effort: Some(Effort::Max),
+                },
+            ));
+            config.resume = Some(ResumeConversation {
+                id: id.into(),
+                account: login.id.clone(),
+            });
+            if typed {
+                config.extra_args = vec!["--model".into(), "opus".into()];
+            }
+            crate::rex::recovery::apply(&mut config, &saved).unwrap();
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            if recorded {
+                let record = running::Kept::of(
+                    login.provider,
+                    &["--model".into(), "claude-opus-5-6".into()],
+                );
+                runner.kept.borrow_mut().insert(login.provider, record);
+            }
+            let args = runner.build_spawn_spec(&login, true).unwrap().argv;
+            for (flag, want) in [("--model", expected), ("--effort", "high")] {
+                let values: Vec<_> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == flag)
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                assert_eq!(values, [want], "{args:?}");
+            }
         }
     }
 
@@ -17328,6 +17420,55 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         // A lost cache must not send the next request back to Sol.
         offers(home.path(), &[]);
         assert_eq!(runner.picked().unwrap().family, Family::Terra);
+    }
+
+    /// Second look at start-fixes. The saved options say how a session began. Its record says
+    /// what the person switched to since, with /model and /effort.
+    #[test]
+    fn second_look_a_reopened_session_keeps_the_model_that_the_person_switched_to() {
+        use vapor_providers::rex_recovery::Options;
+        let dir = tempfile::tempdir().unwrap();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let cwd = dir.path().to_str().unwrap();
+        let login = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+        let record = vapor_providers::claude::conversation_path(dir.path(), cwd, id);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let said = |model: &str, effort: &str| serde_json::json!({"type": "assistant", "effort": effort, "message": {"model": model}});
+        let rows = [
+            said("claude-fable-5-2", "high"),
+            said("claude-opus-5-6", "xhigh"),
+            serde_json::json!({"type": "attachment", "attachment": {"type": "ultra_effort_enter"}}),
+        ];
+        fs::write(&record, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+        let saved = Options {
+            model: Some("claude-fable-5-2".into()),
+            effort: Some("high".into()),
+            permissions: "auto".into(),
+            ..Default::default()
+        };
+        // Without saved options, as before the fix, the record alone decides.
+        for options in [None, Some(saved)] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+            config.resume = Some(ResumeConversation {
+                id: id.into(),
+                account: login.id.clone(),
+            });
+            if let Some(options) = &options {
+                crate::rex::recovery::apply(&mut config, options).unwrap();
+            }
+            config.primer = false;
+            let store = LocalPoolStore::in_memory();
+            store.upsert_account(login.clone()).unwrap();
+            let runner = PtySessionRunner::new(config, store);
+            runner.remember_what_it_resumes();
+            let argv = runner.build_spawn_spec(&login, true).unwrap().argv;
+            let runs = running::Kept::of(login.provider, &argv);
+            assert_eq!(
+                (runs.model(), runs.effort(), runs.has_ultracode()),
+                (Some("claude-opus-5-6"), Some("xhigh"), true),
+                "with {options:?} the client starts with {argv:?}"
+            );
+        }
     }
 
     // [prompt.newest]

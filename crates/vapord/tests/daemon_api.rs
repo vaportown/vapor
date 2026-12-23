@@ -2099,7 +2099,8 @@ async fn the_reaper_uses_exit_codes_saved_while_the_daemon_was_away() {
     ] {
         let task = state.get_task(id).unwrap();
         assert_eq!(task.state, expected);
-        assert_eq!(task.headline, format!("Exited with status {code}"));
+        assert_eq!(task.headline, vapor_proto::dispatch::exit_message(code));
+        assert_eq!(task.facets["vapor.exit_code"], code);
         assert!(task.attention.is_none());
         assert!(!task.facets.contains_key(vapor_proto::LOST_FACET));
     }
