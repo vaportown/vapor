@@ -29,6 +29,7 @@ mod program_status;
 mod prompt;
 mod recap;
 mod renewal;
+mod running;
 use program_status::ReportedStatuses;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -3113,6 +3114,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// lift (Unix seconds). A limit the client showed outranks a meter that says there is
     /// room: until then the harness is not offered the session again.
     limited: RefCell<BTreeMap<AccountId, u64>>,
+    /// The model and effort that each client last ran with in this session.
+    kept: RefCell<BTreeMap<ProviderKind, running::Kept>>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
     /// The session an earlier copy of Vapor in this process handed over across `exec`.
@@ -3162,6 +3165,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             continuation: None,
             size_source: None,
             size: Cell::new(size),
+            kept: RefCell::default(),
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
@@ -3525,6 +3529,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<(vapor_proto::Lease, LivePty), String> {
         let account = self.find_account(&handed.account_id)?;
         self.limited.replace(handed.limited.clone());
+        self.kept.replace(handed.kept.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
         if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
@@ -3566,6 +3571,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ttl_secs: self.config.lease_ttl_secs,
         };
 
+        self.remember_what_it_resumes();
         let initial_lease = self.acquire(initial_req, None)?.ok_or_else(|| {
             let mut accounts = self.transport.list_accounts().unwrap_or_default();
             let signed_out = self.signed_out_claude.borrow();
@@ -3586,6 +3592,48 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Err(e)
             }
         }
+    }
+
+    /// Notes what a conversation runs with, for every later launch of its client.
+    fn remember(&self, login: &AccountRecord, id: &str) {
+        let Some(home) = vapor_os::paths::local_client_home() else {
+            return;
+        };
+        if let Some(kept) = running::read(login, &home, &self.config.cwd, id) {
+            self.kept.borrow_mut().insert(login.provider, kept);
+        }
+    }
+
+    fn remember_what_it_resumes(&self) {
+        let named = claude::resumed_conversation(&self.config.extra_args).map(|(_, id)| id);
+        let resume = self
+            .restore
+            .as_ref()
+            .map(|item| (item.account.clone(), item.conversation.clone()))
+            .or_else(|| {
+                let resume = self.config.resume.clone();
+                let resume = resume.or_else(|| self.holder_of(&named?))?;
+                Some((resume.account, resume.id))
+            });
+        if let Some((account, id)) = resume
+            && let Ok(login) = self.find_account(&account)
+        {
+            self.remember(&login, &id);
+        }
+    }
+
+    /// The model the session holds its own client to: the one it last ran there, else the
+    /// one it was started with.
+    fn picked(&self) -> Option<(PathBuf, vapor_proto::dispatch::Started)> {
+        let (home, started) = self.config.started.as_ref()?;
+        let provider = self.config.provider;
+        let kept = self.kept.borrow().get(&provider).and_then(|kept| {
+            let found = kept.started(provider)?;
+            model_cache::Lists::read(home)
+                .newest(found.family)
+                .map(|_| found)
+        });
+        Some((home.clone(), kept.unwrap_or_else(|| started.clone())))
     }
 
     fn run_active<W: Write>(
@@ -4998,6 +5046,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .as_ref()
                             .map(|access| access.carry().to_string()),
                         limited: self.limited.borrow().clone(),
+                        kept: self.kept.borrow().clone(),
                     };
                     let _ = host_out.flush();
                     // Returns only when the new release did not start.
@@ -6310,6 +6359,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                     }
+                    if let Some(id) = active.native_id.as_deref() {
+                        self.remember(&active.account, id);
+                    }
                     let req = AcquireLeaseRequest {
                         session_id: self.config.session_id.clone(),
                         host_id: self.config.host_id.clone(),
@@ -6997,8 +7049,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<Option<vapor_proto::Lease>, String> {
         // The pool keeps the requested tier across clients. A switch can also
         // bring us back to the client that will run the picked model.
-        let picked = self.config.started.as_ref();
-        if let Some((_, started)) = picked {
+        let picked = self.picked();
+        if let Some((_, started)) = &picked {
             use vapor_proto::home::Family;
             req.tier = match started.family {
                 Family::Fable | Family::Astra | Family::Carbon => ModelTier::Frontier,
@@ -7100,7 +7152,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Use the same family meters as the picker. A limit on another family
         // leaves this model available. A different client picks its own model.
         let now = now_secs();
-        if let Some((home, started)) = &self.config.started {
+        if let Some((home, started)) = &self.picked() {
             let lists = model_cache::Lists::read(home);
             req.exclude_accounts.extend(
                 accounts
@@ -7559,7 +7611,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             extra.extend([command.into(), resume.id.clone()]);
         }
-        if !foreign && let Some((home, started)) = &self.config.started {
+        // A restore carries options that Vapor saved, so the record is newer than they are.
+        let person_wins = include_initial_prompt && self.restore.is_none();
+        let kept = self.kept.borrow().get(&account.provider).cloned();
+        let kept = kept.map(|kept| match person_wins && !foreign {
+            true => kept.unless_set_by(account.provider, &self.config.extra_args),
+            false => kept,
+        });
+        if !foreign && let Some((home, started)) = &self.picked() {
             // The lease can name a login that joined after the wrapper read the meters.
             if model_cache::room(account, started.family, now_secs()) != Room::Ready {
                 return Err(format!(
@@ -7570,6 +7629,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let offer = model_cache::offer(home, &account.id, started.family)
                 .ok_or("This harness doesn't offer the session's model.")?;
             extra.splice(0..0, offer.args(started.effort));
+        }
+        if let Some(kept) = &kept {
+            kept.apply(account.provider, &mut extra);
         }
         if include_initial_prompt
             && let Some(prompt) = self
@@ -7652,7 +7714,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.place_resumed_conversation(&resume, account)?;
             }
         }
-        let model = self.config.model.as_deref().filter(|_| !foreign);
+        let model = self
+            .config
+            .model
+            .as_deref()
+            .filter(|_| !foreign && kept.is_none());
         let mut spec = adapter.build_spawn_spec(account, &self.config.cwd, model, &extra)?;
         // Every client of the session gets it, the first and each one after a switch.
         let home = spec
@@ -16363,6 +16429,34 @@ esac
             "expected HandoffCommitted PoolEvent: {recorded:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_next_launch_runs_what_the_person_switched_to_in_the_client() {
+        let dir = unique_temp_dir("kept-model");
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let cwd = dir.to_string_lossy().into_owned();
+        let path = vapor_providers::claude::conversation_path(&dir, &cwd, id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-fable-5-5\"}}\n",
+        )
+        .unwrap();
+        let mut account = codex_account("claude:a", "a", &dir, false);
+        account.provider = ProviderKind::Claude;
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.primer = false;
+        config.extra_args = vec!["--model".into(), "opus".into()];
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        runner.remember(&account, id);
+        for (initial, model) in [(true, "opus"), (false, "claude-fable-5-5")] {
+            let argv = runner.build_spawn_spec(&account, initial).unwrap().argv;
+            let named: Vec<_> = argv.windows(2).filter(|w| w[0] == "--model").collect();
+            assert_eq!(named.len(), 1, "{argv:?}");
+            assert_eq!(named[0][1], model, "{argv:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
