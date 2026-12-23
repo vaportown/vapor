@@ -11,6 +11,7 @@ mod claude_screen;
 mod codex_screen;
 mod dialog;
 pub mod folder_question;
+mod imports_question;
 mod menu_end;
 pub mod osc7501;
 mod resume_question;
@@ -48,6 +49,7 @@ pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,
     trust_can_be_declined,
 };
+pub use imports_question::{ImportsQuestion, read_imports_question};
 pub use menu_end::menu_waits;
 pub use osc7501::{
     BlockedKind, CAPABILITY_REPLY, ProgramStatus, StatusFrame, StatusReport, VAPOR_APP_NAME,

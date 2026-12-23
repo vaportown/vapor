@@ -374,13 +374,15 @@ fn settings_that_name_an_account_stay_with_their_login() {
     }
 }
 
+fn settings(text: &str) -> [(&str, &str); 1] {
+    [("config.toml", text)]
+}
+
+const A_SERVER: &str = "[mcp_servers.notes]\ncommand = \"notes\"\n";
+
 /// Codex records conversations, goals, and more in the login's folder or where its settings say.
 #[test]
 fn codex_keeps_its_record_where_the_login_had_it() {
-    fn settings(text: &str) -> [(&str, &str); 1] {
-        [("config.toml", text)]
-    }
-    let shared = "[mcp_servers.notes]\ncommand = \"notes\"\n";
     let home = std::env::var("HOME").unwrap();
     for (named, place) in [
         ("/work/codex", "/work/codex".to_owned()),
@@ -388,13 +390,13 @@ fn codex_keeps_its_record_where_the_login_had_it() {
         ("record", "<own>/record".to_owned()),
     ] {
         let own = format!("sqlite_home = \"{named}\"\n[mcp_servers.own]\n");
-        let two = Two::codex(&settings(shared), &settings(&own));
+        let two = Two::codex(&settings(A_SERVER), &settings(&own));
         for differs in [two.own(), lacks(two.client, &two.second, &two.first)] {
             assert_eq!(differs.names, ["config.toml"]);
         }
         assert_eq!(two.start(&["hello"]).argv, ["hello"]);
         two.share().unwrap();
-        assert_eq!(read(&two.second, "config.toml"), shared);
+        assert_eq!(read(&two.second, "config.toml"), A_SERVER);
         let place = place.replace("<own>", two.second.to_str().unwrap());
         let spec = two.start(&["hello"]);
         let record = format!("sqlite_home=\"{place}\"");
@@ -407,17 +409,25 @@ fn codex_keeps_its_record_where_the_login_had_it() {
         assert_eq!(read(&two.second, "config.toml"), own);
         assert_eq!(two.start(&["hello"]).argv, ["hello"]);
     }
-    // Settings that the login has again, because the first one's name a service, come first.
+}
+
+/// A login has its own settings again when the first one's name a service.
+#[test]
+fn the_record_that_codex_settings_name_now_comes_before_the_one_aside() {
     let before = settings("sqlite_home = \"/before\"\n");
-    let two = Two::codex(&settings(shared), &before);
+    let two = Two::codex(&settings(A_SERVER), &before);
     two.share().unwrap();
     let service = "openai_base_url = \"https://example.test\"\n";
     write(&two.first, &settings(service));
     two.refresh();
     write(&two.second, &settings("sqlite_home = \"/since\"\n"));
     assert_eq!(two.start(&["hello"]).argv, ["hello"]);
-    // With the first login's record, a copied conversation would go on in the original.
-    let two = Two::codex(&before, &[]);
+}
+
+/// With the first login's record, a copied conversation would go on in the original.
+#[test]
+fn codex_settings_that_name_a_record_are_for_one_login() {
+    let two = Two::codex(&settings("sqlite_home = \"/first\"\n"), &[]);
     two.share().unwrap();
     assert!(!is_there(&two.second.join("config.toml")));
     assert_eq!(two.start(&["hello"]).argv, ["hello"]);

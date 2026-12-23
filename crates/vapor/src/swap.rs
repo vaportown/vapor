@@ -747,6 +747,9 @@ struct LivePty {
     known_conversations: Option<std::collections::BTreeSet<String>>,
     /// Finds the login the copier may answer for, once the client asks about a copy.
     login_lookup: Option<LoginLookup>,
+    /// The login that the session leaves for this one, if Vapor may answer here as the person
+    /// did there.
+    leaves: Option<AccountRecord>,
     /// The conversation Vapor placed in this harness's profile for this launch to resume,
     /// so a launch the switch passes over can take it back.
     placement: Vec<claude::Placement>,
@@ -1207,6 +1210,7 @@ impl LivePty {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
+            leaves: None,
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
@@ -7132,6 +7136,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     if active.declinable.get() == Some(true) {
                         self.declinable.set(true);
+                    }
+                    if self.config.auto_approve_folder {
+                        rep.leaves = Some(active.account.clone());
                     }
                     // The old client goes on in the pane meanwhile. Typing there ends the start.
                     let admission = self.admit_replacement(&mut rep, || {
@@ -13331,6 +13338,7 @@ mod tests {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
+            leaves: None,
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),

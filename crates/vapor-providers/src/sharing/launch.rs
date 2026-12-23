@@ -11,6 +11,7 @@ use serde::de::IgnoredAny;
 use vapor_core::SpawnSpec;
 
 use super::*;
+use crate::folder_trust::project;
 use crate::{claude, claude_settings};
 
 const HOOK_TRUST: &str = "hooks.state=";
@@ -104,39 +105,6 @@ pub(super) fn memory(login: &Login, cwd: &Path) -> Option<String> {
     let project = claude::slug_for_cwd(project(cwd)?.to_str()?);
     let memory = login.from.join("projects").join(project).join("memory");
     memory.to_str().map(str::to_owned)
-}
-
-/// The folder that stands for a project in Claude Code: the main folder of its repository, so
-/// that all worktrees have the same memory and servers. Without a repository it is the folder
-/// itself.
-fn project(cwd: &Path) -> Option<PathBuf> {
-    let cwd = cwd.canonicalize().ok()?;
-    let top = cwd.ancestors().find(|folder| folder.join(".git").exists());
-    let Some(top) = top else {
-        return Some(cwd);
-    };
-    Some(main_folder(top).unwrap_or(top.to_owned()))
-}
-
-/// The main folder of the repository, if this one is a worktree of it.
-fn main_folder(worktree: &Path) -> Option<PathBuf> {
-    let link = worktree.join(".git");
-    let text = fs::read_to_string(&link).ok()?;
-    let own = worktree.join(text.trim().strip_prefix("gitdir:")?.trim());
-    let named_in = |file: &str| {
-        let path = fs::read_to_string(own.join(file)).ok()?;
-        own.join(path.trim()).canonicalize().ok()
-    };
-    // Somebody can copy a worktree. The copy names the same repository, which doesn't know it.
-    if named_in("gitdir")? != link {
-        return None;
-    }
-    let shared = named_in("commondir")?;
-    match shared.ends_with(".git") {
-        true => shared.parent().map(Path::to_owned),
-        // A repository that has only worktrees.
-        false => Some(shared),
-    }
 }
 
 /// The setting that says for this login which hooks the person trusts in the first one. Codex

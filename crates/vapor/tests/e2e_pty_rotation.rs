@@ -12901,7 +12901,8 @@ sleep 15
     /// The next login opens the conversation that runs. Where its Claude Code can't, one more
     /// login gets a try. After that, work that was cut off goes on in a new conversation with
     /// the handoff, and a session that has nothing to do stays where it is. About a long
-    /// conversation Claude Code asks whether to resume it, and it is resumed.
+    /// conversation Claude Code asks whether to resume it, and it is resumed. A question that
+    /// the person answered on the login before gets the same answer.
     fn real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open() {
         const ID: &str = "11111111-2222-4333-8444-000000000009";
         for (others, refusals, work, expected) in [
@@ -12939,6 +12940,13 @@ exit 8
                     frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT)
                 ),
             );
+            let imports = |name: &str, no: char, yes: char| {
+                let frame = format!(
+                    "\x1b[2J\x1b[H  Allow external CLAUDE.md file imports?\r\n\r\n  {no} No, \
+                     disable external imports\r\n  {yes} Yes, allow external imports"
+                );
+                frame_file(&dir, name, &frame)
+            };
             let question = |name: &str, resume: char, anew: char| {
                 let frame = format!(
                     "\x1b[2J\x1b[H Resume this conversation?\r\n\r\n {resume} 1. Resume\r\n \
@@ -12961,6 +12969,10 @@ case " $* " in
       exit 1
     fi
     stty raw -echo
+    cat '{on_no}'
+    case "$(dd bs=1 count=3 2>/dev/null)" in *B) ;; *) exit 7;; esac
+    cat '{on_yes}'
+    [ "$(dd bs=1 count=1 2>/dev/null)" = "$(printf '\r')" ] || exit 8
     cat '{on_new}'
     case "$(dd bs=1 count=3 2>/dev/null)" in *A) ;; *) exit 5;; esac
     cat '{on_resume}'
@@ -12979,6 +12991,8 @@ printf '%s' "$line" > received
                     idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
                     on_new = question("on-new", ' ', '❯'),
                     on_resume = question("on-resume", '❯', ' '),
+                    on_no = imports("on-no", '❯', ' '),
+                    on_yes = imports("on-yes", ' ', '❯'),
                 ),
             );
             let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
@@ -12994,6 +13008,10 @@ printf '%s' "$line" > received
             for (_, profile) in &logins {
                 fs::create_dir_all(profile).unwrap();
             }
+            let project = dir.canonicalize().unwrap().display().to_string();
+            let said = r#"{"hasClaudeMdExternalIncludesApproved": true}"#;
+            let record = format!(r#"{{"projects": {{"{project}": {said}}}}}"#);
+            fs::write(dir.join("a/.claude.json"), record).unwrap();
             let pool: Vec<_> = (logins.iter().enumerate())
                 .map(|(at, (id, profile))| {
                     let client = if at == 0 { &first } else { &next };

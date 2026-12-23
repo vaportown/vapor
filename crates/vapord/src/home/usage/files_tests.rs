@@ -336,6 +336,16 @@ async fn a_login_that_keeps_its_own_is_never_asked_about_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn nobody_asks_about_a_login_that_lacks_nothing() {
+    let bed = Bed::new(RULES).await;
+    let more = [RULES, &[("skills/plan/SKILL.md", "Mine.")]].concat();
+    bed.add("claude:more", Some("more"), &more).await;
+    look(&bed.state).await;
+    assert!(bed.asked().is_empty());
+    assert_eq!(bed.uses("claude:more").await, "undecided");
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_question_is_for_all_logins_with_their_own_instructions() {
     let bed = Bed::new(RULES).await;
     let ask = async || {
