@@ -1221,34 +1221,27 @@ mod tests {
         }
     }
 
-    /// The program that this build carries, with Apple's recognizer and a voice of this Mac.
+    /// The program that this build carries. It hears what a voice of this Mac has recorded, and a
+    /// quiet room after that.
+    #[cfg(voice_inside)]
+    fn real(folder: &std::path::Path, prompt: &str) -> (Voice, Receiver<()>) {
+        let said = Command::new("say")
+            .args(["--file-format=WAVE", "--data-format=LEI16@22050"])
+            .args(["-o", "prompt.wav", prompt])
+            .current_dir(folder)
+            .status();
+        assert!(said.unwrap().success());
+        program::place(folder, program::PROGRAM).unwrap();
+        let listen = "echo $$ >number; exec env -i ./vapor-voice --sound prompt.wav";
+        stand_in(&format!("cd '{}'; {listen}", folder.display()), patient())
+    }
+
     #[cfg(voice_inside)]
     #[test]
     fn the_real_program_hears_a_recorded_prompt_with_a_pause_in_it() {
         let folder = tempfile::tempdir().unwrap();
-        let said = Command::new("say")
-            .args(["--file-format=WAVE", "--data-format=LEI16@22050"])
-            .args([
-                "-o",
-                "prompt.wav",
-                "Open the website folder. [[slnc 2000]] Then write a test for the footer.",
-            ])
-            .current_dir(folder.path())
-            .status();
-        assert!(said.unwrap().success());
-        program::place(folder.path(), program::PROGRAM).unwrap();
-        let place = folder.path().to_owned();
-        let program = move || {
-            let mut command = Command::new(vapor_os::process::posix_shell().unwrap());
-            let script = "echo $$ >number; exec ./vapor-voice --sound prompt.wav";
-            command.args(["-c", script]).current_dir(&place).env_clear();
-            Ok(command)
-        };
-        let (into, looks) = mpsc::channel();
-        let wake = move || {
-            let _ = into.send(());
-        };
-        let voice = Voice::with(Some(Box::new(program)), wake, patient());
+        let prompt = "Open the website folder. [[slnc 2000]] Then write a test for the footer.";
+        let (voice, looks) = real(folder.path(), prompt);
         // Waits for a word, also in the draft when it needn't stay. Answers with all that stays.
         let mut words = String::new();
         let mut hears = |word: &str, stays: bool| {
@@ -1290,6 +1283,29 @@ mod tests {
         until(&voice, &looks, |now| now.state == State::Listening);
         let number = std::fs::read_to_string(folder.path().join("number")).unwrap();
         closed(voice, number.trim());
+    }
+
+    /// Alone, Apple's recognizer writes "no" and "yes" where nobody speaks, and then Enter would
+    /// start a session with a word that nobody said. Without the detector this fails every time.
+    #[cfg(voice_inside)]
+    #[test]
+    fn pauses_in_a_quiet_room_before_enter_add_no_word() {
+        let folder = tempfile::tempdir().unwrap();
+        let (voice, looks) = real(folder.path(), "Open the website folder.");
+        voice.start();
+        let said = until(&voice, &looks, |now| now.draft.contains("folder")).seconds;
+        for second in 2..10 {
+            until(&voice, &looks, |now| now.seconds >= said + second);
+            voice.pause();
+            voice.resume();
+        }
+        until(&voice, &looks, |now| now.seconds >= said + 10);
+        voice.finish();
+        let heard = all(&voice, &looks);
+        let [Heard::Words(words), Heard::Over] = &heard[..] else {
+            panic!("{heard:?}");
+        };
+        assert_eq!(words.trim_end_matches('.'), "Open the website folder");
     }
 
     #[test]

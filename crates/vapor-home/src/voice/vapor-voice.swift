@@ -164,8 +164,11 @@ final class Recording: Sound {
             guard let sound = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count) else { return }
             try? file.read(into: sound, frameCount: count)
             if sound.frameLength == 0 {
+                // A quiet room goes on after the file. No microphone hears nothing at all.
                 sound.frameLength = count
-                memset(sound.floatChannelData![0], 0, Int(count) * MemoryLayout<Float>.size)
+                for at in 0..<Int(count) {
+                    sound.floatChannelData![0][at] = .random(in: -0.0017...0.0017)
+                }
             }
             ear.hear(sound)
         }
@@ -223,9 +226,13 @@ func fetch(_ transcriber: DictationTranscriber, _ locale: Locale, _ orders: Asyn
         }
     }
     // Dictation or another app already brought the model to this Mac. macOS calls it installed for
-    // this program only after a request, which takes a fifth of a second and loads nothing.
+    // this program only after a request, which takes a fifth of a second and loads nothing. When
+    // the request fails, the model is there all the same, and listening tells whether it works.
     let here = await DictationTranscriber.installedLocales.map { $0.identifier(.bcp47) }
-    if here.contains(wanted) { return try await get() }
+    if here.contains(wanted) {
+        try? await get()
+        return
+    }
 
     let code = locale.language.languageCode?.identifier ?? locale.identifier
     let name = Locale(identifier: "en").localizedString(forLanguageCode: code) ?? code
@@ -335,9 +342,9 @@ let vapor = DispatchSource.makeProcessSource(identifier: getppid(), eventMask: .
 vapor.setEventHandler { _exit(0) }
 vapor.activate()
 
-let arguments = CommandLine.arguments
 do {
-    let path = arguments.count == 3 && arguments[1] == "--sound" ? arguments[2] : nil
+    // Only a start without any argument may open the microphone. Every other one needs a file.
+    let path = CommandLine.arguments.dropFirst().last
     try await listen(path, orders) { order.yield(.changed) }
 } catch { fail(error) }
 _exit(0)
