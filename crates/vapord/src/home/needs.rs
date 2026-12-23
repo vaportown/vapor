@@ -22,9 +22,9 @@ use vapor_notify::{
     AnswerPath, Content, How, Need as Asks, Reason, Refusal as Refused, Request, Resolution,
     pause_key, record,
 };
-use vapor_proto::TaskRecord;
 use vapor_proto::home::{self as wire, Answer, Given, HomeReply, Need, NeedKind, Refusal};
 use vapor_proto::missions::mission_of;
+use vapor_proto::{TaskRecord, TaskState};
 use vapor_store::VaporStore;
 use vapor_store::notifications::{NotificationRow, Step};
 
@@ -297,11 +297,11 @@ pub(crate) async fn later(state: &DaemonState, need: String) -> Reply {
 
 /// The open record with this ID.
 async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> {
-    let state = state.clone();
-    let row = crate::blocking::run(move || state.vapor_store().ok()?.notification(&need).ok());
+    let store = state.clone();
+    let row = crate::blocking::run(move || store.vapor_store().ok()?.notification(&need).ok());
     match row.await {
         Ok(Some(Some(row))) => match &row.life.resolution {
-            Some(resolution) => Err(ended(resolution, &row.content)),
+            Some(resolution) => Err(ended(state, resolution, &row.content)),
             None => Ok(row),
         },
         Ok(Some(None)) => Err(No::new(Refusal::Gone, "It was taken back.")),
@@ -321,7 +321,7 @@ async fn take(
         match records::person_step(&state, &db, &row, &step).map_err(|_| failed())? {
             Ok(Some(_)) => Ok(HomeReply::Done),
             Ok(None) => Err(No::new(Refusal::Gone, "It was taken back.")),
-            Err(Refused::Resolved(resolution)) => Err(ended(&resolution, &row.content)),
+            Err(Refused::Resolved(resolution)) => Err(ended(&state, &resolution, &row.content)),
             Err(Refused::Stale | Refused::Invalid(_)) => Err(changed()),
         }
     });
@@ -337,12 +337,18 @@ fn failed() -> No {
 }
 
 /// Why an item has no answer to give any more.
-fn ended(resolution: &Resolution, content: &Content) -> No {
+fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No {
+    let session = content.refs.session.as_deref();
+    let closed = |id| {
+        let task = state.get_task(id);
+        task.is_none_or(|task| matches!(task.state, TaskState::Exited | TaskState::Failed))
+    };
     let words = match resolution.reason {
         Reason::Answered => "Already answered.",
-        Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
+        Reason::Cleared if session.is_some() => "Answered in the session.",
         Reason::Cleared => "Already done.",
         Reason::Expired => "The time to answer is over.",
+        Reason::Withdrawn if session.is_some_and(closed) => "The session is closed.",
         Reason::Withdrawn | Reason::Superseded => "It was taken back.",
     };
     No::new(Refusal::Gone, words)

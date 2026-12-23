@@ -219,6 +219,48 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     assert_eq!(late, Err(gone));
 }
 
+// Enter can meet a session that closes in the same moment.
+#[tokio::test]
+async fn an_item_goes_with_its_session_and_a_late_answer_hears_why() {
+    let state = state();
+    let one = session(&state, "s1").await;
+    let taken = ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    ask(&state, "Which color?", Some(&one), 2, CHOICE);
+    prompts(&state, "s1", Some("git push needs approval"));
+    let w = Write {
+        host: &state.host_id().0,
+        request_id: None,
+        writer: "user",
+        trust: Trust::Internal,
+        now: Timestamp::from_millis(3),
+    };
+    let db = state.vapor_store().unwrap();
+    db.notification_step(w, &taken, &Step::Resolve(Reason::Withdrawn))
+        .unwrap()
+        .unwrap();
+    let first = Given::One("0".into());
+    let says = |words| Err(No::new(Refusal::Gone, words));
+    let late = answer(&state, taken, "1".into(), first.clone()).await;
+    assert_eq!(late, says("It was taken back."));
+
+    let open = read(&state);
+    assert_eq!(open.len(), 2);
+    state.emit_event(PoolEvent::SessionEnded {
+        session_id: SessionId("s1".into()),
+        account_id: AccountId("codex:work".into()),
+        provider: ProviderKind::Codex,
+        cwd: "/w".into(),
+        exit_code: 0,
+        transcript_path: None,
+        duration_secs: 3,
+    });
+    assert_eq!(read(&state), []);
+    for need in open {
+        let late = answer(&state, need.id, need.seen, first.clone()).await;
+        assert_eq!(late, says("The session is closed."));
+    }
+}
+
 // "It changed" would say that nothing was pressed, and the client may be at work already.
 #[tokio::test(start_paused = true)]
 async fn an_answer_that_nobody_confirms_may_have_arrived() {
