@@ -81,7 +81,7 @@ pub struct ClaudeUsageReport {
     /// can be displayed but cannot authorize a new summary before calibration.
     #[serde(skip)]
     pub summary_windows: Option<SummaryWindows>,
-    /// Each base meter appeared once, with a reset time or an explicit idle reading.
+    /// Each reported base meter has one complete percentage. A reset date is optional.
     #[serde(skip)]
     pub reset_meter_verified: bool,
 }
@@ -855,14 +855,19 @@ fn reset_meter_verified(
         });
         match (window, lines.next(), lines.next()) {
             (None, None, None) => true,
-            (Some(window), Some("0% used"), None) => {
-                window.used == BasisPoints::ZERO && window.resets_at_secs.is_none()
+            (Some(window), Some(body), None) if window.resets_at_secs.is_none() => {
+                // A native percentage can stand alone. A broken or wrapped date cannot.
+                body.strip_suffix("% used").is_some_and(|percent| {
+                    (percent == "0" || !percent.starts_with('0'))
+                        && percent.bytes().all(|c| c.is_ascii_digit())
+                        && parse_percent_to_bps(percent) == Some(window.used)
+                })
             }
             (Some(window), Some(body), None) => {
                 confirm_meter_line(section, body, window, observed).is_some()
-                    && window.resets_at_secs.is_some_and(|at| {
-                        at > observed && at - observed <= window.window_secs.saturating_sub(60)
-                    })
+                    && window
+                        .resets_at_secs
+                        .is_some_and(|at| at > observed && at - observed <= window.window_secs)
             }
             _ => false,
         }
@@ -1385,7 +1390,11 @@ mod tests {
         let idle = read("Current session: 0% used\nCurrent week (all models): 0% used");
         assert!(idle.reset_meter_verified);
         assert_eq!(idle.snapshot.weekly.unwrap().resets_at_secs, None);
-        for line in ["1% used", "00% used", "0% used · resets"] {
+        assert!(
+            read("Current session: 23% used\nCurrent week (all models): 45% used")
+                .reset_meter_verified
+        );
+        for line in ["101% used", "00% used", "0% used · resets"] {
             assert!(
                 !read(&format!(
                     "Current session: {line}\nCurrent week (all models): 0% used"
