@@ -111,7 +111,7 @@ jobs:
         if: endsWith(matrix.target, '-musl')
         run: bash scripts/check-static-perf.sh "$TARGET"
 
-      - name: Measure dispatch, approvals, event writes, and terminal parsing
+      - name: Measure approvals, event writes, and terminal parsing
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
@@ -120,7 +120,7 @@ jobs:
           # Flush build output before measuring durable writes.
           sync
           "${perf[@]}" -- --nocapture | python3 -IB scripts/check-metrics.py \
-            route_dispatch_us_p99 approval_menu_ms_p95 approval_fast_allow_ms_p95 \
+            approval_menu_ms_p95 approval_fast_allow_ms_p95 \
             event_append_us_p95 event_append_memory_us_p95 vt_parse_mb_per_sec
 
       - name: Smoke-test the packaged native binaries

@@ -589,6 +589,20 @@ fn answered(error: String) -> Result<(), String> {
     }
 }
 
+/// What a log or a screen may say when there is no reading. The error itself can repeat what
+/// the client said, and that can name the person.
+pub fn no_reading(error: &str) -> &'static str {
+    [
+        ("failed to spawn", "Codex didn't start"),
+        ("timed out", "Codex took too long to answer"),
+        (REFUSAL, "Codex refused to show its limits"),
+        ("codex app-server closed", "Codex stopped too early"),
+    ]
+    .into_iter()
+    .find_map(|(start, words)| error.starts_with(start).then_some(words))
+    .unwrap_or("Codex showed no limits")
+}
+
 fn chatgpt_login(reply: &Value) -> Option<(&Value, &str)> {
     let a = reply.get("account")?;
     if a.get("type")?.as_str()? != "chatgpt" {
@@ -1859,7 +1873,7 @@ IFS= read -r line
 case "$line" in '{"id":'[0-9]*',"jsonrpc":"2.0","method":"initialize",'*) ;; *) exit 1 ;; esac
 id=${line#'{"id":'}
 id=${id%%,*}
-echo "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"initialization rejected\"}}"
+echo "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"you@example.com rejected\"}}"
 # Any account request after a rejected handshake is a protocol violation.
 IFS= read -r line && exit 1
 exit 0
@@ -1874,6 +1888,7 @@ exit 0
         )
         .expect_err("rejected initialization must stop probing");
         assert!(probe_error.contains("`initialize` failed"));
+        assert_eq!(no_reading(&probe_error), "Codex refused to show its limits");
 
         let claim_error = claim_codex_reset_sync(
             bin.to_str().unwrap(),
@@ -1907,6 +1922,15 @@ exit 0
         )
         .expect_err("a silent initialization must time out");
         assert!(error.contains("timed out waiting for JSON-RPC `initialize`"));
+        assert_eq!(no_reading(&error), "Codex took too long to answer");
+        let missing = dir.join("missing");
+        let missing = missing.to_str().unwrap();
+        let error = probe_codex_usage_sync(missing, None, 0, Duration::ZERO).unwrap_err();
+        assert_eq!(no_reading(&error), "Codex didn't start");
+        assert_eq!(
+            no_reading("unsupported Codex account type `you@example.com`"),
+            "Codex showed no limits"
+        );
     }
 
     #[cfg(unix)]

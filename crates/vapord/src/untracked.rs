@@ -8,7 +8,6 @@
 //! near the end of a transcript. Never a credential.
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::claude;
 
@@ -19,8 +18,6 @@ pub(crate) struct Untracked {
     pub(crate) account: AccountId,
     /// The folder the conversation last ran in, which exists here.
     pub(crate) cwd: String,
-    /// When the newest copy was last written, in Unix seconds.
-    pub(crate) modified_secs: u64,
     pub(crate) adoption: Option<Adoption>,
 }
 
@@ -147,10 +144,6 @@ pub(crate) fn locate(
     Ok(Some(Untracked {
         account,
         cwd,
-        modified_secs: found
-            .modified
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
         adoption,
     }))
 }
@@ -159,7 +152,7 @@ pub(crate) fn locate(
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
     use vapor_proto::AccountReadiness;
 
     const ID: &str = "0f8e6c1a-1111-4222-8333-444455556666";
@@ -220,7 +213,6 @@ mod tests {
         let found = locate(&home, &accounts, ID, 1).unwrap().unwrap();
         assert_eq!(found.account, AccountId("claude:b".into()));
         assert_eq!(found.cwd, cwd);
-        assert_eq!(found.modified_secs, 200);
         assert!(found.adoption.is_none());
         assert!(
             locate(&home, &accounts, "0f8e6c1a-9999-4222-8333-444455556666", 1)
@@ -275,7 +267,6 @@ mod tests {
         let accounts = [harness("claude:a", ProviderKind::Claude, Some(&a))];
         let found = locate(&home, &accounts, ID, 7).unwrap().unwrap();
         assert_eq!(found.account, AccountId("claude:a".into()));
-        assert_eq!(found.modified_secs, 300);
         // The older copy the harness held is kept beside the newer one.
         let placed = claude::conversation_path(&a, cwd, ID);
         assert_eq!(fs::read_to_string(&placed).unwrap(), records(cwd));

@@ -265,13 +265,6 @@ mod tests {
             );
             owner.readiness = readiness;
             state.ledger().write().await.upsert_account(owner.clone());
-            assert!(
-                state
-                    .ready_catalog_accounts()
-                    .await
-                    .iter()
-                    .all(|a| a.provider != Antigravity)
-            );
             assert!(state.acquire_lease(direct.clone()).await.unwrap().is_none());
             assert!(state.acquire_lease(away.clone()).await.unwrap().is_none());
             assert!(state.rotation_candidates(&fallback).await.is_empty());

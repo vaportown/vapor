@@ -1,0 +1,277 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! From an empty home folder to a first session, with the real program in a real terminal. The
+//! client, Rex, the browser, and the daemon are stand-ins.
+
+use portable_pty::{Child, CommandBuilder, PtyPair, PtySize, native_pty_system};
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use std::{fs, thread};
+use tempfile::TempDir;
+// The stand-ins are also part of the program's own tests, where the pool file is `crate::client`.
+use vapor::client;
+use vapor_home::sample;
+use vapor_proto::home::{
+    self as wire, Client, HomeEvent, HomeReply, HomeRequest, Place, Session, SessionState,
+};
+use vapor_vt::VtScreen;
+
+#[path = "../src/onboarding/stand_in.rs"]
+#[allow(dead_code)]
+mod stand_in;
+use stand_in::{Asked, Home, serve};
+
+const PROMPT: &str = "Fix the flaky upload test";
+
+/// A terminal that runs the program.
+struct Window {
+    child: Box<dyn Child + Send + Sync>,
+    keys: Box<dyn Write + Send>,
+    output: Receiver<Vec<u8>>,
+    screen: VtScreen,
+    _pair: PtyPair,
+}
+
+impl Window {
+    fn open(args: &[&str], environment: &[(&'static str, OsString)]) -> Self {
+        let (rows, cols) = (40, 100);
+        let size = PtySize {
+            rows,
+            cols,
+            ..PtySize::default()
+        };
+        let pair = native_pty_system().openpty(size).unwrap();
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_vapor"));
+        command.args(args);
+        command.env_clear();
+        command.env("TERM", "xterm-256color");
+        for (name, value) in environment {
+            command.env(name, value);
+        }
+        let child = pair.slave.spawn_command(command).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let (into, output) = channel();
+        thread::spawn(move || {
+            let mut buffer = [0; 16 * 1024];
+            while let Ok(n @ 1..) = reader.read(&mut buffer) {
+                if into.send(buffer[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            keys: pair.master.take_writer().unwrap(),
+            output,
+            screen: VtScreen::new(rows.into(), cols.into(), 0),
+            _pair: pair,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.screen.visible_lines().join("\n")
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.keys.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Reads for at most this long, until the terminal shows it.
+    fn sees(&mut self, within: Duration, it: impl Fn(&str) -> bool) -> bool {
+        loop {
+            if self.screen.frame_complete() && it(&self.text()) {
+                return true;
+            }
+            match self.output.recv_timeout(within) {
+                Ok(bytes) => self.screen.feed(&bytes),
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn until(&mut self, it: impl Fn(&str) -> bool) {
+        // Only here so that something broken fails the test instead of hanging it.
+        assert!(self.sees(Duration::from_secs(30), it), "{}", self.text());
+    }
+
+    /// Presses Enter until it shows these words. The screen ignores a key that comes in the
+    /// moment after a button did, because nobody can mean it.
+    fn enter_until(&mut self, words: &str) {
+        for _ in 0..40 {
+            self.press("\r");
+            if self.sees(Duration::from_millis(600), |text| text.contains(words)) {
+                return;
+            }
+        }
+        panic!("{words} never came.\n{}", self.text());
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The daemon, and Rex, which opens a pane for it.
+struct Daemon {
+    home: Home,
+    environment: OnceLock<Vec<(&'static str, OsString)>>,
+    feeds: Mutex<Vec<TcpStream>>,
+    pane: Mutex<Option<Window>>,
+    /// The prompts that started a session.
+    started: Mutex<Vec<String>>,
+}
+
+impl Daemon {
+    /// Also returns the home folder's owner, which removes it at the end of the test.
+    fn start() -> (TempDir, Arc<Self>) {
+        let folder = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(Self {
+            home: Home(folder.path().canonicalize().unwrap()),
+            environment: OnceLock::new(),
+            feeds: Mutex::default(),
+            pane: Mutex::default(),
+            started: Mutex::default(),
+        });
+        let answers = daemon.clone();
+        let at = serve(move |asked| answers.answer(asked));
+        daemon.environment.set(daemon.home.furnish(at)).unwrap();
+        daemon.home.daemon_runs();
+        (folder, daemon)
+    }
+
+    fn open(&self, args: &[&str]) -> Window {
+        Window::open(args, self.environment.get().unwrap())
+    }
+
+    fn state(&self) -> wire::Home {
+        let logins = self.home.logins();
+        let Some((id, name, _)) = logins.first() else {
+            return sample::first_run();
+        };
+        let mut state = sample::quiet();
+        state.usage.logins.retain(|l| l.client == Client::Claude);
+        state.usage.logins.truncate(1);
+        (state.usage.logins[0].id, state.usage.logins[0].name) = (id.clone(), name.clone());
+        let session = |_: &String| Session {
+            id: "first".into(),
+            title: PROMPT.into(),
+            client: Client::Claude,
+            family: None,
+            effort: None,
+            folder: "/src/api".into(),
+            state: SessionState::Working,
+            place: Place::Rex {
+                group: "vapor".into(),
+                tab: "first".into(),
+                order: 0,
+            },
+            started: sample::NOW,
+            updated: sample::NOW,
+            summary: String::new(),
+            mission: None,
+            role: None,
+        };
+        state.sessions = self.started.lock().unwrap().iter().map(session).collect();
+        state
+    }
+
+    fn send(&self, to: &mut [TcpStream]) {
+        let event = HomeEvent::All(Box::new(self.state()));
+        let line = serde_json::to_string(&event).unwrap() + "\n";
+        for feed in to {
+            let _ = feed.write_all(line.as_bytes());
+        }
+    }
+
+    fn answer(&self, asked: Asked) {
+        if asked.what.starts_with(&format!("GET {}", wire::FEED)) {
+            let mut feed = [asked.answer(200, "")];
+            self.send(&mut feed);
+            self.feeds.lock().unwrap().extend(feed);
+            return;
+        }
+        if asked.what == format!("POST {}", wire::ACT) {
+            let reply = match serde_json::from_slice(&asked.body).unwrap() {
+                HomeRequest::AddLogin {
+                    client: Client::Claude,
+                } => {
+                    let sign_in = ["harness", "login", "claude"];
+                    let mut pane = self.pane.lock().unwrap();
+                    pane.get_or_insert_with(|| self.open(&sign_in));
+                    HomeReply::Done
+                }
+                HomeRequest::Start { prompt, .. } => {
+                    self.started.lock().unwrap().push(prompt);
+                    HomeReply::Started { id: "first".into() }
+                }
+                other => panic!("nobody pressed anything for {other:?}"),
+            };
+            asked.answer(200, &serde_json::to_string(&reply).unwrap());
+        } else {
+            self.home.answer(asked);
+        }
+        self.send(&mut self.feeds.lock().unwrap());
+    }
+
+    /// Types the first prompt. This is the last step, however the login got here.
+    fn first_session(&self, mut screen: Window) {
+        screen.until(|text| !text.contains("Add a harness"));
+        screen.press(PROMPT);
+        screen.until(|text| text.contains(PROMPT));
+        screen.enter_until("Started");
+        screen.until(|text| text.contains("1 working"));
+        assert_eq!(*self.started.lock().unwrap(), [PROMPT]);
+        assert_eq!(self.home.logins()[0].1, "ann@example.com");
+    }
+}
+
+#[test]
+fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
+    let (_folder, daemon) = Daemon::start();
+    let home = &daemon.home;
+    let browser = home.0.join("browser");
+    let made = std::process::Command::new("mkfifo").arg(&browser).status();
+    assert!(made.unwrap().success());
+    home.person_picks(&["ann@example.com/1"]);
+
+    let mut screen = daemon.open(&["home"]);
+    screen.until(|text| text.contains("Sign in to Claude Code"));
+    // 1. The button.
+    screen.enter_until("in the pane that opened");
+    let mut pane = daemon.pane.lock().unwrap().take().unwrap();
+    pane.until(|text| text.contains("claude.ai is open in that browser"));
+    // 2. The sign-in on Claude's own page.
+    fs::write(&browser, "").unwrap();
+    pane.until(|text| text.contains("ann@example.com"));
+    assert!(pane.child.wait().unwrap().success());
+    // 3. The prompt.
+    daemon.first_session(screen);
+}
+
+#[test]
+fn someone_who_uses_claude_code_already_starts_a_session_in_two_steps() {
+    let (_folder, daemon) = Daemon::start();
+    daemon.home.uses_claude("ann@example.com/1");
+    let mut screen = daemon.open(&["home"]);
+    screen.until(|text| text.contains("Add Claude Code"));
+    // 1. The button, which is gone when the login is there.
+    for _ in 0..40 {
+        screen.press("\r");
+        if screen.sees(Duration::from_millis(600), |t| {
+            !t.contains("Add Claude Code")
+        }) {
+            break;
+        }
+    }
+    // 2. The prompt.
+    daemon.first_session(screen);
+    assert!(daemon.pane.lock().unwrap().is_none());
+}

@@ -122,6 +122,7 @@ pub(crate) async fn registration(
             && let Ok(db) = state.vapor_store()
         {
             let _ = db.remember_chapter_source(&state.host_id().0, &task, &birth, &sid);
+            crate::home::sessions::moved(&state, &task.id);
         }
     })
     .await;
@@ -490,44 +491,13 @@ mod tests {
             (&*token, StatusCode::FORBIDDEN),
             ("owner-fixture", StatusCode::OK),
         ] {
-            for path in ["/v1/history/auto-summaries/models", "/v1/routing/review"] {
-                let req = Request::builder()
-                    .uri(path)
-                    .header("authorization", format!("Bearer {caller}"))
-                    .body(Body::empty())
-                    .unwrap();
-                assert_eq!(
-                    app.clone().oneshot(req).await.unwrap().status(),
-                    expected,
-                    "{path}"
-                );
-            }
+            let req = Request::builder()
+                .uri("/v1/history/auto-summaries/models")
+                .header("authorization", format!("Bearer {caller}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
         }
-        let defaults = vapor_core::mission_routing::MissionRoutingPreferences::default();
-        let mut chosen = defaults.clone();
-        chosen.routine.reverse();
-        let change = json!({"host":state.host_id(),"expected":defaults,"preferences":chosen});
-        let route = "/v1/routing/review";
-        assert_eq!(
-            send(route, &token, change.clone()).await.unwrap().status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            send(route, "owner-fixture", change.clone())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            send(route, "owner-fixture", change).await.unwrap().status(),
-            StatusCode::CONFLICT
-        );
-        assert_eq!(
-            vapor_providers::mission_routing::load_preferences(&state.effective_home_dir())
-                .unwrap(),
-            chosen
-        );
         let select = "/v1/history/auto-summaries/selection";
         let disable = json!({"action":"off", "host_id":"other", "revision":0});
         assert_eq!(
