@@ -15,7 +15,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
-use vapor_proto::home::{Client, Login, Refusal, Rex, SessionState};
+use vapor_proto::home::{Client, Login, Place, Refusal, Rex, SessionState};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -433,8 +433,13 @@ fn walk(cases: u32) {
                 for (row, seen) in shown.lines().zip(terminal.visible_lines()) {
                     // The test's terminal gives every letter one cell.
                     if row.chars().all(|c| c.width() == Some(1)) {
+                        let still = row.chars().chain(std::iter::repeat(' '));
                         // The sign of what works moves.
-                        let seen = seen.replace(|c| ('\u{2801}'..='\u{28ff}').contains(&c), "●");
+                        let seen = seen.chars().zip(still).map(|(seen, still)| match seen {
+                            '\u{2801}'..='\u{28ff}' if still == '●' => still,
+                            _ => seen,
+                        });
+                        let seen: String = seen.collect();
                         prop_assert_eq!(row, seen.trim_end());
                     }
                 }
@@ -960,7 +965,8 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     home.missions.truncate(1);
     let mut screen = Screen::new(parts(), None, None);
     screen.clock(sample::NOW, 0);
-    screen.resize(156, 60);
+    // The sessions have columns of their own here, so the mission comes after the request.
+    screen.resize(219, 60);
     screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
     screen.frame();
     let key = |code| Input::Key(Key::plain(code));
@@ -1059,6 +1065,38 @@ fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
     };
     assert_eq!(asks(219, 59), ([false; 2], [true; 2]));
     assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
+}
+
+// [screen.guard] [sessions.open]
+#[test]
+fn enter_never_opens_what_took_the_place_of_a_session_that_ended() {
+    let mut home = sample::busy();
+    home.needs.clear();
+    let mut screen = opened(home.clone(), true, 80, 40);
+    let opens = |effects: Vec<Effect>| {
+        effects.into_iter().find_map(|effect| match effect {
+            Effect::Ask(_, HomeRequest::Open { session, .. }) => Some(session),
+            _ => None,
+        })
+    };
+    press(&mut screen, Code::Down, 1_000);
+    let mut ended = |home: &mut Home, nth: usize, ms| {
+        let id = home.sessions[nth].id.clone();
+        home.sessions[nth].state = SessionState::Closed;
+        home.sessions[nth].place = Place::Nowhere;
+        home.version += 1;
+        screen.daemon(all(home.clone()), ms);
+        screen.settle(ms);
+        screen.frame();
+        // The person has aimed at the one that ended.
+        assert_eq!(opens(press(&mut screen, Code::Enter, ms + 399)), None);
+        screen.frame();
+        let now = opens(press(&mut screen, Code::Enter, ms + 900));
+        assert_ne!(now, Some(id));
+        now
+    };
+    assert_eq!(ended(&mut home, 0, 2_000), Some("s1".into()));
+    assert_eq!(ended(&mut home, 1, 5_000), Some("s2".into()));
 }
 
 // [screen.fast]
