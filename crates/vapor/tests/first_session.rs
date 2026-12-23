@@ -457,7 +457,10 @@ fn an_old_daemon_ends_its_work_first_unless_the_person_presses_enter() {
         let mut first = daemon.vapor();
         first.until(|text| text.contains("A mission or a pull request is being worked on."));
         let mut second = daemon.vapor();
+        second.press("\r");
         second.until(|text| text.contains("Press Enter to restart it now."));
+        // That Enter came before the question.
+        assert!(!second.sees(Duration::from_millis(600), |text| text.contains(STARTS)));
         assert_eq!(daemon.restarts(), 0);
         if enter {
             first.press("\r");

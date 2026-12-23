@@ -86,12 +86,7 @@ pub(super) async fn requested_action(force: bool) -> Result<ServiceAction, Strin
 pub(crate) async fn replace(endpoint: &DaemonEndpoint, old: &Version) -> Result<(), String> {
     let (mut waited, mut now) = (false, false);
     loop {
-        let (pid, meta) = match service_at(endpoint).await {
-            Ok(found) => found,
-            // Somebody else restarts it at this moment.
-            Err(_) if waited => return Ok(()),
-            Err(why) => return Err(why),
-        };
+        let (pid, meta) = service_at(endpoint).await?;
         let running = meta.version.as_deref().and_then(Version::parse);
         if running.is_some_and(|running| running != *old) {
             return Ok(());
@@ -112,6 +107,8 @@ pub(crate) async fn replace(endpoint: &DaemonEndpoint, old: &Version) -> Result<
             });
         }
         if !std::mem::replace(&mut waited, true) {
+            // An Enter from before the question can't be the answer.
+            while enter_within(Duration::ZERO).map_err(|error| error.to_string())? {}
             println!(
                 "A mission or a pull request is being worked on. Vapor restarts its service when \
                  that is done.\nPress Enter to restart it now."

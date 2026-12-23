@@ -128,7 +128,12 @@ impl Daemon {
         let Ok(Some(old)) = tokio::time::timeout(limit, self.older()).await else {
             return Ok(());
         };
-        crate::daemon::replace(&self.at, &old).await?;
+        if let Err(why) = crate::daemon::replace(&self.at, &old).await
+            // Another window may be doing it at this moment.
+            && self.version().await.as_ref() == Some(&old)
+        {
+            return Err(why);
+        }
         let until = Instant::now() + STARTS_WITHIN;
         while self.version().await.is_none_or(|version| version <= old) {
             if Instant::now() > until {
@@ -154,9 +159,8 @@ impl Daemon {
         let token = (self.token)().ok()?;
         let asked = async {
             let (_, body) = self.send("GET /v1/health", &token, None).await.ok()?;
-            let mut json = Vec::new();
-            let read = body.take(self.line_limit).read_to_end(&mut json);
-            read.await.ok()?;
+            let (mut body, mut json) = (body.take(self.line_limit), Vec::new());
+            body.read_to_end(&mut json).await.ok()?;
             serde_json::from_slice::<HealthResponse>(&json).ok()
         };
         let health = tokio::time::timeout(self.reply_within, asked)
@@ -353,8 +357,8 @@ impl Daemon {
                 };
             }
         };
-        let opened =
-            tokio::time::timeout(self.reply_within, self.send(&feed_request(), &token, None));
+        let request = feed_request();
+        let opened = tokio::time::timeout(self.reply_within, self.send(&request, &token, None));
         let (status, mut body) = match opened.await {
             Ok(Ok(response)) => response,
             Ok(Err(Failed::Connect)) => return Ended::NotRunning,
