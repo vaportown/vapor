@@ -3473,10 +3473,10 @@ mod tests {
         let long = ["a row of a page that somebody wrote on a long day"; 400];
         let dashes = "╌".repeat(40);
         for (rows, unclear) in [(&long[..300], None), (&long[..], Some(CUT_SHORT))] {
-            let tool = ["notes — Create Page: (MCP)", &dashes];
+            let tool = ["notes — Create Page: (MCP)", dashes.as_str()];
             let claude = claude_dialog(
                 "Tool use",
-                &[&tool, rows, &[dashes.as_str()]].concat(),
+                &[&tool[..], rows, &tool[1..]].concat(),
                 "Do you want to proceed?",
                 &[],
             );
@@ -3484,7 +3484,7 @@ mod tests {
             let tool = ["Requesting permission for:", "  notes/create_page"];
             let antigravity = antigravity_dialog(
                 "Tool call",
-                &[&tool, rows].concat(),
+                &[&tool[..], rows].concat(),
                 "Allow calling this tool?",
                 "Yes, allow tool call",
             );
