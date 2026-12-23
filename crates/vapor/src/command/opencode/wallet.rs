@@ -28,7 +28,7 @@ pub(super) fn now() -> Result<u64, &'static str> {
 pub(super) struct Wallet(pub(super) PathBuf);
 
 /// Whether someone else holds `file` for writing.
-fn probe(file: fs::File) -> Result<bool, &'static str> {
+fn probe(file: std::fs::File) -> Result<bool, &'static str> {
     match file.try_lock_shared() {
         // Unlock rather than only close: a child between fork and exec shares the
         // open file, and the probe's lock would turn the next request away.
