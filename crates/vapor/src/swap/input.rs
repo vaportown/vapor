@@ -202,7 +202,7 @@ pub(super) struct InputRouter {
 /// Result of scanning a chunk of host keystrokes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TurnKeysRead {
-    /// Every Enter, also one that answers a menu or a limit.
+    /// Every Enter, also one that answers a menu or a limit, and every digit that does.
     pub(super) enters: u64,
     pub(super) submits: u64,
     new_resets: u64,
@@ -296,6 +296,7 @@ impl TurnKeys {
                 _ => None,
             };
             if asks && alone && matches!(key, [b'0'..=b'9']) {
+                out.enters += 1;
                 return out;
             }
         }
@@ -540,7 +541,7 @@ impl InputRouter {
         self.enters.load(Ordering::Relaxed)
     }
 
-    /// How many times a person has pressed Enter in the session, also at a limit.
+    /// How many times a person has pressed Enter, or a digit that answers, also at a limit.
     pub(super) fn pressed(&self) -> u64 {
         self.pressed.load(Ordering::Relaxed)
     }
