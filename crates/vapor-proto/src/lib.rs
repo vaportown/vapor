@@ -582,6 +582,10 @@ pub struct TaskAttention {
     pub since_secs: u64,
 }
 
+/// A request closed without a new report from the client. The session
+/// remains active, but this does not establish work or a successful switch.
+pub const AWAITING_CLIENT: &str = "Waiting for client status";
+
 /// Coarse live activity of a wrapped session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

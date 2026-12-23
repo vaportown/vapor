@@ -41,10 +41,6 @@ fn disabled_by(setting: Setting, get: impl FnOnce(&str) -> Option<String>) -> Op
     (!on).then(|| format!("{name} turns this off in the Vapor service."))
 }
 
-fn service_override(setting: Setting) -> Option<String> {
-    disabled_by(setting, |name| std::env::var(name).ok())
-}
-
 fn text(path: &Path) -> Result<Option<String>, String> {
     // A dangling link is a choice we can't read, not an absent file.
     match fs::symlink_metadata(path) {
@@ -86,6 +82,7 @@ fn approvals(path: &Path) -> Result<Approvals, String> {
 /// One read per file for the list, and only the file in question for a daemon decision.
 struct Current<'a> {
     state: &'a DaemonState,
+    env: fn(&str) -> Option<String>,
     saved: OnceCell<Result<Saved, String>>,
     approvals: OnceCell<Result<Approvals, String>>,
 }
@@ -94,6 +91,7 @@ impl<'a> Current<'a> {
     fn new(state: &'a DaemonState) -> Self {
         Self {
             state,
+            env: |name| std::env::var(name).ok(),
             saved: OnceCell::new(),
             approvals: OnceCell::new(),
         }
@@ -133,7 +131,7 @@ impl<'a> Current<'a> {
     }
 
     fn value(&self, setting: Setting) -> Result<Option<bool>, String> {
-        if let Some(why) = service_override(setting) {
+        if let Some(why) = disabled_by(setting, self.env) {
             return Err(why);
         }
         self.stored(setting)
@@ -209,7 +207,10 @@ pub(crate) fn report(state: &DaemonState) {
 }
 
 pub(crate) fn read(state: &DaemonState) -> Settings {
-    let current = Current::new(state);
+    list(&Current::new(state))
+}
+
+fn list(current: &Current<'_>) -> Settings {
     let confirmed = current.saved().is_ok_and(|saved| saved.confirmed.is_some());
     let rows = Setting::ALL
         .into_iter()
@@ -248,12 +249,16 @@ struct Changes {
 }
 
 /// The first run includes unchanged rows, including ones the service has turned off.
-fn prepare(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool) -> Result<Changes, No> {
-    let current = Current::new(state);
+fn prepare(
+    current: &Current<'_>,
+    to: BTreeMap<Setting, bool>,
+    confirm: bool,
+) -> Result<Changes, No> {
+    let state = current.state;
     let mut changes = Changes::default();
     let mut fields = None;
     for (setting, on) in to {
-        if let Some(why) = service_override(setting) {
+        if let Some(why) = disabled_by(setting, current.env) {
             if on {
                 return Err(failed(why));
             }
@@ -323,7 +328,7 @@ fn prepare(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool) -> R
 async fn change(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool) -> Reply {
     let _writer = state.usage_notes().settings.writer.lock().await;
     let reader = state.clone();
-    let changes = crate::blocking::run(move || prepare(&reader, to, confirm))
+    let changes = crate::blocking::run(move || prepare(&Current::new(&reader), to, confirm))
         .await
         .map_err(|_| failed("Vapor couldn't read the settings. Try again."))??;
     if let Some(on) = changes.other_clients {
@@ -614,13 +619,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirmation_waits_for_the_last_save_and_a_retry_finishes_it() {
-        let dir = crate::TempDir::new("settings-retry");
+    async fn an_unreadable_pool_stops_the_change_before_permissions_are_written() {
+        let dir = crate::TempDir::new("settings-pool");
         let state = daemon(&dir);
         let pool = state.state_path().unwrap();
         fs::create_dir(pool).unwrap();
         let change = [(ApprovePermissions, false), (OtherClients, false)];
         assert!(set(&state, change.into(), true).await.is_err());
+        assert!(!ApprovalSettings::path(&dir).exists());
         assert!(!dir.join(Saved::FILE).exists());
         assert!(!read(&state).confirmed);
         assert!(is_on(&state, OtherClients));
@@ -630,6 +636,40 @@ mod tests {
         assert!(read(&again).confirmed);
         assert!(!is_on(&again, OtherClients));
         assert!(!is_on(&again, ApprovePermissions));
+    }
+
+    #[tokio::test]
+    async fn settings_first_run_waits_for_the_summary_save_before_confirmation() {
+        let dir = crate::TempDir::new("settings-retry");
+        let state = daemon(&dir);
+        // A previous no makes it possible to tell a failed save from a new suggestion.
+        sessions::set_summaries(&state, false).await.unwrap();
+        let raw =
+            vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER refuse_summary BEFORE UPDATE ON automatic_summaries
+             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+        )
+        .unwrap();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting, setting != ApprovePermissions));
+        assert!(set(&state, choices.into(), true).await.is_err());
+        drop(state);
+
+        // The permissions file was saved first. The list must come back on restart.
+        let state = daemon(&dir);
+        let pending = read(&state);
+        assert!(!pending.confirmed);
+        assert!(!pending.row(ApprovePermissions).unwrap().on);
+        assert!(!pending.row(SummarizeSessions).unwrap().on);
+        raw.execute_batch("DROP TRIGGER refuse_summary").unwrap();
+        set(&state, choices.into(), true).await.unwrap();
+        drop(state);
+
+        let saved = read(&daemon(&dir));
+        assert!(saved.confirmed);
+        for (setting, on) in choices {
+            assert_eq!(saved.row(setting).unwrap().on, on, "{setting:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -690,17 +730,50 @@ mod tests {
     }
 
     #[test]
-    fn a_service_variable_that_turns_a_setting_off_is_named() {
-        for (setting, name) in [
+    fn a_service_override_wins_without_replacing_the_persons_choice() {
+        let dir = crate::TempDir::new("settings-service");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        let saved = r#"{"claim-resets":true,"switch-logins":true,"renew-sign-ins":true}"#;
+        fs::write(&path, saved).unwrap();
+        let approvals = ApprovalSettings::path(&dir);
+        fs::write(&approvals, r#"{"mode":"auto"}"#).unwrap();
+
+        let mut current = Current::new(&state);
+        current.env = |name| match name {
+            "VAPOR_APPROVALS" => Some("review".into()),
+            _ => Some("0".into()),
+        };
+        let settings = list(&current);
+        let overrides = [
             (ClaimResets, "VAPOR_AUTO_CLAIM_RESET"),
             (SwitchLogins, "VAPOR_AUTO_SWITCH_SLOT"),
             (RenewSignIns, "VAPOR_AUTO_RENEW_SIGN_IN"),
             (ApprovePermissions, "VAPOR_APPROVALS"),
-        ] {
-            let why = disabled_by(setting, |_| Some("off".into())).unwrap();
+        ];
+        for (setting, name) in overrides {
+            let row = settings.row(setting).unwrap();
+            assert!(!row.on);
+            let why = row.fixed.as_deref().unwrap();
             assert!(why.contains(name));
-            assert!(disabled_by(setting, |_| Some("on".into())).is_none());
+            let Err(no) = prepare(&current, [(setting, true)].into(), false) else {
+                panic!("accepted a change disabled by {name}");
+            };
+            assert_eq!(no.1, why);
         }
-        assert!(disabled_by(ApprovePermissions, |_| Some("review".into())).is_some());
+
+        // Keeping the list should save confirmation, never the service's temporary no.
+        let keep = Setting::FIRST_RUN.map(|setting| (setting, settings.row(setting).unwrap().on));
+        let changes = prepare(&current, keep.into(), true).unwrap();
+        let mut file = changes.saved.unwrap();
+        assert!(file.confirmed.take().is_some());
+        assert_eq!(file, Saved::read(Some(saved)).unwrap());
+        assert_eq!(fs::read_to_string(approvals).unwrap(), r#"{"mode":"auto"}"#);
+        current.env = |_| Some("on".into());
+        let restored = list(&current);
+        for (setting, _) in overrides {
+            let row = restored.row(setting).unwrap();
+            assert!(row.on && row.fixed.is_none());
+        }
     }
 }
