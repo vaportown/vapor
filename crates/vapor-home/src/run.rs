@@ -710,6 +710,24 @@ mod tests {
         assert!(shown.contains("Claude  Opus  xhigh"), "{shown}");
     }
 
+    #[test]
+    fn a_request_whose_answer_got_lost_is_back_after_ten_seconds() {
+        let shown = |until| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (5_000, Event::Bytes(b"\x1b[B".into())),
+                (6_000, Event::Bytes(b"\r".into())),
+            ];
+            play(events, until).shown.contains("scripts/rotate-keys.sh")
+        };
+        // Enter hides it at once. No reply comes, and no further key.
+        assert_eq!(
+            [5_999, 6_001, 15_999, 16_001].map(shown),
+            [true, false, false, true]
+        );
+    }
+
     // [screen.fast]
     #[test]
     fn a_quiet_hour_writes_nothing_and_wakes_once_a_minute() {
