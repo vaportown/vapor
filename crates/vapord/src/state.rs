@@ -2889,6 +2889,7 @@ impl DaemonState {
                     account,
                     identity,
                     native,
+                    renewed,
                     login,
                     summary_windows,
                     payer,
@@ -2946,15 +2947,10 @@ impl DaemonState {
                     } else {
                         None
                     };
-                    let clear_stale_codex_limit = native
-                        && account.readiness == AccountReadiness::Ready
-                        && current.readiness != AccountReadiness::Ready
-                        && current.readiness == before.readiness
-                        && matches!(
-                            &current.readiness,
-                            AccountReadiness::Limited { reason, .. }
-                                if reason == vapor_core::ranking::LIMIT_SEEN
-                        );
+                    // A concurrent claim can replace the meter the probe compared against.
+                    let renewed = renewed
+                        && current.usage == before.usage
+                        && current.readiness == before.readiness;
                     // A limit seen in a Claude session that this pass's native meter puts
                     // on some models alone returns the harness to routing.
                     let clear_claude_model_limit = native_claude
@@ -3000,14 +2996,13 @@ impl DaemonState {
                         let ready = AccountReadiness::Ready;
                         updated = ledger.observe_account_readiness(&account.id, ready);
                     }
-                    if clear_claude_model_limit || clear_agy_third_party_limit || renewed_agy {
+                    if renewed
+                        || clear_claude_model_limit
+                        || clear_agy_third_party_limit
+                        || renewed_agy
+                    {
                         updated = ledger.confirm_account_quota_reset(&account.id);
-                    }
-                    if clear_stale_codex_limit {
-                        updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
-                            ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
-                        });
-                        needs_seat_comparison |= updated.is_some() && several;
+                        needs_seat_comparison |= native && updated.is_some() && several;
                     }
                     if let Some(ends) = banked {
                         let by_vapor = true;
