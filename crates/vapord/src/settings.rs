@@ -483,6 +483,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_older_screen_can_confirm_switches_without_resetting_quality() {
+        let dir = crate::TempDir::new("settings-older-screen");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        fs::write(&path, r#"{"model-quality":"balanced"}"#).unwrap();
+
+        // Before Model quality, the screen sent only switches and confirmation.
+        let old = r#"{"do":"set","to":{"claim-resets":false},"confirm":true}"#;
+        let reply = home::carry_out(&state, serde_json::from_str(old).unwrap()).await;
+        assert_eq!(reply, HomeReply::Done);
+        drop(state);
+
+        let state = daemon(&dir);
+        let kept = read(&state);
+        assert!(kept.confirmed);
+        assert!(!kept.row(ClaimResets).unwrap().on);
+        assert_eq!(kept.quality.unwrap().value, Quality::Balanced);
+
+        // An explicit Best is different from leaving the choice out.
+        set_choices(&state, BTreeMap::new(), Some(Quality::Best), false)
+            .await
+            .unwrap();
+        let restored = read(&state);
+        assert_eq!(restored.quality.unwrap().value, Quality::Best);
+        assert_eq!(restored.rows, kept.rows);
+        assert!(restored.confirmed);
+    }
+
+    #[tokio::test]
     async fn settings_kept_after_confirming_the_choices_from_0_7_85() {
         for mode in ["review", "off"] {
             let dir = crate::TempDir::new("settings-upgrade");
