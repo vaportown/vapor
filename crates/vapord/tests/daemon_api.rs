@@ -2064,7 +2064,7 @@ async fn the_reaper_uses_exit_codes_saved_while_the_daemon_was_away() {
             message: "Waiting for usage".into(),
             since_secs: 1,
         });
-        // A lost terminal session with a known conversation would stay for recovery.
+        // A session that somebody started stays, because its conversation can be reopened.
         if id == "terminal" {
             task.origin = TaskOrigin::Terminal;
             task.facets.insert(
@@ -2096,6 +2096,7 @@ async fn the_reaper_uses_exit_codes_saved_while_the_daemon_was_away() {
     for (id, expected, code) in [
         ("done", TaskState::Exited, 0),
         ("failed", TaskState::Failed, 7),
+        ("terminal", TaskState::Exited, 0),
     ] {
         let task = state.get_task(id).unwrap();
         assert_eq!(task.state, expected);
@@ -2105,7 +2106,6 @@ async fn the_reaper_uses_exit_codes_saved_while_the_daemon_was_away() {
         assert!(!task.facets.contains_key(vapor_proto::LOST_FACET));
     }
     assert_eq!(state.get_task("closed").unwrap().headline, "Closed in Rex");
-    assert!(state.get_task("terminal").is_none());
     assert!(
         state
             .get_task("other")
