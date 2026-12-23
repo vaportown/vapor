@@ -409,6 +409,8 @@ impl Sessions {
     }
 
     fn list(&self, home: &Home, cx: &Cx) -> Vec<Row> {
+        #[cfg(test)]
+        tests::LISTS.with(|lists| lists.update(|n| n + 1));
         let sections = self.sections(home);
         let draw = self.draw(&sections, None, home, cx);
         let mut rows = self.header(home, cx);
@@ -820,6 +822,12 @@ impl Sessions {
     fn best(&mut self, home: &Home, cx: &Cx) {
         if self.searches() {
             self.at = self.first(home).unwrap_or_default();
+            // Search results have no group headings. The first match is
+            // always item zero, even when its chapters are open.
+            if matches!(self.at, Item::Session(_)) {
+                self.index = 0;
+                return;
+            }
         }
         self.settle(true, home, cx);
     }
@@ -917,7 +925,8 @@ impl Sessions {
             self.reorder(home, cx);
             return Did::Done;
         }
-        if !plain {
+        // Editing the search needs no rows from the previous results.
+        if !plain || matches!(key.code, Code::Char(_) | Code::Backspace | Code::Delete) {
             return self.write(key, home, cx);
         }
         let items = self.items(home, cx);
