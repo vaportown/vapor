@@ -105,9 +105,9 @@ impl Scene {
     }
 }
 
-// [limit.wait] The week of a login comes back with its free reset, so the session stays there,
-// although another login has room. Codex confirms the claim with new numbers. Claude's come
-// seconds later.
+// [limit.claim] [limit.wait] The week of a login comes back with its free reset, so the session
+// stays there, although another login has room. Codex confirms the claim with new numbers.
+// Claude's come seconds later.
 #[test]
 fn a_session_claims_its_own_free_reset_before_it_leaves() {
     let (a, b) = (
@@ -160,7 +160,7 @@ fn a_claim_that_comes_to_nothing_leaves_the_other_logins() {
     assert_eq!(scene.claims(), ["claude:a"]);
 }
 
-// [limit.switch] Without room anywhere, the free reset of another login makes some.
+// [limit.claim] [limit.switch] Without room anywhere, the free reset of another login makes some.
 #[test]
 fn a_free_reset_on_another_login_makes_room_there() {
     let (a, b) = (
