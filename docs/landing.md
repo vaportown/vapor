@@ -15,4 +15,12 @@ Only request a merge when you have authority to do so. After reviewing the curre
 
 A draft or a `hold` label prevents a merge. If checks fail, fix the problem on the same branch and review the new commit. Verify the merged commit on GitHub before reporting success.
 
+Vapor asks GitHub for checks by commit ID. If GitHub returns an incomplete list or checks for another commit, Vapor retries before it can request a merge. This requires a GitHub CLI that supports `gh api graphql --paginate --slurp`.
+
 Use `vapor land --cancel` to stop a watch. Cancelling cannot undo a completed merge. To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
+
+## Check a mission worker’s branch
+
+If a worker watched a pull request, Vapor checks that its branch and worktree still point to the head commit GitHub reported at merge. Older watches that didn’t save the merged head keep both.
+
+For a worker without a watch, Vapor checks whether the branch checked out in the mission folder contains the worker’s exact commit. Matching files alone don’t count. If Vapor can’t verify the merge, it keeps the worktree and branch and records why in the mission log.

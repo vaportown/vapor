@@ -102,7 +102,7 @@ mode = "notify"
 
 Run `vapor update --check` to look at once, `vapor update` to install, or `vapor update --rollback` to return to the version before. If a package manager owns the installation, follow the instructions it reports.
 
-Vapor turns off Antigravity's own updater in its sessions. While you are signed in, `vapord` runs `agy update` in the background, at most every six hours. `vapor doctor` tells you if the last update failed.
+In its sessions, Vapor turns off Antigravity's own updater and Codex's question about updates. While you are signed in, `vapord` runs `agy update` and `codex update` in the background, at most every six hours. It updates only the copies that their own installers made. If you installed Codex another way, or chose a release, run `codex update` yourself. `vapor doctor` tells you if the last update failed.
 
 ## Usage data
 
