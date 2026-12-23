@@ -9,9 +9,7 @@
 
 use crate::layout::is_blank;
 use crate::settings::{self, Chosen, Item, Value};
-use crate::view::{
-    CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Tap, Then, Tone, wrap,
-};
+use crate::view::{CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Tap, Then, Tone, wrap};
 use serde_json::json;
 use std::fmt::{self, Debug};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -501,7 +499,11 @@ impl FirstRun {
         let on = |stop: &Stop| stop.row.is_some() && stop.row == self.on;
         let last = stops.len().saturating_sub(1);
         // One key keeps the list, also when an item goes away.
-        let at = if is_list(stops) { last } else { self.at.min(last) };
+        let at = if is_list(stops) {
+            last
+        } else {
+            self.at.min(last)
+        };
         stops.iter().position(on).unwrap_or(at)
     }
 }
@@ -697,7 +699,12 @@ impl Page<'_> {
         self.buttons(&[(Act::Keep, label)]);
         // The button is a yes to the price above it. As one item, both are in view when it
         // counts.
-        for (n, line) in self.lines.iter_mut().enumerate().skip(price.unwrap_or(button)) {
+        for (n, line) in self
+            .lines
+            .iter_mut()
+            .enumerate()
+            .skip(price.unwrap_or(button))
+        {
             line.key = "keep".into();
             line.asks = n < button && !is_blank(line);
         }
@@ -760,6 +767,8 @@ impl Part for FirstRun {
             Code::Tab if last > 0 => (at + 1) % (last + 1),
             Code::Up | Code::Left if at > 0 => at - 1,
             Code::Down | Code::Right if at < last => at + 1,
+            Code::Home if list => 0,
+            Code::End if list => last,
             // An arrow too many doesn't leave the list, because that closes it.
             Code::Up | Code::Down if list => at,
             Code::Left | Code::Right => at,

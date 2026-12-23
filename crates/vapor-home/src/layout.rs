@@ -156,6 +156,12 @@ impl Row {
         (self.region, self.which, &self.key)
     }
 
+    /// It answers a question of setup, and some of that question lies beyond an edge. A switch
+    /// stands in the question itself, so it never waits.
+    pub fn is_unread(&self) -> bool {
+        self.which == Which::Setup && self.cut.missing && !self.asks
+    }
+
     /// The cells of the shade behind an item. It goes one cell beyond the words, as pills do.
     pub const fn around(&self) -> Range<u16> {
         let Margins { left, width, .. } = self.margins;

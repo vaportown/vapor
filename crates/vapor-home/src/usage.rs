@@ -919,7 +919,7 @@ impl Usage {
         let items = self.items(home);
         let rows = settings::lines(&items, cx.width);
         let used = 1 + rows.len() + rows.iter().map(Vec::len).sum::<usize>();
-        let airy = cx.narrow() || cx.room.is_some_and(|room| used <= room.into());
+        let airy = cx.narrow() || cx.room.is_some_and(|room| used <= usize::from(room));
         for (n, mut rows) in rows.into_iter().enumerate() {
             let after = n.checked_sub(1).map(|n| items[n].value);
             if airy || matches!(after, None | Some(Value::Quality(_))) {

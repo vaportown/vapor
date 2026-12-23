@@ -1205,9 +1205,7 @@ impl Screen {
         let row = &self.frame.rows[at];
         // The search field can stay in view without its result, and the button of setup
         // without the price above it.
-        if self.focus == Which::Sessions && row.cursor.is_some()
-            || self.focus == Which::Setup && row.cut.missing
-        {
+        if self.focus == Which::Sessions && row.cursor.is_some() || row.is_unread() {
             return false;
         }
         if self.focus == Which::Sessions && self.has_tiles() {
@@ -1275,6 +1273,7 @@ impl Screen {
         }
         let row = &self.frame.rows[hit.row];
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
+        let unread = row.is_unread();
         let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
         let lists =
             region == Region::Main && hit.which != Which::Prompt && !count && !row.key.is_empty();
@@ -1297,7 +1296,7 @@ impl Screen {
             scroll.offset = offset;
             return;
         }
-        if hit.which == Which::Setup && cut.missing {
+        if unread {
             return;
         }
         scroll.tapped = tapped;

@@ -11,7 +11,7 @@
 //! The quality of new sessions stands above them. It has a value and no mark, because neither
 //! of its values means off.
 
-use crate::view::{CellWidth, Line, Piece, Tap, Tone, wrap};
+use crate::view::{Line, Piece, Tap, Tone, wrap};
 use std::collections::BTreeMap;
 use vapor_proto::home::HomeRequest;
 use vapor_proto::settings::{Quality, Setting, Settings};
@@ -29,6 +29,8 @@ pub const ALL: [Setting; 7] = [
 
 /// Cells before a value, and between the names and the sentences beside them.
 const GAP: usize = 2;
+/// Cells of a mark and the space after it.
+const MARK: usize = 4;
 /// With fewer cells than this, a sentence beside its name would be a tall and narrow column.
 const LEAST: usize = 36;
 
@@ -178,8 +180,9 @@ impl Item {
         }
     }
 
-    /// Its name, with a mark before it or a value after it.
-    fn head(&self) -> Vec<Piece> {
+    /// Its name, with a mark before it or a value after it. The narrowest phone has no room for
+    /// the longest name in one row.
+    fn head(&self, width: usize) -> Vec<Vec<Piece>> {
         let quiet = self.fixed || self.idle;
         let tone = if quiet { Tone::Dim } else { Tone::Text };
         let label = self.value.label();
@@ -188,48 +191,53 @@ impl Item {
             // change, also without color.
             Value::Switch(_, on) => {
                 let mark = if on { "[✓]" } else { "[ ]" };
-                vec![Piece::new(tone, format!("{mark} {label}"))]
+                let rows = wrap(&format!("{mark} {label}"), width, MARK);
+                rows.into_iter()
+                    .map(|row| vec![Piece::new(tone, row)])
+                    .collect()
             }
             Value::Quality(quality) => {
                 let name = Piece::new(tone, format!("{label}{:GAP$}", ""));
                 let value = Piece::new(tone, quality.label());
                 if self.fixed {
-                    return vec![name, value];
+                    return vec![vec![name, value]];
                 }
                 let arrow = |arrow: &str| Piece::new(Tone::Dim, arrow);
-                vec![name, arrow("‹ "), value, arrow(" ›")]
+                vec![vec![name, arrow("‹ "), value, arrow(" ›")]]
             }
         }
     }
 
-    /// The cell after its name and its value.
+    /// The cell after its name and its value, when they have one row.
     fn ends(&self) -> usize {
-        self.indent() + self.head().iter().map(Piece::width).sum::<usize>()
+        let head = self.head(usize::MAX);
+        self.indent() + head.iter().flatten().map(Piece::width).sum::<usize>()
     }
 
     /// The sentence begins at the cell `beside` of the row with the name, or else under the name.
     fn lines(&self, beside: Option<usize>, width: usize) -> Vec<Line> {
         let mark = match self.value {
-            Value::Switch(..) => "[✓] ".width(),
+            Value::Switch(..) => MARK,
             Value::Quality(_) => 0,
         };
         let at = beside.unwrap_or(self.indent() + mark);
         let mut says = wrap(&self.says, width.saturating_sub(at), 0).into_iter();
-        let mut first = self.head();
-        if beside.is_some() {
+        let mut head = self.head(width.saturating_sub(self.indent()));
+        if let (Some(at), Some(row)) = (beside, head.first_mut()) {
             let space = " ".repeat(at - self.ends());
             let words = says.next().unwrap_or_default();
-            first.push(Piece::new(Tone::Dim, space + &words));
+            row.push(Piece::new(Tone::Dim, space + &words));
         }
-        let rows = says.map(|row| (at, vec![Piece::new(Tone::Dim, row)]));
-        let rows = [(self.indent(), first)].into_iter().chain(rows);
+        let head = head.into_iter().map(|row| (self.indent(), row));
+        let says = says.map(|row| (at, vec![Piece::new(Tone::Dim, row)]));
         let name = self.value.name();
-        rows.map(|(indent, left)| Line {
-            indent: u16::try_from(indent).unwrap_or(u16::MAX),
-            tap: Some(Tap(name.into())),
-            ..Line::new(name, left)
-        })
-        .collect()
+        head.chain(says)
+            .map(|(indent, left)| Line {
+                indent: u16::try_from(indent).unwrap_or(u16::MAX),
+                tap: Some(Tap(name.into())),
+                ..Line::new(name, left)
+            })
+            .collect()
     }
 }
 
