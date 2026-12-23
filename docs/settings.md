@@ -19,6 +19,8 @@ With summaries on, run `vapor settings summarize-sessions` to see which clients 
 
 Turning summaries on with `vapor settings summarize-sessions on` gives Claude permission to read new sessions. To allow Codex and Antigravity too, accept **Summarize sessions** when the screen names all three clients.
 
+If you kept the defaults in 0.7.85, summaries cover only Claude Code sessions until you accept that notice. Accepting it also lets Vapor read Codex and Antigravity sessions that began after you turned summaries on, starting with their first turn. Vapor keeps the chapters it already wrote.
+
 Each summary uses the plan allowance of the login that writes it. Vapor uses Trail’s reference prices to count that usage toward a shared daily limit of 20 cents. Vapor charges no separate fee for summaries.
 
 ## What each setting controls

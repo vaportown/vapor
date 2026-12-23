@@ -431,6 +431,12 @@ fn claude_sign_in_expired(row: &Value) -> bool {
         && (row["apiErrorStatus"].is_null() || row["apiErrorStatus"] == 401)
 }
 
+/// Whether this row says that the login itself can't go on. It shows no progress, so the
+/// work before it must still be told from a request that nobody began.
+pub(crate) fn claude_refused(row: &Value) -> bool {
+    claude_usage_limit(row) || claude_sign_in_expired(row) || claude_account_held(row)
+}
+
 fn claude_summary(row: &Value, kind: FailureKind) -> String {
     if kind == FailureKind::AccountHeld {
         return CLAUDE_ACCOUNT_HELD.to_owned();
@@ -1388,13 +1394,7 @@ pub fn handoff_progress(
                 Some("user" | "attachment") => crate::claude::request_text(&row)
                     .as_deref()
                     .map_or(Unknown, request),
-                Some("assistant")
-                    if claude_usage_limit(&row)
-                        || claude_sign_in_expired(&row)
-                        || claude_account_held(&row) =>
-                {
-                    continue;
-                }
+                Some("assistant") if claude_refused(&row) => continue,
                 Some("assistant") => progress,
                 Some("queue-operation") if row["operation"] == "enqueue" => continue,
                 Some("queue-operation") => Unknown,

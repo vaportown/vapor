@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
-use vapor_proto::home::{Family, Secs};
+use vapor_proto::home::Secs;
 use vapor_proto::missions::{Act, Author, MissionRecord};
 use vapor_store::VaporStore;
 use vapor_store::missions::{Delivery, Managed};
@@ -153,7 +153,7 @@ pub(crate) fn act(
         room: Room::Empty { until: None },
         rex: false,
         folder: Folder::Own,
-        usual: Family::Opus,
+        usual: crate::home::missions::default_model(state),
     };
     for _ in 0..32 {
         let found = db.managed_mission(mission)?;
@@ -293,7 +293,7 @@ pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Cop
 fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
     use vapor_core::missions::{Login, Outcome};
     use vapor_proto::AccountId;
-    use vapor_proto::home::Client;
+    use vapor_proto::home::{Client, Family};
     use vapor_proto::missions::{EntryKind, ManagerAnswer};
     use vapor_store::VaporStore;
     use vapor_store::missions::{NewEntry, NewMission};
