@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn the_session_that_was_used_last_comes_next() {
-        let minutes = |n| Some(Duration::from_secs(n * 60));
+        let minutes = |n: u64| Some(Duration::from_secs(n * 60));
         let pauses = [minutes(1), minutes(30), minutes(300), None].map(pause);
         assert!(pauses.is_sorted_by(|a, b| a < b), "{pauses:?}");
     }
