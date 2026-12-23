@@ -5851,7 +5851,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         match active.send_turn_while(&bytes, &router, input_at_detection, || {
                             inbox.write_current(unix_ms(SystemTime::now()))
                         }) {
-                            Ok(true) => {}
+                            Ok(true) => self.note_reply(&inbox),
                             Ok(false) => inbox.withheld(),
                             Err(_) => inbox.write_failed(),
                         }

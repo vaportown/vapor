@@ -113,6 +113,7 @@ impl VaporStore {
                 typed,
             ),
             PoolEvent::HandoffCommitted(move_to) => {
+                self.add_missed_limit(&move_to.session_id, progress, now)?;
                 self.lock().conn.execute(
                     "UPDATE session_limit_history SET
                         action = CASE WHEN provider = ?4 THEN 'moved' ELSE 'changed_client' END,
@@ -135,18 +136,18 @@ impl VaporStore {
             }
             PoolEvent::SessionStatus { session_id, .. }
             | PoolEvent::SessionEnded { session_id, .. } => {
-                let closed = matches!(event, PoolEvent::SessionEnded { .. });
+                self.add_missed_limit(session_id, progress, now)?;
                 let answer = progress
                     .and_then(|p| p.first_answer_at_secs)
                     .filter(|at| *at >= seen && *at <= now);
                 let waited = progress.is_some_and(|p| p.waited);
-                if !closed && answer.is_none() && !typed && !waited {
-                    return Ok(());
-                }
-                self.lock().conn.with_tx(|db| {
-                    if let Some(progress) = progress {
+                if let Some(progress) = progress
+                    && (answer.is_some() || typed || waited)
+                {
+                    self.lock().conn.with_tx(|db| {
                         // An older wrapper only names the second. Accept that
                         // when it identifies exactly one limit for the session.
+                        // An answer can also arrive after the daemon gave up on it.
                         db.execute(
                             "UPDATE session_limit_history SET
                                action = CASE WHEN ?3 AND action = 'nothing' THEN 'waited' ELSE action END,
@@ -161,7 +162,9 @@ impl VaporStore {
                                next_account_id = CASE WHEN ?5 IS NULL THEN next_account_id ELSE coalesce(next_account_id, account_id) END,
                                next_model = CASE WHEN ?5 IS NULL THEN next_model ELSE coalesce(?6, next_model) END,
                                next_effort = CASE WHEN ?5 IS NULL THEN next_effort ELSE coalesce(?7, next_effort) END
-                             WHERE session_id = ?1 AND seen_at_secs = ?2 AND outcome IS NULL
+                             WHERE session_id = ?1 AND seen_at_secs = ?2
+                               AND (outcome IS NULL OR (?5 IS NOT NULL AND outcome = 'stood'
+                                   AND first_answer_at_secs IS NULL))
                                AND (account_id = ?9 OR (?9 IS NULL AND 1 = (
                                    SELECT count(*) FROM session_limit_history
                                    WHERE session_id = ?1 AND seen_at_secs = ?2
@@ -178,20 +181,77 @@ impl VaporStore {
                                 progress.from_account.as_ref().map_or(SqlVal::Null, login_id),
                             ],
                         )?;
-                    }
-                    if closed {
-                        db.execute(
-                            "UPDATE session_limit_history SET outcome =
-                              CASE WHEN moved_at_secs + ?3 <= ?2 THEN 'stood' ELSE 'closed' END
-                             WHERE session_id = ?1 AND outcome IS NULL",
-                            &[session_id.0.as_str().into(), now.into(), LimitProgress::ANSWER_WAIT_SECS.into()],
-                        )?;
-                    }
-                    Ok(())
-                })
+                        // The login after a move can be full as well, and the session moves
+                        // once more. Its answer then ends the limits before this one too.
+                        if let Some(at) = answer {
+                            db.execute(
+                                "UPDATE session_limit_history SET
+                                   person_typed = person_typed OR ?4, first_answer_at_secs = ?3,
+                                   outcome = CASE WHEN person_typed OR ?4
+                                       THEN 'person_stepped_in' ELSE 'went_on' END
+                                 WHERE session_id = ?1 AND seen_at_secs < ?2
+                                   AND moved_at_secs <= ?3 AND moved_at_secs + ?5 > ?3
+                                   AND first_answer_at_secs IS NULL
+                                   AND (outcome IS NULL OR outcome = 'stood')",
+                                &[
+                                    session_id.0.as_str().into(),
+                                    seen.into(),
+                                    at.into(),
+                                    typed.into(),
+                                    LimitProgress::ANSWER_WAIT_SECS.into(),
+                                ],
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                if matches!(event, PoolEvent::SessionEnded { .. }) {
+                    self.end_session_limits(&session_id.0, now)?;
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
+    }
+
+    /// The daemon can have been away when the session reached its limit. Every later report
+    /// names that limit, so the first one that arrives adds its row. By then the model can be
+    /// the next login's, so the row leaves it out.
+    fn add_missed_limit(
+        &self,
+        session: &SessionId,
+        progress: Option<&LimitProgress>,
+        now: u64,
+    ) -> Result<(), String> {
+        let Some(facts) = progress else { return Ok(()) };
+        let (Some(account), Some(provider)) = (facts.from_account.clone(), facts.provider) else {
+            return Ok(());
+        };
+        let limit = SessionLimit {
+            session,
+            account,
+            provider,
+            kind: facts.kind,
+            model: None,
+            effort: None,
+            seen_at_secs: facts.seen_at_secs.min(now),
+        };
+        self.insert_limit(&limit, now, false, facts.person_typed)
+    }
+
+    /// Nobody answers once the session's program is gone. A closed pane takes it away before it
+    /// can say so.
+    pub fn end_session_limits(&self, session: &str, now: u64) -> Result<usize, String> {
+        self.lock().conn.execute(
+            "UPDATE session_limit_history SET outcome =
+              CASE WHEN moved_at_secs + ?3 <= ?2 THEN 'stood' ELSE 'closed' END
+             WHERE session_id = ?1 AND outcome IS NULL",
+            &[
+                session.into(),
+                now.into(),
+                LimitProgress::ANSWER_WAIT_SECS.into(),
+            ],
+        )
     }
 
     /// A move that never answered survives a daemon restart. Waiting for

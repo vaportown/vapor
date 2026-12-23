@@ -4575,6 +4575,11 @@ impl DaemonState {
                 vapor_events::Origin::INTERNAL,
                 self.event_log().session_record(session).as_deref(),
             );
+            if let Ok(db) = self.vapor_store()
+                && let Err(error) = db.end_session_limits(session, now)
+            {
+                eprintln!("vapord: could not close a session's limits: {error}");
+            }
         }
         if settled.is_empty() {
             return Ok(0);

@@ -158,7 +158,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut watch = self.limit_record.borrow_mut();
         let current = watch.as_mut()?;
         match event {
-            PoolEvent::LimitHit { .. } => {}
+            // From here on the daemon can add the limit itself, should this report not reach it.
+            PoolEvent::LimitHit { provider, .. } => current.facts.provider = Some(*provider),
             PoolEvent::HandoffCommitted(receipt) => {
                 current.deadline =
                     Some(Instant::now() + Duration::from_secs(LimitProgress::ANSWER_WAIT_SECS));
@@ -176,6 +177,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         current.note_input();
         Some(current.facts.clone())
+    }
+
+    /// The person's words can also come from another window, without a key in this one.
+    pub(super) fn note_reply(&self, inbox: &Inbox) {
+        if inbox.confirming_reply()
+            && let Some(current) = self.limit_record.borrow_mut().as_mut()
+            && current.first_key_ms.is_none()
+        {
+            current.first_key_ms = Some(unix_ms(SystemTime::now()).max(current.since_ms));
+            current.facts.person_typed = true;
+        }
     }
 
     pub(super) fn observe_limit(&self, active: &LivePty, reader: &mut FailureReader, parked: bool) {
