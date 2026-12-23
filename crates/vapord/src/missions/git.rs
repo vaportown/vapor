@@ -502,33 +502,32 @@ fn git_output(at: &Path, args: &[&str], limit: Duration) -> Result<std::process:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::missions::bench::git as run;
 
     const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Cache directory\n";
 
     /// A repository with one commit, and a place for worktrees.
     fn bench() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        bench_ignoring("")
+    }
+
+    fn bench_ignoring(patterns: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (app, state) = (root.join("app"), root.join("state"));
         std::fs::create_dir_all(app.join("web")).unwrap();
-        run(&app, &["init", "-q", "-b", "main"]);
+        run(&app, &["init", "-q", "--template=", "-b", "main"]);
         std::fs::write(app.join("web/a.txt"), "one\n").unwrap();
+        if !patterns.is_empty() {
+            std::fs::write(app.join(".gitignore"), patterns).unwrap();
+        }
         commit(&app, "Start");
         (dir, app, state)
     }
 
-    fn run(at: &Path, args: &[&str]) -> String {
-        let own = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
-        let args: Vec<_> = own.iter().chain(args).copied().collect();
-        quick(at, &args).unwrap()
-    }
-
     fn commit(at: &Path, message: &str) {
         run(at, &["add", "-A"]);
-        run(
-            at,
-            &["-c", "commit.gpgsign=false", "commit", "-qm", message],
-        );
+        run(at, &["commit", "-qm", message]);
     }
 
     #[test]
@@ -595,9 +594,7 @@ mod tests {
 
     #[test]
     fn a_copy_stays_until_its_work_is_merged() {
-        let (_dir, app, state) = bench();
-        std::fs::write(app.join(".gitignore"), "target/\n").unwrap();
-        commit(&app, "Ignore the cache");
+        let (_dir, app, state) = bench_ignoring("target/\n");
         let work = copy(&state, &app, "m-1", "w1").unwrap().folder;
         let its = &kept(&state)[0];
         let base = run(&app, &["rev-parse", "HEAD"]);
@@ -650,12 +647,10 @@ mod tests {
 
     #[test]
     fn ignored_output_folders_keep_their_reports_without_a_cache_marker() {
-        let (_dir, app, state) = bench();
         let folders = [
             "build", "dist", "out", ".next", "target", ".venv", "scratch",
         ];
-        std::fs::write(app.join(".gitignore"), folders.join("\n")).unwrap();
-        commit(&app, "Ignore output");
+        let (_dir, app, state) = bench_ignoring(&folders.join("\n"));
         let work = copy(&state, &app, "m-1", "w1").unwrap().folder;
         for name in folders {
             let dir = work.join(name);
@@ -683,14 +678,8 @@ mod tests {
 
     #[test]
     fn an_ignored_report_keeps_the_copy_but_build_caches_can_go() {
-        let (_dir, app, state) = bench();
         let caches = ["target", "node_modules", ".venv", "__pycache__", "scratch"];
-        std::fs::write(
-            app.join(".gitignore"),
-            format!("reports/\n{}", caches.join("\n")),
-        )
-        .unwrap();
-        commit(&app, "Ignore reports and caches");
+        let (_dir, app, state) = bench_ignoring(&format!("reports/\n{}", caches.join("\n")));
         let worker = copy(&state, &app, "m-1", "w1").unwrap();
         let work = &worker.folder;
         let its = &kept(&state)[0];
@@ -740,9 +729,7 @@ mod tests {
 
     #[test]
     fn only_untracked_finder_metadata_can_go_without_a_cache_marker() {
-        let (_dir, app, state) = bench();
-        std::fs::write(app.join(".gitignore"), "/.DS_Store\n!web/.DS_Store\n").unwrap();
-        commit(&app, "Ignore Finder metadata at the root");
+        let (_dir, app, state) = bench_ignoring("/.DS_Store\n!web/.DS_Store\n");
         let worker = copy(&state, &app, "m-1", "w1").unwrap();
         let work = &worker.folder;
         for path in [".DS_Store", "web/.DS_Store"] {

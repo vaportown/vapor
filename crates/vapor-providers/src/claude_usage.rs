@@ -2198,6 +2198,7 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
     /// Every login waits for the pass, so a client that leaves a helper behind with its output
     /// open mustn't hold it.
     #[test]
+    #[ignore = "waits for the probe deadline with an open pipe (scripts/long-tests.sh)"]
     fn a_probe_ends_although_a_helper_keeps_the_output_open() {
         let dir = test_dir();
         let client = dir.join("claude");
