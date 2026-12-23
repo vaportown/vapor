@@ -2293,8 +2293,9 @@ fn a_worker_moves_only_to_a_client_with_a_model_that_its_mission_allows() {
         let saved = bed.stand.tokio.block_on(state.upsert_account(row));
         saved.unwrap();
     }
-    // The worker reached the limit of its login.
-    let moves = |provider| {
+    // The worker is on one client, and its wrapper asks for a login of one.
+    let moves = |from, provider| {
+        bed.stand.change(&session, |t| t.provider = from);
         let request = vapor_proto::AcquireLeaseRequest {
             session_id: wrapper.clone(),
             host_id: state.host_id().clone(),
@@ -2320,25 +2321,23 @@ fn a_worker_moves_only_to_a_client_with_a_model_that_its_mission_allows() {
         db.edit_mission(&id, &edit, Author::Person, None, bed.now())
             .unwrap();
     };
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
     let there = Some("codex:work".to_owned());
-    assert_eq!(moves(ProviderKind::Claude), there);
+    assert_eq!(moves(claude, claude), there);
     allow(&[Family::Opus]);
-    assert_eq!(moves(ProviderKind::Claude), None);
+    assert_eq!(moves(claude, claude), None);
     // Some wrappers ask for the other client by its name.
-    assert_eq!(moves(ProviderKind::Codex), None);
+    assert_eq!(moves(claude, codex), None);
+    // Where it is, it can go on, whatever the list says.
+    assert_eq!(moves(codex, codex), there);
     allow(&[Family::Opus, Family::Astra]);
-    assert_eq!(moves(ProviderKind::Claude), there);
-
-    // It has moved. It goes on there whatever the list says, and goes back only if the list
-    // allows the model that it had before.
-    bed.stand
-        .change(&session, |t| t.provider = ProviderKind::Codex);
+    assert_eq!(moves(claude, claude), there);
+    // It goes back only to a model that is allowed.
     let closed = || bed.stand.tokio.block_on(closed_to(&state, &wrapper));
-    allow(&[Family::Opus]);
-    assert_eq!(moves(ProviderKind::Codex), there);
+    bed.stand.change(&session, |t| t.provider = codex);
     assert!(closed().is_empty());
     allow(&[Family::Astra]);
-    assert_eq!(closed(), [full.clone()]);
+    assert_eq!(closed(), [full]);
 }
 
 #[test]
