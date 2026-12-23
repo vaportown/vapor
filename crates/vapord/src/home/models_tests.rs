@@ -108,6 +108,7 @@ fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
     }
 }
 
+// [prompt.newest]
 #[tokio::test]
 async fn a_row_has_what_some_login_offers_at_its_newest_release() {
     let place = Place::new();
@@ -227,6 +228,7 @@ async fn opencode_has_a_row_once_the_person_set_it_up() {
     );
 }
 
+// [prompt.default]
 #[tokio::test]
 async fn the_default_follows_the_logins_until_the_person_sets_one() {
     let place = Place::new();
@@ -300,6 +302,30 @@ async fn the_screen_hears_in_which_folder_vapor_was_typed_also_without_rex() {
     carry_out(&place.1, typed(None)).await;
     assert!(!changes.has_changed().unwrap());
     assert_eq!(choices(&place.1).typed, now.typed);
+}
+
+// [prompt.mission]
+#[tokio::test(start_paused = true)]
+async fn a_prompt_for_a_mission_becomes_its_brief() {
+    let place = Place::new();
+    let prompt = "Keep the tests green.\nAsk before a release.";
+    let start = HomeRequest::Start {
+        key: "one".into(),
+        prompt: prompt.into(),
+        choice: Choice {
+            target: Target::Mission,
+            effort: None,
+            folder: Some("/src/api".into()),
+        },
+    };
+    let reply = carry_out(&place.1, start).await;
+    let missions = place.1.vapor_store().unwrap().mission_records().unwrap();
+    let [mission] = &missions[..] else {
+        panic!("{reply:?} left {} missions", missions.len());
+    };
+    assert_eq!((&*mission.brief, &*mission.folder), (prompt, "/src/api"));
+    let id = mission.id.clone();
+    assert_eq!(reply, HomeReply::Started { id });
 }
 
 #[tokio::test]

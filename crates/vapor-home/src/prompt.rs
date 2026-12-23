@@ -988,6 +988,7 @@ mod tests {
         t
     }
 
+    // [prompt.board]
     #[test]
     fn the_board_looks_like_the_drawing_on_a_wide_pane() {
         let want = " Fix the flaky upload test
@@ -1107,6 +1108,7 @@ mod tests {
 
     // ---- The number of presses ----
 
+    // [prompt.names]
     #[test]
     fn the_keys_of_the_report_start_what_it_says() {
         for (words, wanted) in [
@@ -1204,6 +1206,7 @@ mod tests {
 
     // ---- What Enter does ----
 
+    // [prompt.start]
     #[test]
     fn enter_starts_in_the_background_and_then_opens_what_it_started() {
         let mut t = Try::new();
@@ -1275,6 +1278,7 @@ mod tests {
         ));
     }
 
+    // [prompt.used-up]
     #[test]
     fn a_used_up_model_says_when_it_returns_and_starts_nothing() {
         let mut t = drawing();
@@ -1362,6 +1366,7 @@ mod tests {
         assert_eq!(t.text(), "b", "the one that was refused");
     }
 
+    // [prompt.start-once]
     #[test]
     fn a_restart_loses_no_prompt_and_starts_none_twice() {
         let mut t = Try::new();
@@ -1400,6 +1405,7 @@ mod tests {
         t.prompt.pick.choice(&t.home).folder.unwrap()
     }
 
+    // [prompt.choice]
     #[test]
     fn the_next_prompt_goes_to_the_folder_where_vapor_was_typed() {
         let mut t = Try::empty();
@@ -1448,6 +1454,7 @@ mod tests {
         assert_eq!(folder(&t), API);
     }
 
+    // [prompt.start]
     #[test]
     fn the_next_start_goes_to_the_same_folder_before_the_daemon_says_so() {
         let mut t = Try::empty();
@@ -1508,6 +1515,7 @@ mod tests {
 
     // ---- Text and names ----
 
+    // [prompt.names]
     #[test]
     fn text_with_an_at_sign_stays_text() {
         for (words, text) in [
@@ -1696,6 +1704,7 @@ mod tests {
     }
 
     proptest! {
+        // [prompt.choice] [prompt.your-model]
         #[test]
         fn enter_starts_what_the_choice_line_said(
             pressed in proptest::collection::vec((any_key(), any::<bool>()), 0..60),
