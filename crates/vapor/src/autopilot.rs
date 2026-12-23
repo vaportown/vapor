@@ -36,7 +36,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
-    StatusReport,
+    ResumeQuestion, StatusReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -550,6 +550,22 @@ impl LaunchQuestion for AccountCopyQuestion {
     }
 }
 
+impl LaunchQuestion for ResumeQuestion {
+    fn next_step(&self) -> FolderStep {
+        ResumeQuestion::next_step(self)
+    }
+
+    /// It is about the conversation that Vapor opened.
+    fn names_only(&self, _: &[String], _: &[String]) -> Option<bool> {
+        Some(true)
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.accept == previous.accept
+            && one_row_closer(previous.selected, self.selected, self.accept)
+    }
+}
+
 /// Answers one launch question, one key at a time.
 ///
 /// Enter is sent exactly once, only while the pointer is drawn on the accepting choice,
@@ -599,6 +615,11 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             answered: false,
             left: None,
         }
+    }
+
+    /// An answerer for another question of the same client.
+    pub(crate) fn beside<R: LaunchQuestion>(&self) -> LaunchAnswerer<R> {
+        LaunchAnswerer::new(true, Vec::new(), self.started, self.pace)
     }
 
     /// Lets an answer cover the repositories with these roots.
@@ -1482,6 +1503,8 @@ pub struct Continuation {
     /// Enter still to be sent for a typed sentence: when it is due, and when the sentence
     /// went in (Unix milliseconds), and the failure that authorized it.
     pending_enter: Option<(Instant, u64, String)>,
+    /// The same three for the last Enter, until the wrapper says what became of it.
+    entered: Option<(Instant, u64, String)>,
     gave_up_on: Option<String>,
     /// This client was seen running a turn. Until it has, it has written no conversation
     /// of its own, and one found on disk would be somebody else's.
@@ -1509,6 +1532,7 @@ impl Continuation {
             next_read: None,
             waiting: None,
             pending_enter: None,
+            entered: None,
             gave_up_on: None,
             turn_seen: false,
             prompt: CONTINUE_PROMPT,
@@ -1532,6 +1556,7 @@ impl Continuation {
         self.next_read = None;
         self.waiting = None;
         self.pending_enter = None;
+        self.entered = None;
         self.turn_seen = false;
     }
 
@@ -1553,8 +1578,20 @@ impl Continuation {
         }
     }
 
-    /// Discard the planned Enter if the text write failed or lost its permission.
-    /// A partial write may have reached the editor. Keep the attempt charged.
+    /// Nothing of the last action reached the client: it was drawing, or the settings took a
+    /// moment to read. A sentence that didn't go in is no attempt. Its Enter is tried again
+    /// until its time is over.
+    pub(crate) fn refused(&mut self) {
+        if let Some(enter) = self.entered.take() {
+            self.pending_enter = Some(enter);
+        } else {
+            self.attempts_ms.pop();
+            self.withheld();
+        }
+    }
+
+    /// Discard the planned Enter if a write failed part-way or lost its permission.
+    /// The sentence may have reached the editor. Keep the attempt charged.
     pub(crate) fn withheld(&mut self) {
         self.pending_enter = None;
         self.idle_since = None;
@@ -1645,7 +1682,7 @@ impl Continuation {
                     return ContinueAction::Nothing;
                 }
             }
-            self.pending_enter = None;
+            self.entered = self.pending_enter.take();
             self.idle_since = None;
             self.next_read = None;
             return ContinueAction::Type(b"\r".to_vec());
@@ -1698,6 +1735,7 @@ impl Continuation {
                 match modes.typed_text(self.prompt) {
                     Ok(bytes) => {
                         self.attempts_ms.push(now_ms);
+                        self.entered = None;
                         self.pending_enter =
                             Some((now + self.pace.enter_delay, now_ms, failure.id));
                         ContinueAction::Type(bytes)
@@ -3776,6 +3814,43 @@ mod tests {
             );
             assert!(!c.typing());
         }
+    }
+
+    /// Before a write the wrapper asks for the settings and for a quiet terminal, and gets
+    /// neither for a moment on a busy computer. That must not end the work.
+    #[test]
+    fn a_retry_that_could_not_be_typed_is_tried_again() {
+        let (mut c, at, ms) = typed_and_awaiting_enter();
+        let modes = TermModes::default();
+        let mut read = || Some(failure("f1", STARTED_MS + 60_000, 1));
+        let seen = |after: Duration, at_empty_prompt| Observed {
+            now: at + after,
+            now_ms: ms + after.as_millis() as u64,
+            at_empty_prompt,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        let sentence = ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec());
+        let enter = ContinueAction::Type(b"\r".to_vec());
+        // The sentence did not go in, so it is typed again after the next quiet moment.
+        c.refused();
+        assert!(!c.typing());
+        let again = IDLE_SETTLE * 2;
+        c.tick(seen(IDLE_SETTLE, true), &modes, &mut read);
+        assert_eq!(c.tick(seen(again, true), &modes, &mut read), sentence);
+        // Its Enter did not go in. It is due until its time is over.
+        for wait in [ENTER_DELAY, ENTER_DELAY * 2] {
+            assert_eq!(c.tick(seen(again + wait, false), &modes, &mut read), enter);
+            c.refused();
+            assert!(c.typing());
+        }
+        let late = again + ENTER_DELAY + Pace::default().answer_grace;
+        assert_eq!(
+            c.tick(seen(late, false), &modes, &mut read),
+            ContinueAction::Nothing
+        );
+        assert!(!c.typing());
     }
 
     #[test]
