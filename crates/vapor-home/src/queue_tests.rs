@@ -3120,6 +3120,15 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     all
 }
 
+/// What the last row says that Enter does. A narrow one says only that it does something.
+fn enter(frame: &Frame) -> Option<String> {
+    let mut says = spots(frame).map(|spot| says(&spot.what));
+    says.find_map(|says| {
+        let mut words = says.split_whitespace().skip_while(|word| *word != "↵");
+        words.nth(1).map(str::to_owned)
+    })
+}
+
 /// The highlighted answer.
 fn lit(frame: &Frame) -> Option<String> {
     let mut answers = spots(frame).filter(|spot| spot.tap.is_some());
@@ -3158,7 +3167,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     let mut answered = Vec::new();
     // When the person sent spoken words, and what was there then. They go out later.
     let mut spoken: Vec<(u64, HashMap<String, u64>)> = Vec::new();
-    let mut on = None;
+    let (mut on, mut does) = (None, None);
     // Every word that was on screen for a moment, and since when those have been there that are
     // there right now.
     let (mut read, mut there) = (HashSet::new(), HashMap::<String, u64>::new());
@@ -3171,9 +3180,11 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
         let comes = voice.now().state == State::Finishing;
         // What the person means: what is highlighted, or what they tap on. A tap on a key's name
         // is as good as the key.
-        let mut means = on.take().filter(|_| pressed(Code::Enter));
+        let does: Option<String> = std::mem::take(&mut does);
+        let enter = pressed(Code::Enter) && does.is_none_or(|does| does == "send");
+        let mut means = on.take().filter(|_| enter);
         let field = |on: &String| ["Write an answer", "Other…", "Send"].contains(&on.as_str());
-        let mut sends = pressed(Code::Enter) && means.as_ref().is_none_or(field);
+        let mut sends = enter && means.as_ref().is_none_or(field);
         let mut cancels = pressed(Code::Esc);
         match act {
             Act::Key(key) => screen.input(Input::Key(*key), ms),
@@ -3239,7 +3250,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             let meant = |words: &str| match &means {
                 Some(on) => on == words,
                 // In a low pane, only the last row can say what is highlighted.
-                None => pressed(Code::Enter),
+                None => enter,
             };
             let by_hand = match &given {
                 Given::One(answer) => meant(&format!("{id}v{seen}a{answer}")),
@@ -3299,7 +3310,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             }
         }
         let now = on_screen(screen.frame());
-        on = lit(screen.frame());
+        (on, does) = (lit(screen.frame()), self::enter(screen.frame()));
         let mut spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
         let sign = |what: &What| match what {
             What::Words(text, _) => text.as_str().split_whitespace().any(|w| w == "Voice"),
@@ -3489,6 +3500,26 @@ fn enter_on_another_answer_sends_that_answer_and_not_the_words() {
     let no = answer("go", Given::One("no".into()));
     assert_eq!(press(&mut queue, &home, &[Code::Enter]), no);
     assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+}
+
+/// Outside the field, Enter opens it again. The last row says so.
+// [queue.person-answers]
+#[test]
+fn enter_outside_the_field_opens_it_and_sends_nothing() {
+    let reply = Reply::One {
+        answers: answers(&[("yes", "Yes"), ("other", "Other…")]),
+    };
+    let home = home([need("go", "Go on", "Go on with it?", reply)]);
+    let (mut queue, voice) = speaking_to(&home, 1);
+    press(&mut queue, &home, &[Code::Up]);
+    assert_eq!(voice.now().state, State::Finishing);
+    let last = foot(&queue, &home, WIDE);
+    assert_eq!(last, "Question · Your own words  ↵ write");
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert!(foot(&queue, &home, WIDE).contains("↵ send"));
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+    let sent = Did::And(Then::Ask(said(&home.needs[0], "Settings and themes.")));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), sent);
 }
 
 /// "Send" is about the words from wherever the highlight is.
