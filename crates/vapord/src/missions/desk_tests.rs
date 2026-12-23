@@ -1778,6 +1778,7 @@ fn a_session_opens_again_once_the_program_in_its_old_pane_is_gone() {
     }
 }
 
+// [missions.start-once]
 #[tokio::test]
 async fn reopening_waits_for_a_writable_receipt_before_asking_rex() {
     use crate::home::actions::{reopen, tests::opens};
@@ -1788,11 +1789,12 @@ async fn reopening_waits_for_a_writable_receipt_before_asking_rex() {
     let state = fake.daemon();
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
+    let home = state.effective_home_dir();
     let mut session = task("docs");
+    session.cwd = home.to_string_lossy().into_owned();
     closed(&mut session);
     state.add_session(session).await.unwrap();
 
-    let home = state.effective_home_dir();
     let receipt = folder_of(&state).join("starts/docs");
     std::fs::create_dir_all(&receipt).unwrap();
     let error = mission_receipts::allow(&home, "docs", "again").unwrap_err();
