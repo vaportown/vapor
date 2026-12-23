@@ -4214,7 +4214,20 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, use_reserve, false).await
+        self.acquire_next(req, local, use_reserve, None).await
+    }
+
+    /// Grants nothing when more than `at_work` sessions work on a login that the request leaves
+    /// in. Another one was faster then, and the session has to look again.
+    pub(crate) async fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        local: bool,
+        use_reserve: bool,
+        at_work: Option<u32>,
+    ) -> io::Result<Option<Lease>> {
+        self.acquire_by(req, local, use_reserve, false, at_work)
+            .await
     }
 
     /// For a session that opens again while no login of its client has room.
@@ -4223,7 +4236,7 @@ impl DaemonState {
         req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, false, true).await
+        self.acquire_by(req, local, false, true, None).await
     }
 
     async fn acquire_by(
@@ -4232,6 +4245,7 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
         at_limit: bool,
+        at_work: Option<u32>,
     ) -> io::Result<Option<Lease>> {
         if local
             && req.allow_cross_provider
@@ -4288,7 +4302,7 @@ impl DaemonState {
                     slot: &slot,
                     reserve: reserve.as_deref(),
                 };
-                self.lease_in_order(&mut ledger, &req, now, selection)
+                self.lease_in_order(&mut ledger, &req, now, selection, at_work)
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);

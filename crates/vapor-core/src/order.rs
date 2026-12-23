@@ -113,9 +113,6 @@ pub struct Answer {
     /// Which line of the list fitted.
     pub line: u8,
     pub step: Step,
-    /// The logins that are as good for a move. When several sessions ask at once, each gets the
-    /// same answer, and the pool spreads them over these.
-    pub or: Vec<AccountId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,29 +473,11 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         (at.is_none(), at.unwrap_or(0))
     }
 
-    /// Goes to the first login of the best place, by `then` and by its name.
-    fn go<K: Ord>(
-        &self,
-        line: u8,
-        logins: impl Iterator<Item = &'a Login>,
-        then: impl Fn(&Login) -> K,
-    ) -> Option<Answer> {
-        let place = |login: &Login| (self.place(login), (self.offers)(login));
-        let mut logins: Vec<_> = logins.collect();
-        let best = logins.iter().map(|login| place(login)).min()?;
-        logins.retain(|login| place(login) == best);
-        logins.sort_by_key(|login| (then(login), &login.id));
-        let mut ids = logins.into_iter().map(|login| login.id.clone());
-        Some(Answer {
-            line,
-            step: Step::Move(ids.next()?),
-            or: ids.collect(),
-        })
-    }
-
-    fn best_move(&self, line: u8, logins: impl Iterator<Item = &'a Login>) -> Option<Answer> {
-        let with_room = logins.filter(|login| self.has_room(login));
-        self.go(line, with_room, |login| self.expires(login))
+    fn best_move(&self, logins: impl Iterator<Item = &'a Login>) -> Option<Step> {
+        logins
+            .filter(|login| self.has_room(login))
+            .min_by_key(|l| (self.place(l), (self.offers)(l), self.expires(l), &l.id))
+            .map(|login| Step::Move(login.id.clone()))
     }
 
     /// The own login goes first, then the offer that ends first.
@@ -523,11 +502,7 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
     }
 
     fn answer(&self) -> Answer {
-        let say = |line, step| Answer {
-            line,
-            step,
-            or: Vec::new(),
-        };
+        let say = |line, step| Answer { line, step };
         let session = self.session;
         let own = self.logins.iter().find(|l| l.id == session.login);
         let others = self.others();
@@ -560,9 +535,9 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             return say(2, step);
         }
         if self.on(Rule::OtherLogin)
-            && let Some(answer) = self.best_move(3, siblings())
+            && let Some(step) = self.best_move(siblings())
         {
-            return answer;
+            return say(3, step);
         }
         if let Some(own) = own.filter(|_| session.opus && self.on(Rule::Opus)) {
             let shared = Login {
@@ -592,10 +567,14 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             };
             let elsewhere =
                 group().filter(|login| !same_client(login) && self.on(Rule::OtherClient));
+            if let Some(step) = self.best_move(elsewhere) {
+                return say(line, step);
+            }
             let little = group().filter(|l| self.takes_turns(l) && self.on(Rule::LittleLeft));
-            let answer = self.best_move(line, elsewhere);
-            if let Some(answer) = answer.or_else(|| self.go(6, little, most)) {
-                return answer;
+            if let Some(login) =
+                little.min_by_key(|l| (self.place(l), (self.offers)(l), most(l), &l.id))
+            {
+                return say(6, Step::Move(login.id.clone()));
             }
         }
         let share = if self.on(Rule::FivePoints) {
