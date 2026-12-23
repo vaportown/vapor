@@ -174,8 +174,6 @@ pub(crate) struct NativeSource {
     pub cwd: String,
     pub profile_key: String,
     pub kind: ProviderKind,
-    /// Always none. It goes when `rex/recovery/recorder.rs` stops naming it.
-    pub mission_run_id: Option<String>,
     pub explicit_id: Option<String>,
 }
 
@@ -954,7 +952,6 @@ mod tests {
         std::fs::create_dir(&profile).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Claude,
             bin: "claude".into(),
             cwd: "/workspace".into(),
@@ -1101,7 +1098,6 @@ mod tests {
                 cwd: "/sample".into(),
                 profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
                 kind,
-                mission_run_id: None,
                 explicit_id: (kind == ProviderKind::Claude).then(|| id.to_owned()),
             };
             let mut seen = MetadataIndex::default();
@@ -1206,7 +1202,6 @@ mod tests {
         writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "mock".into(),
             cwd: "/".into(),
@@ -1336,7 +1331,6 @@ mod tests {
         writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "mock".into(),
             cwd: "/".into(),
@@ -1425,7 +1419,6 @@ mod tests {
         let mut client = open_rollout(&path);
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/".into(),
@@ -1467,7 +1460,6 @@ mod tests {
         let mut client = open_rollout(&path);
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/repo".into(),
