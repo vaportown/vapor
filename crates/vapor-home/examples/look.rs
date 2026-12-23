@@ -261,7 +261,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     // The start page of vapor.town shows these in the theme of whoever reads it, each as tall as
-    // what is in it. In a higher pane the lists would stand at the bottom.
+    // what is in it.
     for cols in [150, 80, 40] {
         let mut shot = Shot {
             cols,
@@ -270,8 +270,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             state: "site".into(),
             ..Shot::default()
         };
-        let words = shot.draw()?.0.grid.text();
-        shot.rows = words.trim_end().lines().count() as u16 + 1;
+        while let Some(free) = free_rows(&shot.draw()?.0.grid.text()) {
+            shot.rows -= free;
+        }
         for (light, theme) in [(false, ""), (true, "-light")] {
             shot.light = light;
             let frame = in_color(&shot.draw()?.0);
@@ -281,6 +282,15 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::write(folder.join("all.txt"), text)?;
     std::fs::write(folder.join("index.html"), page)?;
     Ok(())
+}
+
+/// How many rows a pane could do without: all but one of its longest run of empty rows, which
+/// is above the missions.
+fn free_rows(text: &str) -> Option<u16> {
+    let rows: Vec<_> = text.lines().map(|row| row.trim().is_empty()).collect();
+    let runs = rows.chunk_by(|one, next| one == next);
+    let longest = runs.filter(|run| run[0]).map(<[bool]>::len).max()?;
+    u16::try_from(longest - 1).ok().filter(|free| *free > 0)
 }
 
 /// From the first action of a login to its last one, which asks first.
