@@ -365,10 +365,10 @@ class Home:
         file = self.x / f"logs/{name}.log"
         return " ".join(file.read_text(errors="replace").split())[-400:] if file.exists() else ""
 
-    def front(self, *words, within=20, picture=None):
+    def front(self, *words, within=20, picture=None, vapor=False):
         """Waits until the pane in front of the person shows these words, and returns all of its text. Vapor's own screen
-        never counts, because its preview repeats what a session said."""
-        own = {screen.tab for screen in self.screens if screen.command in (("vapor",), ("vapor", "home"))}
+        counts only with `vapor`, because its preview repeats what a session said."""
+        own = set() if vapor else {screen.tab for screen in self.screens if screen.command in (("vapor",), ("vapor", "home"))}
 
         def shown():
             text = " ".join(self.app.text().split())
