@@ -523,23 +523,44 @@ async fn a_separate_login_stays_apart_after_an_older_version_saved_it() {
     }
 }
 
-/// A session that 0.8.1 started goes on with that version's code until it is idle. At a limit
-/// it would put the first login's settings in place of those that this login keeps.
+/// A session that 0.8.1 started goes on with that version's code until it is idle. At a limit it
+/// looks for the folder under `from`, and takes the first login's servers, plugins, and memory
+/// along. It would also put the first login's settings in place of those that a login has to keep.
 #[tokio::test(start_paused = true)]
-async fn a_session_of_an_earlier_version_does_not_find_whose_files_a_login_uses() {
+async fn a_session_of_an_earlier_version_finds_the_folder_unless_the_login_keeps_its_settings() {
     let bed = Bed::new(RULES).await;
-    bed.add("claude:work", Some("work"), &[]).await;
-    let id = AccountId("claude:work".into());
+    let settings = r#"{"cleanupPeriodDays":365}"#;
+    let own: Texts = &[("settings.json", settings)];
+    for (id, files) in [("new", &[][..]), ("long", own)] {
+        let place = format!(".config/vapor/profiles/claude/{id}");
+        bed.add(&format!("claude:{id}"), Some(&place), files).await;
+    }
+    let names = async |bed: &Bed| {
+        let mut names = Vec::new();
+        for id in ["claude:new", "claude:long"] {
+            assert_eq!(bed.uses(id).await, ".claude");
+            let login = bed.state.account(&AccountId(id.into())).await.unwrap();
+            let saved = &login.facets[vapor_proto::SHARING];
+            names.push((saved["from"].is_string(), saved["uses"].is_string()));
+        }
+        names
+    };
+    look(&bed.state).await;
+    assert_eq!(names(&bed).await, [(true, false), (false, true)]);
+    // The first login keeps its conversations as long, so one file is enough for both.
+    fs::write(bed.home.path().join(".claude/settings.json"), settings).unwrap();
+    look(&bed.state).await;
+    assert_eq!(names(&bed).await, [(true, false), (true, false)]);
+    // What 0.8.2 wrote for every login that shares.
+    let id = AccountId("claude:new".into());
     let mut saved = bed.state.account(&id).await.unwrap();
     let first = bed.home.path().join(".claude");
-    let earlier = serde_json::json!({"mode": "shared", "from": first});
+    let earlier = serde_json::json!({"mode": "shared", "uses": first});
     saved.facets.insert(vapor_proto::SHARING.into(), earlier);
     bed.state.remove_account(&id, true).await.unwrap();
     bed.state.upsert_account(saved).await.unwrap();
     look(&bed.state).await;
-    assert_eq!(bed.uses("claude:work").await, ".claude");
-    let saved = bed.state.account(&id).await.unwrap();
-    assert!(!saved.has_earlier_sharing());
+    assert_eq!(names(&bed).await, [(true, false), (true, false)]);
 }
 
 /// An agent asks which login has room for a task.
