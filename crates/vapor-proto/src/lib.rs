@@ -1061,7 +1061,8 @@ pub struct DispatchRequest {
 pub const NATIVE_SESSION_FACET: &str = "vapor.native_session";
 
 /// The facet of a session whose wrapper vanished without reporting an exit, or whose
-/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed.
+/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed. `heard`, the
+/// time of its last word, is in it until Vapor knows whether to offer to open it again.
 pub const LOST_FACET: &str = "vapor.lost";
 
 /// The facet of a session record launched to resume another: `{"from", "id",

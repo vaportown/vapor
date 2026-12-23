@@ -6,6 +6,7 @@
 
 use super::{DaemonState, TaskState};
 use crate::home::actions::ended;
+use crate::home::needs::lost;
 use crate::rex_link::{self, Layout, Shown};
 use serde_json::json;
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ pub(crate) const NAMED: &str = "vapor.named";
 #[derive(Default)]
 pub(super) struct Presentation {
     link: rex_link::Link,
+    ended_with_rex: lost::Named,
     /// A title changed, a session registered, or Rex reported its panes.
     pub(super) wake: Notify,
 }
@@ -61,6 +63,11 @@ pub(crate) fn given_labels(task: &TaskRecord) -> Vec<String> {
 impl DaemonState {
     pub(crate) fn rex_link(&self) -> &crate::rex_link::Link {
         &self.inner.runtime.panes.link
+    }
+
+    /// Held while the item about the sessions that ended with Rex is written or carried out.
+    pub(crate) fn ended_with_rex(&self) -> &lost::Named {
+        &self.inner.runtime.panes.ended_with_rex
     }
 
     /// Held from the look at a session's record until Rex answers. Without it, the same key
@@ -164,6 +171,13 @@ impl DaemonState {
                     continue;
                 };
                 if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+                    let left = now.pane(block).is_none() && gone(block).is_some();
+                    if left && lost::marked(task) {
+                        // The person closed the shell that Rex put in the session's place.
+                        let mut task = task.clone();
+                        lost::forget(&mut task);
+                        changed.push(task);
+                    }
                     continue;
                 }
                 let noted = task.facets.contains_key(ENDED);

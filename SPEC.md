@@ -53,7 +53,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The list shows all, working, done, or closed sessions, in Rex's order or by last update. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
 - Opening a session brings its pane forward, and Rex answers within 20 ms. `[sessions.open]`
-- A closed session stays in the list, and opening it brings the conversation back. `[sessions.reopen]`
+- A closed session stays in the list, opening it brings the conversation back, and after a restart of Rex one item offers to reopen the sessions that ended with it. `[sessions.reopen]`
 
 ## Missions
 

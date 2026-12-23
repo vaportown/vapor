@@ -193,7 +193,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
 
 /// The session that goes on with the conversation of one that ended. Two clients must never
 /// write to one conversation.
-fn successor(state: &DaemonState, task: &TaskRecord) -> Option<TaskRecord> {
+pub(crate) fn successor(state: &DaemonState, task: &TaskRecord) -> Option<TaskRecord> {
     ended(task)?;
     let conversation = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
     holder(state, conversation).filter(|holder| ended(holder).is_none())
