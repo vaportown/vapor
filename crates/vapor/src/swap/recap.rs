@@ -11,12 +11,17 @@ use super::{
 /// What is typed into a client that has opened the same conversation. It finds the request
 /// there. It only has to hear that the turn was cut off, and which background work ended with
 /// the previous client. A session that had finished gets nothing.
-pub(super) fn go_on(bundle: &HandoffBundle) -> Option<String> {
-    let finished = stage::is_recap_prompt(&bundle.continuation_prompt);
+pub(super) fn go_on(bundle: &HandoffBundle, action: stage::HandoffAction) -> Option<String> {
+    // What Vapor could not read, the client that opened it could.
+    let unread = stage::left_unread(bundle);
+    let finished = if unread {
+        action == stage::HandoffAction::Recap
+    } else {
+        stage::is_recap_prompt(&bundle.continuation_prompt)
+    };
     let start = if finished { "Vapor:" } else { CONTINUE_PROMPT };
-    // Vapor could not read the conversation. The client that opened it could.
     let note = (bundle.background_note.as_deref())
-        .filter(|note| !note.starts_with(stage::UNREAD))
+        .filter(|_| !unread)
         .unwrap_or_default();
     let first = note.split_inclusive(". ").next().unwrap_or_default();
     [note, first]
@@ -43,10 +48,7 @@ pub(super) fn waiting(
             text: if message.typed {
                 message.text.clone()
             } else {
-                format!(
-                    "Vapor: this waited in the previous client. The person did not write it. {}",
-                    message.text
-                )
+                format!("{} {}", claude::WAITED, message.text)
             },
             has_images: false,
             queued_at_secs: now_secs(),
