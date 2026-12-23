@@ -985,7 +985,7 @@ mod tests {
                 .await
                 .unwrap();
             state
-                .note_claude_logins(vec![(leased.clone(), Some(DaemonState::now_secs()))])
+                .note_claude_logins(vec![(leased.clone(), Some(DaemonState::now_secs().into()))])
                 .await;
             let row = state.account(&leased).await.unwrap();
             assert!(vapor_providers::interrupted::account_held(&row));
