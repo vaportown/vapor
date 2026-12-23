@@ -8276,10 +8276,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         {
             review_route = ReviewRoute::Terminal;
         }
-        let spec = match &self.spawn_customizer {
+        let mut spec = match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
             None => spec,
         };
+        if account.provider == ProviderKind::Codex {
+            let review: &[&str] = if owned_auto_review {
+                &crate::approvals::CODEX_AUTO_REVIEW_ARGS
+            } else {
+                &[]
+            };
+            vapor_providers::codex_options::session(&mut spec, &extra, review)?;
+        }
         Ok((spec, review_route))
     }
 }

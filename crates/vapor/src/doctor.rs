@@ -410,6 +410,13 @@ fn permissions(home: &Path, variable: Option<&str>) -> Check {
     let Ok(text) = settings_text(&ApprovalSettings::path(home)) else {
         return file_problem();
     };
+    // Serde can read a struct from an array, but the daemon edits fields by name.
+    if text
+        .as_deref()
+        .is_some_and(|file| !file.trim_start().starts_with('{'))
+    {
+        return file_problem();
+    }
     let resolve = |value| ApprovalSettings::resolve(text.as_deref().map(Ok), value);
     let (settings, problems) = resolve(variable);
     if !problems.is_empty() {
@@ -664,14 +671,18 @@ mod tests {
         let off = permissions(home, Some("off"));
         assert_eq!(off.status, CheckStatus::Ok);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, r#"{"mode":"review"}"#).unwrap();
+        std::fs::write(&file, r#"  {"mode":"review"}"#).unwrap();
         assert_eq!(permissions(home, None), off);
         let variable = permissions(home, Some("private value"));
         assert_eq!(variable.status, CheckStatus::Warn);
         assert!(variable.fix.as_ref().unwrap().contains("VAPOR_APPROVALS"));
         assert!(!says(&[variable]).contains("private value"));
 
-        for invalid in ["{", r#"{"mode":"private value VAPOR_APPROVALS"}"#] {
+        for invalid in [
+            "{",
+            r#"{"mode":"private value VAPOR_APPROVALS"}"#,
+            r#"["auto",null,null,null,null,null,null,null]"#,
+        ] {
             std::fs::write(&file, invalid).unwrap();
             let warning = permissions(home, Some("auto"));
             assert_eq!(warning.status, CheckStatus::Warn);
