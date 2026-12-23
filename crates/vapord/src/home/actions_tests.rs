@@ -280,6 +280,63 @@ async fn a_session_outside_rex_says_so() {
 }
 
 #[tokio::test]
+async fn a_failed_reopen_keeps_the_record_and_checkpoint_for_retry() {
+    use vapor_providers::rex_recovery::{Recovery, reference};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeRex::new();
+    let pool = Some(dir.path().join("pool.json"));
+    let state = fake.give(DaemonState::new(Default::default(), pool, None));
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let mut task = working(&state);
+    task.state = TaskState::Failed;
+    task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+    let conversation = "11111111-2222-4333-8444-555555555555";
+    let native = task.facets.get_mut(NATIVE_SESSION_FACET).unwrap();
+    native["id"] = json!(conversation);
+    native["account_id"] = json!(task.account_id);
+    state.hold_tasks().upsert(task.clone());
+    state.persist_tasks().await.unwrap();
+
+    let files = Recovery::new(&state.effective_home_dir());
+    files.configure(Some(true)).unwrap();
+    let run: Checkpoint = serde_json::from_value(json!({
+        "generation": files.settings().unwrap().generation, "host": state.host_id(),
+        "session": task.session_id, "block": task.rex_block, "wrapper": task.pid,
+        "wrapper_birth": "1", "child": i32::MAX, "child_birth": "1", "saved": 1,
+        "cwd": task.cwd, "cwd_key": "", "account": task.account_id, "provider": task.provider,
+        "profile_key": "", "conversation": conversation, "relative_file": "", "working": true,
+        "options": {"mode": "plan", "permissions": "off", "native_review": false,
+            "launch_questions": false, "retries": true, "followup": true, "primer": true},
+    }))
+    .unwrap();
+    files.save(&run).unwrap();
+    assert_eq!(state.saved_run(&task).await.as_ref(), Some(&run));
+    let key = reference(&run.session);
+    let db = state.vapor_store().unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER refuse_reopen BEFORE INSERT ON core_tasks
+         BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+    )
+    .unwrap();
+    let no = reopen(&state, "one", &key, None).await.unwrap_err();
+    assert!(no.1.contains("couldn't save"), "{}", no.1);
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    assert_eq!(state.get_task("one").as_ref(), Some(&task));
+    assert_eq!(db.get_task("one").unwrap().as_ref(), Some(&task));
+    assert_eq!(files.get(&key).as_ref(), Some(&run));
+
+    raw.execute_batch("DROP TRIGGER refuse_reopen").unwrap();
+    reopen(&state, "one", &key, None).await.unwrap();
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+    assert_eq!(files.get(&key), None);
+    let saved = db.get_task("one").unwrap().unwrap();
+    assert_eq!(saved.facets[RESUME_FACET]["options"], json!(run.options));
+}
+
+#[tokio::test]
 async fn a_closed_session_comes_back_with_its_conversation() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
@@ -499,6 +556,31 @@ async fn a_start_that_rex_never_answered_goes_on_with_the_next_connection() {
     assert_eq!(open["key"], "one");
     let home = state.effective_home_dir();
     assert!(!mission_receipts::claim(&home, "old", 1), "it starts late");
+}
+
+#[tokio::test]
+async fn a_timeout_waiting_for_the_lock_cannot_stop_a_new_opening() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = record(&state, "key".into(), session("key", "Fix the build")).unwrap();
+    state.hold_tasks().upsert(task.clone());
+    let turn = state.session_turn().lock().await;
+    let opening = task.facets.get(OPENING).cloned();
+    let timer = settle_timeout(&state, "key", opening.as_ref());
+    tokio::pin!(timer);
+    tokio::select! {
+        biased;
+        () = &mut timer => panic!("the timer skipped the lock"),
+        () = std::future::ready(()) => {}
+    }
+    let home = state.effective_home_dir();
+    assert!(mission_receipts::allow(&home, "key", "next").unwrap());
+    task.facets.insert(OPENING.into(), json!("next"));
+    state.hold_tasks().upsert(task.clone());
+    drop(turn);
+    timer.await;
+    assert_eq!(state.get_task("key"), Some(task));
+    assert!(mission_receipts::try_claim(&home, "key", "next", 1).unwrap());
 }
 
 #[tokio::test]

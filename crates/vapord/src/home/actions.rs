@@ -445,11 +445,18 @@ fn settle_later(state: &DaemonState, task: &TaskRecord, rest: Duration) {
     let opening = task.facets.get(OPENING).cloned();
     crate::spawn_background(async move {
         tokio::time::sleep(rest).await;
-        let same = |task: TaskRecord| task.facets.get(OPENING) == opening.as_ref();
-        if state.get_task(&id).is_some_and(same) {
-            settle(&state, &id).await;
-        }
+        settle_timeout(&state, &id, opening.as_ref()).await;
     });
+}
+
+async fn settle_timeout(state: &DaemonState, id: &str, opening: Option<&Value>) {
+    // A reopen can replace the opening while this timer waits for its turn.
+    let _turn = state.session_turn().lock().await;
+    if let Some(task) = state.get_task(id)
+        && task.facets.get(OPENING) == opening
+    {
+        settle_locked(state, task).await;
+    }
 }
 
 /// Finds out whether the start with this key ran, and stops one that hasn't. Its wrapper had
@@ -460,6 +467,11 @@ pub(crate) async fn settle(state: &DaemonState, key: &str) -> Settled {
     let Some(task) = state.get_task(&id) else {
         return Settled::Never;
     };
+    settle_locked(state, task).await
+}
+
+async fn settle_locked(state: &DaemonState, task: TaskRecord) -> Settled {
+    let id = task.id.clone();
     if task.session_id.is_some() {
         return Settled::Started(id);
     }
@@ -560,10 +572,19 @@ pub(crate) async fn reopen(
             return Ok(other.id);
         }
         rex_link::ready(&state).await?;
-        allow(&state, &id).await?;
-        let change = |task: &mut TaskRecord| open_again(task, &key, prompt);
-        state.change_session(&id, change).await;
-        let task = state.get_task(&id).ok_or_else(unknown)?;
+        allow(&state, &id, &key).await?;
+        let run = state.saved_run(&task).await;
+        let mut next = task.clone();
+        open_again(&mut next, &key, prompt, run.as_ref());
+        let task = state.save_opening(task, next).await.map_err(|_| {
+            No::new(
+                Refusal::Failed,
+                "Vapor couldn't save the session. Try opening it again.",
+            )
+        })?;
+        if let Some(run) = run {
+            state.spend_run(run).await;
+        }
         launch(&state, &task, old).await?;
         Ok(id)
     });

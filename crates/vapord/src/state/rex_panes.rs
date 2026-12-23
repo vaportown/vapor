@@ -96,6 +96,36 @@ impl DaemonState {
         Ok(())
     }
 
+    /// The checkpoint is the only copy of the launch options until this write succeeds.
+    pub(crate) async fn save_opening(
+        &self,
+        before: TaskRecord,
+        next: TaskRecord,
+    ) -> std::io::Result<TaskRecord> {
+        use std::io;
+
+        let state = self.clone();
+        let saved = crate::blocking::run(move || {
+            let db = state.vapor_store()?;
+            let mut tasks = state
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            if tasks.get(&next.id).as_ref() != Some(&before) {
+                return Err(io::Error::other("session changed while reopening"));
+            }
+            db.upsert_task(&next).map_err(io::Error::other)?;
+            tasks.refresh_synced(&next.id, Some(next.clone()));
+            Ok(next)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.publish_if_present(saved.clone());
+        crate::home::touch(self);
+        Ok(saved)
+    }
+
     /// Changes a session's record and tells every reader.
     pub(crate) async fn change_session(&self, id: &str, change: impl FnOnce(&mut TaskRecord)) {
         let changed = {
