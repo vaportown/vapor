@@ -30,7 +30,7 @@ const SAID: &str = "The script writes the new public key";
 const FRAME: &str = "\x1b[?2026l";
 /// Reads a line the way a shell does, and saves other words.
 const EDITOR: &str = r#"sh -c '
-    trap "" INT
+    trap "" INT QUIT
     printf "The editor is open."
     IFS= read -r line
     printf "%s, saved" "$line" > "$1"
@@ -308,8 +308,8 @@ fn the_editor_has_the_terminal_and_the_keys_until_it_closes() {
     window.until("a frame", |w| w.frames() > 0);
     window.press(b"Before\x07");
     window.until_shown("The editor is open.");
-    // Ctrl+C there is about the editor, and doesn't end the screen.
-    window.press(b"\x03From the editor\n");
+    // Ctrl+C and Ctrl+\ belong to the editor while it has the terminal.
+    window.press(b"\x03\x1cFrom the editor\n");
     window.until_shown("From the editor, saved");
     window.press(b"!");
     window.until_shown("From the editor, saved!");
