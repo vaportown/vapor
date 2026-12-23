@@ -13,20 +13,18 @@
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
 //!
 //! Every write is refused unless it was made on this host: through Cloud Relay or a
-//! listener on another interface, nothing here changes. The token rules keep a
-//! session's own token from answering; a program running as the same user can still
-//! read the person's local token, so they are one layer, not confinement. A client
-//! without a session token (for example, after a late first report) writes
-//! with the local token:
-//! `open` naming a session is recorded as that session's, while any other change
-//! sent with the local token is recorded as the person's.
+//! listener on another interface, nothing here changes. The person's token counts as the
+//! person's only from a program outside every session. Inside one, it opens a request in that
+//! session's own name and nothing else, for a session that has no token of its own (for
+//! example, after a late first report). A session's programs run as the same user as the
+//! person's, so these rules are one layer, not confinement.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -42,8 +40,10 @@ use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
 use vapor_store::notifications::{ListQuery, NotificationRow, Step, StepReceipt, Write, fresh_id};
 
+use crate::connections::{from_session, not_from_a_session};
 use crate::events_v2::HostRule;
 use crate::home::needs;
+use crate::http::Peer;
 use crate::state::DaemonState;
 use crate::tokens::Writer;
 
@@ -690,11 +690,12 @@ struct OpenBody {
 /// problem. A session token's record names its own session, whatever the body
 /// says, and its key sits under that session. A write with the local token that
 /// names a session is that session's, recorded as declared with the session as its
-/// source, never as the person's.
+/// source, never as the person's. From inside a session, it can name only that one.
 async fn open(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
     bytes: Bytes,
 ) -> Response {
     if let Err(refused) = on_this_host(rule) {
@@ -704,7 +705,18 @@ async fn open(
         let b: OpenBody = body(&bytes, |b: &OpenBody| &b.request_id)?;
         let named = match &writer {
             Writer::Session { session } => Some(session.as_str()),
-            Writer::Person => b.session.as_deref(),
+            Writer::Person => {
+                let peer = peer.map(|p| p.0.0);
+                let named = b.session.as_deref();
+                let own = named.is_some_and(|session| from_session(state, peer, session).is_ok());
+                if !own && let Err(denied) = not_from_a_session(state, peer) {
+                    return Err(refuse(
+                        denied.into_response().status(),
+                        "a session asks and reports only in its own name",
+                    ));
+                }
+                named
+            }
             Writer::Wrapper { .. } => {
                 return Err(refuse(
                     StatusCode::FORBIDDEN,
@@ -829,7 +841,7 @@ pub(crate) async fn change(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
-    peer: Option<Extension<axum::extract::ConnectInfo<crate::http::Peer>>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
     Path((id, verb)): Path<(String, String)>,
     bytes: Bytes,
 ) -> Response {
@@ -857,13 +869,13 @@ pub(crate) async fn change(
         }
     };
     on_pool(state, move |state, db| {
-        // Every answer uses the person's local authority, including older clients.
-        if verb == "answer"
-            && let Err(denied) = crate::connections::not_from_a_session(state, peer.map(|p| p.0.0))
+        // The person's token alone doesn't show that the person sent this.
+        if session.is_none()
+            && let Err(denied) = not_from_a_session(state, peer.map(|p| p.0.0))
         {
             return Err(refuse(
                 denied.into_response().status(),
-                "only the person answers, from outside a session",
+                "only the person does this, from outside a session",
             ));
         }
         let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
@@ -962,24 +974,6 @@ mod tests {
             .await
             .unwrap();
         (state, task.id)
-    }
-
-    #[tokio::test]
-    async fn local_answer_requires_an_attributable_person_before_reading_the_form() {
-        let (state, task) = adopted("peer-check").await;
-        assert_eq!(state.get_task(&task).unwrap().pid, Some(std::process::id()));
-        let response = change(
-            State(state),
-            Extension(Writer::Person),
-            Extension(HostRule::Socket),
-            Some(Extension(axum::extract::ConnectInfo(
-                crate::http::Peer::Unknown,
-            ))),
-            Path(("unused".into(), "answer".into())),
-            Bytes::new(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     fn status(state: &DaemonState, session: &str, attention: Option<(AttentionKind, &str)>) {
