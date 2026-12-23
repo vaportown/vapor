@@ -11,7 +11,7 @@ Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex 
 
 - **The prompt.** Type what you want and press Enter. The session starts in the background, and you stay at the prompt. Tab opens the list of models, Shift+Tab raises the effort, and Up brings back earlier prompts.
 - **What needs you.** Permission requests and questions wait under the prompt. Vapor checks that the pane still shows the same request before it sends your answer.
-- **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it. After a restart of Rex, Vapor offers to reopen the sessions that ended with it.
+- **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it. After a restart of Rex, Vapor offers to reopen the sessions that ended with it. Each one keeps its own model, also in Antigravity, where `/model` sets one for all sessions.
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
 - **Usage.** The heading says for each client when you'll run out, such as `Codex ~Sat 11am`, or how much is left. Where the pane has room, a curve shows the days ahead, and a line beside it says if a part of your weekly allowance will expire unused. For example, `21% expires Thu 3pm` means 21% of the full week across your logins. Each row shows what's left, how long that lasts, and when it resets. It names a login by three letters, and the last row of the screen shows the whole address and the speeds behind the estimate, such as `4%/h for 5h, then 2%/h`.
 
@@ -97,6 +97,8 @@ Run `vapor codex --approvals off` to review requests yourself in one session. To
 ### At a usage limit
 
 By default, Vapor can claim a free reset or move the session to another login of the same client. If none has room, it tries another client. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. OpenCode sessions stay with the model you chose.
+
+Claude Code can go on with paid credits once a login is full. Vapor stops that turn while no tool runs, and the session moves or waits. After that, only a message that you send yourself uses credits.
 
 A Claude Code or Codex session opens the same conversation on the next login of its client, in the folder or worktree where it works. Vapor asks it to continue a turn that was cut off, then sends the messages that waited in Claude Code. Codex sends its waiting messages itself before the switch. Vapor types nothing after a finished answer. If the conversation doesn't open, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
 
