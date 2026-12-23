@@ -327,7 +327,8 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     if client == "agy":
         me.sees("Antigravity (local) has room again. Take it off hold?")
         me.picture("room-again")
-        me.tap("Take it off hold", row=1)
+        me.tap("Take it off hold?")  # The item opens, with its first answer highlighted.
+        me.key("enter")
     since = time.time()
     until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
     home.say(f"it went on after {time.time() - since:.0f} s")

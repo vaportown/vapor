@@ -524,7 +524,7 @@ def missions(home):
     screen.key("tab")
     screen.tap("Mission")
     screen.key("enter")
-    screen.sees("2 missions active", "Keep the suite green")
+    screen.sees("2 active", "Keep the suite green")
     new = next(name for name, (_, _, mission) in now_missions(me).items() if mission["title"] == "Keep the suite green")
     until(lambda: home.calls("manager turn"), "no manager looks at the new mission", 90)
     home.act(do="mission", id=new, act="pause")

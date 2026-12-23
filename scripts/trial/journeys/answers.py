@@ -152,7 +152,7 @@ def cut_off(home):
     home.start_session("Clean the parts", "opus")
     home.start_session("Clean the parts again", "sol")
     until(lambda: [c["state"] for c in home.clients()] == ["menu"] * 2, "the clients don't ask")
-    until(lambda: me.text().count("Review it in the session") >= 2, "nobody hears that a session waits whose request is longer than its pane")
+    until(lambda: "NEEDS YOU · 2" in me.text(), "nobody hears that a session waits whose request is longer than its pane")
     me.picture("items")
     home.check("Allow once" not in me.text(), "it offers Allow once for a command that nobody can read")
     me.tap("Open")
