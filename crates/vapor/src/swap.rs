@@ -14855,6 +14855,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "waits for the recap card to time out (scripts/long-tests.sh)"]
     fn replacement_admission_closes_a_codex_recap_card_before_admitting() {
         // Regression: a replacement Codex client on a fresh login opened its yearly recap
         // over the editor. Admission read the editor as ready, the handoff was typed, and
@@ -18198,6 +18199,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn initial_prompt_only_on_first_spawn_and_handoff_emits_pool_event() {
         let dir = unique_temp_dir("initial-prompt-handoff");
         let cfg_a = dir.join("claude-a");
@@ -18472,6 +18474,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn cli_positional_prompt_in_extra_args_is_omitted_on_replacement_spawn() {
         let dir = unique_temp_dir("cli-extra-args-prompt");
         let cfg_a = dir.join("codex-a");
@@ -18781,6 +18784,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn codex_resume_session_rotates_to_alternate_codex_harness_without_resume_args() {
         let dir = unique_temp_dir("codex-resume-rotation");
         let cfg_a = dir.join("codex-a");
