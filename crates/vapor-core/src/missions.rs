@@ -49,6 +49,10 @@ const TURNS_AN_HOUR: usize = 6;
 const RESERVE: Secs = 6 * HOUR;
 /// After this many failures in a row, the person gets an item and the next try waits.
 const FAILURES: u32 = 3;
+/// Retry a worker once. The chat also gets a fresh conversation.
+const WORKER_FAILURES: u32 = 2;
+const CHAT_FAILURES: u32 = WORKER_FAILURES + 1;
+const SESSION_FAILURE: &str = "failure/";
 /// How many turns in a row the workers' own lines may void.
 const VOIDED: u32 = 2;
 /// When the manager looks again after it found the brief met, in days.
@@ -164,6 +168,9 @@ pub struct Worker {
     /// How often it failed since it last finished a turn.
     #[serde(default)]
     pub failed: u32,
+    /// Earliest time to try again, even if the manager sends more work.
+    #[serde(default)]
+    pub retry_at: Secs,
     /// Its newest turn that is in the log.
     #[serde(default)]
     pub reported: Option<String>,
@@ -236,7 +243,7 @@ pub struct Chat {
     pub panes: u32,
     /// How often it was opened again since it last finished a turn.
     pub tries: u32,
-    /// Its newest finished turn when it last failed.
+    /// Its newest finished turn.
     pub turn: Option<String>,
     /// Since when its pane is closed.
     pub closed: Option<Secs>,
@@ -249,6 +256,7 @@ pub struct Chat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatPane {
     pub key: String,
+    /// When to ask Rex, then when Rex took the request.
     pub since: Secs,
     pub asked: bool,
     /// A new conversation instead of the old one.
@@ -681,13 +689,7 @@ impl<'a> View<'a> {
                 }
                 Pane::Started(_) => chat.opening = None,
                 Pane::Later(_) => {}
-                Pane::Never(_) => {
-                    chat.opening = None;
-                    chat.tries += 1;
-                    if work.active() {
-                        work.open_chat();
-                    }
-                }
+                Pane::Never(why) => work.chat_failed(&why),
             }
             return work.finish();
         }
@@ -776,7 +778,7 @@ impl<'a> View<'a> {
             let session = mission.chat.clone().filter(|_| !pane.fresh);
             if pane.asked && passed(now, pane.since, OPENING) {
                 todo.push(Do::Settle { key, session });
-            } else if !pane.asked && may_open {
+            } else if !pane.asked && may_open && now >= pane.since {
                 todo.push(Do::OpenChat { key, session });
             }
         }
@@ -990,6 +992,18 @@ impl<'a> Work<'a> {
         let active = self.active();
         let chat = &mut self.step.manager.chat;
         let doing = session.map(|s| &s.doing);
+        if !matches!(
+            doing,
+            Some(Doing::Opening | Doing::Closed(How::LaunchFailed(_)))
+        ) && let Some((id, _)) = session.and_then(|s| s.turn.as_ref())
+            && chat.turn.as_ref() != Some(id)
+        {
+            if chat.tries >= CHAT_FAILURES {
+                self.step.withdraw.push(format!("{SESSION_FAILURE}chat"));
+            }
+            chat.tries = 0;
+            chat.turn = Some(id.clone());
+        }
         // Its pane opened, whatever became of it since.
         if !matches!(doing, None | Some(Doing::Opening)) {
             chat.opening = chat.opening.take().filter(|opening| !opening.asked);
@@ -1007,6 +1021,8 @@ impl<'a> Work<'a> {
                 return;
             }
             Some(_) => {
+                // The person may have reopened the chat while its next try waited.
+                chat.opening = None;
                 (chat.closed, chat.dealt) = (None, false);
                 return;
             }
@@ -1029,18 +1045,9 @@ impl<'a> Work<'a> {
                 self.group_closed();
             }
             How::Quit => chat.dealt = true,
-            How::LaunchFailed(_) | How::Crashed(_) | How::Lost if active => {
+            How::LaunchFailed(why) | How::Crashed(why) if active => self.chat_failed(why),
+            How::Lost if active => {
                 chat.dealt = true;
-                let turn = session.and_then(|s| s.turn.as_ref()).map(|(id, _)| id);
-                if !matches!(how, How::LaunchFailed(_))
-                    && turn.is_some()
-                    && turn != chat.turn.as_ref()
-                {
-                    chat.tries = 0;
-                    chat.turn = turn.cloned();
-                }
-                // A chat that went away with Rex did nothing wrong.
-                chat.tries += u32::from(*how != How::Lost);
                 self.open_chat();
             }
             // A paused mission starts nothing. It deals with this when it goes on.
@@ -1048,19 +1055,37 @@ impl<'a> Work<'a> {
         }
     }
 
+    fn chat_failed(&mut self, why: &str) {
+        let chat = &mut self.step.manager.chat;
+        // Settlement and the session record can both report the same failed opening.
+        chat.dealt = true;
+        chat.opening = None;
+        chat.tries = chat.tries.saturating_add(1);
+        if self.step.status == Status::Archived {
+            return;
+        }
+        if chat.tries == CHAT_FAILURES {
+            self.step
+                .asks
+                .push(failure_question("chat", CHAT_FAILURES, why));
+        } else {
+            self.open_chat();
+        }
+    }
+
     /// Opens the chat again. If that didn't help, opens a new one, and then leaves it.
     fn open_chat(&mut self) {
         let chat = &mut self.step.manager.chat;
-        if chat.tries > 2 {
+        if chat.tries >= CHAT_FAILURES {
             return;
         }
         chat.panes += 1;
         chat.opening = Some(ChatPane {
             // The chat's first session is `<mission>-chat`.
             key: format!("{}-chat-{}", self.view.mission.id, chat.panes + 1),
-            since: self.view.now,
+            since: retry_at(self.view.now, chat.tries),
             asked: false,
-            fresh: chat.tries == 2 || self.view.mission.chat.is_none(),
+            fresh: chat.tries + 1 == CHAT_FAILURES || self.view.mission.chat.is_none(),
         });
     }
 
@@ -1097,7 +1122,6 @@ impl<'a> Work<'a> {
                 } else if !*closing && session.is_some_and(SeenSession::open) {
                     // The person opened it again.
                     worker.stage = Stage::Open;
-                    worker.failed = 0;
                 }
                 return;
             }
@@ -1144,7 +1168,13 @@ impl<'a> Work<'a> {
         worker.reported = Some(turn.clone());
         // Text that was typed since then is more work.
         worker.owes = worker.tell.as_ref().is_some_and(|tell| tell.at.is_some());
+        if worker.failed >= WORKER_FAILURES {
+            self.step
+                .withdraw
+                .push(format!("{SESSION_FAILURE}{}", worker.name));
+        }
         worker.failed = 0;
+        worker.retry_at = 0;
         let id = worker.session.clone();
         // A result that the worker wrote itself is enough.
         let own = |e: &Entry| e.kind == EntryKind::Result && e.session == id;
@@ -1265,7 +1295,7 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// The first time, the program opens it again. The second time, the manager decides.
+    /// Retry once, then ask the person and let the manager plan the next attempt.
     fn failed(&mut self, i: usize, why: &str) {
         let when = if self.active() {
             ""
@@ -1273,14 +1303,20 @@ impl<'a> Work<'a> {
             " when the mission goes on"
         };
         let worker = &mut self.step.manager.workers[i];
-        worker.failed += 1;
+        worker.failed = worker.failed.saturating_add(1);
+        worker.retry_at = retry_at(self.view.now, worker.failed);
         worker.keep_words();
         let (name, why) = (worker.name.clone(), why.trim_end_matches('.'));
-        if worker.failed == 1 {
+        if worker.failed < WORKER_FAILURES {
             worker.stage = Stage::Queued;
             let text = format!("{name} failed: {why}. Vapor opens it again{when}.");
             self.vapor(EntryKind::Note, i, text);
         } else {
+            if worker.failed == WORKER_FAILURES && self.step.status != Status::Archived {
+                self.step
+                    .asks
+                    .push(failure_question(&name, worker.failed, why));
+            }
             worker.stage = Stage::Ended {
                 why: Why::Failed,
                 closing: false,
@@ -1358,6 +1394,7 @@ impl<'a> Work<'a> {
             tell: None,
             owes: false,
             failed: 0,
+            retry_at: 0,
             reported: None,
             silent: false,
             landing: None,
@@ -1397,7 +1434,8 @@ impl<'a> Work<'a> {
         }
         loop {
             let workers = &self.step.manager.workers;
-            let Some(i) = workers.iter().position(|w| w.stage == Stage::Queued) else {
+            let ready = |w: &Worker| w.stage == Stage::Queued && w.retry_at <= self.view.now;
+            let Some(i) = workers.iter().position(ready) else {
                 return;
             };
             let open = workers.iter().filter(|w| w.holds_place()).count();
@@ -1764,7 +1802,7 @@ impl<'a> Work<'a> {
                 question,
                 choices,
             } => {
-                if key == FAILING || key == GROUP {
+                if key == FAILING || key == GROUP || key.starts_with(SESSION_FAILURE) {
                     return Err(format!("Use another key than {key}."));
                 }
                 self.step.asks.push(Question {
@@ -1830,9 +1868,44 @@ impl<'a> Work<'a> {
             None => self.wait.or(manager.look_at).unwrap_or(self.view.now),
         };
         let next = self.step.run_at.map_or(next, |run| next.min(run));
+        let workers = manager.workers.iter().filter(|w| w.stage == Stage::Queued);
+        let chat = manager.chat.opening.as_ref().filter(|pane| !pane.asked);
+        let next = workers
+            .map(|w| w.retry_at)
+            .chain(chat.map(|pane| pane.since))
+            .filter(|at| *at > self.view.now)
+            .fold(next, Secs::min);
         self.step.check_at = (self.step.status == Status::Active).then_some(next);
         manager.check_at = self.step.check_at;
         (self.step != unchanged(self.view)).then_some(self.step)
+    }
+}
+
+/// The first retry is immediate. Further tries without a finished turn wait longer.
+fn retry_at(now: Secs, failures: u32) -> Secs {
+    if failures < 2 {
+        return 0;
+    }
+    let delay = 30_u64.saturating_mul(2_u64.saturating_pow(failures - 2));
+    now.saturating_add(delay.min(6 * HOUR))
+}
+
+fn failure_question(name: &str, attempts: u32, why: &str) -> Question {
+    let who = match name {
+        "chat" => "The mission chat".to_owned(),
+        _ => format!("Worker {name}"),
+    };
+    let mut reason = one_line(why, HEADLINE);
+    reason.retain(|c| !c.is_control());
+    if reason.is_empty() {
+        reason = "The client gave no reason.".into();
+    }
+    Question {
+        key: format!("{SESSION_FAILURE}{name}"),
+        question: format!(
+            "{who} failed {attempts} times in a row. What should the manager try next?\n\nLast error\n{reason}"
+        ),
+        choices: Vec::new(),
     }
 }
 

@@ -639,7 +639,7 @@ fn the_person_can_answer_with_a_pause() {
 #[test]
 fn the_manager_cannot_replace_a_control_question() {
     let mut bed = Bed::checked();
-    for key in [GROUP, FAILING] {
+    for key in [GROUP, FAILING, "failure/w1", "failure/chat"] {
         let ask = Act::Ask {
             key: key.into(),
             question: "Which label?".into(),
@@ -747,6 +747,8 @@ fn a_worker_opens_under_one_key_until_it_is_settled() {
     assert!(bed.todo().is_empty());
     assert_eq!(bed.last().kind, EntryKind::Problem);
     assert_eq!(bed.turn().why, "Something went wrong.");
+    assert_eq!(bed.asks.len(), 1);
+    assert!(bed.asks[0].question.contains("no client started"));
 }
 
 #[test]
@@ -818,10 +820,80 @@ fn a_crashed_worker_opens_again_once_and_then_the_manager_decides() {
         false,
         vec![tell("w1", "Try it with the old parser.")],
     );
+    assert!(bed.todo().is_empty());
+    bed.wait(30);
     bed.open("w1");
     bed.finishes(W1, "t1", "Done.");
     bed.wait(20);
     assert_eq!(bed.worker("w1").failed, 0);
+}
+
+// [missions.recover]
+#[test]
+fn failed_starts_and_resumes_wait_longer_and_ask_once() {
+    assert_eq!(retry_at(T0, u32::MAX), T0 + 6 * HOUR);
+    for resume in [false, true] {
+        let mut bed = Bed::checked();
+        if resume {
+            bed.hire();
+            bed.does(W1, Doing::Closed(How::Lost));
+            bed.look();
+        } else {
+            bed.act(Author::Chat, start("Fix it.")).unwrap();
+            bed.wait(WRITING);
+        }
+        for attempt in 1..=3 {
+            let key = bed.worker("w1").key.clone();
+            bed.does(
+                W1,
+                Doing::Closed(How::LaunchFailed("Client missing".into())),
+            );
+            bed.opened(&key, Pane::Asked(W1.into()));
+            assert_eq!(bed.worker("w1").failed, attempt);
+            if attempt == 1 {
+                assert!(bed.asks.is_empty());
+                assert_eq!(bed.todo().len(), 1);
+                continue;
+            }
+            assert!(bed.todo().is_empty());
+            assert_eq!(bed.asks.len(), 1);
+            let question = &bed.asks[0].question;
+            assert!(question.contains("w1") && question.contains("Client missing"));
+            bed.answer(bed.now + DAY, false, vec![tell("w1", "Try again.")]);
+            let delay = if attempt == 2 { 30 } else { 60 };
+            assert_eq!(bed.mission.check_at, Some(bed.now + delay));
+            bed.wait(delay - 1);
+            assert!(bed.todo().is_empty());
+            bed.wait(1);
+            assert_eq!(bed.todo().len(), 1);
+        }
+        bed.open("w1");
+        bed.finishes(W1, "t1", "Done.");
+        bed.wait(20);
+        assert_eq!(bed.worker("w1").failed, 0);
+        assert!(bed.withdrawn.contains(&bed.asks[0].key));
+    }
+}
+
+#[test]
+fn a_retry_waits_across_restart_without_holding_the_folder() {
+    let mut bed = Bed::checked();
+    bed.seen.folder = Folder::Shared { taken: false };
+    bed.hire();
+    bed.does(W1, crashed());
+    bed.look();
+    bed.opened("m-1-w1-2", Pane::Never("No client started.".into()));
+    bed.answer(
+        bed.now + DAY,
+        false,
+        vec![tell("w1", "Retry."), start("Other work.")],
+    );
+    let (manager, lost) = Manager::read(&bed.manager.json(), 0);
+    assert!(lost.is_none());
+    bed.manager = manager;
+    assert_eq!(bed.todo(), [open("m-1-w2", "w2", None)]);
+    bed.wait(30);
+    assert_eq!(bed.worker("w1").stage, Stage::Queued);
 }
 
 #[test]
@@ -1313,10 +1385,44 @@ fn a_crashed_chat_comes_back_once_then_as_a_new_one() {
     assert!(bed.todo().is_empty());
     bed.does(CHAT, crashed());
     bed.look();
+    assert!(bed.todo().is_empty());
+    assert_eq!(bed.mission.check_at, Some(bed.now + 30));
+    bed.wait(30);
     assert_eq!(bed.todo(), [open_chat("m-1-chat-3", None)]);
     bed.opened("m-1-chat-3", Pane::Never("no client started".into()));
     assert!(bed.todo().is_empty());
     assert_eq!(bed.mission.status, Status::Active);
+    assert_eq!(bed.asks.len(), 1);
+    assert!(bed.asks[0].question.contains("no client started"));
+}
+
+#[test]
+fn settling_a_failed_chat_resume_counts_the_attempt_once() {
+    let mut bed = Bed::checked();
+    let failed = || Doing::Closed(How::LaunchFailed("Client missing".into()));
+    bed.does(CHAT, failed());
+    bed.look();
+    bed.does(CHAT, Doing::Opening);
+    bed.opened("m-1-chat-2", Pane::Asked(CHAT.into()));
+    bed.wait(OPENING);
+    bed.does(CHAT, failed());
+    bed.opened("m-1-chat-2", Pane::Never("no client started".into()));
+    assert_eq!(bed.manager.chat.tries, 2);
+    assert!(bed.asks.is_empty());
+    bed.wait(30);
+    assert_eq!(bed.todo(), [open_chat("m-1-chat-3", None)]);
+    bed.does(CHAT, Doing::Opening);
+    bed.opened("m-1-chat-3", Pane::Asked(CHAT.into()));
+    bed.does(CHAT, failed());
+    bed.look();
+    bed.wait(HOUR);
+    assert!(bed.todo().is_empty());
+    assert_eq!(bed.asks.len(), 1);
+    assert!(bed.asks[0].question.contains("Client missing"));
+    bed.finishes(CHAT, "new", "Back.");
+    bed.look();
+    assert_eq!(bed.manager.chat.tries, 0);
+    assert!(bed.withdrawn.contains(&bed.asks[0].key));
 }
 
 #[test]
@@ -1331,6 +1437,10 @@ fn an_old_chat_turn_cannot_reset_the_count_of_failed_resumes() {
     bed.look();
     assert_eq!(bed.manager.chat.tries, 2);
     assert!(bed.manager.chat.opening.as_ref().unwrap().fresh);
+    // A manual reopen during the wait cancels the scheduled replacement.
+    bed.does(CHAT, Doing::Working);
+    bed.wait(30);
+    assert!(bed.todo().is_empty());
 }
 
 #[test]
