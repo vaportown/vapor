@@ -210,20 +210,14 @@ pub(crate) async fn release(
     Err(refusal(status, &reply))
 }
 
-/// What a caller of [`take`] wants after each answer while it waits.
-pub(crate) enum Keep {
-    Waiting,
-    Stop,
-}
-
 /// Waits for the turn up to `timeout`. Returns the last answer, or `None` when the
-/// daemon has no attention routes. `keep` sees each waiting answer and may stop.
+/// daemon has no attention routes. `waits` sees each answer that says to wait on.
 pub(crate) async fn take(
     client: &VaporClient,
     token: &str,
     mut ask: Ask,
     timeout: Duration,
-    mut keep: impl FnMut(&Answer) -> Keep,
+    mut waits: impl FnMut(&Answer),
 ) -> Result<Option<Answer>, String> {
     let started = Instant::now();
     loop {
@@ -235,9 +229,10 @@ pub(crate) async fn take(
         if answer.state != Standing::Waiting {
             return Ok(Some(answer));
         }
-        if left == 0 || matches!(keep(&answer), Keep::Stop) {
+        if left == 0 {
             return Ok(Some(answer));
         }
+        waits(&answer);
         ask = Ask {
             id: Some(answer.id.clone()),
             pid: None,
@@ -354,7 +349,6 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     eprintln!("Waiting for the person's attention: {}", line(waiting));
                     told = true;
                 }
-                Keep::Waiting
             })
             .await?
             .ok_or(NO_ROUTE)?;
