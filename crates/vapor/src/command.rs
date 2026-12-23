@@ -2258,8 +2258,11 @@ async fn run_provider(
             |name| env::var(name).ok(),
         )
         .await?;
-    for problem in problems.iter().filter(|_| handover.is_none()) {
-        eprintln!("vapor: {problem}");
+    let left_out = crate::rex::recovery::left_out_notice(&config);
+    for problem in problems.iter().chain(&left_out) {
+        if handover.is_none() {
+            eprintln!("vapor: {problem}");
+        }
     }
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
