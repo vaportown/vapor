@@ -46,6 +46,7 @@ struct World {
     readiness: Option<AccountReadiness>,
     /// The login of every turn that ran.
     turns: Vec<String>,
+    refused: Vec<(AccountId, Family)>,
     /// The sessions whose pane Vapor cleared.
     cleared: Vec<String>,
     /// The folders that the newest turn may read.
@@ -131,7 +132,7 @@ impl Hands for Stand {
         known.chain(world.real.clone()).collect()
     }
 
-    fn room(&self, manager: &Manager, now: Secs) -> Room {
+    fn room(&self, manager: &Manager, _: u32, now: Secs) -> Room {
         let mut world = self.world();
         if let Some(real) = &world.real {
             let client = match real.provider {
@@ -158,9 +159,10 @@ impl Hands for Stand {
             .unwrap_or(Room::Empty { until })
     }
 
-    fn empty(&self, login: &AccountId) {
+    fn empty(&self, login: &AccountId, model: Family) {
         let until = *lock(&self.now) + 5 * 60 * 60;
         let mut world = self.world();
+        world.refused.push((login.clone(), model));
         let mut logins = world.logins.iter_mut();
         logins.find(|(id, _)| *id == login.0).unwrap().1 = Some(until);
     }
@@ -647,7 +649,7 @@ fn a_queued_manager_chooses_again_without_spending_a_turn() {
         if removed {
             bed.stand.world().logins.remove(0);
         } else {
-            bed.stand.empty(&queued.login);
+            bed.stand.empty(&queued.login, queued.model);
         }
         let news = bed.desk.carry_out(think, bed.clock());
         bed.desk.hear(news, bed.clock());
@@ -703,6 +705,10 @@ fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     ]);
     bed.wait(120);
     assert_eq!(bed.turns(), ["claude:a", "claude:b"]);
+    assert_eq!(
+        bed.stand.world().refused,
+        [(AccountId("claude:a".into()), Family::Opus)]
+    );
     let (mission, manager) = bed.mission(&id);
     assert_eq!(mission.status_line, "Looked at it.");
     assert_eq!((manager.trouble.failed, manager.turn), (0, None));

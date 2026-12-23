@@ -388,7 +388,10 @@ impl Desk {
             sessions,
             turn: turn_of(&lock(&self.turns), &mission.id),
             room: if active {
-                self.hands.room(&manager, clock.now)
+                let repairs = manager
+                    .repairs_for(mission, &managed.unread)
+                    .unwrap_or_default();
+                self.hands.room(&manager, repairs, clock.now)
             } else {
                 Room::Empty { until: None }
             },
@@ -859,14 +862,16 @@ impl Desk {
         let folders: Vec<_> = std::iter::once(folder).chain(copies).collect();
         // Other turns can use up the login while this one waits or reads Git.
         // Save the charge against the same mission revision as the prompt.
-        known.seen.room = self.hands.room(manager, clock.now);
+        let repairs = if turn.repair { manager.repairs } else { 0 };
+        known.seen.room = self.hands.room(manager, repairs, clock.now);
         let Some(step) = known.view(clock).begin(turn.id) else {
             return Ok(None);
         };
         let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
-        let Some(login) =
-            login.filter(|l| crate::trail::local_ready(l, self.state.host_id(), clock.now))
-        else {
+        let Some(login) = login.filter(|l| {
+            crate::trail::local_ready(l, self.state.host_id(), clock.now)
+                && model_cache::room(l, turn.model, clock.now) == vapor_proto::home::Room::Ready
+        }) else {
             return Ok(None);
         };
         let offer = model_cache::offer(&home, &turn.login, turn.model);
@@ -930,7 +935,7 @@ impl Desk {
             .and_then(|m| Manager::decode(&m.manager).ok());
         let its = manager.and_then(|manager| manager.turn);
         if let Some(turn) = its.filter(|its| its.id == turn) {
-            self.hands.empty(&turn.login);
+            self.hands.empty(&turn.login, turn.model);
         }
     }
 

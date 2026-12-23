@@ -2353,19 +2353,30 @@ impl DaemonState {
         provider: ProviderKind,
         reason: &str,
     ) -> io::Result<()> {
-        self.note_refusal(account_id, Some((session_id, provider, reason)))
+        self.note_refusal(account_id, Some((session_id, provider, reason)), None)
             .await;
         Ok(())
     }
 
+    pub(crate) async fn note_manager_limit(
+        &self,
+        account_id: &AccountId,
+        model: vapor_proto::home::Family,
+    ) {
+        self.note_refusal(account_id, None, Some(model)).await;
+    }
+
+    /// A shared limit in the reset tests, without a live wrapper.
+    #[cfg(test)]
     pub(crate) async fn note_login_limit(&self, account_id: &AccountId) {
-        self.note_refusal(account_id, None).await;
+        self.note_refusal(account_id, None, None).await;
     }
 
     async fn note_refusal(
         &self,
         account_id: &AccountId,
         report: Option<(&vapor_proto::SessionId, ProviderKind, &str)>,
+        manager_model: Option<vapor_proto::home::Family>,
     ) {
         use vapor_providers::claude_usage;
         let now = Self::now_secs();
@@ -2384,14 +2395,24 @@ impl DaemonState {
             let Some(mut row) = ledger.get_account(account_id).cloned() else {
                 return;
             };
-            if row.provider == ProviderKind::Claude
-                && let Some((_, ProviderKind::Claude, reason)) = report
-                && claude_usage::note_model_refusal(&mut row, reason, now)
-            {
+            let named = if let Some(model) = manager_model {
+                // A manager runs a specific model, even when another model is already full.
+                if !vapor_providers::model_cache::note_refusal(&mut row, model, now) {
+                    return;
+                }
+                true
+            } else {
+                row.provider == ProviderKind::Claude
+                    && report.is_some_and(|(_, provider, reason)| {
+                        provider == ProviderKind::Claude
+                            && claude_usage::note_model_refusal(&mut row, reason, now)
+                    })
+            };
+            if named {
                 ledger.upsert_account(row.clone());
                 (Some(row), true)
             } else {
-                if claude_usage::only_model_limit(&row, now) {
+                if report.is_some() && claude_usage::only_model_limit(&row, now) {
                     // The meter already excludes the refused model.
                     return;
                 }
