@@ -254,6 +254,7 @@ struct RuntimeNotes {
     browser_reset_lock: Mutex<()>,
     event_log: crate::events_v2::EventLogNotes,
     tokens: crate::tokens::TokenNotes,
+    wrappers: crate::connections::Wrappers,
     notifications: crate::notifications_v2::NotificationNotes,
     browser: browser_needs::BrowserNeeds,
     /// Held while one wrapper report is checked and applied.
@@ -321,6 +322,7 @@ impl Default for RuntimeNotes {
             browser_reset_lock: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
+            wrappers: crate::connections::Wrappers::default(),
             notifications: crate::notifications_v2::NotificationNotes::default(),
             browser: browser_needs::BrowserNeeds::default(),
             reports: StdMutex::default(),
@@ -521,6 +523,14 @@ impl DaemonState {
         Ok(db)
     }
 
+    /// This daemon after a restart: the same database, and nothing in memory.
+    #[cfg(test)]
+    pub(crate) fn restarted(&self) -> Self {
+        let next = Self::new(RoutingPolicy::default(), None, None);
+        *next.inner.runtime.database.lock().unwrap() = Some(self.vapor_store().unwrap());
+        next
+    }
+
     /// Reads the session table from the database, as a daemon does when it starts.
     #[cfg(test)]
     pub(crate) fn reload_tasks(&self) {
@@ -554,12 +564,7 @@ impl DaemonState {
                     local_leases.restore(&snapshot, &host_id);
                     usage_payers.restore(&snapshot);
                     if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
-                        let watermark = raw.parse::<u64>().map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid lease token watermark",
-                            )
-                        })?;
+                        let watermark = raw.parse::<u64>().map_err(|_| invalid_pool(path))?;
                         ledger.restore_token_watermark(watermark);
                     }
                     let now = Self::now_secs();
@@ -797,6 +802,11 @@ impl DaemonState {
         &self.inner.runtime.tokens
     }
 
+    /// The wrappers that registered a session here.
+    pub(crate) fn wrappers(&self) -> &crate::connections::Wrappers {
+        &self.inner.runtime.wrappers
+    }
+
     /// Each local Claude harness's sign-in expiry, and its renewals.
     pub(crate) fn claude_logins(&self) -> &crate::claude_login::LoginNotes {
         &self.inner.runtime.claude_logins
@@ -939,11 +949,7 @@ impl DaemonState {
                 {
                     self.approval_controls().interrupt_prompt(&session_id.0);
                 }
-                let task = store.apply_pool_event(&event, Self::now_secs())?;
-                if matches!(event, PoolEvent::HandoffCommitted(_)) {
-                    self.inner.runtime.browser.switching(&task);
-                }
-                Some(task)
+                store.apply_pool_event(&event, Self::now_secs())
             })
         } else {
             None
@@ -1404,6 +1410,8 @@ impl DaemonState {
         let route = self
             .registration_route(&req.session_id, &req.account_id, now)
             .await;
+        self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
+            .await?;
         let state = self.clone();
         let id = id.to_owned();
         let updated = crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
@@ -1464,6 +1472,8 @@ impl DaemonState {
 
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
+        self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
+            .await?;
         let now = Self::now_secs();
         let active_tier = self
             .registration_route(&req.session_id, &req.account_id, now)
@@ -4183,10 +4193,35 @@ fn saved_same_client(path: &Path) -> bool {
     file.is_some_and(|file| file["policy"]["allow_cross_provider"] == false)
 }
 
-/// Loads a `PoolSnapshot` from a JSON file on disk.
+fn invalid_pool(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "Vapor can't read the login data in `{}`. Restore the file from a backup or move it aside and add your logins again.",
+            path.display()
+        ),
+    )
+}
+
+/// Older offline clients saved accounts, policy, and handoffs without the daemon's fields.
 pub fn load_snapshot(path: &Path) -> io::Result<PoolSnapshot> {
-    let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    let bytes = std::fs::read(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Can't read `{}` ({err}). Check the file permissions.",
+                path.display()
+            ),
+        )
+    })?;
+    let mut file: serde_json::Map<_, _> =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_pool(path))?;
+    file.entry("generated_at_secs").or_insert(0.into());
+    file.entry("leases")
+        .or_insert_with(|| serde_json::json!([]));
+    file.entry("metadata")
+        .or_insert_with(|| serde_json::json!({}));
+    serde_json::from_value(file.into()).map_err(|_| invalid_pool(path))
 }
 
 /// Writes `snapshot` as pretty JSON to a temporary file in the same directory and atomically renames it.
@@ -4903,6 +4938,59 @@ mod tests {
             ledger.snapshot(until).accounts[0].readiness,
             AccountReadiness::SignedOut
         );
+    }
+
+    #[tokio::test]
+    async fn daemon_reopens_an_older_offline_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let legacy = serde_json::json!({
+            "accounts":[{
+                "id":"claude:test", "provider":"claude", "label":"Test", "readiness":"ready",
+                "active_sessions":0, "active_frontier_sessions":0, "supports_images":true
+            }],
+            "policy": RoutingPolicy::default(), "handoffs":[]
+        });
+        save_snapshot_atomic(&path, &legacy).unwrap();
+        let state = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(path.clone()),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap();
+        assert_eq!(state.snapshot().await.accounts[0].id.0, "claude:test");
+        state.persist().await.unwrap();
+        let saved: PoolSnapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.accounts[0].id.0, "claude:test");
+        assert!(saved.leases.is_empty());
+    }
+
+    #[test]
+    fn broken_pool_names_the_file_and_how_to_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        for broken in [
+            "",
+            "{",
+            "{}",
+            r#"{"accounts":[],"leases":null}"#,
+            r#"{"accounts":[],"metadata":{"lease_token_watermark":"bad"}}"#,
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            let error = DaemonState::load_for_host(
+                RoutingPolicy::default(),
+                Some(path.clone()),
+                None,
+                HostId("local".into()),
+            )
+            .err()
+            .expect("must not discard the broken pool");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert!(error.to_string().contains("backup"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
     }
 
     #[cfg(unix)]

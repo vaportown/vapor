@@ -16,11 +16,24 @@ const QUICK: Duration = Duration::from_secs(20);
 const CHECKOUT: Duration = Duration::from_secs(300);
 const MOST: usize = 1024 * 1024;
 
+/// Only a missing entry rules out a repository. A broken link or an unreadable
+/// directory must never give a worker permission to use the original folder.
+pub(super) fn dot_git(folder: &Path) -> std::io::Result<Option<PathBuf>> {
+    for at in folder.canonicalize()?.ancestors() {
+        let dot = at.join(".git");
+        match dot.symlink_metadata() {
+            Ok(_) => return Ok(Some(dot)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// The folder that every worktree of a repository shares, such as `/src/app/.git`. It costs a
 /// few looks at the disk, so the program may ask at every check.
 pub(super) fn repository(folder: &Path) -> Option<PathBuf> {
-    let mut found = folder.ancestors().map(|at| at.join(".git"));
-    let dot = found.find(|at| at.exists())?;
+    let dot = dot_git(folder).ok()??;
     if dot.is_dir() {
         return dot.canonicalize().ok();
     }
@@ -35,9 +48,25 @@ pub(super) fn repository(folder: &Path) -> Option<PathBuf> {
     shared.canonicalize().ok()
 }
 
-/// A repository without a commit has nothing that a worktree could start from.
-pub(super) fn has_commit(folder: &Path) -> bool {
-    quick(folder, &["rev-parse", "-q", "--verify", "HEAD"]).is_ok()
+/// Git explicitly identifies an unborn branch. A failed command tells us nothing.
+pub(super) fn has_commit(folder: &Path) -> Option<bool> {
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--no-ahead-behind",
+        "--untracked-files=no",
+        "--ignore-submodules=all",
+    ];
+    let out = git_output(folder, &args, QUICK).ok()?;
+    if !out.stderr.is_empty() {
+        return None;
+    }
+    let status = std::str::from_utf8(&out.stdout).ok()?;
+    let oid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.oid "))?;
+    Some(oid != "(initial)")
 }
 
 /// A worker's own copy of the mission's folder.
@@ -83,11 +112,14 @@ pub(super) fn copy(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let place = at.to_string_lossy();
         // A worker that comes back after its worktree went away has a branch already.
-        let known = format!("refs/heads/{branch}");
-        let add = if quick(folder, &["rev-parse", "-q", "--verify", &known]).is_ok() {
-            vec!["worktree", "add", &place, &branch]
-        } else {
+        let known = quick(
+            folder,
+            &["branch", "--list", "--format=%(refname)", &branch],
+        )?;
+        let add = if known.is_empty() {
             vec!["worktree", "add", "-b", &branch, &place, "HEAD"]
+        } else {
+            vec!["worktree", "add", &place, &branch]
         };
         git(folder, &add, CHECKOUT)?;
     }
@@ -123,35 +155,91 @@ pub(super) fn kept(state: &Path) -> Vec<Kept> {
     kept.collect()
 }
 
-/// Removes the worktree of a worker that ended, once everything in it is merged. `merged` is
-/// the commit of its pull request that was. Git refuses to remove a worktree with changes.
+/// A worker can switch branches or detach HEAD. Only clean up its own branch while
+/// the worktree is still on the commit we checked.
 pub(super) fn tidy(folder: &Path, kept: &Kept, merged: Option<&str>) {
     let at = &kept.at;
-    let clean = quick(at, &["status", "--porcelain"]).is_ok_and(|text| text.is_empty());
-    let head = quick(at, &["rev-parse", "HEAD"]).ok();
-    let safe = || (merged.is_some() && head.as_deref() == merged) || nothing_new(at, folder);
-    if !clean || !safe() {
+    let name = format!("refs/heads/{}", branch(&kept.mission, &kept.worker));
+    let Ok(tip) = quick(folder, &["rev-parse", "--verify", &name]) else {
+        return;
+    };
+    if merged != Some(tip.as_str()) && !nothing_new(at, folder, &tip) {
         return;
     }
-    let remove = ["worktree", "remove", &at.to_string_lossy()];
-    if git(folder, &remove, CHECKOUT).is_ok() {
-        let branch = branch(&kept.mission, &kept.worker);
-        let _ = quick(folder, &["branch", "-D", &branch]);
+    if quick(at, &["symbolic-ref", "HEAD"]).as_ref() != Ok(&name)
+        || quick(at, &["rev-parse", "--verify", "HEAD"]).as_ref() != Ok(&tip)
+        || !clean(at)
+    {
+        return;
+    }
+    let Some(place) = at.to_str() else { return };
+    if git(folder, &["worktree", "remove", place], CHECKOUT).is_ok() {
+        let _ = quick(folder, &["update-ref", "--no-deref", "-d", &name, &tip]);
         // The mission's folder goes with its last worktree.
         let _ = at.parent().map(std::fs::remove_dir);
     }
 }
 
+/// Git will remove ignored files even when they hold the worker's only copy.
+fn clean(at: &Path) -> bool {
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=normal",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+    ];
+    let Ok(out) = git_output(at, &args, QUICK) else {
+        return false;
+    };
+    // A warning can mean Git couldn't read part of the tree.
+    let Ok(status) = std::str::from_utf8(&out.stdout) else {
+        return false;
+    };
+    out.stderr.is_empty()
+        && status.split_terminator('\0').all(|entry| {
+            entry
+                .strip_prefix("!! ")
+                .is_some_and(|path| in_cache(at, Path::new(path)))
+        })
+}
+
+fn in_cache(at: &Path, path: &Path) -> bool {
+    path.ancestors().any(|dir| {
+        let Some(name) = dir.file_name() else {
+            return false;
+        };
+        let here = at.join(dir);
+        here.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && (matches!(
+                name.to_str(),
+                Some(
+                    "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "__pycache__"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                )
+            ) || here
+                .join("CACHEDIR.TAG")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file()))
+    })
+}
+
 /// Whether merging what a worktree has would change nothing, in the mission's folder or in
 /// the branch that the repository's remote names first. A squashed merge counts too.
-fn nothing_new(at: &Path, folder: &Path) -> bool {
+fn nothing_new(at: &Path, folder: &Path, tip: &str) -> bool {
     let has = quick(folder, &["rev-parse", "HEAD"]);
     let remote = quick(
         at,
         &["rev-parse", "-q", "--verify", "refs/remotes/origin/HEAD"],
     );
     has.into_iter().chain(remote).any(|base| {
-        let merged = quick(at, &["merge-tree", "--write-tree", &base, "HEAD"]);
+        let merged = quick(at, &["merge-tree", "--write-tree", &base, tip]);
         let before = quick(at, &["rev-parse", &format!("{base}^{{tree}}")]);
         merged.is_ok() && merged == before
     })
@@ -213,6 +301,11 @@ fn quick(at: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn git(at: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    let out = git_output(at, args, limit)?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().into())
+}
+
+fn git_output(at: &Path, args: &[&str], limit: Duration) -> Result<std::process::Output, String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(at).args(args);
     // Looking at a repository must not get in the way of whoever works in it.
@@ -225,7 +318,7 @@ fn git(at: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
     let out = capture(&mut command, MOST, || Instant::now() >= until);
     let out = out.map_err(|e| format!("git {}: {e}", args[0]))?;
     if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).trim_end().into());
+        return Ok(out);
     }
     let why = String::from_utf8_lossy(&out.stderr);
     let why = why.lines().rfind(|line| !line.trim().is_empty());
@@ -311,6 +404,84 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_checkout_cannot_erase_the_workers_commits() {
+        let (_dir, app, state) = bench();
+        let worker = copy(&state, &app, "m-1", "w1").unwrap();
+        let work = &worker.folder;
+        let base = run(work, &["rev-parse", "HEAD"]);
+        std::fs::write(work.join("report"), "only copy").unwrap();
+        commit(work, "Write report");
+        let tip = run(work, &["rev-parse", "HEAD"]);
+        run(work, &["checkout", "-q", "--detach", &base]);
+
+        tidy(&app, &kept(&state)[0], Some(&base));
+        assert!(work.exists());
+        assert_eq!(run(&app, &["rev-parse", &worker.branch]), tip);
+
+        // Even a merged tip doesn't authorize removing somebody else's checkout.
+        run(work, &["checkout", "-q", "-b", "other", &tip]);
+        tidy(&app, &kept(&state)[0], Some(&tip));
+        assert!(work.exists());
+        assert_eq!(run(&app, &["rev-parse", &worker.branch]), tip);
+    }
+
+    #[test]
+    fn an_ignored_report_keeps_the_copy_but_build_caches_can_go() {
+        let (_dir, app, state) = bench();
+        let caches = [
+            "target",
+            "node_modules",
+            ".venv",
+            "__pycache__",
+            "dist",
+            "build",
+            ".next",
+            "scratch",
+        ];
+        std::fs::write(
+            app.join(".gitignore"),
+            format!("reports/\n{}", caches.join("\n")),
+        )
+        .unwrap();
+        commit(&app, "Ignore reports and caches");
+        let worker = copy(&state, &app, "m-1", "w1").unwrap();
+        let work = &worker.folder;
+        let its = &kept(&state)[0];
+        for name in caches {
+            let cache = work.join("web").join(name);
+            std::fs::create_dir(&cache).unwrap();
+            std::fs::write(cache.join("output"), "generated").unwrap();
+        }
+        std::fs::write(work.join("web/scratch/CACHEDIR.TAG"), "").unwrap();
+        let reports = work.join("reports");
+        std::fs::create_dir(&reports).unwrap();
+        let report = reports.join("result");
+        std::fs::write(&report, "only copy").unwrap();
+        tidy(&app, its, None);
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "only copy");
+        assert_eq!(
+            run(&app, &["rev-parse", &worker.branch]),
+            run(&app, &["rev-parse", "HEAD"])
+        );
+
+        // A file with the name of a build directory is still a file.
+        let file = work.join("target");
+        std::fs::rename(&report, &file).unwrap();
+        std::fs::remove_dir(reports).unwrap();
+        tidy(&app, its, None);
+        assert!(file.exists());
+        std::fs::remove_file(file).unwrap();
+        run(&app, &["worktree", "lock", work.to_str().unwrap()]);
+        tidy(&app, its, None);
+        assert!(work.exists());
+        assert!(quick(&app, &["rev-parse", "--verify", &worker.branch]).is_ok());
+        run(&app, &["worktree", "unlock", work.to_str().unwrap()]);
+        tidy(&app, its, None);
+        assert!(!work.exists());
+        assert_eq!(run(&app, &["branch", "--list", "vapor/*"]), "");
+    }
+
+    #[test]
     fn a_copy_whose_pull_request_merged_goes_too() {
         let (_dir, app, state) = bench();
         let work = copy(&state, &app, "m-1", "w1").unwrap().folder;
@@ -356,7 +527,9 @@ mod tests {
     fn a_repository_without_a_commit_has_no_copies() {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q"]);
-        assert!(!has_commit(dir.path()));
+        assert_eq!(has_commit(dir.path()), Some(false));
+        std::fs::remove_file(dir.path().join(".git/HEAD")).unwrap();
+        assert_eq!(has_commit(dir.path()), None);
         assert!(repository(dir.path()).is_some());
         assert!(describe(Path::new("/"), &BTreeMap::new()).contains("isn't under git"));
     }

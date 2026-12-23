@@ -624,7 +624,7 @@ impl Sessions {
             lines.extend(wrap(&means, width, 0).into_iter().map(say));
             lines.push(line(Piece::new(Tone::On, YES)));
         } else {
-            lines[0].right = vec![Piece::new(Tone::Dim, YES.trim())];
+            lines[0].right = vec![Piece::new(Tone::Text, YES.trim())];
         }
         rows.push((None, Line::blank()));
         let first = rows.len();

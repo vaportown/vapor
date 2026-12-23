@@ -391,8 +391,12 @@ fn synchronize(
         .ok_or(Error::NOT_FOUND)?
 }
 
-fn sync_principal(guard: &Guard, headers: &HeaderMap) -> Result<Option<String>, Error> {
-    match guard.authenticated_writer(headers) {
+fn sync_principal(
+    guard: &Guard,
+    headers: &HeaderMap,
+    peer: Option<Peer>,
+) -> Result<Option<String>, Error> {
+    match guard.authenticated_writer(headers, peer) {
         Ok(Writer::Wrapper { session }) => Ok(Some(session)),
         // A restarted managed host may have rotated its wrapper credentials.
         // The exact registered OS process must still own this connection.
@@ -409,7 +413,8 @@ async fn sync(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let principal = match sync_principal(&guard, &headers) {
+    let peer = peer.map(|p| p.0.0);
+    let principal = match sync_principal(&guard, &headers, peer) {
         Ok(principal) => principal,
         Err(code) => return response(Err(code)),
     };
@@ -423,7 +428,6 @@ async fn sync(
     {
         return Error::FORBIDDEN.into_response();
     }
-    let peer = peer.map(|p| p.0.0);
     let poll = |wait| {
         let state = state.clone();
         let req = req.clone();
@@ -447,7 +451,7 @@ async fn sync(
         if state.event_log().is_closing() {
             return Err(Error::SERVICE_UNAVAILABLE);
         }
-        if sync_principal(&guard, &headers)? == principal {
+        if sync_principal(&guard, &headers, peer)? == principal {
             Ok(status)
         } else {
             Err(Error::FORBIDDEN)
