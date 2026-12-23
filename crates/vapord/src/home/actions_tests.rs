@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use vapor_proto::home::Rex;
 use vapor_proto::{AccountId, PoolEvent};
 use vapor_providers::claude::conversation_path;
+use vapor_providers::session_options::Choices;
 
 /// A daemon with this Rex, and a login of two clients.
 pub(crate) async fn daemon(fake: &FakeRex) -> DaemonState {
@@ -497,7 +498,7 @@ async fn an_opencode_draft_does_not_turn_off_help_in_another_client() {
 // [sessions.options] [approvals.off]
 #[tokio::test]
 async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
-    use vapor_providers::session_options::FACET;
+    use vapor_providers::session_options::{FACET, LEFT_OUT};
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
     let options = vapor_providers::rex_recovery::Options {
@@ -517,14 +518,26 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
         rex_session: None,
         native_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
     };
+    let choice = Started {
+        ultra: Some(false),
+        ..Started::new(Family::Opus, Some(Effort::Xhigh))
+    };
+    let choices = Choices {
+        options: Some(Box::new(options.clone())),
+        left_out: vec!["colour".into()],
+        choice: Some(choice.clone()),
+    };
     let mut task = state
-        .adopt_with_options(request, Some(Box::new(options.clone())))
+        .adopt_with_options(request.clone(), choices)
         .await
         .unwrap();
-    assert_eq!(
-        state.get_task(&task.id).unwrap().facets[FACET],
-        json!(options)
-    );
+    // A wrapper that says less takes nothing back.
+    state.adopt_session(request).await.unwrap();
+    let kept = state.get_task(&task.id).unwrap();
+    assert_eq!(kept.facets[FACET], json!(options));
+    assert_eq!(kept.facets[LEFT_OUT], json!(["colour"]));
+    assert_eq!(Started::of(&kept).as_ref(), Some(&choice));
+    assert!(Started::is_kept_up(&kept));
     let picked = super::super::sessions::started(&task).unwrap();
     assert_eq!(
         (picked.family, picked.effort),
@@ -539,6 +552,8 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
         task.state = TaskState::Exited;
         open_again(&mut task, key, None);
         assert_eq!(task.facets[RESUME_FACET]["options"], json!(options));
+        assert_eq!(Started::of(&task).as_ref(), Some(&choice));
+        assert!(Started::is_kept_up(&task));
         task.session_id = Some(vapor_proto::SessionId(key.into()));
     }
 }
@@ -1659,7 +1674,10 @@ async fn second_look_closed_never_offers_an_empty_request() {
         // Nobody typed anything, so Codex has no conversation.
         native_session_id: None,
     };
-    let task = state.adopt_with_options(request, None).await.unwrap();
+    let task = state
+        .adopt_with_options(request, Choices::default())
+        .await
+        .unwrap();
     let end = PoolEvent::SessionEnded {
         session_id: id,
         account_id: login,
