@@ -192,6 +192,10 @@ async fn session_check() -> Result<String, String> {
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let usage = "usage: vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]]) | (chapters|session-summaries) --query-stdin | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if args.as_slice() == ["--help"] {
+        println!("{usage}");
+        return Ok(0);
+    }
     if args.as_slice() == ["chapters", "--help"] {
         println!(
             "vapor history chapters --query-stdin\n\nRead the selected session on this computer. Send one JSON object with host_id, task_id and session_id.\n\nTo include earlier chapters after a switch, set timeline to the current trail_session_id. The host must offer history-session-timeline-v1.\n\nTo read a chapter's turns, set expand to its first turn number. For an earlier chapter, also set earlier to the trail_session_id that came with that chapter. Each conversation numbers its turns from one."
@@ -223,7 +227,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
                 .actor_request("GET", &path, None, None, None, person)
                 .await?
         }
-        ["forget", session] if history::valid_session(session) => {
+        ["forget", session] if !session.starts_with('-') && history::valid_session(session) => {
             let body = serde_json::to_vec(&serde_json::json!({"session_id":session}))
                 .map_err(|_| "Invalid history session")?;
             client
