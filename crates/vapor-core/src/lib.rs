@@ -27,7 +27,7 @@ pub mod typed_input;
 pub mod usage_outlook;
 
 pub use contracts::*;
-pub use dispatch::{RoutePlacement, RoutePlan, extract_at_project};
+pub use dispatch::extract_at_project;
 pub use lease::{PoolLedger, RemoveAccountError};
 pub use naming::{
     NameSignals, builtin_session_name, clean_terminal_title, strip_status_glyph, tidy_title,

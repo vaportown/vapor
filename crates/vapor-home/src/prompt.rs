@@ -10,7 +10,7 @@ use crate::cursor::{Field, Typed};
 use crate::names::{self, Word};
 use crate::picker::{self, Board, Folders, Hit, Pick, around};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Key, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
+    CHOICE, CellWidth, Code, Cx, Did, Key, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
-use unicode_width::UnicodeWidthStr;
 use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
 
 const HINT: &str = "Describe the work";

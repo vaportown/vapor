@@ -13,6 +13,8 @@ When you use `--wait` in a Vapor session, the command confirms receipt of the re
 
 For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host.
 
+If you upgrade from 0.7.85 with a watch on another code host, Vapor ends that watch at startup and tells the session why. Check the original host for any queued merge. Vapor can no longer withdraw it.
+
 ## Merge after review
 
 Only request a merge when you have authority to do so. After reviewing the current commit, run `vapor land --merge <url>` with the full HTTPS URL of the pull request. This can upgrade a watch that began with `--no-merge`. The default merge method is squash.
@@ -23,7 +25,7 @@ Vapor waits for approval only when GitHub requires it. If a reviewer requests ch
 
 Vapor asks GitHub for checks by commit ID. If GitHub returns an incomplete list or checks for another commit, Vapor retries before it can request a merge. This requires a GitHub CLI that supports `gh api graphql --paginate --slurp`.
 
-Each session registers for itself. If two sessions request a merge of the same pull request, both get the result. Mission sessions can watch checks with `--no-merge`. Missions currently have no permission to merge.
+Each session registers for itself. If two sessions request a merge of the same pull request, both get the result. A mission session can request a merge when you or the project ask for one, including in the mission brief. Vapor records the request in the mission log.
 
 Use `vapor land --cancel` to stop watching in this session. Other callers keep their watches and merge requests. A merge already queued on GitHub can still go through. To cancel for everyone, run `vapor land --cancel <url>` from your own shell outside the session. Cancelling cannot undo a completed merge.
 

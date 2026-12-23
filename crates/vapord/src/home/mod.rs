@@ -52,7 +52,7 @@ pub(crate) fn touch(state: &DaemonState) {
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
     let needs = needs::read(state);
-    let (groups, sessions, chapters) = sessions::read(state, &needs);
+    let (groups, sessions, chapters, closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
     let usage = usage::read(state);
     Home {
@@ -61,6 +61,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         groups,
         sessions,
         chapters,
+        closed,
         summaries: sessions::summaries(state, &usage),
         needs,
         missions,

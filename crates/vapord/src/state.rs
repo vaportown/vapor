@@ -1255,6 +1255,10 @@ impl DaemonState {
                 return false;
             };
             if let Some(source) = source {
+                // Rex can record a person's choice without changing the title text.
+                if task.facets.contains_key(rex_panes::NAMED) {
+                    return false;
+                }
                 // A later turn can revise the same chapter many times. Save the
                 // name before the first revision, never another generated title.
                 let previous = match task.facets.get(Self::CHAPTER_TITLE) {
@@ -1298,7 +1302,8 @@ impl DaemonState {
                 }
                 let mut task = task.clone();
                 task.facets.remove(Self::CHAPTER_TITLE);
-                if saved["generated"] == task.title
+                if !task.facets.contains_key(rex_panes::NAMED)
+                    && saved["generated"] == task.title
                     && let Some(previous) = saved["previous"].as_str()
                 {
                     task.title = previous.to_owned();
@@ -4201,7 +4206,7 @@ impl DaemonState {
                 }
                 // Slow or unavailable Rex must never hold up lease expiry.
                 if recovering.as_ref().is_none_or(|job| job.is_finished()) {
-                    recovering = state.recover_lost_tabs();
+                    recovering = state.recover_lost_sessions();
                 }
             }
         })
