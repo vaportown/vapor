@@ -465,13 +465,8 @@ fn pick(list: &[Value], target: Option<&(String, u64, String)>) -> Result<String
     }
 }
 
-/// How long a cancel waits for a landing the daemon could not end at once. The
-/// daemon ends it after the step in flight and the recall of its merge, which a
-/// forge that answers takes a few seconds. A forge that does not answer can
-/// hold it for seven `gh` calls of 20 seconds each: four reads, the call that
-/// queues the merge, and the two calls of the recall. The wait does not cover
-/// that: the daemon stores the cancel and carries it out without the command,
-/// which then prints what is left to happen.
+/// A slow call to GitHub or the reads around a withdrawal can take longer
+/// than the command waits. The daemon keeps the cancel until it finishes.
 const CANCEL_WAIT: Duration = Duration::from_secs(45);
 const CANCEL_POLL: Duration = Duration::from_millis(500);
 
@@ -508,13 +503,16 @@ fn github_dot_com(row: &Value) -> bool {
 
 /// Report the follow-up read. A separate merge queue can outlive auto-merge.
 fn cancelled(left: &Value, merging: bool) -> String {
-    let by_hand = if github_dot_com(left) {
-        let repo = terminal_safe(left["repo"].as_str().unwrap_or(""));
-        let pr = left["pr"].as_u64().unwrap_or(0);
-        format!("run `gh pr merge --disable-auto {pr} -R {repo}`")
-    } else {
-        "open the pull request on GitHub and check its merge settings".to_owned()
-    };
+    if left["session_only"] == true {
+        let mut text = String::from(
+            "This session stopped watching. Other callers still follow the pull request.",
+        );
+        if merging || left["merge_queued"] == true {
+            text.push_str(" A queued merge can still go through.");
+        }
+        return text;
+    }
+    let verify = "Check the commit and who enabled auto-merge on GitHub before changing it.";
     if running(left) {
         // Only a daemon that says it stored the cancel is said to have: one
         // from before that keeps it in memory and recalls no merge.
@@ -524,7 +522,7 @@ fn cancelled(left: &Value, merging: bool) -> String {
             "vapord ends the landing when its call to GitHub ends."
         };
         return format!(
-            "vapord has not finished cancelling: {}\n{how} `vapor land --list` shows the result. To withdraw a queued merge yourself, {by_hand}.",
+            "vapord has not finished cancelling: {}\n{how} `vapor land --list` shows the result. {verify}",
             line(left)
         );
     }
@@ -536,12 +534,12 @@ fn cancelled(left: &Value, merging: bool) -> String {
         Some("merged") => {
             format!("{stopped}\nThe pull request merged before the queued merge could be recalled.")
         }
-        Some(_) => format!(
-            "{stopped}\nvapord could not recall the merge it queued, so the pull request can merge when its checks pass. To withdraw it, {by_hand}."
-        ),
-        None if merging => format!(
-            "{stopped}\nA queued merge may remain on the pull request. To withdraw it, {by_hand}."
-        ),
+        Some(_) => {
+            format!("{stopped}\nVapor could not verify or withdraw the queued merge. {verify}")
+        }
+        None if merging => {
+            format!("{stopped}\nA queued merge may remain on the pull request. {verify}")
+        }
         None => stopped,
     }
 }
@@ -1200,6 +1198,15 @@ mod tests {
     }
 
     #[test]
+    fn leaving_a_shared_watch_does_not_suggest_disabling_another_callers_merge() {
+        let left = json!({"phase":"abandoned", "session_only":true, "merge_queued":true,
+            "url":"https://github.com/a/b/pull/1","repo":"a/b","pr":1});
+        let text = cancelled(&left, true);
+        assert!(text.contains("Other callers"), "{text}");
+        assert!(!text.contains("--disable-auto"), "{text}");
+    }
+
+    #[test]
     fn a_cancel_says_what_became_of_the_queued_merge() {
         let left = |recall: Option<&str>, detail: &str| {
             let mut left = json!({"repo": "a/b", "pr": 1, "url": "https://github.com/a/b/pull/1", "phase": "abandoned", "detail": detail});
@@ -1209,7 +1216,7 @@ mod tests {
             left
         };
         let stopped = "Stopped watching: a/b#1  abandoned  0/0 checks  cancelled";
-        let by_hand = "run `gh pr merge --disable-auto 1 -R a/b`.";
+        let verify = "Check the commit and who enabled auto-merge on GitHub before changing it.";
         assert_eq!(
             cancelled(&left(Some("recalled"), "cancelled; merge recalled"), true),
             format!(
@@ -1225,11 +1232,13 @@ mod tests {
                 "{stopped}; the pull request merged first\nThe pull request merged before the queued merge could be recalled."
             )
         );
-        // A recall that failed, and an outcome a later daemon adds, name the command.
+        // A failed or unknown recall can mean someone else enabled auto-merge.
         for recall in ["failed", "unknown"] {
             let said = cancelled(&left(Some(recall), "cancelled"), false);
             assert!(
-                said.contains("could not recall") && said.ends_with(by_hand),
+                said.contains("could not verify")
+                    && !said.contains("--disable-auto")
+                    && said.ends_with(verify),
                 "{said}"
             );
         }
@@ -1237,9 +1246,7 @@ mod tests {
         let theirs = cancelled(&left(None, "cancelled"), true);
         assert_eq!(
             theirs,
-            format!(
-                "{stopped}\nA queued merge may remain on the pull request. To withdraw it, {by_hand}"
-            )
+            format!("{stopped}\nA queued merge may remain on the pull request. {verify}")
         );
         // The daemon did not end the landing within the wait.
         let busy = json!({"repo": "a/b", "pr": 1, "url": "https://github.com/a/b/pull/1", "phase": "merging", "cancelling": true});
@@ -1250,7 +1257,7 @@ mod tests {
             ),
             "{said}"
         );
-        assert!(said.ends_with(by_hand), "{said}");
+        assert!(said.ends_with(verify), "{said}");
         // A daemon from before the stored cancel is not said to have stored it.
         let older = json!({"repo": "a/b", "pr": 1, "url": "https://github.com/a/b/pull/1", "phase": "merging"});
         let said = cancelled(&older, true);
@@ -1260,10 +1267,7 @@ mod tests {
             ),
             "{said}"
         );
-        assert!(
-            !said.contains("stored") && said.ends_with(by_hand),
-            "{said}"
-        );
+        assert!(!said.contains("stored") && said.ends_with(verify), "{said}");
     }
 
     #[test]

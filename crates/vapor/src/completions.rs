@@ -190,12 +190,6 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--choice", "--many", "--key", "--no-wait", "-h", "--help"],
     },
     CommandSpec {
-        name: "report",
-        description: "Leave the person a report",
-        subcommands: &[],
-        flags: &["--body", "--problem", "-h", "--help"],
-    },
-    CommandSpec {
         name: "land",
         description: "Watch checks and merge a pull request",
         subcommands: &[],
@@ -611,7 +605,6 @@ mod tests {
         "land",
         "prs",
         "ask",
-        "report",
         "msg",
         "event",
         "notification",

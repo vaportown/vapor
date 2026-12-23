@@ -608,20 +608,6 @@ impl LiveActivity {
             Self::CallingTools => "Calling tools",
         }
     }
-
-    pub fn from_label(label: &str) -> Option<Self> {
-        [
-            Self::Working,
-            Self::Thinking,
-            Self::ReadingFiles,
-            Self::EditingFiles,
-            Self::RunningCommands,
-            Self::Searching,
-            Self::CallingTools,
-        ]
-        .into_iter()
-        .find(|activity| activity.label() == label)
-    }
 }
 
 /// How a task came to be tracked.

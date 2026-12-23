@@ -203,6 +203,36 @@ fn each_old_mission_comes_over_in_its_state() {
 }
 
 #[test]
+fn the_mission_list_explains_a_pause_without_a_shell_command() {
+    let db = before();
+    mission(&db, "archive", "ended", "Keep the notes.", manual());
+    mission(&db, "parked", "active", "Tidy up.", manual());
+    mission(&db, "forum", "active", "Post it to Forum.", daily());
+    let wake = json!({"kind": "question", "question_id": "q-1"});
+    mission(&db, "db", "active", "Choose a database.", wake);
+    let asker = pass(&db, "db", 1, Some("Asked."));
+    forum_question(&db, "q-1", "owner", &asker, Some("SQLite."));
+    other_answer(&db, "q-1");
+    moved(&db);
+    db.set_mission(HOST, "archive", MissionAct::Pause, NOW)
+        .unwrap();
+
+    let listed = db.list_missions(None, 0).unwrap();
+    assert_eq!(listed.len(), 4);
+    for row in listed {
+        let mission = row.mission;
+        assert_eq!((mission.status, mission.check_at), (Status::Paused, None));
+        let line = mission.status_line;
+        assert!(!line.contains("vapor "), "{line}");
+        assert!(line.ends_with("paused until you resume it."), "{line}");
+        let resumed = db
+            .set_mission(HOST, &mission.id, MissionAct::Resume, NOW)
+            .unwrap();
+        assert_eq!(resumed.status_line, "");
+    }
+}
+
+#[test]
 fn past_results_come_over_as_read() {
     let db = before();
     mission(&db, "news", "active", "Write the news.", daily());
@@ -326,7 +356,7 @@ fn an_answer_that_devices_disagree_on_does_not_count() {
     let items = open_items(&db);
     let shown: Vec<_> = items
         .iter()
-        .filter(|i| i.content.need == Some(Need::Question))
+        .filter(|i| i.content.need == Need::Question)
         .map(|i| (i.content.refs.mission.as_deref(), i.content.body.as_deref()))
         .collect();
     let again = "Is q-1\nright?\n\nYour devices have different answers to this, so none of them \
@@ -592,6 +622,11 @@ fn doing_it_again_changes_nothing() {
     mission(&db, "ended", "ended", "Build the site.", manual());
     let asker = pass(&db, "db", 1, Some("Asked."));
     forum_question(&db, "q-1", "owner", &asker, None);
+    sql(
+        &db,
+        "UPDATE mission_records SET waiting_question='q-1',affordable_at=0 WHERE id='db'",
+        &[],
+    );
     // A database from before 0.8 doesn't have the new tables.
     sql(&db, "DROP TABLE mission_log", &[]);
     sql(&db, "DROP TABLE missions", &[]);
@@ -601,7 +636,9 @@ fn doing_it_again_changes_nothing() {
     let old_rows = |db: &VaporStore| {
         db.read_missions(|conn| {
             conn.query(
-                "SELECT data FROM mission_records UNION ALL SELECT id||checkpoint FROM mission_runs
+                "SELECT CASE WHEN json_extract(data,'$.mission.status')='active'
+                    THEN json_set(data,'$.mission.status','paused') ELSE data END FROM mission_records
+                 UNION ALL SELECT id||checkpoint FROM mission_runs
                  UNION ALL SELECT id||question FROM plugin_forum__questions ORDER BY 1",
                 &[],
             )
@@ -612,9 +649,12 @@ fn doing_it_again_changes_nothing() {
         .collect::<Vec<_>>()
     };
     let db = VaporStore::open(&path, HOST).unwrap();
-    let before = old_rows(&db);
-    assert_eq!(before.len(), 6);
+    let expected = old_rows(&db);
     moved(&db);
+    assert_eq!(old_rows(&db), expected);
+    assert!(db.read_missions(|conn| conn.query(
+        "SELECT id FROM mission_records WHERE waiting_question IS NOT NULL OR affordable_at IS NOT NULL", &[]
+    )).unwrap().is_empty());
     let once = (db.list_missions(None, 50).unwrap(), open_items(&db));
     assert_eq!((once.0.len(), once.1.len()), (4, 2));
     drop(db);
@@ -622,7 +662,140 @@ fn doing_it_again_changes_nothing() {
     let db = VaporStore::open(&path, HOST).unwrap();
     db.move_old_missions(HOST, None, NOW + DAY).unwrap();
     assert_eq!((db.list_missions(None, 50).unwrap(), open_items(&db)), once);
-    assert_eq!(old_rows(&db), before, "the old rows stay as they were");
+    assert_eq!(old_rows(&db), expected);
+}
+
+#[test]
+fn rollback_cannot_restart_a_mission_after_pause_or_archive() {
+    let db = before();
+    mission(&db, "news", "active", "Write the news.", daily());
+    let schedule = || {
+        sql(
+            &db,
+            "UPDATE mission_records SET data=json_set(data,'$.mission.status','active',
+            '$.mission.balance_microfuel',7200), due=?1, affordable_at=0 WHERE id='news'",
+            &[MORNING.into()],
+        )
+    };
+    let legacy = || {
+        db.read_missions(|conn| {
+            conn.query(
+        "SELECT data,due,affordable_at,waiting_question FROM mission_records WHERE id='news'", &[]
+    )
+        })
+        .unwrap()
+        .remove(0)
+    };
+    schedule();
+    let mut paused: Value = legacy().json(0).unwrap();
+    paused["mission"]["status"] = json!("paused");
+    moved(&db);
+    assert_eq!(get(&db, "news").mission.check_at, Some(MORNING));
+    for act in [MissionAct::Pause, MissionAct::Archive] {
+        db.set_mission(HOST, "news", act, NOW).unwrap();
+        let row = legacy();
+        assert_eq!(row.json::<Value>(0).unwrap(), paused);
+        assert_eq!(&row.0[1..], &[SqlVal::Null, SqlVal::Null, SqlVal::Null]);
+
+        // The person resumes it on 0.7, then updates again. Nothing is copied twice.
+        let current = get(&db, "news");
+        schedule();
+        moved(&db);
+        assert_eq!(get(&db, "news"), current);
+        assert_eq!(legacy(), row);
+    }
+}
+
+#[test]
+fn rollback_refunds_only_passes_that_never_claimed_a_launch() {
+    let db = before();
+    db.write_missions(|conn| conn.exec_batch(
+        "CREATE TABLE mission_fuel_anchors(mission TEXT);
+         CREATE TABLE mission_fuel_entries(mission TEXT,at_secs INTEGER,event TEXT,run_id TEXT UNIQUE);
+         CREATE TABLE mission_capacity_holds(run_id TEXT);
+         INSERT INTO mission_fuel_anchors VALUES('waiting');
+         INSERT INTO mission_capacity_holds VALUES('waiting-pass'),('running-pass');"
+    )).unwrap();
+    for id in ["waiting", "running"] {
+        mission(&db, id, "active", "Write the news.", daily());
+        sql(&db,
+            "INSERT INTO mission_runs(id,host,mission_id,reserve,started,brief_generation,admission,launch_claimed)
+             SELECT id||'-pass',host,id,3600,?1,2,json_extract(data,'$.mission'),id='running'
+             FROM mission_records WHERE id=?2",
+            &[NOW.into(), id.into()]);
+        sql(
+            &db,
+            "UPDATE mission_records SET data=json_set(data,'$.mission.active_run_id',id||'-pass',
+             '$.refundable_balance',json_array(3700,12)) WHERE id=?1",
+            &[id.into()],
+        );
+    }
+    moved(&db);
+    let pass = |id: &str| {
+        db.read_missions(|conn| {
+            conn.query(
+                "SELECT data,launch_claimed,settled,actual FROM mission_records m
+         JOIN mission_runs r ON m.id=r.mission_id WHERE m.id=?1",
+                &[id.into()],
+            )
+        })
+        .unwrap()
+        .remove(0)
+    };
+    let waiting = pass("waiting");
+    let ledger = waiting.json::<Value>(0).unwrap();
+    assert_eq!(ledger["mission"]["status"], "paused");
+    assert!(ledger["mission"]["active_run_id"].is_null());
+    assert_eq!(ledger["mission"]["pending_wake"], true);
+    assert_eq!(ledger["mission"]["brief"]["wake"], daily());
+    assert_eq!(ledger["mission"]["balance_microfuel"], 3700);
+    assert_eq!(ledger["remainder"], 12);
+    assert_eq!(
+        &waiting.0[1..],
+        &[SqlVal::Int(0), SqlVal::Int(1), SqlVal::Int(0)]
+    );
+    let running = pass("running");
+    let ledger = running.json::<Value>(0).unwrap();
+    assert_eq!(ledger["mission"]["status"], "paused");
+    assert_eq!(ledger["mission"]["active_run_id"], "running-pass");
+    assert_eq!(
+        &running.0[1..],
+        &[SqlVal::Int(1), SqlVal::Int(0), SqlVal::Null]
+    );
+    moved(&db);
+    assert_eq!(pass("waiting"), waiting);
+    assert_eq!(pass("running"), running);
+    let holds = db
+        .read_missions(|conn| conn.query("SELECT run_id FROM mission_capacity_holds", &[]))
+        .unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].text(0), "running-pass");
+    let entries = db
+        .read_missions(|conn| conn.query("SELECT run_id,event FROM mission_fuel_entries", &[]))
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text(0), "waiting-pass");
+    assert_eq!(
+        entries[0].json::<Value>(1).unwrap(),
+        json!({"Finish": 3600})
+    );
+}
+
+#[test]
+fn a_failed_pause_rolls_back_the_whole_move() {
+    let db = before();
+    mission(&db, "news", "active", "Write the news.", daily());
+    sql(
+        &db,
+        "CREATE TRIGGER refuse_pause BEFORE UPDATE OF data ON mission_records
+              BEGIN SELECT raise(ABORT,'interrupted'); END",
+        &[],
+    );
+    assert!(db.move_old_missions(HOST, None, NOW).is_err());
+    assert!(db.mission_records().unwrap().is_empty());
+    sql(&db, "DROP TRIGGER refuse_pause", &[]);
+    moved(&db);
+    assert_eq!(get(&db, "news").mission.status, Status::Active);
 }
 
 #[test]
@@ -648,6 +821,9 @@ fn one_that_cannot_be_read_stays_behind_alone() {
         ids.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         ["good"]
     );
+    // Only the other host takes over its own mission.
+    db.move_old_missions("other", None, NOW).unwrap();
+    assert_eq!(get(&db, "elsewhere").mission.status, Status::Active);
 }
 
 #[test]

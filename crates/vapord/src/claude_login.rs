@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use serde_json::json;
 use vapor_events::Trust;
 use vapor_notify::{
-    AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
+    AnswerPath, Content, How, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
 };
 use vapor_proto::{AccountId, AccountRecord, ProviderKind, RenewSignInResponse};
 use vapor_providers::browser::{BrowserTransport, HttpBrowserClient};
@@ -225,8 +225,7 @@ pub(crate) fn content(
     };
     let ask = sign_in_yourself(id);
     Content {
-        kind: Kind::NeedsYou,
-        need: Some(Need::Auth),
+        need: Need::Auth,
         origin: Origin {
             how: How::Declared,
             signal: "daemon".into(),
@@ -254,8 +253,6 @@ pub(crate) fn content(
                 },
             ],
             answer_path: AnswerPath::Mailbox,
-            answer_action: None,
-            purpose: None,
             expires: None,
         }),
         group: None,

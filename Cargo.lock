@@ -1488,7 +1488,6 @@ dependencies = [
  "vapor-proto",
  "vapor-providers",
  "vapor-search",
- "vapor-store",
  "vapor-telemetry",
  "vapor-test-support",
  "vapor-tls",
@@ -1633,10 +1632,8 @@ dependencies = [
 name = "vapor-store"
 version = "0.8.0"
 dependencies = [
- "http",
  "libmimalloc-sys",
  "proptest",
- "ring",
  "serde",
  "serde_json",
  "sha2",

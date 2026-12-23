@@ -290,7 +290,7 @@ fn a_closed_session_says_when_it_ended() {
         text(&tile(&closed, None, &busy(), &cx(49, 1))).remove(0)
     };
     assert_eq!(ended(11 * 60), "  Fix the flaky upload test  3:09pm");
-    assert_eq!(ended(2 * 86_400), "  Fix the flaky upload test  22 Dec");
+    assert_eq!(ended(2 * 86_400), "  Fix the flaky upload test  Tue");
 }
 
 #[test]
@@ -352,8 +352,8 @@ fn a_long_list_of_chapters_leaves_room_for_the_record() {
     let all: Vec<_> = all.iter().collect();
     let rows = preview(&session, Some(&upload()), &all, &busy(), &cx(81, 37));
     let rows = text(&rows);
-    assert_eq!(rows[3], " 23 Dec  Chapter 30");
-    assert_eq!(rows[13], " 23 Dec  Chapter 25");
+    assert_eq!(rows[3], "    Wed  Chapter 30");
+    assert_eq!(rows[13], "    Wed  Chapter 25");
     assert_eq!(rows[15], "24 earlier");
     assert!(rows.contains(&"Ran     cargo test upload -- --count 50".into()));
 }
@@ -500,9 +500,12 @@ fn times_are_short() {
     assert_eq!(clock(NOW), "3:20pm");
     assert_eq!(clock(NOW - 15 * 3600), "12:20am");
     assert_eq!(clock(NOW - 3 * 3600), "12:20pm");
-    assert_eq!(clock(NOW - 16 * 3600), "23 Dec");
+    assert_eq!(clock(NOW - 16 * 3600), "Wed");
     // Midnight is where the person is.
     assert_eq!(time(NOW - 16 * 3600, NOW, 2 * 3600), "1:20am");
+    // A week ago was a Thursday, too.
+    assert_eq!(clock(NOW - 6 * 86_400), "Fri");
+    assert_eq!(clock(NOW - 7 * 86_400), "17 Dec");
 }
 
 fn any_moment() -> impl Strategy<Value = Moment> {
@@ -622,6 +625,16 @@ fn the_facts_name_the_login_and_what_it_has_left() {
         "fix-upload-lock",
     ];
     assert_eq!(rows(&home, 45), narrow);
+    // This model has a week of its own, and nothing of it is left.
+    let fable = Session {
+        family: Some(Family::Fable),
+        ..session.clone()
+    };
+    let own = [
+        "Fable high   Claude B 43% left   Fable week 0% left   /src/vapor",
+        "fix-upload-lock",
+    ];
+    assert_eq!(text(&facts(&fable, &home, 79)), own);
     // Nothing has read its usage yet.
     for login in &mut home.usage.logins {
         login.windows.clear();
