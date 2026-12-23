@@ -1387,13 +1387,13 @@ fn claude_request(
     if summary.trim().is_empty() || title.is_empty() {
         return None;
     }
-    // An edit is judged by its path alone, which stands above the box.
-    let judged = if kind == ApprovalKind::Edit {
+    // Above the box of an edit stands its path.
+    let asked = if kind == ApprovalKind::Edit {
         before_box
     } else {
         rest
     };
-    if claude_left_out(judged) {
+    if claude_left_out(asked) {
         unclear = unclear.or(Some(NOT_ALL_SHOWN));
     }
     let drawn: Vec<&str> = asker.into_iter().chain(rest.iter().copied()).collect();
@@ -2888,11 +2888,16 @@ fn antigravity_command(
     });
 
     let after_asking = &dialog[asking + 1..];
-    let hides = after_asking.iter().any(|row| is_agy_hidden_lines_row(row));
+    let is_full_top = |row: &&str| indent(row) == 0 && eq_norm_words(row.trim(), "Full command:");
+    // Antigravity draws as many rows of a command as fit, and `...` after the last of them. A
+    // command on one row, such as `go test ./...`, is always whole.
+    let goes_on =
+        |rows: &[&str]| rows.len() > 1 && rows.last().is_some_and(|row| row.ends_with("..."));
+    let hides = after_asking.iter().any(|row| is_agy_hidden_lines_row(row))
+        || after_asking.split(is_full_top).any(goes_on);
     if hides {
         unclear = unclear.or(Some(NOT_ALL_SHOWN));
     }
-    let is_full_top = |row: &&str| indent(row) == 0 && eq_norm_words(row.trim(), "Full command:");
     let is_full_indented =
         |row: &&str| indent(row) > 0 && eq_norm_words(row.trim(), "Full command:");
     if after_asking.iter().any(is_full_indented) {
@@ -5104,9 +5109,8 @@ mod tests {
         assert_eq!(unicode_ellipsis.unclear, Some(AMBIGUOUS));
     }
 
-    // Antigravity 1.6.3 draws only as many rows of a command as fit, and `...` after the last
-    // of them. That row ends far from the edge when a long word comes next. A cut command had
-    // at least four rows in every pane tried, so one row is whole.
+    // Antigravity 1.6.3 draws as many rows of a command as fit, and `...` after the last of
+    // them. In every pane tried, that took at least four rows.
     #[test]
     fn an_antigravity_command_that_may_go_on_is_not_read_as_whole() {
         let read = |rows: &[&str]| {

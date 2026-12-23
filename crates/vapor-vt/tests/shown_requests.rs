@@ -252,10 +252,9 @@ fn read_whole(request: ApprovalRequest) -> (String, String) {
 }
 
 // Claude Code 2.1.357 draws a sentence in place of a command or a value that is too long for
-// it, and leaves out the start of a long path. A judge would take that sentence for the
-// request, and the fixed rules would look for that path in the working folder.
+// it, and `[+176 chars] …` in place of the start of a long path.
 #[test]
-fn a_request_that_claude_code_leaves_a_part_out_of_goes_to_the_person() {
+fn a_request_that_claude_code_does_not_show_whole_asks_the_person() {
     let tool = "notes — Send Note Tool: (MCP)";
     let path = format!("│ [+176 chars] …_name/{}notes.txt", "a_folder/".repeat(15));
     let value = "body: (value of 5,000 characters cannot be shown in full — deny unless";
@@ -280,7 +279,7 @@ fn a_request_that_claude_code_leaves_a_part_out_of_goes_to_the_person() {
         assert_eq!(read.once_choice(), None);
         assert_eq!(read.shown, None);
     }
-    // A change is judged by its path. Who answers it elsewhere needs to see its lines.
+    // This path is whole. The lines of the change aren't, so only the pane shows the request.
     let unseen = "Proposed content cannot be shown in full — cannot be reviewed, so approval is \
                   one-time only (deny unless expected).";
     let read = claude_in(250, "Create file", &["a.txt"], &[unseen]);

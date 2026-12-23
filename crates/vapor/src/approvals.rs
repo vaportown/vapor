@@ -5853,11 +5853,9 @@ mod tests {
         assert_eq!(esc.records[1].state, ApprovalState::Escalated);
     }
 
-    // The rest of a path whose start Claude Code left out reads like a file in the working
-    // folder. The start of a command that Antigravity cut reads like one that only lists. The
-    // fixed rules allow both without a judge.
+    // Each request is there twice: whole, and as the client draws it when it doesn't fit.
     #[test]
-    fn a_request_with_a_part_left_out_is_never_allowed() {
+    fn a_request_that_does_not_show_all_of_its_text_asks_the_person() {
         let claude = |path: &str| {
             let rows = [
                 "────────────",
