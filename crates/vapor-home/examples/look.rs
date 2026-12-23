@@ -32,7 +32,7 @@ use vapor_home::view::{CellWidth, Code, Key, Which};
 use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|morning|quiet|low|careful|queue|offline]
+     [--state busy|many|rough|morning|quiet|low|careful|uncounted|queue|offline]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -200,6 +200,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             "",
         ),
         ("missions-rough", "rough", "5 active", "", ""),
+        ("missions-uncounted", "uncounted", "5 active", "", ""),
     ];
     let lists = [
         (36, 60, false),
@@ -312,6 +313,7 @@ impl Shot {
             "rough" => (sample::rough(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
+            "uncounted" => (uncounted(), ""),
             "careful" => (sample::careful(), ""),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
@@ -412,6 +414,15 @@ fn site() -> Home {
         login.name = name.into();
         true
     });
+    home
+}
+
+/// Missions of a daemon that hasn't counted what they use.
+fn uncounted() -> Home {
+    let mut home = sample::busy();
+    for mission in &mut home.missions {
+        (mission.code, mission.fuel, mission.limit) = Default::default();
+    }
     home
 }
 

@@ -326,14 +326,11 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
         };
         tapped.insert(which);
         let (mut by_tap, _) = after(&path);
-        let (mut done, after) = tap(&mut by_tap, at, ms);
+        let (done, after) = tap(&mut by_tap, at, ms);
         if asked.is_empty() {
             let mut rows = key.1.lines().zip(after.1.lines());
             let differs = rows.find(|(key, tap)| key != tap);
             assert_eq!((&path, None, key.0), (&path, differs, after.0));
-        } else if let (Which::Missions, Some(at)) = (which, after.0.filter(|_| done.is_empty())) {
-            // The first tap on a mission shows more about it, and the second is an answer.
-            done = tap(&mut by_tap, at, ms + 1_000).0;
         }
         assert_eq!((&path, asked), (&path, done));
     }

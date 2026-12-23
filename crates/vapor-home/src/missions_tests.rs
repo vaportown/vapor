@@ -816,16 +816,14 @@ fn the_bottom_row_leaves_out_a_title_that_the_highlighted_row_has_whole() {
     };
     let where_and_when = "/src/vapor · next check in 20m  ↵ open chat";
     assert_eq!(two(&part, &home, 48), where_and_when);
-    // This one is whole at 57 cells. Where it isn't, everything else gives way before a cell of
-    // it does.
+    // This one is whole at 57 cells. Where it isn't, everything else gives way before a letter
+    // of it does.
     let title = "Translate the help pages into nine languages";
     home.missions[3].title = title.into();
     assert_eq!(two(&part, &home, 57), where_and_when);
     assert_eq!(foot(&part, &home, 57), format!("{title}  ↵ open chat"));
-    assert_eq!(
-        two(&part, &home, 48),
-        "Translate the help pages into nin…  ↵ open chat"
-    );
+    assert_eq!(two(&part, &home, 48), format!("{title}  ↵"));
+    assert_eq!(two(&part, &home, 33), "Translate the help pages into…  ↵");
     // An archived mission has one row.
     part.tap(&Tap("mission gone".into()), &home, &tall(48, 6));
     assert!(two(&part, &home, 60).starts_with("Last year · /src/vapor"));

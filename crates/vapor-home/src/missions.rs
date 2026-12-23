@@ -892,7 +892,7 @@ impl Part for Missions {
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
-        let does = |words: &str| vec![Token::new(Tone::Dim, format!("↵ {words}"))];
+        let does = |words: &str| vec![Token::new(Tone::Dim, format!("↵ {words}")).or(60, "↵")];
         let mission = self.chosen().and_then(|id| by_id(home, id));
         let Some(mission) = mission else {
             let all = in_order(home, false).len();
@@ -916,7 +916,7 @@ impl Part for Missions {
         let title = one_line(&mission.title);
         if !self.is_whole(&title, home, cx) {
             // Everything else gives way before a cell of it does.
-            let least = title.width().min(usize::from(cx.width).saturating_sub(16));
+            let least = title.width().min(usize::from(cx.width).saturating_sub(3));
             left.push(Token::title(Tone::Text, title, least));
         }
         left.push(Token::new(Tone::Dim, tiles::folder(&mission.folder)).or(50, ""));
