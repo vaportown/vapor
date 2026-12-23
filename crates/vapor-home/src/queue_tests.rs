@@ -3167,7 +3167,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     let mut answered = Vec::new();
     // When the person sent spoken words, and what was there then. They go out later.
     let mut spoken: Vec<(u64, HashMap<String, u64>)> = Vec::new();
-    let (mut on, mut does) = (None, None);
+    let (mut on, mut does) = (None, None::<String>);
     // Every word that was on screen for a moment, and since when those have been there that are
     // there right now.
     let (mut read, mut there) = (HashSet::new(), HashMap::<String, u64>::new());
@@ -3180,8 +3180,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
         let comes = voice.now().state == State::Finishing;
         // What the person means: what is highlighted, or what they tap on. A tap on a key's name
         // is as good as the key.
-        let does: Option<String> = std::mem::take(&mut does);
-        let enter = pressed(Code::Enter) && does.is_none_or(|does| does == "send");
+        let enter = pressed(Code::Enter) && does.take().is_none_or(|does| does == "send");
         let mut means = on.take().filter(|_| enter);
         let field = |on: &String| ["Write an answer", "Other…", "Send"].contains(&on.as_str());
         let mut sends = enter && means.as_ref().is_none_or(field);
