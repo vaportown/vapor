@@ -45,10 +45,6 @@ pub const HOOK_CLIENT_TIMEOUT: Duration =
 pub const HOOK_REVIEW_TIMEOUT: Duration =
     Duration::from_secs(HOOK_CLIENT_TIMEOUT.as_secs() - REPLY_MARGIN_SECS);
 
-/// Directory marker segment inside Vapor's state folder so `launch_options` can
-/// recognize the ephemeral hook `--add-dir` argument.
-const AGY_HOOK_DIR_MARKER: &str = "/.local/state/vapor/hooks/agy/";
-
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// What [`apply`] did to a launch.
@@ -415,22 +411,6 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
     saw_vapor_hook
 }
 
-/// Returns whether a `--add-dir` value points at Vapor's own ephemeral Antigravity
-/// approval-hook directory (`.../.local/state/vapor/hooks/agy/<16 lowercase hex>`).
-pub fn is_vapor_agy_hook_dir(dir: &str) -> bool {
-    let normalized = dir.replace('\\', "/");
-    if normalized.split('/').any(|part| part == "..") {
-        return false;
-    }
-    let Some((_, tag)) = normalized.rsplit_once(AGY_HOOK_DIR_MARKER) else {
-        return false;
-    };
-    tag.len() == 16
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_hook_dir_validators_reject_extra_fields_and_traversal() {
+    fn the_settings_validator_rejects_extra_hooks_and_commands() {
         let smuggled_extra_hook = json!({
             "hooks": {
                 "PermissionRequest": [{
@@ -550,16 +530,6 @@ mod tests {
         })
         .to_string();
         assert!(!is_vapor_claude_settings(&smuggled_shell));
-
-        assert!(is_vapor_agy_hook_dir(
-            "/Users/me/.local/state/vapor/hooks/agy/0123456789abcdef"
-        ));
-        assert!(!is_vapor_agy_hook_dir(
-            "/Users/me/.local/state/vapor/hooks/agy/0123456789abcdef/../../etc"
-        ));
-        assert!(!is_vapor_agy_hook_dir(
-            "/Users/me/.local/state/vapor/hooks/agy/not-a-hex-digest"
-        ));
     }
 
     #[test]
@@ -574,7 +544,11 @@ mod tests {
         );
         assert_eq!(applied, Applied::Added);
         assert_eq!(s.argv[0], "--add-dir");
-        assert!(is_vapor_agy_hook_dir(&s.argv[1]), "{}", s.argv[1]);
+        assert!(
+            Path::new(&s.argv[1]).starts_with(tmp.path().join(".local/state/vapor/hooks/agy")),
+            "{}",
+            s.argv[1]
+        );
         let hooks_file = PathBuf::from(&s.argv[1]).join(".agents").join("hooks.json");
         let meta = std::fs::symlink_metadata(&hooks_file).unwrap();
         assert!(meta.file_type().is_file());

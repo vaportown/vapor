@@ -34,7 +34,6 @@ use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ApprovalJudge, Pro
 use crate::adapter_for;
 use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
 
-pub mod agent;
 mod reply;
 pub(crate) use reply::decode as strict_frame;
 
@@ -2540,6 +2539,7 @@ fn read_final_output_with<T: PartialEq>(
     }
 }
 
+#[cfg(test)]
 fn run_process(
     command: Command,
     prompt: &str,
@@ -2894,10 +2894,6 @@ pub fn agy_judge_argv(model: &str) -> Vec<String> {
 /// web search, MCP, browser, computer-use, apps, and plugin tools disabled.
 #[must_use]
 pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> {
-    isolated_codex_argv(model, Some(schema_path))
-}
-
-fn isolated_codex_argv(model: Option<&str>, schema_path: Option<&Path>) -> Vec<String> {
     let mut argv = vec![
         "exec".into(),
         "--sandbox".into(),
@@ -2908,11 +2904,10 @@ fn isolated_codex_argv(model: Option<&str>, schema_path: Option<&Path>) -> Vec<S
         "--skip-git-repo-check".into(),
         "--no-subagents".into(),
         // Codex 0.179 reports the old feature switch as an error item
-        // before the turn. Both readers reject that stream, even on success.
+        // before the turn. The reader rejects that stream, even on success.
         "-c".into(),
         r#"web_search="disabled""#.into(),
     ];
-    // The judge needs structured output, with the same limits as the app.
     for capability in [
         "shell_tool",
         "unified_exec",
@@ -2927,13 +2922,9 @@ fn isolated_codex_argv(model: Option<&str>, schema_path: Option<&Path>) -> Vec<S
     ] {
         argv.extend(["--disable".into(), capability.into()]);
     }
-    if let Some(path) = schema_path {
-        argv.extend([
-            "--output-schema".into(),
-            path.to_string_lossy().into_owned(),
-        ]);
-    }
     argv.extend([
+        "--output-schema".into(),
+        schema_path.to_string_lossy().into_owned(),
         "--json".into(),
         "-c".into(),
         "mcp_servers={}".into(),
