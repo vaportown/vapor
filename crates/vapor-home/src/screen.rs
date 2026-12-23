@@ -1197,19 +1197,12 @@ impl Screen {
         let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
         let enter =
             key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
-        // Space on the summary switch also sends a yes, even if the wheel hid the price.
-        let space = self.focus == Which::Usage
-            && key.code == Code::Char(' ')
-            && self
-                .frame
-                .target()
-                .is_none_or(|at| self.frame.rows[at].is_summary_offer());
         let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
-        if (enter || space) && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
+        if enter && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
             return;
         }
         self.hush();

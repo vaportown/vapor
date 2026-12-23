@@ -93,38 +93,37 @@ impl Chosen {
         }
     }
 
-    /// First run sends the whole list. Settings sends one item. Each answer goes with the
-    /// sentence the person saw. Leave their quality default alone unless they changed it.
+    /// The whole list as it stands there: every switch, and the quality only if the person
+    /// chose it. They may have a default of their own, and seeing this list is no reason to
+    /// end it. What nobody can change here stays out, because the daemon can refuse everything
+    /// for one of those.
     #[must_use]
-    pub fn ask(&self, items: &[Item], confirm: bool) -> HomeRequest {
-        let mut to = BTreeMap::new();
-        let mut quality = None;
+    pub fn whole(&self, items: &[Item]) -> Self {
+        let mut all = Self::default();
         for item in items.iter().filter(|item| !item.fixed) {
             match item.value {
-                Value::Quality(_) => quality = self.quality,
+                Value::Quality(quality) => all.quality = self.quality.and(Some(quality)),
                 Value::Switch(setting, on) => {
-                    let on = self.to.get(&setting).copied().unwrap_or(on);
-                    to.insert(setting.answer(on, &item.says), on);
+                    all.to.insert(setting, on);
                 }
             }
         }
-        HomeRequest::Set {
-            to,
-            quality,
-            confirm,
-        }
+        all
     }
 
-    /// Both answers about summaries belong to the same switch.
-    pub fn join(&mut self, mut later: Self) {
+    /// Takes in what was chosen after this.
+    pub fn join(&mut self, later: Self) {
         self.quality = later.quality.or(self.quality);
-        if let Some(on) = later
-            .to
-            .remove(&Setting::SummarizeWithClaudeCodexAntigravity)
-        {
-            later.to.insert(Setting::SummarizeSessions, on);
-        }
         self.to.extend(later.to);
+    }
+
+    /// Asks the daemon for it. `confirm` says that the person saw the whole list.
+    pub fn ask(self, confirm: bool) -> HomeRequest {
+        HomeRequest::Set {
+            to: self.to,
+            quality: self.quality,
+            confirm,
+        }
     }
 }
 
@@ -186,16 +185,10 @@ pub fn items(which: &[Setting], settings: &Settings, chosen: &Chosen) -> Vec<Ite
         let row = settings.row(setting)?;
         let says = match setting {
             Setting::SwitchLogins if on(Setting::OtherClients) == Some(true) => TO_CLIENTS,
-            Setting::SummarizeSessions => Setting::SummarizeWithClaudeCodexAntigravity.says(),
             setting => setting.says(),
         };
         // The first run asks for a yes to the sentence, so nothing takes its place there.
-        // A reply can beat the feed. The old readers no longer describe the switch then.
-        let note = row.note.as_deref().filter(|_| {
-            settings.confirmed
-                && (setting != Setting::SummarizeSessions
-                    || row.on && !chosen.to.contains_key(&setting))
-        });
+        let note = row.note.as_deref().filter(|_| settings.confirmed);
         let idle = setting == Setting::OtherClients && on(Setting::SwitchLogins) == Some(false);
         Some(Item {
             value: Value::Switch(setting, on(setting)?),

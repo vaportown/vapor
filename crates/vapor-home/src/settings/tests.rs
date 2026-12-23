@@ -90,8 +90,8 @@ Model quality  Best  Balanced      New sessions start with Opus and Astra
                                    that leaves requested work undone.
 [✓] Switch logins at usage limits  The conversation goes along, also to
                                    another client.
-[✓] Summarize sessions             Session text goes to Claude, Codex, or
-                                   Antigravity, at most 20 cents a day."
+[✓] Summarize sessions             Session text goes to a small model on
+                                   your logins, at most 20 cents a day."
     );
     let under = "\
 Model quality  Best  Balanced \n\
@@ -272,10 +272,7 @@ fn a_note_stands_in_for_a_sentence_except_where_that_asks_for_a_yes() {
     );
     // The list of the first run has to name the price.
     settings.confirmed = false;
-    assert_eq!(
-        item(&settings).says,
-        Setting::SummarizeWithClaudeCodexAntigravity.says()
-    );
+    assert_eq!(item(&settings).says, Setting::SummarizeSessions.says());
 }
 
 #[test]
@@ -330,7 +327,7 @@ Set in the service.
     let to = [(Setting::ClaimResets, true)].into();
     let (quality, confirm) = (None, true);
     assert_eq!(
-        chosen.ask(&items, true),
+        chosen.whole(&items).ask(true),
         HomeRequest::Set {
             to,
             quality,
