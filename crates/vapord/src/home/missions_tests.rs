@@ -6,7 +6,10 @@ use axum::body::{Body, to_bytes};
 use axum::http::StatusCode;
 use tower::ServiceExt;
 use vapor_proto::missions::{Edit, FACET, Reply as Said, Request, facet};
-use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
+use vapor_proto::{
+    AccountId, AdoptSessionRequest, AttachTaskRequest, EmitEventRequest, PoolEvent, ProviderKind,
+    SessionId,
+};
 
 fn state() -> (tempfile::TempDir, DaemonState) {
     let home = tempfile::tempdir().unwrap();
@@ -165,6 +168,72 @@ async fn only_the_person_and_its_own_chat_change_a_mission() {
     assert!(!refused(&ask(&state, &stranger, &look).await));
     let nobody = send(&state, "wrong", &look).await;
     assert_eq!(nobody.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_running_session_keeps_its_record() {
+    let (home, state) = state();
+    let attach = async |record: &str, session: &str, pid: u32| {
+        let wrapper = AttachTaskRequest {
+            pid,
+            host_id: Some(state.host_id().clone()),
+            session_id: SessionId(session.into()),
+            account_id: AccountId("claude:work".into()),
+            rex_block: None,
+            native_session_id: None,
+        };
+        state.attach_task(record, wrapper).await.is_ok()
+    };
+    let own = std::process::id();
+
+    // A session from a terminal keeps it until its wrapper ends.
+    let (record, _) = session(&state, "one", None).await;
+    assert!(attach(&record, "one", own).await);
+    assert!(!attach(&record, "two", own + 1).await);
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    assert!(attach(&record, "one", gone.id()).await);
+    assert!(attach(&record, "two", own).await);
+
+    // One that this daemon opened keeps it also when nothing runs in it.
+    let (chat, _) = session(&state, "chat", Some(("m-1", Role::Chat))).await;
+    let mut task = state.get_task(&chat).unwrap();
+    task.facets
+        .insert("vapor.initial_provider".into(), true.into());
+    state.hold_tasks().upsert(task);
+    assert!(!attach(&chat, "three", own).await);
+    assert!(vapor_providers::mission_receipts::claim(
+        home.path(),
+        &chat,
+        own + 1
+    ));
+    assert!(!attach(&chat, "three", own).await);
+    assert_eq!(member(&state, "three"), Caller::Other);
+    assert!(attach(&chat, "four", own + 1).await);
+    assert!(matches!(member(&state, "four"), Caller::Member { .. }));
+}
+
+#[tokio::test]
+async fn only_the_daemon_announces_a_change_in_the_list_of_sessions() {
+    let (_home, state) = state();
+    let (chat, _) = session(&state, "chat", Some(("m-1", Role::Chat))).await;
+    let mut task = state.get_task(&chat).unwrap();
+    task.session_id = Some(SessionId("two".into()));
+    let task_id = chat.clone();
+    for event in [
+        PoolEvent::TaskUpdated(task),
+        PoolEvent::TaskRemoved { task_id },
+    ] {
+        let body = serde_json::to_string(&EmitEventRequest { event }).unwrap();
+        let request = axum::http::Request::post("/v1/events/emit")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let reply = crate::http::router(state.clone()).oneshot(request).await;
+        assert_eq!(reply.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(member(&state, "two"), Caller::Other);
+        assert!(matches!(member(&state, "chat"), Caller::Member { .. }));
+    }
 }
 
 #[tokio::test]

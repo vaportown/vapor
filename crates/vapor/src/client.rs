@@ -2411,39 +2411,6 @@ impl VaporClient {
         Ok(focus.needs_app_activate)
     }
 
-    /// An older daemon has no versioned routing endpoint and only supports file orders.
-    pub(crate) async fn launch_orders(
-        &self,
-        task: &str,
-        recorded: bool,
-    ) -> Result<Option<vapor_core::mission_routing::MissionRoutingPreferences>, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("vapord daemon not configured")?;
-        if !ep.is_local() {
-            return Err("Recorded launch routing must be read from the local daemon".into());
-        }
-        let path = format!("/v1/routing/launch/{}", encode_path_segment(task));
-        let response = self.req_async(ep, "GET", &path, None).await?;
-        match response.status {
-            404 => Ok(None),
-            200 => {
-                let orders: Option<vapor_core::mission_routing::MissionRoutingPreferences> =
-                    serde_json::from_slice(&response.body).map_err(|e| e.to_string())?;
-                if let Some(prefs) = &orders {
-                    prefs.validate()?;
-                } else if recorded {
-                    return Err("The admitted session's routing version is missing".into());
-                }
-                Ok(orders)
-            }
-            status => Err(format!(
-                "Cannot read the admitted session's routing version (HTTP {status})"
-            )),
-        }
-    }
-
     /// Opens a new session that resumes the conversation a lost session was running
     /// (`POST /v1/tasks/{id}/resume`).
     pub async fn resume_task(&self, id: &str) -> Result<TaskRecord, String> {
@@ -3069,40 +3036,6 @@ impl PoolTransport for VaporClient {
         }
         let proof: vapor_proto::TrailLeaseBinding = serde_json::from_slice(&res.body).ok()?;
         (proof.daemon_host == local_id).then_some(proof)
-    }
-
-    fn permits_spare_capacity(
-        &self,
-        run: &str,
-        lease: LeaseToken,
-        model: &str,
-    ) -> Result<bool, String> {
-        if !self.allows_standalone_view() || !crate::mission::is_run_id(run) {
-            return Ok(false);
-        }
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or("Spare capacity requires the owning daemon")?;
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .ok_or("Missing Mission home")?;
-        let token =
-            vapor_providers::mission_receipts::capability(&home, run).map_err(|e| e.to_string())?;
-        let body = serde_json::to_vec(
-            &serde_json::json!({"capability":token,"lease":lease,"model":model}),
-        )
-        .map_err(|e| e.to_string())?;
-        let resp = self.req_sync(
-            ep,
-            "POST",
-            &format!("/v1/missions/runs/{run}/capacity"),
-            Some(&body),
-        )?;
-        if resp.status != 200 {
-            return Ok(false);
-        }
-        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
     }
 
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
@@ -4993,58 +4926,6 @@ exit 1
             );
             assert!(result.unwrap_err().contains(expected));
         }
-    }
-
-    #[tokio::test]
-    async fn launch_orders_distinguish_a_legacy_endpoint_from_a_broken_pin() {
-        use tokio::io::AsyncBufReadExt;
-        use vapor_core::mission_routing::MissionRoutingPreferences;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client =
-            VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
-        let valid = serde_json::to_string(&MissionRoutingPreferences::default()).unwrap();
-        let responses = [
-            ("404 Not Found", ""),
-            ("200 OK", "null"),
-            ("200 OK", "null"),
-            ("409 Conflict", ""),
-            ("503 Service Unavailable", ""),
-            ("200 OK", "{}"),
-            (
-                "200 OK",
-                r#"{"version":2,"taste":[],"complex":[],"routine":[]}"#,
-            ),
-            ("200 OK", &valid),
-        ];
-        let server = async {
-            for (status, body) in responses {
-                let mut stream = accept_tcp_bounded(&listener).await;
-                let mut first = String::new();
-                tokio::io::BufReader::new(&mut stream)
-                    .read_line(&mut first)
-                    .await
-                    .unwrap();
-                assert_eq!(first, "GET /v1/routing/launch/task%20one HTTP/1.1\r\n");
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).await.unwrap();
-            }
-        };
-        let wrapper = async {
-            assert_eq!(client.launch_orders("task one", true).await.unwrap(), None);
-            assert_eq!(client.launch_orders("task one", false).await.unwrap(), None);
-            for _ in 0..5 {
-                assert!(client.launch_orders("task one", true).await.is_err());
-            }
-            assert_eq!(
-                client.launch_orders("task one", true).await.unwrap(),
-                Some(MissionRoutingPreferences::default())
-            );
-        };
-        tokio::join!(server, wrapper);
     }
 
     #[tokio::test]

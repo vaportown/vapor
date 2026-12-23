@@ -193,7 +193,7 @@ async fn ws_text(stream: &mut TcpStream) -> String {
 #[tokio::test]
 async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events() {
     let state = crate::refusing_state();
-    let (addr, server) = serve(state).await;
+    let (addr, server) = serve(state.clone()).await;
     let mut v1 = ws_connect(addr, "/v1/events").await;
     let first: PoolEvent = serde_json::from_str(&ws_text(&mut v1).await).unwrap();
     assert!(matches!(first, PoolEvent::Snapshot(_)));
@@ -205,8 +205,13 @@ async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events()
         if name == "snapshot" {
             continue;
         }
-        emit_v1(addr, event).await;
-        expected_types.push(vapor_events::map::from_pool_event(event, None)[0].event_type);
+        // The daemon itself announces what changed in the list of sessions.
+        if let PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. } = event {
+            state.emit_event(event.clone());
+        } else {
+            emit_v1(addr, event).await;
+            expected_types.push(vapor_events::map::from_pool_event(event, None)[0].event_type);
+        }
         if event.is_host_local() {
             continue;
         }

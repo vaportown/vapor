@@ -42,6 +42,9 @@ local function corners(node, at)
   end
 end
 
+-- The app in which the person last used a pane owns it.
+local owner_of = {}
+
 local function read_tabs(group)
   local view, tabs = rex.call("session.view", { session_id = group }), {}
   for _, window in ipairs(view and view.windows or {}) do
@@ -50,6 +53,7 @@ local function read_tabs(group)
       local at = {}
       corners(layer.layout, at)
       for _, block in ipairs(layer.blocks or {}) do
+        owner_of[block.block_id] = block.owner
         local corner = at[block.block_id] or { 0, 0 }
         panes[#panes + 1] = {
           block = block.block_id, label = block.label, layer = depth, x = corner[1], y = corner[2],
@@ -98,6 +102,9 @@ local function report()
   end
   if not groups then return end
   placed = now
+  for block in pairs(owner_of) do
+    if not now[block] then owner_of[block] = nil end
+  end
   local text = rex.json.encode(groups)
   if text ~= last then
     last = text
@@ -120,30 +127,53 @@ rex.after(0, report)
 
 local run = {}
 
+-- The app in which the person uses Vapor's screen. Without one, each app on this computer: one
+-- on another device would change a screen that nobody here is looking at.
+local function apps(from)
+  local listed, here = rex.call("client.list", { kinds = { "app" } }), {}
+  for _, app in ipairs(listed and listed.clients or {}) do
+    if app.client_id == owner_of[from] then return { app.client_id } end
+    if app.principal and app.principal.transport == "unix" and app.connection_state ~= "lost" then
+      here[#here + 1] = app.client_id
+    end
+  end
+  return here
+end
+
 function run.focus(ask)
   local focused, why = rex.call("session.focus_block", { session_id = ask.group, block_id = ask.block })
   if not focused then return nil, why end
   if not ask.show then return {} end
-  -- Only an app on this computer. One on another device would change a screen that nobody
-  -- here is looking at. One app can hold several connections, so ask each.
-  local apps, refused = rex.call("client.list", { kinds = { "app" } }), nil
-  for _, app in ipairs(apps and apps.clients or {}) do
-    if app.principal and app.principal.transport == "unix" and app.connection_state ~= "lost" then
-      local shown, reason = rex.call("client.perform", {
-        client_id = app.client_id,
-        action = "session.select",
-        args = { session_id = ask.group, window_id = ask.tab },
-        timeout_ms = 1500,
-      })
-      if shown then return { shown = true } end
-      refused = refused or reason
-    end
+  local refused
+  for _, app in ipairs(apps(ask.from)) do
+    local shown, reason = rex.call("client.perform", {
+      client_id = app,
+      action = "session.select",
+      args = { session_id = ask.group, window_id = ask.tab },
+      timeout_ms = 1500,
+    })
+    if shown then return { shown = true } end
+    refused = refused or reason
   end
   return { shown = false, why = refused }
 end
 
 local function process(group, block)
   return rex.call("block.method", { session_id = group, block_id = block, method = "process" }) or {}
+end
+
+-- What runs in the pane of Vapor's screen: Vapor, or the shell that Rex put there after a
+-- restart, with the text that it shows.
+function run.look(ask)
+  local was = process(ask.group, ask.block)
+  local child, front = was.child or {}, was.foreground or {}
+  if child.name == "vapor" then return { vapor = true } end
+  -- A Mac runs the shell of a new pane under `login`, and its name begins with a dash.
+  if front.pid ~= child.pid and (front.argv0 or ""):sub(1, 1) ~= "-" then return {} end
+  local shown = rex.call("block.method", {
+    session_id = ask.group, block_id = ask.block, method = "format", args = { max_bytes = 4096 },
+  })
+  return { shell = front.pid, text = shown and not shown.id and shown.content or nil }
 end
 
 -- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that
@@ -153,31 +183,41 @@ function run.group(ask)
   return made and { group = made.session_id }, why
 end
 
+-- This connection owns each pane that it makes. The app sets the size of a pane only when it
+-- owns it, or when nobody does.
+local function opened(group, made)
+  rex.call("session.disown_block", { session_id = group, block_ids = made.block_ids })
+  return { group = group, block = made.block_ids[1] }
+end
+
 function run.open(ask)
   local layout = { block = {
     flavor = "com.superlogical.terminal.shell",
     label = ask.title,
-    -- An error that ends the client stays readable.
-    options = { cwd = ask.folder, command = ask.command, exit = { on_completion = false } },
+    -- An error that ends a client stays readable.
+    options = { cwd = ask.folder, command = ask.command, exit = { on_completion = ask.closes } },
   } }
   local old = ask.instead
   if old then
-    -- A pane whose program has ended makes room for the new one.
+    -- A pane makes room when its program has ended, or when only this shell is in it.
     local was = process(old.group, old.block)
-    local made = was.last_exit and not was.child and rex.call("session.new_split", {
+    local free = was.last_exit and not was.child
+    free = free or (old.shell and was.foreground and was.foreground.pid == old.shell)
+    local made = free and rex.call("session.new_split", {
       session_id = old.group, anchor_id = old.block, direction = "horizontal", side = "after",
       layout = layout, focus = false, idempotency_key = ask.key,
     })
     if made then
       rex.call("block.close", { session_id = old.group, block_id = old.block })
-      return { group = old.group, block = made.block_ids[1] }
+      return opened(old.group, made)
     end
   end
   local made, why = rex.call("session.new_window", {
     session_id = ask.group, window_label = ask.title, layout = layout, focus = false,
     idempotency_key = ask.key,
   })
-  return made and { group = ask.group, block = made.block_ids[1] }, why
+  if not made then return nil, why end
+  return opened(ask.group, made)
 end
 
 function run.close(ask)

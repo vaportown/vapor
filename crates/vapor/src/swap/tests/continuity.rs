@@ -224,7 +224,6 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
                 Duration::from_secs(1),
                 &SessionApproval::new(false),
                 FolderAnswerer::finished(Instant::now()),
-                || false,
             );
             assert_eq!(
                 matches!(result, AdmissionResult::Exited),
@@ -1345,7 +1344,7 @@ fn resetting_the_goal_discards_queued_and_partly_drawn_titles() {
 }
 
 #[test]
-fn the_session_goal_survives_title_changes_and_respects_private_mailboxes() {
+fn the_session_goal_survives_title_changes() {
     let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
     let title = Some("Build complete");
     let goal = |config: &RunnerConfig| {
@@ -1358,17 +1357,6 @@ fn the_session_goal_survives_title_changes_and_respects_private_mailboxes() {
     assert_eq!(goal(&config).as_deref(), title);
     config.initial_prompt = Some(format!("{} Ask first.", "line ".repeat(500)));
     assert_eq!(goal(&config), config.initial_prompt);
-    config.private_mailbox = true;
-    for tick in [Some(Instant::now()), None] {
-        let mut context = ConversationContext::new(&config);
-        assert!(context.facts.task.is_none());
-        assert!(context.initial_goal.is_none());
-        context.titles.feed(b"\x1b]2;Private title\x07");
-        assert!(context.take_title(tick).is_none());
-    }
-    assert!(goal(&config).is_none());
-    config.initial_prompt = None;
-    assert!(goal(&config).is_none());
 }
 
 #[test]
@@ -1898,9 +1886,8 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         CompletedTurnRead::Pending
     ));
 }
-
 #[test]
-fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
+fn a_confirmed_switch_leaves_nothing_to_verify() {
     let dir = tempfile::tempdir().unwrap();
     let session = SessionId("fixture".into());
     let source = claude_account("claude:first", dir.path(), AccountReadiness::Ready);
@@ -1929,28 +1916,7 @@ fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
         generation: 0,
         submission: Submission::Submitted,
     };
-    let start = Instant::now();
-    let mut tracker = StatusTracker::new(session, start, Pace::default());
-    tracker.set_base(Status::idle());
-    let mut poll = |seconds| {
-        let now = start + Duration::from_secs(seconds);
-        let verified = !handoff_verification_pending(Some(&history));
-        let seen = Observed {
-            now,
-            now_ms: seconds * 1000,
-            at_empty_prompt: verified,
-            working: false,
-            last_typed_ms: None,
-            clear_to_submit: verified,
-        };
-        tracker.observe_mission_idle(seen, start, true, || false);
-        tracker.poll(now, seconds, false)
-    };
-    poll(0);
-    poll(7200);
-    assert!(matches!(poll(7203), Some(PoolEvent::SessionStatus {
-        activity: SessionActivity::NeedsYou, attention: Some(note), ..
-    }) if note.kind == AttentionKind::Error));
+    assert!(!handoff_verification_pending(Some(&history)));
 }
 
 #[test]
@@ -2125,7 +2091,6 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
-            || false,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
         assert!(written.0.lock().unwrap().is_empty());
@@ -2150,7 +2115,6 @@ fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
         Duration::from_secs(1),
         &SessionApproval::new(true),
         FolderAnswerer::new(true, vec!["/other".into()], Instant::now(), pace),
-        || false,
     );
     assert!(matches!(result, AdmissionResult::Admitted));
     assert!(written.0.lock().unwrap().is_empty());
@@ -2176,7 +2140,6 @@ fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || false,
         );
         assert!(written.text().is_empty());
         assert!(matches!(
@@ -2199,7 +2162,6 @@ fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
         Duration::from_secs(1),
         &SessionApproval::new(true),
         FolderAnswerer::finished(Instant::now()),
-        || false,
     );
     assert!(written.text().is_empty());
     assert!(
