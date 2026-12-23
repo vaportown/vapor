@@ -180,6 +180,7 @@ fn need(
         detail: None,
         held: None,
         care: false,
+        unchecked: unchecked(content),
         failed: content.need == Asks::Error,
         reply: reply(content),
         since: row.life.opened.millis() / 1000,
@@ -322,6 +323,19 @@ fn known(id: &str) -> Option<Answer> {
     Some(say(id, label))
 }
 
+/// Whether Vapor itself asks.
+fn ours(content: &Content) -> bool {
+    content.origin.signal == "daemon"
+}
+
+/// Whether somebody wrote a request for leave themself. Vapor checks only what a client shows
+/// in its own pane.
+fn unchecked(content: &Content) -> bool {
+    let mut actions = content.request.iter().flat_map(|request| &request.actions);
+    let leave = content.need == Asks::Permission || actions.any(|a| known(&a.id).is_some());
+    leave && content.origin.how == How::Declared && !ours(content)
+}
+
 /// How a record can be answered. An option's ID is its place in the list.
 fn reply(content: &Content) -> wire::Reply {
     let request = content.request.as_ref();
@@ -330,7 +344,7 @@ fn reply(content: &Content) -> wire::Reply {
     };
     let offers = |id: &str| request.actions.iter().any(|action| action.id == id);
     // Only Vapor's own requests may have other words for an answer that it knows.
-    let ours = content.origin.signal == "daemon";
+    let ours = ours(content);
     let actions = request.actions.iter();
     let mut answers: Vec<_> = actions
         .filter_map(|action| match known(&action.id) {
