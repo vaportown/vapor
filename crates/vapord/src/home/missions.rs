@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use std::sync::Arc;
-use vapor_core::missions::{Manager, Stage, Worker as Hired, for_a_model, shown};
+use vapor_core::missions::{Manager, Stage, Worker as Hired, for_a_model, model_for, shown};
 use vapor_core::naming::title_from_intent;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
@@ -434,21 +434,21 @@ pub(crate) async fn fresh_chat(
     actions::begin(state, new).await
 }
 
-fn usual_model(state: &DaemonState, allowed: &[Family]) -> Family {
+// The picker can show a different model when a login has no room. The
+// worker still has to meet the choice that the person actually saved.
+pub(crate) fn default_model(state: &DaemonState) -> Family {
+    if let Some(start) = models::saved_start(state) {
+        return start.family;
+    }
     let choices = models::choices(state);
-    let default = match choices.default.target {
-        Target::Model(family) => Some(family),
-        Target::Mission => choices.models.first().copied(),
-    };
-    model_for(allowed, default)
+    match choices.default.target {
+        Target::Model(family) => vapor_core::choice::first_model(&choices, family.client()),
+        Target::Mission => choices.models.first().copied().unwrap_or(Family::Opus),
+    }
 }
 
-/// The person's own model, when the mission may use it.
-fn model_for(allowed: &[Family], default: Option<Family>) -> Family {
-    default
-        .filter(|family| allowed.is_empty() || allowed.contains(family))
-        .or(allowed.first().copied())
-        .unwrap_or(Family::Opus)
+fn usual_model(state: &DaemonState, allowed: &[Family]) -> Family {
+    model_for(allowed, Some(default_model(state)))
 }
 
 const CHAT: &str = "\
