@@ -2593,7 +2593,8 @@ async fn run_provider(
                 let tasks = async { tokio::time::timeout(Duration::from_secs(2), tasks).await };
                 let tasks = open_handle.block_on(tasks).ok().and_then(Result::ok);
                 let mut tasks = tasks.iter().flatten();
-                tasks.any(|task| has_open(task, this_host.as_ref(), id))
+                let open = tasks.find(|task| has_open(task, this_host.as_ref(), id));
+                open.map(|task| task.title.clone())
             })
             .with_claude_signed_out_callback(move |_account_id| {
                 let mut slot = probe_task_cb.lock().unwrap_or_else(|e| e.into_inner());

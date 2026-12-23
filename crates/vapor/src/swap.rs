@@ -407,8 +407,8 @@ pub type ClaimResetCallback =
 /// Optional callback invoked when launch-time verification observes a signed-out Claude harness.
 pub type ClaudeSignedOutCallback = Arc<dyn Fn(&AccountId) + Send + Sync>;
 
-/// Whether a running session has the conversation with this ID open.
-type IsOpen = Box<dyn Fn(&str) -> bool + Send + Sync>;
+/// The title of the running session that has the conversation with this ID open.
+type OpenIn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 #[cfg(test)]
 type ClaudeAuthCheck = Arc<dyn Fn(&AccountRecord) -> Option<bool> + Send + Sync>;
@@ -2754,7 +2754,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     followup_judge: Option<FollowupJudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_claude_signed_out: Option<ClaudeSignedOutCallback>,
-    is_open: Option<IsOpen>,
+    open_in: Option<OpenIn>,
     #[cfg(test)]
     claude_auth_check: Option<ClaudeAuthCheck>,
     #[cfg(test)]
@@ -2835,7 +2835,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             followup_judge: None,
             on_claim_reset: None,
             on_claude_signed_out: None,
-            is_open: None,
+            open_in: None,
             #[cfg(test)]
             claude_auth_check: None,
             #[cfg(test)]
@@ -2998,12 +2998,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
-    /// Attaches the question whether a running session has a conversation open.
+    /// Attaches the question which running session has a conversation open.
     pub fn with_open_conversations(
         mut self,
-        f: impl Fn(&str) -> bool + Send + Sync + 'static,
+        f: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
-        self.is_open = Some(Box::new(f));
+        self.open_in = Some(Box::new(f));
         self
     }
 
@@ -3475,16 +3475,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// `--fork-session` has a file of its own, and a script means what it says.
     fn opens_it_alone(&self) -> Result<(), String> {
         let args = &self.config.extra_args;
-        let is_open = self.is_open.as_ref();
         if self.config.provider == ProviderKind::Claude
             && self.opens().is_none()
             && !claude::prints(args)
             && let Some((_, id)) = claude::resumed_conversation(args)
-            && is_open.is_some_and(|is_open| is_open(&id))
+            && let Some(title) = self.open_in.as_ref().and_then(|open_in| open_in(&id))
         {
             return Err(format!(
-                "Another session has this conversation open. Go there with \
-                 `vapor sessions resume {id}`, or close that session first."
+                "A running session has this conversation open: {title}. Go to it in Sessions on \
+                 the Vapor screen, or close it first."
             ));
         }
         Ok(())
