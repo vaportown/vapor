@@ -2243,14 +2243,12 @@ name = "vapor-os"
 version = "0.7.85"
 dependencies = [
  "anyhow",
- "base64",
  "cc",
  "libc",
  "portable-pty",
  "rand 0.9.5",
  "rusqlite",
  "rustix 1.1.6",
- "serde",
  "sha2",
  "signal-hook",
  "socket2",
@@ -2290,7 +2288,6 @@ name = "vapor-runtime"
 version = "0.7.85"
 dependencies = [
  "vapor",
- "vapor-os",
  "vapord",
 ]
 
@@ -2298,7 +2295,6 @@ dependencies = [
 name = "vapor-search"
 version = "0.7.85"
 dependencies = [
- "proptest",
  "serde",
  "serde_json",
  "sha2",
@@ -2322,7 +2318,6 @@ dependencies = [
  "vapor-core",
  "vapor-events",
  "vapor-proto",
- "vapor-search",
  "vapor-store",
  "vapor-tui",
  "vapor-vt",

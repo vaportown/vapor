@@ -47,10 +47,6 @@ pub(crate) async fn read(
         if !query.valid() {
             return Err("Invalid chapter query".into());
         }
-    } else if mode == "prompts" {
-        let parsed: history::Query =
-            serde_json::from_value(request.clone()).map_err(|_| "Invalid history query")?;
-        parsed.validate().map_err(|_| "Invalid history query")?;
     } else {
         return Err("Invalid history query".into());
     }

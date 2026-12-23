@@ -42,8 +42,8 @@ def programs(stage):
             raise ValueError(f"expected a regular release file at {path}")
     if not cli.samefile(daemon) or cli.samefile(helper):
         raise ValueError("the two command names must share one inode and the plugin host must be separate")
-    # A release never carries the test builds' in-memory secret store: its run-time
-    # flag exists only in builds with vapor-os's test-store feature.
+    # A build for tests opens no password store, so it is never a release. It holds this
+    # text of vapor-os's secrets/openrouter.rs.
     # A direct include of a packed store script adds a second copy to a release.
     # Scan both executables, including scripts installed on demand.
     store = Path(__file__).resolve().parents[1] / "crates/vapor-store/src"
@@ -54,8 +54,8 @@ def programs(stage):
     }
     for path in (cli, helper):
         data = path.read_bytes()
-        if b"VAPOR_TEST_SECRET_STORE" in data:
-            raise ValueError(f"{path.name} was built with the test secret store")
+        if b"A build for tests opens no password store." in data:
+            raise ValueError(f"{path.name} is a build for tests")
         for name, sql in scripts.items():
             if sql in data:
                 raise ValueError(f"{path.name} embeds a second copy of {name}")
