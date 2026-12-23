@@ -73,7 +73,7 @@ fn a_session_opened_again_later_runs_what_it_ran_last() {
             id: id.into(),
             account: login.id.clone(),
         });
-        recovery::apply(&mut config, &saved).unwrap();
+        recovery::apply(&mut config, &saved);
         let store = LocalPoolStore::in_memory();
         store.upsert_account(login.clone()).unwrap();
         let runner = PtySessionRunner::new(config, store);

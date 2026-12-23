@@ -242,6 +242,22 @@ impl Started {
         serde_json::from_value(task.facets.get(Self::FACET)?.clone()).ok()
     }
 
+    /// The form of a choice in the record once the session's wrapper reports every change.
+    #[must_use]
+    pub fn kept_up(&self) -> serde_json::Value {
+        let mut facet = serde_json::json!(self);
+        facet["current"] = true.into();
+        facet
+    }
+
+    /// Whether the record has every change of the person. Up to 0.8.0 it says only what the
+    /// session was started with.
+    #[must_use]
+    pub fn is_kept_up(task: &crate::TaskRecord) -> bool {
+        let facet = task.facets.get(Self::FACET);
+        facet.is_some_and(|facet| facet["current"] == true)
+    }
+
     /// The word that stands where the client keeps its levels. In Codex a switch takes the
     /// place of the level.
     pub fn word(&self) -> Option<Effort> {
