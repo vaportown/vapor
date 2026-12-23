@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
-    Chapter, Client, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role, SUMMARY_FUEL,
-    Secs, Session, SessionState,
+    Chapter, Client, Effort, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role,
+    SUMMARY_FUEL, Secs, Session, SessionState,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
@@ -905,7 +905,7 @@ pub(super) fn started(task: &TaskRecord) -> Option<Started> {
             Client::OpenCode if !valid_model(model) => Family::Local,
             _ => family(model, runs)?,
         };
-        let effort = vapor_proto::home::Effort::ALL
+        let effort = Effort::ALL
             .into_iter()
             .find(|e| saved["effort"] == e.name());
         Some(Started::new(family, effort))
@@ -920,6 +920,12 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         .get(Launched::FACET)
         .and_then(|v| serde_json::from_value::<Launched>(v.clone()).ok())
         .filter(|ran| ran.client == client);
+    // A client can get less than what was chosen. Codex has Ultra among its levels, and Claude
+    // Code's report has only its level.
+    let ultra = match &launch {
+        Some(ran) if ran.changed || client == Client::Codex => ran.effort == Some(Effort::Ultra),
+        _ => started.as_ref().is_some_and(|s| s.ultra == Some(true)),
+    };
     let state = state_of(task);
     let (mission, role) = mission_of(task).unzip();
     Session {
@@ -937,6 +943,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
             Some(ran) => ran.effort,
             None => started.and_then(|started| started.effort),
         },
+        ultra,
         launch,
         cut_off: crate::tasks::cut_off(task),
         uses_current_settings: state == SessionState::Closed && actions::missing_options(task),

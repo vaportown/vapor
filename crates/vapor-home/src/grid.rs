@@ -192,6 +192,29 @@ impl Grid {
         pen.dip(Look::default(), out);
     }
 
+    fn place(&self, (x, y): (u16, u16)) -> usize {
+        usize::from(y) * usize::from(self.cols) + usize::from(x)
+    }
+
+    /// Puts another sign into this cell, which keeps its look.
+    pub fn turn(&mut self, at: (u16, u16), sign: char) {
+        let at = self.place(at);
+        if let Some(cell) = self.cells.get_mut(at) {
+            cell.glyph = Glyph::One(sign);
+        }
+    }
+
+    /// Adds the bytes for these cells, and for nothing else.
+    pub fn only(&self, cells: &[(u16, u16)], out: &mut String) {
+        let mut pen = Pen::default();
+        for &(x, y) in cells {
+            if let Some(cell) = self.cells.get(self.place((x, y))) {
+                pen.write((x.into(), y.into()), cell, out);
+            }
+        }
+        pen.dip(Look::default(), out);
+    }
+
     /// The words on screen, without the spaces at the end of each row.
     pub fn text(&self) -> String {
         let mut out = String::new();
@@ -413,6 +436,31 @@ pub(crate) mod tests {
         out.clear();
         Grid::new(20, 3).changes(&new, &mut out);
         assert_eq!(out, "\x1b[2;1H\x1b[K");
+    }
+
+    #[test]
+    fn a_sign_that_turns_writes_its_own_cell_in_its_own_look() {
+        let mut grid = Grid::new(20, 3);
+        let green = Look {
+            ink: Some(Paint::Index(2)),
+            ..Look::default()
+        };
+        for y in 0..3 {
+            grid.put(2, y, &Safe::new("●"), green);
+            grid.put(4, y, &Safe::new("Fix it"), Look::default());
+        }
+        let mut shown = grid.clone();
+        // The last one is below the screen.
+        let cells = [(2, 0), (2, 2), (2, 3)];
+        for at in cells {
+            grid.turn(at, '⠙');
+        }
+        assert_eq!(grid.text(), "  ⠙ Fix it\n  ● Fix it\n  ⠙ Fix it\n");
+        let mut bytes = String::new();
+        grid.only(&cells, &mut bytes);
+        assert_eq!(bytes, "\x1b[1;3H\x1b[0;38;5;2m⠙\x1b[3;3H⠙\x1b[0m");
+        play(&mut shown, &bytes);
+        assert_eq!(shown, grid);
     }
 
     #[test]

@@ -395,6 +395,11 @@ impl Screen {
         self.stale = true;
     }
 
+    /// The person works in another window or pane, as far as the terminal says.
+    pub(crate) const fn elsewhere(&self) -> bool {
+        self.elsewhere
+    }
+
     /// When something that waits may change the screen, or has to be asked for. What the daemon
     /// says waits while the person types.
     pub fn wake_at(&self) -> Option<u64> {

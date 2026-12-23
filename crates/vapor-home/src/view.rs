@@ -49,7 +49,7 @@ pub enum Tone {
     On,
     /// Text that matched a search.
     Match,
-    /// Something runs. Green, and a piece that is only `●` in this tone breathes.
+    /// Something runs. Green, and a piece that is only `●` in this tone moves.
     Working,
     /// The microphone is open. This `●` is orange.
     Live,

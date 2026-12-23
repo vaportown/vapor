@@ -147,13 +147,16 @@ impl Sessions {
         };
         let recent = home.recent(&session.id);
         let chapters = self.chapters_of(session, home);
-        let at = match self.found.get(&session.id).map(|found| found.at) {
-            Some(At::Chapter(n)) => n,
-            Some(At::Title | At::Summary) => 0,
-            None => return tiles::preview(session, recent, &chapters, home, cx),
-        };
+        // The chapter with the highlight has only its title in the list.
+        let has_key = |chapter: &&Chapter| key == rows::chapter_key(chapter);
+        let at = chapters.iter().position(has_key);
+        let at = at.or_else(|| match self.found.get(&session.id)?.at {
+            At::Chapter(n) => Some(n),
+            At::Title | At::Summary => None,
+        });
+        let chapters = (&chapters[..], at.unwrap_or_default());
         let mark = |text: &str, kind, tone| self.marks(session, text, kind, tone);
-        tiles::found(session, recent, (&chapters[..], at), home, cx, &mark)
+        tiles::found(session, recent, chapters, home, cx, &mark)
     }
 }
 
