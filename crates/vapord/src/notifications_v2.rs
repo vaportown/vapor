@@ -1301,8 +1301,13 @@ mod tests {
             1,
             "the live session's record stays"
         );
+        end_session(&state, "s1");
+        assert!(rows(&state, false).is_empty());
+    }
+
+    fn end_session(state: &DaemonState, session: &str) {
         state.emit_event(PoolEvent::SessionEnded {
-            session_id: SessionId("s1".into()),
+            session_id: SessionId(session.into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
             cwd: "/w".into(),
@@ -1310,7 +1315,6 @@ mod tests {
             transcript_path: None,
             duration_secs: 3,
         });
-        assert!(rows(&state, false).is_empty());
     }
 
     // [queue.answer-once]
@@ -1561,6 +1565,67 @@ mod tests {
             }
             tick(&state, later()).unwrap();
             assert_eq!(db.needs_you_count().unwrap(), 0);
+            assert!(db.inbox(&record).unwrap().is_empty());
+        }
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn dismissing_a_workers_question_wakes_its_manager_even_after_the_worker_exits() {
+        use vapor_proto::home::Role;
+        use vapor_proto::missions::{Author, EntryKind, FACET, facet};
+        use vapor_store::missions::NewMission;
+
+        for ended in [false, true] {
+            let (state, record) = adopted("s1").await;
+            let db = state.vapor_store().unwrap();
+            let new = NewMission {
+                key: "news".into(),
+                title: "News".into(),
+                brief: "Write the news.".into(),
+                folder: "/work".into(),
+                by: Author::Person,
+            };
+            let (mission, _) = db.create_mission(&new, 0).unwrap();
+            let mut worker = state.get_task(&record).unwrap();
+            worker.origin = vapor_proto::TaskOrigin::Dispatch;
+            worker
+                .facets
+                .insert(FACET.into(), facet(&mission.id, Role::Worker));
+            db.upsert_task(&worker).unwrap();
+            state.reload_tasks();
+            let row = post_ask(
+                &state,
+                json!({"request_id":"a", "title":"Which branch?", "session":"s1"}),
+            )
+            .await;
+            assert_eq!(
+                row.content.refs.mission.as_deref(),
+                Some(mission.id.as_str())
+            );
+            if ended {
+                end_session(&state, "s1");
+            }
+            assert_eq!(
+                state.get_task(&record).unwrap().state == TaskState::Exited,
+                ended
+            );
+            // Consume any wake from the exit before checking the dismissal.
+            let take_wake = || std::pin::pin!(state.mission_wake().notified()).enable();
+            let _ = take_wake();
+            reply_to(&state, &row, None);
+            assert!(take_wake());
+            let mut unread = db.managed_mission(&mission.id).unwrap().unwrap().unread;
+            unread.retain(|e| e.kind == EntryKind::Answer);
+            assert_eq!(unread.len(), 1);
+            assert_eq!(unread[0].author, Author::Person);
+            assert_eq!(unread[0].session.as_deref(), Some(record.as_str()));
+            assert_eq!(
+                unread[0].text,
+                "Which branch?\n\nThe person closed this question without an answer."
+            );
+            assert!(db.pending_ask_answers(later().millis()).unwrap().is_empty());
+            tick(&state, later()).unwrap();
             assert!(db.inbox(&record).unwrap().is_empty());
         }
     }

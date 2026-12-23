@@ -764,7 +764,7 @@ fn move_answers(conn: &SqliteConn) -> Result<(), String> {
         let Ok(end) = row.json::<Resolution>(3) else { continue };
         let session = row.get_opt_string(4);
         if end.reason != Reason::Answered
-            || notifications::caller_only(session.as_deref(), row.text(5), end.action.as_deref())
+            || notifications::caller_only(session.as_deref(), row.text(5))
         {
             continue;
         }
@@ -1294,11 +1294,11 @@ mod tests {
 
     // [queue.answer-once]
     #[test]
-    fn a_session_dismissal_or_a_reply_after_reset_never_wakes_its_manager() {
+    fn a_worker_dismissal_reaches_the_manager_once_but_a_reply_after_reset_does_not() {
         let db = before();
         mission(&db, "news", "active", "Write the news.", daily());
         moved(&db);
-        for (id, action) in [("ntf_a", "dismiss"), ("ntf_b", "reply")] {
+        for (id, reset) in [("ntf_a", false), ("ntf_b", true)] {
             let mut content = NewQuestion {
                 key: id.into(),
                 question: "Which day?".into(),
@@ -1314,34 +1314,53 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            if action == "reply" {
+            if reset {
                 db.reset_session_asks(
                     by_vapor(HOST, NOW),
                     "worker",
                     &BTreeSet::from([id.to_owned()]),
                 )
                 .unwrap();
+                let given = Given {
+                    action: "reply".into(),
+                    text: Some("Friday.".into()),
+                    value: None,
+                };
+                db.notification_step(
+                    by_vapor(HOST, NOW + 1),
+                    id,
+                    &Step::Answer { given, seen: None },
+                )
+                .unwrap()
+                .unwrap();
+                continue;
             }
-            let given = Given {
-                action: action.into(),
-                text: (action == "reply").then(|| "Friday.".into()),
+            // During rollback the old daemon only updates the notification.
+            let end = Resolution {
+                reason: Reason::Answered,
+                action: Some("dismiss".into()),
+                text: None,
                 value: None,
+                at: Timestamp::from_millis((NOW + 1) * 1000),
             };
-            db.notification_step(
-                by_vapor(HOST, NOW + 1),
-                id,
-                &Step::Answer { given, seen: None },
-            )
-            .unwrap()
-            .unwrap();
+            sql(
+                &db,
+                "UPDATE notifications SET state='resolved',resolution=?1,changed=?2 WHERE id=?3",
+                &[
+                    serde_json::to_string(&end).unwrap().into(),
+                    end.at.millis().into(),
+                    id.into(),
+                ],
+            );
         }
         db.move_old_missions(HOST, None, NOW + DAY).unwrap();
-        assert!(
-            db.managed_mission("news")
-                .unwrap()
-                .unwrap()
-                .unread
-                .is_empty()
+        db.move_old_missions(HOST, None, NOW + 2 * DAY).unwrap();
+        let unread = db.managed_mission("news").unwrap().unwrap().unread;
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].session.as_deref(), Some("worker"));
+        assert_eq!(
+            unread[0].text,
+            "Which day?\n\nThe person closed this question without an answer."
         );
     }
 
