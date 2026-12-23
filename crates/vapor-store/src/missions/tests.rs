@@ -546,7 +546,15 @@ fn a_mission_that_comes_back_from_the_archive_to_be_read_stays_paused() {
     let read = set(MissionAct::Pause);
     assert_eq!((read.status, read.check_at), (Status::Paused, None));
     assert_eq!(read.status_line, OPENED);
-    assert!(db.managed_missions().unwrap().is_empty());
+    // Rows saved before the daemon watched paused chats can still have busy=0.
+    db.write_missions(|conn| {
+        conn.execute(
+            "UPDATE missions SET busy=0 WHERE id=?1",
+            &[id.as_str().into()],
+        )
+    })
+    .unwrap();
+    assert_eq!(db.managed_missions().unwrap()[0].mission, read);
     assert_eq!(
         set(MissionAct::Pause),
         read,
