@@ -784,9 +784,7 @@ impl AntigravityAdapter {
         let mut unread = None;
         if let Some(path) = source.path {
             match crate::completed_turn::antigravity_asked(path, MAX_RECENT_TURNS) {
-                Ok(_) if vapor_proto::off("named") => {}
                 Ok(asked) => history = asked,
-                Err(_) if vapor_proto::off("unread") => {}
                 Err(_) => unread = Some(source.unread(&mut history)),
             }
         }
@@ -794,10 +792,7 @@ impl AntigravityAdapter {
         let inherited = history.inherit(&mut source, &mut active_prompt, handoff_dir);
         let background_note = unread.or(inherited);
         let (mut recent_turns, last_final_answer_index) = history.finish();
-        for turn in recent_turns
-            .iter_mut()
-            .filter(|_| !vapor_proto::off("log-paths"))
-        {
+        for turn in &mut recent_turns {
             turn.text = sanitize_public_screen_tail(&turn.text);
         }
 
@@ -822,11 +817,7 @@ impl AntigravityAdapter {
             source_account: source_account.id.clone(),
             target_provider: target_account.provider,
             target_account: target_account.id.clone(),
-            active_prompt: if vapor_proto::off("log-paths") {
-                active_prompt.clone()
-            } else {
-                active_prompt.as_deref().map(sanitize_public_screen_tail)
-            },
+            active_prompt: active_prompt.as_deref().map(sanitize_public_screen_tail),
             recent_turns,
             last_final_answer_index,
             background_note,
@@ -1548,6 +1539,7 @@ mod tests {
             step("SYSTEM_MESSAGE", "SYSTEM", text)
         };
         let failed = |error: &str| json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":error});
+        let stopped = || json!({"type":"GENERIC","source":"MODEL","status":"CANCELED"});
         let build = || asked("Build it.");
         for (work, open) in [
             (vec![build(), tool()], "Build it."),
@@ -1578,6 +1570,11 @@ mod tests {
             ),
             // Nor when news of a task wakes the agent up again.
             (vec![build(), tool(), said(), news()], "Build it."),
+            // The person stopped the agent and asked for something else.
+            (
+                vec![build(), tool(), stopped(), asked("Check it."), tool()],
+                "Check it.",
+            ),
             (
                 vec![
                     build(),

@@ -98,11 +98,10 @@ pub(super) fn read(provider: ProviderKind, path: &Path, wait: bool) -> io::Resul
 pub(super) fn read_so_far(provider: ProviderKind, path: &Path) -> io::Result<String> {
     match read(provider, path, true) {
         Err(error)
-            if !vapor_proto::off("so-far")
-                && matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::UnexpectedEof
-                ) =>
+            if matches!(
+                error.kind(),
+                ErrorKind::WouldBlock | ErrorKind::UnexpectedEof
+            ) =>
         {
             let followed = followed(provider, path);
             let state = (followed.state.lock()).unwrap_or_else(PoisonError::into_inner);

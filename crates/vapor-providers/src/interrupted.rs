@@ -1478,12 +1478,7 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
     }
     match (row["type"].as_str()?, row["source"].as_str()?) {
         // A handoff is too short to be shortened, so a shortened request is another one.
-        ("USER_INPUT", "USER_EXPLICIT" | "USER")
-            if !vapor_proto::off("shortened-request")
-                || !crate::completed_turn::agy_content_truncated(row) =>
-        {
-            Some(AgyStep::Request(agy_step_text(row)?))
-        }
+        ("USER_INPUT", "USER_EXPLICIT" | "USER") => Some(AgyStep::Request(agy_step_text(row)?)),
         ("PLANNER_RESPONSE", "MODEL") if agy_has_tool_calls(row) => Some(AgyStep::Tool),
         ("GENERIC", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Tool),
         ("PLANNER_RESPONSE", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Answer),
@@ -1492,33 +1487,33 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
 }
 
 /// What the agent was asked, and what of it is finished. The words of an answer stay with their
-/// client, so only its place counts: it is an end when no work followed it. The news of a
-/// background job and Vapor's word to go on after a server error are part of the work.
+/// client, so only its place counts. It is an end when no work followed it, and so is a step
+/// that the person stopped. The news of a background job and Vapor's word to go on after a
+/// server error are part of the work.
 pub(crate) fn agy_asked(steps: &[Value], most: usize) -> HandoffHistory {
     let mut history = HandoffHistory::new(most);
-    let mut answered = false;
+    let mut ended = false;
     for step in steps {
         match agy_handoff_step(step) {
             Some(AgyStep::Request(text)) => {
-                if answered && (vapor_proto::off("go-on") || !text.starts_with(CONTINUE_PROMPT)) {
+                if ended && !text.starts_with(CONTINUE_PROMPT) {
                     history.close();
                 }
-                answered = false;
+                ended = false;
                 let (role, text) = ("user".into(), text.into());
                 history.push(PublicTurn { role, text }, false);
             }
             Some(AgyStep::Tool) => {
-                answered &= vapor_proto::off("tool-open");
+                ended = false;
                 history.ran_tool();
             }
-            Some(AgyStep::Answer) => answered = true,
-            None if crate::completed_turn::agy_news(step).is_some() => {
-                answered &= vapor_proto::off("woken");
-            }
+            Some(AgyStep::Answer) => ended = true,
+            None if crate::completed_turn::agy_news(step).is_some() => ended = false,
+            None if step["status"] == "CANCELED" => ended = true,
             Some(AgyStep::Ignore) | None => {}
         }
     }
-    if answered && !vapor_proto::off("ended") {
+    if ended {
         history.close();
     }
     history
