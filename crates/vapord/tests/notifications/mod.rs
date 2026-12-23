@@ -47,7 +47,8 @@ async fn raw(addr: SocketAddr, head: &str, body: &str) -> (u16, Value) {
 }
 
 async fn get(addr: SocketAddr, path: &str) -> Value {
-    let (status, body) = raw(addr, &format!("GET {path} HTTP/1.1\r\nHost: {addr}"), "").await;
+    let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}");
+    let (status, body) = raw(addr, &head, "").await;
     assert_eq!(status, 200, "GET {path}: {body}");
     body
 }

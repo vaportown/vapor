@@ -204,8 +204,14 @@ impl VaporStore {
                     if row.text(4) == version && row.text(5) == brief {
                         continue;
                     }
-                    move_later_results(conn, id, files, now)?;
-                    reconcile(conn, host, &row, &brief, now)?;
+                    // Earlier builds counted the wake. If only the digest format
+                    // changed, replace it below without pausing the mission.
+                    let edited = row.text(5) != brief
+                        && row.text(5) != brief_digest(&row.json::<Value>(1).unwrap_or_default());
+                    if row.text(4) != version || edited {
+                        move_later_results(conn, id, files, now)?;
+                        reconcile(conn, host, &row, edited, now)?;
+                    }
                 }
                 // Remember the record after our own pause and any refund. Neither is an edit
                 // by the person on the next start.
@@ -232,14 +238,27 @@ impl VaporStore {
 /// An edit advances the revision even if the status ends up paused again. Save a digest
 /// of the brief separately so we can say when it changed without keeping another copy.
 fn fingerprint(data: &str) -> (String, String) {
-    let ledger = serde_json::from_str::<Value>(data).unwrap_or_default();
+    let mut ledger = serde_json::from_str::<Value>(data).unwrap_or_default();
     let mission = &ledger["mission"];
     let version = match mission["revision"].as_u64() {
         Some(revision) => format!("{revision}/{}", mission["status"]),
         None => format!("{:x}", Sha256::digest(data)),
     };
-    let brief = format!("{:x}", Sha256::digest(mission["brief"].to_string()));
-    (version, brief)
+    // A 0.7 checkpoint copies its next wake into the brief.
+    if let Some(brief) = ledger
+        .pointer_mut("/mission/brief")
+        .and_then(Value::as_object_mut)
+    {
+        brief.remove("wake");
+    }
+    (version, brief_digest(&ledger))
+}
+
+fn brief_digest(ledger: &Value) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(ledger["mission"]["brief"].to_string())
+    )
 }
 
 /// The two versions can have different briefs. Keep this one, and never restart work
@@ -248,7 +267,7 @@ fn reconcile(
     conn: &SqliteConn,
     host: &str,
     row: &SqlRow,
-    brief: &str,
+    edited: bool,
     now: Secs,
 ) -> Result<(), String> {
     let id = row.text(0);
@@ -276,7 +295,7 @@ fn reconcile(
         "Vapor couldn't read the previous version's mission record."
     } else if row.text(4).is_empty() {
         "Vapor can't tell whether this mission changed since its first import."
-    } else if row.text(5) != brief {
+    } else if edited {
         "The brief changed in the previous version of Vapor. This version kept its own brief."
     } else if old["status"] == "active" {
         "The mission resumed in the previous version of Vapor."
@@ -1090,6 +1109,30 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_import_that_counted_the_wake_does_not_pause_an_unchanged_mission() {
+        let db = before();
+        mission(&db, "news", "active", "Write the news.", daily());
+        moved(&db);
+        let before = get(&db, "news");
+        let rows = db
+            .read_missions(|conn| conn.query("SELECT data FROM mission_records", &[]))
+            .unwrap();
+        let ledger: Value = rows[0].json(0).unwrap();
+        let old = format!(
+            "{:x}",
+            Sha256::digest(ledger["mission"]["brief"].to_string())
+        );
+        sql(
+            &db,
+            "UPDATE _vapor_mission_imports SET brief=?1",
+            &[old.into()],
+        );
+        moved(&db);
+        assert_eq!(get(&db, "news"), before);
+        assert!(open_items(&db).is_empty());
+    }
+
+    #[test]
     fn a_pass_that_finished_during_rollback_keeps_its_result_once() {
         let db = before();
         mission(&db, "news", "active", "Write the news.", daily());
@@ -1103,18 +1146,26 @@ mod tests {
         moved(&db);
         sql(
             &db,
-            "UPDATE mission_runs SET checkpoint=json_object('result','Second page.') WHERE id=?1",
+            "UPDATE mission_runs SET checkpoint=json_object('result','Second page.',
+             'next_wake',json_object('kind','manual')) WHERE id=?1",
             &[second.as_str().into()],
         );
         sql(
             &db,
             "UPDATE mission_records SET data=json_set(data,
-            '$.mission.revision',5,'$.mission.active_run_id',NULL)",
-            &[],
+            '$.mission.revision',5,'$.mission.active_run_id',NULL,
+            '$.mission.brief.wake',json_extract((SELECT checkpoint FROM mission_runs WHERE id=?1),
+                '$.next_wake'))",
+            &[second.as_str().into()],
         );
         moved(&db);
         let after = get(&db, "news");
         assert_eq!(after.mission.status, Status::Paused);
+        let line = &after.mission.status_line;
+        assert!(
+            line.contains("previous version") && !line.contains("brief changed"),
+            "{line}"
+        );
         let results: Vec<_> = after
             .log
             .iter()
@@ -1259,7 +1310,8 @@ mod tests {
             assert_eq!(paused.brief, "Write the news.");
             let items = open_items(&db);
             assert_eq!(items.len(), 1);
-            assert!(items[0].content.body.as_deref().unwrap().contains("brief"));
+            let body = items[0].content.body.as_deref().unwrap();
+            assert!(body.contains("brief changed"), "{body}");
             db.set_mission(HOST, "news", MissionAct::Resume, NOW)
                 .unwrap();
             moved(&db);
