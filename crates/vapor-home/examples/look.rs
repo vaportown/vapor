@@ -198,8 +198,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     ];
     let lists = [
         (36, 60, false),
-        (54, 50, false),
-        (54, 30, false),
+        (54, 40, false),
+        (54, 24, false),
         (84, 45, false),
         (99, 82, false),
         (104, 39, false),

@@ -162,7 +162,7 @@ fn many(count: usize) -> Home {
 /// of them.
 fn tall(width: u16, rows: u16) -> Cx {
     Cx {
-        room: Some(rows + 1),
+        room: Some(rows),
         ..cx(width)
     }
 }
@@ -175,7 +175,8 @@ fn draw(part: &Missions, home: &Home, width: u16) -> String {
 /// The heading, where the words have this many cells.
 fn heading(home: &Home, width: u16) -> String {
     let head = Missions::default().head(home, &cx(width));
-    head.map(|head| head.line(width).text()).unwrap_or_default()
+    let rows = head.map(|head| head.rows(width, false, true));
+    rows.map(|rows| rows[0].text()).unwrap_or_default()
 }
 
 fn foot(part: &Missions, home: &Home, width: u16) -> String {
@@ -404,8 +405,8 @@ fn a_limit_shows_from_eighty_percent_on() {
         home.missions[3].fuel = fuel(used, used);
         let line = Missions::default().lines(&home, &tall(width, 3)).remove(0);
         let warm = line.left.iter().chain(&line.right);
-        let warm =
-            warm.filter(|piece| matches!(piece, Piece::Text { tone, .. } if *tone == CAUTION));
+        let warm = warm
+            .filter(|piece| matches!(piece, Piece::Text { tone, .. } if *tone == Tone::Caution));
         (line.text(), warm.count())
     };
     for width in [76, 48, 34] {

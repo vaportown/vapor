@@ -40,8 +40,6 @@ const BAR: [u16; 2] = [12, 6];
 const STATE: usize = 9;
 /// From this percentage of its limit on, the row says how much of it a mission used.
 const CLOSE: u64 = 80;
-/// The tone for that. It gets the color of caution together with the other new colors.
-const CAUTION: Tone = Tone::Changed;
 const WEEK: Secs = 7 * 86_400;
 
 /// Rows in the preview for the only worker, and for each of several. All of them together get
@@ -308,7 +306,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         (MissionState::Paused, _) => dim("paused".into()),
         (MissionState::Archived, _) => dim(age(cx.now, mission.updated)),
         (_, Some(used)) => {
-            let words = Token::new(CAUTION, format!("{used}% of its limit"));
+            let words = Token::new(Tone::Caution, format!("{used}% of its limit"));
             words.or(5, format!("{used}% limit"))
         }
         (MissionState::Working, _) => Token::new(Tone::Working, "working"),
@@ -344,7 +342,7 @@ fn table(missions: &[&Mission], most: Option<u32>, cx: &Cx) -> Vec<Line> {
             Token::of(bar(BAR[0])).or_piece(20, bar(BAR[1])).or(35, "")
         });
         let fuel = week.map(|week| {
-            let tone = close(mission).map_or(Tone::Dim, |_| CAUTION);
+            let tone = close(mission).map_or(Tone::Dim, |_| Tone::Caution);
             let short = format!("{}f", few(week));
             // Without a bar before it, it stands two cells from the title.
             let alone = short.width() + usize::from(most.is_some());
@@ -391,7 +389,7 @@ fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
     lines.extend(tiles::in_rows([week, all], width));
     if let Some((used, limit)) = close(mission).zip(mission.limit) {
         let words = format!("{used}% of its limit of {} in 7 days", exact(limit));
-        lines.extend(words_in(CAUTION, wrap(&words, width, 0)));
+        lines.extend(words_in(Tone::Caution, wrap(&words, width, 0)));
     }
     let price = "One fuel is one US cent at the price of the API.";
     lines.extend(words_in(Tone::Dim, wrap(price, width, 0)));
@@ -504,8 +502,7 @@ impl Missions {
     /// what they say, so nothing moves by itself.
     fn shown(&self, missions: &[&Mission], cx: &Cx) -> (usize, Vec<usize>) {
         let all = missions.len();
-        // The heading takes one of the rows.
-        let room = usize::from(cx.room.unwrap_or(0)).saturating_sub(1);
+        let room = usize::from(cx.room.unwrap_or(0));
         let each = if 2 * all <= room { 2 } else { 1 };
         if self.open() || all <= room {
             return (each, (0..all).collect());
