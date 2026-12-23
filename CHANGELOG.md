@@ -33,6 +33,7 @@ Vapor is now one screen in [Rex](https://www.superlogical.com/rex). Start coding
 - Use `vapor ask --no-wait` where you had `--forum`, and `vapor mission archive` where you had `end`.
 - Start OpenCode with `--model <id>` or `--local`. The `--auto` and `--choice` flags are gone.
 - `vapor --help` lists what remains. An old command says what to use instead, or that it left.
+- With `--help`, a command prints help and does nothing else. A word that it doesn't know is an error.
 
 ### Keys in your shell
 
