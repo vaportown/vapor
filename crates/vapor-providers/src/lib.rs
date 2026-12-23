@@ -47,6 +47,10 @@ pub mod reset_eligibility;
 pub mod rex_recovery;
 pub mod session_options;
 pub mod sharing;
+/// The code of 0.8.1, for one test.
+#[cfg(test)]
+#[allow(dead_code, unused_imports, clippy::all)]
+mod sharing_081;
 pub mod stage;
 pub mod trail;
 pub mod used;

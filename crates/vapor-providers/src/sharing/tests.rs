@@ -1954,3 +1954,41 @@ fn look_b_the_update_brings_the_scripts_back() {
     after.retain(|place, _| !place.starts_with(WHILE));
     assert_eq!(after, before);
 }
+
+/// A session that has worked since before the update starts its next client with the code of
+/// 0.8.1, which is `sharing_081.rs` here.
+fn starts_with_081(two: &Two) {
+    let first = two.first.to_str().unwrap();
+    let row = login(two.client, Some(&two.second), Sharing::With(first));
+    let mut spec = SpawnSpec {
+        program: "claude".into(),
+        argv: vec!["hello".into()],
+        env: Vec::new(),
+        cwd: two.folder.path().display().to_string(),
+        initial_prompt_via_queue: false,
+    };
+    crate::sharing_081::apply(&row, &mut spec);
+}
+
+/// Claude Code deletes conversations after 30 days when the settings don't say another number.
+#[test]
+fn look_b_a_session_of_081_leaves_the_settings_that_keep_conversations() {
+    let own = r#"{"cleanupPeriodDays":365}"#;
+    let mine = [("settings.json", own), ("projects/a/b.jsonl", "{}")];
+    let two = Two::claude(&[("settings.json", "{}")], &mine);
+    two.share().unwrap();
+    assert_eq!(read(&two.second, "settings.json"), own);
+    starts_with_081(&two);
+    assert_eq!(read(&two.second, "settings.json"), own);
+}
+
+#[test]
+fn look_b_the_next_start_repairs_what_081_did() {
+    let own = r#"{"cleanupPeriodDays":365}"#;
+    let mine = [("settings.json", own), ("projects/a/b.jsonl", "{}")];
+    let two = Two::claude(&[("settings.json", "{}")], &mine);
+    two.share().unwrap();
+    starts_with_081(&two);
+    two.refresh();
+    assert_eq!(read(&two.second, "settings.json"), own);
+}
