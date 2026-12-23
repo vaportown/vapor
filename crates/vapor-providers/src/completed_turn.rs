@@ -53,7 +53,8 @@ pub struct CompletedTurn {
 /// Ask this only about an answer to that very line. What came before it can have its second, too.
 #[must_use]
 pub fn can_follow(at_ms: u64, since_ms: u64) -> bool {
-    let rest_of_its_second = if at_ms.is_multiple_of(1000) { 999 } else { 0 };
+    let whole = at_ms.is_multiple_of(1000) && !vapor_proto::off("receipt");
+    let rest_of_its_second = if whole { 999 } else { 0 };
     at_ms + rest_of_its_second >= since_ms
 }
 

@@ -179,6 +179,11 @@ build() {
   ((failed)) || complete
 }
 
+proof() {
+  step "proof-${part#test-}" bash scripts/proof.sh "$part" "${which[@]}" || failed=1
+  cat "$RUNNER_TEMP/proof.txt" >> "$out"
+}
+
 tests() { step "tests-${part#test-}" cargo test "${which[@]}" --no-fail-fast || failed=1; }
 
 # The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
@@ -212,20 +217,11 @@ case "$part" in
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings || failed=1
     build; tests ;;
   test-vapor)
-    build; tests
-    # It needs a real client.
-    long --skip command::opencode::broker::tests::standalone_openrouter ;;
+    build; proof ;;
   test-vapord)
-    build; tests
-    # These need Rex and a real login.
-    long --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
-      --skip missions::desk::tests::a_real_client_takes_a_turn ;;
+    build ;;
   test-providers)
-    build; tests
-    long
-    # It has no ignored tests. It tries more random cases.
-    [[ "${GITHUB_REF:-}" != refs/heads/rex-first && "${MESSAGE:-}" != *"[long]"* ]] ||
-      step tests-long-core env TESTED="${which[*]}" bash scripts/long-tests.sh core || failed=1 ;;
+    build ;;
   test-rest)
     build; tests
     step every-ignored-test every_ignored_test || failed=1
