@@ -2,7 +2,7 @@
 Argument: the folder with the release programs."""
 import ctypes, heapq, http.client, json, os, platform, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rows import KINDS, MAKE, dump, place, talk
+from rows import KINDS, MAKE, dump, place, stamp, talk
 
 BIN, MAC = sys.argv[1], platform.system() == "Darwin"
 SECS = float(os.environ.get("COST_SECS", 40))
@@ -60,7 +60,7 @@ class Daemon:
         tasks = []
         for n, kind in enumerate(KINDS[:self.count]):
             tasks.append({"id": f"s{n}", "prompt": "Fix the parser", "title": f"Session {n}", "provider": kind, "cwd": "/work/app", "project": "app", "rex_session": "",
-                          "rex_window": None, "rex_block": None, "account_id": f"{kind}:1", "session_id": None, "pid": None, "state": "working", "headline": "",
+                          "rex_window": None, "rex_block": None, "account_id": f"{kind}:1", "session_id": f"w{n}", "pid": None, "state": "working", "headline": "",
                           "created_at_secs": now, "updated_at_secs": now, "host_id": None, "tier": None, "model": None, "attention": None,
                           "facets": {"vapor.native_session": {"provider": kind, "id": talk(n), "account_id": f"{kind}:1"}}})
             path = place(self.home, n)
@@ -72,6 +72,15 @@ class Daemon:
                 size, want = 0, {"claude": 3_000_000, "codex": 1_500_000, "antigravity": 400_000}[kind]
                 while size < want:
                     size += f.write(dump(next(rows)))
+                if kind == "claude":  # Each has a workflow that goes on.
+                    f.write(dump({"type": "user", "timestamp": stamp(now), "message": {"role": "user", "content": []}, "toolUseResult": {
+                        "status": "async_launched", "runId": f"wf_{n}", "workflowName": "sort-menu", "taskId": f"w{n}"}}))
+                    run = f"{path.removesuffix('.jsonl')}/subagents/workflows/wf_{n}"
+                    os.makedirs(run)
+                    with open(f"{run}/journal.jsonl", "wb") as journal:
+                        journal.writelines(dump({"type": "started", "key": "0a", "agentId": f"a{i}"}) for i in range(12))
+                if kind == "antigravity":  # It left a command in the background, and keeps a list.
+                    f.write(dump({"step_index": 9000, "type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: t/task-1"}))
             if kind == "antigravity":
                 open(os.path.join(os.path.dirname(path), "transcript.jsonl"), "w").close()
         json.dump(tasks, open(f"{conf}/tasks.json", "w"))
@@ -142,6 +151,9 @@ class Writers:
                 time.sleep(max(0, at - time.monotonic()))
                 self.bytes += file.write(dump(next(rows)))
                 self.rows += 1
+                if KINDS[n] == "claude" and self.rows % 5 == 0:  # One of its agents ends, with a long answer.
+                    with open(f"{place(home, n).removesuffix('.jsonl')}/subagents/workflows/wf_{n}/journal.jsonl", "ab") as journal:
+                        journal.write(dump({"type": "result", "key": "0a", "agentId": f"a{self.rows}", "result": "x" * 6000}))
                 heapq.heappush(heap, (max(at + every, time.monotonic() - 1), n, file, rows, every))
         self.began = time.monotonic()
         self.thread = threading.Thread(target=write, daemon=True)
@@ -154,6 +166,44 @@ class Writers:
         print(f"  (they wrote {self.rows * 60 / took:.0f} rows and {self.bytes * 60 / took / 1e6:.2f} MB a minute)", flush=True)
 
 
+class Wrappers:
+    """What the wrappers of the sessions that write say of their terminals. Codex names a command that begins or ends, about
+    eighteen times a minute, and Claude Code a number that changes, three times a minute. Each time with a new connection."""
+
+    def __init__(self, daemon, count):
+        self.over, self.told, self.wrong = False, 0, set()
+        every = {"codex": 60 / 18, "claude": 60 / 3}
+        heap = [(time.monotonic() + random.random() * every[KINDS[n]], n, 0) for n in range(count) if KINDS[n] in every]
+        heapq.heapify(heap)
+
+        def tell(n, turn):
+            line = http.client.HTTPConnection("localhost", timeout=20)
+            line.sock = socket.socket(socket.AF_UNIX)
+            line.sock.connect(f"{daemon.home}/d.sock")
+            sight = {"beside": 1, **({"runs": "cargo test"} if turn % 2 else {})} if KINDS[n] == "codex" else {"beside": 1 + turn % 3}
+            line.request("PUT", f"/v1/sessions/w{n}/sight", json.dumps(sight), {"Authorization": f"Bearer {daemon.token}", "Content-Type": "application/json"})
+            reply = line.getresponse()
+            reply.read(), line.close()
+            self.told += 1
+            if reply.status != 204:
+                self.wrong.add(reply.status)
+
+        def talk():
+            while not self.over:
+                at, n, turn = heapq.heappop(heap)
+                time.sleep(max(0, at - time.monotonic()))
+                tell(n, turn)
+                heapq.heappush(heap, (at + every[KINDS[n]], n, turn + 1))
+        self.began = time.monotonic()
+        self.thread = threading.Thread(target=talk, daemon=True)
+        self.thread.start()
+
+    def end(self):
+        self.over = True
+        self.thread.join(30)
+        print(f"  (their wrappers told {self.told * 60 / (time.monotonic() - self.began):.0f} sights a minute, and other answers than 204 were {self.wrong or 'none'})", flush=True)
+
+
 def run(count, writers, rate, tiles, title):
     print(f"\n{title}", flush=True)
     d = Daemon(count)
@@ -163,6 +213,8 @@ def run(count, writers, rate, tiles, title):
         d.phase("a screen that shows none of them")
         w = Writers(d.home, writers, rate)
         d.phase("the same while they write")
+        v = Wrappers(d, writers)
+        d.phase("the same while their wrappers tell")
         d.look(tiles, 0), time.sleep(8)
         d.phase(f"{tiles} with their last words")
         d.look(0, count), time.sleep(8)
@@ -172,7 +224,7 @@ def run(count, writers, rate, tiles, title):
         d.phase(f"{count} rows, and {tiles} of them with words")
         d.look(count, 0), time.sleep(8)
         d.phase(f"{count} with their last words and a line")
-        w.end()
+        w.end(), v.end()
         d.look(tiles, count), time.sleep(12)
         d.phase(f"{count} rows and {tiles} tiles, nobody writes")
     finally:
