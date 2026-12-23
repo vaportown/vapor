@@ -2095,12 +2095,12 @@ async fn run_provider(
         autopilot.approvals.is_some(),
         config.approvals.mode,
     );
-    if let Some(options) = &kept {
-        crate::rex::recovery::apply(&mut config, options)?;
-        // Saved restrictions still apply when the list permits follow-ups without approvals.
-        config.auto_followup &= crate::approvals::ApprovalMode::parse(&options.permissions)
-            == Some(crate::approvals::ApprovalMode::Auto);
-    }
+    let mut permissions = if let Some(options) = &kept {
+        crate::rex::recovery::apply(&mut config, options)?
+    } else {
+        crate::swap::settings::Permissions::default()
+    };
+    permissions.fixed = autopilot.approvals.or(permissions.fixed);
     let resume_work = if let Some(item) = &restore {
         crate::rex::recovery::claim(&client, &mut config, item).await?
     } else {
@@ -2110,7 +2110,7 @@ async fn run_provider(
     // Start with all the launch restrictions, including those restored by Rex.
     let settings = crate::swap::settings::Reader::start(
         &config,
-        autopilot.approvals,
+        permissions,
         mission,
         vapor_os::paths::local_client_home(),
         |name| env::var(name).ok(),
@@ -2123,9 +2123,8 @@ async fn run_provider(
     for problem in problems.iter().filter(|_| handover.is_none()) {
         eprintln!("vapor: {problem}");
     }
-    config.native_auto_review &= initial.approvals.mode == crate::approvals::ApprovalMode::Auto;
-    config.approvals = initial.approvals.clone();
-    config.settings = Some((settings, initial));
+    let permission_limit = settings.limit;
+    config.use_settings(settings, initial);
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
     let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
@@ -2140,7 +2139,7 @@ async fn run_provider(
     );
     let attach_task_id = task_id.map(str::to_owned);
     let limits = vapor_proto::session_approval::Limits {
-        permissions: match config.approvals.mode {
+        permissions: match permission_limit {
             crate::approvals::ApprovalMode::Auto => {
                 vapor_proto::session_approval::PermissionMode::Auto
             }

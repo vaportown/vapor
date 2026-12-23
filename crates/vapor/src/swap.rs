@@ -3164,6 +3164,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     releases: RefCell<Vec<JoinHandle<()>>>,
     // The login list read after acquiring a replacement also locates Claude's copies.
     launch_accounts: RefCell<Option<Vec<AccountRecord>>>,
+    replacement_settings: Cell<Option<tokio::sync::oneshot::Receiver<settings::Reply>>>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
     on_event: Option<EventCallback>,
@@ -3232,6 +3233,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             transport,
             releases: RefCell::default(),
             launch_accounts: RefCell::default(),
+            replacement_settings: Cell::default(),
             spawn_customizer: None,
             on_handoff: None,
             on_event: None,
@@ -5105,6 +5107,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && action == stage::HandoffAction::Resume
                     && active.provider != ProviderKind::Antigravity
                 {
+                    self.check_replacement_settings();
                     let outcome = self.restart_on_own_login(
                         &mut active,
                         rotation.active_lease(),
@@ -6958,6 +6961,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
                     replacement_rechecks = 0;
                     staged = Some(handoff);
+                    self.check_replacement_settings();
                     // Recheck enrollment after staging. Use this same snapshot for any
                     // conversation copies the new client needs.
                     let pool = Arc::clone(&self.transport);
@@ -7971,6 +7975,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .0)
     }
 
+    /// Read alongside the login lookup. A client can keep its own reviewer
+    /// until it exits. When the reply is late, keep review in the terminal.
+    fn check_replacement_settings(&self) {
+        self.replacement_settings.set(
+            self.config
+                .settings
+                .as_ref()
+                .map(|(reader, _)| reader.request()),
+        );
+    }
+
+    fn native_review_for_launch(&self, initial: bool) -> bool {
+        if initial || self.config.settings.is_none() {
+            return self.config.defaults_to_auto_review();
+        }
+        self.replacement_settings.take().is_some_and(|mut reply| {
+            self.config.native_auto_review
+                && self.approval_control.current().enabled
+                && reply
+                    .try_recv()
+                    .is_ok_and(|(current, _)| current.approvals.mode == ApprovalMode::Auto)
+        })
+    }
+
     fn build_spawn_spec_with_hook(
         &self,
         account: &AccountRecord,
@@ -7988,7 +8016,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         } else {
             self.config.extra_args.clone()
         };
-        let owned_auto_review = self.config.defaults_to_auto_review()
+        let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
             && crate::approvals::default_native_permissions(account.provider, &mut extra);
         let restoring = self.restore.as_deref().filter(|_| include_initial_prompt);
         let resume_here = self.resume_here.borrow().clone();
@@ -12627,9 +12655,13 @@ mod tests {
             let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
             config.pace.enter_delay = Duration::ZERO;
             pty.settings = Some(
-                settings::Reader::start(&config, None, false, Some(home.path().to_owned()), |_| {
-                    None
-                })
+                settings::Reader::start(
+                    &config,
+                    settings::Permissions::default(),
+                    false,
+                    Some(home.path().to_owned()),
+                    |_| None,
+                )
                 .unwrap(),
             );
             pty.writer = Arc::new(Mutex::new(Box::new(StopAfterPaste(written.clone(), path))));
@@ -13849,7 +13881,7 @@ mod tests {
                 pty.settings = Some(
                     settings::Reader::start(
                         &config,
-                        None,
+                        settings::Permissions::default(),
                         false,
                         Some(home.path().to_owned()),
                         |_| None,
@@ -15995,6 +16027,41 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(replacement.unwrap(), ["-s", "read-only"]);
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
+    }
+
+    #[test]
+    fn a_replacement_uses_a_new_permission_read_before_enabling_native_review() {
+        let home = tempfile::tempdir().unwrap();
+        let path = ApprovalSettings::path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        config.native_auto_review = true;
+        let reader = settings::Reader::start(
+            &config,
+            settings::Permissions::default(),
+            false,
+            Some(home.path().to_owned()),
+            |_| None,
+        )
+        .unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader.clone(), initial);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        assert!(runner.native_review_for_launch(true));
+        assert!(!runner.native_review_for_launch(false));
+        for (file, enabled, auto) in [
+            (r#"{"mode":"off"}"#, true, false),
+            ("{}", false, false),
+            ("{}", true, true),
+        ] {
+            runner.approval_control.set_enabled(enabled);
+            std::fs::write(&path, file).unwrap();
+            runner.check_replacement_settings();
+            // The worker handles requests in order. No sleep or live client.
+            reader.request().blocking_recv().unwrap();
+            assert_eq!(runner.native_review_for_launch(false), auto);
+            assert!(!runner.native_review_for_launch(false));
+        }
     }
 
     #[test]
