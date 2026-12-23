@@ -461,6 +461,23 @@ async fn an_unpressed_offer_gets_another_look_before_it_expires() {
     }
 }
 
+// [usage.actions] A session stops while the network is slow, and the page has its frame but not yet
+// the list. That says nothing about the offer, so Vapor looks again soon and claims it then.
+#[tokio::test(start_paused = true)]
+async fn a_slow_page_at_the_limit_gets_another_look_soon() {
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.change(|account| {
+        account.used = BasisPoints::FULL;
+        account.changed = true;
+    });
+    scene.state.note_login_limit(&scene.id).await;
+    scene.rest().await;
+    let wait = scene.state.resets().seen(&scene.id).look - DaemonState::now_secs();
+    assert_eq!(scene.presses(), 0);
+    assert!(wait <= TRY_AGAIN, "the next look is {wait} seconds away");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_cannot_press_between_scheduled_looks() {
     let scene = Scene::new(9_800).await;
