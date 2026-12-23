@@ -414,6 +414,98 @@ fn the_manager_reads_its_open_questions_as_it_asked_them() {
 }
 
 #[test]
+fn an_unknown_log_entry_stops_only_its_mission_until_it_can_be_read() {
+    for column in ["author", "kind"] {
+        let db = store();
+        let bad = start(&db, "a");
+        let good = start(&db, "b");
+        let id = bad.id.as_str();
+        let note = line(Author::Person, EntryKind::Note, "Wait for my decision.");
+        db.add_to_mission(id, &note, NOW).unwrap();
+        db.add_to_mission(id, &line(Author::Vapor, EntryKind::Note, "Later."), NOW)
+            .unwrap();
+        let before = db.managed_mission(id).unwrap().unwrap();
+        let change = |value: &str| {
+            db.write_missions(|conn| {
+                conn.execute(
+                    &format!("UPDATE mission_log SET {column}=?2 WHERE mission_id=?1 AND seq=2"),
+                    &[id.into(), value.into()],
+                )
+            })
+            .unwrap();
+        };
+        change("unknown");
+        let managed = db.managed_missions().unwrap();
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].mission, good);
+        assert!(db.step_mission(HOST, &step(&good), NOW).unwrap());
+        assert!(db.managed_mission(id).is_err());
+        assert!(db.step_mission(HOST, &step(&before.mission), NOW).is_err());
+
+        // The bad entry is older than the preview, even when no log was requested.
+        for lines in [0, 1, 12] {
+            let list = db.list_missions(None, lines).unwrap();
+            assert_eq!(list.len(), 2);
+            let stuck = list.iter().find(|m| m.mission.id == id).unwrap();
+            assert_eq!(stuck.mission.status, Status::Paused);
+            assert_eq!(stuck.mission.check_at, None);
+            assert!(stuck.mission.status_line.contains("log entry 2"));
+            let other = list.iter().find(|m| m.mission.id == good.id).unwrap();
+            assert_eq!(other.mission.status, Status::Active);
+        }
+        let log = db.mission_log(id, 3).unwrap();
+        assert_eq!(log[1].text, note.text);
+        assert_eq!(log[1].author, Author::Vapor);
+        assert_eq!(log[1].kind, EntryKind::Note);
+        change(if column == "author" { "person" } else { "note" });
+        assert_eq!(db.managed_mission(id).unwrap().unwrap(), before);
+        assert_eq!(db.managed_missions().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn an_unreadable_mission_row_does_not_hide_its_neighbors() {
+    let db = store();
+    let bad = start(&db, "a");
+    let good = start(&db, "b");
+    let newer = start(&db, "c");
+    // The CHECK requires a time, but SQLite accepts nonnumeric text here.
+    db.write_missions(|conn| {
+        conn.execute(
+            "UPDATE missions SET check_at='unknown' WHERE id=?1",
+            &[bad.id.as_str().into()],
+        )?;
+        // Simulate a newer schema that permits another status.
+        conn.exec_batch("PRAGMA ignore_check_constraints=ON")?;
+        conn.execute(
+            "UPDATE missions SET status='unknown',busy=1 WHERE id=?1",
+            &[newer.id.as_str().into()],
+        )?;
+        conn.exec_batch("PRAGMA ignore_check_constraints=OFF")
+    })
+    .unwrap();
+    let managed = db.managed_missions().unwrap();
+    assert_eq!(managed.len(), 1);
+    assert_eq!(managed[0].mission, good);
+    let list = db.list_missions(None, 12).unwrap();
+    assert_eq!(list.len(), 3);
+    let stuck = list.iter().find(|m| m.mission.id == bad.id).unwrap();
+    assert_eq!(stuck.mission.status, Status::Paused);
+    assert!(stuck.mission.status_line.contains("next check"));
+    let unknown = list.iter().find(|m| m.mission.id == newer.id).unwrap();
+    assert_eq!(unknown.mission.status, Status::Paused);
+    assert!(unknown.mission.status_line.contains("status"));
+    assert_eq!(db.mission_records().unwrap().len(), 3);
+    let mut next = step(&good);
+    next.messages.push((newer.id, "Please test it.".into()));
+    assert!(db.step_mission(HOST, &next, NOW).unwrap());
+    assert_eq!(
+        db.mission_log(&good.id, 1).unwrap()[0].kind,
+        EntryKind::Problem
+    );
+}
+
+#[test]
 fn the_list_has_the_newest_lines_of_each_log() {
     let db = store();
     let (one, two) = (start(&db, "a"), start(&db, "b"));

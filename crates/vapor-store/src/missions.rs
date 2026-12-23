@@ -155,12 +155,20 @@ fn or_null(value: Option<u64>) -> SqlVal {
 }
 
 fn mission(row: &SqlRow) -> Result<MissionRecord, String> {
-    Ok(MissionRecord {
+    let status = parse(row.text(4)).map_err(|_| "Vapor can't read this mission's status.")?;
+    if status == Status::Active && number(row, 7).is_none() {
+        return Err("Vapor can't read the time of this mission's next check.".into());
+    }
+    Ok(record(row, status))
+}
+
+fn record(row: &SqlRow, status: Status) -> MissionRecord {
+    MissionRecord {
         id: row.get_string(0),
         title: row.get_string(1),
         brief: row.get_string(2),
         folder: row.get_string(3),
-        status: parse(row.text(4))?,
+        status,
         status_line: row.get_string(5),
         done: row.get_i64(6) != 0,
         check_at: number(row, 7),
@@ -181,19 +189,69 @@ fn mission(row: &SqlRow) -> Result<MissionRecord, String> {
         created: row.get_u64(16),
         updated: row.get_u64(17),
         last_line: row.get_u64(18),
-    })
+    }
 }
 
-fn entry(row: &SqlRow) -> Result<Entry, String> {
-    Ok(Entry {
+fn labels(author: &str, kind: &str) -> Option<(Author, EntryKind)> {
+    Some((parse(author).ok()?, parse(kind).ok()?))
+}
+
+/// Check the whole unread range, even when the screen only asks for the newest
+/// lines. A newer version may have written a decision we don't understand.
+fn log_problem(conn: &SqliteConn, mission: &MissionRecord) -> Result<Option<String>, String> {
+    if mission.last_line <= mission.read_to {
+        return Ok(None);
+    }
+    let rows = conn.query_cached(
+        "SELECT min(seq),author,kind FROM mission_log WHERE mission_id=?1 AND seq>?2
+         GROUP BY author,kind ORDER BY min(seq)",
+        &[mission.id.as_str().into(), mission.read_to.into()],
+    )?;
+    let unknown = rows
+        .iter()
+        .find(|row| labels(row.text(1), row.text(2)).is_none());
+    Ok(unknown.map(|row| format!("Vapor can't read log entry {}.", row.get_u64(0))))
+}
+
+/// A decoding problem belongs to this mission. A database error still fails the read.
+fn inspect(conn: &SqliteConn, row: &SqlRow) -> Result<(MissionRecord, Option<String>), String> {
+    let mission = match mission(row) {
+        Ok(mission) => mission,
+        Err(why) => return Ok((record(row, Status::Paused), Some(why))),
+    };
+    let problem = log_problem(conn, &mission)?;
+    Ok((mission, problem))
+}
+
+/// Leave the record and its read position intact for a version that understands them.
+fn listed_record(conn: &SqliteConn, row: &SqlRow) -> Result<MissionRecord, String> {
+    let (mut mission, problem) = inspect(conn, row)?;
+    if let Some(why) = problem {
+        mission.status_line = why;
+        if mission.status != Status::Archived {
+            mission.status = Status::Paused;
+            mission.check_at = None;
+            mission
+                .status_line
+                .push_str(" This mission is paused until Vapor can read it.");
+        }
+    }
+    Ok(mission)
+}
+
+fn entry(row: &SqlRow) -> Entry {
+    // Keep the text visible without treating an unknown entry as an instruction.
+    let (author, kind) =
+        labels(row.text(2), row.text(3)).unwrap_or((Author::Vapor, EntryKind::Note));
+    Entry {
         seq: row.get_u64(0),
         at: row.get_u64(1),
-        author: parse(row.text(2))?,
-        kind: parse(row.text(3))?,
+        author,
+        kind,
         text: row.get_string(4),
         session: row.get_opt_string(5),
         key: row.get_opt_string(6),
-    })
+    }
 }
 
 fn find(conn: &SqliteConn, id: &str) -> Result<Option<MissionRecord>, String> {
@@ -212,30 +270,27 @@ fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
 
 /// The newest entries through a given line, in the order they were written.
 fn entries(conn: &SqliteConn, id: &str, through: u64, limit: i64) -> Result<Vec<Entry>, String> {
-    conn.query_cached(
+    let rows = conn.query_cached(
         "SELECT seq,at,author,kind,text,session_id,request_id FROM mission_log
          WHERE mission_id=?1 AND seq<=?2 ORDER BY seq DESC LIMIT ?3",
         &[id.into(), through.into(), limit.into()],
-    )?
-    .iter()
-    .rev()
-    .map(entry)
-    .collect()
+    )?;
+    Ok(rows.iter().rev().map(entry).collect())
 }
 
 fn unread(conn: &SqliteConn, mission: &MissionRecord) -> Result<Vec<Entry>, String> {
     // The log keeps the notification ID for deduplication. Only the rules get the
     // question key and selected option in its place. Typed replies have no choice.
-    conn.query_cached(
+    let rows = conn.query_cached(
         "SELECT seq,at,author,kind,text,session_id,
            CASE WHEN kind='answer' THEN (
              SELECT json_array(substr(n.key,length(?5)+1),json_extract(n.resolution,'$.value'))
              FROM notifications n
              WHERE n.id=l.request_id AND n.mission=l.mission_id AND n.session IS NULL
                AND n.signal='manager' AND substr(n.key,1,length(?5))=?5
-               AND n.state='resolved' AND json_valid(n.resolution)
-               AND json_extract(n.resolution,'$.reason')='answered'
-               AND json_extract(n.resolution,'$.action')='choose'
+               AND n.state='resolved' AND CASE WHEN json_valid(n.resolution) THEN
+                 json_extract(n.resolution,'$.reason')='answered'
+                 AND json_extract(n.resolution,'$.action')='choose' END
            ) ELSE request_id END
          FROM mission_log l
          WHERE mission_id=?1 AND seq>?2 AND seq<=?3
@@ -248,10 +303,8 @@ fn unread(conn: &SqliteConn, mission: &MissionRecord) -> Result<Vec<Entry>, Stri
             UNREAD.into(),
             question_key(&mission.id, "").into(),
         ],
-    )?
-    .iter()
-    .map(entry)
-    .collect()
+    )?;
+    Ok(rows.iter().map(entry).collect())
 }
 
 /// Adds an entry and returns its number. An entry whose key is already there is left alone.
@@ -308,7 +361,14 @@ fn note(conn: &SqliteConn, id: &str, text: &str, now: Secs) -> Result<(), String
 /// Writes a message into the log of another mission, or says in the sender's own log that
 /// nobody is there to read it.
 fn send(conn: &SqliteConn, from: &str, to: &str, text: &str, now: Secs) -> Result<(), String> {
-    let open = find(conn, to)?.is_some_and(|m| m.status != Status::Archived) && to != from;
+    // An unknown status in the destination must not roll back the sender's turn.
+    let open = to != from
+        && !conn
+            .query_cached(
+                "SELECT 1 FROM missions WHERE id=?1 AND status IN ('active','paused')",
+                &[to.into()],
+            )?
+            .is_empty();
     let (id, author, kind, text) = if open {
         let from = Author::Mission(from.into());
         (to, from, EntryKind::Message, text.into())
@@ -609,7 +669,7 @@ impl VaporStore {
             )?
             .iter()
             .map(|row| {
-                let mission = mission(row)?;
+                let mission = listed_record(conn, row)?;
                 Ok(Listed {
                     log: entries(conn, &mission.id, mission.last_line, lines)?,
                     manager: row.get_string(19),
@@ -628,7 +688,7 @@ impl VaporStore {
                 &[],
             )?
             .iter()
-            .map(mission)
+            .map(|row| listed_record(conn, row))
             .collect()
         })
     }
@@ -807,33 +867,45 @@ impl VaporStore {
         })
     }
 
-    /// The missions that the manager looks after: every active one, and any other that still
-    /// has a worker to close.
+    /// Active missions and those with a worker to close. A mission that can't be
+    /// read stays on the screen with the reason and gets no work until it can be read.
     pub fn managed_missions(&self) -> Result<Vec<Managed>, String> {
-        self.managed("status='active' OR busy=1", &[])
+        self.managed(None)
     }
 
     pub fn managed_mission(&self, id: &str) -> Result<Option<Managed>, String> {
-        Ok(self.managed("id=?1", &[id.into()])?.pop())
+        Ok(self.managed(Some(id))?.pop())
     }
 
-    fn managed(&self, which: &str, params: &[SqlVal]) -> Result<Vec<Managed>, String> {
+    fn managed(&self, id: Option<&str>) -> Result<Vec<Managed>, String> {
         self.read_missions(|conn| {
-            conn.query_cached(
+            let which = if id.is_some() {
+                "id=?1"
+            } else {
+                "status='active' OR busy=1"
+            };
+            let params: Vec<_> = id.into_iter().map(SqlVal::from).collect();
+            let rows = conn.query_cached(
                 &format!("SELECT {COLUMNS} FROM missions WHERE {which} ORDER BY check_at,id"),
-                params,
-            )?
-            .iter()
-            .map(|row| {
-                let mission = mission(row)?;
+                &params,
+            )?;
+            let mut all = Vec::new();
+            for row in &rows {
+                let (mission, problem) = inspect(conn, row)?;
+                if let Some(why) = problem {
+                    if id.is_some() {
+                        return Err(why);
+                    }
+                    continue;
+                }
                 let unread = unread(conn, &mission)?;
-                Ok(Managed {
+                all.push(Managed {
                     manager: row.get_string(19),
                     mission,
                     unread,
-                })
-            })
-            .collect()
+                });
+            }
+            Ok(all)
         })
     }
 
@@ -873,6 +945,9 @@ impl VaporStore {
             let old = get(conn, &step.id)?;
             if old.revision != step.revision {
                 return Ok(false);
+            }
+            if let Some(why) = log_problem(conn, &old)? {
+                return Err(why);
             }
             if step.status == Status::Archived && old.status != Status::Archived {
                 withdraw_all(conn, host, &step.id, now)?;
