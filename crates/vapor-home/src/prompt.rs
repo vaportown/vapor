@@ -448,8 +448,11 @@ impl Prompt {
 
     /// The names and commands that fit the word at the cursor.
     fn matches(&self, home: &Home) -> Vec<Word> {
-        let mut names = names::matches(self.word(), home);
-        names.retain(|name| self.voice.hears() || *name != Word::Command(Command::Voice));
+        let typed = self.word();
+        let mut names = names::matches(typed, home);
+        // Where nobody is heard, only somebody who writes it out finds it, and it says why.
+        let voice = self.voice.hears() || self.voice.answers() && typed == "/voice";
+        names.retain(|name| voice || *name != Word::Command(Command::Voice));
         names
     }
 
@@ -1633,9 +1636,10 @@ impl Part for Prompt {
                 _ => None,
             })
             .collect();
+        let field = self.voice.kept(&self.field);
         json!({
             "from": self.from,
-            "field": self.field.save(),
+            "field": field.as_ref().unwrap_or(&self.field).save(),
             "history": self.history,
             "pick": self.pick,
             "unsent": self.unsent,
