@@ -42,6 +42,14 @@ def last_screens(folder, out):
             (out / f"last-{tape.stem}.txt").write_text(screen.text())
 
 
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
 def until(true, what, within=15):
     """Waits for a value that isn't empty, and returns it."""
     end = time.monotonic() + within
@@ -162,6 +170,8 @@ class Home:
             file = self.root / ".claude.json" if folder.name == ".claude" else folder / ".claude.json"
             projects = {os.path.realpath(self.root / f): {"hasTrustDialogAccepted": True} for f in trusts or []}
             file.write_text(json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"trial-{email}"}, "projects": projects}))
+            if self.get("title", None):
+                (folder / "settings.json").write_text('{"tui": "default"}')
         elif client == "codex":
             (folder / "auth.json").write_text("{}")
         return folder
@@ -355,6 +365,14 @@ class Home:
         if picture:
             self.picture(picture, self.app.text())
         return text
+
+    def none_killed(self):
+        """A Claude that is killed within ten seconds of its start leaves a mark, and draws another screen the next time."""
+        for file in self.root.rglob(".claude.json"):
+            me = json.loads(file.read_text())
+            killed = [pid for pid in me.get("fullscreenBootPending", {}) if not alive(pid)]
+            if killed or "fullscreenBootStrikes" in me or "fullscreenAutoDisabled" in me:
+                self.check(False, f"a client of Claude was killed right after its start ({file.parent.name}: {', '.join(killed) or 'the next one saw it'})", finding=83)
 
     def end(self):
         """Ends everything that began here."""

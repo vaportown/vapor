@@ -97,10 +97,10 @@ def nobody_has_room(home, client, model):
     home.check(not comes(lambda: len(home.calls("prompt")) > 2, 6), "it was told to go on more than once")
 
 
-def claudes(home, *names, trusts=None, **first):
+def claudes(home, *names, trusts=None, more={}, **first):
     """Several logins of Claude Code. The person added all but the first one to Vapor by hand, and trusted folders only there."""
     home.login("claude", trusts=trusts, **first)
-    folders = [home.login("claude", f"{name}@example.com", f".claude-{name}", trusts=trusts and []) for name in names]
+    folders = [home.login("claude", f"{name}@example.com", f".claude-{name}", trusts=trusts and [], **more) for name in names]
     home.begin()
     for name, folder in zip(names, folders):
         home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(folder), "--email", f"{name}@example.com")
@@ -113,11 +113,10 @@ def recorded(home):
     return {row["vapor.native_session"]["id"] for row in rows if "vapor.native_session" in row}
 
 
-@journey("limit.switch", "limit.safe", limit=200, new=True)
+@journey("limit.switch", "limit.safe", limit=200, new=True, classic=True)
 def four_panes(home):
     """Four sessions reach the week's limit of their login together, which showed 7% before. Two have helpers that are refused one after
     the other, and two a shell that runs on. Nobody touches a key, and each session goes on once, in a copy of its own conversation."""
-    home.set("reports", True)
     claudes(home, "ben", week=7, week_resets=108, out_of_credits=True)
     parts = [[f"Check part {n}", 8 + 3 * n] for n in range(1, 7)]
     ends = [["say", "It is done."]]
@@ -156,11 +155,11 @@ def four_panes(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
 
 
-@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True)
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True, classic=True)
 def copied_twice(home):
     """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing. The closed session comes back
-    with the newest copy, from the list and by the ID that the conversation began with."""
-    claudes(home, "ben", "cem", week_resets=60)
+    with the newest copy, from the list and by the ID that the conversation began with. Two logins belong to an organization with a name."""
+    claudes(home, "ben", "cem", week_resets=60, more={"organization": "Example & Sons"})
     home.plan(**{"Fix the upload": [["work", 1], ["say", "Step 1 is done."], ["work", 1], ["limit", "week", 60 * 3600]],
                  "ontinu": [["work", 4], ["say", "Step 2 is done."], ["work", 1], ["limit", "week", 90 * 3600]]})
     me = home.screen()
@@ -204,16 +203,17 @@ def copied_twice(home):
     home.check(by_id["id"] == last["id"], f"the first ID opens {by_id['id']}, and {last['id']} is the newest")
 
 
-@journey("limit.switch", limit=200, new=True)
+@journey("limit.switch", limit=200, new=True, classic=True)
 def worktree(home):
-    """One session works in a worktree, and one in a folder inside the repository. The other login has never seen this repository, so
-    Claude asks whether to trust it. The person has said yes on the first login, so nobody is asked again."""
-    work = home.root / "work"
-    for command in ("init", "commit --allow-empty --message Start", "worktree add ../upload"):
-        done = home.run("git", "-c", "user.name=Ana", "-c", "user.email=ana@example.com", *command.split(), folder=work)
-        home.check(done.returncode == 0, f"git {command}: {done.stderr}")
-    claudes(home, "ben", trusts=["work"], week_resets=60)
-    names = {"Fix the upload": "upload", "Name the page": "work/site"}
+    """One session works in a worktree, and one in a folder inside another repository. The other login has never seen them, so Claude
+    asks whether to trust each repository. The person has said yes on the first login, so nobody is asked again."""
+    for repository, commands in {"work": ["worktree add ../upload"], "site": []}.items():
+        (home.root / repository / "pages").mkdir(parents=True, exist_ok=True)
+        for command in ("init", "commit --allow-empty --message Start", *commands):
+            done = home.run("git", "-c", "user.name=Ana", "-c", "user.email=ana@example.com", *command.split(), folder=home.root / repository)
+            home.check(done.returncode == 0, f"git {command}: {done.stderr}")
+    claudes(home, "ben", trusts=["work", "site"], week_resets=60)
+    names = {"Fix the upload": "upload", "Name the page": "site/pages"}
     home.plan(**{name: [["work", 4], ["limit", "week", 60 * 3600]] for name in names})
     me = home.screen()
     for name, folder in names.items():

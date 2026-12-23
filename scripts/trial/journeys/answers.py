@@ -14,7 +14,7 @@ def answers(home):
     return [(r["client"], r["choice"]) for r in home.calls("answered")] + [(r["client"], "hook") for r in home.calls("hook") if r["allow"]]
 
 
-@journey("queue.first", "queue.answer-once", "approvals.off", limit=150)
+@journey("queue.first", "queue.answer-once", "approvals.off", limit=150, classic=True)
 def allow_once(home):
     """Each client asks for the same command, and the person allows it once on the screen."""
     for client in MODELS:
@@ -36,7 +36,7 @@ def allow_once(home):
             raise Miss(f"{client} got {got}")
 
 
-@journey("queue.next", "queue.person-answers", limit=150)
+@journey("queue.next", "queue.person-answers", limit=150, classic=True)
 def reject(home):
     """Two sessions ask. The first request is rejected with the keyboard, and the next one takes its place."""
     for client in ("claude", "codex"):
@@ -119,7 +119,7 @@ def two_screens(home):
         raise Miss("the rest of the answer started a session")
 
 
-@journey("queue.show-all", limit=120)
+@journey("queue.show-all", limit=120, classic=True)
 def long_command(home):
     """A command that doesn't fit counts only after all of it was on the screen."""
     home.login("claude")
@@ -140,7 +140,7 @@ def long_command(home):
     until(lambda: len(answers(home)) == 1, "the answer didn't arrive")
 
 
-@journey("queue.unsure", limit=90)
+@journey("queue.unsure", limit=90, classic=True)
 def cut_off(home):
     """Commands that are longer than the pane: nobody can answer them before they were on a screen, only open them."""
     home.login("claude")
@@ -159,7 +159,7 @@ def cut_off(home):
     home.front("part-80.o")
 
 
-@journey("approvals.judge", "approvals.person", limit=150)
+@journey("approvals.judge", "approvals.person", limit=150, classic=True)
 def judged(home):
     """With the settings that Vapor comes with, a judge allows the tests, and nobody asks it about a file with secrets."""
     for client in ("claude", "codex"):
