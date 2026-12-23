@@ -345,6 +345,24 @@ fn a_message_that_nobody_reads_comes_back() {
 }
 
 #[test]
+fn saving_the_same_settings_leaves_the_turn_alone() {
+    let db = store();
+    let mission = start(&db, "a");
+    let edit = Edit {
+        title: Some(format!(" {} ", mission.title)),
+        folder: Some(mission.folder.clone()),
+        brief: Some(mission.brief.clone()),
+        schedule: Some(Schedule::Off),
+        max_workers: Some(mission.max_workers),
+        models: Some(mission.models.clone()),
+    };
+    let same = db
+        .edit_mission(&mission.id, &edit, Author::Person, None, NOW + 5)
+        .unwrap();
+    assert_eq!(same, mission);
+}
+
+#[test]
 fn a_new_brief_is_in_the_log_and_is_looked_at_at_once() {
     let db = store();
     let mission = start(&db, "a");

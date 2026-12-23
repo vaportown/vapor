@@ -810,26 +810,58 @@ impl VaporStore {
         }
         self.write_missions(|conn| {
             let old = get(conn, id)?;
+            let title = edit.title.as_deref().unwrap_or(&old.title).trim();
+            let folder = edit.folder.as_deref().unwrap_or(&old.folder);
+            let max_workers = edit.max_workers.unwrap_or(old.max_workers);
+            let models = edit.models.as_ref().unwrap_or(&old.models);
             let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
-            if let Some(brief) = brief {
-                append(
-                    conn,
-                    id,
-                    &NewEntry {
-                        author: by,
-                        kind: EntryKind::Brief,
-                        text: brief.clone(),
-                        session: session.map(str::to_owned),
-                        key: None,
-                    },
-                    now,
-                )?;
-            }
             let (every, run_at) = match edit.schedule {
                 Some(Schedule::Every { secs, next }) => (Some(secs), Some(next)),
                 Some(Schedule::Off) => (None, None),
                 None => (old.every_secs, old.run_at),
             };
+
+            // A retry reads the new revision. The log tells it which decisions
+            // came after the manager started, even if someone undid an edit.
+            let mut changes = Vec::new();
+            if title != old.title {
+                changes.push("Changed the title.");
+            }
+            if folder != old.folder {
+                changes.push("Changed the folder.");
+            }
+            if (every, run_at) != (old.every_secs, old.run_at) {
+                changes.push("Changed the schedule.");
+            }
+            if max_workers != old.max_workers {
+                changes.push("Changed the worker limit.");
+            }
+            if models != &old.models {
+                changes.push("Changed the allowed models.");
+            }
+            if changes.is_empty() && brief.is_none() {
+                return Ok(old);
+            }
+            let log = |kind, text| {
+                append(
+                    conn,
+                    id,
+                    &NewEntry {
+                        author: by.clone(),
+                        kind,
+                        text,
+                        session: session.map(str::to_owned),
+                        key: None,
+                    },
+                    now,
+                )
+            };
+            if !changes.is_empty() {
+                log(EntryKind::Decision, changes.join(" "))?;
+            }
+            if let Some(brief) = brief {
+                log(EntryKind::Brief, brief.clone())?;
+            }
             let check_at = old.check_at.map(|at| {
                 let at = if brief.is_some() { now } else { at };
                 run_at.map_or(at, |run| at.min(run))
@@ -842,14 +874,14 @@ impl VaporStore {
                      updated=max(updated,?11) WHERE id=?1",
                 &[
                     id.into(),
-                    edit.title.as_deref().unwrap_or(&old.title).trim().into(),
+                    title.into(),
                     edit.brief.as_deref().unwrap_or(&old.brief).into(),
-                    edit.folder.as_deref().unwrap_or(&old.folder).into(),
+                    folder.into(),
                     or_null(every),
                     or_null(run_at),
                     or_null(check_at),
-                    u64::from(edit.max_workers.unwrap_or(old.max_workers)).into(),
-                    serde_json::to_string(edit.models.as_ref().unwrap_or(&old.models))
+                    u64::from(max_workers).into(),
+                    serde_json::to_string(models)
                         .map_err(|e| e.to_string())?
                         .into(),
                     brief.is_some().into(),

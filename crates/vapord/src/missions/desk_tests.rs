@@ -635,6 +635,83 @@ fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     assert_eq!((manager.trouble.failed, manager.turn), (0, None));
 }
 
+// [missions.turn]
+#[test]
+fn an_edit_before_the_answer_is_saved_requires_a_new_turn() {
+    use vapor_proto::missions::{Edit, ManagerAnswer, Schedule};
+
+    let other = tempfile::tempdir().unwrap();
+    let edits = [
+        Edit {
+            folder: Some(other.path().to_string_lossy().into()),
+            ..Edit::default()
+        },
+        Edit {
+            title: Some("Downloads".into()),
+            ..Edit::default()
+        },
+        Edit {
+            brief: Some("Check the docs.".into()),
+            ..Edit::default()
+        },
+        Edit {
+            max_workers: Some(1),
+            ..Edit::default()
+        },
+        Edit {
+            models: Some(vec![Family::Opus]),
+            ..Edit::default()
+        },
+        Edit {
+            schedule: Some(Schedule::Every {
+                secs: DAY,
+                next: T0 + DAY,
+            }),
+            ..Edit::default()
+        },
+    ];
+    for edit in edits.iter().map(Some).chain([None]) {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        bed.desk.look(bed.clock()).unwrap();
+        let turn = bed.mission(&id).1.turn.unwrap().id;
+        let answer = ManagerAnswer {
+            status: "Finished.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        let db = bed.db();
+        if let Some(edit) = edit {
+            let chat = format!("{id}-chat");
+            db.edit_mission(&id, edit, Author::Chat, Some(&chat), bed.now())
+                .unwrap();
+        } else {
+            // Pause and resume between two looks, leaving the same status as before.
+            for act in [MissionAct::Pause, MissionAct::Resume] {
+                db.set_mission(&bed.desk.state.host_id().0, &id, act, bed.now())
+                    .unwrap();
+            }
+        }
+        let news = News::Thought {
+            mission: id.clone(),
+            turn,
+            outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+        };
+        bed.desk.hear(news, bed.clock());
+        let (mission, manager) = bed.mission(&id);
+        assert!(!mission.done && manager.turn.is_none(), "{edit:?}");
+        assert_eq!(mission.read_to, 0);
+        *lock(&bed.stand.now) += 30;
+        bed.desk.look(bed.clock()).unwrap();
+        assert!(
+            bed.mission(&id).1.turn.is_some_and(|t| t.id > turn),
+            "{edit:?}"
+        );
+    }
+}
+
 #[test]
 fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     let mut bed = Bed::new();

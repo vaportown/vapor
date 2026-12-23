@@ -791,9 +791,9 @@ impl<'a> View<'a> {
         work.step.manager.turn = None;
         if work.active() {
             match outcome {
+                _ if work.void(turn) => work.retry_turn(),
                 Outcome::Limit => {}
                 Outcome::Failed(why) => work.trouble(turn, why),
-                Outcome::Answer(..) if work.void(turn) => work.step.manager.voided += 1,
                 Outcome::Answer(answer, next) => {
                     if let Err(why) = work.apply(turn, &answer, next) {
                         work = Work::new(self);
@@ -1016,15 +1016,13 @@ impl<'a> Work<'a> {
         if m.look_at.is_none_or(|at| at > now + FURTHEST) {
             m.look_at = Some(now);
         }
-        // The daemon stopped in the middle of the turn. The turn has changed nothing.
-        if m.turn.as_ref().is_some_and(|t| seen.turn != Some(t.id)) {
-            m.turn = None;
-        }
-        // Its answer won't count, so it may as well stop.
-        let turn = self.step.manager.turn.as_ref();
-        if turn.is_some_and(|t| self.void(t)) {
-            self.step.manager.turn = None;
-            self.step.manager.voided += 1;
+        if let Some(turn) = self.view.manager.turn.as_ref() {
+            if self.void(turn) {
+                self.retry_turn();
+            } else if seen.turn != Some(turn.id) {
+                // The daemon stopped in the middle of the turn. It changed nothing.
+                self.step.manager.turn = None;
+            }
         }
         if mission.status != Status::Archived {
             self.back();
@@ -1625,6 +1623,15 @@ impl<'a> Work<'a> {
                 || (self.wakes(e)
                     && (patient || !matches!(e.author, Author::Worker | Author::Vapor)))
         })
+    }
+
+    fn retry_turn(&mut self) {
+        let manager = &mut self.step.manager;
+        manager.turn = None;
+        manager.voided += 1;
+        // The reason for the first turn may be gone, and a decision by the
+        // chat doesn't by itself wake the manager.
+        manager.look_at = Some(self.view.now);
     }
 
     /// Starts a turn of the manager if something asks for one and nothing holds it back.

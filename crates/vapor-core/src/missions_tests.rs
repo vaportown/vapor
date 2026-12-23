@@ -382,6 +382,28 @@ fn an_answer_is_dropped_when_the_log_changed_meanwhile() {
 }
 
 #[test]
+fn a_change_gets_a_new_turn_even_if_the_worker_has_gone_back_to_work() {
+    for answer_arrives_first in [false, true] {
+        let mut bed = Bed::checked();
+        bed.hire();
+        bed.finishes(W1, "t1", "Done.");
+        bed.wait(REST);
+        let turn = bed.turn().id;
+        // Neither the result of a busy worker nor a chat decision wakes the manager.
+        bed.does(W1, Doing::Working);
+        bed.write(Author::Chat, EntryKind::Decision, "Changed the folder.");
+        if answer_arrives_first {
+            bed.answer(T0 + DAY, true, Vec::new());
+        } else {
+            bed.look();
+        }
+        assert!(!bed.mission.done && bed.manager.turn.is_none());
+        bed.wait(30);
+        assert!(bed.turn().id > turn);
+    }
+}
+
+#[test]
 fn a_turn_never_marks_a_gap_in_the_log_as_read() {
     let mut bed = Bed::new();
     bed.write(Author::Worker, EntryKind::Note, "Still working.");
