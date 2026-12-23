@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 
 use vapor_core::PoolLedger;
 use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_local_slot_switch, slot_on_hold};
@@ -27,6 +27,7 @@ use vapor_providers::agy_login::{
 use vapor_providers::browser::{BrowserTransport, HttpBrowserClient};
 use vapor_providers::claude_reset::{resolve_browser_token, resolve_browser_url};
 use vapor_providers::onboarding::{Addition, prepare_add};
+use vapor_store::locks::Mutex as StdMutex;
 use vapor_store::notifications::{Step, Write, fresh_id};
 
 use crate::agy_login::SignInStamp;
@@ -57,7 +58,7 @@ struct Unmatched {
     observed_at: u64,
 }
 
-fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &StdMutex<T>) -> vapor_store::locks::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 

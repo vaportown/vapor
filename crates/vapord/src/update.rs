@@ -17,10 +17,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{Notify, watch};
+use vapor_store::locks::Mutex;
 use vapor_update::version::Version;
 
 use crate::state::DaemonState;

@@ -11,8 +11,8 @@
 //! holds the pair in memory until it restarts or drops the pair for room.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex as StdMutex;
 use vapor_proto::session_approval::ReportRole;
+use vapor_store::locks::Mutex as StdMutex;
 
 /// Who wrote a request, as its token says. The page guard adds it to every request
 /// that changes state; routes take the writer from here, never from the body.
@@ -125,7 +125,7 @@ fn random_hex(len: usize) -> std::io::Result<String> {
 }
 
 impl TokenNotes {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Tokens> {
+    fn lock(&self) -> vapor_store::locks::MutexGuard<'_, Tokens> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 

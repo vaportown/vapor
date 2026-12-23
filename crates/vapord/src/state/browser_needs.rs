@@ -11,9 +11,10 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeSet, net::Ipv4Addr, sync::RwLock, time::Duration};
+use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 use vapor_os::paths::Platform;
 use vapor_proto::{AttentionKind, HostId, PoolEvent, TaskAttention, TaskRecord, TaskState};
+use vapor_store::locks::RwLock;
 
 #[cfg(test)]
 mod tests;

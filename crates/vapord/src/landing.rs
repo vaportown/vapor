@@ -26,7 +26,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
@@ -52,6 +52,7 @@ use vapor_store::landings::{
     INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingLeave,
     LandingNotice, LandingRecipient, LandingRow, LandingSave, LandingWaitMessage, NewLanding,
 };
+use vapor_store::locks::Mutex as StdMutex;
 
 use crate::DaemonState;
 use crate::child::{Keep, ProcessOutput, Stopped, collect_output};
@@ -1222,7 +1223,7 @@ impl LandingNotes {
             .unwrap_or_else(|| Arc::new(GhForge))
     }
 
-    fn busy(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn busy(&self) -> vapor_store::locks::MutexGuard<'_, HashSet<String>> {
         self.busy.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1250,7 +1251,7 @@ impl LandingNotes {
         }
     }
 
-    fn waiters(&self) -> std::sync::MutexGuard<'_, HashMap<String, LandingWaiters>> {
+    fn waiters(&self) -> vapor_store::locks::MutexGuard<'_, HashMap<String, LandingWaiters>> {
         self.waiters.lock().unwrap_or_else(|e| e.into_inner())
     }
 
