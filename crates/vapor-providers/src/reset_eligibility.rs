@@ -41,10 +41,6 @@ impl ResetEligibility {
         self.observed_at
     }
 
-    pub fn weekly_until(self) -> u64 {
-        self.weekly
-    }
-
     pub fn included_until(self) -> u64 {
         self.weekly.max(self.five_hour)
     }
@@ -78,12 +74,11 @@ mod tests {
         };
         let proof = |usage: &UsageSnapshot, now| ResetEligibility::from_native(usage, now);
         assert_eq!(proof(&usage, 100).included_until(), 106);
-        assert_eq!(proof(&usage, 100).weekly_until(), 0);
         assert_eq!(proof(&usage, 100).both_base_windows_until(), 0);
         assert_eq!(proof(&usage, 106).included_until(), 0);
         assert_eq!(proof(&usage, 99).included_until(), 0);
         usage.weekly = window(10_000, Some(200));
-        assert_eq!(proof(&usage, 100).weekly_until(), 130);
+        assert_eq!(proof(&usage, 100).included_until(), 130);
         assert_eq!(proof(&usage, 100).both_base_windows_until(), 106);
         assert_eq!(proof(&usage, 130).included_until(), 0);
         usage.weekly = window(10_000, None);

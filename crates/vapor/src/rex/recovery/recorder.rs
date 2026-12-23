@@ -297,7 +297,6 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
         (id, file)
     } else {
         let source = NativeSource {
-            harness: client.account.0.clone(),
             pid: client.child,
             profile: root.clone(),
             bin: String::new(),
