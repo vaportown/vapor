@@ -6328,6 +6328,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if !followup.judging() {
                     followup_cancel.cancel();
                 }
+                tracker.text_waits(followup.text_waits(now));
                 match action {
                     FollowupAction::Nothing => {}
                     _ if !active.allows(&mut pending_output, |s| {

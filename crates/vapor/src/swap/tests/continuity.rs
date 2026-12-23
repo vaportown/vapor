@@ -936,6 +936,10 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     ] {
         tick(&mut pty, at);
         assert_eq!(written.text(), "\r".repeat(count), "at {at}");
+        // After a minute in the editor the session asks for the person, and Vapor goes on.
+        let asks = pty.blocked_handoff.as_ref().map(|it| it.message.as_str());
+        let waits = crate::autopilot::TEXT_WAITS;
+        assert_eq!(asks, (at >= 121).then_some(waits), "at {at}");
     }
     router.forward(b"x");
     assert!(tick(&mut pty, 225) == keeper::Update::Notice);
