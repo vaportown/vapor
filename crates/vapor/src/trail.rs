@@ -10,7 +10,7 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
     if args.first().is_some_and(|s| s == "advise") {
         let usage =
             "vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model <exact-id>]";
-        if args.get(1).is_some_and(|s| s == "--help" || s == "-h") {
+        if crate::command::asks_for_help(&args) {
             println!("{usage}");
             return Ok(0);
         }
@@ -55,7 +55,9 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
         return Ok(0);
     }
     let mut args = args;
-    if let Some((slot, flag, id)) = approvals_session(&args) {
+    if !crate::command::asks_for_help(&args)
+        && let Some((slot, flag, id)) = approvals_session(&args)
+    {
         // vapord is asked only about an id it could have named, and for at most 2 s: a
         // busy or missing vapord leaves the prefix rule below, and Trail still runs.
         let record = if names_a_wrapper(&id) {
