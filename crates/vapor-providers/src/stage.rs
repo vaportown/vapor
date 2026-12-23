@@ -59,9 +59,9 @@ pub struct SwitchCheckpoint {
     end: Option<[u8; 32]>,
 }
 
-/// How much of the end of a conversation is sealed. An edit before it moves these bytes,
-/// unless it keeps the length, and the next client reads the edited conversation anyway. The
-/// terminal waits for the digest, and that of 100 MB can take over half a second.
+/// How much of the end of a conversation is sealed. An edit before it moves these bytes, and
+/// one that keeps the length changes the file's times. The terminal waits for the digest, and
+/// that of 100 MB can take over half a second.
 const SEALED_END: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,10 +146,13 @@ impl SwitchCheckpoint {
             && self.end.is_some()
             && current.digest_end(before.byte_len) == self.end
         {
-            return if current.watermark.byte_len == before.byte_len {
+            return if current.watermark.byte_len > before.byte_len {
+                TranscriptChange::Appended
+            } else if before.byte_len <= SEALED_END {
                 TranscriptChange::Unchanged
             } else {
-                TranscriptChange::Appended
+                // Something was written, and no seal shows what stands before the end.
+                TranscriptChange::Rewritten
             };
         }
         TranscriptChange::Rewritten
@@ -1549,6 +1552,11 @@ mod tests {
             (rows[1..].concat() + &added, TranscriptChange::Rewritten),
             (
                 whole.replace(&row(5_999), &row(8_000)) + &added,
+                TranscriptChange::Rewritten,
+            ),
+            // The next client could get the words from before this edit.
+            (
+                whole.replace(&row(0), &row(8_000)),
                 TranscriptChange::Rewritten,
             ),
         ] {
