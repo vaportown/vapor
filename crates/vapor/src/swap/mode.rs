@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A session stays in the permission mode that the person gave it, on every login and in
-//! every client. One that only plans or reads never comes back as one that writes.
+//! every client. One that only plans or reads never comes back as one that writes. The folders
+//! that the person added go along.
 //!
 //! A client that goes on with a conversation brings its mode back by itself, so Vapor names
 //! its own automatic mode only for a new conversation.
@@ -10,7 +11,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use vapor_proto::{AccountRecord, ProviderKind};
-use vapor_providers::mode::{self, Mode};
+use vapor_providers::claude_running::Running;
+use vapor_providers::mode::{self, ADD_FOLDER, Mode};
 use vapor_providers::{claude, folder_trust};
 
 /// The mode of a session, and what its running client was given.
@@ -33,6 +35,10 @@ pub(crate) struct Held {
     seen: bool,
     /// The session is in Vapor's automatic mode until the person picks another.
     automatic: bool,
+    /// Folders beside its own that the person let the session work in, by their real paths.
+    folders: Vec<String>,
+    /// Those that the running client was started with, until its record says which are open.
+    passed: Vec<String>,
 }
 
 /// How the next client starts.
@@ -65,6 +71,101 @@ impl Held {
                 self.is(mode);
             }
         }
+    }
+
+    /// The record says this about the folders beside the session's own, in the rows that stood
+    /// there at the first look and in later ones. One of the `typed` has the person's yes once
+    /// the client has it open.
+    pub(super) fn folders_said(&mut self, old: &Running, new: &Running, typed: &[String]) {
+        if let Some(open) = &new.open {
+            // They said no when this client asked.
+            let passed = std::mem::take(&mut self.passed);
+            self.folders
+                .retain(|folder| open.contains(folder) || !passed.contains(folder));
+        }
+        for said in [old, new] {
+            self.folders.retain(|folder| !said.closed.contains(folder));
+            let open = said.open.iter().flatten();
+            let open = open.filter(|folder| typed.contains(folder));
+            for folder in said.folders.iter().chain(open) {
+                if !self.folders.contains(folder) {
+                    self.folders.push(folder.clone());
+                }
+            }
+        }
+    }
+
+    /// A client starts with these folders. Answers with those that have the person's yes.
+    pub(super) fn passes(&mut self, folders: Vec<String>) -> Vec<String> {
+        let mut agreed = folders.clone();
+        agreed.retain(|folder| self.folders.contains(folder));
+        self.passed = folders;
+        agreed
+    }
+
+    /// Leaves out each folder of `--add-dir` that Claude Code would ask about without an answer.
+    /// It asks about one that its login doesn't trust, at every start and also after a yes in
+    /// the same conversation. Vapor `answers` for the folders that the person said yes to in this
+    /// session. Nobody sees another question after a move, and the session would stay at its
+    /// limit. Says whether a folder is missing.
+    pub(super) fn only_agreed(
+        &self,
+        account: &AccountRecord,
+        cwd: &str,
+        answers: bool,
+        args: &mut Vec<String>,
+    ) -> bool {
+        let login = [claude::login_folder(account)];
+        let home = vapor_os::paths::local_client_home();
+        let own = real(cwd, "");
+        let trusts = |folder: &str| {
+            // A yes covers everything below the folder that it was given for.
+            let above = Path::new(folder).ancestors().filter_map(Path::to_str);
+            let above: Vec<_> = above.map(str::to_owned).collect();
+            let home = home.as_deref();
+            own.as_ref()
+                .is_some_and(|own| Path::new(folder).starts_with(own))
+                || folder_trust::trusted(ProviderKind::Claude, &login, home, &[], &above)
+                    .is_some_and(|trusted| !trusted.is_empty())
+        };
+        let end = args.iter().position(|arg| arg == "--");
+        let prompt = args.split_off(end.unwrap_or(args.len()));
+        let agreed = |folder: &String| answers && self.folders.contains(folder);
+        let stays = |folder: &str| {
+            real(cwd, folder).is_some_and(|folder| agreed(&folder) || trusts(&folder))
+        };
+        let gone = named(args).filter(|(_, folder)| !stays(folder));
+        let gone: Vec<usize> = gone.map(|(at, _)| at).collect();
+        for at in gone.iter().rev() {
+            args.remove(*at);
+        }
+        // Without a folder the option ends the client.
+        let empty = |args: &[String], at: usize| {
+            args[at] == "--add-dir" && args.get(at + 1).is_none_or(|next| next.starts_with('-'))
+        };
+        while let Some(at) = (0..args.len()).find(|at| empty(args, *at)) {
+            args.remove(at);
+        }
+        args.extend(prompt);
+        !gone.is_empty()
+    }
+
+    /// Lets the next client work in the folders that the person added in an earlier one, beside
+    /// those that its options name already. Codex brings the ones of a conversation back by
+    /// itself, and doesn't fork one with this option. It ends at once with it unless its sandbox
+    /// lets it write.
+    pub(super) fn open_folders(&self, kind: ProviderKind, cwd: &str, args: &mut Vec<String>) {
+        let writes = Mode::of(kind, args).is_some_and(|mode| !mode.only_reads());
+        if kind == ProviderKind::Codex && (opens(kind, args) || !writes) {
+            return;
+        }
+        let named = folders(cwd, args);
+        let new = self.folders.iter().filter(|folder| {
+            let path = Path::new(folder);
+            path.is_absolute() && path.is_dir() && !named.contains(folder)
+        });
+        let new: Vec<_> = new.map(|folder| format!("{ADD_FOLDER}{folder}")).collect();
+        args.splice(0..0, new);
     }
 
     /// The client's screen says this.
@@ -169,50 +270,32 @@ impl Held {
 }
 
 /// The pane says this when a folder that the person named stays closed.
-pub(super) const LEFT_OUT: &str = "This login doesn't trust a folder from --add-dir, so it isn't \
+pub(super) const LEFT_OUT: &str = "This login doesn't trust a folder that you added, so it isn't \
      open. Add it again with /add-dir.";
 
-/// Leaves out each folder of `--add-dir` that this login of Claude Code doesn't trust. The client
-/// asks about it at every start, also after a yes in the same conversation. Nobody sees that
-/// question after a move, and the session would stay at its limit. Says whether one is missing.
-pub(super) fn only_trusted(account: &AccountRecord, cwd: &str, args: &mut Vec<String>) -> bool {
-    let login = [claude::login_folder(account)];
-    let home = vapor_os::paths::local_client_home();
-    let own = Path::new(cwd).canonicalize().ok();
-    let trusts = |folder: &str| {
-        let Ok(folder) = Path::new(cwd).join(folder).canonicalize() else {
-            return false;
-        };
-        // A yes covers everything below the folder that it was given for.
-        let above = folder.ancestors().filter_map(Path::to_str);
-        let above: Vec<_> = above.map(str::to_owned).collect();
-        let home = home.as_deref();
-        own.as_ref().is_some_and(|own| folder.starts_with(own))
-            || folder_trust::trusted(ProviderKind::Claude, &login, home, &[], &above)
-                .is_some_and(|trusted| !trusted.is_empty())
-    };
-    let end = args.iter().position(|arg| arg == "--");
-    let prompt = args.split_off(end.unwrap_or(args.len()));
-    let named = args.len();
+/// The real path of a folder that somebody named inside `cwd`.
+fn real(cwd: &str, folder: &str) -> Option<String> {
+    let real = Path::new(cwd).join(folder).canonicalize().ok()?;
+    real.into_os_string().into_string().ok()
+}
+
+/// Each folder that `--add-dir` names, and which argument names it.
+fn named(args: &[String]) -> impl Iterator<Item = (usize, &str)> {
     let mut lists = false;
-    args.retain(|arg| {
+    let own = args.iter().take_while(|arg| *arg != "--").enumerate();
+    own.filter_map(move |(at, arg)| {
         if arg.starts_with('-') {
             lists = arg == "--add-dir";
-            let folder = arg.strip_prefix("--add-dir=");
-            return folder.is_none_or(trusts);
+            return Some((at, arg.strip_prefix(ADD_FOLDER)?));
         }
-        !lists || trusts(arg)
-    });
-    let missing = args.len() < named;
-    // Without a folder the option ends the client.
-    let empty = |args: &[String], at: usize| {
-        args[at] == "--add-dir" && args.get(at + 1).is_none_or(|next| next.starts_with('-'))
-    };
-    while let Some(at) = (0..args.len()).find(|at| empty(args, *at)) {
-        args.remove(at);
-    }
-    args.extend(prompt);
-    missing
+        lists.then_some((at, arg))
+    })
+}
+
+/// The real paths of the folders that `--add-dir` names.
+pub(super) fn folders(cwd: &str, args: &[String]) -> Vec<String> {
+    let folders = named(args).filter_map(|(_, folder)| real(cwd, folder));
+    folders.collect()
 }
 
 /// Whether the client opens a conversation that it had before, to go on with it or to fork it.
