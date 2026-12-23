@@ -17755,19 +17755,6 @@ while read -r -n 1; do :; done
         assert_the_session_goes_on_when_its_own_login_returns(ProviderKind::Claude);
     }
 
-    // Temporary for the lane check. The regular suite runs the first pass.
-    #[test]
-    fn repeat_the_limit_tests_twenty_times_in_all() {
-        for _ in 1..20 {
-            own_login_keeps_the_original_until_the_same_conversation_is_ready();
-            own_login_retries_a_lost_lookup_then_waits_for_new_meter_readings();
-            a_waiting_session_uses_the_running_models_week_and_the_shared_meters();
-            a_lost_renewal_reply_cannot_spend_the_mission_reserve();
-            a_waiting_codex_session_goes_on_when_its_own_login_has_room_again();
-            a_waiting_claude_session_goes_on_when_its_own_login_has_room_again();
-        }
-    }
-
     #[test]
     fn a_restart_names_only_the_conversation_on_screen() {
         let words = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
