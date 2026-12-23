@@ -1453,9 +1453,7 @@ pub(crate) fn rests(conn: &SqliteConn, session: &str) -> Result<bool, String> {
         return Ok(false);
     };
     let manager: serde_json::Value = serde_json::from_str(manager_text(row, 0)).unwrap_or_default();
-    let works = |worker: &serde_json::Value| {
-        worker["session"] == session && worker["stage"].get("ended").is_none()
-    };
+    let works = |worker: &serde_json::Value| worker["session"] == session;
     let workers = manager["workers"].as_array();
     Ok(workers.is_some_and(|all| all.iter().any(works))
         && (row.get_i64(1) != 0 || manager["limit"]["full"].is_object()))

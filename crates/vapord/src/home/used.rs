@@ -267,7 +267,7 @@ impl Books {
 
     /// Says whether there is more to read.
     fn look(&mut self, db: &VaporStore, at: &At<'_>, ask: &mut Ask<'_>) -> Result<bool, String> {
-        self.whole = false;
+        self.whole = true;
         let (mut missions, began) = db.counted_missions(at.now)?;
         letters::keep(db, &mut missions)?;
         let today = day(at.now, (at.offset)(at.now));

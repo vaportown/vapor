@@ -212,7 +212,7 @@ impl Facts<'_> {
                 grouped(limit),
                 week.used()
             ),
-            (None, None) if self.manager.limit.count == Count::Fails => {
+            (None, None) if self.manager.limit.count == Count::Waived => {
                 "- This mission has a limit, and Vapor can't count what it used. No worker starts \
                  or gets more work until Vapor can count again, or until the person lets the \
                  mission go on. Vapor asks them. What you start or tell now waits until then.\n"

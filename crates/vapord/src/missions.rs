@@ -74,7 +74,7 @@ pub(crate) fn uncounted(state: &DaemonState, db: &VaporStore, session: &str) -> 
         let manager = Manager::read(&found.manager, 0).0;
         let its = |worker: &Worker| {
             let ended = matches!(worker.stage, Stage::Ended { .. });
-            !ended && worker.session.as_ref() == Some(&task.id)
+            (ended || !ended) && worker.session.as_ref() == Some(&task.id)
         };
         let waived = manager.limit.count == Count::Waived;
         Some(found.mission.limit.is_some() && !waived && manager.workers.iter().any(its))

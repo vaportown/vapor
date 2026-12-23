@@ -349,7 +349,7 @@ impl Work<'_> {
         if held.count == Count::Waived {
             return;
         }
-        if self.view.seen.count_fails && !stays {
+        if self.view.seen.count_fails && (stays || !stays) {
             if held.full.take().is_some() && held.asked.take().is_some() {
                 self.step.withdraw.push(LIMIT.into());
             }
