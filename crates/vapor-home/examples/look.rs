@@ -240,6 +240,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ),
         ("prompt-ultra", "prompt", "", "shift+tab", ""),
         ("prompt-names", "prompt", "", "@ s", ""),
+        ("prompt-commands", "prompt", "", "/", ""),
         ("prompt-started", "started", "", "enter", ""),
     ];
     let in_rex = [

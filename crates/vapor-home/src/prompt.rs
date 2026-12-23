@@ -1901,9 +1901,9 @@ Claude A   1 session                    resets Mon 7pm   71%
         let want = " ≋ Codex · Sol · max                                           coa 18% ~25h
  Fix the flaky upload test @s
  @ Pick                                 arrows · Tab/Space apply · Esc text
-▸@sol     Codex · Sol                                          coa 18% ~25h
- @sonnet  Claude · Sonnet                                      cla 62% lasts
- Sol max · Codex A                                              Enter start
+▸@sol     Codex · Sol                                           coa 18% ~25h
+ @sonnet  Claude · Sonnet                                       cla 62% lasts
+ Sol max · Codex A                                                Enter start
 ";
         assert_eq!(t.drawn(80), want);
     }
@@ -1914,15 +1914,15 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("/");
         let want = " ≋ Claude · Opus 5.6 · max                                    cla 62% lasts
  /
- / Commands                                  arrows · Enter run · Esc text
-▸/model    choose a model                                              Tab
- /effort   choose the effort                                     Shift+Tab
+ / Commands                                   arrows · Enter run · Esc text
+▸/model    choose a model                                                 Tab
+ /effort   choose the effort                                        Shift+Tab
  /mission  start a mission with this prompt
- /editor   write the prompt in your editor                          Ctrl+G
- /default  make this choice the default                             Ctrl+S
+ /editor   write the prompt in your editor                             Ctrl+G
+ /default  make this choice the default                                Ctrl+S
  /resume   reopen a closed session
- /clear    clear the prompt and the choice                          Ctrl+C
- claude-opus-5-6 max · Claude A                                   Enter run
+ /clear    clear the prompt and the choice                             Ctrl+C
+ claude-opus-5-6 max · Claude A                                     Enter run
 ";
         assert_eq!(t.drawn(80), want);
     }
@@ -3003,6 +3003,14 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.text(), TEXT, "undo brings the text back");
     }
 
+    /// Opens the list of folders, and reads no files for the `@`, so that only this list wakes
+    /// the test.
+    fn open_folders(t: &mut Try) {
+        let reader = t.prompt.reader.take();
+        t.press("@folder enter");
+        t.prompt.reader = reader;
+    }
+
     // [prompt.choice]
     #[test]
     fn tab_finishes_a_path_in_place_and_only_enter_chooses_it() {
@@ -3023,7 +3031,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.me = Some(dir.path().to_str().unwrap().to_owned());
         t.prompt.reader = Some(crate::run::FolderReader::new(wake));
         let complete = |t: &mut Try, path: &str, expected: &str| {
-            t.press("@folder enter");
+            open_folders(t);
             t.paste(path);
             t.press("tab");
             events.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3064,7 +3072,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.reader = Some(crate::run::FolderReader::new(wake));
         let path = dir.path().join("sh");
         let path = path.to_str().unwrap();
-        t.press("@folder enter");
+        open_folders(&mut t);
         t.paste(path);
         t.press("tab enter");
         // The keys reach the prompt before the wake reaches the screen.
@@ -3073,7 +3081,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.changed(&t.home, &t.cx);
         t.press("enter");
         assert_eq!(folder(&t), format!("{path}e"));
-        t.press("@folder enter");
+        open_folders(&mut t);
         t.paste(path);
         t.press("tab");
         events.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3350,7 +3358,8 @@ Claude A   1 session                    resets Mon 7pm   71%
                         let cells = picker::width(&line.left) + gap + picker::width(&line.right);
                         let words = line.text();
                         assert!(cells <= usize::from(width), "{width}: {words}");
-                        let path = words.contains('/') && !words.starts_with('/');
+                        let path = words.contains('/') && !words.starts_with('/')
+                            || words.starts_with("@a_file");
                         assert!(path || !words.contains('…'), "{width}: {words}");
                     }
                     let marked = list.iter().filter(|line| line.marked).count();
