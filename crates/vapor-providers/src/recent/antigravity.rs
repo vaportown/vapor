@@ -3,7 +3,7 @@
 
 //! Antigravity writes a row for each step, and the results of a step's calls right after it.
 
-use super::{Shelf, came_back, edited, printed, unsuccessful, whole};
+use super::{Shelf, came_back, edited, printed, stopped, unsuccessful, whole};
 use crate::completed_turn::agy_step_text;
 use serde_json::Value;
 use vapor_proto::home::{LineKind, Moment, MomentKind};
@@ -90,9 +90,15 @@ fn replaced(edit: &Value) -> Vec<(LineKind, &str)> {
 fn result(moment: &mut Moment, row: &Value, text: &str) {
     let text = unframed(text);
     if matches!(moment.kind, MomentKind::Ran | MomentKind::Edited) {
+        if matches!(row["status"].as_str(), Some("CANCELED" | "CANCELLED")) {
+            return stopped(moment);
+        }
         let message = text.trim_start();
         let message = message.strip_prefix("Error: ").unwrap_or(message);
-        let refused = matches!(row["status"].as_str(), Some("CANCELED" | "CANCELLED"))
+        let message = message
+            .strip_prefix("Encountered error in step execution: ")
+            .unwrap_or(message);
+        let refused = message.starts_with("permission check failed")
             || message.starts_with("User denied permission")
             || message.starts_with("user denied permission")
             || message.starts_with("The user declined this action");

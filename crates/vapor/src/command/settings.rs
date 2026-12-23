@@ -127,6 +127,7 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     if let Action::Switch(setting, on) = action {
         let change = HomeRequest::Set {
             to: [(setting, on)].into(),
+            quality: None,
             confirm: false,
         };
         let body = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
