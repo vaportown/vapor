@@ -351,7 +351,7 @@ impl Bed {
     fn clock(&self) -> Clock {
         Clock {
             now: self.now(),
-            awake: Duration::from_secs(self.now().saturating_sub(T0)),
+            awake: Duration::from_secs(self.now()),
         }
     }
 
