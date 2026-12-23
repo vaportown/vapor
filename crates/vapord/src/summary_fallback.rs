@@ -75,6 +75,7 @@ impl Job<'_> {
                 }
                 Fallback::Codex => ModelFamily::Terra,
                 Fallback::Agy => ModelFamily::Hydrogen,
+                Fallback::Helium => ModelFamily::Helium,
             };
             if !self.grant.vendors.contains(&family.provider()) {
                 return Err("withdrawn");
@@ -466,7 +467,7 @@ fn gemini_buckets<'a>(
     if usage.groups.len() != 2
         || other.models.iter().any(|model| {
             let name = model.to_ascii_lowercase();
-            name.contains("gemini") || name.contains("hydrogen")
+            name.contains("gemini") || name.contains("hydrogen") || name.contains("helium")
         })
     {
         return None;
