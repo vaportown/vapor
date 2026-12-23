@@ -4653,6 +4653,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     continue;
                 }
+                // Claude Code can draw a refusal before it saves the request. The file ends with an
+                // older answer then, and a move from there would have to start again.
+                if active.provider == ProviderKind::Claude
+                    && transcript_failure_id.is_none()
+                    && was_answered
+                    && misses < 4
+                {
+                    writer_recheck = look_again();
+                    continue;
+                }
                 if codex_limit
                     && transcript_failure_id.is_none()
                     && let Some(observed) = &mut limit.codex_limit
