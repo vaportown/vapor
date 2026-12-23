@@ -93,12 +93,6 @@ const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[("models", "all"), ("status", "
 
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
-        name: "tui",
-        description: "Launch the interactive TUI",
-        subcommands: &[],
-        flags: &["--no-graphics", "--graphics", "-h", "--help"],
-    },
-    CommandSpec {
         name: "claude",
         description: "Start a Claude Code session",
         subcommands: &[],
@@ -603,7 +597,6 @@ mod tests {
     use super::*;
 
     const MAJOR_SUBCOMMANDS: &[&str] = &[
-        "tui",
         "claude",
         "codex",
         "agy",
