@@ -63,7 +63,7 @@ pub struct Usage {
     spread: Option<Client>,
     /// The list has the whole screen, because a small one has no room for more.
     whole: bool,
-    /// Somebody opened the whole list before the login in it, so Esc goes back to the list.
+    /// It had that before the login in it was opened, so Esc goes back to the whole list.
     listed: bool,
     /// The highlighted pill of that row. Without one it is the first.
     on: Option<Act>,
@@ -787,7 +787,7 @@ impl Usage {
             self.at = Row::Login(group[0].id.clone());
         }
         self.show(None);
-        (self.whole, self.listed) = (true, true);
+        self.whole = true;
         self.find(home, cx);
     }
 
@@ -795,6 +795,9 @@ impl Usage {
     fn unfold(&mut self, home: &Home, cx: &Cx) {
         if self.on_more(home, cx) {
             return self.show_all(home, cx);
+        }
+        if self.spread.is_none() {
+            self.listed = self.whole;
         }
         self.whole |= self.is_short(home, cx);
         if let [first, _, ..] = self.marked(home) {

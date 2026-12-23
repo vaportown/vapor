@@ -207,6 +207,15 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
     // The highlighted one stays when the list closes.
     press(&mut part, &home, &low, &[Code::Esc]);
     assert_eq!(shown(&part, 4), "alex, >kim, ana, ↓ 6 more");
+    // One that was opened from there goes back there, and the next one, in the whole list by
+    // then, to that.
+    press(&mut part, &home, &low, &[Code::Up, Code::Enter, Code::Esc]);
+    assert_eq!(shown(&part, 4), ">alex, ana, mia, ↓ 6 more");
+    let next = [Code::Enter, Code::Down, Code::Enter, Code::Esc];
+    press(&mut part, &home, &low, &next);
+    assert_eq!((shown(&part, 4).as_str(), part.open()), (all, true));
+    press(&mut part, &home, &low, &[Code::Esc]);
+    assert_eq!(shown(&part, 4), "alex, >kim, ana, ↓ 6 more");
     assert_eq!(shown(&part, 1), ">kim");
     press(&mut part, &home, &low, &[Code::Up]);
     assert_eq!(shown(&part, 4), ">alex, ana, mia, ↓ 6 more");
