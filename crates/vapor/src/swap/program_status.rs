@@ -27,12 +27,26 @@ struct ReportedRecord {
     modal_dialog: bool,
 }
 
+impl ReportedRecord {
+    /// Whether the client itself waits for the person, not its background work.
+    fn asks(&self) -> bool {
+        own(self.id.as_deref()) && self.status.activity == SessionActivity::NeedsYou
+    }
+}
+
+/// Codex names the questions of its start, such as `startup/trust`.
+fn own(id: Option<&str>) -> bool {
+    id.is_none_or(|id| id.starts_with("startup/"))
+}
+
 /// OSC 7501 records belong to this PTY. Keep them in update order for bounded eviction.
 #[derive(Default)]
 pub(super) struct ReportedStatuses {
     records: VecDeque<ReportedRecord>,
     /// How often the client's own state changed. Its background work has records of its own.
     pub(super) changes: u64,
+    /// How often the client itself said that it waits for the person.
+    asked: u64,
 }
 
 impl ReportedStatuses {
@@ -45,6 +59,9 @@ impl ReportedStatuses {
         let before = known.map(|index| self.records[index].status.activity);
         if report.id.is_none() && before != Some(status.activity) {
             self.changes += 1;
+        }
+        if own(report.id.as_deref()) && status.activity == SessionActivity::NeedsYou {
+            self.asked += 1;
         }
         if let Some(index) = known {
             self.records.remove(index);
@@ -104,6 +121,22 @@ impl ReportedStatuses {
         self.records
             .iter()
             .all(|record| record.status.activity != SessionActivity::NeedsYou)
+    }
+
+    /// While the client itself waits for the person: how often it has said so.
+    pub(super) fn asked(&self) -> Option<u64> {
+        self.records
+            .iter()
+            .any(ReportedRecord::asks)
+            .then_some(self.asked)
+    }
+
+    /// The client's own question is over. Its background work asks for itself.
+    pub(super) fn end_question(&mut self) {
+        for record in self.records.iter_mut().filter(|record| record.asks()) {
+            record.status = Status::idle();
+            record.modal_dialog = false;
+        }
     }
 
     /// Whether the client waits for the person's answer to the question with this ID.

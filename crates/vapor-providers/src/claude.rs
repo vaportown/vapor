@@ -823,9 +823,12 @@ pub fn place_conversation(
         ));
     }
     // A client that only opened the copy can have written to it after the last message came to
-    // the original.
+    // the original. When one can't be read, the time decides. Logins can share their
+    // conversations through a link, and then both paths lead to the one file.
     let last = branches::last_message;
-    if have >= want && last(target, &to) >= last(source, &from) {
+    let newer = |had| last(source, &from).is_some_and(|newest| had < newest);
+    let lacks = last(target, &to).is_some_and(newer);
+    if have >= want && !lacks {
         return Ok(Placement {
             path: to,
             wrote: None,
@@ -3096,6 +3099,29 @@ mod tests {
         write_at(&placed, &format!("{first}{{\"type\":\"mode\"}}\n"), 5_000);
         place_conversation(&src, &dst, cwd, id, 78).unwrap();
         assert_eq!(fs::read_to_string(&placed).unwrap(), all);
+    }
+
+    /// Some people let several logins share their conversations: `projects` is a link there.
+    #[test]
+    fn a_shared_folder_of_conversations_needs_no_copy() {
+        let root = test_dir();
+        let (one, two, older) = (root.join("a"), root.join("b"), root.join("c"));
+        let (cwd, id) = ("/w/p", "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab");
+        let said = concat!(
+            r#"{"type":"user","uuid":"1","timestamp":"2026-12-23T08:00:00.000Z"}"#,
+            "\n"
+        );
+        write_at(&conversation_path(&one, cwd, id), said, 1_000);
+        write_at(&conversation_path(&older, cwd, id), said, 500);
+        fs::create_dir_all(&two).unwrap();
+        if vapor_os::update::symlink(&one.join("projects"), &two.join("projects")).is_err() {
+            return;
+        }
+        for (source, target) in [(&one, &two), (&two, &one), (&older, &two)] {
+            let placed = place_conversation(source, target, cwd, id, 9).unwrap();
+            assert!(placed.wrote.is_none() && placed.moved_aside.is_none());
+            assert_eq!(fs::read_to_string(&placed.path).unwrap(), said);
+        }
     }
 
     #[test]
