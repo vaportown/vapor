@@ -760,6 +760,7 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
     let need = need.unwrap();
     need.text = "Run curl -u me:hunter2 example.com".into();
     need.detail = Some("It needs hunter2.".into());
+    need.held = Some("It sends hunter2 to another host.".into());
     // Some clients name the command when they report that they wait.
     let mut sessions = home.sessions.iter_mut();
     let asks = sessions.find(|s| need.session.as_ref() == Some(&s.id));

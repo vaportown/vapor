@@ -2334,17 +2334,18 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.tap("Ctrl+S default");
         assert!(matches!(&t.sent[..], [HomeRequest::SetDefault { .. }]));
         t.press("esc");
-        // A name in the list, and the choice line while a name is typed.
+        // A name in the list, and the choice line while a name is typed. Esc brought back the
+        // choice from before the board, which had Ultra, so the next level is the lowest.
         t.press("@s");
         t.tap("Sonnet");
-        assert!(t.line().starts_with("Claude  Sonnet"), "{}", t.line());
-        t.press("@t");
-        t.tap("max");
         assert!(
-            t.line().starts_with("Codex  Terra  max  Ultra"),
+            t.line().starts_with("Claude  Sonnet  max  Ultra"),
             "{}",
             t.line()
         );
+        t.press("@t");
+        t.tap("max");
+        assert!(t.line().starts_with("Codex  Terra  low "), "{}", t.line());
         assert_eq!(t.text(), TEXT);
     }
 

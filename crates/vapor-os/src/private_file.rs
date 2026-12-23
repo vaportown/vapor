@@ -258,14 +258,38 @@ pub fn open_pipe(path: &Path) -> io::Result<File> {
     }
 }
 
+#[cfg(unix)]
+fn owned_regular(m: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes no arguments and only reads the caller's effective uid.
+    m.is_file() && m.uid() == unsafe { libc::geteuid() }
+}
+
+/// Inspect a file for cleanup without following links or reading its contents.
+/// Leave files with another owner or another name alone.
+pub fn owned_single_file(path: &Path) -> io::Result<Option<Metadata>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path)?;
+        Ok((owned_regular(&m) && m.nlink() == 1).then_some(m))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = open_regular(path)?;
+        if !owned_private_regular(&file)? {
+            return Ok(None);
+        }
+        file.metadata().map(Some)
+    }
+}
+
 /// Check a credential file on its open descriptor before writing or consuming a secret.
 pub fn owned_private_regular(file: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let m = file.metadata()?;
-        // SAFETY: geteuid takes no arguments and only reads the caller's effective uid.
-        Ok(m.is_file() && is_private(&m) == Some(true) && m.uid() == unsafe { libc::geteuid() })
+        Ok(owned_regular(&m) && is_private(&m) == Some(true))
     }
     #[cfg(windows)]
     {
