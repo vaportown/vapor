@@ -6,6 +6,7 @@ use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Barrier;
 use tempfile::TempDir;
+use vapor_core::SpawnSpec;
 use vapor_os::private_file::link;
 
 const MEMORY: &str = "projects/-work/memory/MEMORY.md";
@@ -58,6 +59,28 @@ impl Two {
         own(self.client, &self.second, &self.first)
     }
 
+    /// What Vapor starts on the second login, with the person's words.
+    fn start(&self, words: &[&str]) -> SpawnSpec {
+        let program = match self.client {
+            ProviderKind::Codex => "/opt/bin/codex",
+            _ => "/opt/bin/claude",
+        };
+        let first = self.first.to_str().unwrap();
+        self.start_as(Sharing::With(first), program, words)
+    }
+
+    fn start_as(&self, sharing: Sharing, program: &str, words: &[&str]) -> SpawnSpec {
+        let mut spec = SpawnSpec {
+            program: program.into(),
+            argv: words.iter().map(|word| word.to_string()).collect(),
+            env: Vec::new(),
+            cwd: "/work".into(),
+            initial_prompt_via_queue: false,
+        };
+        apply(&login(self.client, Some(&self.second), sharing), &mut spec);
+        spec
+    }
+
     /// The places where the second login has a link to the same place in the first one.
     fn links(&self) -> Vec<String> {
         let files = files(&self.second).into_iter();
@@ -65,6 +88,17 @@ impl Two {
             .filter(|(place, text)| *text == format!("-> {}", self.first.join(place).display()));
         links.map(|(place, _)| place).collect()
     }
+}
+
+fn login(client: ProviderKind, folder: Option<&Path>, sharing: Sharing) -> AccountRecord {
+    let row = serde_json::json!({
+        "id": "x", "label": "x", "provider": client, "readiness": "ready",
+        "config_dir": folder, "active_sessions": 0, "active_frontier_sessions": 0,
+        "supports_images": true,
+    });
+    let mut row: AccountRecord = serde_json::from_value(row).unwrap();
+    row.set_sharing(sharing);
+    row
 }
 
 fn write(folder: &Path, files: Files) {
@@ -589,6 +623,162 @@ fn codex_gets_every_file_that_its_settings_name() {
 }
 
 #[test]
+fn a_session_that_missed_the_separation_changes_nothing() {
+    let two = Two::claude(
+        &[("CLAUDE.md", "First."), ("settings.json", "{}")],
+        &[("settings.json", r#"{"model": "opus"}"#)],
+    );
+    two.share().unwrap();
+    // The Finder leaves this file in every folder that somebody opens.
+    fs::write(two.second.join(BEFORE).join(".DS_Store"), "").unwrap();
+    two.undo();
+    let alone = files(&two.second);
+    let spec = two.start(&["--model", "opus"]);
+    assert_eq!(files(&two.second), alone);
+    assert_eq!(alone["settings.json"], r#"{"model": "opus"}"#);
+    assert_eq!((spec.argv.len(), spec.env.len()), (2, 0));
+}
+
+#[test]
+fn a_start_takes_the_servers_and_plugins_of_the_first_login_along() {
+    let servers = r#"{"oauthAccount": {}, "mcpServers": {"notes": {"env": {"KEY": "secret"}}}}"#;
+    let two = Two::claude(&[(".claude.json", servers), ("settings.json", "{}")], &[]);
+    two.share().unwrap();
+    write(&two.first, &[("rules/new.md", "New.")]);
+    let words = ["--model", "opus", "--", "Try --bare"];
+    let spec = two.start(&words);
+
+    let first = two.first.display();
+    let option = format!("--mcp-config={first}/.claude.json");
+    assert_eq!(spec.argv[0], option);
+    assert_eq!(spec.argv[1..], words);
+    let (name, folder) = &spec.env[0];
+    assert_eq!(name, "CLAUDE_CODE_PLUGIN_CACHE_DIR");
+    assert_eq!(*folder, format!("{first}/plugins"));
+    assert_eq!(read(&two.second, "rules/new.md"), "New.");
+    // The subscription pays, as without the option.
+    let paid = crate::primer::launch_options(ProviderKind::Claude, &spec.argv);
+    assert_eq!(paid, ["--model", "opus"]);
+    let own = ["--mcp-config=/work/servers.json".to_owned()];
+    assert_eq!(
+        crate::primer::launch_options(ProviderKind::Claude, &own),
+        own
+    );
+}
+
+#[test]
+fn a_start_leaves_out_servers_that_would_end_it() {
+    let good = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
+    let with = |first: Files, words: &[&str]| {
+        let two = Two::claude(first, &[]);
+        two.share().unwrap();
+        two.start(words).argv.len() > words.len()
+    };
+    assert!(with(&[(".claude.json", good)], &["--continue"]));
+    assert!(!with(&[], &[]));
+    for bad in ["", "{}", r#"{"mcpServers": {}}"#, r#"{"mcpServers": []}"#] {
+        assert!(!with(&[(".claude.json", bad)], &[]), "{bad}");
+    }
+    for word in ["--bare", "--safe-mode", "--strict-mcp-config"] {
+        assert!(!with(&[(".claude.json", good)], &[word]), "{word}");
+    }
+}
+
+#[test]
+fn a_company_can_turn_the_servers_off() {
+    let ends = |folder: &str, place: &str, text: &str| {
+        let two = Two::claude(&[], &[]);
+        let company = two.first.join("company");
+        write(
+            &company,
+            &[("other.json", r#"{"disableSideloadFlags": true}"#)],
+        );
+        write(&two.first.join(folder), &[(place, text)]);
+        let login = Login::new(two.client, &two.second, &two.first);
+        launch::may_end(&login, &[company.as_path()])
+    };
+    let off = r#"{"disableSideloadFlags": true}"#;
+    assert!(ends("../second", "remote-settings.json", off));
+    assert!(!ends("../second", "remote-settings.json", "{}"));
+    assert!(!ends("../second", "settings.json", off));
+    assert!(ends("company", "managed-settings.json", off));
+    assert!(!ends("company", "managed-settings.json", "{}"));
+    assert!(ends("company", "managed-settings.d/tools.json", off));
+    assert!(ends("company", "managed-mcp.json", "{}"));
+    // A property list has its names as text, also in its short form.
+    let list = "bplist00\u{1}_disableSideloadFlags\t";
+    assert!(ends("company", "com.anthropic.claudecode.plist", list));
+    assert!(ends("company", "dev/com.anthropic.claudecode.plist", list));
+}
+
+#[test]
+fn plugins_come_from_the_login_that_gives_the_settings() {
+    let two = Two::claude(&[("settings.json", r#"{"apiKeyHelper": "key"}"#)], &[]);
+    two.share().unwrap();
+    assert!(two.start(&[]).env.is_empty());
+    // The first login gets its settings from the first plugin that the person turns on.
+    let two = Two::claude(&[], &[]);
+    two.share().unwrap();
+    assert_eq!(two.start(&[]).env.len(), 1);
+}
+
+#[test]
+fn a_start_on_any_other_login_stays_the_same() {
+    let servers = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
+    let two = Two::claude(&[(".claude.json", servers), ("settings.json", "{}")], &[]);
+    two.share().unwrap();
+    for sharing in [Sharing::Undecided, Sharing::Kept, Sharing::Separate] {
+        let spec = two.start_as(sharing, "claude", &["--continue"]);
+        assert_eq!((spec.argv.len(), spec.env.len()), (1, 0));
+    }
+    // A script that starts the client can refuse the option. It hands the variable on.
+    let first = two.first.to_str().unwrap();
+    let spec = two.start_as(Sharing::With(first), "/work/start", &["--continue"]);
+    assert_eq!((spec.argv.len(), spec.env.len()), (1, 1));
+}
+
+#[test]
+fn codex_runs_the_hooks_that_the_person_trusts_without_asking_again() {
+    let two = Two::codex(&[("hooks.json", "{}")], &[]);
+    let (first, second) = (two.first.display(), two.second.canonicalize().unwrap());
+    let second = second.display();
+    let real = two.first.canonicalize().unwrap();
+    let real = real.display();
+    let settings = format!(
+        r#"
+        [hooks.state."{first}/hooks.json:pre_tool_use:0:0"]
+        enabled = true # On.
+        trusted_hash = "sha256:a"
+        [hooks.state]
+        "{real}/config.toml:stop:0:0" = {{ trusted_hash = "sha256:b", trusted_content_hash = "c" }}
+        "{first}/hooks.json:stop:0:1".trusted_hash = "sha256:old"
+        "{second}/hooks.json:stop:0:1".trusted_hash = "sha256:new"
+        "{first}-other/hooks.json:stop:0:0".trusted_hash = "sha256:d"
+        "/work/.codex/hooks.json:stop:0:0".trusted_hash = "sha256:e"
+        "#
+    );
+    write(&two.first, &[("config.toml", &settings)]);
+    two.share().unwrap();
+    let spec = two.start(&["resume", "--", "Go on"]);
+
+    assert_eq!(spec.argv[0], "-c");
+    assert_eq!(spec.argv[2..], ["resume", "--", "Go on"]);
+    let given = Document::parse(spec.argv[1].clone()).unwrap();
+    let given = given["hooks"]["state"].as_table_like().unwrap();
+    let text = |hook: &str, name: &str| given.get(hook)?.get(name)?.as_str().map(String::from);
+    let hook = format!("{second}/hooks.json:pre_tool_use:0:0");
+    assert_eq!(text(&hook, "trusted_hash").unwrap(), "sha256:a");
+    assert_eq!(given.get(&hook).unwrap()["enabled"].as_bool(), Some(true));
+    let hook = format!("{second}/config.toml:stop:0:0");
+    assert_eq!(text(&hook, "trusted_hash").unwrap(), "sha256:b");
+    assert_eq!(text(&hook, "trusted_content_hash").unwrap(), "c");
+    // What the person answered in this login counts there, and nothing else is the first one's.
+    assert_eq!(given.len(), 2);
+    let paid = crate::primer::launch_options(ProviderKind::Codex, &spec.argv);
+    assert_eq!(paid, ["resume"]);
+}
+
+#[test]
 fn antigravity_has_one_set_of_files_already() {
     let two = Two::new(ProviderKind::Antigravity, &[("rules/a.md", "A")], &[]);
     two.share().unwrap();
@@ -606,14 +796,8 @@ fn the_persons_own_login_gives_the_files_unless_it_stands_alone() {
         fs::create_dir_all(home.join(folder)).unwrap();
     }
     let row = |folder: Option<&str>, sharing: Sharing| {
-        let row = serde_json::json!({
-            "id": "claude:x", "label": "x", "provider": "claude", "readiness": "ready",
-            "config_dir": folder.map(|folder| home.join(folder)), "active_sessions": 0,
-            "active_frontier_sessions": 0, "supports_images": true,
-        });
-        let mut row: AccountRecord = serde_json::from_value(row).unwrap();
-        row.set_sharing(sharing);
-        row
+        let folder = folder.map(|folder| home.join(folder));
+        login(ProviderKind::Claude, folder.as_deref(), sharing)
     };
     let from = |rows: &[AccountRecord]| {
         let from = source(rows, ProviderKind::Claude, home)?;

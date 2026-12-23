@@ -7947,6 +7947,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .map(|(_, v)| std::ffi::OsString::from(v))
             .or_else(|| std::env::var_os("HOME"))
             .filter(|h| !h.is_empty());
+        // The primer looks at the settings that this brings up to date.
+        vapor_providers::sharing::apply(account, &mut spec);
         if self.config.primer {
             vapor_providers::primer::apply(
                 account.provider,
@@ -16369,6 +16371,41 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     assert!(id.is_some(), "{options:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn what_a_login_shares_keeps_the_metering_and_the_conversation_id() {
+        use vapor_proto::Sharing;
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        for folder in [&first, &second] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let hook = format!("{}/hooks.json:stop:0:0", first.display());
+        let settings = format!("[hooks.state.{hook:?}]\ntrusted_hash = \"sha256:a\"\n");
+        let servers = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
+        std::fs::write(first.join("config.toml"), settings).unwrap();
+        std::fs::write(first.join(".claude.json"), servers).unwrap();
+        for mut login in [
+            claude_account("claude:b", &second, AccountReadiness::Ready),
+            codex_account("codex:b", "B", &second, false),
+        ] {
+            let client = login.provider;
+            let start = |login: &AccountRecord| {
+                let config = RunnerConfig::new(client, "/fixture/project");
+                let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+                let argv = runner.build_spawn_spec(login, true).unwrap().argv;
+                let options = crate::trail::launch_options_without_vapor_flags(client, &argv);
+                let options: Vec<_> = options.into_iter().map(str::to_owned).collect();
+                (argv.len(), options)
+            };
+            let (words, options) = start(&login);
+            vapor_providers::sharing::share(client, &second, &first).unwrap();
+            login.set_sharing(Sharing::With(first.to_str().unwrap()));
+            let (more, same) = start(&login);
+            assert!(more > words, "{client:?}");
+            assert_eq!(same, options);
         }
     }
 

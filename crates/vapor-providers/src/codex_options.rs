@@ -26,8 +26,9 @@ fn is_primer(value: &str) -> bool {
     value.starts_with("developer_instructions=") && value == crate::primer::codex_setting()
 }
 
+/// Without these Codex starts all the same. It only asks the person something first.
 fn is_notice(value: &str) -> bool {
-    value == NO_UPDATE_QUESTION[1] || value == NO_MODEL_NUDGE[1]
+    value == NO_UPDATE_QUESTION[1] || value == NO_MODEL_NUDGE[1] || crate::sharing::is_trust(value)
 }
 
 /// The adapter and primer prepend their options. Among the remaining words,
@@ -368,6 +369,16 @@ exit 0
             "{argv:?}"
         );
         assert!(argv.iter().any(|word| word == NO_UPDATE_QUESTION[1]));
+    }
+
+    #[test]
+    fn a_session_starts_on_a_codex_that_asks_about_no_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex_without(dir.path(), "hooks");
+        let trust = r#"hooks.state={"/a/hooks.json:stop:0:0"={"trusted_hash"="sha256:a"}}"#;
+        let mut args = Vec::from(["-c", trust, "-c", NO_MODEL_NUDGE[1]].map(String::from));
+        helper(&bin, &mut args).unwrap();
+        assert_eq!(args, NO_MODEL_NUDGE);
     }
 
     #[test]
