@@ -320,6 +320,57 @@ fn a_wide_column_has_the_curve_beside_the_logins() {
     assert_eq!([4, 9, 60].map(|room| high(tall(92, room))), [0, 5, 6]);
 }
 
+// [usage.line]
+#[test]
+fn the_words_beside_the_curve_never_end_in_the_middle() {
+    let shown = |home: &Home, cx: Cx| {
+        let lines = Usage::default().lines(home, &cx);
+        let high = curves(&lines);
+        let right = lines.into_iter().map(|line| line.right);
+        let words = right.take_while(|row| !matches!(row[..], [] | [Piece::Curve(_), ..]));
+        let words = words.map(|row| Line::new("", row).text().trim().to_owned());
+        (words.collect::<Vec<_>>().join(" / "), high)
+    };
+    let (mut home, saturday, read) = (busy(), NOW + 55 * HOUR, NOW - 42 * 60);
+    let mut few = busy();
+    few.usage.logins.truncate(4);
+    let depleted = |at, resets| Outlook::Depleted {
+        at,
+        resets: Some(resets),
+        to_claim: 0,
+    };
+    for (outlook, wide, narrow, low) in [
+        (
+            depleted(saturday, saturday + 7 * HOUR),
+            "Depleted Sat 10pm, resets Sun 5am",
+            "Depleted Sat 10pm / resets Sun 5am",
+            ("Depleted Sat 10pm", 2),
+        ),
+        (
+            depleted(NOW, saturday),
+            "Sessions paused until Sat 10pm",
+            "Sessions paused / until Sat 10pm",
+            ("", 3),
+        ),
+        (
+            Outlook::Stale { read },
+            "A login was last read 42m ago",
+            "A login was last / read 42m ago",
+            ("", 3),
+        ),
+    ] {
+        (home.usage.outlook, few.usage.outlook) = (outlook, outlook);
+        assert_eq!(shown(&home, cx(92)), (wide.into(), 6));
+        assert_eq!(shown(&home, cx(78)), (narrow.into(), 5));
+        // With four rows in all, the curve keeps its own, and only a whole part stands above it.
+        let four = Cx {
+            room: Some(6),
+            ..cx(78)
+        };
+        assert_eq!(shown(&few, four), (low.0.into(), low.1));
+    }
+}
+
 /// The row of the heading in a column of this width.
 fn heading(part: &Usage, home: &Home, width: u16) -> String {
     let head = part.head(home, &cx(width)).unwrap();
