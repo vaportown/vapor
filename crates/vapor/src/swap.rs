@@ -9126,6 +9126,10 @@ impl BeforeSwap {
         }
 
         let check_view = ScreenView::read(active);
+        let is_dialog = matches!(
+            check_view.classification,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+        );
         let failed_exit = !caught_up
             && replacement_ready
             // A launch argument cannot prove the client recorded the request.
@@ -9136,21 +9140,9 @@ impl BeforeSwap {
             && (active.native_progress == self.progress
                 || active.limit_menu_outlasted_background(check_view.classification))
             && match evidence.failure_id {
-                None => {
-                    let is_dialog = matches!(
-                        check_view.classification,
-                        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
-                    );
-                    is_limit_state(check_view.classification).is_some()
-                        && router.can_leave_limit(active.provider)
-                        && (active.provider != ProviderKind::Antigravity
-                            || (self.agy_id.is_some()
-                                && vapor_vt::antigravity_limit_id(&active.screen) == self.agy_id))
-                        && is_codex_warning(check_view.classification) == evidence.warning
-                        && active.limit_activity_allows(check_view.classification)
-                        && (is_dialog || active.native_dialog_progress == self.dialog_progress)
-                }
-                Some(_) => {
+                // On a busy computer Claude's menu can come seconds after its refusal, when the
+                // record has named that and the next client starts. It is the same limit.
+                Some(_) if !is_dialog => {
                     active.native_dialog_progress == self.dialog_progress
                         && active.transcript_limit_frame()
                         && transcript_confirmed
@@ -9163,6 +9155,16 @@ impl BeforeSwap {
                         && check_view.approval.is_none()
                         && !shows_draft(to_vt_provider(active.provider), &active.screen)
                         && !router.has_draft()
+                }
+                _ => {
+                    is_limit_state(check_view.classification).is_some()
+                        && router.can_leave_limit(active.provider)
+                        && (active.provider != ProviderKind::Antigravity
+                            || (self.agy_id.is_some()
+                                && vapor_vt::antigravity_limit_id(&active.screen) == self.agy_id))
+                        && is_codex_warning(check_view.classification) == evidence.warning
+                        && active.limit_activity_allows(check_view.classification)
+                        && (is_dialog || active.native_dialog_progress == self.dialog_progress)
                 }
             };
         let mut agy_writer_appeared = false;
