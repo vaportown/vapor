@@ -119,10 +119,10 @@ pub struct Screen {
     by_daemon: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Asked {
     part: usize,
-    find: bool,
+    request: HomeRequest,
 }
 
 impl Screen {
@@ -541,17 +541,17 @@ impl Screen {
     }
 
     fn reply(&mut self, number: u64, reply: HomeReply) {
-        let Some(asked) = self.asked.remove(&number) else {
+        let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
         (self.by_daemon, self.stale) = (true, true);
-        let cx = self.cx(self.which(asked.part));
-        let did = self.parts[asked.part].reply(reply, &self.home, &cx);
+        let cx = self.cx(self.which(part));
+        let did = self.parts[part].reply_to(&request, reply, &self.home, &cx);
         if let Did::And(Then::Say(words)) = did {
             self.say(words, self.ms + READ);
             self.keep_focus();
         } else {
-            self.done(asked.part, did);
+            self.done(part, did);
         }
     }
 
@@ -577,16 +577,21 @@ impl Screen {
         if let HomeRequest::Open { from, .. } = &mut request {
             *from = from.take().or_else(|| self.block.clone());
         }
-        let find = matches!(request, HomeRequest::FindClosed { .. });
-        if find {
+        let find = |r: &HomeRequest| matches!(r, HomeRequest::FindClosed { .. });
+        if find(&request) {
             // Only the newest search still matters.
-            self.asked.retain(|_, a| !(a.find && a.part == part));
+            self.asked
+                .retain(|_, a| !(a.part == part && find(&a.request)));
         }
         if matches!(request, HomeRequest::Start { .. }) {
             self.effects.push(Effect::Started);
         }
         self.asked_so_far += 1;
-        self.asked.insert(self.asked_so_far, Asked { part, find });
+        let asked = Asked {
+            part,
+            request: request.clone(),
+        };
+        self.asked.insert(self.asked_so_far, asked);
         self.effects.push(Effect::Ask(self.asked_so_far, request));
     }
 
