@@ -487,6 +487,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
     }
 }
 
+// [usage.first-run]
 #[test]
 fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let here = Here {

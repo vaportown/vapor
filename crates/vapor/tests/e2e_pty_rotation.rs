@@ -1009,6 +1009,7 @@ exec perl -e '
         ));
     }
 
+    // [limit.switch]
     fn real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff() {
         let dir = unique_temp_dir("rotation");
         let cfg_a = dir.join("cfg-a");
@@ -7890,6 +7891,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         check_rollout_limit(RolloutLimit::Resumed);
     }
 
+    // [limit.draft]
     fn real_pty_input_during_admission_stays_with_the_original() {
         check_rollout_limit(RolloutLimit::TypedDuringAdmission);
     }

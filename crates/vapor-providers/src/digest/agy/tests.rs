@@ -22,8 +22,10 @@ const INPUT: Input<'static> = Input {
 };
 
 fn kickoff(work: &Path, name: &str) -> Value {
-    json!({"event":"init","conversation_id":ID,"init":{"cwd":work,"agent":name,
-        "model":MODEL,"permission_mode":"strict","tools":[]}})
+    let mut frame: Value = serde_json::from_str(include_str!("init.jsonl")).unwrap();
+    frame["init"]["cwd"] = json!(work);
+    frame["init"]["agent"] = json!(name);
+    frame
 }
 
 fn sample() -> String {
@@ -125,7 +127,7 @@ fn fixture(home: &Path, change: impl FnOnce(&mut Value), before: &str, after: &s
     let helper = Helper::new(home, &path, MODEL).unwrap();
     let mut init = kickoff(&helper.work, &helper.name);
     change(&mut init);
-    let output = encode(&frames(&sample()));
+    fs::write(home.join("reply"), encode(&frames(&sample()))).unwrap();
     let script = format!(
         r#"#!/bin/sh
 set -eu
@@ -139,13 +141,56 @@ printf '%s\n' '{init}'
 IFS= read -r packet || exit 0
 printf '%s\n' "$packet" >> "$HOME/dispatched"
 if IFS= read -r second; then exit 13; fi
-printf '%s' '{output}'
+cat "$HOME/reply"
 {after}
 "#,
         helper.name, MODEL
     );
     vapor_test_support::write_executable(path, script, 0o700);
     helper
+}
+
+#[test]
+fn antigravity_1_6_3_lists_the_programs_tools_even_for_an_agent_without_tools() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let helper = fixture(home, |_| {}, "", "");
+    fs::write(home.join("reply"), include_str!("turn.jsonl")).unwrap();
+    let attempt = helper.execute(Some(&INPUT), || true).unwrap().unwrap();
+    // The recorded probe answered a question about tools, so only its usage counts.
+    assert!(attempt.digest.is_none());
+    let usage = attempt.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (576, 140));
+}
+
+#[test]
+fn a_tool_step_stops_the_group_before_the_last_line_and_discards_the_answer() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let mut messages = frames(&sample());
+    let result = messages.pop().unwrap();
+    messages.push(
+        json!({"event":"step_update","step_update":{"conversation_id":ID,
+        "step_index":4,"state":"ACTIVE","step_type":"run_command"}}),
+    );
+    // Fill the pipe before the last line, within the reply limit. A reader
+    // that waits for EOF lets the stand-in reach the marker.
+    let last = format!(
+        r#"touch "$HOME/finished"
+printf '%s\n' '{result}'"#
+    );
+    let helper = fixture(home, |_| {}, "", &last);
+    let prefix = encode(&messages);
+    let padding = " ".repeat(192 * 1024);
+    fs::write(home.join("reply"), format!("{prefix}{padding}")).unwrap();
+    assert!(helper.execute(Some(&INPUT), || true).is_none());
+    assert!(home.join("dispatched").exists());
+    assert!(!home.join("finished").exists());
+
+    let reply = format!("{prefix}{result}\n");
+    let mut rest = reply.as_bytes();
+    assert!(reply::parse(&mut rest, ID, &INPUT).is_none());
+    assert_eq!(rest, &reply.as_bytes()[prefix.len()..]);
 }
 
 #[test]
@@ -163,13 +208,6 @@ fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
     assert!(asked && result.is_none());
     assert_eq!(fs::read_to_string(marker).unwrap(), "revoked");
     assert!(!home.join("dispatched").exists());
-    let bad = fixture(home, |init| init["init"]["tools"] = json!(["read"]), "", "");
-    assert!(
-        bad.execute(Some(&INPUT), || {
-            panic!("an agent with tools cannot request a reservation")
-        })
-        .is_none()
-    );
 }
 
 #[test]
@@ -226,7 +264,6 @@ fn capability_changes_and_warnings_prevent_dispatch_and_late_failure_never_retri
     let dir = PrivateTempDir::create().unwrap();
     let home = dir.path();
     for (key, value) in [
-        ("tools", json!(["read_file"])),
         ("tools", Value::Null),
         ("model", json!("gemini-4-hydrogen-high")),
         ("cwd", json!("/somewhere")),
@@ -234,7 +271,12 @@ fn capability_changes_and_warnings_prevent_dispatch_and_late_failure_never_retri
         ("permission_mode", json!("always-proceed")),
     ] {
         let bad = fixture(home, |init| init["init"][key] = value, "", "");
-        assert!(bad.execute(Some(&INPUT), || true).is_none());
+        assert!(
+            bad.execute(Some(&INPUT), || panic!(
+                "invalid {key} reached authorization"
+            ))
+            .is_none()
+        );
     }
     let warning = fixture(home, |_| {}, "echo 'warning' >&2", "");
     assert!(warning.execute(Some(&INPUT), || true).is_none());
@@ -346,7 +388,7 @@ IFS= read -r kind < "$HOME/mode"
 model="$7"
 tools='[]'
 case "$kind" in
-    tool) tools='["command"]' ;;
+    malformed) tools=null ;;
     model) model=gemini-4-hydrogen-high ;;
 esac
 printf '{"event":"init","conversation_id":"conversation-one","init":{"cwd":"%s","agent":"%s","model":"%s","permission_mode":"strict","tools":%s}}\n' "$PWD" "$5" "$model" "$tools"
@@ -442,7 +484,7 @@ fn check_dispatch(home: &Path) {
     assert!(!eligible(&a, &route, 100));
     fs::remove_dir(plugins).unwrap();
     assert!(!starts.exists());
-    for kind in ["tool", "model"] {
+    for kind in ["malformed", "model"] {
         mode(kind);
         assert!(!eligible(&a, &route, 100));
         mode("valid");
