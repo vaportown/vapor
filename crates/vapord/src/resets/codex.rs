@@ -10,13 +10,25 @@ pub(super) const ASK: &str = "codex-reset:";
 pub(super) const RESULT: &str = "codex-reset-result:";
 
 impl DaemonState {
-    pub(super) fn ask_about_codex_reset(&self, row: &AccountRecord) {
-        let question = key(ASK, &row.id);
-        let now = Self::now_secs();
-        if let Some((why, ends, until)) = self.codex_question(row, now) {
-            self.ask_once(&question, Some(until), ask(row, ends, why, now));
-        } else {
-            settle(self, &question);
+    /// Only the logins that Codex itself just reported can open a question.
+    pub(crate) async fn ask_about_codex_resets(&self, observed: &[(AccountId, u64)]) {
+        for (id, revision) in observed {
+            let row = {
+                let ledger = self.ledger().read().await;
+                if ledger.account_revision(id) != Some(*revision) {
+                    continue;
+                }
+                ledger.get_account(id).cloned()
+            };
+            let question = key(ASK, id);
+            let now = Self::now_secs();
+            if let Some(row) = row
+                && let Some((why, ends, until)) = self.codex_question(&row, now)
+            {
+                self.ask_once(&question, Some(until), ask(&row, ends, why, now));
+            } else {
+                settle(self, &question);
+            }
         }
     }
 

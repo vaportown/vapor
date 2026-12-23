@@ -357,32 +357,17 @@ impl DaemonState {
         (!vapor_os::secrets::TEST_BUILD).then(default_browser)
     }
 
-    /// Looks after the resets of every login. Each pass over the logins ends with this.
+    /// Checks Claude offers after the native pass has handled Codex credits.
     pub(crate) fn look_after_resets(&self, bin: &str) {
-        if self.state_path().is_none() {
+        if self.reset_browser().is_none() {
             return;
         }
         let (state, bin) = (self.clone(), bin.to_owned());
         crate::spawn_background(async move {
-            // Codex reports its credits with the meters. A slow Claude page
-            // or a missing browser must not keep those questions out of the queue.
-            let rows = state.accounts().await;
-            for row in rows
-                .iter()
-                .filter(|row| row.provider == ProviderKind::Codex)
-            {
-                state.ask_about_codex_reset(row);
-            }
-            if state.reset_browser().is_none() {
-                return;
-            }
             let Ok(_round) = state.resets().round.try_lock() else {
                 return;
             };
-            for row in rows
-                .iter()
-                .filter(|row| row.provider == ProviderKind::Claude)
-            {
+            for row in state.accounts().await {
                 state.look_after(&row.id, false, &bin).await;
             }
         });

@@ -539,8 +539,6 @@ done
         .probe_local_usage_with_home_and_bins(home, "missing", "missing", bin.to_str().unwrap())
         .await
         .unwrap();
-    tokio::time::pause();
-    tokio::time::sleep(Duration::from_secs(1)).await;
     let mut items = crate::home::needs::read(&state);
     assert_eq!(items.len(), 1, "{items:?}");
     let item = items.remove(0);
@@ -552,12 +550,18 @@ done
         answers.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
         ["approve", "dismiss"]
     );
+    let revision = state.ledger().read().await.account_revision(&id).unwrap();
+    let observed = [(id.clone(), revision)];
+    state.auto_claim_resets(&observed, "never-started").await;
+    let repeated = crate::home::needs::read(&state);
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0].id, item.id);
+    assert_eq!(repeated[0].seen, item.seen);
     crate::home::needs::answer(&state, item.id, item.seen, Given::One("dismiss".into()))
         .await
         .ok()
         .unwrap();
-    state.look_after_resets("missing");
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    state.auto_claim_resets(&observed, "never-started").await;
     assert!(crate::home::needs::read(&state).is_empty());
     assert!(matches!(
         state.account(&id).await.unwrap().readiness,
@@ -567,7 +571,7 @@ done
     assert!(!home.join("codex-resets.json").exists());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn with_claims_off_codex_asks_once_and_only_for_a_full_week() {
     use vapor_proto::home::Given;
     use vapor_proto::{BasisPoints, QuotaWindow, settings::Setting};
@@ -609,8 +613,6 @@ async fn with_claims_off_codex_asks_once_and_only_for_a_full_week() {
         state
             .auto_claim_resets(&[(id.clone(), revision)], "never-started")
             .await;
-        state.look_after_resets("missing");
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let mut items = crate::home::needs::read(&state);
         assert_eq!(items.len(), count);
         if count == 1 {
@@ -624,6 +626,40 @@ async fn with_claims_off_codex_asks_once_and_only_for_a_full_week() {
         }
     }
     assert!(!dir.path().join("codex-resets.json").exists());
+}
+
+// Claude's offers become a question for a login that Vapor doesn't use.
+#[tokio::test]
+async fn a_codex_reset_on_a_login_that_vapor_doesnt_use_is_asked_about() {
+    use vapor_proto::{BasisPoints, QuotaWindow};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut account, _) = fixture(Some(dir.path().join("pool.json"))).await;
+    let id = account.id.clone();
+    let now = DaemonState::now_secs();
+    account.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: Some(now + 3 * 86_400),
+            window_secs: 604_800,
+        }),
+        earned_reset_available: true,
+        ..Default::default()
+    });
+    state.upsert_account(account).await.unwrap();
+    let hold = state.hold_account(&id, "travel".into());
+    hold.await.unwrap();
+    let revision = state.ledger().read().await.account_revision(&id).unwrap();
+    let banked = crate::home::usage::Banked {
+        ends: vec![None],
+        by_vapor: true,
+    };
+    state.usage_notes().bank(&id, banked);
+    state
+        .auto_claim_resets(&[(id, revision)], "never-started")
+        .await;
+    let items = crate::home::needs::read(&state);
+    assert_eq!(items.len(), 1, "{items:?}");
 }
 
 // A write the history drops as a repeat, such as a reset found again after a restart,

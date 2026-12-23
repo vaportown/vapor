@@ -58,6 +58,7 @@ impl DaemonState {
         if self.state_path().is_none() {
             return;
         }
+        self.ask_about_codex_resets(observed).await;
         let journal = self.state_dir().join("codex-resets.json");
         for (id, revision) in observed {
             let now = Self::now_secs();
