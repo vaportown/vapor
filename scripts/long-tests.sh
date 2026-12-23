@@ -57,7 +57,7 @@ VAPORD_LONG_RUN=(
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
 )
 
-if [[ "$#" -eq 0 ]]; then set -- pty wrapper providers daemon_api vapord_lib; fi
+if [[ "$#" -eq 0 ]]; then set -- core pty wrapper providers daemon_api vapord_lib; fi
 if [[ "$#" -gt 1 ]]; then
   # A failure in one part doesn't hide those of the next.
   failed=0
@@ -65,6 +65,10 @@ if [[ "$#" -gt 1 ]]; then
   exit "$failed"
 fi
 case "$1" in
+  core)
+    # The list at a limit, on many more pools of logins than the timed run tries.
+    PROPTEST_CASES=200000 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor-core --lib --quiet -- order::tests::
+    ;;
   pty)
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --no-fail-fast --test e2e_pty_rotation --test first_session --quiet -- --ignored
     ;;
@@ -94,7 +98,7 @@ case "$1" in
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
     ;;
   *)
-    echo "Unknown part $1. Choose pty, wrapper, providers, daemon_api, or vapord_lib." >&2
+    echo "Unknown part $1. Choose core, pty, wrapper, providers, daemon_api, or vapord_lib." >&2
     exit 2
     ;;
 esac

@@ -57,7 +57,7 @@ use vapor_core::contracts::{
 use vapor_core::ranking;
 use vapor_core::rotation::InPlaceRotation;
 use vapor_core::typed_input::{self, TypedTextRefused};
-use vapor_os::process::{WriterScan, tree_writer_scan};
+use vapor_os::process::{WriterScan, client_writer_scan, tree_writer_scan};
 use vapor_os::terminal::continuous_millis;
 use vapor_proto::home::Room;
 use vapor_proto::{
@@ -4331,6 +4331,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && router
                     .since_last_typed()
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
+                // Codex reads its limits again after a refusal, which can take 15 seconds. Then
+                // it sends the person's next message. Until then only the client has that one.
+                && !(now_for_limit.duration_since(active.last_change) < self.config.pace.person_left
+                    && active.provider == ProviderKind::Codex
+                    && vapor_vt::codex_holds_messages(&active.screen.visible_lines()))
             {
                 failures
                     .read_fresh_failure(active.last_change)
@@ -9009,15 +9014,21 @@ fn session_folders_in(cwd: &str, home: Option<&Path>) -> SessionFolders {
     own
 }
 
-/// Finds the unique root conversation file that the Codex client `pid`, or a program below it,
-/// holds open for writing.
+/// Finds the unique root conversation file that Codex holds open for writing. `pid` is the
+/// client, or a launcher that started it.
 fn child_open_conversation(pid: u32, profile: Option<&Path>) -> Option<PathBuf> {
     // A retry shares the first query's budget on the terminal thread.
     let deadline = Instant::now() + Duration::from_millis(250);
-    let files = tree_writer_scan(pid, deadline);
-    conversation_from_scan(profile, files, || {
-        tree_writer_scan(pid, deadline).into_files()
-    })
+    let look = || client_files(pid, profile, deadline);
+    conversation_from_scan(profile, look(), || look().into_files())
+}
+
+/// What the client writes, whose login has its data in `folder`.
+fn client_files(pid: u32, folder: Option<&Path>, deadline: Instant) -> WriterScan {
+    match folder.and_then(|folder| folder.canonicalize().ok()) {
+        Some(folder) => client_writer_scan(pid, &folder, deadline),
+        None => tree_writer_scan(pid, deadline),
+    }
 }
 
 fn conversation_from_scan(
@@ -9204,6 +9215,10 @@ impl BeforeSwap {
         }
 
         let check_view = ScreenView::read(active);
+        let is_dialog = matches!(
+            check_view.classification,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+        );
         let failed_exit = !caught_up
             && replacement_ready
             // A launch argument cannot prove the client recorded the request.
@@ -9214,21 +9229,9 @@ impl BeforeSwap {
             && (active.native_progress == self.progress
                 || active.limit_menu_outlasted_background(check_view.classification))
             && match evidence.failure_id {
-                None => {
-                    let is_dialog = matches!(
-                        check_view.classification,
-                        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
-                    );
-                    is_limit_state(check_view.classification).is_some()
-                        && router.can_leave_limit(active.provider)
-                        && (active.provider != ProviderKind::Antigravity
-                            || (self.agy_id.is_some()
-                                && vapor_vt::antigravity_limit_id(&active.screen) == self.agy_id))
-                        && is_codex_warning(check_view.classification) == evidence.warning
-                        && active.limit_activity_allows(check_view.classification)
-                        && (is_dialog || active.native_dialog_progress == self.dialog_progress)
-                }
-                Some(_) => {
+                // On a busy computer Claude's menu can come seconds after its refusal, when the
+                // record has named that and the next client starts. It is the same limit.
+                Some(_) if !is_dialog => {
                     active.native_dialog_progress == self.dialog_progress
                         && active.transcript_limit_frame()
                         && transcript_confirmed
@@ -9241,6 +9244,16 @@ impl BeforeSwap {
                         && check_view.approval.is_none()
                         && !shows_draft(to_vt_provider(active.provider), &active.screen)
                         && !router.has_draft()
+                }
+                _ => {
+                    is_limit_state(check_view.classification).is_some()
+                        && router.can_leave_limit(active.provider)
+                        && (active.provider != ProviderKind::Antigravity
+                            || (self.agy_id.is_some()
+                                && vapor_vt::antigravity_limit_id(&active.screen) == self.agy_id))
+                        && is_codex_warning(check_view.classification) == evidence.warning
+                        && active.limit_activity_allows(check_view.classification)
+                        && (is_dialog || active.native_dialog_progress == self.dialog_progress)
                 }
             };
         let mut agy_writer_appeared = false;
@@ -9691,8 +9704,10 @@ impl FailureReader {
             return self.antigravity_writer(Vec::new());
         };
         let deadline = Instant::now() + Duration::from_millis(250);
-        let scan = match tree_writer_scan(pid, deadline) {
-            WriterScan::Incomplete => tree_writer_scan(pid, deadline),
+        let folder = self.agy_brain.as_deref().and_then(Path::parent);
+        let look = || client_files(pid, folder, deadline);
+        let scan = match look() {
+            WriterScan::Incomplete => look(),
             scan => scan,
         };
         self.antigravity_writer(
