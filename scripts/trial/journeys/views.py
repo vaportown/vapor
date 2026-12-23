@@ -81,7 +81,7 @@ def small_pane(home):
     me = home.screen()
     me.size(60, 20)
     home.start_session("Clean the build", "opus")
-    me.tap("1 working")
+    me.key("ctrl+f")
     me.sees("1 needs you")
     me.picture("list")
     me.tap("1 needs you")

@@ -1,11 +1,13 @@
 # Answer a question from another terminal
 
-Run `vapor` in Rex to open the screen and answer questions under **Needs you**. From another terminal, use these commands to count and list unanswered requests on this host.
+Run `vapor` in Rex to open the screen and answer questions under **Needs you**. From a terminal outside every session, use these commands to count and list unanswered requests on this host.
 
 ```sh
 vapor notification status
 vapor notification ls
 ```
+
+A question can hold a password, and so can its answer. So inside a session, `vapor notification` reads only what that session asked.
 
 Check who asked before you reply. Acknowledging a question tells Vapor you saw it. It stays in the count until someone answers it or the request closes. If you cannot see the choices for a terminal prompt, open its pane and answer there.
 

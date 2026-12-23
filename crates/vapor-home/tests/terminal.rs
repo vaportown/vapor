@@ -345,7 +345,7 @@ fn the_next_start_shows_the_last_screen_before_the_daemon_says_anything() {
     for words in [
         "Fix the login",
         "Codex  Sol",
-        "9 working / 3 done",
+        "9 working · 3 done",
         missions,
     ] {
         assert!(shown.contains(words), "{shown}");
