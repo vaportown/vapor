@@ -134,6 +134,17 @@ pub struct TraceEvent {
     pub input: RotationInput,
 }
 
+/// What a renewal tells the session that holds the lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renewal {
+    Kept,
+    /// The lease is renewed, and only a mission manager's reserve is left. The session
+    /// finishes its turn, then moves or waits.
+    Leave,
+    /// The lease has expired or was released.
+    Lost,
+}
+
 /// Abstract pool transport implemented by HTTP/UDS client and by `SimNet` in DST.
 pub trait PoolTransport: Send + Sync {
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String>;
@@ -198,6 +209,8 @@ pub trait ProviderAdapter: Send + Sync {
 pub struct RoutingPolicy {
     pub allow_model_fallback: bool,
     pub allow_cross_provider: bool,
+    /// Nothing reads this. A session of Vapor 0.7.84 can stay open across an update, and it
+    /// can't open the pool file without it.
     pub frontier_sessions_per_account: u32,
     pub preferred_host: Option<HostId>,
 }

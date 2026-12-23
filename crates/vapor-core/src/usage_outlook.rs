@@ -33,7 +33,7 @@ const OUTAGE: u64 = 30 * 60;
 /// A smaller share that expires unused counts as on pace.
 const SPARE: f64 = 0.10;
 /// Points that only the managers of missions may use, on the last login with room.
-const RESERVE: f64 = 10.0;
+const RESERVE: f64 = crate::ranking::RESERVE.0 as f64 / 100.0;
 /// A meter that falls by less than this before its reset has only wavered.
 const RESET_FALL: f64 = 5.0;
 /// Points of the five-hour limit that go with one point of the week, for a login that

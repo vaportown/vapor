@@ -1,17 +1,12 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Rolling-window harness health telemetry, exact integer health scoring, and
-//! health-aware drain-strategy ranking.
+//! Rolling-window harness health telemetry and exact integer health scoring.
 
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
 use vapor_proto::{
-    AccountId, AccountRecord, BasisPoints, DrainStrategy, ExclusiveSlotMeta, HarnessHealthEvent,
-    HarnessHealthEventKind, HarnessHealthSummary,
+    AccountRecord, BasisPoints, ExclusiveSlotMeta, HarnessHealthEvent, HarnessHealthEventKind,
+    HarnessHealthSummary,
 };
-
-use crate::ranking::{QuotaBucket, RankKey, is_five_hour_demoted, rank_key};
 
 /// Short rolling health window length in seconds (5 minutes).
 pub const SHORT_HEALTH_WINDOW_SECS: u64 = 5 * 60;
@@ -19,7 +14,7 @@ pub const SHORT_HEALTH_WINDOW_SECS: u64 = 5 * 60;
 /// Longer yield and reset-quality window length in seconds (7 days).
 pub const LONG_HEALTH_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Health score below this threshold marks a harness as degraded for routing.
+/// Health score below this threshold marks a harness as degraded.
 pub const DEGRADED_HEALTH_THRESHOLD_BPS: BasisPoints = BasisPoints(7_000);
 
 /// Latency above which p95 time-to-first-output starts reducing the health score.
@@ -194,94 +189,13 @@ pub fn compute_health_score_bps(
     BasisPoints(10_000u16.saturating_sub(total_penalty as u16))
 }
 
-/// Deterministic total-order ranking key incorporating health and drain strategy.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct HealthAwareRankKey {
-    /// Degraded harnesses (`health_score_bps < 7_000`) always rank after healthy ones.
-    pub degraded: bool,
-    /// Five-hour usage at or above 90% stays strictly demoted.
-    pub demoted_5h: bool,
-    /// In `SequentialDrain`, prefer draining an already-started harness (`used > 0`)
-    /// before touching an untouched reserve harness (`used == 0`).
-    pub untouched_reserve: bool,
-    /// Quota projection bucket (`Spare < Unknown < Even < Short`).
-    pub bucket: QuotaBucket,
-    /// Higher health score first (bucketed to 500 bps steps to avoid jitter).
-    pub health_tier: Reverse<u16>,
-    /// Underlying exact integer quota/load key.
-    pub base: RankKey,
-}
-
-/// Computes the deterministic health-aware rank key for `account`.
-#[must_use]
-pub fn health_rank_key(
-    account: &AccountRecord,
-    health: Option<&HarnessHealthSummary>,
-    strategy: DrainStrategy,
-    now_secs: u64,
-) -> HealthAwareRankKey {
-    let base = rank_key(account, now_secs);
-    let score = health.map_or(BasisPoints::FULL, |h| h.health_score_bps);
-    let degraded = health.is_some_and(|h| h.degraded);
-    let demoted_5h = is_five_hour_demoted(account);
-
-    let untouched_reserve = match strategy {
-        DrainStrategy::SequentialDrain => {
-            let has_usage = account.usage.as_ref().is_some_and(|u| {
-                let active_window = |w: &vapor_proto::QuotaWindow| {
-                    w.used.0 > 0 && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
-                };
-                u.five_hour.as_ref().is_some_and(active_window)
-                    || u.weekly.as_ref().is_some_and(active_window)
-            });
-            let active_slot = ExclusiveSlotMeta::from_record(account)
-                .is_some_and(|m| m.state == vapor_proto::ExclusiveSlotState::Active);
-            !has_usage && !active_slot && account.active_sessions == 0
-        }
-        DrainStrategy::Spread => false,
-    };
-
-    // Bucket health into 500 bps bands so tiny latency noise does not thrash sticky order.
-    let health_tier = score.0 / 500;
-
-    HealthAwareRankKey {
-        degraded,
-        demoted_5h,
-        untouched_reserve,
-        bucket: base.bucket,
-        health_tier: Reverse(health_tier),
-        base,
-    }
-}
-
-/// Ranks harnesses using health telemetry and the configured drain strategy.
-#[must_use]
-pub fn rank_accounts_with_health<'a>(
-    accounts: &'a [AccountRecord],
-    health: &BTreeMap<AccountId, HarnessHealthSummary>,
-    strategy: DrainStrategy,
-    now_secs: u64,
-) -> Vec<&'a AccountRecord> {
-    let mut keyed: Vec<(HealthAwareRankKey, &'a AccountRecord)> = accounts
-        .iter()
-        .map(|acc| {
-            (
-                health_rank_key(acc, health.get(&acc.id), strategy, now_secs),
-                acc,
-            )
-        })
-        .collect();
-    keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
-    keyed.into_iter().map(|(_, acc)| acc).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use vapor_proto::{AccountReadiness, ProviderKind, QuotaWindow, UsageSnapshot};
+    use vapor_proto::{AccountId, AccountReadiness, ProviderKind};
 
-    fn sample_harness(id: &str, used_pct: u8, active: u32) -> AccountRecord {
+    fn sample_harness(id: &str) -> AccountRecord {
         AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),
@@ -291,77 +205,36 @@ mod tests {
             pinned_host: None,
             config_dir: None,
             readiness: AccountReadiness::Ready,
-            usage: Some(UsageSnapshot {
-                observed_at_secs: 1_000,
-                five_hour: Some(QuotaWindow {
-                    used: BasisPoints::from_percent(used_pct),
-                    resets_at_secs: Some(1_000 + 18_000),
-                    window_secs: 18_000,
-                }),
-                weekly: Some(QuotaWindow {
-                    used: BasisPoints::from_percent(used_pct),
-                    resets_at_secs: Some(1_000 + 604_800),
-                    window_secs: 604_800,
-                }),
-                groups: vec![],
-                earned_reset_available: false,
-            }),
-            active_sessions: active,
+            usage: None,
+            active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
         }
     }
 
     #[test]
-    fn degraded_harness_ranks_behind_healthy_peer() {
-        let a = sample_harness("claude:a", 20, 0);
-        let b = sample_harness("claude:b", 40, 0);
-        let events = vec![
-            HarnessHealthEvent {
-                account_id: a.id.clone(),
-                provider: a.provider,
-                recorded_at_secs: 1_050,
-                kind: HarnessHealthEventKind::AuthFailure,
-                value: 1,
-            },
-            HarnessHealthEvent {
-                account_id: a.id.clone(),
-                provider: a.provider,
-                recorded_at_secs: 1_060,
-                kind: HarnessHealthEventKind::TransientError,
-                value: 1,
-            },
-        ];
-        let mut map = BTreeMap::new();
-        map.insert(a.id.clone(), summarize_harness_health(&a, &events, 1_100));
-        map.insert(b.id.clone(), summarize_harness_health(&b, &events, 1_100));
-        assert!(map[&a.id].degraded);
-        assert!(!map[&b.id].degraded);
-
-        let accounts = [a.clone(), b.clone()];
-        let ranked =
-            rank_accounts_with_health(&accounts, &map, DrainStrategy::SequentialDrain, 1_100);
-        assert_eq!(ranked[0].id, b.id);
-        assert_eq!(ranked[1].id, a.id);
-    }
-
-    #[test]
-    fn sequential_drain_prefers_started_harness_over_untouched_reserve() {
-        let started = sample_harness("claude:primary", 35, 0);
-        let reserve = sample_harness("claude:reserve", 0, 0);
-        let map = BTreeMap::new();
-        let accounts = [reserve.clone(), started.clone()];
-        let ranked =
-            rank_accounts_with_health(&accounts, &map, DrainStrategy::SequentialDrain, 1_000);
-        assert_eq!(ranked[0].id, started.id);
-        assert_eq!(ranked[1].id, reserve.id);
-        assert!(!health_rank_key(&reserve, None, DrainStrategy::Spread, 1_000).untouched_reserve);
+    fn a_failed_sign_in_and_an_error_mark_only_their_own_harness_degraded() {
+        let a = sample_harness("claude:a");
+        let b = sample_harness("claude:b");
+        let events = [
+            HarnessHealthEventKind::AuthFailure,
+            HarnessHealthEventKind::TransientError,
+        ]
+        .map(|kind| HarnessHealthEvent {
+            account_id: a.id.clone(),
+            provider: a.provider,
+            recorded_at_secs: 1_060,
+            kind,
+            value: 1,
+        });
+        assert!(summarize_harness_health(&a, &events, 1_100).degraded);
+        assert!(!summarize_harness_health(&b, &events, 1_100).degraded);
     }
 
     #[test]
     fn each_health_window_includes_its_cutoff_and_excludes_future_or_unrelated_events() {
         use HarnessHealthEventKind::*;
-        let a = sample_harness("work", 10, 0);
+        let a = sample_harness("work");
         let now = LONG_HEALTH_WINDOW_SECS + 1;
         let event = |kind, recorded_at_secs, value| HarnessHealthEvent {
             account_id: a.id.clone(),
@@ -403,7 +276,7 @@ mod tests {
 
     #[test]
     fn summary_computes_percentiles_and_seven_day_yield() {
-        let a = sample_harness("agy:one", 10, 0);
+        let a = sample_harness("agy:one");
         let now = 10_000;
         let events = vec![
             HarnessHealthEvent {

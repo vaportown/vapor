@@ -396,6 +396,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
                 eprintln!("vapord: initial background usage probe failed: {err}");
             }
         });
+        crate::spawn_background(crate::home::models::keep_fresh(state.clone()));
     }
     let prober = (probe_interval_secs > 0)
         .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
