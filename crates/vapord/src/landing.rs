@@ -1439,25 +1439,6 @@ fn landing_target(req: &LandRequest) -> Result<(String, String), LandError> {
     Ok((repo, url))
 }
 
-/// Refuse a conflict before contacting the forge. The store checks again
-/// inside the transaction in case another registration won during the read.
-fn active_landing(
-    db: &VaporStore,
-    host: &str,
-    repo: &str,
-    pr: u64,
-    url: &str,
-) -> Result<Option<LandingRow>, LandError> {
-    let active = db
-        .landing_for_pr(host, repo, pr)
-        .map_err(store_error)?
-        .filter(|row| row.next_poll.is_some());
-    if active.as_ref().is_some_and(|row| row.url != url) {
-        return Err(LandError::DifferentUrl);
-    }
-    Ok(active)
-}
-
 fn joined(result: Result<LandingJoin, String>) -> Result<(LandingRow, bool), LandError> {
     match result.map_err(store_error)? {
         LandingJoin::Joined(row, created) => Ok((*row, created)),
@@ -1556,37 +1537,43 @@ fn record(row: &LandingRow) -> LandingRecord {
 /// Read before any write, even when cancellation interrupted a poll. The
 /// forge can report a merge on a different commit, which still ends the watch.
 async fn recall(forge: &dyn Forge, row: &LandingRow) -> Observation {
+    verify_recall(forge, row)
+        .await
+        .unwrap_or(Observation::Recall(MergeRecall::Failed))
+}
+
+/// A watch that stays open can retry an unreadable or still pending
+/// withdrawal. A different request is never ours to retry.
+async fn verify_recall(forge: &dyn Forge, row: &LandingRow) -> Result<Observation, String> {
     let (url, repo, pr) = (row.url.as_str(), row.repo.as_str(), row.pr);
-    let Ok((before, current)) = forge.merge_status(url, repo, pr).await else {
-        return Observation::Recall(MergeRecall::Failed);
-    };
+    let (before, current) = forge.merge_status(url, repo, pr).await?;
     let view = if before.auto_merge && before.state != PrState::Merged {
         let Some(sha) = row.merge_sha.as_deref() else {
-            return Observation::Recall(MergeRecall::Failed);
+            return Ok(Observation::Recall(MergeRecall::Failed));
         };
+        if before.still_queued(sha) && row.merge_event.is_some() && current.is_none() {
+            return Err("GitHub did not identify the current auto-merge request.".into());
+        }
         if !valid_sha(sha)
             || !before.can_recall(sha, row.merge_event.as_deref(), current.as_deref())
         {
-            return Observation::Recall(MergeRecall::Failed);
+            return Ok(Observation::Recall(MergeRecall::Failed));
         }
         // GitHub's disable call takes no expected head or event. Make no
         // intervening calls and judge the result by a fresh read, even on error.
         let _ = forge.recall_merge_for_url(url, repo, pr).await;
-        let Ok(after) = forge.pr_for_url(url, repo, pr).await else {
-            return Observation::Recall(MergeRecall::Failed);
-        };
-        after
+        forge.pr_for_url(url, repo, pr).await?
     } else {
         before
     };
     if view.state == PrState::Merged {
-        Observation::RecallMerged {
+        Ok(Observation::RecallMerged {
             head_sha: view.head_sha,
-        }
+        })
     } else if view.auto_merge {
-        Observation::Recall(MergeRecall::Failed)
+        Err("GitHub still shows auto-merge enabled.".into())
     } else {
-        Observation::Recall(MergeRecall::Recalled)
+        Ok(Observation::Recall(MergeRecall::Recalled))
     }
 }
 
@@ -2331,12 +2318,20 @@ impl DaemonState {
         let session_scoped = *writer != Writer::Person;
         let (repo, url) = landing_target(req)?;
         let host = self.host_id().0.clone();
-        let pre_row = active_landing(db, &host, &repo, req.pr, &url)?;
+        // Keep the snapshot across the forge read. A finished watch may be
+        // replaced only by a request that already saw it finished.
+        let before = db
+            .landing_for_pr(&host, &repo, req.pr)
+            .map_err(store_error)?;
+        let active = before.as_ref().filter(|row| row.next_poll.is_some());
+        if active.is_some_and(|row| row.url != url) {
+            return Err(LandError::DifferentUrl);
+        }
         let recipient =
             bound.map(|(record, wrapper)| db.landing_recipient(record, wrapper.as_deref()));
         if session_scoped
             && !req.merge
-            && let Some(ref active) = pre_row
+            && let Some(active) = active
             && !active.sessions.is_empty()
         {
             let owns_active = bound.is_some_and(|(record_id, _)| {
@@ -2391,8 +2386,13 @@ impl DaemonState {
             state_json: &state_json,
             session: session_pair,
         };
-        let (row, created) =
-            joined(db.landing_join_after_lookup(&new, session_scoped, now, recipient.clone()))?;
+        let (row, created) = joined(db.landing_join_after_lookup(
+            &new,
+            session_scoped,
+            now,
+            recipient.clone(),
+            before.as_ref(),
+        ))?;
         if session_scoped
             && req.merge
             && row.merge
@@ -2416,7 +2416,7 @@ impl DaemonState {
             created,
             recipient,
             initial_view,
-            pre_head: pre_row.and_then(|r| r.head_sha),
+            pre_head: active.and_then(|r| r.head_sha.clone()),
         })
     }
 
@@ -2496,8 +2496,10 @@ impl DaemonState {
         }
         let notes = self.landing_notes();
         let now = Self::now_secs();
+        // Close registration before publishing the cancellation, including
+        // when this task can finish it without waiting for the supervisor.
+        db.landing_cancel(id, now).map_err(store_error)?;
         let later = || -> Result<LandingRecord, LandError> {
-            db.landing_cancel(id, now).map_err(store_error)?;
             notes.wake.notify_one();
             self.landing_record(&db, &find()?)
         };
@@ -3337,6 +3339,34 @@ impl DaemonState {
         if ghe_host_for_url(&due.url).is_err() {
             return self.end_unsupported_watch(db, id, now).await;
         }
+        // The last requester can leave while others still want checks.
+        // A saved SHA with merge off survives restart. An expiring watch
+        // also has to withdraw its request before it stops polling.
+        let expiring = now.saturating_sub(due.created) > vapor_core::landing::MAX_AGE_SECS;
+        if (!due.merge || expiring) && due.merge_sha.is_some() && due.cancel_requested.is_none() {
+            verify_recall(forge, &due).await?;
+            // Forget the receipt and leave the merging phase together, so
+            // even a crash before the next read allows a fresh merge request.
+            if let Ok(mut state) = serde_json::from_str::<LandingState>(&due.state_json) {
+                state.merge = due.merge;
+                state.merge_queued = false;
+                if state.phase == LandingPhase::Merging {
+                    state.phase = LandingPhase::Checking;
+                    state.detail.clear();
+                }
+                db.landing_save(
+                    &LandingSave {
+                        id,
+                        phase: state.phase.as_str(),
+                        head_sha: due.head_sha.as_deref(),
+                        merge_sha: None,
+                        state_json: &serde_json::to_string(&state).map_err(|e| e.to_string())?,
+                        next_poll: Some(now),
+                    },
+                    now,
+                )?;
+            }
+        }
         // A stored cancel skips the checks. Recall does its own fresh read.
         let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
@@ -3500,20 +3530,8 @@ impl DaemonState {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
-        // Still held, so the row is as the failed step found it or as a
-        // registration left it, and a landing that is over stays over.
-        if let Some(row) = db.landing(id)?.filter(|row| row.next_poll.is_some()) {
-            let at = now.saturating_add(started.elapsed().as_secs());
-            let retry = LandingSave {
-                id,
-                phase: &row.phase,
-                head_sha: row.head_sha.as_deref(),
-                merge_sha: row.merge_sha.as_deref(),
-                state_json: &row.state_json,
-                next_poll: Some(at.saturating_add(RETRY_SECS)),
-            };
-            db.landing_save(&retry, at)?;
-        }
+        let at = now.saturating_add(started.elapsed().as_secs());
+        db.landing_retry(id, at.saturating_add(RETRY_SECS))?;
         Err(failed)
     }
 

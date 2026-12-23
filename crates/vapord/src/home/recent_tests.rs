@@ -682,6 +682,43 @@ async fn the_first_request_names_a_session_that_a_person_started() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_mission_opening_stays_out_of_search_titles_and_the_closed_chat_preview() {
+    use vapor_proto::{home::Role, missions};
+
+    let bed = Bed::new().await;
+    let prompt = "You are the chat of a Vapor mission. The person talks to you here. \
+                  Vapor starts workers, reads their results, and checks on the mission.\n\n\
+                  The newest entries of the log:\n\n- w1: Inspect the fixtures.\n\n\
+                  The brief:\n\nFix the parser";
+    bed.asks(OTHER, prompt);
+    let mut chat = talks("one-chat", "claude", OTHER);
+    chat.state = TaskState::Exited;
+    chat.origin = TaskOrigin::Dispatch;
+    chat.title = "Parser cleanup".into();
+    chat.prompt = prompt.into();
+    chat.facets
+        .insert(missions::FACET.into(), missions::facet("one", Role::Chat));
+    bed.put(chat);
+
+    let found = |words: &str| sessions::search(&bed.state, words).0;
+    let hits = found("cleanup");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, "one-chat");
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &[&hits[0].id]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("one-chat"), ["Fix the parser"]);
+
+    // A terminal without a mission title takes its name from the first request.
+    bed.asks_codex(THIRD, prompt);
+    starts(&bed, "terminal", "codex", THIRD).await;
+    assert_eq!(title(&bed, "terminal").await, "Fix the parser");
+    assert_eq!(found("parser").len(), 2);
+    assert!(found("workers").is_empty());
+    assert!(found("fixtures").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_better_name_replaces_the_first_request_and_a_persons_name_stays() {
     let bed = Bed::new().await;
     bed.asks(OTHER, "Look at this");
