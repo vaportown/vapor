@@ -43,6 +43,16 @@ pub(crate) async fn clear(state: &DaemonState, block: &str, folder: &str) {
     }
 }
 
+/// Whether the Vapor that Rex started in a pane still runs there.
+pub(super) async fn runs_vapor(state: &DaemonState, block: &str) -> Result<bool, No> {
+    let layout = layout(state).unwrap_or_default();
+    let Some(pane) = layout.pane(block) else {
+        return Ok(false);
+    };
+    let seen = see(state, &pane.group, block).await?;
+    Ok(seen.is_some_and(|seen| seen["vapor"] == true))
+}
+
 /// Finds out what is in a pane that Vapor opened in `folder`, and ends a shell there that nobody
 /// has used.
 pub(super) async fn look(

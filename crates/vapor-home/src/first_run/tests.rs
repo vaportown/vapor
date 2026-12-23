@@ -20,6 +20,7 @@ const WIDE: Cx = Cx {
     focused: true,
     now: 0,
     utc_offset: 0,
+    pictures: false,
     room: None,
     tall: false,
     tiles: false,
@@ -58,6 +59,7 @@ fn rows_in(part: &FirstRun, home: &Home, cx: &Cx) -> Vec<String> {
     rows
 }
 
+// [settings.first-run]
 #[test]
 fn it_shows_only_the_next_thing() {
     let new = sample::first_run();
@@ -79,6 +81,15 @@ fn it_shows_only_the_next_thing() {
     assert_eq!(shown(&new, found.clone()), list);
     // The same before the daemon ever answered.
     assert_eq!(shown(&Home::empty(), found.clone()), list);
+    // Words that a narrow pane would cut stay away. The button says as much.
+    let row = |width, name: &str| {
+        let cx = Cx { width, ..WIDE };
+        let rows = rows_in(&FirstRun::showing(found.clone()), &new, &cx);
+        rows.into_iter().find(|row| row.starts_with(name)).unwrap()
+    };
+    assert_eq!(row(33, "Codex"), "Codex        signed in  Add");
+    assert_eq!(row(33, "Antigravity"), "Antigravity    Install");
+    assert_eq!(row(35, "Antigravity"), list[4]);
 
     let button = |here| shown(&new, here).swap_remove(1);
     let all = "> Add Claude Code, Codex, and Antigravity";

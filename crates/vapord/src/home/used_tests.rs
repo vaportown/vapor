@@ -471,6 +471,7 @@ fn a_copy_of_answers_that_nobody_remembers_counts_nothing() {
     assert_eq!(of_all(&mut bed), (0, ALL));
 }
 
+// [missions.fuel]
 #[test]
 fn a_week_is_today_and_the_six_days_before_it() {
     let mut bed = Bed::whole();
@@ -543,6 +544,7 @@ fn a_mission_from_before_the_counting_says_at_least() {
     assert_eq!(bed.fuel(), later);
 }
 
+// [missions.fuel]
 #[test]
 fn a_mission_without_any_use_has_no_number() {
     let mut bed = Bed::new();

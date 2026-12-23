@@ -434,7 +434,7 @@ mod tests {
         }
     }
 
-    // [move.same-client]
+    // [limit.switch]
     #[test]
     fn a_conversation_goes_to_another_login_and_back() {
         let (_root, a, b) = logins();
@@ -646,7 +646,7 @@ mod tests {
         [FIRST.into(), middle, last]
     }
 
-    // [move.same-client]
+    // [limit.switch]
     #[test]
     fn a_conversation_goes_along_with_the_files_that_it_builds_on() {
         let (_root, a, b) = logins();
@@ -695,7 +695,7 @@ mod tests {
         assert_eq!(read(&b), read(&a));
     }
 
-    // [move.same-client]
+    // [limit.switch]
     #[test]
     fn a_conversation_that_would_not_open_whole_stays_with_its_login() {
         let file = |login: &Path| login.join(DAY).join(name(".jsonl"));

@@ -20,6 +20,7 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,
@@ -485,7 +486,7 @@ fn the_highlight_stays_on_its_mission_when_the_order_changes() {
     assert_eq!(press(&mut part, &home, &[Code::Up, Code::Up]), Did::Pass);
 }
 
-// [missions.list]
+// [missions.list] [missions.fuel]
 #[test]
 fn the_bars_compare_the_active_missions() {
     let mut home = home();
@@ -858,6 +859,7 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
     );
 }
 
+// [screen.foot]
 #[test]
 fn the_bottom_row_writes_out_what_the_highlighted_row_had_to_shorten() {
     let home = home();
@@ -943,6 +945,12 @@ fn beside(width: u16, rows: u16) -> Cx {
     }
 }
 
+/// The heading above the preview of this mission.
+fn above(id: &str, home: &Home, width: u16) -> String {
+    let head = Missions::default().preview_head(id, home, &beside(width, 60));
+    text(&head.unwrap().rows(width, false, false))
+}
+
 #[test]
 fn the_preview_tells_the_whole_story() {
     let mut home = home();
@@ -951,10 +959,10 @@ fn the_preview_tells_the_whole_story() {
     let lines = part.preview("ship", &home, &beside(72, 60));
     let shown = text(&lines);
     let rows: Vec<_> = shown.lines().collect();
+    assert_eq!(above("ship", &home, 72), " ● Ship 0.8  working");
     assert_eq!(
-        rows[..11],
+        rows[..10],
         [
-            " ● Ship 0.8  1 worker",
             "   /src/vapor   next check in 20m   any model",
             "   118 fuel in 7 days   12,690 in all",
             "   One fuel is one US cent at API prices.",
@@ -970,10 +978,10 @@ fn the_preview_tells_the_whole_story() {
     let worker = home.session("ship-w1").unwrap();
     let small = beside(72, WORKER.0);
     let worker = tiles::preview(worker, home.recent("ship-w1"), &[], &home, &small);
-    assert_eq!(text(&lines[10..][..worker.len()]), text(&worker));
+    assert_eq!(text(&lines[9..][..worker.len()]), text(&worker));
     assert!(shown.contains("cargo test screen"), "{shown}");
     assert_eq!(
-        rows[30..],
+        rows[29..],
         [
             "",
             "",
@@ -984,6 +992,7 @@ fn the_preview_tells_the_whole_story() {
     );
     assert!(lines.iter().all(|line| line.key == "ship"));
     assert_eq!(part.preview("missions", &home, &beside(72, 60)), []);
+    assert_eq!(part.preview_head("missions", &home, &beside(72, 60)), None);
 }
 
 #[test]
@@ -1012,15 +1021,16 @@ fn a_brief_that_begins_with_the_title_doesnt_say_it_again() {
         let preview = part.preview("docs", home, &beside(72, 60));
         [draw(&part, home, 76), text(&preview)]
     };
-    // The daemon takes the title from the first line, without the signs before it.
+    // The daemon takes the title from the first line, without the signs before it. In the
+    // preview, the heading has it.
     home.missions[2].brief = "## Docs\n\nWrite all of them.".into();
-    for shown in shown(&home) {
-        assert_eq!(shown.matches("Docs").count(), 1, "{shown}");
+    for (shown, titles) in shown(&home).iter().zip([1, 0]) {
+        assert_eq!(shown.matches("Docs").count(), titles, "{shown}");
         assert_eq!(shown.matches("Write all of them.").count(), 1, "{shown}");
     }
     home.missions[2].brief = "Docs".into();
-    for shown in shown(&home) {
-        assert_eq!(shown.matches("Docs").count(), 1, "{shown}");
+    for (shown, titles) in shown(&home).iter().zip([1, 0]) {
+        assert_eq!(shown.matches("Docs").count(), titles, "{shown}");
     }
 }
 
@@ -1029,8 +1039,10 @@ fn a_tap_in_the_preview_opens_the_chat_or_a_worker() {
     let home = home();
     let mut part = Missions::default();
     let cx = beside(72, 60);
+    let head = part.preview_head("ship", &home, &cx).unwrap();
     let lines = part.preview("ship", &home, &cx).into_iter();
-    let taps: Vec<_> = lines.filter_map(|line| line.tap).collect();
+    let taps = lines.filter_map(|line| line.tap);
+    let taps: Vec<_> = head.tap.into_iter().chain(taps).collect();
     let opened: Vec<_> = taps.iter().map(|tap| part.tap(tap, &home, &cx)).collect();
     assert_eq!(opened, [open_session("ship"), open_session("ship-w1")]);
     // The daemon tells what the worker does only while somebody can see it. The other one is
@@ -1077,7 +1089,7 @@ fn every_word_of_the_preview_fits() {
     let part = Missions::default();
     for width in [48, 59, 60, 81] {
         let lines = part.preview("ship", &home, &beside(width, 60));
-        for line in &lines[1..] {
+        for line in &lines {
             let words: usize = line.left.iter().map(Piece::width).sum();
             let cells = usize::from(line.indent) + words;
             assert!(cells <= usize::from(width), "{}", line.text());
@@ -1092,13 +1104,31 @@ fn a_long_title_is_whole_in_the_preview() {
     let shown = text(&Missions::default().preview("ship", &home, &beside(48, 60)));
     let rows: Vec<_> = shown.lines().take(3).collect();
     assert_eq!(
+        above("ship", &home, 48),
+        " ● Move billing to its own service w…  working"
+    );
+    assert_eq!(
         rows,
         [
-            " ● Move billing to its own service  1 worker",
-            "   without a minute of rest",
+            "   Move billing to its own service without a",
+            "   minute of rest",
             "   /src/vapor   next check in 20m   any model",
         ]
     );
+    // Where the heading has all of it, nobody needs to read it twice.
+    home.missions[3].title = "Move billing to its own service".into();
+    let below = |home: &Home, width| {
+        let shown = text(&Missions::default().preview("ship", home, &beside(width, 60)));
+        shown.starts_with("   Move billing to its own service\n")
+    };
+    assert_eq!(
+        above("ship", &home, 45),
+        " ● Move billing to its own service  working"
+    );
+    assert!(!below(&home, 45));
+    assert!(below(&home, 44));
+    home.missions[3].state = MissionState::NeedsYou;
+    assert!(below(&home, 45));
 }
 
 #[test]
