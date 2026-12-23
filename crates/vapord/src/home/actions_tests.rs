@@ -1392,7 +1392,7 @@ async fn the_first_id_of_a_session_that_went_to_another_client_leads_to_that_ses
         task.account_id = Some(AccountId(login));
         state.hold_tasks().upsert(task.clone());
         db.upsert_task(&task).unwrap();
-        let sid = trail_session_id(client.as_str(), id).unwrap();
+        let sid = crate::trail::trail_session_id(client.as_str(), id).unwrap();
         db.remember_chapter_source(&state.host_id().0, &task, "birth", &sid)
             .unwrap();
     }
