@@ -36,11 +36,27 @@ macro_rules! trials {
 
 fn main() {
     #[cfg(unix)]
+    always_in_the_morning();
+    #[cfg(unix)]
     std::process::exit(harness::run(unix_e2e::TRIALS, unix_e2e::LONG_RUN));
     #[cfg(not(unix))]
     println!(
         "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
     );
+}
+
+/// The client's screens say "resets 10pm", and a session waits for a login that is back within
+/// ten minutes. So the tests run in a time zone where it is just after five in the morning.
+#[cfg(unix)]
+fn always_in_the_morning() {
+    use std::os::unix::process::CommandExt;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let zone = format!("XXX{}", (now / 3_600 % 24).cast_signed() - 5);
+    if std::env::var("TZ").as_ref() != Ok(&zone) {
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again.args(std::env::args_os().skip(1)).env("TZ", zone);
+        panic!("the tests don't start again: {}", again.exec());
+    }
 }
 
 #[cfg(unix)]
@@ -1753,7 +1769,22 @@ esac
         agy_notice_to_codex(turn, keys, samples::ANTIGRAVITY_USAGE_LIMIT);
     }
 
+    /// The samples name a time of day. A session stays where a login is back within ten minutes.
+    fn back_in_three_hours(frame: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
+        let local = now.saturating_add_signed(offset.into());
+        let (hour, minute) = ((local / 3_600 + 3) % 24, local / 60 % 60);
+        let half = if hour < 12 { "AM" } else { "PM" };
+        let time = format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1);
+        frame.replace("9:05 PM", &time)
+    }
+
     fn agy_notice_to_codex(turn: AgyTurn, keys: &'static [u8], frame: &str) {
+        let frame = &back_in_three_hours(frame);
         let dir = unique_temp_dir("agy-quota");
         let store = LocalPoolStore::in_memory();
         for (provider, name) in [
@@ -1768,6 +1799,9 @@ esac
             fs::create_dir_all(&profile).unwrap();
             let mut account = make_claude_account(&format!("{name}:a"), name, &profile);
             account.provider = provider;
+            if provider == ProviderKind::Codex {
+                account.usage = Some(claude_reading(0, 5, 5));
+            }
             store.upsert_account(account).unwrap();
         }
 
@@ -2409,6 +2443,7 @@ perl -MTime::HiRes=sleep -e '
         store.upsert_account(agy).unwrap();
         let mut codex = make_claude_account("codex:a", "codex", &dir);
         codex.provider = ProviderKind::Codex;
+        codex.usage = Some(claude_reading(0, 5, 5));
         store.upsert_account(codex).unwrap();
         let expected = format!("/model claude-opus-5-5-high {CONTINUE_PROMPT}");
         let first = dir.join("agy");
@@ -3639,6 +3674,58 @@ exit 8
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    // [limit.wait] With "Continue incomplete turns" off, nothing is typed after the reset. The
+    // session doesn't go on asking for the person either.
+    fn real_pty_a_session_with_nothing_to_continue_stops_waiting_after_the_reset() {
+        let dir = unique_temp_dir("stops-waiting");
+        let profile = dir.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let mut login = make_claude_account("claude:a", "Claude A", &profile);
+        login.usage = Some(claude_reading(60, 90, 50));
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(login.clone()).unwrap();
+        login.usage = Some(claude_reading(0, 0, 50));
+        let client = dir.join("client");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 1\ncat '{}'\n\
+                 for i in $(seq 80); do [ -e free ] && break; sleep 0.1; done\n\
+                 dd bs=64 count=1 of=typed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT)
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
+        config.auto_continue = false;
+        let program = client.to_string_lossy().into_owned();
+        let (waits, free) = (dir.join("waits"), dir.join("free"));
+        let screen = SharedBuf::default();
+        PtySessionRunner::new(config, ChangingPool::new(store, waits.clone(), login))
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec
+            })
+            .with_event_callback(move |event| {
+                let PoolEvent::SessionStatus { attention, .. } = event else {
+                    return;
+                };
+                if attention.is_some_and(|asks| asks.kind == AttentionKind::Limit) {
+                    fs::write(&waits, "").unwrap();
+                } else if waits.exists() {
+                    fs::write(&free, "").unwrap();
+                }
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert!(dir.join("free").exists(), "it asks for good:\n{screen}");
+        let typed = fs::read(dir.join("typed")).unwrap();
+        assert!(typed.is_empty(), "{typed:?}");
+    }
+
     /// Someone who presses a key at a waiting session and leaves nothing in its editor didn't
     /// take the session over. It goes on by itself once they have left.
     fn real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good() {
@@ -4046,11 +4133,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "captured:\n{captured}");
         assert_eq!(outcome.active_account_id, AccountId("claude:c".to_string()));
-        let a = AccountId("claude:a".into());
-        let b = AccountId("claude:b".into());
+        let [a, b, c] = ["claude:a", "claude:b", "claude:c"].map(|id| AccountId(id.into()));
+        // Each request names one login, by leaving out the others.
         assert_eq!(
             *exclusions.lock().unwrap(),
-            [vec![], vec![a.clone()], vec![a.clone(), b]]
+            [vec![], vec![a.clone(), c], vec![a.clone(), b]]
         );
         let [receipt] = outcome.handoff_receipts.as_slice() else {
             panic!("expected one commit, got {:?}", outcome.handoff_receipts)
@@ -4246,14 +4333,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            said.first().map(String::as_str),
-            Some(
-                "Claude Fable limit reached. No other harness took over: Account B is at its \
-                 limit too. To keep working, press Esc and switch models with /model."
-            ),
-            "captured:\n{captured}"
-        );
+        assert_waits_for_a(said.first(), "Claude Fable limit reached.", &captured);
         assert_eq!(
             *replacements.lock().unwrap(),
             1,
@@ -4378,13 +4458,19 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             } if attention.kind == AttentionKind::Limit => Some(attention.message.clone()),
             _ => None,
         });
-        assert_eq!(
-            said.as_deref(),
-            Some(
-                "Claude model limit reached. No other harness took over: Account B is at its \
-                 limit too. To keep working, press Esc and switch models with /model."
-            ),
-            "captured:\n{captured}"
+        assert_waits_for_a(said.as_ref(), "Claude model limit reached.", &captured);
+    }
+
+    /// The person learns which login is back first, and that another model goes on at once. The
+    /// time depends on the hour of the test.
+    fn assert_waits_for_a(said: Option<&String>, limit: &str, captured: &str) {
+        let start = format!(
+            "{limit} No other login took over: Account B is at its limit too. Account A is back "
+        );
+        let end = "To keep working, press Esc and switch models with /model.";
+        assert!(
+            said.is_some_and(|said| said.starts_with(&start) && said.ends_with(end)),
+            "{said:?}, captured:\n{captured}"
         );
     }
 
@@ -4506,11 +4592,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             .unwrap()
     }
 
-    /// A Codex client at its limit gets one earned reset redeemed in place. The client
-    /// redraws its refusal in two pieces; that is the same limit, so nothing is claimed
-    /// again. Once the person types a turn at the prompt and submits it, and the client
-    /// refuses it, that limit is a new one, and a reset is claimed for it, though no screen
-    /// at work was read between.
+    /// Vapor claims the free reset of a Codex login at its limit, and the session goes on
+    /// there. The client redraws its refusal in two pieces; that is the same limit, so nothing
+    /// is claimed again. Once the person types a turn at the prompt and submits it, and the
+    /// client refuses it, that limit is a new one, and a reset is claimed for it, though no
+    /// screen at work was read between.
     fn real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces() {
         let dir = unique_temp_dir("reset-redrawn");
         let cfg = dir.join("cfg-a");
@@ -4521,10 +4607,24 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         }});
         fs::write(&rollout, format!("{meta}\n")).unwrap();
         let reset = signal_fifo(&dir.join("reset.fifo"));
-        let store = LocalPoolStore::in_memory();
-        let mut account = make_claude_account("codex:a", "Codex A", &cfg);
-        account.provider = ProviderKind::Codex;
-        store.upsert_account(account).unwrap();
+        let store = Arc::new(LocalPoolStore::in_memory());
+        // What the daemon knows about the login, which offers a free reset until it claims one.
+        let read = {
+            let (store, cfg) = (Arc::clone(&store), cfg.clone());
+            move |week, free: bool| {
+                let mut login = make_claude_account("codex:a", "Codex A", &cfg);
+                login.provider = ProviderKind::Codex;
+                login.usage = Some(claude_reading(0, 0, week));
+                let reset = free.then_some(vapor_core::order::FreeReset {
+                    ends: None,
+                    claimed_at: None,
+                });
+                vapor_providers::at_limit::Notes { at_work: 0, reset }.put_on(&mut login);
+                store.upsert_account(login).unwrap();
+            }
+        };
+        read(50, true);
+        let at_limit = read.clone();
         let refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         // This time Codex replaces the editor with the model offer. Check
@@ -4578,25 +4678,21 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             }
             let _ = keys.send(b"go\r".to_vec());
         });
-        let outcome = PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::from_shared(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script.clone();
                 spec.argv.clear();
                 spec
             })
             .with_event_callback(move |event| {
-                if matches!(
-                    event,
-                    PoolEvent::LimitHit {
-                        resolved_by_reset: true,
-                        ..
-                    }
-                ) {
-                    writeln!(&reset, "restored").unwrap();
+                if matches!(event, PoolEvent::LimitHit { .. }) {
+                    at_limit(100, true);
                 }
             })
             .with_claim_reset_callback(move |account| {
                 counted.fetch_add(1, Ordering::SeqCst);
+                read(0, false);
+                writeln!(&reset, "restored").unwrap();
                 Some(ClaimResetResponse {
                     account_id: account.id.clone(),
                     provider: account.provider,
@@ -4620,7 +4716,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         let (first, second) = captured.split_once("WAITING").unwrap();
         for turn in [first, second] {
             assert_eq!(
-                turn.matches("Earned reset redeemed").count(),
+                turn.matches("Free reset claimed on Codex A").count(),
                 1,
                 "{captured}"
             );
@@ -6331,6 +6427,170 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
         );
     }
 
+    // [settings.now]
+    /// The person turns the switch off while the session runs. Its next Claude Code doesn't go
+    /// on by itself after a limit any more.
+    fn real_pty_a_later_client_follows_the_switch_of_that_time() {
+        let dir = unique_temp_dir("later-switch");
+        let saved = dir.join(vapor_proto::settings::Saved::FILE);
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        let (first, next) = (dir.join("first"), dir.join("next"));
+        // The session reads its settings ten times a second.
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+printf '%s' "$*" > first-args
+stty raw -echo min 0 time 20
+cat '{}'
+printf '%s' '{{"continue-turns":false}}' > new
+mv new '{}'
+{}
+cat '{}'
+sleep 30
+"#,
+                frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                saved.display(),
+                read_key("nothing"),
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU),
+            ),
+        );
+        write_executable_script(
+            &next,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+printf '%s' "$*" > next-args
+stty raw -echo min 0 time 20
+cat '{}'
+{}
+"#,
+                dir.join("idle.frame").display(),
+                read_key("nothing"),
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let home = Some(dir.to_path_buf());
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(config.follow_settings(Default::default(), false, home, |_| None))
+            .unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for login in [&a, &b] {
+            fs::create_dir(login).unwrap();
+        }
+        let logins = [("claude:a", &*a, &*first), ("claude:b", &*b, &*next)];
+        let (outcome, screen, _, _) = run_claude_pool(config, &logins);
+        assert_eq!(outcome.unwrap().exit_code, 0, "{screen}");
+        for (args, asks) in [("first-args", false), ("next-args", true)] {
+            let args = fs::read_to_string(dir.join(args)).unwrap();
+            let key = r#""autoContinueAtUsageLimit":false"#;
+            assert_eq!(args.contains(key), asks, "{args}\n{screen}");
+        }
+    }
+
+    // [sessions.options]
+    /// The person picks a conversation in Claude Code's own list. It ran at `max` with Ultra, and
+    /// the client leaves out both. One with both takes its place, and gets what the person typed
+    /// while it started. If that one can't start, the first one goes on and gets the words.
+    fn real_pty_a_conversation_from_claude_codes_list_gets_max_and_ultra_back() {
+        const ID: &str = "0f8e6c1a-aaaa-4bbb-8ccc-00000000000a";
+        const MESSAGE: &str = "Also cover the timeout.\r";
+        for (then, gets, not) in [
+            ("sleep 0.6", "second", "first"),
+            ("sleep 0.6; exit 3", "first", "second"),
+        ] {
+            let dir = unique_temp_dir("own-list");
+            let cwd = dir.to_string_lossy().into_owned();
+            let profile = dir.join("a");
+            let project = profile.join("projects").join(slug_for_cwd(&cwd));
+            fs::create_dir_all(&project).unwrap();
+            fs::create_dir_all(profile.join("sessions")).unwrap();
+            let rows = [
+                serde_json::json!({"type":"attachment","sessionId":ID,"cwd":cwd,
+                    "attachment":{"type":"ultra_effort_enter"}}),
+                serde_json::json!({"type":"user","sessionId":ID,"cwd":cwd,
+                    "message":{"role":"user","content":"Move the export."}}),
+                serde_json::json!({"type":"assistant","sessionId":ID,"cwd":cwd,"effort":"max",
+                    "message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-6",
+                        "stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}),
+            ];
+            let rows = rows.map(|row| format!("{row}\n")).concat();
+            fs::write(project.join(format!("{ID}.jsonl")), rows).unwrap();
+            let client = dir.join("client.sh");
+            // The first one waits for the Enter in its list.
+            write_executable_script(
+                &client,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+case " $* " in
+*" --resume {ID} "*)
+    printf '%s\n' "$@" > second-args
+    {then}
+    name=second;;
+*)
+    dd bs=1 count=1 > /dev/null 2>&1
+    name=first;;
+esac
+printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{ID}","status":"idle"}}' $$ > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{idle}'
+dd bs=1 count={size} of=$name-words 2>/dev/null
+"#,
+                    idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                    size = MESSAGE.len(),
+                ),
+            );
+            let store = LocalPoolStore::in_memory();
+            let login = make_claude_account("claude:a", "A", &profile);
+            store.upsert_account(login).unwrap();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+            config.extra_args = vec!["--resume".into()];
+            config.pace = fast_pace();
+            config.primer = false;
+            config.handoff_dir = dir.join("handoffs");
+            let (tx, typed) = mpsc::channel();
+            let started = dir.join("second-args");
+            let person = std::thread::spawn(move || {
+                tx.send(b"\r".to_vec()).unwrap();
+                let until = std::time::Instant::now() + Duration::from_secs(15);
+                while !started.exists() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                for part in MESSAGE.as_bytes().chunks(5) {
+                    let _ = tx.send(part.to_vec());
+                }
+            });
+            let screen = SharedBuf::default();
+            let outcome = PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .run_with_writer(screen.clone(), Some(typed))
+                .unwrap();
+            person.join().unwrap();
+            let screen = screen.as_string();
+            assert_eq!(outcome.exit_code, 0, "{screen}");
+            let args = fs::read_to_string(dir.join("second-args")).unwrap();
+            for option in [
+                "--model\nclaude-opus-5-6\n",
+                "--effort\nmax\n",
+                r#""ultracode":true"#,
+            ] {
+                assert!(args.contains(option), "no {option} in {args}");
+            }
+            let words = |name: &str| fs::read_to_string(dir.join(format!("{name}-words")));
+            assert_eq!(words(gets).unwrap(), MESSAGE, "{screen}");
+            assert!(words(not).unwrap_or_default().is_empty(), "{screen}");
+        }
+    }
+
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
         check_continuation(true, false, false);
     }
@@ -7915,14 +8175,16 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         Vec<PoolEvent>,
         Vec<(String, Option<String>)>,
     ) {
-        run_claude_pool_and_report(config, harnesses, |_| {})
+        run_claude_pool_and_report(config, harnesses, None, |_| {})
     }
 
-    /// The same, with what the session reports about its limits.
+    /// The same, with what the session reports about its limits. The last login can join once a
+    /// file exists.
     #[allow(clippy::type_complexity)]
     fn run_claude_pool_and_report(
         config: RunnerConfig,
         harnesses: &[(&str, &Path, &Path)],
+        joins: Option<PathBuf>,
         report: impl Fn(vapor_proto::LimitProgress) + Send + Sync + 'static,
     ) -> (
         Result<vapor::SessionOutcome, String>,
@@ -7932,6 +8194,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     ) {
         let store = LocalPoolStore::in_memory();
         let mut scripts = Vec::new();
+        let mut late = None;
         for (id, cfg, script) in harnesses {
             let mut account = make_claude_account(id, &format!("Account {id}"), cfg);
             if id.starts_with("codex") {
@@ -7939,14 +8202,24 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             } else if id.starts_with("antigravity") {
                 account.provider = ProviderKind::Antigravity;
             }
-            store.upsert_account(account).unwrap();
             scripts.push((id.to_string(), script.to_string_lossy().into_owned()));
+            if joins.is_some() && scripts.len() == harnesses.len() {
+                account.usage = Some(claude_reading(0, 10, 10));
+                late = Some(account);
+            } else {
+                store.upsert_account(account).unwrap();
+            }
         }
+        let pool = ChangingPool {
+            store,
+            when: joins.unwrap_or_default(),
+            then: Mutex::new(late),
+        };
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let seen = Arc::clone(&spawned);
         let (events, sink) = event_log();
         let host_out = SharedBuf::default();
-        let outcome = PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::new(config, pool)
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = scripts
                     .iter()
@@ -9656,9 +9929,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             assert_eq!(outcome.active_account_id, a);
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert!(outcome.handoff_receipts.is_empty());
+            let [b, c] = ["b", "c"].map(|id| AccountId(id.into()));
             assert_eq!(
                 *exclusions.lock().unwrap(),
-                [vec![], vec![a.clone()], vec![a, AccountId("b".into())]]
+                [vec![], vec![a.clone(), c], vec![a, b]]
             );
             for path in ["second-input", "third-input"] {
                 let received = fs::read(dir.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -10033,15 +10307,30 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
 
     // [limit.other-client]
     fn real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room() {
-        check_cross_provider(true, CodexStartup::Ready, true);
+        check_cross_provider(true, CodexStartup::Ready, Begins::Named);
+    }
+
+    // [limit.other-client] [sessions.reopen]
+    /// Codex can't open a conversation of Claude Code, so it gets a handoff.
+    fn real_pty_a_claude_session_that_opens_again_goes_to_codex() {
+        check_cross_provider(true, CodexStartup::Ready, Begins::Again);
     }
 
     fn check_cross_provider_rotation(pin_initial_provider: bool, startup: CodexStartup) {
-        check_cross_provider(pin_initial_provider, startup, false);
+        check_cross_provider(pin_initial_provider, startup, Begins::ByHand);
     }
 
-    /// With `named`, the session was started on Opus, as one from the prompt is.
-    fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, named: bool) {
+    /// How the session begins that goes to another client.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Begins {
+        ByHand,
+        /// On Opus, as one from the prompt does.
+        Named,
+        /// With a conversation from before a restart, whose turn was cut off.
+        Again,
+    }
+
+    fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, begins: Begins) {
         // [limit.other-client] Both clients can use the same address.
         const BANNER: &str = "── Continued in Codex, demo@example.com ──";
         let dir = unique_temp_dir("cross-provider");
@@ -10259,13 +10548,33 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.extra_args = vec!["--permission-mode".to_string(), "plan".to_string()];
         // Claude prints only the limit menu. It never echoes or records the request.
         const REQUEST: &str = "Find the failing parser test.\nExplain it before editing.";
-        if named {
+        const OPENED: &str = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        if begins != Begins::ByHand {
             config.initial_prompt = Some(REQUEST.into());
             config.model = None;
             config.started = Some((
                 dir.to_path_buf(),
                 vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None),
             ));
+        }
+        if begins == Begins::Again {
+            let project = cfg_a.join("projects").join(slug_for_cwd(&config.cwd));
+            fs::create_dir_all(&project).unwrap();
+            let asked = serde_json::json!({
+                "type": "user", "sessionId": OPENED, "cwd": config.cwd,
+                "timestamp": "2026-12-22T12:00:00.000Z",
+                "message": {"role": "user", "content": REQUEST},
+            });
+            fs::write(
+                project.join(format!("{OPENED}.jsonl")),
+                format!("{asked}\n"),
+            )
+            .unwrap();
+            config.initial_prompt = Some(CONTINUE_PROMPT.into());
+            config.resume = Some(vapor::swap::ResumeConversation {
+                id: OPENED.into(),
+                account: AccountId("claude:a".into()),
+            });
         }
         config.primer = false;
         let (a, b) = (
@@ -10322,8 +10631,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             !args.contains("opus") && !args.contains("--permission-mode"),
             "Claude's options reached Codex: {args:?}"
         );
+        assert!(!args.contains(OPENED), "{args:?}");
         let receipt = &outcome.handoff_receipts[0];
-        if named {
+        if begins == Begins::Again {
+            let bundle = committed_bundle(&dir.join("handoffs"), receipt);
+            let told = serde_json::to_string(&bundle).unwrap();
+            assert!(told.contains("Find the failing parser test."), "{told}");
+        }
+        if begins == Begins::Named {
             let bundle = committed_bundle(&dir.join("handoffs"), receipt);
             assert_eq!(bundle.active_prompt.as_deref(), Some(REQUEST));
             assert!(
@@ -11026,14 +11341,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 tx.send(b"x".to_vec()).unwrap();
             })
         });
-        let claims = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&claims);
         let outcome = PtySessionRunner::new(config, ObservedPool::new(store, Some(signal)))
             .with_event_callback(sink)
-            .with_claim_reset_callback(move |_| {
-                counted.fetch_add(1, Ordering::SeqCst);
-                None
-            })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
@@ -11172,10 +11481,6 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 if reason == expected
             )));
         }
-        assert_eq!(
-            claims.load(Ordering::SeqCst),
-            u64::from(refused && login_refusal.is_none())
-        );
         if resumed
             || typing_at_launch
             || new_turn
@@ -12067,14 +12372,6 @@ perl -0777 -e '
                     signal.write_all(b"ready\n").unwrap();
                 }
             })
-            .with_claim_reset_callback(move |account| {
-                assert_eq!(
-                    account.id.0,
-                    if disputed { "codex:a" } else { "codex:b" },
-                    "A warning must not spend a reset"
-                );
-                None
-            })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = match account.id.0.as_str() {
                     "codex:a" => {
@@ -12567,7 +12864,8 @@ perl -0777 -e '
         /// One more login takes what Vapor types, and reaches its own limit before its client
         /// writes anything.
         refused: bool,
-        /// What Antigravity does when its login comes first, until it reaches a limit of its own.
+        /// What Antigravity does until it reaches a limit of its own. The next login only joins
+        /// once this client runs, because it would come first.
         between: Option<&'a str>,
         /// The next login.
         next: &'a str,
@@ -12674,9 +12972,12 @@ exit 8
             if self.refused {
                 pool.push(("claude:c", c.as_path(), last));
             }
-            let script = dir.join("between");
+            let (script, began) = (dir.join("between"), dir.join("began"));
             if let Some(does) = self.between {
-                write_executable_script(&script, &format!("#!/bin/sh\n{WATCHDOG}\n{does}"));
+                write_executable_script(
+                    &script,
+                    &format!("#!/bin/sh\n{WATCHDOG}\n: > '{}'\n{does}", began.display()),
+                );
                 pool.insert(
                     1,
                     ("antigravity:a", antigravity.as_path(), script.as_path()),
@@ -12684,8 +12985,9 @@ exit 8
             }
             let ended = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&ended);
+            let joins = self.between.map(|_| began);
             let (result, output, events, _) =
-                run_claude_pool_and_report(config, &pool, move |facts| {
+                run_claude_pool_and_report(config, &pool, joins, move |facts| {
                     seen.fetch_or(facts.first_answer_at_secs.is_some(), Ordering::SeqCst);
                 });
             let outcome = result.unwrap();
@@ -13895,6 +14197,130 @@ sleep 15
     }
 
     // [limit.switch]
+    // [sessions.options]
+    /// Claude Code asks about each folder of `--add-dir` that its login doesn't trust. The
+    /// person added this one in the session, so nobody has to answer again: not after a move,
+    /// and not when the session opens again.
+    fn real_pty_a_folder_that_the_person_added_needs_no_second_yes() {
+        const ID: &str = "11111111-2222-4333-8444-00000000000a";
+        for moves in [true, false] {
+            let dir = unique_temp_dir("added-folder");
+            let root = dir.canonicalize().unwrap();
+            let (app, library) = (root.join("app"), root.join("library"));
+            for folder in [&app, &library, &root.join("a"), &root.join("b")] {
+                fs::create_dir_all(folder).unwrap();
+            }
+            let cwd = app.to_string_lossy().into_owned();
+            let library = library.to_string_lossy().into_owned();
+            let says = format!(
+                "<local-command-stdout>Added \x1b[1m{library}\x1b[22m as a working directory for \
+                 this session</local-command-stdout>"
+            );
+            let row = |source: Option<&str>, content: &str| {
+                serde_json::json!({"type": "user", "sessionId": ID, "rowSource": source,
+                    "message": {"role": "user", "content": content}})
+            };
+            let rows = root.join("rows");
+            let said = [row(None, "Finish the export."), row(Some("local"), &says)];
+            fs::write(&rows, said.map(|row| format!("{row}\n")).concat()).unwrap();
+            let slug = slug_for_cwd(&cwd);
+
+            let question = samples::CLAUDE_ADDED_FOLDER_QUESTION.replace(samples::FOLDER, &library);
+            let on_yes = question
+                .replace(" ❯ No, start", "   No, start")
+                .replace("   Yes, add", " ❯ Yes, add");
+            assert_ne!(on_yes, question);
+            let then = if moves {
+                "IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received"
+            } else {
+                "exit 0"
+            };
+            let asks = root.join("asks");
+            write_executable_script(
+                &asks,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+printf '%s\n' "$*" >> args
+stty raw -echo
+cat '{}'
+case "$(dd bs=1 count=3 2>/dev/null)" in *B) ;; *) exit 5;; esac
+cat '{}'
+[ "$(dd bs=1 count=1 2>/dev/null)" = "$(printf '\r')" ] || exit 6
+stty sane
+stty -echo
+cat '{}'
+{then}
+"#,
+                    frame_file(&dir, "on-no", &question),
+                    frame_file(&dir, "on-yes", &on_yes),
+                    frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                ),
+            );
+            let first = root.join("first");
+            write_executable_script(
+                &first,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+set -eu
+while [ "$1" != "--session-id" ]; do shift; done
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$2.jsonl"
+mkdir -p "$(dirname "$log")" "$CLAUDE_CONFIG_DIR/sessions"
+now=$({STAMP})
+sed "s/{ID}/$2/" '{}' > "$log"
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$2"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"'"$2"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{}'
+IFS= read -r unexpected || :
+exit 8
+"#,
+                    rows.display(),
+                    frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT),
+                ),
+            );
+
+            let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+            config.pace = fast_pace();
+            config.primer = false;
+            config.auto_continue = true;
+            config.handoff_dir = root.join("handoffs");
+            let (a, b) = (root.join("a"), root.join("b"));
+            let harnesses = if moves {
+                vec![
+                    ("claude:a", a.as_path(), first.as_path()),
+                    ("claude:b", b.as_path(), asks.as_path()),
+                ]
+            } else {
+                let folder = a.join("projects").join(&slug);
+                fs::create_dir_all(&folder).unwrap();
+                let log = folder.join(format!("{ID}.jsonl"));
+                fs::write(log, fs::read(&rows).unwrap()).unwrap();
+                config.extra_args = vec![format!("--add-dir={library}")];
+                config.resume = Some(vapor::swap::ResumeConversation {
+                    id: ID.into(),
+                    account: AccountId("claude:a".into()),
+                });
+                vec![("claude:a", a.as_path(), asks.as_path())]
+            };
+            let (outcome, screen, _, _) = run_claude_pool(config, &harnesses);
+            let args = fs::read_to_string(app.join("args")).unwrap_or_default();
+            assert_eq!(outcome.unwrap().exit_code, 0, "{args}\n{screen}");
+            assert_eq!(args.lines().count(), 1, "{args}\n{screen}");
+            for given in [&*format!("--add-dir={library}"), "--resume "] {
+                assert!(args.contains(given), "{given}: {args}");
+            }
+            if moves {
+                let line = fs::read_to_string(app.join("received")).unwrap();
+                assert_eq!(line, CONTINUE_PROMPT);
+            } else {
+                // Nobody is told that the session waits for them.
+                assert!(!screen.contains("\x1b]7501;state=blocked"), "{screen}");
+            }
+        }
+    }
+
+    // [limit.switch]
     /// The next login opens the conversation that runs. Where its Claude Code can't, one more
     /// login gets a try. After that, work that was cut off goes on in a new conversation with
     /// the handoff, and a session that has nothing to do stays where it is. About a long
@@ -14412,9 +14838,9 @@ exit 8
         a.usage = Some(claude_reading(0, 50, 50));
         store.upsert_account(a.clone()).unwrap();
         a.readiness = readiness;
-        store
-            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
-            .unwrap();
+        let mut b = make_claude_account("claude:b", "Account B", &cfg_b);
+        b.usage = Some(claude_reading(0, 5, 5));
+        store.upsert_account(b).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.pace = fast_pace();
         config.primer = false;
@@ -15434,6 +15860,9 @@ exit(-e 'known' ? 0 : 57);
             fs::create_dir_all(profile).unwrap();
             let mut account = make_claude_account(id, id, profile);
             account.provider = provider;
+            if provider == ProviderKind::Codex {
+                account.usage = Some(claude_reading(0, 5, 5));
+            }
             store.upsert_account(account).unwrap();
         }
         let (folder, file, rows, refusal) = if provider == ProviderKind::Codex {
@@ -15618,6 +16047,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
+        real_pty_a_later_client_follows_the_switch_of_that_time,
+        real_pty_a_conversation_from_claude_codes_list_gets_max_and_ultra_back,
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
@@ -15639,8 +16070,10 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_message_that_arrives_during_a_move_reaches_the_next_client,
         real_pty_a_long_conversation_moves_while_its_client_keeps_writing,
         real_pty_a_long_conversation_moves_from_a_refusal_above_the_prompt,
+        real_pty_a_folder_that_the_person_added_needs_no_second_yes,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
         real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait,
+        real_pty_a_session_with_nothing_to_continue_stops_waiting_after_the_reset,
         real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_claude_moves_a_turn_off_a_held_account,
@@ -15677,6 +16110,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
+        real_pty_a_claude_session_that_opens_again_goes_to_codex,
         real_pty_permission_changes_apply_between_two_requests,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,

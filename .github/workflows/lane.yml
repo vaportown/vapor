@@ -42,7 +42,7 @@ jobs:
         # rex/next holds a merge that isn't on rex-first yet. It only has to compile.
         # Marks in the message of a lane's newest commit add parts, and rex-first always has them.
         part: >-
-          ${{ fromJSON('["trial-linux-arm"]') }}
+          ${{ fromJSON('["trial-linux-arm", "trial-linux"]') }}
     steps:
       - &checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0

@@ -74,8 +74,9 @@ def at_its_limit(home):
     me.tap("Mission")
     me.key("enter")
     me.sees("1 active", "Keep the suite green")
-    home.client("I read it first.", 200)
+    # The manager looks at a new mission after two minutes, but at once when the person changes it.
     home.vapor("mission", "edit", "Keep the suite green", "--limit", "2")
+    home.client("I read it first.", 200)
     me.sees("of its 2 fuel", "Raise the limit, wait, or pause?", within=60)
     me.picture("asks-at-its-limit")
     finish("Fix the screen test")
@@ -107,34 +108,3 @@ def at_its_limit(home):
         db.execute("ALTER TABLE used_days RENAME COLUMN elsewhere TO output")
     me.misses("Goes on without a count of its fuel.", "at least", within=60)
     me.picture("counts-again")
-
-
-def timed(wait):
-    def walk(home):
-        import time
-        home.login("claude")
-        home.begin()
-        turn = {"when": "Keep the suite green", "next_check": 3600, "done": False}
-        home.set("manager", [{**turn, "status": "One worker.", "actions": [
-            {"do": "start", "client": "claude", "model": "opus", "effort": None, "brief": "Fix the screen test"}]}])
-        home.plan(**{"Fix the screen test": [["work", 2], ["say", "I read it first."], ["work", 900]]})
-        me = home.screen()
-        me.sees("Describe the work", "Opus")
-        time.sleep(wait)
-        began = time.time()
-        me.type("Keep the suite green")
-        me.key("tab")
-        me.tap("Mission")
-        me.key("enter")
-        me.sees("1 active", "Keep the suite green")
-        try:
-            home.client("I read it first.", 250)
-        finally:
-            me.picture("then")
-            for r in home.calls():
-                more = " ".join(str(r.get(k, ""))[:110].replace("\n", " ") for k in ("args", "prompt", "answer", "step"))
-                home.say(f"CALL {r['at'] - began:7.1f} {r['client']} {r['pid']} {r['is']} {more}")
-            home.say("LOG", home.log("vapord"))
-            home.say("MISSION", home.vapor("mission", "log", "Keep the suite green"))
-    walk.says, walk.limit, walk.new = ("missions.limit",), 390, True
-    return walk

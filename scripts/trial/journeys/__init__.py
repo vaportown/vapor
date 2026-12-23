@@ -28,7 +28,5 @@ def journey(*says, limit=60, new=False, classic=False):
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
 
-from journeys.missions import timed
-
-for wait in (0, 100):
-    JOURNEYS[f"missions.timed-{wait}"] = timed(wait)
+for n in range(2, 4):
+    JOURNEYS[f"missions.at-its-limit-{n}"] = JOURNEYS["missions.at-its-limit"]

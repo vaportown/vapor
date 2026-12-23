@@ -25,6 +25,10 @@ pub const CLAUDE_AUTO_REVIEW_ARGS: [&str; 2] = ["--permission-mode", "auto"];
 /// Antigravity's native automatic execution mode.
 pub const ANTIGRAVITY_AUTO_REVIEW_ARGS: [&str; 2] = ["--mode", "auto"];
 
+/// Every client has this option for one more folder. As two words, Claude Code would take the
+/// words after them for folders too.
+pub const ADD_FOLDER: &str = "--add-dir=";
+
 const WORKSPACE: &str = r#"sandbox_mode="workspace-write""#;
 const READ_ONLY: &str = r#"sandbox_mode="read-only""#;
 const AUTO_REVIEW: &str = r#"approvals_reviewer="auto_review""#;

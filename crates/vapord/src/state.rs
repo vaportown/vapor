@@ -1473,6 +1473,7 @@ impl DaemonState {
     }
 
     /// Reads the session table without copying it. `read` must not lock the table again.
+    #[track_caller]
     pub(crate) fn with_tasks<T>(&self, read: impl FnOnce(&TaskStore) -> T) -> Option<T> {
         self.inner.tasks.read().ok().map(|tasks| read(&tasks))
     }
@@ -2932,6 +2933,7 @@ impl DaemonState {
 
     /// Keep the live task identity fixed through a session-control handoff or settings
     /// transaction. Reattachment uses the write side of this same lock.
+    #[track_caller]
     pub(crate) fn with_approval_task<T>(
         &self,
         id: &str,
@@ -4221,7 +4223,20 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, use_reserve, false).await
+        self.acquire_next(req, local, use_reserve, None).await
+    }
+
+    /// For a move. Grants nothing when more than `at_work` sessions work on the login that it
+    /// goes to. Another one was faster then, and the session has to look again.
+    pub(crate) async fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        local: bool,
+        use_reserve: bool,
+        at_work: Option<u32>,
+    ) -> io::Result<Option<Lease>> {
+        self.acquire_by(req, local, use_reserve, false, at_work)
+            .await
     }
 
     /// For a session that opens again while no login of its client has room.
@@ -4230,7 +4245,7 @@ impl DaemonState {
         req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, false, true).await
+        self.acquire_by(req, local, false, true, None).await
     }
 
     async fn acquire_by(
@@ -4239,14 +4254,12 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
         at_limit: bool,
+        at_work: Option<u32>,
     ) -> io::Result<Option<Lease>> {
-        if local
-            && req.allow_cross_provider
-            && !self.usage_notes().same_client()
-            && self.inner.policy.allow_cross_provider
-            && !req.exclude_accounts.is_empty()
-        {
-            self.probe_before_cross_provider(&req).await;
+        if local && !req.exclude_accounts.is_empty() {
+            let mut moves = req.clone();
+            moves.allow_cross_provider &= !self.usage_notes().same_client();
+            self.probe_before_move(&moves).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
         let closed = crate::missions::closed_to(self, &req.session_id).await;
@@ -4296,7 +4309,7 @@ impl DaemonState {
                     slot: &slot,
                     reserve: reserve.as_deref(),
                 };
-                self.lease_in_order(&mut ledger, &req, now, selection, &resting)
+                self.lease_in_order(&mut ledger, &req, now, selection, &resting, at_work)
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);
