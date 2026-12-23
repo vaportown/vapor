@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 VERSION = "0.68.0"
-REPLY_HARNESS = "terminal_replies::short_replies_cannot_hide_submit_or_cancel"
+REPORT_HARNESS = "terminal_input::short_reports_cannot_hide_submit_or_cancel"
 # Keep these expectations independent of source discovery. Moving a harness to
 # another file cannot turn off verification. Renaming one requires review.
 EXPECTED = {
@@ -29,9 +29,9 @@ EXPECTED = {
     "screen::kani_proofs::proof_scrollback_cap_under_repeated_line_feeds": (
         "scrollback cap reached",
     ),
-    REPLY_HARNESS: (
-        "complete six-byte terminal reply", "return after a reply",
-        "line feed after a reply", "cancel after a reply",
+    REPORT_HARNESS: (
+        "complete six-byte terminal report", "return after a report",
+        "line feed after a report", "cancel after a report",
     ),
 }
 
@@ -96,7 +96,7 @@ def check(report, status, selected=tuple(EXPECTED)):
             required = {("screen::kani_proofs::assert_invariants", f"assertion failed: {expr}")
                         for expr in SCREEN_ASSERTIONS}
             required.add((name, "assertion failed: screen.screen_epoch >= prev_epoch"))
-        elif name == REPLY_HARNESS:
+        elif name == REPORT_HARNESS:
             required = {(name, f"assertion failed: {expr}") for expr in (
                 "rest.len() < len", "read[0] == 0x1b",
                 r"index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3)",
