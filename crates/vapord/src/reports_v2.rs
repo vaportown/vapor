@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
-use vapor_proto::PoolEvent;
+use vapor_proto::{PoolEvent, SwitchMissedWhy};
 
 use crate::state::DaemonState;
 use crate::tokens::Writer;
@@ -43,7 +43,7 @@ pub(crate) const MAX_SESSION_ID: usize = 128;
 const MAX_NATIVE_ID: usize = 128;
 
 /// The event types a wrapper reports, in the order a session produces them.
-pub(crate) const REPORTED: [&str; 9] = [
+pub(crate) const REPORTED: [&str; 11] = [
     "session.started",
     "session.activity.changed",
     "session.titled",
@@ -52,6 +52,8 @@ pub(crate) const REPORTED: [&str; 9] = [
     "approval.decided",
     "harness.limit.reached",
     "session.switch.committed",
+    "session.switch.failed",
+    "session.switch.cancelled",
     "session.ended",
 ];
 
@@ -126,7 +128,6 @@ async fn report(
 /// A report as the route reads it.
 struct Report {
     progress: Option<vapor_proto::LimitProgress>,
-    waiting_on: Option<vapor_proto::AccountId>,
     id: String,
     session: String,
     event: PoolEvent,
@@ -183,6 +184,7 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             | PoolEvent::ApprovalUpdated(_)
             | PoolEvent::HandoffCommitted(_)
             | PoolEvent::NativeSessionCopied(_)
+            | PoolEvent::SwitchMissed(_)
     );
     // Native session ids go into the log as they are: hold them to what an id can be.
     if let PoolEvent::NativeSessionCopied(copy) = &event
@@ -227,17 +229,7 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
     let progress = map["event"]
         .get("limit_progress")
         .and_then(|p| serde_json::from_value(p.clone()).ok());
-    // A failed launch alone does not mean the session waited. Only the
-    // report that no login had room establishes that.
-    let waiting_on = if event_type == "session.switch.failed" && map["event"]["why"] == "no_room" {
-        map["event"]["account_id"]
-            .as_str()
-            .map(|id| vapor_proto::AccountId(id.to_owned()))
-    } else {
-        None
-    };
     Ok(Report {
-        waiting_on,
         id,
         session,
         event,
@@ -248,14 +240,16 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
 // Called once for a new authenticated report, before acknowledging it.
 // Missing history must never prevent the wrapper from carrying on.
 fn record_limit(state: &DaemonState, report: &Report) {
-    if let Some(account) = &report.waiting_on {
-        if let Ok(db) = state.vapor_store() {
-            let _ = db.session_waiting_for_room(&report.session, account);
-            crate::home::touch(state);
-        }
-        return;
-    }
     match &report.event {
+        // A failed launch alone does not mean the session waited. Only the
+        // report that no login had room establishes that.
+        PoolEvent::SwitchMissed(miss) if miss.why == SwitchMissedWhy::NoRoom => {
+            if let Ok(db) = state.vapor_store() {
+                let _ = db.session_waiting_for_room(&report.session, &miss.account_id);
+                crate::home::touch(state);
+            }
+            return;
+        }
         PoolEvent::LimitHit {
             provider, reason, ..
         } if !crate::state::is_usage_limit(*provider, reason) => return,
@@ -1196,6 +1190,34 @@ mod tests {
                 &progress,
             );
         }
+        let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
+        let count = |condition: &str| {
+            db.query_row(
+                &format!("SELECT count(*) FROM session_limit_history WHERE {condition}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        // A client that did not start is no wait. Nobody with room is one.
+        for (why, waited) in [
+            (SwitchMissedWhy::NotStarted, 0),
+            (SwitchMissedWhy::NoRoom, 1),
+        ] {
+            send(
+                &format!("missed-{waited}"),
+                PoolEvent::SwitchMissed(vapor_proto::SwitchMissed {
+                    session_id: session.clone(),
+                    account_id: AccountId("claude:a".into()),
+                    provider: ProviderKind::Claude,
+                    to_account: None,
+                    why,
+                    at_secs: now - 25,
+                }),
+                &progress,
+            );
+            assert_eq!(count("action = 'waited'"), waited);
+        }
         send(
             "move",
             PoolEvent::HandoffCommitted(vapor_proto::HandoffReceipt {
@@ -1209,15 +1231,6 @@ mod tests {
             }),
             &progress,
         );
-        let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
-        let count = |condition: &str| {
-            db.query_row(
-                &format!("SELECT count(*) FROM session_limit_history WHERE {condition}"),
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-        };
         assert_eq!(count("action = 'moved' AND outcome IS NULL"), 1);
         let limits = || {
             state

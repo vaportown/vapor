@@ -971,18 +971,18 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         ask(&mut screen, 0, 0);
         screen.input(Input::Key(key), 1_000);
         let before = ask(&mut screen, 0, 2_000);
-        let last = usize::from(rows) - 1;
-        assert_ne!(before[last - 1], "", "it fills the pane");
-        assert_eq!(before[last], "");
-        for (count, words) in [(1, "◆ 1 needs you"), (3, "◆ 3 need you")] {
+        let line = usize::from(rows) - 2;
+        assert_ne!(before[line - 1], "", "it fills the pane");
+        assert_eq!(before[line], "─".repeat(80));
+        for (count, words) in [(1, " ◆ 1 needs you"), (3, " ◆ 3 need you")] {
             let now = ask(&mut screen, count, 3_000);
-            let words = format!("{words:>78}");
-            assert_eq!((&now[..last], &now[last]), (&before[..last], &words));
+            let words = format!("{words:─>77} ──");
+            assert_eq!((&now[..line], &now[line]), (&before[..line], &words));
         }
         // It leads to the first one.
         let tap = Input::Tap {
             col: 70,
-            row: rows - 1,
+            row: rows - 2,
         };
         screen.input(tap, 4_000);
         let frame = screen.frame();
@@ -1223,7 +1223,8 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         home.needs = needs;
         home.version += 1;
         screen.daemon(feed(home), 2_000);
-        let foot = screen.frame().rows.last().unwrap();
+        let mut rows = screen.frame().rows.iter();
+        let foot = rows.find(|row| row.key == HIDDEN_COUNT).unwrap();
         let count = foot.spots.iter().find(|spot| {
             matches!(&spot.what, What::Words(text, _) if text.as_str().trim() == "1 needs you")
         }).unwrap();

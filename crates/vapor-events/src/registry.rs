@@ -97,8 +97,8 @@ pub const FAMILIES: &[Family] = &[
         types: &[
             fact("session.switch.requested"),
             live(fact("session.switch.committed")),
-            fact("session.switch.failed"),
-            fact("session.switch.cancelled"),
+            live(fact("session.switch.failed")),
+            live(fact("session.switch.cancelled")),
         ],
     },
     Family {
@@ -317,6 +317,10 @@ pub const V1_ALIASES: &[(&str, &[&str])] = &[
     ("limit_hit", &["harness.limit.reached"]),
     ("handoff_committed", &["session.switch.committed"]),
     ("native_session_copied", &["session.native.copied"]),
+    (
+        "switch_missed",
+        &["session.switch.failed", "session.switch.cancelled"],
+    ),
     (
         "approval_updated",
         &["approval.requested", "approval.decided"],

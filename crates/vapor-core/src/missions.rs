@@ -20,6 +20,7 @@
 
 use crate::messaging::max_inbox_text_chars;
 use crate::secrets::redact_secrets;
+use crate::strength;
 use crate::typed_input::typed_line;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -348,7 +349,7 @@ pub struct Seen {
     /// Rex takes requests.
     pub rex: bool,
     pub folder: Folder,
-    /// The model of a worker that the schedule starts.
+    /// The person's default before applying this mission's model list.
     pub usual: Family,
 }
 
@@ -665,7 +666,7 @@ impl Manager {
     }
 
     /// Login selection and the turn must agree on whether this is another repair.
-    /// A scheduled check after two repairs still uses the usual model.
+    /// A scheduled check after two repairs still uses the usual effort.
     pub fn repairs_for(&self, mission: &MissionRecord, unread: &[Entry]) -> Option<u32> {
         unread
             .iter()
@@ -718,17 +719,42 @@ impl Manager {
     }
 }
 
-/// The model for a turn of the manager. After two repairs that didn't hold, it moves up one.
-pub fn manager_model(client: Client, repairs: u32) -> Option<Family> {
-    let up = repairs >= 2;
+/// The chat, the schedule, and the manager use the same starting point.
+/// OpenCode requires an explicit choice on this mission, even if saved elsewhere.
+pub fn model_for(allowed: &[Family], default: Option<Family>) -> Family {
+    default
+        .filter(|family| {
+            allowed.contains(family) || (allowed.is_empty() && family.client() != Client::OpenCode)
+        })
+        .or_else(|| allowed.first().copied())
+        .unwrap_or(Family::Opus)
+}
+
+/// Both the manager's instructions and the check on its answer use this rule.
+pub fn may_hire(allowed: &[Family], usual: Family, model: Family) -> bool {
+    if model.client() == Client::OpenCode {
+        return allowed.contains(&model);
+    }
+    if !allowed.is_empty() && !allowed.contains(&model) {
+        return false;
+    }
+    let wanted = model_for(allowed, Some(usual));
+    if model == wanted {
+        return true;
+    }
+    let order = strength::models(model.client());
+    if model.client() != wanted.client() {
+        return order.first() == Some(&model);
+    }
+    let rank = |family| order.iter().position(|&m| m == family);
+    matches!((rank(model), rank(wanted)), (Some(a), Some(b)) if a < b)
+}
+
+/// Repairs can raise the effort, but never change which model's quota counts.
+pub fn manager_model(client: Client, _repairs: u32) -> Option<Family> {
     match client {
-        Client::Claude if up => Some(Family::Fable),
-        Client::Claude => Some(Family::Opus),
-        Client::Codex if up => Some(Family::Astra),
-        Client::Codex => Some(Family::Sol),
-        Client::Antigravity if up => Some(Family::Carbon),
-        Client::Antigravity => Some(Family::Neon),
-        Client::OpenCode => None,
+        Client::Claude | Client::Codex => strength::models(client).first().copied(),
+        Client::Antigravity | Client::OpenCode => None,
     }
 }
 
@@ -854,7 +880,7 @@ impl<'a> View<'a> {
         };
         let mut work = Work::new(self);
         if login.id != turn.login
-            || login.client != turn.model.client()
+            || manager_model(login.client, self.manager.repairs) != Some(turn.model)
             || work.void(turn)
             || work.held_back().is_some()
         {
@@ -1674,11 +1700,7 @@ impl<'a> Work<'a> {
             }
             self.end(i, Why::MadeRoom);
         }
-        let (usual, models) = (self.view.seen.usual, &mission.models);
-        let model = match models.first() {
-            Some(first) if !models.contains(&usual) => *first,
-            _ => usual,
-        };
+        let model = model_for(&mission.models, Some(self.view.seen.usual));
         let name = self.hire(model, None, &mission.brief, true);
         let text = format!("{name} starts on schedule with {}.", model.name());
         self.line(Author::Vapor, EntryKind::Decision, text, None);
@@ -1697,7 +1719,7 @@ impl<'a> Work<'a> {
         manager.workers.push(Worker {
             name: name.clone(),
             model,
-            effort,
+            effort: effort.filter(|e| e.is_step()),
             brief: brief.into(),
             scheduled,
             stage: Stage::Queued,
@@ -2088,8 +2110,7 @@ impl<'a> Work<'a> {
                     let (model, client) = (model.name(), client.name());
                     return Err(format!("{client} doesn't run {model}."));
                 }
-                let limited = *by == Author::Manager && !mission.models.is_empty();
-                if limited && !mission.models.contains(model) {
+                if !may_hire(&mission.models, self.view.seen.usual, *model) {
                     return Err(format!("This mission may not use {}.", model.name()));
                 }
                 if brief.is_empty() || brief.len() > MAX_BRIEF {

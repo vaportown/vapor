@@ -5,12 +5,12 @@
 
 use crate::home::actions::{self, NewSession, Settled};
 use crate::home::usage::{ManagerRoom, manager_limit, manager_room};
-use crate::home::{No, missions, models};
+use crate::home::{No, missions};
 use crate::rex_link::{self, NewPane, Opened};
 use crate::state::DaemonState;
 use tokio::runtime::Handle;
 use vapor_core::missions::{Login, Manager, Room, Stage};
-use vapor_proto::home::{Client, Family, Rex, Secs, Target};
+use vapor_proto::home::{Client, Family, Rex, Secs};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::manager_turn::{Call, Job, installed};
 use vapor_store::sqlite_ffi::SqliteConn;
@@ -85,8 +85,6 @@ pub(super) trait Hands: Send + Sync {
     fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room;
     /// The client refused a turn with this model.
     fn empty(&self, login: &AccountId, model: Family);
-    /// The model of a worker that a schedule starts.
-    fn usual(&self) -> Family;
     fn begin(&self, new: NewSession) -> Result<String, No>;
     fn begin_chat(&self, mission: &str, key: &str) -> Result<String, No>;
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No>;
@@ -114,11 +112,7 @@ impl Hands for Real {
     }
 
     fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room {
-        const CLIENTS: [ProviderKind; 3] = [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-        ];
+        const CLIENTS: [ProviderKind; 2] = [ProviderKind::Claude, ProviderKind::Codex];
         let clients = CLIENTS.into_iter().filter(|c| installed(*c));
         let clients: Vec<_> = clients.collect();
         let ask = |avoid: &[AccountId]| {
@@ -150,15 +144,6 @@ impl Hands for Real {
 
     fn empty(&self, login: &AccountId, model: Family) {
         self.1.block_on(manager_limit(&self.0, login, model));
-    }
-
-    fn usual(&self) -> Family {
-        let choices = models::choices(&self.0);
-        let first = choices.models.first().copied();
-        match choices.default.target {
-            Target::Model(family) => family,
-            Target::Mission => first.unwrap_or(Family::Opus),
-        }
     }
 
     fn begin(&self, new: NewSession) -> Result<String, No> {
