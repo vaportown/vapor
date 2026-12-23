@@ -6,7 +6,7 @@
 //! The rows come from each login's saved list of models and from its meters. So reading them
 //! starts nothing and waits for nobody. [`keep_fresh`] asks the logins in the background.
 
-use super::{No, Reply};
+use super::{No, Reply, usage};
 use crate::state::{DaemonState, local_hostname};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
+use vapor_core::ranking::{RESERVE, RESERVE_ENDS_SECS, leaves_reserve};
 use vapor_proto::home::{
     Choice, Choices, Client, Family, Home, HomeReply, Model, ModelRow, Refusal, Role, Room, Secs,
     Target,
@@ -70,18 +71,35 @@ struct Shelf {
     lists: Lists,
     logins: Vec<AccountRecord>,
     opencode: Vec<Family>,
+    /// The logins that hold the managers' reserve, while a mission is active.
+    reserve: Option<Vec<AccountId>>,
     now: Secs,
 }
 
 impl Shelf {
     fn read(state: &DaemonState) -> Self {
         let (home, now) = (state.effective_home_dir(), DaemonState::now_secs());
+        let logins = logins(state, now);
         Self {
             lists: Lists::read(&home),
-            logins: logins(state, now),
             opencode: model_cache::opencode(&home),
+            reserve: usage::reserve(state, logins.iter(), now),
+            logins,
             now,
         }
+    }
+
+    /// Whether this login can start the family. What a mission's manager needs to go on is
+    /// no room for anything else, as in a lease.
+    fn room(&self, login: &AccountRecord, family: Family) -> Room {
+        let room = model_cache::room(login, family, self.now);
+        let kept = |holders: &Vec<_>| !leaves_reserve(login, holders, self.now);
+        if room == Room::Ready && self.reserve.as_ref().is_some_and(kept) {
+            return Room::UsedUp {
+                until: kept_until(login),
+            };
+        }
+        room
     }
 
     /// Every login that offers the family. The first one is the best to start it on.
@@ -89,7 +107,7 @@ impl Shelf {
         let mine = |login: &&AccountRecord| model_cache::client(login.provider) == family.client();
         let offer = |login: &AccountRecord| {
             let offer = self.lists.offer(&login.id, family)?;
-            Some((model_cache::room(login, family, self.now), offer))
+            Some((self.room(login, family), offer))
         };
         let logins = self.logins.iter().filter(mine);
         let mut offers: Vec<_> = logins.filter_map(offer).collect();
@@ -113,6 +131,15 @@ impl Shelf {
             room,
         })
     }
+}
+
+/// A login is free for all work again some time before its low meters reset.
+fn kept_until(login: &AccountRecord) -> Option<Secs> {
+    let usage = login.usage.as_ref()?;
+    let windows = usage.five_hour.iter().chain(&usage.weekly);
+    let mut low = windows.filter(|window| window.used.remaining() <= RESERVE.0);
+    let last = low.try_fold(0, |last, window| Some(window.resets_at_secs?.max(last)))?;
+    Some(last.saturating_sub(RESERVE_ENDS_SECS))
 }
 
 /// When this can start, for comparing.
