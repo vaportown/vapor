@@ -89,6 +89,12 @@ impl Window {
         self.keys.write_all(keys.as_bytes()).unwrap();
     }
 
+    // The lane report keeps "Test failed:" and the text on that same line.
+    #[track_caller]
+    fn failed(&self, why: &str) -> ! {
+        panic!("Test failed: {why} with {:?}", self.text().trim())
+    }
+
     /// Reads for at most this long, until the terminal shows it.
     #[track_caller]
     fn sees(&mut self, within: Duration, it: impl Fn(&str) -> bool) -> bool {
@@ -106,12 +112,8 @@ impl Window {
                 .recv_timeout(remaining.min(Duration::from_millis(50)));
             match (output, ended) {
                 (Ok(bytes), _) => self.screen.feed(&bytes),
-                (Err(_), Some(status)) => {
-                    panic!("program exited ({status}) with {:?}", self.text().trim())
-                }
-                (Err(RecvTimeoutError::Disconnected), _) => {
-                    panic!("terminal closed with {:?}", self.text().trim())
-                }
+                (Err(_), Some(status)) => self.failed(&format!("program exited ({status})")),
+                (Err(RecvTimeoutError::Disconnected), _) => self.failed("terminal closed"),
                 (Err(RecvTimeoutError::Timeout), _) => {}
             }
             if Instant::now() >= deadline {
@@ -123,15 +125,14 @@ impl Window {
     #[track_caller]
     fn until(&mut self, it: impl Fn(&str) -> bool) {
         // Only here so that something broken fails the test instead of hanging it.
-        assert!(
-            self.sees(Duration::from_secs(30), it),
-            "program still running with {:?}",
-            self.text().trim()
-        );
+        if !self.sees(Duration::from_secs(30), it) {
+            self.failed("program still running");
+        }
     }
 
     /// Presses Enter until it shows these words. The screen ignores a key that comes in the
     /// moment after a button did, because nobody can mean it.
+    #[track_caller]
     fn enter_until(&mut self, words: &str) {
         for _ in 0..40 {
             self.press("\r");
@@ -139,11 +140,12 @@ impl Window {
                 return;
             }
         }
-        panic!("{words} never came.\n{}", self.text());
+        self.failed(&format!("Enter never showed {words:?}"));
     }
 
     /// Clicks these words until they leave. The screen ignores a click on a row that moved a
     /// moment ago, because nobody can mean it.
+    #[track_caller]
     fn click(&mut self, words: &str) {
         for _ in 0..40 {
             let lines = self.screen.visible_lines();
@@ -157,7 +159,7 @@ impl Window {
             self.press(&format!("\x1b[<0;{column};{row}M"));
             self.sees(Duration::from_millis(600), |text| !text.contains(words));
         }
-        panic!("{words} never left.\n{}", self.text());
+        self.failed(&format!("clicking {words:?} left it on screen"));
     }
 }
 
@@ -328,7 +330,7 @@ impl Daemon {
 }
 
 #[test]
-#[should_panic(expected = "program exited (Success) with \"vapor ")]
+#[should_panic(expected = "Test failed: program exited (Success) with \"vapor ")]
 fn an_early_exit_reports_the_final_terminal_text() {
     let (_folder, daemon) = Daemon::start(false);
     let mut window = daemon.open(&["--version"]);
