@@ -170,9 +170,10 @@ impl Home {
 
     /// Adds a line to the file where every stand-in says what it was asked.
     pub(crate) fn note(&self, line: &str) {
-        let calls = fs::OpenOptions::new().append(true).create(true);
-        let mut calls = calls.open(self.0.join("calls")).unwrap();
-        calls.write_all(format!("{line}\n").as_bytes()).unwrap();
+        let file = self.0.join("calls");
+        let calls = fs::OpenOptions::new().append(true).create(true).open(file);
+        let line = format!("{line}\n");
+        calls.unwrap().write_all(line.as_bytes()).unwrap();
     }
 
     pub(crate) fn calls(&self, containing: &str) -> usize {

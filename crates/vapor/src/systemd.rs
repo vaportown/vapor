@@ -82,15 +82,26 @@ pub fn render_unit(cfg: &UnitConfig) -> String {
     )
 }
 
-/// The choice in the final ExecStart line. An empty line resets prior commands.
+/// The choice in the arguments of the program.
 pub fn unit_relay_content(unit: &str) -> Option<vapor_providers::host_identity::RelayGrant> {
+    crate::daemon::content_flag(command(unit).iter().skip(1).map(String::as_str))
+}
+
+/// The program that the unit starts.
+pub(crate) fn program(unit: &str) -> Option<String> {
+    let program = command(unit).into_iter().next()?;
+    // systemd reads more into these signs than this does.
+    (!program.contains(['%', '$'])).then_some(program)
+}
+
+/// The words of the final ExecStart line. An empty line resets prior commands.
+fn command(unit: &str) -> Vec<String> {
     unit.lines()
         .filter_map(|line| line.trim_start().strip_prefix("ExecStart"))
         .filter_map(|rest| rest.trim_start().strip_prefix('='))
         .next_back()
-        .and_then(|command| {
-            crate::daemon::content_flag(arguments(command).iter().skip(1).map(String::as_str))
-        })
+        .map(arguments)
+        .unwrap_or_default()
 }
 
 /// Splits an `ExecStart=` command into arguments, keeping a quoted value whole.

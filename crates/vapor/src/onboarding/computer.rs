@@ -455,12 +455,18 @@ mod tests {
     }
 
     #[test]
-    fn nothing_starts_before_the_service_is_installed() {
-        alone(|_| async {
-            let why = crate::daemon::start_for_setup().unwrap_err();
+    fn a_service_that_cannot_start_names_the_command_that_installs_it() {
+        alone(|home| async move {
+            let why = || crate::daemon::start_for_setup().unwrap_err();
+            let install = "Run `vapor daemon install`.";
+            assert_eq!(why(), format!("Vapor's service isn't installed. {install}"));
+            // Somebody removed the package that this service came with.
+            let file = crate::doctor::service_file(&home.0);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "ExecStart=/gone/vapord\n").unwrap();
             assert_eq!(
-                why,
-                "Vapor's service isn't installed. Run `vapor daemon install`."
+                why(),
+                format!("Vapor's service starts /gone/vapord, which is gone. {install}")
             );
         });
     }
