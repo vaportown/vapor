@@ -1741,6 +1741,55 @@ async fn a_started_session_can_register_the_replacement_without_a_receipt() {
 }
 
 #[tokio::test]
+async fn registration_recovers_a_move_after_the_daemon_missed_it_and_the_lease_expired() {
+    let mut old = launching("one", "switch");
+    old.session_id = Some(SessionId("switch".into()));
+    old.account_id = Some(AccountId("claude:a".into()));
+    old.tier = Some(ModelTier::Frontier);
+    old.state = TaskState::Waiting;
+    old.attention = Some(TaskAttention {
+        kind: AttentionKind::Limit,
+        message: "Waiting for usage".into(),
+        since_secs: 1,
+    });
+    let mock = Arc::new(MockRexClient::new());
+    let (_dir, state) = state_with("late-switch", &mock, std::slice::from_ref(&old));
+    let login = make_account("codex:b", ProviderKind::Codex);
+    let request = AttachTaskRequest {
+        session_id: old.session_id.clone().unwrap(),
+        account_id: login.id.clone(),
+        host_id: Some(state.host_id().clone()),
+        pid: std::process::id(),
+        rex_block: old.rex_block.clone(),
+        native_session_id: Some("new-conversation".into()),
+    };
+    state.ledger().write().await.upsert_account(login);
+    let moved = state
+        .attach_task(&old.id, request.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.provider, ProviderKind::Codex);
+    assert_eq!(moved.account_id.as_ref(), Some(&request.account_id));
+    assert_eq!(moved.tier, None);
+    assert_eq!(moved.state, TaskState::Working);
+    assert_eq!(moved.attention, None);
+    assert_eq!(
+        moved.facets[vapor_proto::NATIVE_SESSION_FACET],
+        serde_json::json!({"id":"new-conversation","provider":"codex","account_id":"codex:b"})
+    );
+
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: request.session_id.clone(),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    let again = state.attach_task(&old.id, request).await.unwrap().unwrap();
+    assert_eq!(again.state, TaskState::Idle);
+}
+
+#[tokio::test]
 async fn the_session_follows_the_committed_client_during_overlapping_leases() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
         .with_rex_client(Arc::new(MockRexClient::new()));
@@ -1990,6 +2039,81 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     assert_eq!(state.list_tasks().len(), 2);
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn the_reaper_uses_exit_codes_saved_while_the_daemon_was_away() {
+    let mut wrapper = std::process::Command::new("true").spawn().unwrap();
+    let pid = wrapper.id();
+    wrapper.wait().unwrap();
+    let mock = Arc::new(MockRexClient::new());
+    let exits = [
+        ("done", pid, 0),
+        ("failed", pid, 7),
+        ("closed", pid, 1),
+        ("terminal", pid, 0),
+        ("other", pid + 1, 0),
+    ];
+    let tasks = exits.map(|(id, _, _)| {
+        let mut task = launching(id, "Check the build");
+        task.session_id = Some(SessionId(id.into()));
+        task.pid = Some(pid);
+        task.state = TaskState::Waiting;
+        task.attention = Some(TaskAttention {
+            kind: AttentionKind::Limit,
+            message: "Waiting for usage".into(),
+            since_secs: 1,
+        });
+        // A lost terminal session with a known conversation would stay for recovery.
+        if id == "terminal" {
+            task.origin = TaskOrigin::Terminal;
+            task.facets.insert(
+                vapor_proto::NATIVE_SESSION_FACET.into(),
+                serde_json::json!({"id":"thread","provider":"claude","account_id":"claude:a"}),
+            );
+        }
+        task
+    });
+    mock.inner.lock().unwrap().live_blocks = Some(
+        tasks
+            .iter()
+            .filter(|task| task.id != "closed")
+            .filter_map(|task| task.rex_block.clone())
+            .collect(),
+    );
+    let (dir, state) = state_with("missed-exit", &mock, &tasks);
+    for (id, wrapper_pid, code) in exits {
+        vapor_providers::mission_receipts::record_exit(
+            &dir.join("home"),
+            &SessionId(id.into()),
+            wrapper_pid,
+            code,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 5);
+    for (id, expected, code) in [
+        ("done", TaskState::Exited, 0),
+        ("failed", TaskState::Failed, 7),
+    ] {
+        let task = state.get_task(id).unwrap();
+        assert_eq!(task.state, expected);
+        assert_eq!(task.headline, vapor_proto::dispatch::exit_message(code));
+        assert_eq!(task.facets["vapor.exit_code"], code);
+        assert!(task.attention.is_none());
+        assert!(!task.facets.contains_key(vapor_proto::LOST_FACET));
+    }
+    assert_eq!(state.get_task("closed").unwrap().headline, "Closed in Rex");
+    assert!(state.get_task("terminal").is_none());
+    assert!(
+        state
+            .get_task("other")
+            .unwrap()
+            .facets
+            .contains_key(vapor_proto::LOST_FACET)
+    );
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
 }
 
 #[tokio::test]
