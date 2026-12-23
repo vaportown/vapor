@@ -36,7 +36,9 @@ fn adoption(session: &str, host_id: Option<HostId>) -> AdoptSessionRequest {
 async fn tasks(state: &DaemonState) -> Value {
     use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
+    state.set_local_token("person".into());
     let request = axum::http::Request::get("/v1/tasks")
+        .header("authorization", "Bearer person")
         .body(Body::empty())
         .unwrap();
     let reply = crate::http::router(state.clone())
