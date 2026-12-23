@@ -36,7 +36,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, AddedFolder, BlockedKind, FolderQuestion, FolderStep,
-    ProgramStatus, ResumeQuestion, StatusReport,
+    ImportsQuestion, ProgramStatus, ResumeQuestion, StatusReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -599,6 +599,22 @@ impl LaunchQuestion for ResumeQuestion {
     }
 
     /// It is about the conversation that Vapor opened.
+    fn names_only(&self, _: &[String], _: &[String]) -> Option<bool> {
+        Some(true)
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.accept == previous.accept
+            && one_row_closer(previous.selected, self.selected, self.accept)
+    }
+}
+
+impl LaunchQuestion for ImportsQuestion {
+    fn next_step(&self) -> FolderStep {
+        ImportsQuestion::next_step(self)
+    }
+
+    /// Whoever reads it has the person's answer for this project.
     fn names_only(&self, _: &[String], _: &[String]) -> Option<bool> {
         Some(true)
     }

@@ -525,6 +525,17 @@ impl Prompt {
         Did::Done
     }
 
+    /// The next session runs on this login, with the picked model if the login has it.
+    fn start_on(&mut self, login: &str, home: &Home) -> Did {
+        if let Some(login) = home.usage.logins.iter().find(|other| other.id == login) {
+            self.pick.login = Some(login.id.clone());
+            if self.pick.named(home).is_none() {
+                self.pick.take(&Word::Client(login.client), home);
+            }
+        }
+        Did::Done
+    }
+
     /// Writes the whole path in the place of the letters. In a folder, the list goes on with
     /// what is in it.
     fn mention(&mut self, path: &str, home: &Home) {
@@ -1448,8 +1459,10 @@ impl Part for Prompt {
             return self.open_started(home);
         }
         self.started = None;
-        if let Hit::Pick(word) = &hit {
-            return self.choose(word, home);
+        match &hit {
+            Hit::Pick(word) => return self.choose(word, home),
+            Hit::Login(login) => return self.start_on(login, home),
+            _ => {}
         }
         self.accept(home);
         match hit {
@@ -1463,7 +1476,7 @@ impl Part for Prompt {
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
             Hit::Keys => return Did::And(Then::Keys),
-            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) => {}
+            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) | Hit::Login(_) => {}
         }
         Did::Done
     }
@@ -2694,7 +2707,8 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("enter");
         assert_eq!(t.starts()[0].2, "Terra max");
 
-        t.home.models[0].models[1].room = Room::NoLogin;
+        let opus = &mut t.home.models[0].models[1];
+        (opus.room, opus.order) = (Room::NoLogin, Vec::new());
         t.press("x enter");
         assert_eq!(t.line(), "No signed-in login offers Opus.");
     }
@@ -2914,6 +2928,37 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("enter");
         assert!(t.sent.is_empty());
         assert_eq!(t.line(), "Claude A has no room for Opus.");
+    }
+
+    #[test]
+    fn a_login_chosen_on_its_page_goes_with_what_is_typed_there() {
+        let mut t = Try::empty();
+        t.press("fix space it");
+        let codex = t
+            .home
+            .usage
+            .logins
+            .iter()
+            .find(|l| l.client == Client::Codex);
+        let codex = codex.unwrap().id.clone();
+        let choose = |t: &mut Try, login: &str| {
+            let tap = Tap(Hit::Login(login.into()).tap());
+            assert_eq!(t.prompt.tap(&tap, &t.home, &t.cx), Did::Done);
+        };
+        for login in [&*codex, "claude-a"] {
+            choose(&mut t, login);
+            let choice = t.prompt.pick.choice(&t.home);
+            assert_eq!(choice.login.as_deref(), Some(login));
+            assert_eq!(t.text(), "fix it");
+        }
+        // It keeps a model that the login runs.
+        t.prompt.pick = t.prompt.pick.with(Target::Model(Family::Sonnet));
+        choose(&mut t, "claude-a");
+        let choice = t.prompt.pick.choice(&t.home);
+        assert_eq!(choice.target, Target::Model(Family::Sonnet));
+        assert_eq!(choice.login.as_deref(), Some("claude-a"));
+        choose(&mut t, "gone");
+        assert_eq!(t.prompt.pick.choice(&t.home), choice);
     }
 
     // ---- Earlier prompts ----

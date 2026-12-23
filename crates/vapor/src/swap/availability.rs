@@ -120,6 +120,24 @@ pub(super) struct Snapshot {
     pub(super) out: Vec<AccountId>,
 }
 
+/// The logins that the person keeps apart from this session. `own` is the login where it runs or
+/// its conversation is, `None` for a new session.
+pub(super) fn apart<'a>(
+    logins: &'a [AccountRecord],
+    own: Option<&'a AccountRecord>,
+    config: &RunnerConfig,
+) -> impl Iterator<Item = &'a AccountId> {
+    // The person can separate a login while a session runs there.
+    let latest = |own: &'a AccountRecord| {
+        let same = logins.iter().find(|login| login.id == own.id);
+        same.unwrap_or(own)
+    };
+    let own = own.map(latest);
+    let is_apart = ranking::kept_apart(logins, own, config.provider, &config.host_id, &[]);
+    let apart = logins.iter().filter(move |login| is_apart(login));
+    apart.map(|login| &login.id)
+}
+
 pub(super) fn reserved(login: &AccountRecord) -> bool {
     let kept = login.facets.get(vapor_providers::at_limit::RESERVE);
     kept.and_then(serde_json::Value::as_bool) == Some(true)
@@ -197,7 +215,10 @@ impl Snapshot {
         };
         ranking::per_token(login)
             && (config.worker || !ranking::unread(login))
-            && !self.accounts.iter().filter(could).all(ranking::per_token)
+            && !ranking::for_new_work(&self.accounts)
+                .into_iter()
+                .filter(could)
+                .all(ranking::per_token)
     }
 
     // Use the pool reading that prompted this decision, both while watching
@@ -270,6 +291,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let could = |login: &AccountRecord| {
             let pin = login.pinned_host.as_ref();
             login.provider == own.provider
+                && login.takes_session_from(Some(own))
                 && pin.is_none_or(|pin| pin == &self.config.host_id)
                 && !tried.contains(&login.id)
                 && !ranking::per_token(login)
@@ -367,6 +389,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             anywhere
                 && before.person_only(&self.config, login, |_| true)
                 && before.allows_switch(&self.config, login.provider != active.provider)
+                && login.takes_session_from(Some(active))
                 && ranking::is_account_eligible(login, &self.config.host_id, &[], images, now)
         });
         let paid = paid.map(left_to_the_person);
@@ -1180,6 +1203,35 @@ mod tests {
                 assert!(runner.own_ready(Instant::now()), "{provider:?}");
             }
         }
+    }
+
+    // [limit.wait] [usage.same-files]
+    #[test]
+    fn a_session_beside_a_separate_login_waits_for_its_own() {
+        let runner = runner();
+        let now = now_secs();
+        let [mut work, home, other] = ["a", "b", "c"].map(account);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let mut pool = Snapshot {
+            accounts: vec![work, home, other],
+            at: now,
+            ..Default::default()
+        };
+        let goes = |pool: &Snapshot, from: &str| {
+            let from = AccountId(from.into());
+            let question = runner.question(&from, ProviderKind::Codex, pool, false);
+            question.answer(|_| false, false).step
+        };
+        let c = AccountId("c".into());
+        assert_eq!(goes(&pool, "a"), Step::Wait(None));
+        assert_eq!(goes(&pool, "b"), Step::Move(c.clone()));
+        // It also waits only for the end of a limit where it can go.
+        pool.accounts[2].readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 90),
+            reason: "weekly".into(),
+        };
+        assert_eq!(goes(&pool, "a"), Step::Wait(None));
+        assert_eq!(goes(&pool, "b"), Step::Wait(Some((c, now + 90))));
     }
 
     #[test]

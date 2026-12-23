@@ -243,7 +243,8 @@ pub struct Model {
     /// The model's newest release, when only logins without room offer that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest: Option<String>,
-    /// The logins that can run it, in the order in which Vapor would take them.
+    /// The logins that can run it, in the order in which Vapor would take them. Beside
+    /// [`Room::NoLogin`], the separate ones that have it, and a start has to name one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
     /// Only the levels that would change the order above.
@@ -927,6 +928,10 @@ pub struct Login {
     pub claims_itself: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_expires: Option<Secs>,
+    /// Whose instructions and tools its sessions have. Nothing for the only login of a client,
+    /// and for Antigravity, which has one set of files for all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<Uses>,
     /// What the person or a session did with it last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<Change>,
@@ -935,6 +940,28 @@ pub struct Login {
     pub week: Option<Curve>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub day: Option<Curve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uses {
+    pub files: Files,
+    /// The login whose files the others can share, by its ID, or their folder while Vapor
+    /// doesn't have that login. Nothing on that login itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
+    /// It becomes so once no session runs on the login.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub waits: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Files {
+    /// Those of the first login.
+    Shared,
+    Own,
+    /// Its own, and no session comes to the login or leaves it by itself.
+    Separate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1313,6 +1340,10 @@ pub enum LoginAct {
     /// Opens the client's own sign-in in a pane.
     SignIn,
     MakeActive,
+    /// Use the instructions and tools of the first login, and let sessions come and go.
+    Share,
+    /// Have its own again. No session comes here or leaves by itself.
+    KeepSeparate,
     /// `anyway` removes it while sessions still use it.
     Remove {
         anyway: bool,

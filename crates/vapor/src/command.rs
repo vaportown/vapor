@@ -2178,6 +2178,9 @@ async fn run_provider(
             }
             None => config.initial_prompt = Some(task.prompt),
         }
+    } else if restore.is_none() && handover.is_none() {
+        let shown = vapor_providers::model_cache::client(provider);
+        config.first_login = crate::onboarding::logins::named_in_shell(&client, shown).await;
     }
     // The checkpoint has only what the last login made of the person's choice.
     if let Some(item) = &restore
@@ -2964,6 +2967,9 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
         if !peers.is_empty() {
             notes.push(format!("same login as {}", peers.join(", ")));
         }
+    }
+    if account.is_separate() {
+        notes.push("separate".into());
     }
     notes.extend(sign_in_note(account, now));
     if notes.is_empty() {
@@ -4639,6 +4645,9 @@ mod tests {
         .unwrap();
         assert_eq!(row.display_name(), "Work");
         assert_eq!(harness_notes(&row, 10), "");
+        let mut alone = row.clone();
+        alone.set_sharing(vapor_proto::Sharing::Separate);
+        assert_eq!(harness_notes(&alone, 10), "  (separate)");
         row.facets.insert(
             vapor_proto::NATIVE_LOGIN.into(),
             serde_json::json!({

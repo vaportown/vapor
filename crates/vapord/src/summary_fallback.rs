@@ -37,16 +37,24 @@ impl Job<'_> {
         abbreviated: Option<&'i Input<'i>>,
     ) -> Result<Selection<'i>, &'static str> {
         let choice = &self.approval.job.policy.choice;
-        let mut blocked =
-            match qualified(self.state, self.db, &self.grant, session.clone(), choice).await {
-                Ok(seat) => {
-                    return Ok(Selection {
-                        helper: Helper::Subscription(Box::new(seat)),
-                        input,
-                    });
-                }
-                Err(reason) => reason,
-            };
+        let own = self.login();
+        let first = qualified(
+            self.state,
+            self.db,
+            &self.grant,
+            session.clone(),
+            own.as_ref(),
+            choice,
+        );
+        let mut blocked = match first.await {
+            Ok(seat) => {
+                return Ok(Selection {
+                    helper: Helper::Subscription(Box::new(seat)),
+                    input,
+                });
+            }
+            Err(reason) => reason,
+        };
         // An absent subscription can be skipped. An enrolled account that is
         // temporarily busy can still qualify when its capacity returns.
         let retryable = |reason: &str| {
@@ -84,6 +92,7 @@ impl Job<'_> {
                 self.state,
                 self.db,
                 session.clone(),
+                own.as_ref(),
                 choice,
                 family,
                 self.grant.max_microfuel,
@@ -116,10 +125,7 @@ impl Job<'_> {
             let _ = self.state.release_lease(seat.2.token).await;
         }
         if blocked == automatic::QUOTE_EXCEEDED
-            && self
-                .state
-                .accounts()
-                .await
+            && readers(&self.state.accounts().await, own.as_ref())
                 .iter()
                 .any(|account| capacity_may_return(account, self.state.host_id(), &deferred))
         {
@@ -808,8 +814,10 @@ mod tests {
             };
             db.configure_summary_destinations(HOST, settings, Some(readers), 10)
                 .unwrap();
-            let task = serde_json::from_value(json!({
+            // The session runs on the first login.
+            let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
                 "id": "task", "prompt": "", "title": "", "provider": "claude",
+                "account_id": logins[0].id,
                 "cwd": "/fixture", "project": "fixture", "rex_session": "",
                 "session_id": "wrapper", "host_id": HOST, "state": "idle", "headline": "",
                 "created_at_secs": 11, "updated_at_secs": 12,
@@ -817,6 +825,7 @@ mod tests {
             }))
             .unwrap();
             db.upsert_task(&task).unwrap();
+            state.hold_tasks().upsert(task);
             db.append_event(&Append {
                 id: None,
                 source: "test".into(),
@@ -877,6 +886,13 @@ mod tests {
             provider: ProviderKind::Codex,
             ..account(readiness)
         };
+        // What was said on a separate login goes to no other one, and it reads nothing of them.
+        let separate = |mut login: AccountRecord| {
+            login.set_sharing(vapor_proto::Sharing::Separate);
+            login
+        };
+        let work = separate(signed_out.clone());
+        let codex_work = separate(codex(AccountReadiness::Ready));
         let more = &Fallback::SESSION_WRITERS;
         let found = [
             ("Claude", reason(&[], &[&signed_out]).await),
@@ -891,6 +907,14 @@ mod tests {
                 "all, Codex busy",
                 reason(more, &[&signed_out, &codex(AccountReadiness::Ready)]).await,
             ),
+            (
+                "Claude is separate",
+                reason(more, &[&work, &codex(AccountReadiness::Ready)]).await,
+            ),
+            (
+                "Codex is separate",
+                reason(more, &[&signed_out, &codex_work]).await,
+            ),
         ];
         assert_eq!(
             found,
@@ -901,6 +925,8 @@ mod tests {
                 ("all, paused", "unqualified"),
                 ("all, Codex signed out", "login"),
                 ("all, Codex busy", "capacity"),
+                ("Claude is separate", "login"),
+                ("Codex is separate", "login"),
             ]
         );
     }
