@@ -16,6 +16,9 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::thread::sleep;
+use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use vapor_home::columns::HIGH;
 use vapor_home::first_run::{FirstRun, Found, Here, Startup};
@@ -24,11 +27,13 @@ use vapor_home::keys::Input;
 use vapor_home::link::FromDaemon;
 use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
+use vapor_home::prompt::Prompt;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Effect, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
+use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
     Answer, Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Need, NeedKind,
@@ -38,6 +43,7 @@ use vapor_proto::home::{
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
      [--state queue|needs|offline|prompt|started|uncounted]
+     [--state voice|voice-paused|voice-asks]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -277,6 +283,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("prompt-names", "prompt", "", "@ s", ""),
         ("prompt-commands", "prompt", "", "/", ""),
         ("prompt-started", "started", "", "enter", ""),
+        ("prompt-voice", "voice", "", "", ""),
+        ("prompt-voice-paused", "voice-paused", "", "", ""),
+        ("prompt-voice-asks", "voice-asks", "", "", ""),
     ];
     let in_rex = [
         (36, 40, false),
@@ -399,7 +408,7 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
-            "prompt" => (people(), ""),
+            "prompt" | "voice" | "voice-paused" | "voice-asks" => (people(), ""),
             "started" => (people(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
             "crowd" => (sample::many(400), ""),
@@ -433,6 +442,10 @@ impl Shot {
                 _ => FirstRun::showing(here),
             };
             parts[Which::Setup as usize] = Box::new(setup);
+        }
+        if let Some(voice) = voice(&self.state) {
+            let prompt = Prompt::default().with_voice(voice, true);
+            parts[Which::Prompt as usize] = Box::new(prompt);
         }
         let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);
@@ -500,6 +513,48 @@ impl Shot {
             motion: true,
         };
         Ok((Canvas::new(screen.frame(), self.rows, &theme), theme))
+    }
+}
+
+/// Somebody who speaks. The level moves only with the clock, so one voice is in all pictures
+/// that show it.
+fn voice(state: &str) -> Option<Voice> {
+    const LISTENING: &str = r#"{"is":"listening"}"#;
+    static LISTENS: OnceLock<Voice> = OnceLock::new();
+    let opened = |lines: &[&str]| {
+        let voice = Voice::pretend();
+        voice.start();
+        for line in lines {
+            voice.say(line);
+        }
+        voice
+    };
+    match state {
+        "voice" => {
+            let voice = LISTENS.get_or_init(|| {
+                let voice = opened(&[LISTENING]);
+                for level in [1, 3, 5, 7, 6, 4, 2] {
+                    sleep(Duration::from_millis(110));
+                    voice.say(&format!(r#"{{"is":"level","level":{level}}}"#));
+                }
+                voice
+            });
+            voice.say(r#"{"is":"words","text":"Fix the flaky upload test."}"#);
+            voice.say(r#"{"is":"draft","text":"Then add a case for an empty file"}"#);
+            Some(voice.clone())
+        }
+        "voice-paused" => {
+            let voice = opened(&[
+                LISTENING,
+                r#"{"is":"words","text":"Fix the flaky upload test."}"#,
+            ]);
+            voice.pause();
+            Some(voice)
+        }
+        "voice-asks" => Some(opened(&[
+            r#"{"is":"missing","language":"German","megabytes":600}"#,
+        ])),
+        _ => None,
     }
 }
 
