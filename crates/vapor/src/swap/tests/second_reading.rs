@@ -123,3 +123,48 @@ fn a_start_without_a_named_login_costs_nothing_while_an_included_one_has_room() 
     let lease = runner.acquire(asks(&runner.config), None).unwrap();
     assert_eq!(lease.unwrap().account_id.0, "claude:included");
 }
+
+/// The login that a session opens again on, after its own one, the first, ran out.
+fn opens_again_on(lists: &[(&str, &str, &str, &[&str])], logins: [AccountRecord; 2]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    offers(dir.path(), lists);
+    let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+    let opus = Started::new(Family::Opus, Some(Effort::Max));
+    config.started = Some((dir.path().to_owned(), opus));
+    config.resume = Some(ResumeConversation {
+        id: "01a29d9f-6a00-7222-8333-444455556666".into(),
+        account: logins[0].id.clone(),
+    });
+    let store = LocalPoolStore::in_memory();
+    for login in logins {
+        store.upsert_account(login).unwrap();
+    }
+    let runner = PtySessionRunner::new(config, store).with_claude_auth_check(|_| Some(true));
+    let lease = runner.acquire(asks(&runner.config), None).unwrap();
+    lease.expect("it always opens").account_id.0
+}
+
+// [limit.switch]
+/// The Mac restarted while the session waited at its limit. Vapor opens it again, and nobody
+/// agreed to a price.
+#[test]
+fn a_session_that_vapor_opens_again_costs_nothing() {
+    let mut paid = login("claude:paid", 0, None);
+    paid.usage = None;
+    let on = opens_again_on(&[], [login("claude:own", 100, None), paid]);
+    assert_eq!(on, "claude:own");
+}
+
+// [limit.switch]
+#[test]
+fn a_session_that_vapor_opens_again_runs_nothing_less_than_before() {
+    let lists: &[(&str, &str, &str, &[&str])] = &[
+        ("claude:own", "opus", "claude-opus-5-6", ALL),
+        ("claude:less", "opus", "claude-opus-5-6", &ALL[..2]),
+    ];
+    let logins = [
+        login("claude:own", 100, None),
+        login("claude:less", 20, None),
+    ];
+    assert_eq!(opens_again_on(lists, logins), "claude:own");
+}
