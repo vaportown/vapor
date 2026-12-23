@@ -145,6 +145,28 @@ pub fn at_limit(
     .answer()
 }
 
+/// Whether the login can take one more session for a while. The list asks this of every login
+/// before a session moves there.
+pub fn has_room(login: &Login, now: u64) -> bool {
+    let session = Session {
+        login: login.id.clone(),
+        client: login.client,
+        home: login.client,
+        opus: false,
+        switch_logins: true,
+        other_clients: true,
+        claim_resets: false,
+    };
+    let list = List {
+        session: &session,
+        logins: &[],
+        offers: |_: &Login| Offered::Same,
+        now,
+        off: None,
+    };
+    list.has_room(login)
+}
+
 macro_rules! rules {
     ($($rule:ident)*) => {
         /// What the list goes by. A test turns off each one alone, and some case has to notice.

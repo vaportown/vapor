@@ -7647,6 +7647,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
+        let lists = self.lists();
         loop {
             if !current() {
                 return Ok(None);
@@ -7656,9 +7657,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             let mut request = req.clone();
-            // A worker starts on such a login by its name, and opens again on its own.
+            // A worker starts on a login billed per token by its name, and opens again on its
+            // own.
             let not_for_it = before.accounts.iter().filter(|login| {
-                own_login.as_ref() != Some(&login.id) && before.person_only(&self.config, login)
+                own_login.as_ref() != Some(&login.id)
+                    && (before.person_only(&self.config, login) || self.runs_less_on(login, &lists))
             });
             let not_for_it = not_for_it.map(|login| login.id.clone());
             request.exclude_accounts.extend(not_for_it);
