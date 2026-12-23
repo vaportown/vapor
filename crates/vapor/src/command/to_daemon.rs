@@ -293,9 +293,13 @@ mod tests {
         SessionActivity, SessionId, TaskAttention,
     };
 
-    async fn answer(listener: &TcpListener, path: &str, status: u16) -> serde_json::Value {
+    async fn connection(listener: &TcpListener) -> tokio::net::TcpStream {
         let asked = timeout(Duration::from_secs(10), listener.accept()).await;
-        reply(asked.unwrap().unwrap().0, path, status).await
+        asked.unwrap().unwrap().0
+    }
+
+    async fn answer(listener: &TcpListener, path: &str, status: u16) -> serde_json::Value {
+        reply(connection(listener).await, path, status).await
     }
 
     async fn reply(
@@ -398,47 +402,48 @@ mod tests {
         serde_json::from_value(body["event"].clone()).unwrap()
     }
 
-    // Reserve the port so we can start the daemon after the wrapper.
     fn wrapper() -> (
-        TcpSocket,
+        TcpListener,
         UnboundedSender<ToDaemon>,
         JoinHandle<()>,
         VaporClient,
     ) {
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let daemon = format!("http://{}", socket.local_addr().unwrap());
+        let listener = socket.listen(8).unwrap();
+        let daemon = format!("http://{}", listener.local_addr().unwrap());
         let client = VaporClient::new(&daemon, None).unwrap();
         let (says, messages) = tokio::sync::mpsc::unbounded_channel();
         let telling = tokio::spawn(tell(client.clone(), "s".into(), messages, Arc::default()));
-        (socket, says, telling, client)
+        (listener, says, telling, client)
+    }
+
+    // On macOS a connection before listen() can time out, suppressing the next
+    // /v2/meta probe. Drop each connection immediately during the outage.
+    async fn while_daemon_is_away(listener: &TcpListener, work: impl Future<Output = ()>) {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                () = &mut work => break,
+                socket = connection(listener) => drop(socket),
+            }
+        }
     }
 
     #[tokio::test]
     async fn a_turn_that_ends_while_the_daemon_is_away_reports_idle_on_return() {
-        let (socket, says, telling, _) = wrapper();
+        let (listener, says, telling, _) = wrapper();
         let idle = activity(SessionActivity::Idle);
         let title = |text: &str| PoolEvent::SessionTitle {
             session_id: SessionId("s".into()),
             title: text.into(),
         };
-        let listener = socket.listen(8).unwrap();
-        // Drop connections immediately. On a Mac, connecting before listen()
-        // can time out, which makes the client skip the next /v2/meta probe.
-        {
-            let away = async {
-                offer(&says, idle.clone()).await;
-                offer(&says, title("First")).await;
-                offer(&says, title("Last")).await;
-            };
-            tokio::pin!(away);
-            loop {
-                tokio::select! {
-                    () = &mut away => break,
-                    connection = listener.accept() => drop(connection.unwrap()),
-                }
-            }
-        }
+        while_daemon_is_away(&listener, async {
+            offer(&says, idle.clone()).await;
+            offer(&says, title("First")).await;
+            offer(&says, title("Last")).await;
+        })
+        .await;
         advance_retry().await;
         answer(&listener, "GET /v2/meta ", 404).await;
         assert_eq!(reported(&listener, 204).await, idle);
@@ -449,8 +454,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_newer_status_replaces_a_failed_one_and_keeps_the_question() {
-        let (socket, says, telling, _) = wrapper();
-        let listener = socket.listen(8).unwrap();
+        let (listener, says, telling, _) = wrapper();
         let working = activity(SessionActivity::Working);
         tokio::join!(offer(&says, working.clone()), async {
             answer(&listener, "GET /v2/meta ", 404).await;
@@ -467,11 +471,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_open_approval_survives_an_outage_and_a_restart() {
-        let (socket, says, telling, client) = wrapper();
-        offer(&says, approval(1, ApprovalState::Reviewing)).await;
+        let (listener, says, telling, client) = wrapper();
         let waiting = approval(1, ApprovalState::Escalated);
-        offer(&says, waiting.clone()).await;
-        let listener = socket.listen(8).unwrap();
+        while_daemon_is_away(&listener, async {
+            offer(&says, approval(1, ApprovalState::Reviewing)).await;
+            offer(&says, waiting.clone()).await;
+        })
+        .await;
         advance_retry().await;
         answer(&listener, "GET /v2/meta ", 404).await;
         assert_eq!(reported(&listener, 204).await, waiting);
@@ -483,8 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_answer_closes_the_old_approval_before_the_next_one_arrives() {
-        let (socket, says, telling, _) = wrapper();
-        let listener = socket.listen(8).unwrap();
+        let (listener, says, telling, _) = wrapper();
         let first = approval(1, ApprovalState::Escalated);
         tokio::join!(offer(&says, first.clone()), async {
             answer(&listener, "GET /v2/meta ", 404).await;
@@ -538,8 +543,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_gets_the_latest_registration_then_the_acknowledged_activity_and_title() {
-        let (socket, says, telling, client) = wrapper();
-        let listener = socket.listen(8).unwrap();
+        let (listener, says, telling, client) = wrapper();
         let path = "POST /v1/sessions/adopt ";
         for (account, native) in [("claude:a", "first"), ("claude:b", "second")] {
             let request = serde_json::json!({"pid": 11, "session_id": "s", "cwd": "/w",
@@ -578,8 +582,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pending_status_does_not_keep_the_wrapper_alive() {
-        let (_socket, says, telling, _) = wrapper();
-        offer(&says, activity(SessionActivity::Working)).await;
+        let (listener, says, telling, _) = wrapper();
         let ended = PoolEvent::SessionEnded {
             session_id: SessionId("s".into()),
             account_id: AccountId("claude:work".into()),
@@ -589,7 +592,11 @@ mod tests {
             transcript_path: None,
             duration_secs: 10,
         };
-        offer(&says, ended).await;
+        while_daemon_is_away(&listener, async {
+            offer(&says, activity(SessionActivity::Working)).await;
+            offer(&says, ended).await;
+        })
+        .await;
         tokio::time::pause();
         drop(says);
         timeout(REPORT_AGAIN / 2, telling).await.unwrap().unwrap();
@@ -597,8 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_registration_goes_out_until_the_daemon_takes_or_refuses_it() {
-        let (socket, says, telling, _) = wrapper();
-        let listener = socket.listen(8).unwrap();
+        let (listener, says, telling, _) = wrapper();
         let registers = |pid: u32| {
             let request = serde_json::json!({"pid": pid, "session_id": "s", "cwd": "/w",
                 "account_id": "claude:work", "provider": "claude"});
