@@ -6,11 +6,10 @@
 //! A wrapper started before an update keeps running the code it started with. When the
 //! session sits idle at an empty prompt and a newer release is installed, the wrapper
 //! replaces itself with that release's `vapor` through `exec`. The process id, the
-//! terminal, and the client stay the same. Only the terminal's controlling side and one
-//! private message cross: the message goes through a pipe the new program reads once,
-//! and holds what the session needs to keep running (its lease, the client's terminal
-//! modes, and the roles the daemon issued to this wrapper). The new program redraws the
-//! client and carries on supervising it.
+//! terminal, and client stay the same. The new program inherits the terminal's controlling
+//! side and any lock on a task. A private pipe carries the lease, launch choices, terminal
+//! modes, and roles the daemon issued to this wrapper. The new program reads it once,
+//! redraws the client, and carries on supervising it.
 //!
 //! The new release is asked first, in a separate process, whether it accepts this
 //! message's protocol and can list the logins, so an older or broken release is never given
@@ -174,6 +173,22 @@ impl ClientCarry {
     }
 }
 
+/// The parts of a task or Rex restore that still apply after launch. Never carry a
+/// prompt, a claim to make, or permission to continue an interrupted turn.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Opening {
+    pub provider: ProviderKind,
+    pub task_id: Option<String>,
+    pub receipt_fd: Option<i32>,
+    pub started: Option<vapor_proto::dispatch::Started>,
+    pub resume: Option<super::ResumeConversation>,
+    pub allow_cross_provider: bool,
+    pub options: Option<vapor_providers::rex_recovery::Options>,
+    pub native_review: bool,
+    pub mission: Option<vapor_proto::home::Role>,
+    pub recoverable: bool,
+}
+
 /// Everything that crosses `exec`. `Debug` prints no token.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Handover {
@@ -188,6 +203,11 @@ pub(crate) struct Handover {
     pub client: ClientCarry,
     pub host: HostCarry,
     pub reports: ReportCarry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<Opening>,
+    /// The launch can name a level the client has yet to write to its own record.
+    #[serde(default)]
+    pub chosen: super::running::Kept,
     /// The launch key of the client's link to its session credential.
     pub access_key: Option<String>,
     /// Harnesses the session saw at a limit, and when each limit lifts (Unix seconds).
@@ -265,6 +285,10 @@ fn read(value: &str) -> Result<Handover, String> {
             handover.protocol
         ));
     }
+    if let Some(fd) = handover.opening.as_ref().and_then(|o| o.receipt_fd) {
+        // Only the wrapper holds the claim. Later clients must not inherit it.
+        let _ = vapor_os::pty_handover::close_on_exec(fd);
+    }
     Ok(handover)
 }
 
@@ -316,6 +340,14 @@ pub(crate) fn exec(program: &Path, handover: &Handover) -> String {
         drop(vapor_os::pty_handover::read_payload(pipe, MAX_MESSAGE));
         return format!("could not hand over the terminal: {e}");
     }
+    let receipt = handover.opening.as_ref().and_then(|o| o.receipt_fd);
+    if let Some(fd) = receipt
+        && let Err(e) = vapor_os::pty_handover::keep_across_exec(fd)
+    {
+        let _ = vapor_os::pty_handover::close_on_exec(handover.master_fd);
+        drop(vapor_os::pty_handover::read_payload(pipe, MAX_MESSAGE));
+        return format!("could not hand over the session lock: {e}");
+    }
     // The new release marks its own folder as in use.
     crate::update_cli::forget_release();
     let mut command = std::process::Command::new(program);
@@ -323,6 +355,9 @@ pub(crate) fn exec(program: &Path, handover: &Handover) -> String {
         .args(std::env::args_os().skip(1))
         .env(HANDOVER_ENV, pipe.to_string());
     let err = vapor_os::update::exec(&mut command);
+    if let Some(fd) = receipt {
+        let _ = vapor_os::pty_handover::close_on_exec(fd);
+    }
     drop(vapor_os::pty_handover::read_payload(pipe, MAX_MESSAGE));
     let _ = vapor_os::pty_handover::close_on_exec(handover.master_fd);
     // This release keeps running: mark its folder in use again until the process ends.
@@ -384,6 +419,29 @@ mod tests {
             },
             host: HostCarry::default(),
             reports: ReportCarry::default(),
+            opening: Some(Opening {
+                provider: ProviderKind::Codex,
+                task_id: Some("task-1".into()),
+                receipt_fd: Some(10),
+                started: None,
+                resume: Some(super::super::ResumeConversation {
+                    id: "abc".into(),
+                    account: AccountId("codex:a".into()),
+                }),
+                allow_cross_provider: false,
+                options: Some(vapor_providers::rex_recovery::Options {
+                    permissions: "off".into(),
+                    sandbox: Some("read-only".into()),
+                    ..Default::default()
+                }),
+                native_review: false,
+                mission: None,
+                recoverable: true,
+            }),
+            chosen: super::super::running::Kept::of(
+                ProviderKind::Codex,
+                &["-c".into(), "model_reasoning_effort=high".into()],
+            ),
             access_key: Some("secret-key".into()),
             limited: Default::default(),
             kept: Default::default(),
@@ -391,6 +449,12 @@ mod tests {
         let bytes = serde_json::to_vec(&handover).unwrap();
         assert!(bytes.len() < MAX_MESSAGE);
         let back: Handover = serde_json::from_slice(&bytes).unwrap();
+        let opening = back.opening.as_ref().unwrap();
+        assert_eq!(opening.task_id.as_deref(), Some("task-1"));
+        assert_eq!(opening.receipt_fd, Some(10));
+        assert_eq!(opening.resume.as_ref().unwrap().id, "abc");
+        assert_eq!(opening.options.as_ref().unwrap().permissions, "off");
+        assert_eq!(back.chosen.effort(), Some("high"));
         assert_eq!(back.swap_epoch, 2);
         assert_eq!(back.client.model, handover.client.model);
         assert_eq!(back.login().config_dir, None);

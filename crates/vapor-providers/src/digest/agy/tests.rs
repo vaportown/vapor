@@ -519,7 +519,7 @@ fn fake_agy(home: &Path) -> std::path::PathBuf {
     let script = r#"#!/bin/sh
 set -eu
 test "$1 $2 $3 $4 $6 $8 $9" = "--no-server --sandbox --disable-slash-commands --agent --model --effort low"
-test "$7" = gemini-4-hydrogen-low
+case "$7" in gemini-4-hydrogen-low|gemini-helium-low) ;; *) exit 1 ;; esac
 test "${10}" = --settings
 printf '%s\n' "${11}" >> "$HOME/settings-sent"
 test "$PWD" != "$HOME"
@@ -536,6 +536,7 @@ tools='[]'
 case "$kind" in
     malformed) tools=null ;;
     model) model=gemini-4-hydrogen-high ;;
+    hydrogen) model=gemini-4-hydrogen-low ;;
 esac
 printf '{"event":"init","conversation_id":"conversation-one","init":{"cwd":"%s","agent":"%s","model":"%s","permission_mode":"strict","tools":%s}}\n' "$PWD" "$5" "$model" "$tools"
 IFS= read -r request || exit 0
@@ -639,7 +640,25 @@ fn check_dispatch(home: &Path) {
         assert!(run_authorized(&a, &route, 100, "", &INPUT, || true).is_err());
         assert!(!sent.exists());
     }
+    let helium = ModelRoute::test_bound_route(
+        &a,
+        ModelFamily::Helium,
+        "gemini-helium-low",
+        program.clone(),
+    );
+    mode("hydrogen");
+    assert!(run_authorized(&a, &helium, 100, "", &INPUT, || true).is_err());
+    assert!(!sent.exists());
     exercise_replies(home, &a, &route);
+    mode("valid");
+    fs::write(home.join("reply"), encode(&frames(&sample()))).unwrap();
+    assert!(eligible(&a, &helium, 100));
+    assert!(
+        run_authorized(&a, &helium, 100, "", &INPUT, || true)
+            .unwrap()
+            .digest
+            .is_some()
+    );
     let launched = fs::read_to_string(&starts).unwrap();
     let settings = fs::read_to_string(home.join("settings-sent")).unwrap();
     assert_eq!(settings.lines().count(), launched.lines().count());

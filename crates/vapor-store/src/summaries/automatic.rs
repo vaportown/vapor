@@ -316,18 +316,17 @@ impl Approval {
 }
 
 impl VaporStore {
-    /// Read the switch and any delay from the same queue without taking work.
+    /// Read the approved writers, limits, and any delay together without taking work.
     pub fn summary_setting(
         &self,
         host: &str,
         now: u64,
-    ) -> Result<(Option<bool>, Option<String>), String> {
+    ) -> Result<(Policy, Option<String>), String> {
         let inner = self.lock();
         let db = &inner.conn;
         let p = policy(db, host, now)?;
-        let on = (p.revision() != 0).then_some(p.enabled);
         let Some(cutoff) = now.checked_sub(3600) else {
-            return Ok((on, None));
+            return Ok((p, None));
         };
         if !p.enabled
             || p.since.max(p.last_generated_at_secs) > cutoff
@@ -338,7 +337,7 @@ impl VaporStore {
                 )?
                 .is_empty()
         {
-            return Ok((on, None));
+            return Ok((p, None));
         }
         // The allowance can stop the worker before it records an attempt.
         let issue = if p.over_turn_limit {
@@ -346,9 +345,9 @@ impl VaporStore {
         } else if !p.covers_turn() {
             "budget".into()
         } else {
-            p.last_issue
+            p.last_issue.clone()
         };
-        Ok((on, Some(issue)))
+        Ok((p, Some(issue)))
     }
 
     pub fn auto_summary_status(&self, host: &str, now: u64) -> Result<Policy, String> {
@@ -600,14 +599,22 @@ impl VaporStore {
             w.seq.into(),
         ];
         if let Some((at, attempts)) = retry.filter(|_| now < w.expires_at) {
+            // Time spent working on a turn or waiting for it to appear in
+            // the index doesn't count toward the hour a summary has waited.
+            let queued = match progress {
+                Progress::Next | Progress::CaughtUp | Progress::Pending => now.into(),
+                _ => crate::sqlite_ffi::SqlVal::Null,
+            };
             inner.conn.execute_cached(
-                "UPDATE automatic_summary_queue SET due=?4,attempts=?5 WHERE host=?1 AND task=?2 AND seq=?3",
+                "UPDATE automatic_summary_queue SET due=?4,attempts=?5,queued=coalesce(?6,queued)
+                 WHERE host=?1 AND task=?2 AND seq=?3",
                 &[
                     w.host.as_str().into(),
                     w.record.as_str().into(),
                     w.seq.into(),
                     at.min(w.expires_at).into(),
                     attempts.into(),
+                    queued,
                 ],
             )?;
         } else {
@@ -807,7 +814,8 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     let db = open();
     let host = "fixture";
     db.set_auto_summary(host, "all", 20, 2, 1).unwrap();
-    assert_eq!(db.summary_setting(host, 5000).unwrap(), (Some(true), None));
+    let (policy, issue) = db.summary_setting(host, 5000).unwrap();
+    assert!(policy.enabled && issue.is_none());
     session_event(&db, host, "session.updated", "idle", 5000);
     let job = db.next_summary(host, 5000).unwrap().unwrap();
     db.note_summary(&job, SummaryResult::Price, 5000).unwrap();
@@ -836,10 +844,48 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     db.finish_summary(&job, Progress::Done, 12202).unwrap();
     assert_eq!(delay(12202), None);
     db.set_auto_summary(host, "off", 0, 0, 12203).unwrap();
-    assert_eq!(
-        db.summary_setting(host, 16000).unwrap(),
-        (Some(false), None)
-    );
+    let (policy, issue) = db.summary_setting(host, 16000).unwrap();
+    assert!(!policy.enabled && issue.is_none());
+}
+
+/// A session in the middle of a long turn has nothing to summarize yet. Its events keep it in the
+/// queue, but no summary waits, so there is no delay to explain.
+#[test]
+fn second_look_a_long_turn_is_no_summary_that_waits() {
+    let db = VaporStore::open_in_memory("fixture").unwrap();
+    let host = "fixture";
+    db.set_auto_summary(host, "all", 20, 2, 1).unwrap();
+    for at in (5000..=9000).step_by(30) {
+        session_event(&db, host, "session.activity.changed", "working", at);
+        let job = db.next_summary(host, at).unwrap().unwrap();
+        db.finish_summary(&job, Progress::Pending, at).unwrap();
+    }
+    let (policy, issue) = db.summary_setting(host, 9000).unwrap();
+    assert!(policy.enabled && issue.is_none());
+}
+
+#[test]
+fn the_warning_counts_only_the_wait_since_the_last_progress() {
+    for progress in [Progress::Next, Progress::CaughtUp, Progress::Pending] {
+        let host = "fixture";
+        let db = VaporStore::open_in_memory(host).unwrap();
+        db.set_auto_summary(host, "all", 20, 2, 1).unwrap();
+        session_event(&db, host, "session.updated", "idle", 5000);
+        let take = |at| db.next_summary(host, at).unwrap().unwrap();
+        db.finish_summary(&take(5000), progress, 5010).unwrap();
+        let job = take(5020);
+        db.note_summary(&job, SummaryResult::Price, 5020).unwrap();
+        db.finish_summary(&job, Progress::Capacity, 5020).unwrap();
+        db.finish_summary(&take(5080), Progress::Deferred, 5080)
+            .unwrap();
+        db.finish_summary(&take(5081), Progress::RecheckAt(5200), 5081)
+            .unwrap();
+        assert_eq!(db.summary_setting(host, 8609).unwrap().1, None);
+        assert_eq!(
+            db.summary_setting(host, 8610).unwrap().1.as_deref(),
+            Some("price")
+        );
+    }
 }
 
 #[test]
