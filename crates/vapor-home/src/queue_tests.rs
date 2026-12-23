@@ -2832,12 +2832,19 @@ fn ctrl_c_takes_back_an_answer_that_waits_for_its_last_words() {
         if !first {
             last_words();
         }
-        screen.learned(9_000);
-        let canvas = crate::paint::Canvas::new(screen.frame(), 40, &crate::theme::Theme::default());
-        let shown = canvas.grid.text();
+        screen.learned(5_000);
         let sent = asked(&mut screen);
         let answered = |request: &HomeRequest| matches!(request, HomeRequest::Answer { .. });
         assert!(!sent.iter().any(answered), "{moves:?} {first}: {sent:?}");
+
+        // The words are still in that item.
+        match moves {
+            Some(Code::Down) => press(&mut screen, Key::plain(Code::Up)),
+            Some(_) => press(&mut screen, Key::plain(Code::Down)),
+            None => {}
+        }
+        let canvas = crate::paint::Canvas::new(screen.frame(), 40, &crate::theme::Theme::default());
+        let shown = canvas.grid.text();
         assert!(shown.contains("Settings and themes."), "{shown}");
         let saved = screen.saved_parts();
         assert_eq!(saved["prompt"]["field"]["text"], "Write the notes");
