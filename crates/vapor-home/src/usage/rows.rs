@@ -56,13 +56,20 @@ pub(crate) const fn client(client: Client, cells: usize) -> &'static str {
     }
 }
 
-/// The cells of the client's name in a list of this width. A row under a login starts after
-/// them.
-pub(super) const fn tag(width: u16) -> usize {
+/// The cells of the client's name in a list of this width.
+const fn tag(width: u16) -> usize {
     match width {
         56.. => 6,
         31.. => 3,
         _ => 0,
+    }
+}
+
+/// Cells before what stands under a login, so that it begins where the three letters do.
+pub(super) const fn indent(width: u16) -> u16 {
+    match tag(width) {
+        0 => 0,
+        cells => cells as u16 + 1,
     }
 }
 
@@ -133,9 +140,7 @@ impl Says {
             _ if next => ("next".into(), Tone::Text),
             _ => (String::new(), Tone::Dim),
         };
-        let resets = short_limit(login)
-            .or(week)
-            .and_then(|window| window.resets);
+        let resets = short_limit(login).or(week).and_then(|window| window.resets);
         Self {
             lasts,
             resets,
@@ -170,15 +175,16 @@ impl Note {
     fn token(&self) -> Token {
         let token = match self {
             Self::Speed(speed, live) => {
-                let [long, short, last] = match (speed.as_str(), live) {
-                    ("", live) => [(); 3].map(|()| format!("{live} live")),
-                    (speed, 0) => [(); 3].map(|()| speed.to_owned()),
-                    (speed, live) => [
+                let (long, short) = match (speed.as_str(), live) {
+                    ("", live) => (format!("{live} live"), format!("{live} live")),
+                    (speed, 0) => (speed.into(), speed.into()),
+                    (speed, live) => (
                         format!("{speed} · {live} live"),
                         format!("{speed} ({live})"),
-                        speed.to_owned(),
-                    ],
+                    ),
                 };
+                let last = if speed.is_empty() { &long } else { speed };
+                let last = last.clone();
                 Token::new(Tone::Dim, long)
                     .cells(15)
                     .or(LIVE, short)
@@ -212,8 +218,7 @@ fn percent(left: Option<u8>, tone: Tone) -> Token {
 fn times(says: &Says, cx: &Cx) -> [Token; 2] {
     let (lasts, tone) = &says.lasts;
     let resets = says.resets.filter(|at| *at > cx.now);
-    let form =
-        |form: fn(Secs, &Cx) -> String| resets.map_or_else(String::new, |at| form(at, cx));
+    let form = |form: fn(Secs, &Cx) -> String| resets.map_or_else(String::new, |at| form(at, cx));
     let [exact, long, short] = [exact, rounded, short].map(form);
     let spaced = |words: &str| match words {
         "" => String::new(),
@@ -222,9 +227,9 @@ fn times(says: &Says, cx: &Cx) -> [Token; 2] {
     let least = tightened(&short);
     // Without a column for its word, the row says why the login stands still in place of its
     // times.
-    let (last, last_tone) = match &says.note {
-        Note::Why(why, tone) if lasts.is_empty() => (why.clone(), *tone),
-        _ => (format!("{lasts:<5} {least}"), *tone),
+    let (last, only, last_tone) = match &says.note {
+        Note::Why(why, tone) if lasts.is_empty() => (why.clone(), why.clone(), *tone),
+        _ => (format!("{lasts:<5} {least}"), lasts.clone(), *tone),
     };
     let first = Token::new(*tone, lasts.as_str()).cells(5).or(NOTE, "");
     let second = Token::new(Tone::Dim, spaced(&exact))
@@ -237,8 +242,8 @@ fn times(says: &Says, cx: &Cx) -> [Token; 2] {
         .cells(6)
         .or_piece(NOTE, Piece::new(last_tone, last))
         .cells(12)
-        .or_piece(RESET, Piece::new(*tone, lasts.as_str()))
-        .cells(5);
+        .or_piece(RESET, Piece::new(last_tone, only))
+        .cells(8);
     [first, second]
 }
 
@@ -258,15 +263,14 @@ fn rounded(at: Secs, cx: &Cx) -> String {
 fn short(at: Secs, cx: &Cx) -> String {
     let words = rounded(at, cx);
     // No month ends with this letter.
-    words
-        .strip_suffix('m')
-        .map_or(words.clone(), str::to_owned)
+    words.strip_suffix('m').map_or(words.clone(), str::to_owned)
 }
 
-/// `Sat 7p` without its space: `Sa7p`. No other day begins with the same two letters.
+/// `Sat 7p` without its space: `Sa7p`. No other day begins with the same two letters. A date
+/// such as `3 Sep` stays.
 fn tightened(short: &str) -> String {
     match short.split_once(' ') {
-        Some((day, time)) if time.ends_with(['a', 'p']) => format!("{}{time}", &day[..2]),
+        Some((day, time)) if day.len() == 3 => format!("{}{time}", &day[..2]),
         _ => short.to_owned(),
     }
 }
@@ -299,10 +303,7 @@ pub(super) fn list(
         let mut letters = code(login);
         if !others.is_empty() {
             letters = format!("{}×0", group.len());
-            says.resets = group
-                .iter()
-                .filter_map(|login| week(login)?.resets)
-                .min();
+            says.resets = group.iter().filter_map(|login| week(login)?.resets).min();
         }
         let left = week(login).map(|week| week.left);
         let works = is_usable(login);
