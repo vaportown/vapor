@@ -207,7 +207,9 @@ impl Stage {
             calls: Mutex::new(call),
             answers: Mutex::new(answer),
         });
-        let part = FirstRun::new(computer.clone(), move || drop(wake.send(())));
+        let part = FirstRun::new(computer.clone(), move || {
+            let _ = wake.send(());
+        });
         let stage = Self {
             part,
             home,
