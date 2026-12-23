@@ -22,7 +22,8 @@ use vapor_proto::home::{
     Changed, Client, FIVE_HOURS, Home, HomeReply, HomeRequest, Login, LoginAct, LoginState,
     Outlook, Refusal, Secs, Session, SessionState, Window,
 };
-use vapor_proto::pool_governor::SessionLimitSummary;
+use vapor_proto::pool_governor::LimitException;
+use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowName};
 
 /// A curve needs this many cells to say more than a bar, and a bar needs this many.
 const CURVE: usize = 14;
@@ -62,10 +63,45 @@ pub struct Usage {
 }
 
 #[derive(Debug)]
+struct Month {
+    line: String,
+    exceptions: Vec<LimitException>,
+}
+
+impl Month {
+    fn from_history(history: HarnessQuotaHistory) -> Option<Self> {
+        let limits = history.session_limits?;
+        let mut line = limits.line(30);
+        // Weight each login week once. A model can reset separately within that week.
+        let period = history.since_secs..=history.generated_at_secs;
+        let (mut total, mut weeks) = (0_u64, 0_u64);
+        for mark in history.marks {
+            if mark.kind == QuotaMarkKind::Reset
+                && mark.window == Some(QuotaWindowName::Weekly)
+                && mark.group.is_none()
+                && period.contains(&mark.observed_at_secs)
+                && let Some(used) = mark.used_before.filter(|used| *used <= BasisPoints::FULL)
+            {
+                total += u64::from(used.0);
+                weeks += 1;
+            }
+        }
+        if weeks > 0 {
+            let percent = (total + 50 * weeks) / (100 * weeks);
+            line.push_str(&format!(". Weeks ended {percent}% used"));
+        }
+        Some(Self {
+            line,
+            exceptions: limits.exceptions,
+        })
+    }
+}
+
+#[derive(Debug)]
 struct History {
-    read: fn() -> Option<SessionLimitSummary>,
+    read: fn() -> Option<HarnessQuotaHistory>,
     wake: Sender<Event>,
-    answer: Option<Arc<OnceLock<Option<SessionLimitSummary>>>>,
+    answer: Option<Arc<OnceLock<Option<Month>>>>,
 }
 
 impl History {
@@ -81,12 +117,12 @@ impl History {
         self.answer = Some(answer.clone());
         let (read, wake) = (self.read, self.wake.clone());
         std::thread::spawn(move || {
-            let _ = answer.set(read());
+            let _ = answer.set(read().and_then(Month::from_history));
             let _ = wake.send(Event::Learned);
         });
     }
 
-    fn limits(&self) -> Option<&SessionLimitSummary> {
+    fn month(&self) -> Option<&Month> {
         self.answer.as_ref()?.get()?.as_ref()
     }
 }
@@ -689,7 +725,7 @@ impl Form {
 
 impl Usage {
     pub(crate) fn with_history(
-        read: fn() -> Option<SessionLimitSummary>,
+        read: fn() -> Option<HarnessQuotaHistory>,
         wake: Sender<Event>,
     ) -> Self {
         Self {
@@ -881,10 +917,10 @@ impl Usage {
         for line in &mut lines {
             line.asks = !menu;
         }
-        if menu && let Some(limits) = self.history.as_ref().and_then(History::limits) {
+        if menu && let Some(month) = self.history.as_ref().and_then(History::month) {
             lines.push(Line::blank());
-            lines.extend(words(Tone::Text, &limits.line(30), room));
-            for limit in &limits.exceptions {
+            lines.extend(words(Tone::Text, &month.line, room));
+            for limit in &month.exceptions {
                 let id = limit.task_id.as_deref();
                 let title = id
                     .and_then(|id| home.session(id))

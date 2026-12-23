@@ -26,8 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
+use vapor_proto::HarnessQuotaHistory;
 use vapor_proto::home::{HomeReply, HomeRequest, Refusal, Secs, TypedIn};
-use vapor_proto::pool_governor::SessionLimitSummary;
 
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +59,7 @@ pub struct Options {
     /// Shared with the socket reader so a stopped terminal also stops the feed.
     pub feed: Option<FeedLimit>,
     /// Read the last 30 days only when someone opens usage details.
-    pub usage_history: Option<fn() -> Option<SessionLimitSummary>>,
+    pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
 }
 
 impl Default for Options {

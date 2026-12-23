@@ -183,28 +183,79 @@ fn a_wide_column_has_the_curve_beside_the_logins() {
     assert_eq!(curves(&part.lines(&home, &cx(92))), 0);
 }
 
+fn month() -> HarnessQuotaHistory {
+    use vapor_proto::pool_governor::{LimitOutcome, SessionLimitSummary};
+    use vapor_proto::{AccountId, HarnessQuotaMark, ProviderKind, QuotaResetCause};
+    let week = |login: &str, at, used| HarnessQuotaMark {
+        account_id: AccountId(login.into()),
+        provider: ProviderKind::Codex,
+        kind: QuotaMarkKind::Reset,
+        window: Some(QuotaWindowName::Weekly),
+        group: None,
+        observed_at_secs: at,
+        previous_observed_at_secs: Some(at - 60),
+        scheduled_reset_at_secs: Some(at),
+        used_before: Some(BasisPoints(used)),
+        used_after: Some(BasisPoints::ZERO),
+        early_by_secs: None,
+        cause: Some(QuotaResetCause::Observed),
+    };
+    let since = NOW - 30 * 24 * HOUR;
+    let mut marks = vec![
+        week("a", since - 1, 100),
+        week("a", since, 8_100),
+        week("a", NOW - WEEK, 10_000),
+        week("b", NOW, 10_000),
+        week("b", NOW + 1, 200),
+    ];
+    marks[2].cause = Some(QuotaResetCause::Claimed);
+    HarnessQuotaHistory {
+        generated_at_secs: NOW,
+        since_secs: since,
+        marks,
+        summaries: Vec::new(),
+        session_limits: Some(SessionLimitSummary {
+            total: 31,
+            went_on_without_you: 30,
+            exceptions: vec![LimitException {
+                session_id: "vapor-1-2".into(),
+                task_id: Some("work-3".into()),
+                seen_at_secs: NOW - 900,
+                outcome: LimitOutcome::Stood,
+            }],
+        }),
+    }
+}
+
+#[test]
+fn only_login_weeks_with_a_reading_before_reset_count() {
+    let mut history = month();
+    let week = history.marks[1].clone();
+    let mut short = week.clone();
+    short.window = Some(QuotaWindowName::FiveHour);
+    let mut model = week.clone();
+    model.group = Some("model".into());
+    let mut hit = week.clone();
+    hit.kind = QuotaMarkKind::LimitReached;
+    let mut invalid = week.clone();
+    invalid.used_before = Some(BasisPoints(10_001));
+    let mut unknown = week;
+    unknown.used_before = None;
+    history.marks = vec![short, model, hit, invalid, unknown];
+    let summary = Month::from_history(history).unwrap();
+    assert_eq!(
+        summary.line,
+        "Last 30 days: 31 limits, 30 went on without you"
+    );
+}
+
 #[test]
 fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
-    use vapor_proto::pool_governor::{LimitException, LimitOutcome};
     let mut home = busy();
     home.sessions[0].id = "work-3".into();
     home.sessions[0].title = "Paint".into();
     let (wake, events) = std::sync::mpsc::channel();
-    let mut part = Usage::with_history(
-        || {
-            Some(SessionLimitSummary {
-                total: 31,
-                went_on_without_you: 30,
-                exceptions: vec![LimitException {
-                    session_id: "vapor-1-2".into(),
-                    task_id: Some("work-3".into()),
-                    seen_at_secs: NOW - 900,
-                    outcome: LimitOutcome::Stood,
-                }],
-            })
-        },
-        wake,
-    );
+    let mut part = Usage::with_history(|| Some(month()), wake);
     for pane in [cx(40), cx(60), tall(80, 40)] {
         let login = Tap("login codex-a".into());
         assert!(!text(&part.lines(&home, &pane)).contains("Last 30 days"));
@@ -212,7 +263,11 @@ fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
         assert!(matches!(events.recv().unwrap(), Event::Learned));
         let lines = part.lines(&home, &pane);
         let words = lines.iter().map(Line::text).collect::<Vec<_>>().join(" ");
-        assert!(words.contains("Last 30 days: 31 limits, 30 went on without you"));
+        let summary = "Last 30 days: 31 limits, 30 went on without you. Weeks ended 94% used";
+        assert!(words.contains(summary));
+        if pane.width == 80 {
+            assert!(lines.iter().any(|line| line.text() == summary));
+        }
         let line = lines
             .iter()
             .find(|line| line.text().contains("No answer in 10 min"))

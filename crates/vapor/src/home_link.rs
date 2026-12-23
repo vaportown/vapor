@@ -62,10 +62,9 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         feed: Some(daemon.feed_limit.clone()),
         usage_history: Some(|| {
             let daemon = Daemon::local().ok()?;
-            let history: vapor_proto::HarnessQuotaHistory = runtime()
+            runtime()
                 .ok()?
-                .block_on(daemon.read_json("GET /v1/harnesses/resets"))?;
-            history.session_limits
+                .block_on(daemon.read_json("GET /v1/harnesses/resets"))
         }),
         folder,
         block,
