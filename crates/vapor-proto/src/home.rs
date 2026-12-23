@@ -592,10 +592,13 @@ pub enum Outlook {
     },
 }
 
+/// The name of the limit that fills within hours.
+pub const FIVE_HOURS: &str = "5 hours";
+
 /// One limit of a login, such as its week.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
-    /// `Week`, `5 hours`, or `Fable week`.
+    /// `Week`, [`FIVE_HOURS`], or `Fable week`.
     pub name: String,
     /// Percent left.
     pub left: u8,

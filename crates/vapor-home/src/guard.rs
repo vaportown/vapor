@@ -61,11 +61,11 @@ impl Shared {
     /// Does nothing the second time. Errors have no one left to tell.
     fn leave(&self) {
         if self.up.swap(false, SeqCst) {
-            if self.pictures.load(SeqCst) {
-                let _ = self.terminal.write(pictures::CLEAR.as_bytes());
-            }
-            let _ = self.terminal.write(LEAVE.as_bytes());
             let _ = self.terminal.restore();
+            if self.pictures.load(SeqCst) {
+                let _ = self.terminal.write_now(pictures::CLEAR.as_bytes());
+            }
+            let _ = self.terminal.write_now(LEAVE.as_bytes());
         }
     }
 
@@ -111,8 +111,16 @@ impl Tty {
             listener: None,
             into: None,
         };
-        tty.shared.enter()?;
+        if let Err(error) = tty.shared.enter()
+            && tty.signal().is_none()
+        {
+            return Err(error);
+        }
         Ok(tty)
+    }
+
+    pub(crate) fn signal(&self) -> Option<i32> {
+        self.shared.terminal.signal()
     }
 
     fn start(&mut self) {
@@ -250,6 +258,61 @@ fn edit_in(folder: &Path, editor: &str, text: &str) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_restores_the_terminal_even_when_nobody_reads_the_frame() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        const CHILD: &str = "VAPOR_TEST_BLOCKED_FRAME";
+        if std::env::var_os(CHILD).is_some() {
+            let mut tty = Tty::open().unwrap();
+            let (into, _events) = channel();
+            tty.listen(into);
+            let cancelled = tty.write(&vec![b'#'; 1024 * 1024]).is_err() && tty.signal().is_some();
+            drop(tty);
+            // The test harness would itself print into the full terminal.
+            std::process::exit(if cancelled { 42 } else { 1 });
+        }
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let modes = || pair.master.get_termios().unwrap();
+        let before = modes();
+        let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+        command.args(["--exact", thread::current().name().unwrap(), "--nocapture"]);
+        command.env(CHILD, "1");
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        let pid = child.process_id().unwrap().to_string();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let (started, frame) = channel();
+        thread::spawn(move || {
+            let mut buffer = [0; 1024];
+            while let Ok(n @ 1..) = reader.read(&mut buffer) {
+                if buffer[..n].contains(&b'#') {
+                    let _ = started.send(());
+                    break;
+                }
+            }
+        });
+        if frame.recv_timeout(Duration::from_secs(30)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the frame never started");
+        }
+        assert_ne!(modes(), before);
+        let (done, ended) = channel();
+        thread::spawn(move || drop(done.send(child.wait())));
+        let signal = |name: &str| Command::new("kill").args([name, &pid]).status().unwrap();
+        assert!(signal("-TERM").success());
+        let Ok(status) = ended.recv_timeout(Duration::from_secs(2)) else {
+            signal("-KILL");
+            panic!("the screen waited for a reader after SIGTERM");
+        };
+        assert_eq!(status.unwrap().exit_code(), 42);
+        assert_eq!(modes(), before);
+    }
 
     #[test]
     fn leaving_undoes_every_mode_that_entering_set() {

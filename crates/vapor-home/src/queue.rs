@@ -672,7 +672,7 @@ impl Queue {
             for line in &mut field {
                 let pieces = line.left.iter_mut().filter_map(|piece| match piece {
                     Piece::Text { tap, .. } => tap.as_mut(),
-                    Piece::Bar { .. } | Piece::Mark(_) => None,
+                    Piece::Bar { .. } | Piece::Curve(_) | Piece::Mark(_) => None,
                 });
                 for tap in line.tap.iter_mut().chain(pieces) {
                     tap.0 = format!("{} {}", tap.0, key(need));
@@ -842,7 +842,9 @@ impl Part for Queue {
         }
         lines.extend(answers);
         let left = usize::from(cx.rows).saturating_sub(lines.len() + 1);
-        let record = tiles::record(&before, cx.width + INDENT, left);
+        let recent = need.session.as_ref().and_then(|id| home.recent(id));
+        let more = recent.is_some_and(|recent| recent.more);
+        let record = tiles::record(&before, cx.width + INDENT, left, more);
         if !record.is_empty() {
             lines.push(Line::blank());
             lines.extend(record);
