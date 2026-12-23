@@ -2570,6 +2570,21 @@ impl DaemonState {
             .collect()
     }
 
+    fn claim_deadline(claims: &BTreeMap<AccountId, u64>, id: &AccountId) -> u64 {
+        claims.get(id).map_or(0, |at| {
+            at.saturating_add(vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS)
+        })
+    }
+
+    /// Home must not wait for a claim or count its credit while the decision is in flight.
+    pub(crate) fn auto_claim_after(&self, id: &AccountId) -> u64 {
+        self.inner
+            .runtime
+            .auto_claims
+            .try_lock()
+            .map_or(u64::MAX, |claims| Self::claim_deadline(&claims, id))
+    }
+
     /// Records an automatic attempt unless one is already inside the cooldown.
     pub(crate) async fn begin_auto_claim(&self, id: &AccountId, revision: u64, now: u64) -> bool {
         let mut claims = self.inner.runtime.auto_claims.lock().await;
@@ -2577,11 +2592,7 @@ impl DaemonState {
         if ledger.account_revision(id) != Some(revision) {
             return false;
         }
-        let cooldown = vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
-        if claims
-            .get(id)
-            .is_some_and(|at| now.saturating_sub(*at) < cooldown)
-        {
+        if now < Self::claim_deadline(&claims, id) {
             return false;
         }
         claims.insert(id.clone(), now);
@@ -2850,6 +2861,7 @@ impl DaemonState {
                     account,
                     identity,
                     native,
+                    renewed,
                     login,
                     summary_windows,
                     payer,
@@ -2907,15 +2919,10 @@ impl DaemonState {
                     } else {
                         None
                     };
-                    let clear_stale_codex_limit = native
-                        && account.readiness == AccountReadiness::Ready
-                        && current.readiness != AccountReadiness::Ready
-                        && current.readiness == before.readiness
-                        && matches!(
-                            &current.readiness,
-                            AccountReadiness::Limited { reason, .. }
-                                if reason == vapor_core::ranking::LIMIT_SEEN
-                        );
+                    // A concurrent claim can replace the meter the probe compared against.
+                    let renewed = renewed
+                        && current.usage == before.usage
+                        && current.readiness == before.readiness;
                     // A limit seen in a Claude session that this pass's native meter puts
                     // on some models alone returns the harness to routing.
                     let clear_claude_model_limit = native_claude
@@ -2961,14 +2968,13 @@ impl DaemonState {
                         let ready = AccountReadiness::Ready;
                         updated = ledger.observe_account_readiness(&account.id, ready);
                     }
-                    if clear_claude_model_limit || clear_agy_third_party_limit || renewed_agy {
+                    if renewed
+                        || clear_claude_model_limit
+                        || clear_agy_third_party_limit
+                        || renewed_agy
+                    {
                         updated = ledger.confirm_account_quota_reset(&account.id);
-                    }
-                    if clear_stale_codex_limit {
-                        updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
-                            ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
-                        });
-                        needs_seat_comparison |= updated.is_some() && several;
+                        needs_seat_comparison |= native && updated.is_some() && several;
                     }
                     if let Some(ends) = banked {
                         let by_vapor = true;

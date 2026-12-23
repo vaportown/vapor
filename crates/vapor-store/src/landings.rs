@@ -62,10 +62,15 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
             other => other?,
         }
     }
-    // 0.7.85 recorded a single merge bit. Only repair watches without
-    // any recorded owner, including rows written after a rollback.
+    // 0.7.85 writes only the shared merge bit. After a rollback, an off
+    // bit revokes every request but leaves the watches intact. For an
+    // enabled merge, infer owners only if none were recorded.
     conn.exec_batch(
-        "UPDATE landings SET person_watch = 1, person_merge = merge
+        "UPDATE landings SET person_merge = 0 WHERE NOT merge AND person_merge;
+         UPDATE landing_sessions SET wants_merge = 0 WHERE wants_merge AND landing_id IN (
+             SELECT id FROM landings WHERE NOT merge
+         );
+         UPDATE landings SET person_watch = 1, person_merge = merge
          WHERE next_poll IS NOT NULL AND NOT EXISTS (
              SELECT 1 FROM landing_sessions WHERE landing_id = landings.id
          );
@@ -384,8 +389,8 @@ impl VaporStore {
     /// landing with whether it was created.
     ///
     /// A pull request that is being landed keeps its landing: the session joins it,
-    /// and it is due at once. It queues the merge only while every registration
-    /// asked for that: one that asks to only watch makes it watch only for good.
+    /// and it is due at once. A merge needs a request from a current watcher.
+    /// The person can turn merging off for everyone without ending the watch.
     /// A landing that is over is replaced by a new one under `new.id`, with only
     /// this session. Messages the old one queued stay, as [`Self::landing_remove`]
     /// leaves them.
@@ -2410,6 +2415,53 @@ mod tests {
         }
         db.landing_leave("shared", "a", 13).unwrap();
         assert!(db.landing("shared").unwrap().unwrap().merge);
+    }
+
+    #[test]
+    fn a_merge_turned_off_by_0_7_85_stays_off_after_a_later_requester_leaves() {
+        let dir = crate::TestDir::new("landing-rollback");
+        let path = dir.join("vapor.db");
+        {
+            let db = VaporStore::open(&path, HOST).unwrap();
+            let session = new("shared", 84, "a");
+            db.landing_register(&session, 10).unwrap();
+            let person = NewLanding {
+                session: None,
+                ..session
+            };
+            assert!(db.landing_register(&person, 11).unwrap().0.merge);
+
+            // The older build records its own schema mark. Its --no-merge
+            // write knows nothing about either caller's individual request.
+            db.lock()
+                .conn
+                .exec_batch(
+                    "UPDATE _vapor_meta SET value = '0.7.85' WHERE key = 'schema_build';
+                     UPDATE landings SET merge = 0, updated = 12, next_poll = 12 WHERE id = 'shared';",
+                )
+                .unwrap();
+        }
+
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let later = NewLanding {
+            upgrade_merge: true,
+            ..new("ignored", 84, "later")
+        };
+        assert!(matches!(
+            db.landing_join_checked(&later, true, 13).unwrap(),
+            LandingJoin::Joined(row, false) if row.merge
+        ));
+        assert_eq!(
+            db.landing_leave("shared", "later", 14).unwrap(),
+            LandingLeave::Left
+        );
+        assert!(!db.landing("shared").unwrap().unwrap().merge);
+        assert!(!db.landing_begin_merge("shared", "head").unwrap());
+        // Both original watchers remain, even though neither wants a merge.
+        assert_eq!(
+            db.landing_leave("shared", "a", 15).unwrap(),
+            LandingLeave::Left
+        );
     }
 
     #[test]
