@@ -173,7 +173,13 @@ impl Window {
                     self.screen.feed(&bytes);
                     self.seen.extend(bytes);
                 }
-                Err(_) => panic!("{what} never came. {:#?}", self.screen.visible_lines()),
+                // The picture alone can't say that the program is gone, because this terminal
+                // has no second screen to go back from.
+                Err(_) => panic!(
+                    "{what} never came. Ended: {:?}. {:#?}",
+                    self.child.try_wait(),
+                    self.screen.visible_lines()
+                ),
             }
         }
     }
@@ -427,6 +433,9 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
             let [login, mission, request] = ["Claude B", "Keep the test", "Rotate the signing"]
                 .map(|words| window.pointer_at(words));
             steps.extend([login.clone(), mission.clone(), request, login, mission]);
+            // Back to the text, which goes, and through the sessions, each with its preview.
+            steps.extend(["\x1b[27u", "\x15"].map(Vec::from));
+            steps.extend("CCDBBBAA".chars().map(|c| format!("\x1b[{c}").into_bytes()));
         } else {
             // Ctrl+F shows the sessions, and Esc hides them.
             steps.extend(
