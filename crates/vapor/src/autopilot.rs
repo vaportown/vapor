@@ -2153,6 +2153,13 @@ impl Inbox {
         self.typing.is_some()
     }
 
+    /// The text that has just gone in, before its first Enter.
+    pub(crate) fn needs_enter(&self) -> Option<&str> {
+        (self.typing.as_ref())
+            .filter(|typing| typing.enters == 0)
+            .map(|typing| typing.message.text.as_str())
+    }
+
     fn earliest_enter_secs(&self, now_ms: u64) -> u64 {
         let delay = u64::try_from(self.pace.enter_delay.as_millis()).unwrap_or(u64::MAX);
         now_ms.saturating_add(delay) / 1000

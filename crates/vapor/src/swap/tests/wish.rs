@@ -402,6 +402,7 @@ fn a_session_in_auto_mode_never_gets_a_client_that_may_do_more() {
     assert_eq!(session.next(Codex, false, ""), CODEX_AUTO);
 }
 
+// [approvals.person]
 /// Claude Code's auto mode allows by itself what is routine, so what it asks isn't. Vapor's
 /// review goes on in the other modes, and on a login that has no auto mode.
 #[test]
@@ -682,6 +683,7 @@ fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() 
     }
 }
 
+// [sessions.options]
 /// Antigravity has one choice of a model for all sessions, and `/model` in any of them changes
 /// it. So each session goes on with the model of its own last answers, whether Vapor saw them
 /// arrive or finds them in the record later. The turn that Vapor runs once on Opus at Gemini's
@@ -1668,6 +1670,7 @@ fn a_session_that_opens_away_from_home_still_has_its_home() {
     ]);
 }
 
+// [sessions.options]
 /// The person closes a session anywhere and opens it again, perhaps a week later. It runs what
 /// they chose last, whatever the last login made of that.
 #[test]
