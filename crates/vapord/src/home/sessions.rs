@@ -8,11 +8,14 @@
 
 use super::actions::{self, Started};
 use super::{No, Reply};
+use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
 use crate::state::DaemonState;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use vapor_app_core::presenter::trail_session_id;
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
@@ -30,6 +33,9 @@ use vapor_search::history::{self, DigestTurn};
 const SOMEWHERE: &str = "";
 
 const WAITS: SessionState = SessionState::WaitingForUsage { until: None };
+
+/// How long a folder's branch counts as known while no session reports anything there.
+const BRANCH_HOLDS: Duration = Duration::from_secs(60);
 
 /// The open sessions and every chapter they have. `needs` holds what waits for the person.
 pub(crate) fn read(
@@ -58,6 +64,7 @@ fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Sessio
     let mut chapters = Vec::new();
     for (session, story) in sessions.iter_mut().zip(&stories) {
         session.updated = kept.since(&session.id, session.state, session.updated);
+        session.branch = branch(state, &session.folder);
         story.fill(session, &mut chapters);
     }
     // Reading the models costs something, and a session rarely waits for usage.
@@ -191,9 +198,13 @@ fn better_title(
     better.then(|| (task.title, first.clone()))
 }
 
-/// Remembers when a session began to work, to wait, or to rest.
+/// Remembers when a session began to work, to wait, or to rest. It may have changed its
+/// branch, too.
 pub(crate) fn note(state: &DaemonState, task: &TaskRecord) {
     let kept = state.home_kept();
+    if let Some(checkout) = lock(&kept.checkouts).get_mut(&task.cwd) {
+        checkout.read = None;
+    }
     match state_of(task) {
         SessionState::Closed => {
             lock(&kept.since).remove(&task.id);
@@ -210,6 +221,33 @@ pub(crate) fn moved(state: &DaemonState, id: &str) {
     super::touch(state);
 }
 
+/// The branch in this folder, as far as it is known. A folder can be on a drive that doesn't
+/// answer, so nothing waits until it is read.
+fn branch(state: &DaemonState, folder: &str) -> Option<String> {
+    let mut checkouts = lock(&state.home_kept().checkouts);
+    let known = checkouts.entry(folder.to_owned()).or_default();
+    let holds = known.read.is_some_and(|at| at.elapsed() < BRANCH_HOLDS);
+    if !holds && !known.reading && tokio::runtime::Handle::try_current().is_ok() {
+        known.read = Some(Instant::now());
+        known.reading = true;
+        let (state, folder) = (state.clone(), folder.to_owned());
+        drop(crate::blocking::run(move || {
+            let branch = checked_out_branch(Path::new(&folder));
+            let mut checkouts = lock(&state.home_kept().checkouts);
+            let known = checkouts.entry(folder).or_default();
+            known.reading = false;
+            // Without `read`, a session reported something meanwhile.
+            let more = known.branch != branch || known.read.is_none();
+            known.branch = branch;
+            drop(checkouts);
+            if more {
+                super::touch(&state);
+            }
+        }));
+    }
+    known.branch.clone()
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -221,6 +259,16 @@ pub(crate) struct Kept {
     /// The conversations that each session has had, oldest first.
     past: Mutex<HashMap<String, Vec<String>>>,
     shelf: Mutex<Shelf>,
+    checkouts: Mutex<HashMap<String, Checkout>>,
+}
+
+/// What is known about the branch of a folder.
+#[derive(Default)]
+struct Checkout {
+    branch: Option<String>,
+    /// When it was read, unless a session there has reported something since.
+    read: Option<Instant>,
+    reading: bool,
 }
 
 impl Kept {
@@ -621,6 +669,8 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         summary: task.headline.clone(),
         mission: mission.map(str::to_owned),
         role,
+        login: task.account_id.as_ref().map(|login| login.0.clone()),
+        branch: None,
     }
 }
 

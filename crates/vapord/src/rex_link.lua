@@ -162,18 +162,31 @@ local function process(group, block)
   return rex.call("block.method", { session_id = group, block_id = block, method = "process" }) or {}
 end
 
--- What runs in the pane of Vapor's screen: Vapor, or the shell that Rex put there after a
--- restart, with the text that it shows.
+-- The text that a pane shows.
+local function shown(group, block)
+  local text = rex.call("block.method", {
+    session_id = group, block_id = block, method = "format", args = { max_bytes = 4096 },
+  })
+  return text and not text.id and text.content or nil
+end
+
+-- What runs in a pane that Vapor opened: Vapor, the shell that Rex put there after a restart, or
+-- another program.
 function run.look(ask)
   local was = process(ask.group, ask.block)
   local child, front = was.child or {}, was.foreground or {}
   if child.name == "vapor" then return { vapor = true } end
+  if was.last_exit and not was.child then return { ended = true } end
   -- A Mac runs the shell of a new pane under `login`, and its name begins with a dash.
-  if front.pid ~= child.pid and (front.argv0 or ""):sub(1, 1) ~= "-" then return {} end
-  local shown = rex.call("block.method", {
-    session_id = ask.group, block_id = ask.block, method = "format", args = { max_bytes = 4096 },
-  })
-  return { shell = front.pid, text = shown and not shown.id and shown.content or nil }
+  if front.pid ~= child.pid and (front.argv0 or ""):sub(1, 1) ~= "-" then
+    return { program = front.pid }
+  end
+  -- Most shells read each key themselves while they wait at their prompt.
+  local keys = rex.call("block.method", { session_id = ask.group, block_id = ask.block, method = "input_mode" })
+  return {
+    shell = front.pid, folder = front.cwd, text = shown(ask.group, ask.block),
+    ready = keys and keys.canonical == false or false,
+  }
 end
 
 -- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that
@@ -199,10 +212,12 @@ function run.open(ask)
   } }
   local old = ask.instead
   if old then
-    -- A pane makes room when its program has ended, or when only this shell is in it.
+    -- A pane makes room when its program has ended, or when it still shows the same shell.
     local was = process(old.group, old.block)
     local free = was.last_exit and not was.child
-    free = free or (old.shell and was.foreground and was.foreground.pid == old.shell)
+    if old.shell and (was.foreground or {}).pid == old.shell then
+      free = shown(old.group, old.block) == old.text
+    end
     local made = free and rex.call("session.new_split", {
       session_id = old.group, anchor_id = old.block, direction = "horizontal", side = "after",
       layout = layout, focus = false, idempotency_key = ask.key,

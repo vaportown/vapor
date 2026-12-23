@@ -1349,6 +1349,10 @@ struct Launch {
     index_metadata: bool,
 }
 
+const MISSING_FOLDER: &str = "The session folder is unavailable. Restore it and try again.";
+const CHANGED_REQUEST: &str =
+    "The conversation changed during the switch. Check the original request before continuing.";
+
 impl LivePty {
     fn spawn(
         spec: &SpawnSpec,
@@ -1414,6 +1418,10 @@ impl LivePty {
         cmd.env_remove("OSC7577_TOKEN");
         cmd.env_remove(handover::HANDOVER_ENV);
 
+        // portable-pty substitutes the home folder if the requested directory is gone.
+        if !Path::new(&spec.cwd).is_dir() {
+            return Err(MISSING_FOLDER.into());
+        }
         // The first refusal can already be on disk when spawn returns.
         let started_at = SystemTime::now();
         let child = pair
@@ -4515,7 +4523,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     timing.rewritten();
                     timing.finish(&WalkOutcome::Withdrawn);
                     limit_check.note(RecoveryOutcome::Withdrawn, Instant::now());
-                    limit.stop_on_rewrite(
+                    limit.stop_switch(
+                        CHANGED_REQUEST,
                         router.enters() + active.enters_written.get(),
                         advisory_only,
                         &mut tracker,
@@ -4778,11 +4787,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     view = ScreenView::read(&active);
-                    if matches!(delivery, SwitchDelivery::Rewritten) {
-                        // Retire this refusal as well as its staged handoff.
-                        // A re-read could otherwise apply an old failure to
-                        // the edited request. A new turn releases the hold.
-                        limit.stop_on_rewrite(
+                    if let SwitchDelivery::Stopped(notice) = delivery {
+                        // Retire this refusal until a new turn releases the hold.
+                        limit.stop_switch(
+                            notice,
                             enters_before,
                             advisory_only,
                             &mut tracker,
@@ -6278,6 +6286,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::RequestReplacementLease { mut exclude } => {
+                    if !Path::new(&self.config.cwd).is_dir() {
+                        // All logins need the same folder. End the search and replace
+                        // the generic capacity notices with one explanation.
+                        let _ = rotation.step(RotationInput::NoAccountAvailable {
+                            now_secs: now_secs(),
+                            reason: MISSING_FOLDER.into(),
+                        });
+                        outcome = WalkOutcome::Withdrawn;
+                        delivered = SwitchDelivery::Stopped(MISSING_FOLDER);
+                        continue;
+                    }
                     timing.selecting();
                     let tried = exclude.clone();
                     for id in self.still_limited(now_secs()) {
@@ -6670,7 +6689,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         outcome = WalkOutcome::Withdrawn;
                         if rewritten && still_limited {
                             timing.rewritten();
-                            delivered = SwitchDelivery::Rewritten;
+                            delivered = SwitchDelivery::Stopped(CHANGED_REQUEST);
                         } else if (transcript_advanced && active.provider == ProviderKind::Codex)
                             || (still_limited && (agy_writer_appeared || agy_changed))
                         {
@@ -6886,8 +6905,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         reason: self.switch_reason.borrow().clone(),
                     };
                     self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
-                    // After the handoff, never before: the daemon forgets a task's process
-                    // when it hears of a switch, and has to be told again whose it is.
+                    // After the handoff, never before: the daemon hears of the switch, and
+                    // then which conversation the next client runs.
                     if let Some(cb) = &self.on_spawn {
                         cb(
                             std::process::id(),
@@ -7728,6 +7747,45 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
     let mut codex_subcommand: Option<CodexSubcommand> = None;
     while i < args.len() {
         let arg = &args[i];
+        if provider == ProviderKind::Claude {
+            i += 1;
+            // Any other word is the first prompt, which would start the task again.
+            if !arg.starts_with('-') {
+                continue;
+            }
+            out.push(arg.clone());
+            let words = args[i..].iter().take_while(|a| !a.starts_with('-')).count();
+            let taken = match arg.as_str() {
+                "--add-dir" | "--allowedTools" | "--allowed-tools" | "--betas"
+                | "--disallowedTools" | "--disallowed-tools" | "--file" | "--mcp-config"
+                | "--tools" => words,
+                "--allow-account-switch"
+                | "--allow-dangerously-skip-permissions"
+                | "--ax-screen-reader"
+                | "--bare"
+                | "--brief"
+                | "--chrome"
+                | "-c"
+                | "--continue"
+                | "--dangerously-skip-permissions"
+                | "--disable-slash-commands"
+                | "--exclude-dynamic-system-prompt-sections"
+                | "--fork-session"
+                | "--ide"
+                | "--no-chrome"
+                | "--restricted"
+                | "--safe-mode"
+                | "--strict-mcp-config"
+                | "--verbose" => 0,
+                // `--option=value` already holds its value. An option this list
+                // does not know keeps one word, so its value is never lost.
+                name if name.contains('=') => 0,
+                _ => words.min(1),
+            };
+            out.extend_from_slice(&args[i..i + taken]);
+            i += taken;
+            continue;
+        }
         if provider == ProviderKind::Antigravity {
             if arg == "--prompt-interactive" || arg == "-i" {
                 i += 2;
@@ -8181,8 +8239,8 @@ enum SwitchDelivery {
     },
     /// The original log changed while the replacement was starting.
     RecheckLog,
-    /// A same-size edit can change the request behind the same refusal.
-    Rewritten,
+    /// No other login can fix this refusal. Leave the original client in charge.
+    Stopped(&'static str),
     Other,
 }
 
@@ -15415,6 +15473,34 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     }
 
     #[test]
+    fn a_missing_session_folder_refuses_the_first_launch_and_returns_the_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        for file in [false, true] {
+            if file {
+                fs::write(&project, "").unwrap();
+            }
+            let store = LocalPoolStore::in_memory();
+            store
+                .upsert_account(codex_account("codex:a", "A", home.path(), false))
+                .unwrap();
+            let config = RunnerConfig::new(ProviderKind::Codex, project.to_string_lossy());
+            let private_home = home.path().to_string_lossy().into_owned();
+            let runner =
+                PtySessionRunner::new(config, store).with_spawn_customizer(move |_, mut spec| {
+                    spec.program = "/usr/bin/true".into();
+                    spec.env.push(("HOME".into(), private_home.clone()));
+                    spec
+                });
+            let pool = Arc::clone(&runner.transport);
+            let error = runner.run_with_writer(Vec::new(), None).unwrap_err();
+            assert!(error.contains("session folder"), "{error}");
+            assert_eq!(error.lines().count(), 1);
+            assert!(pool.snapshot().unwrap().leases.is_empty());
+        }
+    }
+
+    #[test]
     fn a_failed_first_client_closes_the_started_session_and_a_replacement_does_not() {
         let store = LocalPoolStore::in_memory();
         let folder = tempfile::tempdir().unwrap();
@@ -16332,6 +16418,38 @@ esac
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
         let strip_cli_initial_prompt =
             |provider, args: &[String]| replacement_cli_args(provider, args).unwrap();
+        // Claude takes the prompt as a bare word, before or after its options.
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Claude,
+                &s(&[
+                    "do it",
+                    "--verbose",
+                    "again",
+                    "--model",
+                    "opus",
+                    "--effort=high",
+                    "and again",
+                    "--add-dir",
+                    "a",
+                    "b",
+                    "--permission-mode",
+                    "plan",
+                    "last",
+                ])
+            ),
+            s(&[
+                "--verbose",
+                "--model",
+                "opus",
+                "--effort=high",
+                "--add-dir",
+                "a",
+                "b",
+                "--permission-mode",
+                "plan",
+            ])
+        );
         assert_eq!(
             strip_cli_initial_prompt(
                 ProviderKind::Codex,

@@ -22,7 +22,7 @@ use std::path::Path;
 /// The command in `scripts/long-tests.sh` that runs the list, as the whole line. Every
 /// library is selected, as in the timed run, so nothing is built again; the exact names
 /// keep the other libraries' ignored tests out.
-const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --workspace --exclude vapor-view-peers --lib --quiet -- --ignored --exact \"${VAPORD_LONG_RUN[@]}\"";
+const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --workspace --lib --quiet -- --ignored --exact \"${VAPORD_LONG_RUN[@]}\"";
 
 /// Ignored for another reason and left out of the list: it needs a Rex install, which CI
 /// does not have, and is run by hand.
