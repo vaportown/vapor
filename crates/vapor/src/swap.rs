@@ -6608,7 +6608,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// What answers the folder question of `client`, which started at `started`, if `asks`.
     fn folder_answerer(&self, asks: bool, client: &LivePty, started: Instant) -> FolderAnswerer {
-        let own = session_folders(&client.cwd);
+        let own = session_folders(&self.config.cwd, &client.cwd);
         let trusted = asks.then(|| self.trusted_elsewhere(client.provider, &own));
         FolderAnswerer::new(asks, own.folders, started, self.config.pace)
             .for_repositories(own.roots)
@@ -6617,8 +6617,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// Which of the repositories around the session's folder the person trusts on a login of
     /// this client, as the client itself keeps it. Nothing comes if they said no to one of
-    /// them or to the folder, or if nobody can tell. The logins and their records are read on
-    /// a thread of their own. `None` when there is nothing to look up.
+    /// them or to the folder, or if nobody can tell. Nothing comes either if the session moved
+    /// to a folder that they trust nowhere. The logins and their records are read on a thread
+    /// of their own. `None` when there is nothing to look up.
     fn trusted_elsewhere(
         &self,
         provider: ProviderKind,
@@ -6631,10 +6632,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // It asks about the folder only.
             ProviderKind::Antigravity => false,
         };
-        if !looks {
+        if !looks && !own.moved {
             return None;
         }
         let transport = Arc::clone(&self.transport);
+        let needs_one = own.moved && own.roots.is_empty();
         let (own, roots) = (own.folders.clone(), own.other_roots.clone());
         let (found, trusted) = mpsc::channel();
         std::thread::spawn(move || {
@@ -6661,7 +6663,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 home.as_deref(),
                 &own,
                 &roots,
-            ) {
+            ) && !(needs_one && roots.is_empty())
+            {
                 let _ = found.send(roots);
             }
         });
@@ -8969,12 +8972,36 @@ struct SessionFolders {
     /// Repositories around it. An answer needs a login of the same client that trusts the
     /// root. Work in the folder is no reason: a client also works after a person's no.
     other_roots: Vec<String>,
+    /// `/cd`, a worktree, or a conversation from elsewhere took the session here. An answer
+    /// needs a login that trusts the folder too, unless the first one is the repository around
+    /// it.
+    moved: bool,
 }
 
-/// What a launch question may name; see [`session_folders_in`].
-fn session_folders(cwd: &str) -> SessionFolders {
+impl SessionFolders {
+    /// The same for a session that the person started in the folder of `first`.
+    fn since(self, first: &Self) -> Self {
+        let same = |folder| first.folders.contains(folder);
+        if self.folders.iter().any(same) {
+            return self;
+        }
+        let around = self.roots.into_iter().chain(self.other_roots);
+        let (roots, other_roots) = around.partition(|root| first.roots.contains(root));
+        Self {
+            folders: self.folders,
+            roots,
+            other_roots,
+            moved: true,
+        }
+    }
+}
+
+/// What a launch question may name when a session that the person started in `first` works in
+/// `cwd`; see [`session_folders_in`].
+fn session_folders(first: &str, cwd: &str) -> SessionFolders {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    session_folders_in(cwd, home.as_deref())
+    let of = |folder| session_folders_in(folder, home.as_deref());
+    of(cwd).since(&of(first))
 }
 
 /// The session's folder, and the repositories it belongs to. In a subfolder and in a
@@ -12703,7 +12730,7 @@ mod tests {
         let only = |cwd: &Path| SessionFolders {
             folders: vec![text(cwd)],
             roots: vec![text(cwd)],
-            other_roots: Vec::new(),
+            ..SessionFolders::default()
         };
         let with = |cwd: &Path, roots: &[&Path]| SessionFolders {
             other_roots: roots.iter().map(|root| text(root)).collect(),

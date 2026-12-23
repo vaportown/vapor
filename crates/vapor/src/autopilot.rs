@@ -487,7 +487,8 @@ pub enum LeftToPerson {
     /// repository that the session may not answer for, or an account other than the one the
     /// profile is signed in to.
     OtherFolder,
-    /// The person said no to the folder on a login of this client, or nobody can tell.
+    /// The person said no to the folder on a login of this client, or nobody can tell. Or the
+    /// session moved there, and they trust it on no login.
     Declined,
     /// The pointer never reached the accepting choice.
     Stuck,
