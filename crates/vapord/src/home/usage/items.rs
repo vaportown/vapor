@@ -14,7 +14,7 @@ use vapor_core::usage_outlook::{clock, login_name};
 use vapor_events::Timestamp;
 use vapor_notify::{Content, Reason};
 use vapor_proto::home::{LoginAct, Outlook, Secs};
-use vapor_proto::{AccountReadiness, AccountRecord, QuotaWindow};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, QuotaWindow};
 use vapor_providers::model_cache::client;
 use vapor_store::VaporStore;
 
