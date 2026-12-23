@@ -63,6 +63,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         chapters,
         closed,
         summaries: sessions::summaries(state, &usage),
+        settings: crate::settings::read(state),
         needs,
         missions,
         usage,
@@ -127,6 +128,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::SameClient { on } => usage::set_same_client(state, on).await,
         HomeRequest::FindClosed { words } => sessions::find_closed(state, words).await,
         HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
+        HomeRequest::Set { to, confirm } => crate::settings::set(state, to, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } => Ok(HomeReply::Done),
         HomeRequest::Show { from, folder } => {

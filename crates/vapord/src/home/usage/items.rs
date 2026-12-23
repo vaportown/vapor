@@ -8,12 +8,14 @@ use super::{Change, Changed, act, changes, read};
 use crate::claude_login::{settle, tell};
 use crate::home::{No, sessions};
 use crate::http::DEFAULT_HOLD_REASON;
-use crate::resets::{YES, item, moment, name};
+use crate::resets::{YES, item};
 use crate::state::DaemonState;
+use vapor_core::usage_outlook::{clock, login_name};
 use vapor_events::Timestamp;
 use vapor_notify::{Content, Reason};
 use vapor_proto::home::{LoginAct, Outlook, Secs};
 use vapor_proto::{AccountReadiness, AccountRecord, QuotaWindow};
+use vapor_providers::model_cache::client;
 use vapor_store::VaporStore;
 
 /// What the key of a login's item begins with. Its ID follows.
@@ -55,7 +57,7 @@ fn look(state: &DaemonState, now: Secs) -> Result<(), String> {
     let changes = changes(state);
     let mut items = Vec::new();
     for login in &logins {
-        items.extend(held(&db, login, changes.get(&login.id), now)?);
+        items.extend(held(&db, login, &logins, changes.get(&login.id), now)?);
     }
     let told = open.iter().any(|row| row.key == EMPTY);
     items.extend(empty(state, &logins, told, now));
@@ -72,11 +74,20 @@ fn look(state: &DaemonState, now: Secs) -> Result<(), String> {
     Ok(())
 }
 
+pub(in crate::home) fn name(login: &AccountRecord, all: &[AccountRecord]) -> String {
+    let others = all
+        .iter()
+        .filter(|other| other.id != login.id && other.provider == login.provider)
+        .map(AccountRecord::display_name);
+    login_name(client(login.provider), login.display_name(), others)
+}
+
 /// A login that was full when someone put it on hold, and has room again. A hold with an end
 /// needs no question.
 fn held(
     db: &VaporStore,
     login: &AccountRecord,
+    all: &[AccountRecord],
     change: Option<&Change>,
     now: Secs,
 ) -> Result<Option<Item>, String> {
@@ -106,7 +117,7 @@ fn held(
     if reason != DEFAULT_HOLD_REASON {
         body.push_str(&format!(" The reason given was: {reason}"));
     }
-    let title = format!("{} has room again. Take it off hold?", name(login));
+    let title = format!("{} has room again. Take it off hold?", name(login, all));
     Ok(Some(Item {
         key: format!("{HELD}{}", login.id.0),
         content: item(Some(&login.id), title, body, Some("Take it off hold")),
@@ -125,6 +136,15 @@ fn least(week: Option<&QuotaWindow>, five_hour: Option<&QuotaWindow>, at: Secs) 
         }
     };
     Some(left(week?).min(five_hour.map_or(10_000, left)))
+}
+
+fn moment(at: Secs, now: Secs) -> String {
+    // The clocks can change between this reading and the reset.
+    let local = |t: Secs| {
+        let offset = vapor_os::terminal::utc_offset(t).unwrap_or(0);
+        t.saturating_add_signed(i64::from(offset))
+    };
+    clock(local(at), local(now), 0)
 }
 
 /// One item covers all the work that waits. It stays until a manager can run.
@@ -285,12 +305,13 @@ mod tests {
             let reason = DEFAULT_HOLD_REASON.into();
             state.hold_account(&id, reason).await.unwrap();
         };
-        let asks = "codex:work has room again. Take it off hold?\n\
+        let asks = "Codex work has room again. Take it off hold?\n\
                     It was used up when it was put on hold, and it has reset since.";
         hold(now - DAY, now - HOUR, 4).await;
         for _ in 0..2 {
             look(&state, now).unwrap();
             assert_eq!(texts(&state), [asks]);
+            assert_eq!(needs::read(&state)[0].from, "Codex work");
         }
         answer(&state, "dismiss").await;
         look(&state, now).unwrap();
@@ -317,6 +338,35 @@ mod tests {
         assert_eq!(row.readiness, AccountReadiness::Ready);
     }
 
+    // Trial 64. [usage.actions]
+    #[tokio::test]
+    async fn the_queue_names_a_held_login_like_its_usage_row() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let mut row = with(week(now, 4, now + 6 * DAY));
+        row.provider = vapor_proto::ProviderKind::Antigravity;
+        row.id.0 = "antigravity:ana-example".into();
+        row.label = "ana@example.test".into();
+        row.readiness = hold_readiness(DEFAULT_HOLD_REASON.into(), None);
+        let at = now - DAY;
+        let db = state.vapor_store().unwrap();
+        db.keep_usage_reading(&row.id, &week(at, 100, at + HOUR), now)
+            .unwrap();
+        *lock(&state.usage_notes().changed) = Some(BTreeMap::from([(row.id.clone(), change(at))]));
+        state.upsert_account(row.clone()).await.unwrap();
+        let check = |name: &str| {
+            look(&state, now).unwrap();
+            let need = needs::read(&state).remove(0);
+            assert_eq!(need.from, name);
+            assert!(need.text.starts_with(&format!("{name} has room again.")));
+        };
+        check("Antigravity ana");
+        row.id.0 = "antigravity:other".into();
+        row.label = "ana@example.org".into();
+        state.upsert_account(row).await.unwrap();
+        check("Antigravity ana@example.test");
+    }
+
     #[test]
     fn only_a_hold_that_began_at_a_limit_is_questioned() {
         let state = DaemonState::new(Default::default(), None, None);
@@ -331,7 +381,7 @@ mod tests {
                 db.keep_usage_reading(&row.id, usage, now).unwrap();
             }
             row.readiness = readiness;
-            let item = held(&db, &row, Some(&change(at)), now).unwrap();
+            let item = held(&db, &row, &[], Some(&change(at)), now).unwrap();
             item.map(|item| item.content.body.unwrap())
         };
         let hold = |reason: &str| hold_readiness(reason.into(), None);
@@ -389,7 +439,9 @@ mod tests {
                 save(reading(time, 100, reset));
             }
             save(room);
-            held(&db, &row, Some(&change(at)), now).unwrap().is_some()
+            held(&db, &row, &[], Some(&change(at)), now)
+                .unwrap()
+                .is_some()
         };
         let reset = at + 5 * 60;
         assert!(asks(100, reset, None));
@@ -470,6 +522,19 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert!(queue[0].contains(&format!("Missions resume {}", moment(managers, now))));
         assert!(queue[0].contains(&format!("sessions resume {}", moment(sessions, now))));
+    }
+
+    // Trial 64. [missions.wait]
+    #[test]
+    fn the_wait_names_the_day_only_when_it_isnt_today() {
+        // Wednesday, 16 December 2026, at 11:38am on the local clock.
+        let local: Secs = 1_797_519_600 - DAY - 4 * HOUR + 38 * 60;
+        let offset = vapor_os::terminal::utc_offset(local).unwrap_or(0);
+        let at = local.saturating_add_signed(-i64::from(offset));
+        assert_eq!(moment(at, at - 4 * HOUR), "11:38am");
+        assert_eq!(moment(at, at - 60), "11:38am");
+        assert_eq!(moment(at, at - DAY), "Wed 11:38am");
+        assert_eq!(moment(at, at - 8 * DAY), "16 Dec");
     }
 
     // [missions.wait]

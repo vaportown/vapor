@@ -106,6 +106,7 @@ impl Offer {
 
 pub(super) struct Selection {
     pub(super) before: availability::Snapshot,
+    pub(super) limited: BTreeMap<AccountId, availability::Refusal>,
     pub(super) signed_out: Vec<AccountId>,
     pub(super) result: Result<Option<Offer>, String>,
 }
@@ -126,6 +127,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let recovery = self.rex_recovery;
         // The person can have picked another model in the client since the start.
         let kept = self.kept.clone();
+        let limited = self.limited.clone();
         #[cfg(test)]
         let check = self.claude_auth_check.clone();
         move |reply| {
@@ -139,6 +141,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             worker.local_access = access;
             worker.rex_recovery = recovery;
             worker.kept = kept;
+            worker.limited = limited;
             #[cfg(test)]
             {
                 worker.claude_auth_check = check;
@@ -170,6 +173,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .map(|offer| offer.lease.token);
             reply.send(Selection {
                 before,
+                limited: worker.limited.take(),
                 signed_out: worker.signed_out_claude.take(),
                 result,
             });
