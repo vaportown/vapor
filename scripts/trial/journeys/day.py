@@ -130,8 +130,14 @@ def four_sessions(home):
 def claude_full(home):
     """Every login of Claude Code is used up until next week, three of Codex have a part of their week left, and Antigravity has nearly all of
     one that ends sooner. A long turn with agents and a shell in the background goes on in Codex, and so do two others. The login whose week
+<<<<<<< HEAD
     ends first takes as many as the rest of its week can carry, and the next one takes the others. A session that is done stays where it is until the person writes to it. As one login of Codex after the other is used up, each session
     goes on with the next one in its own conversation. Only then it goes on in Antigravity."""
+=======
+    ends first takes as many as the rest of its week can carry, and the next one takes the others. A session that is done stays where it is
+    until the person writes to it. As one login of Codex after the other is used up, each session goes on with the next one in its own
+    conversation. Only then it goes on in Antigravity."""
+>>>>>>> rex/rotation
     home.login("claude", week=97, week_resets=116)
     home.login("codex", week=83, week_resets=40)
     home.login("agy", week=6, week_resets=30)
