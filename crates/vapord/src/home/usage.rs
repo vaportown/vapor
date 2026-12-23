@@ -35,7 +35,7 @@ const LOOK: Secs = 7 * 24 * 3_600;
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
     same_client: AtomicBool,
-    pub(crate) settings_writer: tokio::sync::Mutex<()>,
+    pub(crate) settings: crate::settings::Notes,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
     mission_changes: Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,

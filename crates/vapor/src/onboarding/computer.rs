@@ -10,6 +10,7 @@ use super::logins::{self, Account, Place, Reading, Shell};
 use crate::client::VaporClient;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use vapor_home::first_run::{Computer, Found, Here, Program, Startup};
@@ -48,6 +49,7 @@ pub(crate) fn this_computer(managed: bool) -> Option<Arc<dyn Computer>> {
         home,
         service,
         found: Mutex::default(),
+        key_refused: AtomicBool::new(false),
         pause: Duration::from_secs(5),
     }))
 }
@@ -59,6 +61,8 @@ struct ThisComputer {
     service: Option<Service>,
     /// The sign-ins that the last look found, for the button that adds them.
     found: Mutex<Vec<(Client, Place, Account)>>,
+    /// The key can remain in the file after Rex refused to load it.
+    key_refused: AtomicBool,
     /// The time between two looks.
     pause: Duration,
 }
@@ -317,11 +321,14 @@ impl Computer for ThisComputer {
     }
 
     fn lacks_key(&self) -> bool {
-        crate::rex::is_inside_rex() && !crate::rex::settings::has_key()
+        crate::rex::is_inside_rex()
+            && (self.key_refused.load(Ordering::Relaxed) || !crate::rex::settings::has_key())
     }
 
     fn add_key(&self) -> Result<(), String> {
-        crate::rex::settings::add_key()
+        let result = crate::rex::settings::add_key();
+        self.key_refused.store(result.is_err(), Ordering::Relaxed);
+        result
     }
 }
 
@@ -359,6 +366,7 @@ mod tests {
                 starts_within: Duration::from_secs(20),
             }),
             found: Mutex::default(),
+            key_refused: AtomicBool::new(false),
             pause: Duration::ZERO,
         }
     }
@@ -606,6 +614,41 @@ mod tests {
             assert!(computer.lacks_key());
             assert_eq!(computer.add_key(), Ok(()));
             assert!(!computer.lacks_key());
+        });
+    }
+
+    #[test]
+    fn second_look_lines_that_rex_refused_are_no_key() {
+        alone_in_shell(&[("REX_BLOCK", "pane")], |home| async move {
+            // Rex finds an error, and at the same time an editor saves the file.
+            let rex = r#"#!/bin/sh
+case "$*" in
+*" config check") echo "path: $HOME/.config/rex/init.lua" ;;
+*" config reload")
+    [ ! -f "$HOME/fixed" ] || exit 0
+    echo "-- newer" >> "$HOME/.config/rex/init.lua"
+    echo "line 1" >&2
+    exit 1 ;;
+*) exit 9 ;;
+esac
+"#;
+            vapor_test_support::write_executable(home.0.join("bin/rex"), rex, 0o755);
+            let computer = computer(&home);
+            let why = computer.add_key().unwrap_err();
+            assert!(why.contains("remove only Vapor's lines"), "{why}");
+            // The key doesn't work. So the question and its answer have to stay on the screen.
+            assert!(
+                computer.lacks_key(),
+                "Vapor takes the refused lines for a key."
+            );
+            assert!(computer.add_key().is_err());
+            assert!(computer.lacks_key());
+            let settings = home.0.join(".config/rex/init.lua");
+            let before = fs::read(&settings).unwrap();
+            fs::write(home.0.join("fixed"), "").unwrap();
+            computer.add_key().unwrap();
+            assert!(!computer.lacks_key());
+            assert_eq!(fs::read(settings).unwrap(), before);
         });
     }
 
