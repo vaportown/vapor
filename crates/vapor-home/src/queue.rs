@@ -64,8 +64,8 @@ pub struct Queue {
     read: HashMap<String, HashSet<usize>>,
     /// What is typed goes to the answer.
     writing: bool,
-    written: HashMap<String, Field>,
-    /// Keep the title and the open field when another screen answers first.
+    written: HashMap<(String, String), Field>,
+    /// Keep the title and the open field when a question changes or goes away.
     /// This field no longer belongs to any request, even if its ID returns.
     from: String,
     finished: Option<Field>,
@@ -645,7 +645,11 @@ impl Queue {
             Choice::Write | Choice::Send => {
                 let ticked = self.ticks(need);
                 // It stays until the item is gone, because the daemon may refuse the answer.
-                let own = self.written.get(&need.id).map_or("", Field::text).trim();
+                let own = self
+                    .written
+                    .get(&version(need))
+                    .map_or("", Field::text)
+                    .trim();
                 let given = if !own.is_empty() {
                     let mut said: Vec<_> = ticked.iter().map(|n| words(need, *n)).collect();
                     said.push(own);
@@ -685,7 +689,7 @@ impl Queue {
         let text = need.reply == Reply::Text;
         let writes = here && self.writing && shown.choice() == Choice::Write;
         let empty = Field::default();
-        let field = self.written.get(&need.id).unwrap_or(&empty);
+        let field = self.written.get(&version(need)).unwrap_or(&empty);
         let on = here.then_some(shown.on);
         let mut lines = pills(need, &shown.choices, on, self.ticks(need), cx);
         let takes = shown.choices.contains(&Choice::Write);
@@ -963,7 +967,7 @@ impl Part for Queue {
             // Someone who moved to "Other…" and types means the answer.
             let starts = need.reply != Reply::Text && key.letter().is_some();
             if self.writing || starts {
-                let field = self.written.entry(need.id.clone()).or_default();
+                let field = self.written.entry(version(need)).or_default();
                 let cx = Cx {
                     rows: WRITTEN,
                     ..*cx
@@ -1073,7 +1077,7 @@ impl Part for Queue {
             let Some(place) = tap.0.strip_suffix(&own) else {
                 continue;
             };
-            let field = self.written.entry(need.id.clone()).or_default();
+            let field = self.written.entry(version(need)).or_default();
             if field.tap(&Tap(place.into()), cell, &drawn) {
                 if !self.is_at(need) {
                     self.stand(index, home, cx);
@@ -1104,7 +1108,7 @@ impl Part for Queue {
             return Did::Pass;
         }
         self.writing = true;
-        self.written.entry(need.id.clone()).or_default().paste(text);
+        self.written.entry(version(need)).or_default().paste(text);
         Did::Done
     }
 
@@ -1158,43 +1162,30 @@ impl Part for Queue {
             .at
             .as_ref()
             .and_then(|(id, _)| items.iter().position(|need| need.id == *id));
-        let writing = self.writing && !self.rest && self.finished.is_none();
-        let write = selected.filter(|_| writing).and_then(|index| {
-            choices(items[index], true)
-                .iter()
-                .position(|c| *c == Choice::Write)
-        });
-        if writing
-            && write.is_none()
-            && let Some((id, _)) = &self.at
+        // A replacement can keep the ID and still offer a field of its own.
+        let same = selected.filter(|&index| self.is_at(items[index]));
+        if self.writing
+            && !self.rest
+            && self.finished.is_none()
+            && let Some(at) = &self.at
+            && !same.is_some_and(|i| choices(items[i], true).contains(&Choice::Write))
         {
-            self.finished = Some(self.written.remove(id).unwrap_or_default());
+            self.finished = Some(self.written.remove(at).unwrap_or_default());
         }
-        self.written
-            .retain(|id, _| needs.iter().any(|n| n.id == *id));
+        self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
         if self.finished.is_some() {
             return;
         }
         self.rest &= self.reach(&items, home, cx).len() < items.len();
-        let Some((_, seen)) = &self.at else {
+        if let Some(index) = same {
+            self.index = index;
+            self.from.clone_from(&items[index].from);
+        } else if self.at.is_some() {
+            self.stand(selected.unwrap_or_else(|| self.next(cx)), home, cx);
+            // What the person types was not meant for this item.
+            self.writing = false;
+        } else {
             self.open &= !items.is_empty();
-            return;
-        };
-        match selected {
-            Some(index) if items[index].seen == *seen => {
-                self.index = index;
-                self.from.clone_from(&items[index].from);
-            }
-            Some(index) => {
-                self.stand(index, home, cx);
-                self.writing = writing;
-                self.on = write;
-            }
-            None => {
-                self.stand(self.next(cx), home, cx);
-                // What the person types was not meant for this item.
-                self.writing = false;
-            }
         }
     }
 
@@ -1224,7 +1215,7 @@ impl Part for Queue {
     fn save(&self) -> Value {
         let written = self.written.iter().filter(|(_, field)| !field.is_empty());
         written
-            .map(|(id, field)| (id.clone(), field.save()))
+            .map(|((id, seen), field)| (id.clone(), serde_json::json!([seen, field.save()])))
             .collect()
     }
 
@@ -1233,7 +1224,10 @@ impl Part for Queue {
             return;
         };
         for (id, value) in saved {
-            self.written.entry(id).or_default().restore(value);
+            // Older saves have only the ID. We cannot tell which question they answered.
+            if let Ok((seen, field)) = serde_json::from_value::<(String, Value)>(value) {
+                self.written.entry((id, seen)).or_default().restore(field);
+            }
         }
     }
 }
