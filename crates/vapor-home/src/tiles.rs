@@ -695,9 +695,10 @@ pub(crate) fn folder(path: &str) -> String {
 pub(crate) fn facts(session: &Session, home: &Home, width: usize) -> Vec<Line> {
     let mut logins = home.usage.logins.iter();
     let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
+    // Of the limits that every model shares, the one with the least left stops it first.
     let limit = |only: Option<Family>| {
-        let mut limits = login?.windows.iter();
-        limits.find(|limit| limit.only == only)
+        let limits = login?.windows.iter().filter(|limit| limit.only == only);
+        limits.min_by_key(|limit| limit.left)
     };
     let name = login.map(|login| match limit(None) {
         Some(limit) => format!("{} {}% left", login.name, limit.left),

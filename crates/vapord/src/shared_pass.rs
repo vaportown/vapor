@@ -150,6 +150,12 @@ impl SharedPass {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_begun(&self) -> bool {
+        let flight = self.flight();
+        flight.running || flight.finished > 0
+    }
+
     fn flight(&self) -> std::sync::MutexGuard<'_, Flight> {
         self.inner.flight.lock().unwrap_or_else(|e| e.into_inner())
     }

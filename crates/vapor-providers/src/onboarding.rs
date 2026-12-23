@@ -458,10 +458,7 @@ fn discover_local_inventory_for_host(
                     out.native_displays.push(display);
                 }
             } else {
-                record.readiness = AccountReadiness::Limited {
-                    reason: "Local login unavailable".into(),
-                    resets_at_secs: None,
-                };
+                record.readiness = signed_out_of_codex();
             }
         }
         out.add_candidate(record, key, managed_by_vapor, login_hint, unanswered);
@@ -474,6 +471,15 @@ use crate::trail::valid_account_key as digest;
 const DUPLICATE_SEAT: &str = "Duplicate provider seat";
 const UNVERIFIED_SEAT: &str = "Local seat identity unavailable";
 const RECHECK_SEAT: &str = "Checking local login";
+const UNAVAILABLE: &str = "Local login unavailable";
+
+/// A Codex profile that nobody is signed in to.
+pub fn signed_out_of_codex() -> AccountReadiness {
+    AccountReadiness::Limited {
+        reason: UNAVAILABLE.into(),
+        resets_at_secs: None,
+    }
+}
 
 pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
@@ -580,8 +586,7 @@ impl LocalAccountInventory {
                 Some("signed_out".into())
             }
             AccountReadiness::Limited { reason, .. }
-                if reason == "Local login unavailable"
-                    || reason == crate::claude_auth::UNVERIFIED =>
+                if reason == UNAVAILABLE || reason == crate::claude_auth::UNVERIFIED =>
             {
                 Some("unavailable".into())
             }
@@ -683,7 +688,7 @@ impl LocalAccountInventory {
                                 && matches!(
                                     provider_readiness(r).as_ref(),
                                     AccountReadiness::Limited { reason, .. }
-                                        if reason == "Local login unavailable"
+                                        if reason == UNAVAILABLE
                                 )
                         });
                     if !unblocked_unavailable {
@@ -871,7 +876,7 @@ impl LocalAccountInventory {
                         let refresh_native = same_directory(prior, &record)
                             && (recovered
                                 || *readiness == AccountReadiness::Ready
-                                || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
+                                || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == UNAVAILABLE));
                         // An unanswered check is no evidence that a ready login left.
                         // The next check that the helper answers decides.
                         let kept = unanswered && *readiness == AccountReadiness::Ready;
