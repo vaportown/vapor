@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS landings (
     head_sha TEXT,
     -- The head commit a merge was last queued for.
     merge_sha TEXT,
+    -- The enable event returned by GitHub for this request.
+    merge_event TEXT DEFAULT NULL,
     -- What the landing reducer remembers between polls.
     state_json TEXT NOT NULL,
     created INTEGER NOT NULL,

@@ -6,7 +6,9 @@
 use super::*;
 use crate::claude_usage::test_dir;
 use std::collections::BTreeMap;
-use vapor_core::missions::{Doing, Folder, Manager, Question, Room, Seen, SeenSession, Worker};
+use vapor_core::missions::{
+    Doing, Folder, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
+};
 use vapor_proto::home::{Client, Family, Login, LoginState, Mission, MissionState, ModelRow};
 use vapor_proto::home::{Model, Room as ModelRoom, Session, SessionState, Window};
 use vapor_proto::missions::{Act, Author, Entry, EntryKind, MissionRecord, Status};
@@ -278,6 +280,35 @@ fn the_prompt_holds_what_the_next_decision_needs() {
     for words in ["sam@example.com", "m-3", "terra", "The last try"] {
         assert!(!prompt.contains(words), "{words:?} is in:\n{prompt}");
     }
+}
+
+#[test]
+fn the_manager_reads_why_a_worker_isnt_open() {
+    let says = |stage: &Stage, silent, no_usage, retry_at| {
+        let mut bench = Bench::new();
+        let w2 = &mut bench.manager.workers[1];
+        (w2.stage, w2.silent) = (stage.clone(), silent);
+        (w2.no_usage, w2.retry_at) = (no_usage, retry_at);
+        let prompt = bench.prompt();
+        let head = "## w2, Sol at high effort: ";
+        let words = prompt.lines().find_map(|line| line.strip_prefix(head));
+        words.expect("w2").to_owned()
+    };
+    let queued = Stage::Queued;
+    let opens = Stage::Opening {
+        since: NOW,
+        asked: false,
+    };
+    assert_eq!(says(&queued, false, false, 0), "waits for a place");
+    assert_eq!(
+        says(&queued, false, false, NOW + 30),
+        "waits for its next try"
+    );
+    let held_up = "can't start yet, and the log says why";
+    assert_eq!(says(&queued, true, false, NOW + 60), held_up);
+    assert_eq!(says(&opens, true, false, 0), held_up);
+    let no_usage = "can't start before a login has room for its model";
+    assert_eq!(says(&opens, true, true, 0), no_usage);
 }
 
 #[test]

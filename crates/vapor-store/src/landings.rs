@@ -34,16 +34,15 @@ pub const INBOX_COALESCED: &str = "coalesced";
 pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, merge_method, phase, head_sha, \
-    merge_sha, state_json, created, updated, next_poll, cancel_requested";
+    merge_sha, state_json, created, updated, next_poll, cancel_requested, merge_event";
 
-/// Adds the `cancel_requested` and `merge_method` columns to a `landings` table,
-/// the `carrier` column to a `session_inbox` table, and the `muted` column to a
-/// `landing_sessions` table made before them.
+/// Bring existing landing and inbox tables up to date without rebuilding them.
 /// Another process opening the same file may add it first, between the check and
 /// this: the column is there either way.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     for column in [
         "ALTER TABLE landings ADD COLUMN cancel_requested INTEGER",
+        "ALTER TABLE landings ADD COLUMN merge_event TEXT DEFAULT NULL",
         "ALTER TABLE landings ADD COLUMN merge_method TEXT NOT NULL DEFAULT 'squash'",
         // The message whose typed line carries this one's news: set while both
         // are claimed, so settling that message settles this one.
@@ -123,6 +122,8 @@ pub struct LandingRow {
     pub head_sha: Option<String>,
     /// The head commit a merge was last queued for.
     pub merge_sha: Option<String>,
+    /// Only the answer to a successful enable mutation can establish ownership.
+    pub merge_event: Option<String>,
     /// The reducer's state.
     pub state_json: String,
     pub created: u64,
@@ -309,6 +310,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
         updated: row.get_u64(12),
         next_poll: opt_u64(row, 13),
         cancel_requested: opt_u64(row, 14),
+        merge_event: row.get_opt_string(15),
         sessions,
     })
 }
@@ -628,7 +630,8 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let changed = guard.conn.execute(
             "UPDATE landings SET phase = ?2, head_sha = ?3, merge_sha = ?4, state_json = ?5, \
-             next_poll = ?6, updated = ?7 WHERE id = ?1",
+             next_poll = ?6, updated = ?7,
+             merge_event = CASE WHEN merge_sha = ?4 THEN merge_event END WHERE id = ?1",
             &[
                 save.id.into(),
                 save.phase.into(),
@@ -704,10 +707,21 @@ impl VaporStore {
     pub fn landing_begin_merge(&self, id: &str, sha: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard.conn.execute(
-            "UPDATE landings SET merge_sha = ?2 WHERE id = ?1
+            "UPDATE landings SET merge_sha = ?2, merge_event = NULL WHERE id = ?1
             AND merge = 1 AND next_poll IS NOT NULL AND cancel_requested IS NULL",
             &[id.into(), sha.into()],
         )? != 0)
+    }
+
+    /// Save the receipt before the rest of the step, including when a
+    /// cancellation arrived while the forge was answering.
+    pub fn landing_confirm_merge(&self, id: &str, sha: &str, event: &str) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.execute(
+            "UPDATE landings SET merge_event = ?3 WHERE id = ?1 AND merge_sha = ?2 AND next_poll IS NOT NULL",
+            &[id.into(), sha.into(), event.into()],
+        )?;
+        Ok(())
     }
 
     /// Records a cancel of a running landing for the daemon to carry out, and
@@ -729,7 +743,7 @@ impl VaporStore {
     pub fn landing_merge_sha(&self, id: &str, merge_sha: Option<&str>) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let changed = guard.conn.execute(
-            "UPDATE landings SET merge_sha = ?2 WHERE id = ?1",
+            "UPDATE landings SET merge_sha = ?2, merge_event = NULL WHERE id = ?1",
             &[id.into(), opt_text(merge_sha)],
         )?;
         Ok(changed > 0)
@@ -1989,6 +2003,25 @@ mod tests {
         assert_eq!(again.unwrap().0, "k/1");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_attempt_cannot_reuse_an_old_enable_event() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.landing_register(&new("watch", 84, "session"), 100)
+            .unwrap();
+        assert!(db.landing_begin_merge("watch", "aaa1").unwrap());
+        db.landing_confirm_merge("watch", "aaa1", "event-1")
+            .unwrap();
+        let read = || db.landing("watch").unwrap().unwrap().merge_event;
+        assert_eq!(read().as_deref(), Some("event-1"));
+        assert!(db.landing_begin_merge("watch", "bbb2").unwrap());
+        db.landing_confirm_merge("watch", "aaa1", "late").unwrap();
+        assert_eq!(read(), None);
+        db.landing_confirm_merge("watch", "bbb2", "event-2")
+            .unwrap();
+        assert!(db.landing_begin_merge("watch", "bbb2").unwrap());
+        assert_eq!(read(), None);
     }
 
     #[test]
