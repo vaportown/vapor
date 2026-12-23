@@ -107,22 +107,34 @@ impl Record {
     /// What the person asked first. A copy begins with what they asked in another conversation,
     /// and they may have made Vapor forget that one.
     pub fn first_request(&self) -> Option<String> {
+        self.first().ok().flatten().flatten()
+    }
+
+    /// Whether the person asked for anything here, or in the conversation that this one copies.
+    /// A long record has something in it, and so may one that can't be read.
+    pub fn is_used(&self) -> bool {
+        let size = self.tail.path.metadata().map(|file| file.len());
+        size.is_ok_and(|size| size > LINE) || !matches!(self.first(), Ok(None))
+    }
+
+    /// The first request, without its words when they come from another conversation.
+    fn first(&self) -> io::Result<Option<Option<String>>> {
         let mut shelf = Shelf::default();
-        let start = open_regular(&self.tail.path).ok()?.take(LINE);
+        let start = open_regular(&self.tail.path)?.take(LINE);
         for line in BufReader::new(start).split(b'\n') {
-            let Ok(row) = serde_json::from_slice::<Value>(&line.ok()?) else {
+            let Ok(row) = serde_json::from_slice::<Value>(&line?) else {
                 continue;
             };
             if row["forkedFrom"].is_object() || row["payload"]["forked_from_id"].is_string() {
-                return None;
+                return Ok(Some(None));
             }
             (self.take)(&mut shelf, &row);
             let mut said = shelf.entries.drain(..).map(|entry| entry.moment);
             if let Some(asked) = said.find(|moment| moment.kind == MomentKind::Asked) {
-                return Some(asked.text);
+                return Ok(Some(Some(asked.text)));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Whether the next look goes further back. What it finds stands before these moments.
