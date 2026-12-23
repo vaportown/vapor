@@ -14,9 +14,10 @@ use crate::find::{Chapters, Marked};
 use crate::fit::{self, Token};
 use crate::view::{CellWidth, Cx, Line, Piece, Stick, Tap, Tone, age, cut, wrap};
 use crate::{doing, tiles};
+use std::collections::HashMap;
 use vapor_core::find::{At, How, Text};
 use vapor_core::usage_outlook::short;
-use vapor_proto::home::{Chapter, Home, Place, Session, SessionState};
+use vapor_proto::home::{Chapter, Home, Live, Place, Session, SessionState};
 
 /// With less room than this, the summary of a chapter stands under its title.
 const WIDE: u16 = 64;
@@ -56,6 +57,8 @@ struct Draw<'a> {
     home: &'a Home,
     cx: &'a Cx,
     chapters: Chapters<'a>,
+    /// What goes on in each session. [`Home::live`] looks through all of them each time.
+    live: HashMap<&'a str, &'a [Live]>,
     /// Somebody reads the rows. Without this, only their number and their places count.
     words: bool,
 }
@@ -113,10 +116,12 @@ impl Sessions {
         } else {
             Chapters::default()
         };
+        let live = home.live.iter().filter(|_| words);
         let draw = Draw {
             home,
             cx,
             chapters,
+            live: live.map(|now| (&*now.id, &*now.live)).collect(),
             words,
         };
         let told: usize = shown.iter().map(|s| self.told_rows(&draw, s)).sum();
@@ -150,6 +155,7 @@ impl Sessions {
         } else {
             Vec::new()
         };
+        rows.reserve(2 * shown.len());
         let mut titles = self.titles(&draw, &shown).into_iter();
         let mut second = 0..extras.second;
         for group in &groups {
@@ -333,7 +339,7 @@ impl Sessions {
         rows: &mut Vec<Row>,
     ) {
         let id = &*session.id;
-        let tap = Some(Tap(format!("open {id}")));
+        let tap = draw.words.then(|| Tap(["open ", id].concat()));
         if self.searches()
             && let Some(at) = line.left.iter().position(is_title)
             && let Piece::Text { text, .. } = line.left.remove(at)
@@ -367,7 +373,10 @@ impl Sessions {
         let width = draw.cx.width.saturating_sub(2);
         match self.match_in(draw.chapters.get(&session.id), session) {
             Some(line) => Line::new("", line.pieces(Tone::Dim, usize::from(width))),
-            None => doing::line(session, draw.home, draw.cx, width),
+            None => {
+                let live = draw.live.get(&*session.id).copied().unwrap_or_default();
+                doing::line(session, live, draw.home, draw.cx, width)
+            }
         }
     }
 
