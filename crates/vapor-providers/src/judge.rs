@@ -2565,6 +2565,7 @@ fn isolated_command(
 
     let mut command = Command::new(&spec.program);
     if provider == ProviderKind::Codex {
+        crate::codex_options::helper(Path::new(&spec.program), &mut spec.argv)?;
         command.args(&spec.argv);
     } else {
         command.args(args);
