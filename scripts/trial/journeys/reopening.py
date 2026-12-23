@@ -45,7 +45,7 @@ def closed(home):
         home.check(has == had, f"it had {had} and has {has}")
         me.misses(f"{listed} closed")
         if listed == 1:
-            home.check(comes(lambda: "Find in titles" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it", finding=74)
+            home.check(comes(lambda: "Find in titles" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it")
         if "Find in titles" in me.text():
             me.key("esc")
         me.sees("1 done")

@@ -384,6 +384,8 @@ struct Session {
     last_paid: Mutex<Option<[u8; 32]>>,
     /// Whether the model is at work.
     works: watch::Sender<bool>,
+    /// The person's first request.
+    asked: watch::Sender<Option<String>>,
 }
 
 impl Session {
@@ -413,6 +415,13 @@ impl Session {
         let review = self.target.review();
         let model = self.target.model();
         let prompt = Prompt::parse(raw, model, review)?;
+        self.asked.send_if_modified(|asked| {
+            let first = asked.is_none();
+            if first {
+                *asked = Some(prompt.text.clone());
+            }
+            first
+        });
         let turn = Turn::begin(&self.works);
         let (upstream, debit) = match &self.target {
             Target::Cloud(cloud) => {
@@ -519,6 +528,11 @@ impl Running {
     pub(super) fn works(&self) -> watch::Receiver<bool> {
         self.session.works.subscribe()
     }
+
+    /// Gives the person's first request, once they sent it.
+    pub(super) fn asked(&self) -> watch::Receiver<Option<String>> {
+        self.session.asked.subscribe()
+    }
 }
 
 pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, String> {
@@ -537,6 +551,7 @@ pub(super) async fn start(profile: Profile, target: Target) -> Result<Running, S
         client,
         last_paid: Mutex::new(None),
         works: watch::Sender::new(false),
+        asked: watch::Sender::default(),
     });
     Ok(Running {
         child,

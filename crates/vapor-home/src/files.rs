@@ -21,6 +21,8 @@ const LIMIT: usize = 100_000;
 const BYTES: usize = 16_000_000;
 const PAGE: usize = 256;
 const TIME: Duration = Duration::from_secs(5);
+// A Unicode name can fold to ASCII. Only those names set all 32 bits.
+const NON_ASCII: u32 = u32::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -47,8 +49,8 @@ struct Name {
     changed: u64,
     mask: u32,
     base: u16,
-    ascii: bool,
-    initials: u8,
+    words: u8,
+    folders: u8,
 }
 
 impl Files {
@@ -167,16 +169,20 @@ impl Drop for Index {
     }
 }
 
-// Reject missing ASCII letters before touching the path. A Unicode name can fold to ASCII.
+// Reject missing ASCII letters before touching the path.
 fn mask(text: &str) -> u32 {
     text.bytes()
         .filter(u8::is_ascii_alphabetic)
         .fold(0, |bits, b| bits | (1 << (b & 31)))
 }
 
-// A cheap filter for word and folder starts. Collisions only cost a comparison.
+// Keep digits and punctuation apart from letters. Collisions only cost a comparison.
 fn initial(b: u8) -> u8 {
-    1 << (b & 7)
+    if b.is_ascii_alphabetic() {
+        1 << (b.to_ascii_lowercase() % 7)
+    } else {
+        1 << 7
+    }
 }
 
 fn word_start(before: char, ch: char) -> bool {
@@ -224,21 +230,27 @@ impl Query<'_> {
     fn locate(&self, name: &Name, ceiling: u8) -> Option<(u8, usize)> {
         let path = &*name.path;
         let base = name.base as usize;
-        let starts = |i| self.prefix(&path[i..], name.ascii);
+        let ascii = name.mask != NON_ASCII;
+        let starts = |i| self.prefix(&path[i..], ascii);
         if self.letters.is_empty() || (base < path.len() && starts(base)) {
             return Some((0, base));
         }
-        let boundary = name.initials & self.first != 0;
-        if ceiling >= 1 && boundary {
+        // A common folder like src/ can match every path. Once the list is
+        // full, most of those paths can only win on a word in the filename.
+        if ceiling >= 1 && name.words & self.first != 0 {
             let mut previous = None;
+            let first = self.letters.as_bytes()[0];
             for (i, ch) in path[base..].char_indices() {
-                if previous.is_some_and(|p| word_start(p, ch)) && starts(base + i) {
+                if (!ascii || (ch as u8).eq_ignore_ascii_case(&first))
+                    && previous.is_some_and(|p| word_start(p, ch))
+                    && starts(base + i)
+                {
                     return Some((1, base + i));
                 }
                 previous = Some(ch);
             }
         }
-        if ceiling >= 2 && boundary && base > 0 {
+        if ceiling >= 2 && name.folders & self.first != 0 && base > 0 {
             let folders = path[..base - 1].rmatch_indices('/').map(|(i, _)| i + 1);
             if let Some(i) = folders.chain([0]).find(|&i| starts(i)) {
                 return Some((2, i));
@@ -247,7 +259,7 @@ impl Query<'_> {
         if ceiling < 3 {
             return None;
         }
-        if name.ascii {
+        if ascii {
             let mut rest = path.as_bytes();
             for letter in self.letters.bytes() {
                 let i = rest.iter().position(|b| {
@@ -317,31 +329,31 @@ impl Reader {
             return;
         }
         self.bytes += cost;
-        let ascii = path.is_ascii();
         let base = path.rfind('/').map_or(0, |i| i + 1) as u16;
-        let initials = if ascii {
-            let mut bits = 0;
+        let (mask, words, folders) = if path.is_ascii() {
+            let mut folders = 0;
             for folder in path[..base as usize].split_terminator('/') {
                 if let Some(&first) = folder.as_bytes().first() {
-                    bits |= initial(first);
+                    folders |= initial(first);
                 }
             }
-            path.as_bytes()[base as usize..]
+            let words = path.as_bytes()[base as usize..]
                 .windows(2)
                 .filter(|w| word_start(w[0] as char, w[1] as char))
-                .fold(bits, |bits, w| bits | initial(w[1]))
+                .fold(0, |bits, w| bits | initial(w[1]));
+            (mask(path), words, folders)
         } else {
-            u8::MAX
+            (NON_ASCII, u8::MAX, u8::MAX)
         };
         let path: Arc<str> = path.into();
         self.seen.insert(path.clone());
         self.page.push(Name {
-            mask: if ascii { mask(&path) } else { u32::MAX },
             path,
             changed,
+            mask,
             base,
-            ascii,
-            initials,
+            words,
+            folders,
         });
         if self.next == 0 || self.page.len() == PAGE {
             self.publish();
@@ -628,6 +640,31 @@ mod tests {
         assert_eq!(paths(&files, "Sw"), ["aSwap"]);
         assert_eq!(files.find("swa", 2)[1].marks, [1..2, 2..3, 3..4]);
         assert_eq!(files.find("swa", 9)[5].marks, [0..1, 2..3, 4..5]);
+    }
+
+    #[test]
+    fn a_common_folder_does_not_make_every_filename_a_word_candidate() {
+        let files = sample(&[
+            ("src/a.rs", 0),
+            ("src/main_30.rs", 0),
+            ("src/fromSrc.rs", 0),
+            ("src/from_src.rs", 0),
+            ("src/src.rs", 0),
+        ]);
+        let names = files.0.pages.iter().map_while(OnceLock::get).flatten();
+        for name in names.take(2) {
+            assert_eq!(name.words & initial(b's'), 0);
+            assert_ne!(name.folders & initial(b's'), 0);
+        }
+        // Even after a folder fills the list, a longer word or filename wins.
+        let hits = files.find("src", 3);
+        assert_eq!(hits[0].path, "src/src.rs");
+        assert_eq!(hits[1].path, "src/fromSrc.rs");
+        assert_eq!(hits[1].marks, [8..9, 9..10, 10..11]);
+        assert_eq!(hits[2].path, "src/from_src.rs");
+        assert_eq!(files.find("src", 1), hits[..1]);
+        assert_eq!(files.find("Src", 1), hits[1..2]);
+        assert_eq!(paths(&files, "30"), ["src/main_30.rs"]);
     }
 
     #[test]
