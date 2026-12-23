@@ -37,6 +37,8 @@ const INDENT: u16 = 2;
 const WAIT: usize = 8;
 /// What an empty field for an answer says.
 const HINT: &str = "Write an answer";
+pub(crate) const FINISHED: &str = "finished";
+pub(crate) const NOTICE: &str = "It no longer waits for an answer. Esc closes this.";
 const CLOSE_FINISHED: &str = "close-finished";
 /// Rows of a written answer that show at once.
 const WRITTEN: u16 = 4;
@@ -537,7 +539,10 @@ impl Queue {
     }
 
     fn ticks(&self, need: &Need) -> &[usize] {
-        self.ticked.get(&version(need)).map_or(&[], Vec::as_slice)
+        self.ticked
+            .get(&version(need))
+            .filter(|picks| picks.iter().all(|&n| ticks(need, n)))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
@@ -861,18 +866,18 @@ impl Part for Queue {
             return lines;
         }
         if let Some((from, field)) = self.finished() {
-            let name = "finished";
             let close = |key: &str, piece| Line {
                 tap: Some(Tap(CLOSE_FINISHED.into())),
                 ..Line::new(key, vec![piece])
             };
-            let mut lines = vec![close(name, Piece::new(Tone::Title, from))];
-            let notice = "It no longer waits for an answer. Esc closes this.";
-            for text in wrap(notice, cx.width.into(), 0) {
-                lines.push(close(name, Piece::new(Tone::Dim, text)));
+            let mut lines = vec![close(FINISHED, Piece::new(Tone::Title, from))];
+            for text in wrap(NOTICE, cx.width.into(), 0) {
+                lines.push(close(FINISHED, Piece::new(Tone::Dim, text)));
             }
+            // The last row tells the person what Esc does.
+            lines.last_mut().unwrap().asks = true;
             lines.extend(field.lines(
-                name,
+                FINISHED,
                 HINT,
                 &Cx {
                     rows: WRITTEN,
@@ -1379,7 +1384,7 @@ impl Part for Queue {
                 writing: self.writing,
                 open: self.open,
             });
-        if place.is_none() && self.finished.is_empty() {
+        if place.is_none() && self.finished.is_empty() && self.ticked.is_empty() {
             return written;
         }
         let finished: Vec<_> = self
@@ -1387,7 +1392,8 @@ impl Part for Queue {
             .iter()
             .map(|(title, field)| (title, field.save()))
             .collect();
-        serde_json::json!({ "written": written, "place": place, "finished": finished })
+        let ticked: Vec<_> = self.ticked.iter().collect();
+        serde_json::json!({ "written": written, "place": place, "finished": finished, "ticked": ticked })
     }
 
     fn restore(&mut self, mut saved: Value) {
@@ -1408,6 +1414,11 @@ impl Part for Queue {
                     let mut field = Field::default();
                     field.restore(saved);
                     self.finished.push_back((title, field));
+                }
+            }
+            if let Ok(ticked) = serde_json::from_value::<Vec<_>>(saved["ticked"].take()) {
+                for (version, picks) in ticked {
+                    self.ticked.insert(version, picks);
                 }
             }
             saved = saved["written"].take();

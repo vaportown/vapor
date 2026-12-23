@@ -41,6 +41,8 @@ pub enum Exit {
 pub struct Options {
     /// The file that keeps the last screen and the unsent prompt. Without one, nothing is kept.
     pub saved: Option<PathBuf>,
+    /// Only the process replacing this screen gets its private file name.
+    pub restart: Option<String>,
     /// The Rex block that shows this screen.
     pub block: Option<String>,
     pub depth: Depth,
@@ -64,6 +66,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             saved: None,
+            restart: None,
             block: None,
             depth: Depth::Full,
             terminal: String::new(),
@@ -93,6 +96,7 @@ impl Options {
         let deaf = ["TMUX", "STY"].iter().any(|name| !var(name).is_empty());
         Self {
             saved: None,
+            restart: None,
             block: None,
             depth,
             pictures: depth == Depth::Full && !deaf && program != "Apple_Terminal",
@@ -376,7 +380,13 @@ fn drive_loop<'a>(
         let (now, utc_offset) = clock.wall();
         screen.clock(now, utc_offset);
     };
-    let saved = options.saved.as_deref().and_then(Saved::read);
+    let saved = options.saved.as_deref().and_then(|path| {
+        options
+            .restart
+            .as_deref()
+            .and_then(|name| Saved::take_restart(path, name))
+            .or_else(|| Saved::read(path))
+    });
     let mut edits = Edits {
         at: saved.as_ref().map_or(0, |s| s.edited),
         active: false,
@@ -436,6 +446,7 @@ fn drive_loop<'a>(
     let mut starting = None;
 
     let mut restart = false;
+    let mut restart_due = None;
     let mut parser = Parser::default();
     let mut parser_due = None;
     let mut waiting_for_paste = false;
@@ -444,7 +455,7 @@ fn drive_loop<'a>(
     let mut keep_due: Option<u64> = None;
     let ended = 'ended: loop {
         let changes = clock.ms() + screen.changes_in() * 1_000;
-        let wake = [screen.wake_at(), parser_due, keep_due].into_iter();
+        let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
         let wake = wake.flatten().fold(changes, u64::min);
         let Ok(mut event) = clock.wait(&events, wake) else {
             break Ended::HungUp;
@@ -579,8 +590,13 @@ fn drive_loop<'a>(
         }
         // The parser holds the first part of a paste. After ten seconds
         // the field holds it instead, and the closing marker can still come.
-        if restart && !parser.waiting() && screen.can_restart() {
-            break Ended::Exit(Exit::Restart);
+        restart_due = None;
+        if restart && !parser.waiting() && !screen.paste_stopped() {
+            let due = screen.restart_at();
+            if ms >= due {
+                break Ended::Exit(Exit::Restart);
+            }
+            restart_due = Some(due);
         }
         if keep_due.is_some_and(|due| ms >= due) {
             keep_due = None;
@@ -608,7 +624,19 @@ fn drive_loop<'a>(
     }
     let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
-        let _ = into.send(edits.save(screen.save(own.look(options)), None));
+        let mut last = screen.save(own.look(options));
+        let handoff = if ended == Ended::Exit(Exit::Restart)
+            && let Some(path) = &options.saved
+        {
+            // The shared prompt may already belong to another screen. Hand
+            // off our own state even when the person only moved the cursor.
+            last.edited = edits.at;
+            last.write_restart(path)
+        } else {
+            Ok(())
+        };
+        let _ = into.send(edits.save(last, None));
+        handoff?;
     }
     Ok(ended)
 }
@@ -1693,7 +1721,7 @@ mod tests {
     // [screen.restart] [screen.letters]
     #[test]
     fn a_restart_waits_for_the_end_of_a_paste() {
-        for (restart, rest) in [(600, 1_500), (600, 13_000), (11_000, 24_000)] {
+        for (restart, rest) in [(600, 1_500), (600, 13_000), (11_000, 24_000), (600, 75_000)] {
             let folder = tempfile::tempdir().unwrap();
             let path = folder.path().join("screen.json");
             let options = Options {
@@ -1718,14 +1746,14 @@ mod tests {
     // [screen.restart] [screen.letters]
     #[test]
     fn the_restart_waits_for_the_person_to_leave_a_search_or_folder_field() {
-        for open in ["@folder\r", "\x06"] {
+        for open in ["@folder\rf", "\x06f"] {
             let run = |end| {
                 let home = HomeEvent::All(Box::new(sample::busy()));
                 let events = vec![
                     (100, Event::Daemon(1, FromDaemon::Event(home))),
                     (1_000, Event::bytes(open)),
                     (2_000, Event::Daemon(1, FromDaemon::Restart)),
-                    (3_000, Event::bytes(b"flaky")),
+                    (3_000, Event::bytes(b"laky")),
                     (4_000, Event::bytes(b"\x1b")),
                     (5_000, Event::bytes(b"\x1b")),
                 ];
@@ -1736,6 +1764,160 @@ mod tests {
             assert!(played.shown.contains("flaky"), "{}", played.shown);
             assert_eq!(run(6_000).0, Ended::Exit(Exit::Restart));
         }
+    }
+
+    // The list stays open after Enter, also for days. Until the screen has started again, it
+    // hears nothing more from the daemon.
+    // [screen.restart] [queue.first]
+    #[test]
+    fn a_restart_does_not_wait_for_a_list_that_nobody_uses() {
+        let home = HomeEvent::All(Box::new(sample::busy()));
+        let events = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home))),
+            (1_000, Event::bytes("\x06")),
+            (2_000, Event::bytes(b"flaky")),
+            (3_000, Event::bytes(b"\r")),
+            (4_000, Event::Daemon(1, FromDaemon::Restart)),
+        ];
+        let (ended, played) = play_until(&Options::default(), events, 600_000, &[]);
+        let opens = |r: &HomeRequest| matches!(r, HomeRequest::Open { .. });
+        assert!(played.requests.iter().any(opens), "{:?}", played.requests);
+        assert_eq!(ended, Ended::Exit(Exit::Restart), "{}", played.shown);
+    }
+
+    // [screen.restart]
+    #[test]
+    fn an_empty_search_releases_a_restart_at_once() {
+        let run = |open: &str, end| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (1_000, Event::bytes(open)),
+                (1_100, Event::Daemon(1, FromDaemon::Restart)),
+                (2_000, Event::bytes(b"\x7f")),
+            ];
+            play_until(&Options::default(), events, end, &[]).0
+        };
+        assert_eq!(run("\x06", 1_100), Ended::Exit(Exit::Restart));
+        assert_eq!(run("\x06f", 1_999), Ended::HungUp);
+        assert_eq!(run("\x06f", 2_000), Ended::Exit(Exit::Restart));
+    }
+
+    // [screen.restart]
+    #[test]
+    fn a_restart_waits_one_minute_after_the_last_search_or_folder_key() {
+        for open in ["@folder\r", "\x06f"] {
+            let run = |end| {
+                let home = HomeEvent::All(Box::new(sample::busy()));
+                let away = FromDaemon::Offline {
+                    words: "Trying again.".into(),
+                    stuck: false,
+                };
+                let events = vec![
+                    (100, Event::Daemon(1, FromDaemon::Event(home))),
+                    (1_000, Event::bytes(open)),
+                    (2_000, Event::Daemon(1, away)),
+                    (6_000, Event::Daemon(1, FromDaemon::Restart)),
+                    (55_000, Event::bytes(b"l")),
+                    (90_000, Event::bytes(b"\x1b[O")),
+                ];
+                play_until(&Options::default(), events, end, &[])
+            };
+            let (ended, played) = run(114_999);
+            assert_eq!(ended, Ended::HungUp, "{open:?}");
+            assert!(!played.shown.contains("Trying again."), "{}", played.shown);
+            assert_eq!(run(115_000).0, Ended::Exit(Exit::Restart), "{open:?}");
+        }
+    }
+
+    // Down shows the whole question. The person closes the screen without an answer, and the next
+    // one that they open starts with a prompt.
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn a_new_start_has_the_text_cursor_in_the_prompt() {
+        for looks in [
+            &["\x1b[B"][..],
+            &["\x1b[B", "\x03", "\x03"],
+            &["\x1b[B", "Bec"],
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let options = Options {
+                saved: Some(folder.path().join("screen.json")),
+                ..Options::default()
+            };
+            let run = |reads: &[&str]| {
+                let home = HomeEvent::All(Box::new(a_question()));
+                let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+                let reads = (1_000..).step_by(1_000).zip(reads);
+                events.extend(reads.map(|(ms, read)| (ms, Event::bytes(*read))));
+                play_until(&options, events, 9_000, &[]).1
+            };
+            run(looks);
+            let bytes = std::fs::read(options.saved.as_ref().unwrap()).unwrap();
+            let shared: Saved = serde_json::from_slice(&bytes).unwrap();
+            assert!(!shared.parts.contains_key("focus"));
+            assert!(!shared.parts.contains_key("queue"));
+            let next = run(&["Fix the login", "\r"]);
+            let sent: Vec<_> = next
+                .requests
+                .iter()
+                .filter(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }))
+                .collect();
+            assert!(
+                matches!(sent[..], [HomeRequest::Start { prompt, .. }] if prompt == "Fix the login"),
+                "{looks:?}: {sent:?}"
+            );
+        }
+    }
+
+    // An update starts every open screen again at the same moment.
+    // [screen.restart]
+    #[test]
+    fn an_answer_survives_the_restart_beside_a_screen_with_a_newer_prompt() {
+        use vapor_proto::home::Given;
+        let folder = tempfile::tempdir().unwrap();
+        let options = Options {
+            saved: Some(folder.path().join("screen.json")),
+            ..Options::default()
+        };
+        let feed = || FromDaemon::Event(HomeEvent::All(Box::new(a_question())));
+        let now = Instant::now();
+        let open = |ago, reads: &[&str]| {
+            let screen = show(options.clone());
+            screen.input.send(Event::Daemon(1, feed())).unwrap();
+            for read in reads {
+                let at = now - Duration::from_secs(ago);
+                let read = Event::Bytes(at, read.as_bytes().to_vec());
+                screen.input.send(read).unwrap();
+            }
+            screen
+        };
+        let answers = open(2, &["\x1b[B", "Bec"]);
+        let writes = open(1, &["next"]);
+        for screen in [writes, answers] {
+            let (ended, _) = screen.end(Event::Daemon(1, FromDaemon::Restart));
+            assert_eq!(ended, Ended::Exit(Exit::Restart));
+        }
+        let events = vec![
+            (100, Event::Daemon(1, feed())),
+            (1_000, Event::bytes(b"ause it is clearer")),
+            (2_000, Event::bytes(b"\r")),
+        ];
+        let path = options.saved.as_deref().unwrap();
+        let draft = || Saved::read(path).unwrap().parts["prompt"]["field"]["text"].clone();
+        assert_eq!(draft(), "next");
+        let restarted = Options {
+            restart: Some(Saved::restart_name()),
+            ..options.clone()
+        };
+        let sent = play_with(&restarted, events, 3_000).requests;
+        assert_eq!(draft(), "next");
+        assert!(!sent.iter().any(|r| matches!(r, HomeRequest::Start { .. })));
+        let answer = |r: &HomeRequest| {
+            matches!(r, HomeRequest::Answer { given: Given::Text(text), .. }
+                if text == "Because it is clearer")
+        };
+        assert!(sent.iter().any(answer), "{sent:?}");
     }
 
     // [screen.letters]

@@ -409,6 +409,18 @@ struct DaemonStateInner {
     state_path: Option<PathBuf>,
 }
 
+fn expired_sign_in(provider: ProviderKind, reason: &str) -> bool {
+    use vapor_providers::interrupted::{
+        ANTIGRAVITY_SIGN_IN_EXPIRED, CLAUDE_SIGN_IN_EXPIRED, CODEX_SIGN_IN_EXPIRED,
+    };
+    matches!(
+        (provider, reason),
+        (ProviderKind::Claude, CLAUDE_SIGN_IN_EXPIRED)
+            | (ProviderKind::Codex, CODEX_SIGN_IN_EXPIRED)
+            | (ProviderKind::Antigravity, ANTIGRAVITY_SIGN_IN_EXPIRED)
+    )
+}
+
 /// Whether `id` is the conversation that `task` runs, or ran last.
 pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
     let known = task.facets.get(vapor_proto::NATIVE_SESSION_FACET);
@@ -946,7 +958,7 @@ impl DaemonState {
                 provider,
                 reason,
                 ..
-            } if reason != vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED => {
+            } if !expired_sign_in(*provider, reason) => {
                 self.record_internal_health_event(
                     account_id,
                     *provider,
@@ -2365,9 +2377,7 @@ impl DaemonState {
                 && lease.provider == provider
                 && lease.expires_at_secs > now
         };
-        if provider == ProviderKind::Claude
-            && reason == vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED
-        {
+        if expired_sign_in(provider, reason) {
             let mut ledger = self.inner.ledger.write().await;
             if !ledger.leases().any(owns_login)
                 || ledger.get_account(account_id).is_none_or(|account| {
@@ -2377,7 +2387,14 @@ impl DaemonState {
             {
                 return Ok(());
             }
-            let stored = ledger.observe_account_readiness(account_id, AccountReadiness::SignedOut);
+            // The next native Codex reading checks the seat again before
+            // restoring a profile marked unavailable by the client.
+            let signed_out = if provider == ProviderKind::Codex {
+                vapor_providers::onboarding::signed_out_of_codex()
+            } else {
+                AccountReadiness::SignedOut
+            };
+            let stored = ledger.observe_account_readiness(account_id, signed_out);
             drop(ledger);
             if let Some(account) = stored {
                 self.inner
@@ -2385,7 +2402,11 @@ impl DaemonState {
                     .limit_persist_pending
                     .store(true, Ordering::Release);
                 self.mission_accounts_changed();
-                crate::claude_login::notify(self, account_id, &account.label, now, None);
+                if provider == ProviderKind::Claude {
+                    crate::claude_login::notify(self, account_id, &account.label, now, None);
+                } else {
+                    crate::home::usage::items::sign_in_needed(self, &account);
+                }
                 self.emit_event(PoolEvent::AccountUpdated(account));
             }
             return Ok(());

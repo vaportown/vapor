@@ -75,6 +75,9 @@ impl ModelRoute {
                         (ModelFamily::Hydrogen, ProviderKind::Antigravity) => {
                             self.model == "gemini-4-hydrogen-low" && *level == "low"
                         }
+                        (ModelFamily::Helium, ProviderKind::Antigravity) => {
+                            self.model == "gemini-helium-low" && *level == "low"
+                        }
                         _ => false,
                     }
             })
@@ -267,7 +270,7 @@ fn codex_offers(rows: &[Value]) -> Vec<Offer> {
     .collect()
 }
 
-/// Canonical versioned model for a Trail catalog lookup. This checks the vendor and
+/// Canonical model for a Trail catalog lookup. This checks the vendor and
 /// native ID shape. Only Trail can confirm that this exact release has a price.
 pub fn forecast_model(provider: ProviderKind, native_id: &str) -> Option<&str> {
     let candidate = if provider == ProviderKind::Antigravity
@@ -418,7 +421,10 @@ pub fn fallback_summary_routes(
     accounts: &[AccountRecord],
     family: ModelFamily,
 ) -> Result<Vec<ModelRoute>, String> {
-    if !matches!(family, ModelFamily::Terra | ModelFamily::Hydrogen) {
+    if !matches!(
+        family,
+        ModelFamily::Terra | ModelFamily::Hydrogen | ModelFamily::Helium
+    ) {
         return Err("Unavailable summary family".into());
     }
     let mut routes = summary_family(home, accounts, SummaryCheck::Confirm, family)?;
@@ -470,7 +476,7 @@ fn family_limited(account: &AccountRecord, family: ModelFamily, now: u64) -> boo
         ModelFamily::Opus => "opus",
         ModelFamily::Sonnet => "sonnet",
         ModelFamily::Astra | ModelFamily::Sol | ModelFamily::Terra => return false,
-        ModelFamily::Carbon | ModelFamily::Neon | ModelFamily::Hydrogen => {
+        ModelFamily::Carbon | ModelFamily::Neon | ModelFamily::Hydrogen | ModelFamily::Helium => {
             return account.usage.as_ref().is_some_and(|usage| {
                 let groups = usage.groups.iter();
                 groups

@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use vapor_notify::{Need, Reason};
 use vapor_proto::home::{HomeReply, Refusal};
-use vapor_proto::settings::{Quality, QualityRow, Row, Saved, Setting, Settings};
+use vapor_proto::settings::{Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 
 #[derive(Debug, Default)]
@@ -191,10 +191,15 @@ impl<'a> Current<'a> {
                 let state = self.state;
                 let unreadable = "Vapor couldn't read the summary setting in vapor.db.";
                 let db = state.vapor_store().map_err(|_| unreadable)?;
-                let (on, issue) = db
+                let (policy, issue) = db
                     .summary_setting(&state.host_id().0, DaemonState::now_secs())
                     .map_err(|_| unreadable)?;
-                return Ok((on, issue.as_deref().map(summary_note)));
+                let on = (policy.revision() != 0).then_some(policy.enabled);
+                let note = policy.enabled.then(|| match issue {
+                    Some(reason) => summary_note(&reason),
+                    None => summary_notice(&policy),
+                });
+                return Ok((on, note));
             }
             Setting::OtherClients if !self.state.policy().allow_cross_provider => {
                 return Err("The Vapor service only allows the same client.".into());
@@ -204,6 +209,39 @@ impl<'a> Current<'a> {
         };
         Ok((Some(on), None))
     }
+}
+
+fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String {
+    use vapor_store::summaries::automatic::Fallback;
+    let cents = policy.daily_microfuel / 1_000_000;
+    if cents == u64::from(vapor_proto::home::SUMMARY_FUEL) {
+        if policy.fallbacks.is_empty() {
+            return SummaryReaders::Claude.notice().into();
+        }
+        if policy.fallbacks == Fallback::SESSION_WRITERS {
+            return SummaryReaders::ClaudeCodexAntigravity.notice().into();
+        }
+    }
+
+    // Earlier versions let the person choose individual backups and a budget.
+    let mut readers = String::from("Claude");
+    for (index, fallback) in policy.fallbacks.iter().enumerate() {
+        if policy.fallbacks.len() > 1 {
+            readers.push(',');
+        }
+        readers.push_str(if index + 1 == policy.fallbacks.len() {
+            " or "
+        } else {
+            " "
+        });
+        readers.push_str(match fallback {
+            Fallback::Codex => "Codex",
+            Fallback::Agy | Fallback::Helium => "Antigravity",
+            Fallback::Opencode => "local OpenCode",
+        });
+    }
+    let unit = if cents == 1 { "cent" } else { "cents" };
+    format!("Session text goes to {readers}, at most {cents} {unit} a day.")
 }
 
 fn summary_note(issue: &str) -> String {
@@ -383,8 +421,13 @@ async fn change(
     to: BTreeMap<Setting, bool>,
     quality: Option<Quality>,
     confirm: bool,
+    readers: SummaryReaders,
 ) -> Reply {
     let _writer = state.usage_notes().settings.writer.lock().await;
+    // Keeping summaries on can change which clients may read them. The
+    // first-run confirmation alone never grants that permission.
+    let approved = readers == SummaryReaders::ClaudeCodexAntigravity
+        && to.get(&Setting::SummarizeSessions) == Some(&true);
     let reader = state.clone();
     let changes =
         crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
@@ -393,7 +436,9 @@ async fn change(
     if let Some(on) = changes.other_clients {
         usage::set_same_client(state, !on).await?;
     }
-    if let Some(on) = changes.summaries {
+    if approved {
+        sessions::save_summaries(state, Some(readers)).await?;
+    } else if let Some(on) = changes.summaries {
         sessions::set_summaries(state, on).await?;
     }
     // If anything failed, ask again on the next visit.
@@ -417,12 +462,22 @@ pub(crate) async fn set_choices(
     quality: Option<Quality>,
     confirm: bool,
 ) -> Reply {
+    set_with_readers(state, to, quality, confirm, SummaryReaders::default()).await
+}
+
+async fn set_with_readers(
+    state: &DaemonState,
+    to: BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
+    confirm: bool,
+    readers: SummaryReaders,
+) -> Reply {
     #[cfg(test)]
     assert_ne!(state.effective_home_dir(), crate::state::default_home_dir());
     // A dropped connection must not release the lock while a file is still being written.
     let state = state.clone();
     crate::spawn_background(async move {
-        let result = change(&state, to, quality, confirm).await;
+        let result = change(&state, to, quality, confirm, readers).await;
         home::touch(&state);
         result
     })
@@ -467,6 +522,113 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_notice_names_the_readers_and_the_shared_limit() {
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        assert!(notice.is_ascii() && notice.len() <= 80);
+        for reader in ["Claude", "Codex", "Antigravity"] {
+            assert!(notice.contains(reader));
+        }
+        let cents = vapor_proto::home::SUMMARY_FUEL;
+        assert!(notice.contains(&format!("at most {cents} cents a day")));
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_to_the_new_notice_allows_another_summary_reader() {
+        use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+        let dir = crate::TempDir::new("summary-readers");
+        let state = daemon(&dir);
+        let policy = |state: &DaemonState| {
+            state
+                .vapor_store()
+                .unwrap()
+                .auto_summary_status(&state.host_id().0, DaemonState::now_secs())
+                .unwrap()
+        };
+        let choices = Setting::FIRST_RUN.map(|setting| (setting, true));
+        let readers = SummaryReaders::ClaudeCodexAntigravity;
+        let notice = |state: &DaemonState| {
+            read(state)
+                .row(SummarizeSessions)
+                .unwrap()
+                .says()
+                .to_owned()
+        };
+        // An older screen also confirms the whole list.
+        set(&state, choices.into(), true).await.unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+        assert_eq!(notice(&state), SummaryReaders::Claude.notice());
+        set_with_readers(&state, [(ClaimResets, false)].into(), None, false, readers)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+
+        set_with_readers(&state, choices.into(), None, true, readers)
+            .await
+            .unwrap();
+        let approved = policy(&state);
+        assert_eq!(approved.vendors(), [Claude, Codex, Antigravity]);
+        assert_eq!(notice(&state), readers.notice());
+        assert_eq!(
+            (approved.daily_microfuel, approved.per_turn_microfuel),
+            (20_000_000, 2_000_000)
+        );
+        drop(state);
+        let state = daemon(&dir);
+        set_with_readers(&state, choices.into(), None, true, readers)
+            .await
+            .unwrap();
+        set(&state, choices.into(), true).await.unwrap();
+        assert_eq!(policy(&state).revision(), approved.revision());
+        assert_eq!(notice(&state), readers.notice());
+        set_with_readers(
+            &state,
+            [(SummarizeSessions, false)].into(),
+            None,
+            false,
+            readers,
+        )
+        .await
+        .unwrap();
+        assert!(!policy(&state).enabled);
+        assert!(policy(&state).fallbacks.is_empty());
+        set(&state, [(SummarizeSessions, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+
+        let db = state.vapor_store().unwrap();
+        let custom = db
+            .set_auto_summary(&state.host_id().0, "claude", 10, 1, 1)
+            .unwrap();
+        set_with_readers(&state, choices.into(), None, true, readers)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).revision(), custom.revision());
+        assert_eq!(
+            notice(&state),
+            "Session text goes to Claude, at most 10 cents a day."
+        );
+        use vapor_store::summaries::automatic::{Fallback, Settings};
+        db.configure_summary_destinations(
+            &state.host_id().0,
+            Settings {
+                source: "all",
+                daily: 1,
+                turn: 1,
+                choice: Default::default(),
+                expected_revision: Some(custom.revision()),
+            },
+            Some(&[Fallback::Codex]),
+            DaemonState::now_secs(),
+        )
+        .unwrap();
+        assert_eq!(
+            notice(&state),
+            "Session text goes to Claude or Codex, at most 1 cent a day."
+        );
+    }
+
+    #[test]
     fn summary_cost_delays_name_the_limit_and_the_retry_time() {
         for (issue, reason, retry) in [
             ("estimate", "missing", "every minute"),
@@ -500,6 +662,12 @@ mod tests {
         assert_eq!(
             row.says(),
             "Trail has no price for this model family. Vapor retries every minute."
+        );
+        raw.execute_batch("DELETE FROM automatic_summary_queue")
+            .unwrap();
+        assert_eq!(
+            read(&state).row(SummarizeSessions).unwrap().says(),
+            SummaryReaders::Claude.notice()
         );
         set(&state, [(SummarizeSessions, false)].into(), false)
             .await
