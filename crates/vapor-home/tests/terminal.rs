@@ -26,6 +26,8 @@ const ROLE: &str = "VAPOR_HOME_TEST_ROLE";
 const SAVED: &str = "VAPOR_HOME_TEST_SAVED";
 /// What the session said that asks first. The saved screen has no such words.
 const SAID: &str = "The script writes the new public key";
+/// The request in the queue, also left out of the saved screen.
+const COMMAND: &str = "Run ./scripts/rotate-keys.sh";
 /// Ends each frame, and nothing else.
 const FRAME: &str = "\x1b[?2026l";
 /// Reads a line the way a shell does, and saves other words.
@@ -376,6 +378,43 @@ fn each_key_costs_one_small_frame_and_nothing_else_is_written() {
     window.end().is_as_before("Ok(Quit)");
 }
 
+/// Leave the same first picture for every start we time.
+fn keep_screen(role: &str, cols: u16, rows: u16, path: &Path) {
+    let mut window = Window::open(role, cols, rows, Some(path));
+    window.until_shown("missions active");
+    window.signal("-TERM");
+    window.end();
+}
+
+// [screen.restart]
+#[test]
+fn the_waiting_command_returns_after_the_terminal_questions_without_a_key() {
+    let folder = tempfile::tempdir().unwrap();
+    let saved = folder.path().join("screen.json");
+    keep_screen("busy", 80, 30, &saved);
+    let mut window = Window::open("busy", 80, 30, Some(&saved));
+    window.until("the second frame", |w| w.frames() >= 2);
+    window.signal("-TERM");
+    let seen = window.end().seen;
+
+    // One read of the terminal may contain both frames. Replay them separately.
+    let mut frames = seen.split_inclusive(FRAME);
+    let first = frames.next().unwrap();
+    let second = frames.next().unwrap();
+    let (questions, _) = second.split_once("\x1b[?2026h").unwrap();
+    assert!(questions.contains("a=q"));
+    let mut screen = VtScreen::new(30, 80, 0);
+    screen.feed(first.as_bytes());
+    let kept = screen.visible_lines().join("\n");
+    assert!(
+        kept.contains("missions active") && !kept.contains(COMMAND),
+        "{kept}"
+    );
+    screen.feed(second.as_bytes());
+    let live = screen.visible_lines().join("\n");
+    assert!(live.contains(COMMAND), "{live}");
+}
+
 // [screen.fast]
 /// Prints the two times that `budgets.json` limits:
 /// `cargo test --release -p vapor-home --test terminal -- --ignored --nocapture`
@@ -407,11 +446,7 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
     let [kept, saved] = ["kept.json", "screen.json"].map(|name| folder.path().join(name));
     // A wide pane also shows what 40 sessions did last. The daemon sends that each time.
     let role = if cols < 100 { "busy" } else { "many" };
-    // The first run leaves its screen for the others.
-    let mut window = Window::open(role, cols, rows, Some(&kept));
-    window.until_shown("missions active");
-    window.signal("-TERM");
-    window.end();
+    keep_screen(role, cols, rows, &kept);
     let kept = std::fs::read(&kept).unwrap();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..40 {
