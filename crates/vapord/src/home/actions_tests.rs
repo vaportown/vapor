@@ -1369,53 +1369,114 @@ async fn a_session_leaves_the_branch_of_another_one_alone() {
     }
 }
 
-/// The person opened one conversation in two sessions, on two logins, and went on in both. After
-/// a restart of Rex each session goes on with its own part.
-#[tokio::test]
-async fn second_look_two_sessions_from_one_conversation_stay_two() {
-    const BEFORE: &str = "2026-12-23T08:00:00.000Z";
-    let fake = FakeRex::new();
-    let state = daemon(&fake).await;
-    second_login(&state).await;
+/// A file of a conversation: the login that has it, its ID and its owner, the conversation that
+/// it was copied from, how many messages were copied, and the hour of each message.
+type Written<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, usize, &'a [u8]);
+
+/// Writes it the way Claude Code does, with the time of its last message.
+fn written(state: &DaemonState, file: Written<'_>) {
+    let (login, id, owner, from, copied, hours) = file;
     let home = state.effective_home_dir();
     let folder = home.join("api");
     fs::create_dir_all(&folder).unwrap();
-    let copied = json!({"sessionId": CONVERSATION, "messageUuid": BEFORE});
-    let (early, late) = ("2026-12-23T10:37:00.000Z", "2026-12-23T18:07:00.000Z");
-    for (login, profile, id, from, last) in [
-        ("a", "claude", CONVERSATION, Value::Null, early),
-        ("b", "b", SECOND, copied, late),
+    let own = json!({
+        "type": "session-owner", "via": "login", "accountUuid": owner, "sessionId": id,
+    });
+    let mut rows = vec![own.to_string()];
+    for (n, hour) in hours.iter().enumerate() {
+        let at = format!("2026-12-23T{hour:02}:00:00.000Z");
+        let from = from.filter(|_| n < copied);
+        let from = from.map(|id| json!({"sessionId": id, "messageUuid": at}));
+        let row = json!({
+            "type": "user", "uuid": at, "timestamp": at, "cwd": folder, "forkedFrom": from,
+        });
+        rows.push(row.to_string());
+    }
+    let name = if login == "a" { "claude" } else { login };
+    let profile = home.join("logins").join(name);
+    let path = conversation_path(&profile, &folder.to_string_lossy(), id);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, rows.join("\n")).unwrap();
+    let last = 1_797_984_000 + u64::from(*hours.last().unwrap()) * 3600;
+    let last = std::time::UNIX_EPOCH + std::time::Duration::from_secs(last);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(last).unwrap();
+    let account = json!({"oauthAccount": {"accountUuid": login}});
+    fs::write(profile.join(".claude.json"), account.to_string()).unwrap();
+}
+
+/// The person opened one conversation in two sessions. After a restart of Rex each one goes on
+/// with its own part, whichever Vapor saved the records.
+#[tokio::test]
+async fn second_look_two_sessions_from_one_conversation_stay_two() {
+    const FIRST: &str = CONVERSATION;
+    fn first<'a>(login: &'a str, hours: &'a [u8]) -> Written<'a> {
+        (login, FIRST, "a", None, 0, hours)
+    }
+    let second = |login| -> Written<'static> { (login, SECOND, "b", Some(FIRST), 1, &[8, 10]) };
+    let moved: Written = ("a", THIRD, "a", Some(SECOND), 2, &[8, 10, 14]);
+    let other: Written = ("c", THIRD, "c", Some(FIRST), 1, &[8, 14]);
+    for (case, files, sessions) in [
+        (
+            "each on its own login",
+            vec![first("a", &[8, 9]), first("b", &[8]), second("b")],
+            [(FIRST, "a", FIRST), (SECOND, "b", SECOND)],
+        ),
+        (
+            "the second moved to the login of the first, which went on",
+            vec![first("a", &[8, 12]), second("a"), moved, second("b")],
+            [(FIRST, "a", FIRST), (THIRD, "a", THIRD)],
+        ),
+        (
+            "the second moved to the login of the first, which stood idle",
+            vec![first("a", &[8]), second("a"), moved, second("b")],
+            [(FIRST, "a", FIRST), (THIRD, "a", THIRD)],
+        ),
+        (
+            "0.7.85 kept the first ID of both",
+            vec![
+                first("a", &[8]),
+                first("b", &[8]),
+                second("b"),
+                first("c", &[8]),
+                other,
+            ],
+            [(FIRST, "b", SECOND), (FIRST, "c", THIRD)],
+        ),
     ] {
-        let said = |at: &str, from: &Value| json!({"type": "user", "uuid": at, "timestamp": at, "cwd": folder, "forkedFrom": from});
-        let rows = [
-            json!({"type": "session-owner", "accountUuid": login, "sessionId": id}),
-            said(BEFORE, &from),
-            said(last, &Value::Null),
-        ];
-        let profile = home.join("logins").join(profile);
-        let file = conversation_path(&profile, &folder.to_string_lossy(), id);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, rows.map(|row| row.to_string()).join("\n")).unwrap();
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        for name in ["b", "c"] {
+            let mut login = state.accounts().await;
+            login.retain(|login| login.id.0 == "claude:a");
+            let mut login = login.remove(0);
+            login.id = AccountId(format!("claude:{name}"));
+            let folder = state.effective_home_dir().join("logins").join(name);
+            login.config_dir = Some(folder.to_string_lossy().into_owned());
+            state.upsert_account(login).await.unwrap();
+        }
+        for file in files {
+            written(&state, file);
+        }
+        let names = ["first", "second"];
+        for (name, (id, login, _)) in names.into_iter().zip(sessions) {
+            let login = format!("claude:{login}");
+            recorded(&state, name, id, &login, TaskState::Exited);
+        }
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        let mut opened = Vec::new();
+        for name in names {
+            let answer = reopen(&state, name, "again", None).await.unwrap();
+            let task = state.get_task(name).unwrap();
+            let has = task.facets[NATIVE_SESSION_FACET]["id"].clone();
+            opened.push((answer, has));
+        }
+        let expected = names.into_iter().zip(sessions);
+        let expected = expected.map(|(name, (_, _, id))| (name.to_owned(), json!(id)));
+        assert_eq!(opened, expected.collect::<Vec<_>>(), "{case}");
+        assert_eq!(opens(&rex.lock().unwrap().clone()).len(), 2, "{case}");
     }
-    let sessions = [
-        ("first", CONVERSATION, "claude:a"),
-        ("second", SECOND, "claude:b"),
-    ];
-    for (name, id, login) in sessions {
-        recorded(&state, name, id, login, TaskState::Exited);
-    }
-    let rex = fake.serve(groups(), willing);
-    until(&state, Rex::Connected).await;
-    let mut opened = Vec::new();
-    for (name, _, _) in sessions {
-        let answer = reopen(&state, name, "again", None).await.unwrap();
-        let task = state.get_task(name).unwrap();
-        let has = task.facets[NATIVE_SESSION_FACET]["id"].clone();
-        opened.push((answer, has));
-    }
-    let expected = sessions.map(|(name, id, _)| (name.to_owned(), json!(id)));
-    assert_eq!(opened, expected);
-    assert_eq!(opens(&rex.lock().unwrap().clone()).len(), 2);
 }
 
 /// A move to another client leaves the first conversation behind in the middle of its work. Its
