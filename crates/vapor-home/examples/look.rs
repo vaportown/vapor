@@ -633,6 +633,12 @@ fn needs() -> Home {
     };
     home.needs.swap(1, 2);
     home.needs.extend([login, work, error]);
+    for need in &mut home.needs {
+        // The daemon takes the client from the session, and a login's item has none.
+        let mut sessions = home.sessions.iter();
+        let session = sessions.find(|session| need.session.as_ref() == Some(&session.id));
+        need.client = session.map(|session| session.client);
+    }
     home
 }
 

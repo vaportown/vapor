@@ -932,7 +932,7 @@ fn a_long_request_stands_beside_its_answers() {
     let whole = drawn(lines);
     assert!(!whole.contains(&need.from), "its heading has the title");
     let mut blocks = whole.split("\n\n");
-    assert!(blocks.next().unwrap().contains("% left"));
+    assert!(blocks.next().unwrap().contains("Opus high"));
     assert_eq!(blocks.next(), Some("   Every host needs the new key."));
     let hosts = (1..=11).map(|n| format!("!    ./deploy.sh host-{n}\n"));
     let request = format!("!\n!  set -eu\n{}!", hosts.collect::<String>());
