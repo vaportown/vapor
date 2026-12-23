@@ -170,8 +170,8 @@ speed() {
   return "$code"
 }
 
-# Builds and tests the packages of this part, and keeps the programs for the trial.
-tests() {
+# Builds the tests of this part, and keeps the programs for the trial.
+build() {
   local name=${part#test-} program
   read -ra which <<< "$(packages "$part")"
   step "build-$name" cargo test "${which[@]}" --no-run --message-format=short
@@ -180,8 +180,9 @@ tests() {
   for program in vapor vapord vapor-plugin-host; do
     [[ ! -f "target/debug/$program" ]] || cp "target/debug/$program" "$RUNNER_TEMP/bin/"
   done
-  step "tests-$name" cargo test "${which[@]}" --no-fail-fast || failed=1
 }
+
+tests() { step "tests-${part#test-}" cargo test "${which[@]}" --no-fail-fast || failed=1; }
 
 # The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
 long() { # options for the test programs...
@@ -224,21 +225,21 @@ case "$part" in
     step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1 ;;
   mac-core)
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings || failed=1
-    tests ;;
+    build; tests ;;
   test-vapor)
-    tests
+    build; tests
     # It needs a real client.
     long --skip command::opencode::broker::tests::standalone_openrouter ;;
   test-vapord)
-    tests
+    build; tests
     # These need Rex and a real login.
     long --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
       --skip missions::desk::tests::a_real_client_takes_a_turn ;;
   test-providers)
-    tests
+    build; tests
     long ;;
   test-rest)
-    tests
+    build; tests
     step every-ignored-test every_ignored_test || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
@@ -252,11 +253,19 @@ case "$part" in
     complete
     sh scripts/stage-runtime.sh target/debug "$RUNNER_TEMP/bin" ;;
   mac-programs)
-    tests
-    step restart-guard python3 -X faulthandler scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
-    step restart python3 -X faulthandler scripts/test-daemon-restart.py target/debug || failed=1 ;;
+    build
+    for n in 1 2 3 4 5 6; do
+      SECONDS=0
+      step "restart-guard-$n" python3 -X faulthandler scripts/test-daemon-restart-guard.py target/debug/vapor & guard=$!
+      step "restart-$n" python3 -X faulthandler scripts/test-daemon-restart.py target/debug & restart=$!
+      step "tests-mac-programs-$n" cargo test "${which[@]}" --no-fail-fast || failed=1
+      echo "round $n: the tests ended after $SECONDS s" | tee -a "$out"
+      wait "$guard" || failed=1
+      wait "$restart" || failed=1
+      echo "round $n: everything ended after $SECONDS s" | tee -a "$out"
+    done ;;
   mac-rest)
-    tests
+    build; tests
     speed || failed=1 ;;
   lean)
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
