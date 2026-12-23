@@ -1538,7 +1538,7 @@ fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
             ..HomeChange::default()
         };
         // What a session did and what it is doing often travel apart.
-        if stage.version % 2 == 0 {
+        if stage.version.is_multiple_of(2) {
             change.recent.push(Recent {
                 session: "s1".into(),
                 seq: stage.version,
