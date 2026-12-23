@@ -4108,17 +4108,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     park = None;
                 } else if !reserve && self.own_ready(now) {
                     // The menu handler below can still move to the free wait choice.
-                    let since = *self
-                        .own_wait
-                        .borrow_mut()
-                        .as_mut()
-                        .unwrap()
-                        .ready_since
-                        .get_or_insert(now);
-                    if now.duration_since(active.last_change) >= self.config.pace.output_quiet
-                        && (active.can_continue(&view) || active.codex_model_offer())
+                    let (turn, since) = {
+                        let mut wait = self.own_wait.borrow_mut();
+                        let wait = wait.as_mut().unwrap();
+                        (wait.turn, *wait.ready_since.get_or_insert(now))
+                    };
+                    // Without a turn to go on with, the session just stops waiting.
+                    if !turn
+                        || now.duration_since(active.last_change) >= self.config.pace.output_quiet
+                            && (active.can_continue(&view) || active.codex_model_offer())
                     {
-                        let sent = active.continue_the_turn(&mut host_out, input, &self.config)?;
+                        let sent =
+                            turn && active.continue_the_turn(&mut host_out, input, &self.config)?;
                         view = ScreenView::read(&active);
                         self.own_wait.take();
                         park = None;
@@ -4128,10 +4129,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit = LimitLatch::default();
                         limit.set_redeemed(router.enters() + active.enters_written.get());
                         suppressed_limit_epoch = Some(active.screen.screen_epoch());
-                        if sent {
-                            attempts.submitted(&active, input.generation);
+                        if sent || !turn {
                             self.limited.borrow_mut().remove(&active.account.id);
                             router.set_at_limit(false);
+                        }
+                        if sent {
+                            attempts.submitted(&active, input.generation);
                         } else if let Some(blocked) = &active.blocked_handoff {
                             tracker.set_hold(None);
                             emit_osc_force(
@@ -4799,21 +4802,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         _ => now_secs(),
                     };
-                    if self.config.auto_continue && action == stage::HandoffAction::Resume {
-                        let mut wait = own_login::OwnWait::new(
-                            &active.account,
-                            refused_at,
-                            screen_limit
-                                .and_then(|_| own_login::reset_time(&active.screen, refused_at)),
-                            attempts.refusals,
-                        );
-                        if login_blocked {
-                            wait.require_recovery();
-                        }
-                        self.own_wait.replace(Some(wait));
-                    } else {
-                        self.own_wait.take();
+                    let mut wait = own_login::OwnWait::new(
+                        &active.account,
+                        refused_at,
+                        screen_limit
+                            .and_then(|_| own_login::reset_time(&active.screen, refused_at)),
+                        attempts.refusals,
+                    );
+                    if login_blocked {
+                        wait.require_recovery();
                     }
+                    wait.turn = self.config.auto_continue && action == stage::HandoffAction::Resume;
+                    self.own_wait.replace(Some(wait));
                     limit.reported = true;
                     limit.enters_at = router.enters() + active.enters_written.get();
                     self.emit_event(PoolEvent::LimitHit {

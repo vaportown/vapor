@@ -18,6 +18,8 @@ enum WaitFor {
 #[derive(Clone)]
 pub(super) struct OwnWait {
     account: AccountId,
+    /// The limit cut off a turn, which goes on once the login has room.
+    pub(super) turn: bool,
     waiting_for: WaitFor,
     refused: u64,
     /// When the client said that the limit ends.
@@ -39,6 +41,7 @@ impl OwnWait {
     ) -> Self {
         Self {
             account: login.id.clone(),
+            turn: true,
             waiting_for: WaitFor::Usage,
             refused,
             ends: reset,

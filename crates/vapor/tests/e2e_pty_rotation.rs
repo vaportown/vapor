@@ -3402,6 +3402,58 @@ exit 8
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    // [limit.wait] With "Continue incomplete turns" off, nothing is typed after the reset. The
+    // session doesn't go on asking for the person either.
+    fn real_pty_a_session_with_nothing_to_continue_stops_waiting_after_the_reset() {
+        let dir = unique_temp_dir("stops-waiting");
+        let profile = dir.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let mut login = make_claude_account("claude:a", "Claude A", &profile);
+        login.usage = Some(claude_reading(0, 100, 50));
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(login.clone()).unwrap();
+        login.usage = Some(claude_reading(0, 0, 50));
+        let client = dir.join("client");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 1\ncat '{}'\n\
+                 for i in $(seq 80); do [ -e free ] && break; sleep 0.1; done\n\
+                 dd bs=64 count=1 of=typed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT)
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
+        config.auto_continue = false;
+        let program = client.to_string_lossy().into_owned();
+        let (waits, free) = (dir.join("waits"), dir.join("free"));
+        let screen = SharedBuf::default();
+        PtySessionRunner::new(config, ChangingPool::new(store, waits.clone(), login))
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec
+            })
+            .with_event_callback(move |event| {
+                let PoolEvent::SessionStatus { attention, .. } = event else {
+                    return;
+                };
+                if attention.is_some_and(|asks| asks.kind == AttentionKind::Limit) {
+                    fs::write(&waits, "").unwrap();
+                } else if waits.exists() {
+                    fs::write(&free, "").unwrap();
+                }
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert!(dir.join("free").exists(), "it asks for good:\n{screen}");
+        let typed = fs::read(dir.join("typed")).unwrap();
+        assert!(typed.is_empty(), "{typed:?}");
+    }
+
     /// The client that takes the session over swallows the first Enter, as both clients do
     /// while they start. The mouse crosses the pane before the next one, and that is no reason
     /// to leave the handoff unsent in the editor.
@@ -12677,6 +12729,7 @@ exit 8
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
         real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait,
+        real_pty_a_session_with_nothing_to_continue_stops_waiting_after_the_reset,
         real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_claude_moves_a_turn_off_a_held_account,
