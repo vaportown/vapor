@@ -213,6 +213,42 @@ impl DaemonState {
         lock(&self.slot_switches().switching).contains(&ProviderKind::Antigravity)
     }
 
+    /// Only after the pool has accepted both rows. A display name, status
+    /// line, or registration could contain the person's address.
+    pub(crate) fn record_outside_sign_in(&self, from: &AccountId, to: &AccountId) {
+        fn public_id(id: &AccountId) -> &str {
+            if id.0.contains('@') {
+                "[redacted]"
+            } else {
+                &id.0
+            }
+        }
+        let Some((subject, refs)) = vapor_events::map::harness_target(public_id(to)) else {
+            return;
+        };
+        let draft = vapor_events::Draft {
+            event_type: "harness.signed_in",
+            subject,
+            refs,
+            time: None,
+            data: serde_json::json!({
+                "by": "person",
+                "outside_vapor": true,
+                "provider": ProviderKind::Antigravity.as_str(),
+                "from_harness": public_id(from),
+                "to_harness": public_id(to),
+            }),
+        };
+        crate::events_v2::append_drafts(
+            self,
+            vec![draft],
+            vapor_events::Origin::INTERNAL,
+            Some(&self.event_log().deadline()),
+            None,
+        );
+        self.usage_notes().read_changes_again();
+    }
+
     /// Loads summarized health metrics for every harness in `accounts` from `vapor-store`.
     pub(crate) fn load_health_summaries(
         &self,
@@ -483,6 +519,9 @@ impl DaemonState {
         if already_signed_in {
             // This changes no client process. Its live leases stay on their
             // original registrations, even when the person changed accounts.
+            let outside = previous
+                .and_then(crate::agy_login::registered)
+                .is_some_and(|email| !email.eq_ignore_ascii_case(&expected_email));
             let mut ids: Vec<_> = other_owners().map(|row| row.id.clone()).collect();
             let mut next = writer.as_ref().map(|_| ledger.clone());
             let pool = next.as_mut().unwrap_or(&mut ledger);
@@ -496,6 +535,9 @@ impl DaemonState {
                 self.save_native_login(writer, ledger, next).await?;
             } else {
                 drop(ledger);
+            }
+            if outside && let Some(from) = &previous_id {
+                self.record_outside_sign_in(from, &target.id);
             }
             return Ok(self.switched(target, previous_id, expected_email, rows));
         }
@@ -1001,6 +1043,44 @@ mod tests {
         }
     }
 
+    fn sign_ins(state: &DaemonState) -> Vec<vapor_events::Event> {
+        let filter = vapor_store::EventFilter {
+            event_type: Some("harness.signed_in".into()),
+            subject: None,
+        };
+        state
+            .vapor_store()
+            .unwrap()
+            .events_after(&state.host_id().0, 0, 10, &filter)
+            .unwrap()
+            .events
+    }
+
+    fn one_outside_sign_in(state: &DaemonState, from: &AccountId, to: &AccountId) {
+        let events = sign_ins(state);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.subject.id(), to.0);
+        assert_eq!(event.refs.harness.as_ref(), Some(&to.0));
+        assert_eq!(event.data["outside_vapor"], true);
+        assert_eq!(event.data["from_harness"], from.0);
+        assert_eq!(event.data["to_harness"], to.0);
+        assert!(!serde_json::to_string(event).unwrap().contains('@'));
+    }
+
+    #[tokio::test]
+    async fn an_address_in_a_custom_login_id_stays_out_of_the_sign_in_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = switch_fixture(dir.path()).await;
+        state.record_outside_sign_in(
+            &AccountId("agy:alex@example.com".into()),
+            &AccountId("agy:sam@example.com".into()),
+        );
+        let events = sign_ins(&state);
+        assert_eq!(events.len(), 1);
+        assert!(!serde_json::to_string(&events).unwrap().contains('@'));
+    }
+
     #[tokio::test]
     async fn a_switch_to_the_account_that_is_signed_in_opens_no_browser() {
         for interactive in [false, true] {
@@ -1038,6 +1118,7 @@ mod tests {
                     changed.insert(row.id);
                 }
             }
+            one_outside_sign_in(&state, &first, &second);
             assert_eq!(changed, BTreeSet::from([first, second]));
         }
     }
@@ -1204,6 +1285,7 @@ else:
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
 
+        assert!(sign_ins(&state).is_empty());
         // The next pass can still confirm the same address and meter.
         probe().await.unwrap();
         assert!(!state.has_unmatched_login());
@@ -1323,6 +1405,7 @@ exec "${0%/*}/agy" "$@"
         assert!(!state.has_unmatched_login());
         assert!(!state.usage_trouble().all().contains_key(&first));
         assert!(state.account(&first).await.unwrap().usage.is_some());
+        assert!(sign_ins(&state).is_empty());
     }
 
     #[tokio::test]
@@ -1419,6 +1502,7 @@ exec "${0%/*}/agy" "$@"
             .unwrap_err();
         assert_eq!(state.local_snapshot().await.accounts, before.accounts);
         assert_eq!(state.ledger().read().await.account_revisions(), revisions);
+        assert!(sign_ins(&state).is_empty());
         assert!(matches!(
             events.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -1490,6 +1574,12 @@ exec "${0%/*}/agy" "$@"
             matches!(plan, SlotSwitchPlan::SwitchTo { from: Some(from), to, .. }
             if from == second && to == first)
         );
+        // A second reading of the same account is not another sign-in.
+        state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap();
+        one_outside_sign_in(&state, &first, &second);
     }
 
     async fn use_local_pin(state: &DaemonState, id: &AccountId) {
@@ -2182,6 +2272,7 @@ exec "${0%/*}/agy" "$@"
             "expected switch to succeed, got: {:?}",
             ok.reason
         );
+        assert!(sign_ins(&state).is_empty());
         assert_eq!(ok.previous_account_id, Some(a.clone()));
         assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 1);
         assert_eq!(driver.sign_ins.load(Ordering::Relaxed), 1);

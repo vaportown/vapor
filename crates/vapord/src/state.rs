@@ -3111,6 +3111,7 @@ impl DaemonState {
         if !updated.is_empty() || check.is_some() {
             let mut saved = false;
             let mut may_switch = false;
+            let mut outside_sign_in = None;
             let stored_accounts = {
                 let (writing, mut live) = self.lock_native_login(staging).await;
                 let mut cache = self.inner.runtime.native_login.write().await;
@@ -3317,7 +3318,14 @@ impl DaemonState {
                         self.save_native_login(writer, live, next).await?;
                         saved = true;
                     }
-                    cache.reading = c.owner.map(|_| c.reading);
+                    if let Some(owner) = c.owner {
+                        if owner != c.previous {
+                            outside_sign_in = Some((c.previous, owner));
+                        }
+                        cache.reading = Some(c.reading);
+                    } else {
+                        cache.reading = None;
+                    }
                 }
                 stored
             };
@@ -3327,6 +3335,9 @@ impl DaemonState {
             self.record_quota_marks(&quota_marks);
             if !saved && !stored_accounts.is_empty() {
                 self.persist().await?;
+            }
+            if let Some((from, to)) = outside_sign_in {
+                self.record_outside_sign_in(&from, &to);
             }
             for (stored, identity, fresh, revision, summary_windows) in stored_accounts {
                 if rotation.is_some() {
