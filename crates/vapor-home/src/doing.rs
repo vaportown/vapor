@@ -103,10 +103,16 @@ fn told(live: &Live, nth: usize) -> Option<Token> {
                 ),
                 PullState::Ready => (" checks passed".into(), " ✓".into()),
                 PullState::Failed => (" checks failed".into(), " ✗".into()),
+                PullState::Conflicting => (" has conflicts".into(), " ✗".into()),
                 PullState::Merged => (" merged".into(), " merged".into()),
                 PullState::ClosedUnmerged => (" closed".into(), " closed".into()),
             };
-            let word = Token::new(Tone::Dim, format!("PR #{number}{long}"));
+            // Nobody checks or merges it until somebody has resolved them.
+            let tone = match state {
+                PullState::Conflicting => Tone::Caution,
+                _ => Tone::Dim,
+            };
+            let word = Token::new(tone, format!("PR #{number}{long}"));
             let word = word.or(3, format!("#{number}{short}"));
             Some(if nth == 0 { word } else { word.or(7, "") })
         }

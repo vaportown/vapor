@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::sample;
+use crate::view::Piece;
 use vapor_proto::home::Now;
 
 fn cx(width: u16) -> Cx {
@@ -28,6 +29,34 @@ fn shown(live: Vec<Live>, width: u16) -> String {
         live,
     }];
     line(&session, &home, &cx(width), width).text()
+}
+
+#[test]
+fn a_pull_request_with_conflicts_stands_out() {
+    let mut home = sample::busy();
+    let session = home.sessions[0].clone();
+    let mut row = |state, width| {
+        let pull = Live::Pull {
+            number: 418,
+            state,
+            passed: 2,
+            checks: 7,
+        };
+        home.live = vec![Now {
+            id: session.id.clone(),
+            live: vec![pull],
+        }];
+        let row = line(&session, &home, &cx(width), width);
+        let amber = row
+            .left
+            .iter()
+            .any(|piece| matches!(piece, Piece::Text { tone, .. } if *tone == Tone::Caution));
+        (row.text(), amber)
+    };
+    let conflicts = PullState::Conflicting;
+    assert_eq!(row(conflicts, 25), ("PR #418 has conflicts".into(), true));
+    assert_eq!(row(conflicts, 9), ("#418 ✗".into(), true));
+    assert_eq!(row(PullState::Failed, 9), ("#418 ✗".into(), false));
 }
 
 #[test]

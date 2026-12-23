@@ -81,6 +81,9 @@ impl Pull {
             LandingPhase::Checking | LandingPhase::Merging if checks.required_ready => {
                 (PullState::Ready, None)
             }
+            LandingPhase::Checking if checks.detail == "has merge conflicts" => {
+                (PullState::Conflicting, None)
+            }
             LandingPhase::Checking | LandingPhase::Merging => (PullState::Checking, None),
             LandingPhase::Merged | LandingPhase::Advisory => {
                 let at = checks.merged_at.unwrap_or(row.updated);

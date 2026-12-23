@@ -525,6 +525,8 @@ pub enum PullState {
     /// Its checks passed, and the merge or a review is still to come.
     Ready,
     Failed,
+    /// It can't merge into its branch as it is.
+    Conflicting,
     Merged,
     ClosedUnmerged,
 }
