@@ -9,16 +9,19 @@
 //! safety floor + mid-tier judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`), and
 //! prints the harness-native decision JSON to stdout.
 //!
-//! Always fails safe:
-//! - Antigravity: emits `{"decision":"ask"}` on any error/escalation (never fails open).
-//! - Claude Code `PermissionRequest`: emits nothing on error/escalation (clean fallback
-//!   to Claude's interactive prompt).
+//! On any error or escalation the client goes on as it does without the hook:
+//! - Claude Code `PermissionRequest`: emits nothing, so Claude's interactive prompt stays.
+//! - Antigravity draws its own menu whatever the hook says, and the session's wrapper reviews
+//!   that menu. When the person set it to run everything without asking (`always-proceed`), it
+//!   draws none, and only `{"decision":"deny"}` stops a command. Vapor says that for what its
+//!   fixed safety rules name, and `ask` changes nothing there.
 
 use std::io::Read;
 
 use serde_json::{Value, json};
 use vapor_core::approval::MAX_REQUEST_CHARS;
 use vapor_proto::{ApproveHookRequest, ProviderKind};
+use vapor_providers::antigravity::never_asks;
 
 use crate::VaporClient;
 
@@ -134,6 +137,7 @@ pub(crate) fn parse_antigravity_payload(payload: &Value) -> Option<ApproveHookRe
         cwd,
         reason,
         user_input,
+        never_asks: false,
     })
 }
 
@@ -181,27 +185,29 @@ pub(crate) fn parse_claude_payload(payload: &Value) -> Option<ApproveHookRequest
         cwd,
         reason,
         user_input: None,
+        never_asks: false,
     })
 }
 
-/// Format the harness-specific stdout JSON for a verdict (`allow` vs `ask`).
+/// Format the harness-specific stdout JSON for a verdict (`allow`, `ask`, or `deny`).
 /// Returns `None` when the harness expects empty stdout to fall back to its interactive prompt.
 pub(crate) fn format_hook_output(
     provider: ProviderKind,
-    allow: bool,
+    decision: &str,
     rationale: Option<&str>,
 ) -> Option<String> {
-    match (provider, allow) {
-        (ProviderKind::Antigravity, true) => Some(json!({ "decision": "allow" }).to_string()),
-        (ProviderKind::Antigravity, false) => {
+    match (provider, decision) {
+        (ProviderKind::Antigravity, "allow") => Some(json!({ "decision": "allow" }).to_string()),
+        (ProviderKind::Antigravity, _) => {
             let mut obj = serde_json::Map::new();
-            obj.insert("decision".into(), Value::String("ask".into()));
+            let decision = if decision == "deny" { "deny" } else { "ask" };
+            obj.insert("decision".into(), Value::String(decision.into()));
             if let Some(reason) = rationale.map(str::trim).filter(|s| !s.is_empty()) {
                 obj.insert("reason".into(), Value::String(reason.to_owned()));
             }
             Some(Value::Object(obj).to_string())
         }
-        (ProviderKind::Claude, true) => Some(
+        (ProviderKind::Claude, "allow") => Some(
             json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PermissionRequest",
@@ -212,7 +218,7 @@ pub(crate) fn format_hook_output(
             })
             .to_string(),
         ),
-        (ProviderKind::Claude, false) | (ProviderKind::Codex, _) => None,
+        (ProviderKind::Claude | ProviderKind::Codex, _) => None,
     }
 }
 
@@ -221,7 +227,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     };
     let emit_fallback = |reason: Option<&str>| {
-        if let Some(line) = format_hook_output(provider, false, reason) {
+        if let Some(line) = format_hook_output(provider, "ask", reason) {
             println!("{line}");
         }
     };
@@ -252,10 +258,20 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         ProviderKind::Claude => parse_claude_payload(&payload),
         ProviderKind::Codex => None,
     };
-    let Some(req) = req else {
+    let Some(mut req) = req else {
         emit_fallback(None);
         return Ok(0);
     };
+    if provider == ProviderKind::Antigravity {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        req.never_asks = home.is_some_and(|home| never_asks(&home.join(".gemini/antigravity-cli")));
+        // A session from before Vapor 0.8.2 has the hook in every mode. The client draws its
+        // menu next, and the wrapper reviews that one.
+        if !req.never_asks {
+            println!("{{}}");
+            return Ok(0);
+        }
+    }
 
     let Ok(client) = VaporClient::local_from_env() else {
         emit_fallback(None);
@@ -279,8 +295,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     };
     match tokio::time::timeout(vapor_providers::approval_hook::HOOK_CLIENT_TIMEOUT, review).await {
         Ok(Ok(Some(resp))) => {
-            let allow = resp.decision == "allow";
-            if let Some(line) = format_hook_output(provider, allow, Some(&resp.rationale)) {
+            if let Some(line) = format_hook_output(provider, &resp.decision, Some(&resp.rationale))
+            {
                 println!("{line}");
             }
         }
@@ -392,24 +408,30 @@ mod tests {
 
     #[test]
     fn formats_allow_and_fail_safe_ask_outputs() {
-        let agy_allow = format_hook_output(ProviderKind::Antigravity, true, None).unwrap();
+        let agy_allow = format_hook_output(ProviderKind::Antigravity, "allow", None).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&agy_allow).unwrap()["decision"],
             "allow"
         );
         let agy_ask =
-            format_hook_output(ProviderKind::Antigravity, false, Some("Needs human review"))
+            format_hook_output(ProviderKind::Antigravity, "ask", Some("Needs human review"))
                 .unwrap();
         let parsed: Value = serde_json::from_str(&agy_ask).unwrap();
         assert_eq!(parsed["decision"], "ask");
         assert_eq!(parsed["reason"], "Needs human review");
+        let no = format_hook_output(ProviderKind::Antigravity, "deny", Some("A fixed rule."));
+        let parsed: Value = serde_json::from_str(&no.unwrap()).unwrap();
+        assert_eq!(parsed["decision"], "deny");
+        assert_eq!(parsed["reason"], "A fixed rule.");
 
-        let claude_allow = format_hook_output(ProviderKind::Claude, true, None).unwrap();
+        let claude_allow = format_hook_output(ProviderKind::Claude, "allow", None).unwrap();
         let parsed: Value = serde_json::from_str(&claude_allow).unwrap();
         assert_eq!(
             parsed["hookSpecificOutput"]["decision"]["behavior"],
             "allow"
         );
-        assert_eq!(format_hook_output(ProviderKind::Claude, false, None), None);
+        for no in ["ask", "deny"] {
+            assert_eq!(format_hook_output(ProviderKind::Claude, no, None), None);
+        }
     }
 }

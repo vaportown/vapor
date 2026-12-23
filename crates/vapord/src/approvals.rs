@@ -610,11 +610,16 @@ fn hook_is_current(
         }) == Some(true)
 }
 
+/// What the agent hears after the reason for a no.
+const TELL_THE_PERSON: &str = "Vapor leaves this to the person. Ask them to run it.";
+
 enum HookDecision {
     /// The review leaves the request to the person, and its words say why.
     Ask(ApproveHookResponse),
     /// No review ran, so the person hears no reason.
     Unreviewed(ApproveHookResponse),
+    /// The client would run the request without asking anybody, and the agent hears why not.
+    Deny(ApproveHookResponse),
     Approve(Box<ApprovalRecord>),
 }
 
@@ -671,9 +676,10 @@ impl HookReview {
 ///    (`fast_allow_for_oversight`);
 /// 5. The daemon's persistent warm mid-tier judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`).
 ///
-/// Always fails closed to `"ask"` if the session is unknown, store/policy reads fail,
+/// Always answers `"ask"` if the session is unknown, store/policy reads fail,
 /// Vapor Approve is off or in review mode, the safety floor blocks, the person has answered,
-/// or no judge can decide.
+/// or no judge can decide. A client that never asks runs the request also after that, so the
+/// safety floor answers `"deny"` there.
 /// Only final `"allow"` decisions emit `ApprovalState::Approved`; `"ask"` defers to the
 /// client's interactive prompt where the wrapper's PTY observer owns the `Escalated` ->
 /// `Answered`/`Withdrawn` lifecycle.
@@ -719,14 +725,16 @@ pub(crate) async fn evaluate_hook(
     // The client asks the person now. Their screen says why.
     let why = match &decision {
         HookDecision::Ask(reply) => Some(reply.rationale.as_str()),
-        HookDecision::Unreviewed(_) | HookDecision::Approve(_) => None,
+        HookDecision::Unreviewed(_) | HookDecision::Deny(_) | HookDecision::Approve(_) => None,
     };
     let held = &state.notifications().menus.held;
     if held.leave(&task_id, &summary, why) {
         crate::home::touch(&state);
     }
     Ok(Json(match decision {
-        HookDecision::Ask(reply) | HookDecision::Unreviewed(reply) => reply,
+        HookDecision::Ask(reply) | HookDecision::Unreviewed(reply) | HookDecision::Deny(reply) => {
+            reply
+        }
         HookDecision::Approve(record) => {
             let reply = ApproveHookResponse {
                 decision: "allow".into(),
@@ -857,13 +865,19 @@ async fn review_hook(
 
     // 1. Hard safety floor against both the authorized session workspace (`task_cwd`,
     //    with external `Cwd` folded into `effective_request`) and `effective_cwd` itself.
-    if let Some(reason) = hard_floor_with(kind, &effective_request, &task_facts) {
-        return ask_response(reason, None);
-    }
-    if effective_cwd != task_cwd
-        && let Some(reason) = hard_floor_with(kind, summary, &effective_facts)
-    {
-        return ask_response(reason, None);
+    let floor = hard_floor_with(kind, &effective_request, &task_facts).or_else(|| {
+        (effective_cwd != task_cwd)
+            .then(|| hard_floor_with(kind, summary, &effective_facts))
+            .flatten()
+    });
+    match floor {
+        Some(reason) if req.never_asks => {
+            let mut no = ask(format!("{reason} {TELL_THE_PERSON}"), None);
+            no.decision = "deny".into();
+            return HookDecision::Deny(no);
+        }
+        Some(reason) => return ask_response(reason, None),
+        None => {}
     }
 
     let approve = |judge: Option<vapor_proto::ApprovalJudge>, rationale: String| {
@@ -1413,6 +1427,7 @@ mod tests {
                 cwd: Some("/w".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             };
             let person = Extension(crate::tokens::Writer::Person);
             let reply = evaluate_hook(
@@ -1487,6 +1502,7 @@ mod tests {
                             cwd: Some("/work/app".into()),
                             reason: None,
                             user_input: None,
+                            never_asks: false,
                         })
                         .unwrap(),
                     ))
@@ -1529,6 +1545,7 @@ mod tests {
                 cwd: Some("/work/app".into()),
                 reason: None,
                 user_input: Some("Run the tests".into()),
+                never_asks: false,
             },
         )
         .await;
@@ -1545,10 +1562,40 @@ mod tests {
                 cwd: Some("/work/app".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
         assert_eq!(blocked.decision, "ask", "{blocked:?}");
+
+        // A client that never asks runs it also after `ask`. What a fixed rule names gets a no
+        // there, and everything else the same answer as elsewhere.
+        let never_asks = |summary: &str, cwd: &str| {
+            post_hook(
+                "wrapper-hook-1",
+                ApproveHookRequest {
+                    provider: ProviderKind::Antigravity,
+                    tool_name: "run_command".into(),
+                    kind: "command".into(),
+                    summary: summary.into(),
+                    cwd: Some(cwd.into()),
+                    reason: None,
+                    user_input: None,
+                    never_asks: true,
+                },
+            )
+        };
+        for (summary, cwd, expected) in [
+            ("rm -rf ~", "/work/app", "deny"),
+            ("rm -rf important_files", "/Users/dev/Documents", "deny"),
+            ("cargo test --workspace", "/work/app", "allow"),
+            ("cargo test --workspace", "/other/repo", "ask"),
+        ] {
+            let reply = never_asks(summary, cwd).await;
+            assert_eq!(reply.decision, expected, "{summary} in {cwd}: {reply:?}");
+            let told = reply.rationale.ends_with(TELL_THE_PERSON);
+            assert_eq!(told, expected == "deny", "{reply:?}");
+        }
 
         // 3. External `Cwd` pointing outside workspace disables fast-allow, blocks relative
         //    deletes via the OUTSIDE hard floor (never consulting a judge), rejects control
@@ -1563,6 +1610,7 @@ mod tests {
                 cwd: Some("/other/repo".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
@@ -1578,6 +1626,7 @@ mod tests {
                 cwd: Some("/Users/dev/Documents".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
@@ -1597,6 +1646,7 @@ mod tests {
                 cwd: Some("~/Documents".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
@@ -1612,6 +1662,7 @@ mod tests {
                 cwd: Some("/work/app\n/etc".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
@@ -1628,6 +1679,7 @@ mod tests {
                 cwd: Some("~".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
@@ -1648,6 +1700,7 @@ mod tests {
                 cwd: Some("/work/app".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
@@ -1663,6 +1716,7 @@ mod tests {
                 cwd: Some("/work/app".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
@@ -1679,6 +1733,7 @@ mod tests {
                 cwd: Some("/work/app".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
@@ -1722,11 +1777,14 @@ mod tests {
                 cwd: Some("/work/app".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
         assert_eq!(disabled.decision, "ask", "{disabled:?}");
         assert!(disabled.rationale.contains("turned off"), "{disabled:?}");
+        // Then Vapor stands in nobody's way.
+        assert_eq!(never_asks("rm -rf ~", "/work/app").await.decision, "ask");
 
         // Re-enable session approval, then disable via machine approvals.json -> fails safe to `ask`.
         let (rev2, _) = db.session_approval(&subject).unwrap();
@@ -1766,14 +1824,16 @@ mod tests {
                 cwd: Some("/work/app".into()),
                 reason: None,
                 user_input: None,
+                never_asks: false,
             },
         )
         .await;
         assert_eq!(review_mode.decision, "ask", "{review_mode:?}");
 
-        // 7. Only the final Approved decision was recorded (no orphaned non-final Escalated records).
+        // 7. Only the two final Approved decisions were recorded (no orphaned non-final Escalated
+        //    records, and none for a no).
         let history = state.session_approvals(&task.id).unwrap();
-        assert_eq!(history.len(), 1, "{history:?}");
-        assert_eq!(history[0].state, ApprovalState::Approved);
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert!(history.iter().all(|r| r.state == ApprovalState::Approved));
     }
 }
