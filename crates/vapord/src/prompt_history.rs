@@ -780,7 +780,7 @@ mod tests {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
             "id": "task-pager", "project": "books", "cwd": "/src/books", "prompt": "",
-            "rex_session": "",
+            "rex_session": "", "headline": "",
             "title": "Tune the pager", "provider": "claude", "state": "exited",
             "host_id": state.host_id(), "created_at_secs": 1, "updated_at_secs": 2,
             "facets": {"vapor.native_session": {"provider": "claude", "id": "c1"}},
