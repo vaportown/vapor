@@ -20,6 +20,11 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 
 const MAX_RECENT_TURNS: usize = 20;
 
+/// Without a prompt, Codex asks about a newer release before it opens. A move would never get
+/// past that, so Vapor turns the question off and keeps Codex up to date itself. Of two values
+/// Codex takes the later one, so these words go first, and the person's own win.
+pub const NO_UPDATE_QUESTION: [&str; 2] = ["-c", "check_for_update_on_startup=false"];
+
 /// Provider adapter for OpenAI's Codex CLI.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CodexAdapter;
@@ -1141,6 +1146,16 @@ pub fn build_session_handoff(
         .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))
 }
 
+/// Whether the person's own settings for this login say if Codex asks about updates.
+fn chooses_update_question(login_folder: &str) -> bool {
+    let settings = fs::read_to_string(Path::new(login_folder).join("config.toml"));
+    settings.unwrap_or_default().lines().any(|line| {
+        let line = line.trim_start();
+        let value = line.strip_prefix("check_for_update_on_startup");
+        value.is_some_and(|value| value.trim_start().starts_with('='))
+    })
+}
+
 impl ProviderAdapter for CodexAdapter {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Codex
@@ -1165,7 +1180,11 @@ impl ProviderAdapter for CodexAdapter {
             ));
         }
 
+        let own = account.config_dir.as_deref().filter(|dir| !dir.is_empty());
         let mut argv = Vec::new();
+        if !own.is_some_and(chooses_update_question) {
+            argv.extend(NO_UPDATE_QUESTION.map(String::from));
+        }
         if let Some(model_id) = model.map(str::trim).filter(|m| !m.is_empty()) {
             argv.push("--model".to_string());
             argv.push(model_id.to_string());
@@ -1175,7 +1194,7 @@ impl ProviderAdapter for CodexAdapter {
             return Err(crate::onboarding::RETIRED_CODEX_NOTICE.into());
         }
         let mut env = Vec::new();
-        if let Some(config_dir) = account.config_dir.as_deref().filter(|d| !d.is_empty()) {
+        if let Some(config_dir) = own {
             env.push(("CODEX_HOME".to_string(), config_dir.to_string()));
         }
 
@@ -1274,7 +1293,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(spec.program, "codex");
-        assert_eq!(spec.argv, vec!["--model", "gpt-5.4", "--full-auto"]);
+        assert_eq!(spec.argv[..2], NO_UPDATE_QUESTION);
+        assert_eq!(spec.argv[2..], ["--model", "gpt-5.4", "--full-auto"]);
         assert_eq!(
             spec.env,
             vec![("CODEX_HOME".to_string(), "/tmp/codex-home-1".to_string())]
@@ -1291,6 +1311,28 @@ mod tests {
             .build_spawn_spec(&retired, "/work", None, &[])
             .unwrap_err();
         assert!(refusal.contains("after its sessions finish"));
+    }
+
+    /// The question would hold up a move, which waits for an empty prompt.
+    #[test]
+    fn codex_asks_about_updates_only_where_the_person_wants_it() {
+        let home = tempfile::tempdir().unwrap();
+        let login = account_for(ProviderKind::Codex, "codex:one", Some(home.path()));
+        let options = |settings: &str| {
+            fs::write(home.path().join("config.toml"), settings).unwrap();
+            let spec = CodexAdapter::new().build_spawn_spec(&login, "/work", None, &[]);
+            spec.unwrap().argv
+        };
+        for other in ["", "model = \"m\"\n# check_for_update_on_startup = true\n"] {
+            assert_eq!(options(other), NO_UPDATE_QUESTION, "{other}");
+        }
+        for theirs in [
+            "check_for_update_on_startup = true",
+            "check_for_update_on_startup=false",
+        ] {
+            let settings = format!("model = \"m\"\n{theirs}\n");
+            assert!(options(&settings).is_empty(), "{theirs}");
+        }
     }
 
     #[test]

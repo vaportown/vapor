@@ -2723,7 +2723,7 @@ async fn plain_stream(
     }
 }
 
-fn unverified_service() -> String {
+pub(crate) fn unverified_service() -> String {
     "could not verify the local endpoint belongs to the managed vapord process".into()
 }
 

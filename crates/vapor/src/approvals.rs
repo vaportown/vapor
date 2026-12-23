@@ -1309,9 +1309,7 @@ impl Approver {
         if pending.request != *request {
             // Only pointer motion preserves the reviewed choices and readings.
             // Keep the last complete identity across a clipped frame.
-            if pending.request.same_request(request)
-                && pending.request.readings == request.readings
-                && pending.request.approve_once == request.approve_once
+            if pending.request.same_request(request) && pending.request.readings == request.readings
             {
                 pending.request = request.clone();
                 pending.reading_since = now;
@@ -1546,6 +1544,11 @@ impl Approver {
                     .unwrap_or("The request is longer than a judge reads.");
                 record.rationale = Some(format!("Vapor could not read the request: {why}"));
                 Some(ReviewCause::Unreadable)
+            }
+            _ if request.once_choice().is_none() => {
+                record.rationale =
+                    Some("This permission lasts beyond one request. Decide in the session.".into());
+                Some(ReviewCause::FixedRule)
             }
             // Match the terminal input path. An interaction can stop a
             // review, but cannot change why a request already needs a person.
@@ -2360,6 +2363,7 @@ mod tests {
                 environment: Some("local".into()),
                 input_question: None,
                 open_thread: true,
+                turn_grant: false,
             });
             let seen = rig.checked_at(0, Some(&menu), None);
             let id = &seen.records[0].approval_id;
@@ -2397,6 +2401,31 @@ mod tests {
             provider: ProviderKind::Claude,
             model: "opus".into(),
             account_id: AccountId("claude:home".into()),
+        }
+    }
+
+    // [approvals.judge] [queue.unsure]
+    #[test]
+    fn codex_turn_permissions_stay_in_the_pane() {
+        let mut screen = vapor_vt::VtScreen::new(40, 120, 0);
+        screen.feed(include_bytes!(
+            "../../vapor-vt/tests/fixtures/codex-permissions-approval-120x40.raw"
+        ));
+        let menu = vapor_vt::read_approval_request(VtProvider::Codex, &screen).unwrap();
+        assert!(menu.shown.is_some(), "the whole rule is visible");
+        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
+            let mut rig = Rig::new(mode);
+            let step = rig.at(0, Some(&menu), None);
+            assert!(step.judge.is_none());
+            assert!(step.keys.is_none());
+            assert!(rig.approver.waiting_on_person().is_some());
+            let frame = ApprovalFrame::Visible(&menu, Duration::from_secs(1));
+            assert!(
+                rig.approver
+                    .person_key(rig.start, frame, true, &rig.modes)
+                    .is_none()
+            );
+            assert!(rig.approver.offered_menu().is_none());
         }
     }
 
@@ -5282,6 +5311,20 @@ mod tests {
             Some(ReviewCause::ClientIgnored)
         );
         assert!(rig.approver.waiting_on_person().is_some());
+    }
+
+    #[test]
+    fn a_local_program_keeps_its_path_for_the_judge() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        let menu = request("./tools/ls", 0);
+        let (id, prompt) = rig.at(0, Some(&menu), None).judge.unwrap();
+        assert!(prompt.contains("./tools/ls"));
+        assert!(rig.at(20, Some(&menu), None).keys.is_none());
+        // The person took over while the judge was deciding.
+        assert!(rig.at(30, Some(&menu), Some(1)).keys.is_none());
+        approve(&mut rig, &id);
+        assert!(rig.at(50, Some(&menu), None).keys.is_none());
     }
 
     #[test]

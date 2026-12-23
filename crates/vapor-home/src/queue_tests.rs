@@ -118,7 +118,7 @@ fn drawn(lines: Vec<Line>) -> String {
                 ..
             } => format!("[{}]", text.trim()),
             Piece::Text { text, .. } => text.clone(),
-            Piece::Bar { .. } | Piece::Mark(_) => String::new(),
+            Piece::Bar { .. } | Piece::Curve(_) | Piece::Mark(_) => String::new(),
         });
         words.collect()
     };
@@ -614,6 +614,19 @@ fn script() -> Home {
     home
 }
 
+#[test]
+fn what_led_to_a_request_leaves_room_for_older_moments() {
+    let mut home = script();
+    let name = key(&home.needs[0]);
+    let rows = |home: &Home| {
+        let cx = Cx { rows: 40, ..cx(60) };
+        entered(home).preview(&name, home, &cx).len()
+    };
+    assert!(rows(&home) < 40);
+    home.recent[0].more = true;
+    assert_eq!(rows(&home), 40);
+}
+
 // [queue.show-all]
 #[test]
 fn a_long_request_stands_beside_its_answers() {
@@ -1049,7 +1062,7 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     let spots = rows.flat_map(|row| &row.spots);
     let words = spots.filter_map(|spot| match &spot.what {
         What::Words(text, _) => Some(text.as_str().split_whitespace()),
-        What::Bar { .. } | What::Mark(_) => None,
+        What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
     });
     words.flatten().map(str::to_owned).collect()
 }

@@ -279,9 +279,8 @@ pub fn add_environment(xml: &str, vars: &[(String, String)]) -> Option<String> {
     Some(format!("{}{lines}{}", &xml[..at], &xml[at..]))
 }
 
-/// The program that this service file starts, when it is gone. A package that somebody removes
-/// leaves such a file behind, and then the system starts nothing and says nothing.
-pub(crate) fn missing_program(service_file: &Path) -> Option<PathBuf> {
+/// The program that this service file starts.
+fn service_program(service_file: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(service_file).ok()?;
     let program = match text.split_once("<key>ProgramArguments</key>") {
         Some((_, after)) => {
@@ -302,8 +301,13 @@ pub(crate) fn missing_program(service_file: &Path) -> Option<PathBuf> {
         None => crate::systemd::program(&text)?,
     };
     let program = PathBuf::from(program);
-    let gone = program.is_absolute() && matches!(program.try_exists(), Ok(false));
-    gone.then_some(program)
+    program.is_absolute().then_some(program)
+}
+
+/// That program, when it is gone. A package that somebody removes leaves such a file behind, and
+/// then the system starts nothing and says nothing.
+pub(crate) fn missing_program(service_file: &Path) -> Option<PathBuf> {
+    service_program(service_file).filter(|program| matches!(program.try_exists(), Ok(false)))
 }
 
 /// Refuses when the program of the installed service is gone. A start would then start nothing,
@@ -588,6 +592,11 @@ pub async fn restart_daemon(force: bool) -> Result<(), String> {
     if action == restart::ServiceAction::Start {
         return start_daemon();
     }
+    restart_service(action, true)
+}
+
+/// Restarts the service, as long as it is the process that `action` names.
+fn restart_service(action: restart::ServiceAction, announce: bool) -> Result<(), String> {
     if crate::systemd::applies() {
         if let restart::ServiceAction::Restart(pid) = action
             && vapor_os::service::managed_service()?
@@ -597,11 +606,15 @@ pub async fn restart_daemon(force: bool) -> Result<(), String> {
                 "could not verify the same local service immediately before restart".into(),
             );
         }
-        return crate::systemd::restart();
+        crate::systemd::restart()?;
+        if announce {
+            println!("Restarted `{}`.", crate::systemd::UNIT);
+        }
+        return Ok(());
     }
     #[cfg(target_os = "macos")]
     {
-        start_launch_agent(action, true)
+        start_launch_agent(action, announce)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -742,6 +755,7 @@ pub(crate) fn stable_exe_path(exe: &Path) -> PathBuf {
 }
 
 mod restart;
+pub(crate) use restart::replace;
 
 /// Checks `GET /v1/health` and `launchctl print gui/<uid>/town.vapor.vapord`.
 pub async fn status_daemon() -> Result<i32, String> {

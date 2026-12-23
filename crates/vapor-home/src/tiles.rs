@@ -49,14 +49,17 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
         SessionState::Closed if height < 2 => Tone::Dim,
         _ => Tone::Title,
     };
-    let name = vec![Piece::new(tone, &*session.title)];
-    let about = subtitle(
-        session,
-        home,
-        cx,
-        height.saturating_sub(1).min(2),
-        Tone::Dim,
-    );
+    let room = height.saturating_sub(1).min(2);
+    let mut name = session.title.clone();
+    let mut about = subtitle(session, home, cx, room, Tone::Dim);
+    // A new session has no summary yet, so a long title can go on there.
+    if about.is_empty() && room > 0 {
+        let width = under(cx).saturating_sub(AGE);
+        let mut rows = start(&name, width, room + 1).into_iter();
+        name = rows.next().unwrap_or_default();
+        about = rows.map(|row| vec![Piece::new(tone, row)]).collect();
+    }
+    let name = vec![Piece::new(tone, name)];
     if height < LOWEST {
         return low(session, name, about, cx);
     }
@@ -169,7 +172,8 @@ pub(crate) fn found(
         all.saturating_sub(rows.len() + 1)
     };
     let left = add(about);
-    add(record(past(session, recent), cx.width, left));
+    let more = recent.is_some_and(|recent| recent.more);
+    add(record(past(session, recent), cx.width, left, more));
     rows.truncate(all);
     for row in &mut rows {
         row.key.clone_from(&session.id);
@@ -178,9 +182,9 @@ pub(crate) fn found(
 }
 
 /// What a session did, on its ground, in at most `most` rows of a preview. The newest moments
-/// are there in full, and the ones before them have a row each. While older ones are missing,
-/// the newest stand at the end of their place, so that nothing moves when those come in.
-pub fn record(moments: &[Moment], width: u16, most: usize) -> Vec<Line> {
+/// are there in full, and the ones before them have a row each. When some have no room, or
+/// `more` are on their way, the newest stand at the end, so that older ones move nothing.
+pub fn record(moments: &[Moment], width: u16, most: usize, more: bool) -> Vec<Line> {
     let width = usize::from(width).saturating_sub(4);
     let mut free = most.saturating_sub(2);
     let mut parts: Vec<Vec<Line>> = Vec::new();
@@ -215,7 +219,7 @@ pub fn record(moments: &[Moment], width: u16, most: usize) -> Vec<Line> {
         parts.push(part);
     }
     let mut rows: Vec<_> = parts.into_iter().rev().flatten().collect();
-    let edge = if before.len() < first {
+    let edge = if more || before.len() < first {
         most.saturating_sub(rows.len() + 1)
     } else {
         1

@@ -7,6 +7,7 @@
 //! A picture lies under the text and never says something that the text doesn't. It is drawn
 //! at the terminal's own cell size, sent once, and after that only moved.
 
+use crate::curve::Slice;
 use crate::motion;
 use crate::theme::Rgb;
 use base64::Engine as _;
@@ -15,7 +16,7 @@ use std::fmt::Write;
 use vapor_proto::home::Client;
 
 /// What a picture shows. Equal ones have the same pixels, so one of them serves every row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Picture {
     /// The round end of a pill.
     Cap {
@@ -33,6 +34,11 @@ pub enum Picture {
     Mark {
         client: Client,
         color: Rgb,
+    },
+    /// One row of a curve.
+    Curve {
+        slice: Slice,
+        ink: Rgb,
     },
     /// Breathes behind the dot of something that works.
     Glow {
@@ -52,23 +58,25 @@ pub const CELL: (u16, u16) = (20, 40);
 
 impl Picture {
     /// Cells from left to right. Every picture is one row high.
-    pub const fn cells(self) -> u16 {
+    pub const fn cells(&self) -> u16 {
         match self {
             Self::Cap { .. } => 1,
-            Self::Bar { cells, .. } => cells,
+            Self::Bar { cells, .. } => *cells,
+            Self::Curve { slice, .. } => slice.cells,
             Self::Mark { .. } => crate::view::MARK as u16,
             Self::Glow { .. } => 3,
         }
     }
 
     /// The pixels, for a cell of this size.
-    pub fn draw(self, cell: (u16, u16)) -> Image {
+    pub fn draw(&self, cell: (u16, u16)) -> Image {
         let size = (
             u32::from(cell.0) * u32::from(self.cells()),
             u32::from(cell.1),
         );
         let (width, height) = (size.0 as f32, size.1 as f32);
-        match self {
+        match *self {
+            Self::Curve { ref slice, ink } => slice.draw(cell, ink),
             Self::Cap { right, color } => {
                 // Half a circle, or half an oval where a cell is narrower than that.
                 let round = height / 2.0;
@@ -140,9 +148,9 @@ impl Picture {
     }
 
     /// Writes the commands that give the terminal this picture under a number.
-    fn send(self, id: u32, cell: (u16, u16), out: &mut String) {
+    fn send(&self, id: u32, cell: (u16, u16), out: &mut String) {
         if let Self::Glow { color } = self {
-            motion::play(out, id, motion::Times::Forever, &motion::glow(color, cell));
+            motion::play(out, id, motion::Times::Forever, &motion::glow(*color, cell));
         } else {
             transmit(out, "a=t", &format!("i={id}"), &self.draw(cell));
         }
@@ -180,7 +188,12 @@ fn pill(at: (f32, f32), long: f32, middle: f32, round: f32) -> f32 {
 pub struct Image {
     pub size: (u32, u32),
     bytes: Vec<u8>,
+    /// Every pixel has this color. Then it has one byte: how solid it is, up to [`SOLID`].
+    ink: Option<Rgb>,
 }
+
+/// The highest value of a pixel in a picture with one color.
+pub const SOLID: u8 = 63;
 
 impl Image {
     pub fn empty(size: (u32, u32)) -> Self {
@@ -189,6 +202,18 @@ impl Image {
         Self {
             size,
             bytes: vec![0; size.0 as usize * size.1 as usize * 4],
+            ink: None,
+        }
+    }
+
+    /// A picture in one color. It is a quarter of the size, and packs in a fraction of the
+    /// time. A preview has a dozen of them, and the next key may bring other ones.
+    pub fn of_one_ink(size: (u32, u32), ink: Rgb, bytes: Vec<u8>) -> Self {
+        debug_assert_eq!(bytes.len(), size.0 as usize * size.1 as usize);
+        Self {
+            size,
+            bytes,
+            ink: Some(ink),
         }
     }
 
@@ -227,8 +252,11 @@ impl Image {
         if x >= self.size.0 || y >= self.size.1 {
             return 0.0;
         }
-        let at = (y as usize * self.size.0 as usize + x as usize) * 4;
-        f32::from(self.bytes[at + 3]) / 255.0
+        let at = y as usize * self.size.0 as usize + x as usize;
+        match self.ink {
+            Some(_) => f32::from(self.bytes[at]) / f32::from(SOLID),
+            None => f32::from(self.bytes[at * 4 + 3]) / 255.0,
+        }
     }
 
     /// How solid the image is around a point, on average over a square with this side.
@@ -251,16 +279,27 @@ impl Image {
         (kind == (png::ColorType::Rgba, png::BitDepth::Eight)).then_some(Self {
             size: (info.width, info.height),
             bytes,
+            ink: None,
         })
     }
 
     pub fn png(&self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut encoder = png::Encoder::new(&mut out, self.size.0, self.size.1);
-        encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        // The phone may be on a slow connection, and these are small.
-        encoder.set_compression(png::Compression::Best);
+        if let Some(Rgb(ink)) = self.ink {
+            let clear = |n: u8| (u16::from(n) * 255 / u16::from(SOLID)) as u8;
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_palette(ink.repeat(usize::from(SOLID) + 1));
+            encoder.set_trns((0..=SOLID).map(clear).collect::<Vec<_>>());
+            // Most rows are the same as the one above.
+            encoder.set_filter(png::FilterType::Up);
+            encoder.set_compression(png::Compression::Fast);
+        } else {
+            encoder.set_color(png::ColorType::Rgba);
+            // The phone may be on a slow connection, and these are small.
+            encoder.set_compression(png::Compression::Best);
+        }
         let written = encoder
             .write_header()
             .and_then(|mut w| w.write_image_data(&self.bytes));
@@ -287,7 +326,7 @@ pub(crate) fn transmit(out: &mut String, action: &str, more: &str, image: &Image
 }
 
 /// A picture, and the cell of its top left corner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shown {
     pub x: u16,
     pub y: u16,
@@ -295,7 +334,7 @@ pub struct Shown {
 }
 
 /// More pictures than one screen needs. Beyond this, those that aren't on it are dropped.
-const MANY: usize = 64;
+const MANY: usize = 128;
 
 /// The pictures that the terminal has, and where it shows them.
 #[derive(Debug, Default)]
@@ -330,8 +369,8 @@ impl Album {
             .into_iter()
             .partition(|(_, _, shown)| wanted.contains(shown));
         self.shown = keep;
-        for &want in wanted {
-            if self.shown.iter().any(|(_, _, shown)| *shown == want) {
+        for want in wanted {
+            if self.shown.iter().any(|(_, _, shown)| shown == want) {
                 continue;
             }
             let known = self.sent.iter().find(|(p, _)| *p == want.picture);
@@ -340,7 +379,7 @@ impl Album {
                 None => {
                     let id = self.number();
                     want.picture.send(id, cell, out);
-                    self.sent.push((want.picture, id));
+                    self.sent.push((want.picture.clone(), id));
                     id
                 }
             };
@@ -351,7 +390,7 @@ impl Album {
                 None => self.number(),
             };
             place(out, (id, copy), (want.x, want.y), (want.picture.cells(), 1));
-            self.shown.push((id, copy, want));
+            self.shown.push((id, copy, want.clone()));
         }
         for (id, copy, _) in free {
             let _ = write!(out, "\x1b_Ga=d,d=i,i={id},p={copy},q=2\x1b\\");

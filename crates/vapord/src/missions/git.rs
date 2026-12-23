@@ -48,7 +48,8 @@ pub(super) fn repository(folder: &Path) -> Option<PathBuf> {
     shared.canonicalize().ok()
 }
 
-/// Git explicitly identifies an unborn branch. A failed command tells us nothing.
+/// Whether there is a commit that a worktree can start from. Nothing when Git fails, because
+/// then nobody knows. A warning is no failure.
 pub(super) fn has_commit(folder: &Path) -> Option<bool> {
     let args = [
         "status",
@@ -58,15 +59,13 @@ pub(super) fn has_commit(folder: &Path) -> Option<bool> {
         "--untracked-files=no",
         "--ignore-submodules=all",
     ];
-    let out = git_output(folder, &args, QUICK).ok()?;
-    if !out.stderr.is_empty() {
-        return None;
+    let status = quick(folder, &args).ok()?;
+    let says = |what: &str| status.lines().find_map(|line| line.strip_prefix(what));
+    match (says("# branch.oid ")?, says("# branch.head ")?) {
+        // Git can't read the branch. It ends well all the same, and warns of nothing.
+        ("(initial)", "(unknown)") => None,
+        (commit, _) => Some(commit != "(initial)"),
     }
-    let status = std::str::from_utf8(&out.stdout).ok()?;
-    let oid = status
-        .lines()
-        .find_map(|line| line.strip_prefix("# branch.oid "))?;
-    Some(oid != "(initial)")
 }
 
 /// A worker's own copy of the mission's folder.
@@ -158,29 +157,70 @@ pub(super) fn kept(state: &Path) -> Vec<Kept> {
     kept.collect()
 }
 
-/// A worker can switch branches or detach HEAD. Only clean up its own branch while
-/// the worktree is still on the commit we checked.
-pub(super) fn tidy(folder: &Path, kept: &Kept, merged: Option<&str>) {
-    let at = &kept.at;
-    let name = format!("refs/heads/{}", branch(&kept.mission, &kept.worker));
-    let Ok(tip) = quick(folder, &["rev-parse", "--verify", &name]) else {
-        return;
+/// Only a session without a landing can use a local merge as proof.
+pub(super) enum Merge {
+    Local,
+    GitHub(String),
+}
+
+/// A detached checkout or another worker's branch may disappear too.
+/// Check real ancestry, ignoring any local replacements of commit objects.
+fn merged_locally(folder: &Path, tip: &str) -> bool {
+    let Some(reference) = listing(folder, &["symbolic-ref", "HEAD"]) else {
+        return false;
     };
-    if merged != Some(tip.as_str()) && !nothing_new(at, folder, &tip) {
-        return;
-    }
-    if quick(at, &["symbolic-ref", "HEAD"]).as_ref() != Ok(&name)
-        || quick(at, &["rev-parse", "--verify", "HEAD"]).as_ref() != Ok(&tip)
-        || !clean(folder, at)
+    let base = reference.trim_end();
+    base.starts_with("refs/heads/")
+        && !base.starts_with("refs/heads/vapor/")
+        && listing(
+            folder,
+            &[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                tip,
+                base,
+            ],
+        )
+        .is_some()
+}
+
+/// Identical files on another branch can hide unmerged history.
+pub(super) fn tidy(folder: &Path, kept: &Kept, source: &Merge) -> bool {
+    let at = &kept.at;
+    let Some(place) = at.to_str() else {
+        return false;
+    };
+    let name = format!("refs/heads/{}", branch(&kept.mission, &kept.worker));
+    let branch_ref = ["show-ref", "--verify", "--hash", &name];
+    let Some(branch_tip) = listing(folder, &branch_ref) else {
+        return false;
+    };
+    let tip = branch_tip.trim_end();
+    let matches =
+        |dir, args: &[&str], want: &str| listing(dir, args).is_some_and(|s| s.trim_end() == want);
+    let on_tip = || {
+        matches(at, &["symbolic-ref", "--no-recurse", "HEAD"], &name)
+            && matches(at, &["rev-parse", "--verify", "HEAD^{commit}"], tip)
+            && match source {
+                Merge::Local => merged_locally(folder, tip),
+                Merge::GitHub(head) => head == tip,
+            }
+    };
+    // Cleaning caches may take minutes. Check again before removing the worktree.
+    if !on_tip()
+        || !unlocked(folder, at)
+        || !clean(at)
+        || !matches(folder, &branch_ref, tip)
+        || !on_tip()
+        || git(folder, &["worktree", "remove", place], CHECKOUT).is_err()
     {
-        return;
+        return false;
     }
-    let Some(place) = at.to_str() else { return };
-    if git(folder, &["worktree", "remove", place], CHECKOUT).is_ok() {
-        let _ = quick(folder, &["update-ref", "--no-deref", "-d", &name, &tip]);
-        // The mission's folder goes with its last worktree.
-        let _ = at.parent().map(std::fs::remove_dir);
-    }
+    let _ = quick(folder, &["update-ref", "--no-deref", "-d", &name, tip]);
+    // The mission's folder goes with its last worktree.
+    let _ = at.parent().map(std::fs::remove_dir);
+    true
 }
 
 /// A warning can mean Git couldn't read part of the tree.
@@ -194,7 +234,7 @@ fn listing(at: &Path, args: &[&str]) -> Option<String> {
 
 /// Git removes ignored files with a worktree, even a worker's only report.
 /// Clear just the caches so that keeping a report doesn't keep the build too.
-fn clean(folder: &Path, at: &Path) -> bool {
+fn clean(at: &Path) -> bool {
     let args = [
         "status",
         "--porcelain",
@@ -228,10 +268,6 @@ fn clean(folder: &Path, at: &Path) -> bool {
     }
     if caches.is_empty() && finder.is_empty() {
         return before.is_empty();
-    }
-    // Unlike worktree remove, clean doesn't check the registration or lock.
-    if !unlocked(folder, at) {
-        return false;
     }
     // Keep Git's protection for tracked files and nested repositories. Never
     // give clean a pattern or an empty list, which would clean the whole tree.
@@ -289,21 +325,6 @@ fn in_cache(at: &Path, path: &Path) -> bool {
     })
 }
 
-/// Whether merging what a worktree has would change nothing, in the mission's folder or in
-/// the branch that the repository's remote names first. A squashed merge counts too.
-fn nothing_new(at: &Path, folder: &Path, tip: &str) -> bool {
-    let has = quick(folder, &["rev-parse", "HEAD"]);
-    let remote = quick(
-        at,
-        &["rev-parse", "-q", "--verify", "refs/remotes/origin/HEAD"],
-    );
-    has.into_iter().chain(remote).any(|base| {
-        let merged = quick(at, &["merge-tree", "--write-tree", &base, tip]);
-        let before = quick(at, &["rev-parse", &format!("{base}^{{tree}}")]);
-        merged.is_ok() && merged == before
-    })
-}
-
 /// What a folder holds, for a manager that can't look.
 fn holds(folder: &Path) -> String {
     const MOST: usize = 100;
@@ -330,7 +351,7 @@ fn holds(folder: &Path) -> String {
 /// by its name.
 pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> String {
     let holds = holds(folder);
-    if repository(folder).is_none() {
+    if matches!(dot_git(folder), Ok(None)) {
         return format!("The folder isn't under git. {holds}");
     }
     let mut text = format!("The mission's folder is under git. {holds}\n\n");
@@ -471,20 +492,68 @@ mod tests {
     }
 
     #[test]
+    fn local_cleanup_requires_the_workers_commit_on_the_mission_branch() {
+        let (_dir, app, state) = bench();
+        let worker = copy(&state, &app, "m-1", "w1").unwrap();
+        let its = &kept(&state)[0];
+        let base = run(&app, &["rev-parse", "HEAD"]);
+        std::fs::write(worker.folder.join("report"), "only copy").unwrap();
+        commit(&worker.folder, "Write report");
+        let tip = run(&worker.folder, &["rev-parse", "HEAD"]);
+
+        // Looking at the worker's commit without merging it doesn't count.
+        run(&app, &["checkout", "-q", "--detach", &tip]);
+        assert!(!tidy(&app, its, &Merge::Local));
+        run(&app, &["checkout", "-q", "-b", "vapor/m-1/w2"]);
+        assert!(!tidy(&app, its, &Merge::Local));
+        run(&app, &["checkout", "-q", "main"]);
+        assert!(!tidy(&app, its, &Merge::Local));
+        assert_eq!(run(&app, &["rev-parse", &worker.branch]), tip);
+
+        run(&app, &["merge", "--ff-only", &worker.branch]);
+        std::fs::write(app.join("next"), "later").unwrap();
+        commit(&app, "Keep working");
+        // A watch for a different commit still blocks cleanup.
+        assert!(!tidy(&app, its, &Merge::GitHub(base)));
+        assert!(worker.folder.exists());
+        assert!(tidy(&app, its, &Merge::Local));
+        assert!(!worker.folder.exists());
+        assert_eq!(run(&app, &["branch", "--list", &worker.branch]), "");
+        assert_eq!(run(&app, &["rev-parse", "vapor/m-1/w2"]), tip);
+        assert_eq!(
+            std::fs::read_to_string(app.join("report")).unwrap(),
+            "only copy"
+        );
+    }
+
+    #[test]
     fn a_copy_stays_until_its_work_is_merged() {
         let (_dir, app, state) = bench();
+        std::fs::write(app.join(".gitignore"), "target/\n").unwrap();
+        commit(&app, "Ignore the cache");
         let work = copy(&state, &app, "m-1", "w1").unwrap().folder;
-        let tidy = || kept(&state).iter().for_each(|kept| tidy(&app, kept, None));
+        let its = &kept(&state)[0];
+        let base = run(&app, &["rev-parse", "HEAD"]);
         std::fs::write(work.join("b.txt"), "new\n").unwrap();
-        tidy();
+        assert!(!tidy(&app, its, &Merge::GitHub(base)));
         assert!(work.exists(), "it isn't committed");
         commit(&work, "Add b");
-        tidy();
-        assert!(work.exists(), "it isn't merged");
-        // The same change arrives as another commit, as a squashed merge does.
+        let tip = run(&work, &["rev-parse", "HEAD"]);
+        // A different commit with identical files proves nothing about this branch.
         std::fs::write(app.join("b.txt"), "new\n").unwrap();
         commit(&app, "Add b (#1)");
-        tidy();
+        let other = run(&app, &["rev-parse", "HEAD"]);
+        assert_ne!(tip, other);
+        std::fs::create_dir(work.join("target")).unwrap();
+        std::fs::write(work.join("target/CACHEDIR.TAG"), "").unwrap();
+        run(&app, &["update-ref", "refs/remotes/origin/HEAD", &other]);
+        for source in [Merge::Local, Merge::GitHub(other)] {
+            assert!(!tidy(&app, its, &source));
+            assert!(work.join("target/CACHEDIR.TAG").exists());
+            assert_eq!(run(&app, &["rev-parse", "vapor/m-1/w1"]), tip);
+        }
+        std::fs::remove_file(work.join("target/CACHEDIR.TAG")).unwrap();
+        assert!(tidy(&app, its, &Merge::GitHub(tip)));
         assert!(!work.exists());
         assert_eq!(run(&app, &["branch", "--list", "vapor/*"]), "");
         // A worker that is told more later gets a copy at the same place.
@@ -502,13 +571,13 @@ mod tests {
         let tip = run(work, &["rev-parse", "HEAD"]);
         run(work, &["checkout", "-q", "--detach", &base]);
 
-        tidy(&app, &kept(&state)[0], Some(&base));
+        tidy(&app, &kept(&state)[0], &Merge::GitHub(base));
         assert!(work.exists());
         assert_eq!(run(&app, &["rev-parse", &worker.branch]), tip);
 
         // Even a merged tip doesn't authorize removing somebody else's checkout.
         run(work, &["checkout", "-q", "-b", "other", &tip]);
-        tidy(&app, &kept(&state)[0], Some(&tip));
+        tidy(&app, &kept(&state)[0], &Merge::GitHub(tip.clone()));
         assert!(work.exists());
         assert_eq!(run(&app, &["rev-parse", &worker.branch]), tip);
     }
@@ -535,6 +604,7 @@ mod tests {
         let worker = copy(&state, &app, "m-1", "w1").unwrap();
         let work = &worker.folder;
         let its = &kept(&state)[0];
+        let merged = Merge::GitHub(run(&app, &["rev-parse", "HEAD"]));
         for name in caches {
             let cache = work.join("web").join(name);
             std::fs::create_dir(&cache).unwrap();
@@ -546,10 +616,10 @@ mod tests {
         let report = reports.join("result");
         std::fs::write(&report, "only copy").unwrap();
         run(&app, &["worktree", "lock", work.to_str().unwrap()]);
-        tidy(&app, its, None);
+        tidy(&app, its, &merged);
         assert!(work.join("web/target/output").exists());
         run(&app, &["worktree", "unlock", work.to_str().unwrap()]);
-        tidy(&app, its, None);
+        tidy(&app, its, &merged);
         assert_eq!(std::fs::read_to_string(&report).unwrap(), "only copy");
         for name in caches {
             assert!(!work.join("web").join(name).exists(), "{name} was kept");
@@ -563,15 +633,15 @@ mod tests {
         let file = work.join("target");
         std::fs::rename(&report, &file).unwrap();
         std::fs::remove_dir(reports).unwrap();
-        tidy(&app, its, None);
+        tidy(&app, its, &merged);
         assert!(file.exists());
         std::fs::remove_file(file).unwrap();
         run(&app, &["worktree", "lock", work.to_str().unwrap()]);
-        tidy(&app, its, None);
+        tidy(&app, its, &merged);
         assert!(work.exists());
         assert!(quick(&app, &["rev-parse", "--verify", &worker.branch]).is_ok());
         run(&app, &["worktree", "unlock", work.to_str().unwrap()]);
-        tidy(&app, its, None);
+        tidy(&app, its, &merged);
         assert!(!work.exists());
         assert_eq!(run(&app, &["branch", "--list", "vapor/*"]), "");
     }
@@ -589,10 +659,11 @@ mod tests {
         let draft = work.join("web/draft");
         std::fs::write(&draft, "only copy").unwrap();
         let its = &kept(&state)[0];
-        tidy(&app, its, None);
+        let merged = Merge::GitHub(run(&app, &["rev-parse", "HEAD"]));
+        tidy(&app, its, &merged);
         assert_eq!(std::fs::read_to_string(&draft).unwrap(), "only copy");
         std::fs::remove_file(draft).unwrap();
-        tidy(&app, its, None);
+        tidy(&app, its, &merged);
         assert!(!work.exists());
         assert_eq!(run(&app, &["branch", "--list", "vapor/*"]), "");
     }
@@ -612,7 +683,8 @@ mod tests {
         std::fs::create_dir(work.join("scratch1")).unwrap();
         std::fs::write(work.join("scratch1/report"), "only copy").unwrap();
         let its = &kept(&state)[0];
-        tidy(&app, its, None);
+        let merged = Merge::GitHub(run(&app, &["rev-parse", "HEAD"]));
+        tidy(&app, its, &merged);
         assert_eq!(
             std::fs::read_to_string(work.join("scratch1/report")).unwrap(),
             "only copy"
@@ -636,10 +708,10 @@ mod tests {
         commit(&work, "Add c");
         let its = kept(&state).pop().unwrap();
         assert_eq!((its.mission.as_str(), its.worker.as_str()), ("m-1", "w1"));
-        tidy(&app, &its, Some(&merged));
+        tidy(&app, &its, &Merge::GitHub(merged.clone()));
         assert!(work.exists(), "a commit came after the merge");
         run(&work, &["reset", "-q", "--hard", &merged]);
-        tidy(&app, &its, Some(&merged));
+        tidy(&app, &its, &Merge::GitHub(merged));
         assert!(!work.exists() && kept(&state).is_empty());
     }
 
@@ -675,9 +747,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q"]);
         assert_eq!(has_commit(dir.path()), Some(false));
-        std::fs::remove_file(dir.path().join(".git/HEAD")).unwrap();
-        assert_eq!(has_commit(dir.path()), None);
         assert!(repository(dir.path()).is_some());
         assert!(describe(Path::new("/"), &BTreeMap::new()).contains("isn't under git"));
+    }
+
+    #[test]
+    fn a_failing_git_is_neither_a_folder_without_git_nor_one_without_a_commit() {
+        let (_dir, app, _state) = bench();
+        // Git warns of this with every command.
+        run(&app, &["config", "core.fsync", "nonsense"]);
+        assert_eq!(has_commit(&app), Some(true));
+        std::fs::write(app.join(".git/refs/heads/main"), "nonsense").unwrap();
+        assert_eq!(has_commit(&app), None);
+        std::fs::remove_file(app.join(".git/HEAD")).unwrap();
+        assert_eq!(has_commit(&app), None);
+        let text = describe(&app, &BTreeMap::new());
+        assert!(text.contains("git failed: git status: fatal: "), "{text}");
     }
 }
