@@ -197,8 +197,8 @@ impl Facts<'_> {
         let (tools, rest) = if self.reads() {
             let rest = "Read one there when it is cut off here.";
             (
-                "You can read files in the folders of the mission and its workers, but you can't \
-                 change anything or start anything yourself.",
+                "You can read files in the mission's folder and its copies in the workers' \
+                 worktrees. You can't change anything or start anything yourself.",
                 format!("The files below are in {}. {rest}", dir.display()),
             )
         } else {
@@ -374,15 +374,18 @@ Your answer is one JSON object and nothing else:
     fn log(&self, mut room: usize) -> String {
         // Keep at least a few words even on pages with many extra chat entries.
         const MIN_REPORT: usize = 16;
-        let start = self.log.partition_point(|e| e.seq <= self.mission.read_to);
-        let (old, unread) = self.log.split_at(start);
+        // Decisions can be old even when a report before them is new.
+        let (old, unread): (Vec<&Entry>, Vec<&Entry>) = self
+            .log
+            .iter()
+            .partition(|entry| self.manager.has_read(self.mission, entry));
         let mut left = unread.iter().filter(|e| e.author != Author::Person).count();
         let mut text = String::from(
             "NEW marks unread entries, oldest first. Earlier context follows, newest first.\n",
         );
         room = room.saturating_sub(text.len());
         let mut shortened = 0;
-        for (i, entry) in unread.iter().chain(old.iter().rev()).enumerate() {
+        for (i, &entry) in unread.iter().chain(old.iter().rev()).enumerate() {
             let new = i < unread.len();
             let mark = if new { "NEW " } else { "" };
             let seq = entry.seq;

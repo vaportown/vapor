@@ -7,6 +7,7 @@ use super::{No, Reply, models};
 use crate::rex_link::{self, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
+use crate::trail::trail_session_id;
 use crate::untracked;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,8 +23,8 @@ pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
 use vapor_proto::{
-    HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET, TaskOrigin, TaskRecord,
-    TaskState, is_conversation_id,
+    AccountRecord, HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET,
+    TaskOrigin, TaskRecord, TaskState, is_conversation_id,
 };
 use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
@@ -193,7 +194,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
 
 /// The session that goes on with the conversation of one that ended. Two clients must never
 /// write to one conversation.
-fn successor(state: &DaemonState, task: &TaskRecord) -> Option<TaskRecord> {
+pub(crate) fn successor(state: &DaemonState, task: &TaskRecord) -> Option<TaskRecord> {
     ended(task)?;
     let conversation = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
     holder(state, conversation).filter(|holder| ended(holder).is_none())
@@ -636,10 +637,45 @@ pub(crate) async fn reopen(
     opened.await.unwrap_or_else(failed)
 }
 
+/// The logins that are signed in on this machine.
+async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
+    let (host, name) = (state.host_id(), local_hostname());
+    let mut logins = state.accounts().await;
+    logins.retain(|login| local_enrollment(login, Some(host), &name));
+    logins
+}
+
+/// The session that had this conversation until Claude Code copied it for another login, and
+/// that goes on with the copy. The original stops growing then, so opening it would lose what
+/// came after. What came before `/clear` is complete, and opens by itself.
+async fn copied_in(state: &DaemonState, conversation: &str) -> Option<TaskRecord> {
+    let sid = trail_session_id(ProviderKind::Claude.as_str(), conversation)?;
+    let logins = logins_here(state).await;
+    let (state, id) = (state.clone(), conversation.to_owned());
+    let find = move || {
+        let db = state.vapor_store().ok()?;
+        let past = db.sessions_past_chapter_source(&state.host_id().0, &sid);
+        let home = state.effective_home_dir();
+        let copied = |task: &TaskRecord| {
+            let now = task.facets.get(NATIVE_SESSION_FACET);
+            let now = now.and_then(|known| known["id"].as_str());
+            now.is_some_and(|now| untracked::is_copy(&home, &logins, now, &id))
+        };
+        let past = past.ok()?.into_iter().filter_map(|id| state.get_task(&id));
+        past.filter(copied)
+            .max_by_key(|task| (ended(task).is_none(), task.updated_at_secs))
+    };
+    crate::blocking::run(find).await.ok()?
+}
+
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
 /// outside Vapor. None: nobody knows it.
 pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
-    if let Some(task) = holder(state, id) {
+    let known = match holder(state, id) {
+        None if is_conversation_id(id) => copied_in(state, id).await,
+        known => known,
+    };
+    if let Some(task) = known {
         let opened = reopen(state, &task.id, &rex_link::random(), None).await;
         return opened.map(Some);
     }
@@ -666,9 +702,7 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
         return Ok(Some(task.id));
     }
     rex_link::ready(state).await?;
-    let (host, name) = (state.host_id().clone(), local_hostname());
-    let mut logins = state.accounts().await;
-    logins.retain(|login| local_enrollment(login, Some(&host), &name));
+    let logins = logins_here(state).await;
     let (home, id) = (state.effective_home_dir(), conversation.to_owned());
     let find = move || untracked::locate(&home, &logins, &id, DaemonState::now_secs());
     let found = crate::blocking::run(find).await;

@@ -432,6 +432,63 @@ fn a_turn_never_marks_a_gap_in_the_log_as_read() {
         .unwrap();
     assert_eq!(step.read_to, 1);
     assert_eq!(step.status_line, "Waiting.");
+
+    // Store and reload the manager. The answer beyond the gap must not
+    // start another turn, even when it reappears on the next page.
+    bed.store(step);
+    bed.look();
+    assert!(bed.manager.turn.is_none());
+    assert_eq!(bed.mission.read_to, 1);
+    bed.write(Author::Person, EntryKind::Message, "Go on.");
+    bed.wait(30);
+    assert_eq!(bed.turn().why, "The person wrote.");
+    let end = bed.turn().read;
+    bed.answer(T0 + DAY, false, Vec::new());
+    assert_eq!(bed.mission.read_to, end);
+    assert!(bed.manager.read_ahead.is_empty());
+}
+
+#[test]
+fn a_later_worker_result_cannot_replace_the_one_the_manager_read() {
+    let mut bed = Bed::new();
+    bed.write(Author::Worker, EntryKind::Note, "Still working.");
+    bed.write_about(Author::Worker, EntryKind::Result, "First.", Some(W1.into()));
+    bed.now += 120;
+    // Workers have already interrupted this manager twice. Its answer stands.
+    bed.manager.voided = VOIDED;
+    let page = [bed.log[0].clone(), bed.log[2].clone()];
+    let view = View {
+        unread: &page,
+        ..bed.view()
+    };
+    bed.store(view.look().unwrap());
+
+    // Only the worker's latest result accompanies the first page.
+    bed.write_about(
+        Author::Worker,
+        EntryKind::Result,
+        "Second.",
+        Some(W1.into()),
+    );
+    let latest = [bed.log[0].clone(), bed.log[3].clone()];
+    let view = View {
+        unread: &latest,
+        ..bed.view()
+    };
+    let answer = ManagerAnswer {
+        status: "Noted.".into(),
+        next_check: String::new(),
+        done: false,
+        actions: Vec::new(),
+    };
+    let step = view
+        .ended(bed.turn().id, Outcome::Answer(answer, T0 + DAY))
+        .unwrap();
+    bed.store(step);
+    assert_eq!(bed.mission.read_to, 1);
+    bed.look();
+    // The missing note and second result are new. The first result is context.
+    assert_eq!(bed.turn().shown, [2, 4, 5]);
 }
 
 #[test]
@@ -823,6 +880,33 @@ fn setting_the_clock_back_cannot_buy_a_seventh_turn() {
     assert_eq!(bed.mission.check_at, Some(first + HOUR));
     bed.wait(first + HOUR - bed.now);
     assert_eq!(bed.turn().id, 7);
+}
+
+#[test]
+fn a_queued_turn_spends_the_reserve_only_when_it_starts() {
+    let mut bed = Bed::new();
+    bed.now += 120;
+    bed.seen.room = Room::Reserve(login("a"));
+    bed.store(bed.view().plan().unwrap());
+    let id = bed.turn().id;
+    bed.seen.turn = Some(id);
+    bed.now += MINUTE;
+    for room in [
+        Room::Empty { until: None },
+        Room::Reserve(login("b")),
+        Room::Free(login("a")),
+    ] {
+        bed.seen.room = room;
+        assert!(bed.view().begin(id).is_none());
+    }
+    assert!(bed.manager.began.is_empty());
+    assert_eq!(bed.manager.reserve_at, None);
+    bed.seen.room = Room::Reserve(login("a"));
+    bed.store(bed.view().begin(id).unwrap());
+    assert_eq!(bed.manager.reserve_at, Some(bed.now));
+    assert_eq!(bed.manager.began, [bed.now]);
+    assert_eq!(bed.turn().since, bed.now);
+    assert!(bed.view().begin(id).is_none());
 }
 
 #[test]

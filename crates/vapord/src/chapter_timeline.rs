@@ -224,9 +224,7 @@ mod tests {
     #[tokio::test]
     async fn twenty_conversations_keep_the_newest_sources_on_the_timeline() {
         use serde_json::json;
-        use vapor_proto::{
-            AccountId, HandoffReceipt, HostId, PoolEvent, ProviderKind, SessionId, SwapEpoch,
-        };
+        use vapor_proto::HostId;
 
         let dir = tempfile::tempdir().unwrap();
         let state = DaemonState::new(Default::default(), None, None)
@@ -237,20 +235,6 @@ mod tests {
         let mut ids = Vec::new();
         for n in 1..=20 {
             let login = format!("claude:{n}");
-            if n > 1 {
-                let event = PoolEvent::HandoffCommitted(HandoffReceipt {
-                    session_id: SessionId("wrapper".into()),
-                    swap_epoch: SwapEpoch(n),
-                    from_account: AccountId(format!("claude:{}", n - 1)),
-                    to_account: AccountId(login.clone()),
-                    to_provider: ProviderKind::Claude,
-                    committed_at_secs: 3,
-                    reason: None,
-                });
-                state
-                    .record_report(&event, Some("task"), &format!("report/wrapper/{n}"))
-                    .unwrap();
-            }
             let native = format!("{n:08}-1111-1111-1111-111111111111");
             let task = serde_json::from_value(json!({
                 "id":"task", "host_id":host, "session_id":"wrapper", "pid":41,

@@ -3,11 +3,6 @@
 
 //! Select the history of a local Vapor record using the identity its caller observed.
 
-mod media;
-pub use media::{
-    AttachmentQuery, AttachmentRef, AttachmentReport, MAX_ATTACHMENT_BYTES, MAX_ORIGINAL_BYTES,
-    ORIGINAL_FEATURE, TurnQuery, TurnReport,
-};
 use serde::{Deserialize, Serialize};
 
 /// A summary route must also advertise the selected level for its release.
@@ -47,32 +42,6 @@ pub enum SummaryObservation {
     ReplyFallback,
     Cached,
     Unavailable,
-}
-
-/// Local input to a scope digest. A rename or progress update may change the
-/// displayed text while the person is reading. A different instruction, workflow,
-/// wrapper or project must end that read. Never publish these inputs in a reply.
-pub fn visit_scope(task: &crate::TaskRecord) -> impl Serialize + '_ {
-    // note_conversation replaces the resume target on a verified copy.
-    // Its native ID and account are independently checked on both sides.
-    let mut resume = task.facets.get(crate::RESUME_FACET).cloned();
-    if let Some(fields) = resume.as_mut().and_then(serde_json::Value::as_object_mut) {
-        fields.remove("id");
-        fields.remove("account_id");
-    }
-    (
-        &task.host_id,
-        &task.id,
-        &task.session_id,
-        task.created_at_secs,
-        task.origin,
-        &task.cwd,
-        &task.project,
-        &task.prompt,
-        task.facets.get("vapor.mission"),
-        task.facets.get("vapor.workflow"),
-        resume,
-    )
 }
 
 /// This local daemon serves verified session chapters through its person transport.
@@ -272,7 +241,7 @@ pub fn valid_trail_id(value: &str) -> bool {
     })
 }
 
-pub(crate) fn id(value: &str) -> bool {
+fn id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value
@@ -486,4 +455,19 @@ pub enum DigestOutcome {
     Stuck,
     Failed,
     Answered,
+}
+
+#[test]
+fn a_conversation_is_named_by_its_client_and_a_short_lowercase_hash() {
+    assert!(valid_trail_id("codex:22635b11502532f4bbc60355"));
+    for malformed in [
+        "",
+        "codex:bad",
+        "codex:22635B11502532F4BBC60355",
+        "vendor:22635b11502532f4bbc60355",
+        "codex:22635b11502532f4bbc6035g",
+        "codex:11111111-1111-1111-1111-111111111111",
+    ] {
+        assert!(!valid_trail_id(malformed), "{malformed}");
+    }
 }

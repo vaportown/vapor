@@ -7,11 +7,11 @@ Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts 
   <img alt="Vapor in a wide Rex pane. At the left, the prompt, two requests, missions, and the usage of each login. In the middle, one permission request in full, with its answers. At the right, all sessions." src="docs/images/screen.png">
 </picture>
 
-Run `vapor` in any Rex pane on macOS or Linux. The screen opens in its own Rex group.
+Run `vapor` in any Rex pane on macOS or Linux to open the screen in its own Rex group. If it's already open, Vapor brings it forward. Use `vapor --here` to open the screen in the current pane.
 
 - **The prompt.** Type what you want and press Enter. The session starts in the background, and you stay at the prompt. Tab opens a board to choose the client, the model, and the effort.
 - **What needs you.** Permission requests and questions wait under the prompt. Vapor checks that the pane still shows the same request before it sends your answer.
-- **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it.
+- **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it. After a restart of Rex, Vapor offers to reopen the sessions that ended with it.
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
 - **Usage.** One line says when all your subscriptions will be empty, or how much will expire unused. Under it, each one shows what is left and when it resets.
 

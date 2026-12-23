@@ -1,0 +1,4 @@
+{"event":"step_update","step_update":{"conversation_id":"conversation-one","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-one","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"{\"called\": [], \"available\": [\"manage_task\"]}"}}
+{"event":"step_update","step_update":{"conversation_id":"conversation-one","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":2.8854610000000003,"usage":{"input_tokens":576,"output_tokens":140,"thinking_tokens":127,"cache_read_tokens":0,"total_tokens":716}}}
+{"event":"result","result":{"conversation_id":"conversation-one","status":"SUCCESS","response":"{\"called\": [], \"available\": [\"manage_task\"]}\n","duration_seconds":2.931253,"num_turns":1,"usage":{"input_tokens":576,"output_tokens":140,"thinking_tokens":127,"cache_read_tokens":0,"total_tokens":716}}}

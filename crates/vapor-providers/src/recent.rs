@@ -15,11 +15,12 @@ use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use tail::{Tail, Take};
+use tail::{LINE, Tail, Take};
 use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
+use vapor_os::private_file::open_regular;
 use vapor_proto::home::{LineKind, MOMENTS, Moment, MomentKind, MomentLine, Secs};
 use vapor_proto::{AccountRecord, ProviderKind};
 
@@ -100,6 +101,27 @@ impl Record {
         let read = self.tail.read(&mut self.shelf, self.take);
         self.shelf.trim();
         read.map(|()| std::mem::take(&mut self.shelf.changed))
+    }
+
+    /// What the person asked first. A copy begins with what they asked in another conversation,
+    /// and they may have made Vapor forget that one.
+    pub fn first_request(&self) -> Option<String> {
+        let mut shelf = Shelf::default();
+        let start = open_regular(&self.tail.path).ok()?.take(LINE);
+        for line in BufReader::new(start).split(b'\n') {
+            let Ok(row) = serde_json::from_slice::<Value>(&line.ok()?) else {
+                continue;
+            };
+            if row["forkedFrom"].is_object() || row["payload"]["forked_from_id"].is_string() {
+                return None;
+            }
+            (self.take)(&mut shelf, &row);
+            let mut said = shelf.entries.drain(..).map(|entry| entry.moment);
+            if let Some(asked) = said.find(|moment| moment.kind == MomentKind::Asked) {
+                return Some(asked.text);
+            }
+        }
+        None
     }
 
     /// Whether the next look goes further back. What it finds stands before these moments.

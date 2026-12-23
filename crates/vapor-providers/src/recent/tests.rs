@@ -514,6 +514,31 @@ fn antigravity_tells_what_it_did() {
 }
 
 #[test]
+fn the_first_request_is_the_first_that_the_person_typed() {
+    for client in CLIENTS {
+        let bench = Bench::new(client);
+        assert_eq!(bench.record.first_request(), None);
+        bench.add(&lines(&rows(client, &bench.home)));
+        bench.add(&lines(&rows(client, &bench.home)));
+        let first = bench.record.first_request();
+        assert_eq!(first.as_deref(), Some("Fix the parser"), "{client:?}");
+    }
+    let bench = Bench::new(ProviderKind::Claude);
+    bench.add(b"{half a row\n");
+    bench.add(&lines(&[asks("Vapor: The checks passed."), asks("Go on")]));
+    assert_eq!(bench.record.first_request().as_deref(), Some("Go on"));
+    // Another conversation's words stand at the start of a copy.
+    let copied = with(asks("hidden"), "forkedFrom", json!({"sessionId": "one"}));
+    let copy = json!({"type": "session_meta", "payload": {"id": ID, "forked_from_id": "one"}});
+    for (client, first) in [(ProviderKind::Claude, copied), (ProviderKind::Codex, copy)] {
+        let bench = Bench::new(client);
+        bench.add(&lines(&[first]));
+        bench.add(&lines(&rows(client, &bench.home)));
+        assert_eq!(bench.record.first_request(), None, "{client:?}");
+    }
+}
+
+#[test]
 fn thoughts_and_the_words_of_others_stay_hidden() {
     for client in CLIENTS {
         let text = told(client).join("\n");

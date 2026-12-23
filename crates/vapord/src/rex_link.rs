@@ -24,6 +24,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time;
 use vapor_os::private_file;
 use vapor_proto::home::{Group, Refusal, Rex};
+use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
 mod screen;
 mod shell;
@@ -122,6 +123,12 @@ pub(crate) enum Opened {
 
 pub(crate) fn status(state: &DaemonState) -> Rex {
     *state.rex_link().rex.borrow()
+}
+
+/// When the Rex that Vapor is connected to started, in seconds since 1970.
+pub(crate) fn started(state: &DaemonState) -> Option<u64> {
+    let connected = status(state) == Rex::Connected;
+    state.rex_link().now().started.filter(|_| connected)
 }
 
 /// The layout that Rex reported last, or none before the first report.
@@ -486,6 +493,8 @@ struct Now {
     /// Zero stands for the first report.
     waiting: HashMap<u64, (time::Instant, oneshot::Sender<Result<Value, String>>)>,
     marks: Marks,
+    /// When this Rex started, in seconds since 1970.
+    started: Option<u64>,
     /// The pane in which Vapor's screen runs.
     screen: Option<String>,
     /// What the file for Rex's key says. Absent before the first report.
@@ -720,6 +729,7 @@ struct Said {
 #[derive(Debug, Deserialize)]
 struct Up {
     socket: Option<PathBuf>,
+    started: Option<String>,
 }
 
 /// Every group, tab, and pane. An empty list is left out.
@@ -990,6 +1000,7 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
     }
     if let Some(up) = said.up {
         ended.socket = up.socket;
+        link.now().started = up.started.as_deref().and_then(parse_rfc3339_to_unix_secs);
     }
     ended.too_old |= said.too_old;
     if let Some(seen) = said.layout {
