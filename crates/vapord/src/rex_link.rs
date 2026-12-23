@@ -857,17 +857,22 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     // Opened for reading too, so that this doesn't wait for the script.
     let commands = OpenOptions::new().read(true).write(true).open(&pipe)?;
     let (lines, out) = io::pipe()?;
-    let mut script = Command::new(program)
-        .args(["--autostart=false", "do", "-e", SCRIPT, "--all", "--args"])
+    // As an argument, the script would fill every list of processes.
+    let mut rex = Command::new(program)
+        .args(["--autostart=false", "do", "-", "--all", "--args"])
         .arg(json!({"pipe": pipe, "oldest": OLDEST}).to_string())
         // A daemon that was started from a Rex pane must not act as that pane.
         .env_remove("REX_BLOCK")
         .env_remove("REX_SESSION")
         .env_remove("REX_WINDOW")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(out.try_clone()?)
         .stderr(out)
         .spawn()?;
+    if let Some(mut script) = rex.stdin.take() {
+        // A Rex that doesn't take it says why, below.
+        let _ = script.write_all(SCRIPT.as_bytes());
+    }
     state.rex_link().now().commands = Some(commands);
     // The daemon has to be free to end while this waits for a line.
     drop(state);
@@ -881,8 +886,8 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
             Err(_) => ended.words = line,
         }
     }
-    let _ = script.kill();
-    let _ = script.wait();
+    let _ = rex.kill();
+    let _ = rex.wait();
     if ended.socket.is_none() {
         ended.socket = socket_in(&ended.words);
     }
