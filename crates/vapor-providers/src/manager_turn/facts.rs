@@ -197,8 +197,8 @@ impl Facts<'_> {
         let (tools, rest) = if self.reads() {
             let rest = "Read one there when it is cut off here.";
             (
-                "You can read files in the folders of the mission and its workers, but you can't \
-                 change anything or start anything yourself.",
+                "You can read files in the mission's folder and its copies in the workers' \
+                 worktrees. You can't change anything or start anything yourself.",
                 format!("The files below are in {}. {rest}", dir.display()),
             )
         } else {
