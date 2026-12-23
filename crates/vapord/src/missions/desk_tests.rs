@@ -107,7 +107,10 @@ impl Stand {
 fn login(id: &str) -> Login {
     Login {
         id: AccountId(id.into()),
-        client: Client::Claude,
+        client: match id.starts_with("codex") {
+            true => Client::Codex,
+            false => Client::Claude,
+        },
     }
 }
 
@@ -122,7 +125,10 @@ impl Hands for Stand {
             facets: Default::default(),
             id: AccountId((*id).into()),
             label: (*id).into(),
-            provider: ProviderKind::Claude,
+            provider: match login(id).client {
+                Client::Codex => ProviderKind::Codex,
+                _ => ProviderKind::Claude,
+            },
             host_id: None,
             pinned_host: None,
             config_dir: None,
@@ -317,7 +323,7 @@ fn ends_with(answer: &Value) -> String {
 
 /// A client at its limit. It says so in the place of its answer, and calls that an error.
 fn at_its_limit() -> String {
-    ends_with(&json!("You've hit your limit · resets 5pm")).replace(
+    ends_with(&json!("You've hit your weekly limit · resets 5pm")).replace(
         "\"type\":\"result\"",
         "\"type\":\"result\",\"is_error\":true",
     )
@@ -796,6 +802,25 @@ fn a_manager_raises_only_the_level_after_two_repairs() {
         manager_start(&neon, Quality::Best, &offer(Family::Opus), 0).effort,
         Some(Effort::Max)
     );
+}
+
+// [missions.wait] The last readings of all three logins of Claude Code still showed room. Three
+// failures would stop the manager for an hour.
+#[test]
+fn a_mission_goes_on_with_codex_once_every_login_of_claude_code_is_full() {
+    let bed = Bed::new();
+    let more = [("claude:c", None), ("codex:a", None)];
+    bed.stand.world().logins.extend(more);
+    let id = bed.start("Uploads");
+    let looked = says("Looked at it.", T0 + DAY, json!([]));
+    bed.clients([at_its_limit(), at_its_limit(), at_its_limit(), looked]);
+    bed.wait(120);
+    assert_eq!(bed.turns(), ["claude:a", "claude:b", "claude:c", "codex:a"]);
+    let model = bed.stand.world().manager_args[1].clone();
+    assert!(model.contains("astra"), "{model}");
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status_line, "Looked at it.");
+    assert_eq!((manager.trouble.failed, manager.turn), (0, None));
 }
 
 #[test]

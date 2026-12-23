@@ -418,6 +418,7 @@ fn enter_sends_the_highlighted_answer_and_the_next_item_follows() {
     assert_eq!(queue.changes_at(after.now), None);
 }
 
+// [queue.next]
 #[test]
 fn all_clear_stands_for_a_moment_after_the_last_answer_from_here() {
     let mut all = home([keys()]);
@@ -1010,6 +1011,43 @@ fn no_word_of_a_title_gets_lost_between_its_rows() {
             );
         }
     }
+}
+
+// [screen.widths]
+#[test]
+fn a_client_is_shown_by_its_mark_where_the_terminal_draws_pictures() {
+    let home = home([name(), keys()]);
+    let shows = |pictures| {
+        let cx = Cx {
+            pictures,
+            ..cx(WIDE)
+        };
+        let rows = Queue::default().lines(&home, &cx);
+        let marks = rows.iter().flat_map(|row| &row.right);
+        marks
+            .filter(|piece| matches!(piece, Piece::Mark(_)))
+            .count()
+    };
+    assert_eq!((shows(false), shows(true)), (0, 2));
+}
+
+#[test]
+fn a_row_names_a_login_once_and_keeps_every_word_of_a_command() {
+    let full = Need {
+        client: None,
+        session: None,
+        ..need(
+            "full",
+            "Claude B",
+            "Claude B has room again. Take it off hold?",
+            Reply::Pane,
+        )
+    };
+    let runs = need("runs", "Run", "Run cargo test", Reply::Pane);
+    let home = home([name(), full, runs]);
+    let rows = draw(&Queue::default(), &home, WIDE);
+    assert!(rows.contains(" Claude B · has room again."), "{rows}");
+    assert!(rows.contains(" Run · Run cargo test"), "{rows}");
 }
 
 #[test]
