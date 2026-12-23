@@ -487,4 +487,3 @@ pub enum DigestOutcome {
     Failed,
     Answered,
 }
-
