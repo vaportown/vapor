@@ -398,7 +398,7 @@ fn a_record_that_is_too_long_starts_with_whole_steps_and_a_row_for_each_one_befo
     let before = [
         "",
         "Used    Grep fn retry",
-        "Ran     cargo test upload -- --count 50",
+        "Ran     cargo test upload -- --count 50  failed",
         "",
         "The retry starts before the lock is released, so two",
         "jobs write the same part.",
