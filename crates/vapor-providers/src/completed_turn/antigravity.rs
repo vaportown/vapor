@@ -490,7 +490,7 @@ pub fn antigravity_completed_turn(
                 still_open = leaves_open(antigravity_turn_failure, steps_text, line, &text);
                 user_prompt = Some(text);
             } else if still_open {
-                let step = if agy_content_truncated(&step) && !vapor_proto::off("earlier-middle") {
+                let step = if agy_content_truncated(&step) {
                     agy_whole(&step, full_steps_text?)?
                 } else {
                     step

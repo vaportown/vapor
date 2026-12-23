@@ -1509,7 +1509,7 @@ pub(crate) fn agy_asked(steps: &[Value], most: usize) -> HandoffHistory {
             }
             Some(AgyStep::Answer) => ended = true,
             None if crate::completed_turn::agy_news(step).is_some() => ended = false,
-            None if step["status"] == "CANCELED" => ended |= !vapor_proto::off("stopped"),
+            None if step["status"] == "CANCELED" => ended = true,
             Some(AgyStep::Ignore) | None => {}
         }
     }

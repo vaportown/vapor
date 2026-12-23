@@ -301,7 +301,7 @@ pub(super) mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(if vapor_proto::off("many") { 20_000 } else { 128 }))]
+        #![proptest_config(ProptestConfig::with_cases(128))]
 
         #[test]
         fn the_kept_steps_tell_every_reader_what_the_whole_files_tell(
