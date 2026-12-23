@@ -4048,11 +4048,13 @@ impl DaemonState {
             (ledger.account_revision(account_id), profile)
         };
         let native = match profile {
-            Some(path) => Some(claude_auth::readiness(
-                crate::trail::claude_status(&claude_auth::bin(), &path)
-                    .await
-                    .as_ref(),
-            )),
+            Some(path) => {
+                let bin = claude_auth::bin();
+                let status = crate::trail::claude_status(&bin, &path);
+                // The person's command waits five seconds for the whole answer.
+                let status = tokio::time::timeout(Duration::from_secs(3), status).await;
+                Some(claude_auth::readiness(status.ok().flatten().as_ref()))
+            }
             None => None,
         };
         let updated = {
@@ -5190,20 +5192,26 @@ impl DaemonState {
         }
         let bin = vapor_providers::claude_auth::bin();
         let payer = |status: serde_json::Value| crate::probe::claude_reset_payer(&status, &profile);
-        let before = crate::trail::claude_status(&bin, &profile)
+        let answers = async {
+            let before = crate::trail::claude_status(&bin, &profile)
+                .await
+                .and_then(payer)?;
+            let reading = crate::probe::probe_claude_usage_native(
+                &bin,
+                account.config_dir.as_deref(),
+                Self::now_secs(),
+            )
             .await
-            .and_then(payer)?;
-        let reading = crate::probe::probe_claude_usage_native(
-            &bin,
-            account.config_dir.as_deref(),
-            Self::now_secs(),
-        )
-        .await
-        .ok()?;
-        let after = crate::trail::claude_status(&bin, &profile)
+            .ok()?;
+            let after = crate::trail::claude_status(&bin, &profile)
+                .await
+                .and_then(payer)?;
+            (before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))
+        };
+        // The person's command waits a minute for a claim, and the browser may need half of it.
+        tokio::time::timeout(Duration::from_secs(25), answers)
             .await
-            .and_then(payer)?;
-        (before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))
+            .ok()?
     }
 
     /// Claims an earned reset for `account_id`: over Codex's own interface, or on Claude's
