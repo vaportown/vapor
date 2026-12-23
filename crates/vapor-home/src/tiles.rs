@@ -840,7 +840,7 @@ pub(crate) fn model(session: &Session) -> String {
 
 fn at_level(model: &str, session: &Session) -> String {
     let level = ends::level_in_words(session.effort, session.ultra);
-    format!("{model}{level}")
+    [model, &level].concat()
 }
 
 /// The same with the release that runs, such as `Opus 5.6 max`, where somebody has said it.
@@ -923,7 +923,7 @@ pub(crate) fn account(client: Client, login: Option<&Login>, cx: &Cx) -> [Token;
         (Some(mark), Some(code)) => [mark.or(3, ""), word(code).or(6, "")],
         (Some(mark), None) => [mark.or(6, ""), Token::none()],
         (None, Some(code)) => {
-            let word = word(format!("{}·{code}", brief(client)));
+            let word = word([brief(client), "·", &code].concat());
             [Token::none(), word.or(3, code).or(6, "")]
         }
         (None, None) => [Token::none(), word(brief(client).into()).or(6, "")],

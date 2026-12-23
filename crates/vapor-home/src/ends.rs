@@ -179,10 +179,10 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
     let logins: Vec<_> = (all.iter().filter(|words| words.len() > 1))
         .map(|words| (Vec::new(), words.clone()))
         .collect();
-    let mut logins = table(&logins, room as u16).into_iter();
+    let mut logins = table(logins, room as u16).into_iter();
     let ends = all.into_iter().map(|words| match words.len() {
         0 => Vec::new(),
-        1 => table(&[(Vec::new(), words)], room as u16)
+        1 => table(vec![(Vec::new(), words)], room as u16)
             .pop()
             .map_or_else(Vec::new, |line| line.right),
         _ => logins.next().map_or_else(Vec::new, |line| line.right),
@@ -497,9 +497,10 @@ pub(crate) fn tight_ultra(level: &str) -> String {
 /// ` max with Ultra`, to stand behind a model.
 pub(crate) fn level_in_words(effort: Option<Effort>, ultra: bool) -> String {
     let (effort, ultra) = apart(effort, ultra);
-    let effort = effort.map_or(String::new(), |effort| format!(" {}", effort.name()));
+    let (space, level) = effort.map_or(("", ""), |effort| (" ", effort.name()));
     let ultra = if ultra { " with Ultra" } else { "" };
-    format!("{effort}{ultra}")
+    // The list asks for it for every session, so this is one text and not three.
+    [space, level, ultra].concat()
 }
 
 /// `claude-opus-5-6 max with Ultra · alex@example.com`
