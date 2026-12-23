@@ -9,9 +9,9 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 use tempfile::TempDir;
 // The stand-ins are also part of the program's own tests, where the pool file is `crate::client`.
@@ -35,6 +35,7 @@ struct Window {
     keys: Box<dyn Write + Send>,
     output: Receiver<Vec<u8>>,
     screen: VtScreen,
+    // Darwin can discard the last output when the last slave closes.
     _pair: PtyPair,
 }
 
@@ -60,7 +61,12 @@ impl Window {
         let (into, output) = channel();
         thread::spawn(move || {
             let mut buffer = [0; 16 * 1024];
-            while let Ok(n @ 1..) = reader.read(&mut buffer) {
+            loop {
+                let n = match reader.read(&mut buffer) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) | Ok(0) => return,
+                    Ok(n) => n,
+                };
                 if into.send(buffer[..n].to_vec()).is_err() {
                     return;
                 }
@@ -84,21 +90,44 @@ impl Window {
     }
 
     /// Reads for at most this long, until the terminal shows it.
+    #[track_caller]
     fn sees(&mut self, within: Duration, it: impl Fn(&str) -> bool) -> bool {
+        let deadline = Instant::now() + within;
         loop {
             if self.screen.frame_complete() && it(&self.text()) {
                 return true;
             }
-            match self.output.recv_timeout(within) {
-                Ok(bytes) => self.screen.feed(&bytes),
-                Err(_) => return false,
+            // The parent keeps the slave open, so EOF cannot tell us the program
+            // finished. Check first, then let the reader deliver the last output.
+            let ended = self.child.try_wait().unwrap();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let output = self
+                .output
+                .recv_timeout(remaining.min(Duration::from_millis(50)));
+            match (output, ended) {
+                (Ok(bytes), _) => self.screen.feed(&bytes),
+                (Err(_), Some(status)) => {
+                    panic!("program exited ({status}) with {:?}", self.text().trim())
+                }
+                (Err(RecvTimeoutError::Disconnected), _) => {
+                    panic!("terminal closed with {:?}", self.text().trim())
+                }
+                (Err(RecvTimeoutError::Timeout), _) => {}
+            }
+            if Instant::now() >= deadline {
+                return self.screen.frame_complete() && it(&self.text());
             }
         }
     }
 
+    #[track_caller]
     fn until(&mut self, it: impl Fn(&str) -> bool) {
         // Only here so that something broken fails the test instead of hanging it.
-        assert!(self.sees(Duration::from_secs(30), it), "{}", self.text());
+        assert!(
+            self.sees(Duration::from_secs(30), it),
+            "program still running with {:?}",
+            self.text().trim()
+        );
     }
 
     /// Presses Enter until it shows these words. The screen ignores a key that comes in the
@@ -134,8 +163,10 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -296,12 +327,24 @@ impl Daemon {
     }
 }
 
-/// The stand-in waits here while the person chooses an account.
-fn pause_in_browser(home: &Home) -> std::path::PathBuf {
+#[test]
+#[should_panic(expected = "program exited (Success) with \"vapor ")]
+fn an_early_exit_reports_the_final_terminal_text() {
+    let (_folder, daemon) = Daemon::start(false);
+    let mut window = daemon.open(&["--version"]);
+    window.until(|_| false);
+}
+
+/// Keep both ends open so the test can send a line even if the client stops.
+fn pause_in_browser(home: &Home) -> fs::File {
     let browser = home.0.join("browser");
     let made = std::process::Command::new("mkfifo").arg(&browser).status();
     assert!(made.unwrap().success());
-    browser
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(browser)
+        .unwrap()
 }
 
 #[test]
@@ -314,14 +357,14 @@ fn signing_in_reports_a_hold_set_while_the_browser_is_open() {
     assert!(first.child.wait().unwrap().success());
     let id = home.row("claude:ann-example").id;
 
-    let browser = pause_in_browser(home);
+    let mut browser = pause_in_browser(home);
     let mut pane = daemon.open(&["harness", "login", &id.0]);
-    pane.until(|text| text.contains("claude.ai is open in that browser"));
+    pane.until(|text| text.contains("Choosing an account"));
     let held = home
         .store()
         .hold_account(&id, "OAuth audit".into())
         .unwrap();
-    fs::write(&browser, "").unwrap();
+    browser.write_all(b"continue\n").unwrap();
     pane.until(|text| {
         text.contains("still on hold") && text.contains("vapor harness unhold claude:ann-example")
     });
@@ -333,7 +376,7 @@ fn signing_in_reports_a_hold_set_while_the_browser_is_open() {
 fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
     let (_folder, daemon) = Daemon::start(false);
     let home = &daemon.home;
-    let browser = pause_in_browser(home);
+    let mut browser = pause_in_browser(home);
     home.person_picks(&["ann@example.com/1"]);
 
     let mut screen = daemon.vapor();
@@ -343,7 +386,7 @@ fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
     let mut pane = daemon.pane.lock().unwrap().take().unwrap();
     pane.until(|text| text.contains("claude.ai is open in that browser"));
     // 2. The sign-in on Claude's own page.
-    fs::write(&browser, "").unwrap();
+    browser.write_all(b"continue\n").unwrap();
     pane.until(|text| text.contains("ann@example.com"));
     assert!(pane.child.wait().unwrap().success());
     // 3. The prompt.
