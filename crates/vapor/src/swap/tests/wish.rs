@@ -429,6 +429,7 @@ fn login(dir: &Path, kind: ProviderKind, name: &str) -> AccountRecord {
     login
 }
 
+// [limit.other-client]
 /// The person's model, level, and Ultra go along to every client, and the way back leads to
 /// the same ones. It makes no difference whether they were typed or picked in the client.
 #[test]
@@ -517,6 +518,7 @@ fn a_session_is_the_same_in_another_client_and_back_home() {
     assert_eq!(given(Codex, &argv.unwrap().argv), "? ?");
 }
 
+// [limit.other-client]
 /// A login on the way has less than the session needs. It runs the strongest that it has, the
 /// pane says which, and the next login gets the session as it was.
 #[test]

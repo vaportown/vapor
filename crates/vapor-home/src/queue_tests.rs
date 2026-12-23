@@ -317,6 +317,7 @@ fn the_heading_says_how_many_wait_for_what() {
     assert_eq!(heading(&queue, &many, 51), some);
 }
 
+// [screen.foot]
 #[test]
 fn the_foot_says_what_enter_does() {
     let mut home = script();
@@ -1104,6 +1105,7 @@ fn a_long_command_breaks_before_what_runs_next() {
     assert_eq!(request(&need, 26), ["Shall I run the tests &&", "deploy?"]);
 }
 
+// [queue.next]
 #[test]
 fn later_puts_an_item_last_at_once() {
     let home = home([keys(), store()]);
@@ -1839,7 +1841,7 @@ fn in_prompt(screen: &mut Screen, words: &str) -> bool {
     spots.any(|spot| matches!(&spot.what, What::Words(text, _) if text.as_str() == words))
 }
 
-// [screen.letters]
+// [screen.letters] [queue.next]
 #[test]
 fn a_letter_puts_an_item_off_when_no_sentence_follows() {
     for letter in ['l', 'L'] {

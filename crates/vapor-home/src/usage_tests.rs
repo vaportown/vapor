@@ -275,7 +275,7 @@ fn foot(part: &Usage, home: &Home, width: u16) -> String {
     line.trim_start().to_owned()
 }
 
-// [usage.login]
+// [screen.foot]
 #[test]
 fn the_last_row_of_the_screen_writes_out_the_highlighted_login() {
     let (mut part, mut home, pane) = (Usage::default(), busy(), cx(76));
@@ -444,6 +444,7 @@ fn only_login_weeks_with_a_reading_before_reset_count() {
     );
 }
 
+// [usage.history]
 #[test]
 fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
     let mut home = busy();

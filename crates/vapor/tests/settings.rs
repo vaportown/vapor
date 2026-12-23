@@ -244,8 +244,9 @@ fn quality_shows_why_it_is_fixed_on_read_and_write() {
     assert!(String::from_utf8_lossy(&out.stderr).contains(reason));
 }
 
+// [screen.person-only]
 #[test]
-fn settings_person_refuses_sessions_and_bad_arguments_before_contacting_the_daemon() {
+fn sessions_and_bad_arguments_are_refused_before_contacting_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let at = "127.0.0.1:0".parse().unwrap();
     for args in ["", "claim-resets off", "model-quality best", "--json"] {

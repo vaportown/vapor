@@ -2734,6 +2734,7 @@ Claude A   1 session                    resets Mon 7pm   71%
 
     // ---- The last row ----
 
+    // [screen.foot]
     #[test]
     fn the_last_row_of_a_low_pane_has_the_folder_and_the_keys() {
         let mut t = Try::new();
