@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
 use vapor_core::{
@@ -43,7 +42,6 @@ use vapor_proto::{
     PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
 
-use crate::plugins::PluginRegistry;
 use crate::rex_client::{BlockProcess, CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
@@ -110,10 +108,6 @@ fn started_after_task(age_secs: u64, task_updated_at_secs: u64, now_secs: u64) -
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
-const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
-/// How long a `name_task` plugin may take. Naming never holds anything up, so this is
-/// generous enough for a plugin that asks a model. A timeout preserves an established name.
-const NAME_TASK_PLUGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most finished panes checked for reuse on one dispatch.
 const MAX_REUSE_CHECKS: usize = 8;
 const MAX_SCANNED_PROJECTS: usize = 200;
@@ -126,28 +120,6 @@ pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(30);
 const MAX_LISTED_PROJECTS: usize = 25;
 #[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Runtime summary returned by `GET /v1/routing`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoutingStatus {
-    pub config_path: Option<String>,
-    pub rule_count: usize,
-    pub bucket_count: usize,
-    pub route_dispatch_plugin: Option<String>,
-}
-
-#[derive(Serialize)]
-struct RouteDispatchPluginRequest<'a> {
-    action: &'static str,
-    prompt: &'a str,
-    explicit_project: Option<&'a str>,
-    explicit_cwd: Option<&'a str>,
-    provider: ProviderKind,
-    known_projects: &'a [ProjectInfo],
-    rex_sessions: &'a [RexSessionInfo],
-    accounts: &'a [AccountRecord],
-    default_plan: &'a RoutePlan,
-}
 
 /// Loads declarative routing configuration from `<home>/.config/vapor/routing.toml`
 /// (falling back to `routing.json`). Fails open to `RoutingConfig::default()` if absent or malformed.
@@ -407,18 +379,6 @@ struct RuntimeNotes {
     scoped: crate::scoped_settings::ScopedNotes,
 }
 
-pub(crate) struct NoTriggers {
-    pub(crate) runs: NoRuns,
-}
-
-pub(crate) struct NoRuns;
-
-impl NoRuns {
-    pub(crate) fn running(&self) -> usize {
-        0
-    }
-}
-
 /// The session Rex was last asked to show, and what it answered.
 struct RecentFocus {
     task: String,
@@ -546,7 +506,6 @@ enum MeterUpdate {
 }
 
 struct DaemonStateInner {
-    plugins: Arc<PluginRegistry>,
     /// A waiter can reuse the pass that held this lock. None covers
     /// the whole pool, Some covers only the named rotation candidates.
     probe_lock: Arc<Mutex<Option<rotation_probe::Candidates>>>,
@@ -622,7 +581,6 @@ impl DaemonState {
                 state_path,
                 tasks_path,
                 reset_hook,
-                plugins: Arc::default(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
                 host_id: local_host_id(),
@@ -861,7 +819,6 @@ impl DaemonState {
                 state_path,
                 tasks_path,
                 reset_hook,
-                plugins: Arc::default(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
                 host_id,
@@ -895,7 +852,6 @@ impl DaemonState {
                 state_path: self.inner.state_path.clone(),
                 tasks_path: self.inner.tasks_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
-                plugins: Arc::clone(&self.inner.plugins),
                 rex_client,
                 home_dir: self.inner.home_dir.clone(),
                 host_id: self.inner.host_id.clone(),
@@ -919,7 +875,6 @@ impl DaemonState {
                 state_path: self.inner.state_path.clone(),
                 tasks_path: self.inner.tasks_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
-                plugins: Arc::clone(&self.inner.plugins),
                 rex_client: Arc::clone(&self.inner.rex_client),
                 home_dir: Some(home_dir),
                 host_id: self.inner.host_id.clone(),
@@ -943,7 +898,6 @@ impl DaemonState {
                 state_path: self.inner.state_path.clone(),
                 tasks_path: self.inner.tasks_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
-                plugins: Arc::clone(&self.inner.plugins),
                 rex_client: Arc::clone(&self.inner.rex_client),
                 home_dir: self.inner.home_dir.clone(),
                 host_id,
@@ -1005,12 +959,6 @@ impl DaemonState {
 
     pub(crate) fn chapter_reads(&self) -> &crate::prompt_history::chapter_reads::ChapterReads {
         &self.inner.runtime.chapter_reads
-    }
-
-    /// `update.rs` still adds up the runs of triggers, which are gone. This goes with
-    /// that call.
-    pub(crate) fn triggers(&self) -> NoTriggers {
-        NoTriggers { runs: NoRuns }
     }
 
     /// The landing supervisor's in-memory notes.
@@ -3480,84 +3428,6 @@ impl DaemonState {
         })
         .await
         .map_err(io::Error::other)?
-    }
-
-    pub fn merge_remote_tasks(
-        &self,
-        db: &VaporStore,
-        changes: &[vapor_proto::SyncChange],
-    ) -> Result<(), String> {
-        let mut tasks = self
-            .inner
-            .tasks
-            .write()
-            .map_err(|_| "task cache poisoned")?;
-        tasks
-            .flush(db, Self::now_secs())
-            .map_err(|e| e.to_string())?;
-        let report = db.apply_remote_changes(changes, Self::now_secs().saturating_mul(1000))?;
-        for id in &report.rebuild_failed {
-            eprintln!("vapord sync: facet bag rebuild failed for session {id}; queued again");
-        }
-        let mut events = Vec::new();
-        // Records synced in, and this host's records whose facet bag arriving rows rebuilt.
-        let ids: BTreeSet<&String> = changes
-            .iter()
-            .filter(|ch| ch.namespace == "core" && ch.table == "core_tasks")
-            .map(|ch| &ch.pk)
-            .chain(&report.rebuilt)
-            .collect();
-        for id in ids {
-            let row = db.get_task(id)?;
-            if row == tasks.get(id) {
-                continue;
-            }
-            tasks.refresh_synced(id, row.clone());
-            events.push(match row {
-                Some(row) => PoolEvent::TaskUpdated(row),
-                None => PoolEvent::TaskRemoved {
-                    task_id: id.clone(),
-                },
-            });
-        }
-        drop(tasks);
-        // Records synced from another host belong to its log, so these are only sent,
-        // but under the same rule as every session publish: the table's current record,
-        // or the removal while it is gone, in order.
-        let _order = self.publish_order();
-        for event in events {
-            let event = match event {
-                PoolEvent::TaskUpdated(task) => match self.current_task(&task.id) {
-                    Some(task) => PoolEvent::TaskUpdated(task),
-                    None => continue,
-                },
-                PoolEvent::TaskRemoved { task_id } => match self.current_task(&task_id) {
-                    Some(task) => PoolEvent::TaskUpdated(task),
-                    None => {
-                        self.event_log().note_session(&task_id, None);
-                        PoolEvent::TaskRemoved { task_id }
-                    }
-                },
-                other => other,
-            };
-            let _ = self.inner.events.send(event);
-        }
-        Ok(())
-    }
-
-    /// Returns active declarative routing config summary and routing capability plugins.
-    pub fn routing_status(&self) -> RoutingStatus {
-        let home = self.effective_home_dir();
-        let (config_path, config) = load_routing_config(&home);
-        RoutingStatus {
-            config_path: config_path.map(|p| p.display().to_string()),
-            rule_count: config.rules.len(),
-            bucket_count: config.buckets.len(),
-            route_dispatch_plugin: self
-                .inner
-                .plugins
-                .active_capability_plugin("route_dispatch"),
-        }
     }
 
     /// Returns the configured persistence file path, if any.

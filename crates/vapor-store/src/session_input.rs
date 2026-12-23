@@ -4,7 +4,7 @@
 //! Host-only receipts. The body lives in the queue only until withdrawal or the
 //! irreversible claim. No prompt enters task metadata, sync, or a receipt.
 
-use crate::{SqliteConn, VaporStore, forum_quotes::TextCheck, selection_effects::Refusal};
+use crate::{SqliteConn, VaporStore, selection_effects::Refusal};
 use sha2::{Digest, Sha256};
 use vapor_proto::{
     selection_effects::{SelectionBinding, WrapperObservation, request_id},
@@ -216,7 +216,6 @@ impl VaporStore {
         target: &Target,
         binding: &SelectionBinding,
         now: u64,
-        check: &TextCheck<'_>,
     ) -> Result<Option<ClaimedInput>> {
         let host = target.subject.host_id.as_str();
         self.selection_tx(host, |tx, _| {
@@ -228,15 +227,12 @@ impl VaporStore {
                  WHERE subject=?1 AND phase='queued' ORDER BY rowid LIMIT ?2",
                 &[subject.as_str().into(), MAX_QUEUED.into()],
             )?;
-            // Reject inaccessible quotes without losing the next eligible turn.
+            // A turn that can't be delivered must not hold up the next one.
             for row in rows {
                 let id = row.get_string(0);
                 // A turn that an older Vapor queued for a phone has no text here.
                 let text = row.get_string(1);
-                if !valid_text(&text)
-                    || !request_id(&id)
-                    || !check(&text)?
-                    || crate::scrub_text_secrets(&text).1 != 0
+                if !valid_text(&text) || !request_id(&id) || crate::scrub_text_secrets(&text).1 != 0
                 {
                     finish(tx, host, &id, "refused")?;
                     continue;
@@ -334,7 +330,7 @@ mod tests {
         assert_eq!(receipt.phase, Phase::OutcomeUnknown);
         assert_eq!(db.reserve_steer(&send, true, 11).unwrap(), (receipt, false));
         assert!(
-            db.claim_input(&send.target, &receiver(), 12, &|_| Ok(true))
+            db.claim_input(&send.target, &receiver(), 12)
                 .unwrap()
                 .is_none()
         );
@@ -357,35 +353,9 @@ mod tests {
         assert_eq!(db.reserve_steer(&send, true, 16).unwrap(), (receipt, false));
     }
 
+    // An older Vapor queued turns for a phone without their text.
     #[test]
-    fn a_turn_without_text_from_an_older_vapor_is_refused() {
-        let db = VaporStore::open_in_memory("host").unwrap();
-        let send = input();
-        db.queue_input(&send, 10).unwrap();
-        {
-            let guard = db.inner.lock().unwrap();
-            guard
-                .conn
-                .exec_batch("UPDATE _vapor_session_input SET body=''")
-                .unwrap();
-        }
-        assert!(
-            db.claim_input(&send.target, &receiver(), 12, &|_| Ok(true))
-                .unwrap()
-                .is_none()
-        );
-        let key = InputKey {
-            subject: send.target.subject,
-            request_id: send.request_id,
-        };
-        assert_eq!(
-            db.input_status(&key, 12, false).unwrap().phase,
-            Phase::Refused
-        );
-    }
-
-    #[test]
-    fn withdrawn_quote_does_not_strand_the_next_queued_turn() {
+    fn a_turn_without_text_is_refused_and_does_not_hold_up_the_next() {
         let db = VaporStore::open_in_memory("host").unwrap();
         let first = input();
         let next = SendInput {
@@ -394,15 +364,24 @@ mod tests {
             ..first.clone()
         };
         db.queue_input(&first, 5).unwrap();
+        {
+            let guard = db.inner.lock().unwrap();
+            guard
+                .conn
+                .exec_batch("UPDATE _vapor_session_input SET body=''")
+                .unwrap();
+        }
         db.queue_input(&next, 5).unwrap();
-        let claim = db
-            .claim_input(&first.target, &receiver(), 6, &|s| Ok(s != first.text))
-            .unwrap();
+        let claim = db.claim_input(&first.target, &receiver(), 6).unwrap();
+        assert_eq!(claim.map(|c| c.request_id), Some(next.request_id.clone()));
+        let key = InputKey {
+            subject: first.target.subject,
+            request_id: first.request_id,
+        };
         assert_eq!(
-            claim.as_ref().map(|c| &c.request_id),
-            Some(&next.request_id)
+            db.input_status(&key, 7, false).unwrap().phase,
+            Phase::Refused
         );
-        assert_eq!(db.queue_input(&first, 7).unwrap().phase, Phase::Refused);
         assert_eq!(
             db.queue_input(&next, 7).unwrap().phase,
             Phase::OutcomeUnknown
@@ -429,7 +408,7 @@ mod tests {
             assert_eq!(db.queue_input(&fresh, 6).unwrap().phase, Phase::Queued);
             assert_eq!(db.queue_input(&previous, 6).unwrap().phase, Phase::Refused);
             let claim = db
-                .claim_input(&fresh.target, &receiver(), 7, &|_| Ok(true))
+                .claim_input(&fresh.target, &receiver(), 7)
                 .unwrap()
                 .unwrap();
             assert_eq!(claim.request_id, fresh.request_id);
@@ -450,28 +429,17 @@ mod tests {
         let mut other = send.clone();
         other.target.subject.session_id = "first".into();
         assert_eq!(db.queue_input(&other, 6), Err(Refusal::Conflict));
-        assert!(
-            db.claim_input(&other.target, &b, 6, &|_| Ok(true))
-                .unwrap()
-                .is_none()
-        );
+        assert!(db.claim_input(&other.target, &b, 6).unwrap().is_none());
         other = send.clone();
         other.text.push('s');
         assert_eq!(db.queue_input(&other, 6), Err(Refusal::Conflict));
-        let line = db
-            .claim_input(&send.target, &b, 7, &|_| Ok(true))
-            .unwrap()
-            .unwrap();
+        let line = db.claim_input(&send.target, &b, 7).unwrap().unwrap();
         assert_eq!(line.text, send.text);
         assert_eq!(
             db.queue_input(&send, 8).unwrap().phase,
             Phase::OutcomeUnknown
         );
-        assert!(
-            db.claim_input(&send.target, &b, 8, &|_| Ok(true))
-                .unwrap()
-                .is_none()
-        );
+        assert!(db.claim_input(&send.target, &b, 8).unwrap().is_none());
         assert_eq!(
             db.input_status(&key, 8, true).unwrap().phase,
             Phase::OutcomeUnknown
@@ -514,16 +482,8 @@ mod tests {
             }
             let mut changed = send.target.clone();
             changed.generation = "f".repeat(32);
-            assert!(
-                db.claim_input(&changed, &b, now, &|_| Ok(true))
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                db.claim_input(&send.target, &b, now, &|_| Ok(true))
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(db.claim_input(&changed, &b, now).unwrap().is_none());
+            assert!(db.claim_input(&send.target, &b, now).unwrap().is_none());
             assert_eq!(db.input_status(&key, now, false).unwrap().phase, phase);
         }
     }
