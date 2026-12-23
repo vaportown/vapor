@@ -40,6 +40,8 @@ use vapor_store::{
 mod fallback;
 #[path = "summary_limit.rs"]
 mod limit;
+#[path = "summary_price.rs"]
+mod pricing;
 
 #[derive(Deserialize)]
 struct Segment {
@@ -487,6 +489,7 @@ pub(crate) async fn qualified_helper(
 }
 
 pub(crate) struct Headroom {
+    reference: pricing::Reference,
     meter: crate::trail::Capacity,
     pub(crate) quote: CapacityQuote,
 }
@@ -514,7 +517,6 @@ async fn headroom(
         max,
     };
     let path = crate::trail::executable()?;
-    let model = mission_routing::forecast_model(account.provider, &route.model)?;
     let db = db.clone();
     let host = state.host_id().0.clone();
     let quote = crate::blocking::run(move || db.summary_capacity(&host, observed))
@@ -522,14 +524,14 @@ async fn headroom(
         .ok()?
         .ok()?;
     // Leave at least the same allowance for interactive work after this call.
-    let fit = crate::trail::forecast_with_timeout(
+    let fuel = max.checked_mul(2)?.checked_add(quote.charged_since)? as f64 / 1_000_000.0;
+    let (reference, fit) = pricing::forecast(
         &path,
         &meter.identity.key,
-        Some(max.checked_mul(2)?.checked_add(quote.charged_since)? as f64 / 1_000_000.0),
-        Some(model),
-        // A summary runs in the background. Large local histories can take
-        // longer than the interactive forecast deadline.
-        std::time::Duration::from_secs(15),
+        fuel,
+        account.provider,
+        &route.model,
+        pricing::cache_path(),
     )
     .await?;
     let now = DaemonState::now_secs();
@@ -543,7 +545,11 @@ async fn headroom(
             .await
             .as_ref()
             == Some(&meter);
-    fits.then_some(Headroom { meter, quote })
+    fits.then_some(Headroom {
+        meter,
+        quote,
+        reference,
+    })
 }
 
 struct SummaryLimit<'a> {
@@ -823,24 +829,6 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     }
 }
 
-async fn price(
-    path: &Path,
-    provider: ProviderKind,
-    model: &str,
-    usage: &vapor_providers::digest::Usage,
-) -> Option<(u64, String)> {
-    let model = mission_routing::forecast_model(provider, model)?;
-    let provider = vapor_providers::trail::provider(provider);
-    let quote=trail(path,"helper-receipt",&json!({"provider":provider,"model":model,"input":usage.input_tokens,
-        "output":usage.output_tokens,"cache_read":usage.cache_read_input_tokens,"cache_write":usage.cache_creation_input_tokens,
-        "cache_write_1h":usage.cache_creation.as_ref().map(|c|c.ephemeral_1h_input_tokens)})).await?;
-    let amount = quote["microfuel"].as_u64()?;
-    let basis = quote["basis"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)?;
-    Some((amount, basis.to_owned()))
-}
-
 // A useful turn can keep the previous chapter when no boundary is known.
 enum Publication {
     EstimateLimit,
@@ -1022,16 +1010,13 @@ impl Job<'_> {
         };
         let fallback::Receipt {
             mut attempt,
-            model,
-            provider,
+            reference,
         } = self
             .dispatch(selection, &record, (generation, prev), (&prompt, &preview))
             .await?;
         let usage = attempt.usage.take().ok_or("usage")?;
-        let (amount, basis) = match provider {
-            Some(provider) => price(&self.path, provider, &model, &usage)
-                .await
-                .ok_or("usage")?,
+        let (amount, basis) = match reference {
+            Some(reference) => reference.price(&self.path, &usage).await.ok_or("usage")?,
             None if usage.input_tokens > 0 && usage.output_tokens > 0 => {
                 (0, "ollama-local".to_owned())
             }
@@ -1250,7 +1235,7 @@ impl Job<'_> {
         token: vapor_proto::LeaseToken,
         generation: u64,
         previous: u64,
-        Headroom { meter, quote }: Headroom,
+        Headroom { meter, quote, .. }: Headroom,
     ) -> Result<Reservation, &'static str> {
         let db = self.db.clone();
         let m = route.model.clone();
@@ -1721,8 +1706,8 @@ async fn local_status_members_fit_the_metadata_pipe_without_widening_selection()
 // [sessions.chapters]
 /// What the database and the index do for one summary: a finished turn is queued, paid for,
 /// and given a chapter.
-#[test]
-fn a_finished_turn_gets_a_chapter_with_a_summary() {
+#[tokio::test]
+async fn a_finished_turn_gets_a_chapter_with_a_summary() {
     use vapor_events::{Append, Class, EventType, Subject, Timestamp, Trust};
     const HOST: &str = "local-host";
     const SESSION: &str = "claude:0123456789abcdef01234567";
@@ -1796,18 +1781,61 @@ fn a_finished_turn_gets_a_chapter_with_a_summary() {
         .reserve_summary(
             (&approval, &grant),
             lineage,
-            ("claude-sonnet-4", "low"),
+            ("claude-sonnet-5-6", "low"),
             quote,
             14,
             |_, _| Ok(Some(())),
         )
         .unwrap();
     assert!(matches!(reserved, Reserved::Granted));
+    // Trail knows the previous Sonnet. The reservation still names the model we ran.
+    let bin = dir.path().join("trail");
+    vapor_test_support::write_executable(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    forecast)
+        case "$7" in
+            claude-sonnet-5-6) priced=false ;;
+            claude-sonnet-5-5) priced=true ;;
+            *) exit 1 ;;
+        esac
+        printf '{"account":"login","has_reference_price":%s}\n' "$priced" ;;
+    helper-receipt)
+        grep -Fq '"model":"claude-sonnet-5-5"' || exit 1
+        echo '{"microfuel":123456,"basis":"fixture"}' ;;
+    *) exit 1 ;;
+esac
+"#,
+        0o700,
+    );
+    let (reference, _) = pricing::forecast(
+        &bin,
+        "login",
+        4.0,
+        ProviderKind::Claude,
+        "claude-sonnet-5-6",
+        None,
+    )
+    .await
+    .unwrap();
+    let usage = vapor_providers::digest::Usage {
+        input_tokens: 123,
+        output_tokens: 45,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_creation: None,
+    };
+    let (microfuel, basis) = reference.price(&bin, &usage).await.unwrap();
     let cost = Measured {
-        microfuel: 100,
-        basis: "fixture",
+        microfuel,
+        basis: &basis,
     };
     assert!(db.charge_summary(HOST, &grant, lineage, cost, 15).unwrap());
+    let status = db.auto_summary_status(HOST, 15).unwrap();
+    assert_eq!(status.daily_microfuel, 20_000_000);
+    assert_eq!(status.used_microfuel, 123_456);
     let commit = db
         .with_summary_approval(&approval, 16, || {
             let text = history::DigestText {

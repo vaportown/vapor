@@ -22,8 +22,7 @@ pub(super) struct Selection<'i> {
 
 pub(super) struct Receipt {
     pub(super) attempt: Attempt,
-    pub(super) model: String,
-    pub(super) provider: Option<ProviderKind>,
+    pub(super) reference: Option<pricing::Reference>,
 }
 
 impl Job<'_> {
@@ -95,7 +94,7 @@ impl Job<'_> {
                 Err(_) => continue,
             };
             let quoted = affordable(input, abbreviated, self.grant.max_microfuel, |part| {
-                estimate(&self.path, &seat.0, part)
+                estimate(&self.path, &seat.3.reference, part)
             })
             .await;
             match quoted {
@@ -138,6 +137,7 @@ impl Job<'_> {
             Helper::Subscription(seat) => {
                 let (route, account, lease, headroom) = *seat;
                 let payer = headroom.meter.identity.key.clone();
+                let reference = headroom.reference.clone();
                 // The live client can take seconds to initialize. Recheck
                 // the source, payer and current grant after it is ready.
                 let reserve = async {
@@ -164,8 +164,7 @@ impl Job<'_> {
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,
-                    provider: Some(account.provider),
-                    model: route.model,
+                    reference: Some(reference),
                 })
             }
             Helper::Local(model) => {
@@ -188,8 +187,7 @@ impl Job<'_> {
                     .await?;
                 Ok(Receipt {
                     attempt,
-                    provider: None,
-                    model: name,
+                    reference: None,
                 })
             }
         }
@@ -304,9 +302,10 @@ async fn affordable<'i, F: std::future::Future<Output = Option<u64>>>(
     }
 }
 
-async fn estimate(path: &Path, route: &ModelRoute, input: &Input<'_>) -> Option<u64> {
+async fn estimate(path: &Path, reference: &pricing::Reference, input: &Input<'_>) -> Option<u64> {
     let usage = estimated_usage(input)?;
-    price(path, route.provider, &route.model, &usage)
+    reference
+        .price(path, &usage)
         .await
         .map(|(cost, _)| cost)
         .filter(|&n| n > 0)
