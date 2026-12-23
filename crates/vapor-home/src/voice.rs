@@ -280,7 +280,9 @@ impl Talk {
         self.fail(match self.now.state {
             State::Starting => "Voice didn't start. Press F2 to try again.",
             // A prompt that lacks its last words must not start a session.
-            State::Finishing => "The last words are missing. Read the prompt before you start it.",
+            State::Finishing => {
+                "The last words may be wrong or missing. Read the prompt before you start it."
+            }
             _ => "Voice stopped. Press F2 to go on.",
         })
     }
@@ -338,6 +340,9 @@ impl Talk {
                 self.now.levels[LEVELS - 1] = level.min(7);
                 return self.moved(at);
             }
+            // The recognizer never confirmed this draft. In silence it may guess a "no" at its end,
+            // and no session may start with that unread.
+            (Line::Over, _) if !self.now.draft.is_empty() => return self.lose(),
             (Line::Over, _) => return self.end(Heard::Over),
             (Line::Failed { why }, _) => {
                 return match why {
@@ -716,8 +721,8 @@ impl Voice {
     }
 
     /// Close the microphone and hand over the last words. [`Heard::Over`] comes after them. When
-    /// the recognizer says nothing for a second and a half, the draft becomes words, and
-    /// [`Heard::Failed`] comes. When nothing listens, nothing follows.
+    /// the recognizer ends without confirming the draft, or says nothing for a second and a half,
+    /// the draft becomes words, and [`Heard::Failed`] comes. When nothing listens, nothing follows.
     pub fn finish(&self) {
         let mut talk = self.talk();
         match talk.now.state {
@@ -965,7 +970,7 @@ mod tests {
         talk.take(line(r#"{"is":"level","level":3}"#), after(3000));
         assert!(!talk.late(after(3499), &limits));
         assert!(talk.late(after(3500), &limits));
-        let why = "The last words are missing. Read the prompt before you start it.";
+        let why = "The last words may be wrong or missing. Read the prompt before you start it.";
         let words = |text: &str| Heard::Words(text.into());
         let all = [
             words("Open the folder,"),
@@ -973,6 +978,27 @@ mod tests {
             Heard::Failed(why.into()),
         ];
         assert_eq!(talk.heard, all);
+    }
+
+    #[test]
+    fn enter_starts_nothing_with_a_word_that_the_recognizer_never_confirmed() {
+        let voice = listening();
+        voice.finish();
+        voice.say(r#"{"is":"draft","text":"no"}"#);
+        voice.say(r#"{"is":"over"}"#);
+        let heard = voice.heard();
+        let [Heard::Words(words), Heard::Failed(why)] = &heard[..] else {
+            panic!("{heard:?}");
+        };
+        assert!(words == "no" && why.contains("Read the prompt"), "{why}");
+
+        // Mostly it takes such a word back.
+        let voice = listening();
+        voice.say(r#"{"is":"draft","text":"no"}"#);
+        voice.finish();
+        voice.say(r#"{"is":"words","text":""}"#);
+        voice.say(r#"{"is":"over"}"#);
+        assert_eq!(voice.heard(), [Heard::Over]);
     }
 
     #[test]
