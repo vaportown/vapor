@@ -789,6 +789,17 @@ fn times_are_short_and_on_the_readers_clock() {
 }
 
 #[test]
+fn a_known_time_keeps_its_minutes_when_about_an_hour_is_left() {
+    let now = NOW + 47 * MINUTE;
+    let says = |left| when(now + left, now, 0);
+    assert_eq!(says(HOUR - 31), "in 59m");
+    for left in [HOUR - 30, HOUR - 1, HOUR] {
+        assert_eq!(says(left), "4:47pm", "{left} seconds are left");
+    }
+    assert_eq!(until(now + HOUR - 30, now, 0), "until 4:47pm");
+}
+
+#[test]
 fn a_login_goes_on_at_its_own_speed_until_its_reset() {
     let mut meter = History {
         age: 0,

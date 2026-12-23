@@ -699,6 +699,15 @@ fn a_login_that_stopped_says_why_and_until_when() {
 }
 
 #[test]
+fn a_reset_more_than_a_week_away_is_a_date_at_every_width() {
+    let home = one(|login| login.windows[0].resets = Some(NOW + 8 * 24 * HOUR));
+    for width in [33, 48, 76] {
+        let row = Usage::default().lines(&home, &cx(width)).remove(0).text();
+        assert!(row.contains(" 1 Jan"), "{width} cells: {row}");
+    }
+}
+
+#[test]
 fn a_speed_says_only_what_has_been_measured() {
     let mut home = one(|_| {});
     let mut says = |speed, usual_speed| {
