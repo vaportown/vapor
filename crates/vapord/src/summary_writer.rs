@@ -1730,7 +1730,7 @@ async fn a_finished_turn_gets_a_chapter_with_a_summary() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vapor.db");
     let db = VaporStore::open(&path, HOST).unwrap();
-    db.set_auto_summary(HOST, "all", 20, 2, 10).unwrap();
+    db.set_auto_summary(HOST, "claude", 20, 2, 10).unwrap();
     db.upsert_task(
         &serde_json::from_value(json!({
             "id": "task", "prompt": "review", "title": "review", "provider": "claude",
