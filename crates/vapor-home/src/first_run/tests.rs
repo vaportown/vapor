@@ -4,6 +4,7 @@
 use super::*;
 use crate::sample;
 use Found::{Asking, NotInstalled, SignedIn, SignedOut};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use vapor_proto::home::Refusal;
@@ -141,8 +142,8 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
     let narrow = Cx { width: 27, ..WIDE };
     let mut asked = sample::quiet();
     asked.summaries = Summaries::NotAsked;
-    for home in [sample::first_run(), asked] {
-        let part = FirstRun::showing(here(SignedIn, SignedOut, NotInstalled));
+    for home in [sample::first_run(), asked, sample::quiet()] {
+        let part = FirstRun::without_key(here(SignedIn, SignedOut, NotInstalled));
         let lines = part.lines(&home, &narrow);
         let to_press = |line: &Line| {
             let pill = |piece: &&Piece| matches!(piece, Piece::Text { tap: Some(_), .. });
@@ -190,6 +191,7 @@ struct Fake {
     calls: Mutex<Sender<String>>,
     answers: Mutex<Receiver<Result<(), String>>>,
     pauses: Mutex<Sender<Sender<()>>>,
+    lacks_key: AtomicBool,
 }
 
 impl Fake {
@@ -228,6 +230,16 @@ impl Computer for Fake {
     fn show_page(&self, program: Program) -> Result<(), String> {
         self.call(format!("page of {program:?}"))
     }
+
+    fn lacks_key(&self) -> bool {
+        self.lacks_key.load(SeqCst)
+    }
+
+    fn add_key(&self) -> Result<(), String> {
+        self.call("add the key".into())?;
+        self.lacks_key.store(false, SeqCst);
+        Ok(())
+    }
 }
 
 struct Stage {
@@ -244,6 +256,10 @@ struct Stage {
 
 impl Stage {
     fn new(home: Home, here: Here) -> Self {
+        Self::in_rex(home, here, false)
+    }
+
+    fn in_rex(home: Home, here: Here, lacks_key: bool) -> Self {
         let ((call, calls), (answers, answer), (wake, woken)) = (channel(), channel(), channel());
         let (rest, pauses) = channel();
         let computer = Arc::new(Fake {
@@ -251,6 +267,7 @@ impl Stage {
             calls: Mutex::new(call),
             answers: Mutex::new(answer),
             pauses: Mutex::new(rest),
+            lacks_key: lacks_key.into(),
         });
         let part = FirstRun::new(computer.clone(), move || {
             let _ = wake.send(());
@@ -269,11 +286,15 @@ impl Stage {
         stage
     }
 
-    /// Waits until a look has reported.
+    /// Waits until a look has reported. The last one is followed by a question to Rex.
     fn wait(&mut self) {
-        self.woken.recv_timeout(PATIENCE).expect("nobody looked");
-        let left = !self.computer.here.lock().unwrap().is_ready();
-        self.pause = left.then(|| self.pauses.recv_timeout(PATIENCE).unwrap());
+        let woken = || self.woken.recv_timeout(PATIENCE).expect("nobody looked");
+        woken();
+        let ready = self.computer.here.lock().unwrap().is_ready();
+        self.pause = (!ready).then(|| self.pauses.recv_timeout(PATIENCE).unwrap());
+        if ready {
+            woken();
+        }
     }
 
     /// The pause is over, and nobody pressed anything.
@@ -402,6 +423,41 @@ fn it_looks_again_when_the_last_login_is_gone() {
     stage.part.changed(&stage.home, &WIDE);
     stage.wait();
     assert_eq!(stage.row(1), "> Sign in to Claude Code");
+}
+
+#[test]
+fn rex_gets_a_key_after_a_yes_and_a_no_is_kept() {
+    let ready = Here {
+        login: true,
+        ..here(Asking, Asking, Asking)
+    };
+    let mut asked = sample::quiet();
+    asked.summaries = Summaries::NotAsked;
+    let mut stage = Stage::in_rex(asked, ready.clone(), true);
+    // One question after the other, and none before the daemon says what is set up.
+    assert_eq!(stage.last(), "> Write summaries    No");
+    assert!(rows(&stage.part, &Home::empty()).is_empty());
+    stage.home = sample::quiet();
+    assert!(stage.row(0).contains("Cmd+J") && stage.row(1).contains("Option+Cmd+["));
+    assert_eq!(stage.last(), "> Add the key    No");
+
+    let failed = "Rex refused: the file has an error.";
+    assert_eq!(stage.does(Err(failed)), "add the key");
+    assert_eq!(stage.last(), failed);
+    stage.does(Ok(()));
+    assert!(rows(&stage.part, &stage.home).is_empty());
+
+    let home = sample::quiet();
+    let mut part = FirstRun::without_key(ready.clone());
+    assert_eq!(part.save(), serde_json::Value::Null);
+    for code in [Code::Right, Code::Enter] {
+        assert_eq!(part.key(Key::plain(code), &home, &WIDE), Did::Done);
+    }
+    assert!(rows(&part, &home).is_empty());
+    let mut next = FirstRun::without_key(ready);
+    assert_eq!(rows(&next, &home).len(), 3);
+    next.restore(part.save());
+    assert!(rows(&next, &home).is_empty());
 }
 
 #[test]
