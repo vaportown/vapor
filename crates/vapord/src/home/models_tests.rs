@@ -96,11 +96,7 @@ fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
 #[tokio::test]
 async fn a_row_has_what_some_login_offers_at_its_newest_release() {
     let place = Place::new();
-    assert_eq!(
-        read(&place.1),
-        [],
-        "without a login there is nothing to pick"
-    );
+    assert!(read(&place.1).is_empty(), "nothing to pick without a login");
 
     place
         .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
@@ -247,8 +243,8 @@ async fn a_start_is_the_first_recent_choice_and_folder_after_a_restart() {
     assert_eq!(again.folders, ["/src/site", "/src/api", "/src/old"]);
 }
 
-#[test]
-fn a_new_person_starts_in_their_own_folder() {
+#[tokio::test]
+async fn a_new_person_starts_in_their_own_folder() {
     let place = Place::new();
     assert_eq!(last_folder(&place.1), place.0.path().to_string_lossy());
 }
@@ -258,7 +254,7 @@ async fn a_damaged_file_costs_the_choices_and_nothing_else() {
     let place = Place::new();
     started(&place.1, &choice(Family::Sol, Effort::Xhigh, "/src/api"));
     std::fs::write(file(&place.1).unwrap(), "{\"chosen\": tr").unwrap();
-    assert_eq!(choices(&place.1).recent, []);
+    assert!(choices(&place.1).recent.is_empty());
     started(&place.1, &choice(Family::Opus, Effort::High, "/src/api"));
     assert_eq!(choices(&place.1).recent.len(), 1);
 }
@@ -280,7 +276,8 @@ async fn a_full_meter_dims_a_model_before_the_login_is_marked() {
         }),
         ..Default::default()
     });
+    place.1.upsert_account(login).await.unwrap();
     let until = Some(now + 600);
-    let room = model_cache::room(&login, Family::Sol, now);
-    assert_eq!(room, Room::UsedUp { until });
+    let rooms = read(&place.1).remove(0).models;
+    assert!(rooms.iter().all(|m| m.room == Room::UsedUp { until }));
 }

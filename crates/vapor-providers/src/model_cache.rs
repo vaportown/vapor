@@ -748,7 +748,7 @@ mod tests {
         use vapor_proto::{BasisPoints, QuotaGroup, UsageSnapshot};
         const NOW: Secs = 1_000_000;
         let window = |used: u16, reset: Option<Secs>| QuotaWindow {
-            used: BasisPoints::new(used).unwrap(),
+            used: BasisPoints(used),
             resets_at_secs: reset,
             window_secs: 604_800,
         };
