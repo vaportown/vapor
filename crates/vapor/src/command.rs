@@ -2437,6 +2437,7 @@ async fn run_provider(
         None => (None, None),
     };
     let register_tx = event_tx.clone();
+    let sight_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
     let reset_client = client.clone();
@@ -2576,6 +2577,9 @@ async fn run_provider(
                     let _ = received.recv_timeout(wait);
                 }
             })
+            .with_sight_callback(move |sight| {
+                let _ = sight_tx.send(ToDaemon::Sight(sight));
+            })
             .with_claim_reset_callback(move |account| {
                 reset_handle
                     .block_on(reset_client.claim_reset(&account.id))
@@ -2687,6 +2691,7 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> O
     // would come between.
     let mission = vapor_proto::missions::mission_of(task).map(|(_, role)| role);
     config.auto_followup = mission.is_none();
+    config.worker = mission == Some(Role::Worker);
     mission
 }
 
@@ -3057,6 +3062,7 @@ mod tests {
             let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
             let mission = follow_record(&mut config, task);
             assert!(!follows_releases(mission, true));
+            assert_eq!(config.worker, mission == Some(Role::Worker));
             (config.auto_followup, follows_releases(mission, false))
         };
         assert_eq!(behavior(&task), (true, true));

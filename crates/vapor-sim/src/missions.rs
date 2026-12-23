@@ -10,13 +10,13 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vapor_core::missions::{
-    Do, Doing, Folder, How, Login, Manager, Outcome, Pane, Room, Seen, SeenSession, Stage, Step,
-    Tell, View, Worker, group,
+    self, Do, Doing, FUEL, Folder, How, Login, Manager, Outcome, Pane, Room, Seen, SeenSession,
+    Stage, Step, Tell, View, Worker, group,
 };
 use vapor_proto::AccountId;
 use vapor_proto::home::{Client, Family, Secs};
 use vapor_proto::missions::{
-    Act, Author, Entry, EntryKind, ManagerAnswer, MissionRecord, Status, short_name,
+    Act, Author, Entry, EntryKind, Limit, ManagerAnswer, MissionRecord, Status, short_name,
 };
 
 const T0: Secs = 1_800_000_000;
@@ -60,6 +60,8 @@ struct Mission {
     reserve: Option<Secs>,
     /// How long news waited for a turn although a login had room.
     waited: Secs,
+    /// The fuel that it used on each day.
+    used: BTreeMap<Secs, u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,6 +167,26 @@ impl Mission {
         self.log.last_mut().expect("the entry")
     }
 
+    fn week(&self, now: Secs) -> missions::Week {
+        let day = |ago| {
+            let day = now / DAY - ago;
+            let used = self.used.get(&day).copied().unwrap_or(0);
+            (u128::from(used) * FUEL, (day + 7) * DAY)
+        };
+        missions::Week {
+            days: [0, 1, 2, 3, 4, 5, 6].map(day),
+            at_least: false,
+            utc_offset: 0,
+        }
+    }
+
+    /// Whether it may start nothing, as the person would count it.
+    fn at_limit(&self, now: Secs) -> bool {
+        let week = self.used.range(now / DAY - 6..);
+        let used: u32 = week.map(|(_, used)| used).sum();
+        self.record.limit.is_some_and(|limit| used >= limit)
+    }
+
     fn permission(&mut self, at: Secs, session: &str) {
         let key = format!("permission/{}", self.record.revision);
         let entry = self.write(
@@ -215,14 +237,15 @@ impl Week {
             kinds: BTreeSet::new(),
             trace: None,
         };
-        // The last two share a folder without git, and one of them has a schedule.
-        for n in 0..4 {
-            week.add(n < 2, (n == 3).then_some(8 * HOUR));
+        // The last two share a folder without git, and one of them has a schedule. The second
+        // and the fourth have a limit.
+        for (n, limit) in [None, Some(150), None, Some(60)].into_iter().enumerate() {
+            week.add(n < 2, (n == 3).then_some(8 * HOUR), limit);
         }
         week
     }
 
-    fn add(&mut self, own: bool, every: Option<Secs>) {
+    fn add(&mut self, own: bool, every: Option<Secs>, limit: Option<u32>) {
         let id = format!("m-{}", self.missions.len());
         let chat = format!("{id}-chat");
         let record = MissionRecord {
@@ -239,6 +262,7 @@ impl Week {
             chat: Some(chat.clone()),
             max_workers: 3,
             models: Vec::new(),
+            limit,
             read_to: 0,
             last_line: 0,
             revision: 1,
@@ -258,6 +282,7 @@ impl Week {
             last_start: 0,
             reserve: None,
             waited: 0,
+            used: BTreeMap::new(),
         };
         let brief = mission.record.brief.clone();
         mission.write(T0, Author::Person, EntryKind::Brief, brief);
@@ -383,7 +408,7 @@ impl Week {
     fn goes_on(&mut self, id: &str) {
         let roll = if self.faults { self.within(0, 99) } else { 0 };
         let (short, long) = (self.within(0, 90), self.within(MINUTE, 3 * HOUR));
-        let now = self.now;
+        let (now, fuel) = (self.now, self.within(1, 12) as u32);
         let session = self.sessions.get_mut(id).expect("such a session");
         if session.closed() {
             // The program around a client ends a little later.
@@ -409,6 +434,11 @@ impl Week {
         };
         session.does(doing, now, next);
         session.mute = what == "silence";
+        if works {
+            let its = |m: &&mut Mission| id.starts_with(&format!("{}-", m.record.id));
+            let mission = self.missions.iter_mut().find(its).expect("its mission");
+            *mission.used.entry(now / DAY).or_default() += fuel;
+        }
         self.happened(what);
     }
 
@@ -576,6 +606,7 @@ impl Week {
             rex: false,
             folder: Folder::Own,
             usual: Family::Opus,
+            week: Some(self.missions[i].week(self.now)),
         };
         let step = self.missions[i].view(&seen, self.now);
         if let Ok((step, _)) = step.act(&Author::Chat, act) {
@@ -637,6 +668,7 @@ impl Week {
                 }
             },
             usual: Family::Opus,
+            week: Some(mission.week(self.now)),
         }
     }
 
@@ -697,6 +729,9 @@ impl Week {
                     if tried.contains(&what) {
                         continue;
                     }
+                    if self.missions[i].at_limit(self.now) && self.is_work(&what) {
+                        return Err(format!("m-{i} is at its limit, and wants {what:?}"));
+                    }
                     tried.push(what.clone());
                     rests = false;
                     current = false;
@@ -719,6 +754,19 @@ impl Week {
             }
         }
         Err("the missions don't come to rest".into())
+    }
+
+    /// Whether something would use fuel that isn't used yet.
+    fn is_work(&self, what: &Do) -> bool {
+        match what {
+            Do::Type { .. } => true,
+            // Rex may have the request already, or the person opened the session.
+            Do::Open { key, session, .. } => {
+                let session = self.sessions.get(session.as_ref().unwrap_or(key));
+                !self.asked.contains_key(key) && session.is_none_or(Session::closed)
+            }
+            Do::OpenChat { .. } | Do::Settle { .. } | Do::Close { .. } => false,
+        }
     }
 
     fn look(
@@ -771,6 +819,15 @@ impl Week {
             return Err("the manager can't be read back".into());
         }
         mission.busy = step.busy();
+        let full = |manager: &Manager| manager.limit.full.is_some();
+        match (full(&mission.manager), full(&manager), step.limit) {
+            (false, true, _) => self.kinds.insert("limit reached"),
+            (true, false, Some(_)) => self.kinds.insert("limit raised"),
+            (true, false, None) if step.status == Status::Active => {
+                self.kinds.insert("below the limit again")
+            }
+            _ => false,
+        };
         mission.manager = manager;
         for line in step.lines {
             if line.key.is_some() && mission.log.iter().any(|e| e.key == line.key) {
@@ -786,12 +843,17 @@ impl Week {
         record.check_at = step.check_at;
         record.run_at = step.run_at;
         record.read_to = record.read_to.max(step.read_to);
+        record.limit = step.limit.map_or(record.limit, Limit::fuel);
         record.revision += 1;
         for key in step.withdraw {
             mission.questions.remove(&key);
         }
         for question in step.asks {
-            mission.questions.insert(question.key, question.choices);
+            let limit = question.key == "fuel-limit";
+            let open = mission.questions.insert(question.key, question.choices);
+            if limit && open.is_some() {
+                return Err("it asked about its limit twice".into());
+            }
         }
         let turn = mission.manager.turn.as_ref();
         if mission.run.map(|(id, _)| id) == turn.map(|turn| turn.id) {
@@ -810,6 +872,7 @@ impl Week {
                 && matches!(entry.kind, EntryKind::Answer | EntryKind::Message)
         });
         mission.last_start = turn.read;
+        *mission.used.entry(now / DAY).or_default() += 1;
         mission.began.retain(|at| now < at + HOUR);
         mission.began.push(now);
         if mission.began.len() > 6 && !requested {
@@ -1066,6 +1129,11 @@ impl Week {
             if turn.is_some() && !active {
                 return Err(format!("{id} isn't active and thinks"));
             }
+            let full = m.manager.limit.full;
+            let past = full.is_some_and(|full| full.until <= now);
+            if active && (past || full.is_some() != m.at_limit(now)) {
+                return Err(format!("{id} is wrong about its limit: {full:?}"));
+            }
             let next = m.record.check_at.is_some_and(|at| at > now);
             if active && !next && turn.is_none() {
                 return Err(format!("{id} stands still"));
@@ -1073,7 +1141,9 @@ impl Week {
             let unread = &m.log[m.record.read_to as usize..];
             let sessions = &self.sessions;
             let news = |e: &Entry| match e.kind {
-                EntryKind::Answer | EntryKind::Problem => true,
+                // The rules carry out what the person answers about the limit.
+                EntryKind::Answer => !e.text.starts_with("fuel-limit?"),
+                EntryKind::Problem => true,
                 EntryKind::Result => {
                     let its = e.session.as_ref().and_then(|id| sessions.get(id));
                     m.record.every_secs.is_none() && its.is_some_and(|s| s.doing != Doing::Working)
@@ -1105,9 +1175,10 @@ impl Week {
                     if let Some(old) = old.filter(|_| !m.record.done) {
                         return Err(format!("nobody read this in {id}: {old:?}"));
                     }
+                    let limited = m.at_limit(self.now);
                     let waits = |stage: &Stage| match stage {
                         Stage::Opening { since, .. } => since + 15 * MINUTE < self.now,
-                        stage => *stage == Stage::Queued,
+                        stage => *stage == Stage::Queued && !limited,
                     };
                     if let Some(w) = m.manager.workers.iter().find(|w| waits(&w.stage)) {
                         return Err(format!("{id} never opened {w:?}"));
@@ -1498,7 +1569,7 @@ fn a_jumping_clock_cannot_refill_the_mission_budget() -> Result<(), String> {
     Ok(())
 }
 
-// [missions.next-check] [missions.start-once]
+// [missions.wait] [missions.start-once]
 #[test]
 fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
     let weeks: Vec<_> = std::thread::scope(|scope| {
@@ -1517,6 +1588,7 @@ fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
     }
     let expected = [
         "answer that doesn't fit",
+        "below the limit again",
         "broken answer",
         "closed group",
         "closed pane",
@@ -1526,6 +1598,8 @@ fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
         "failing Git",
         "late pane",
         "limit in a turn",
+        "limit raised",
+        "limit reached",
         "pane given up",
         "pause or reopening",
         "Rex goes away",

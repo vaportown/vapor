@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use vapor_core::missions::manager_model;
 use vapor_core::ranking::{
-    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, rank_key, reserve_holders,
+    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, per_token, rank_key,
+    reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{
@@ -375,12 +376,6 @@ pub(crate) async fn manager_room(
         clients.contains(&row.provider) && crate::trail::local_enrollment(row, state.host_id())
     });
     room_for_manager(&rows, state.host_id(), avoid, repairs, now)
-}
-
-/// A login that is signed in and shows no limit is billed for each token.
-fn per_token(row: &AccountRecord) -> bool {
-    let limit = |usage: &UsageSnapshot| usage.five_hour.is_some() || usage.weekly.is_some();
-    row.readiness == AccountReadiness::Ready && !row.usage.as_ref().is_some_and(limit)
 }
 
 fn room_for_manager(
@@ -767,6 +762,10 @@ mod tests {
         let later = login("codex:later", 5_000, 300_000);
         let free = ManagerRoom::Free(later.id.clone());
         assert_eq!(room(&[full.clone(), later], &[]), free);
+        // On the other client, too, the last tenth is for managers.
+        let last = login("codex:last", 900, 300_000);
+        let reserve = ManagerRoom::Reserve(last.id.clone());
+        assert_eq!(room(&[full.clone(), last], &[]), reserve);
         let until = Some(NOW + 200_000);
         assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
     }

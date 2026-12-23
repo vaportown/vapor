@@ -9,7 +9,7 @@
 use super::{GONE, Item, NONE, OUTSIDE, Section, Sessions, Show, open, rows};
 use crate::find::Marked;
 use crate::tiles;
-use crate::view::{Code, Cx, Did, Group, Key, Line, Part, Piece, Tap, Tiles, Tone};
+use crate::view::{Code, Cx, Did, Group, Key, Line, Piece, Tap, Tiles, Tone};
 use std::cmp::Reverse;
 use vapor_core::find::{At, Text};
 use vapor_proto::home::{Chapter, Home, Session};
@@ -45,21 +45,14 @@ impl Sessions {
             last: !sections.is_empty(),
             ..Group::default()
         });
+        let field = self.open.then(|| self.field_rows(home, cx));
+        let field = field.into_iter().flatten().map(|(_, line)| line);
         Tiles {
-            head: self.top(home, cx),
+            field: field.collect(),
             groups: sections.iter().map(|s| self.group(s)).chain(last).collect(),
             at,
             low: sections.is_empty() || self.searches() || self.show == Show::Closed,
         }
-    }
-
-    /// The heading, and the search while it is open.
-    fn top(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let head = self.head(home, cx).into_iter();
-        let head = head.flat_map(|head| head.rows(cx.width, false, cx.focused));
-        let field = self.open.then(|| self.field_rows(home, cx));
-        let field = field.into_iter().flatten().map(|(_, line)| line);
-        head.chain(field).collect()
     }
 
     fn group(&self, section: &Section) -> Group {
@@ -147,13 +140,16 @@ impl Sessions {
         };
         let recent = home.recent(&session.id);
         let chapters = self.chapters_of(session, home);
-        let at = match self.found.get(&session.id).map(|found| found.at) {
-            Some(At::Chapter(n)) => n,
-            Some(At::Title | At::Summary) => 0,
-            None => return tiles::preview(session, recent, &chapters, home, cx),
-        };
+        // The chapter with the highlight has only its title in the list.
+        let has_key = |chapter: &&Chapter| key == rows::chapter_key(chapter);
+        let at = chapters.iter().position(has_key);
+        let at = at.or_else(|| match self.found.get(&session.id)?.at {
+            At::Chapter(n) => Some(n),
+            At::Title | At::Summary => None,
+        });
+        let chapters = (&chapters[..], at.unwrap_or_default());
         let mark = |text: &str, kind, tone| self.marks(session, text, kind, tone);
-        tiles::found(session, recent, (&chapters[..], at), home, cx, &mark)
+        tiles::found(session, recent, chapters, home, cx, &mark)
     }
 }
 

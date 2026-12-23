@@ -1389,10 +1389,11 @@ pub fn handoff_progress(
             last = Unknown;
             continue;
         };
-        let at = match provider {
-            ProviderKind::Antigravity => record_ms(&row["created_at"]),
-            _ => record_ms(&row["timestamp"]),
-        };
+        // Antigravity writes whole seconds. That of the start holds what came right after it.
+        let at = record_latest_ms(match provider {
+            ProviderKind::Antigravity => &row["created_at"],
+            _ => &row["timestamp"],
+        });
         if at.is_some_and(|at| at < started_ms) {
             last = Unknown;
             continue;
@@ -1502,31 +1503,33 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
 }
 
 /// What the agent was asked, and what of it is finished. The words of an answer stay with their
-/// client, so only its place counts: it is an end when no work followed it. The news of a
-/// background job and Vapor's word to go on after a server error are part of the work.
+/// client, so only its place counts. It is an end when no work followed it, and so is a step
+/// that the person stopped. The news of a background job and Vapor's word to go on after a
+/// server error are part of the work.
 pub(crate) fn agy_asked(steps: &[Value], most: usize) -> HandoffHistory {
     let mut history = HandoffHistory::new(most);
-    let mut answered = false;
+    let mut ended = false;
     for step in steps {
         match agy_handoff_step(step) {
             Some(AgyStep::Request(text)) => {
-                if answered && !text.starts_with(CONTINUE_PROMPT) {
+                if ended && !text.starts_with(CONTINUE_PROMPT) {
                     history.close();
                 }
-                answered = false;
+                ended = false;
                 let (role, text) = ("user".into(), text.into());
                 history.push(PublicTurn { role, text }, false);
             }
             Some(AgyStep::Tool) => {
-                answered = false;
+                ended = false;
                 history.ran_tool();
             }
-            Some(AgyStep::Answer) => answered = true,
-            None if crate::completed_turn::agy_news(step).is_some() => answered = false,
+            Some(AgyStep::Answer) => ended = true,
+            None if crate::completed_turn::agy_news(step).is_some() => ended = false,
+            None if step["status"] == "CANCELED" => ended = true,
             Some(AgyStep::Ignore) | None => {}
         }
     }
-    if answered {
+    if ended {
         history.close();
     }
     history

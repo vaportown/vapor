@@ -89,6 +89,12 @@ pub fn nine() -> Home {
         to_claim: 0,
     };
     usage.clients[2].left = Some(96);
+    // The curve never reaches the bottom: mia's login resets with most of its week left.
+    usage.outlook = Outlook::Spare {
+        percent: 12,
+        expires: on(2, 19),
+        several: false,
+    };
     usage.curve = Some(all_of(&usage.logins));
     for session in &mut home.sessions {
         let on = home
@@ -512,6 +518,8 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     launch: None,
                     cut_off: false,
                     uses_current_settings: false,
+                    // The one that has most to do.
+                    ultra: effort == Effort::Max,
                     branch: match (i, state) {
                         (_, Closed) => None,
                         (0, _) => Some("fix-upload-lock".into()),
@@ -565,6 +573,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 launch: None,
                 cut_off: false,
                 uses_current_settings: false,
+                ultra: false,
                 branch: Some("main".into()),
             });
         }
