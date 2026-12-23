@@ -377,9 +377,7 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
     assert_eq!(no, No::new(Refusal::UsedUp, "No login has room for Opus."));
 
     // One login with room is enough.
-    place
-        .login("claude:c", ProviderKind::Claude, AccountReadiness::Ready)
-        .await;
+    place.week("claude:c", BasisPoints::ZERO, late).await;
     assert_eq!(place.board(), ["Claude: Opus claude-opus-5-6 Ready"]);
     assert_eq!(launch(&place.1, Family::Opus, None), Ok(()));
 }
@@ -446,6 +444,46 @@ async fn a_worker_leaves_a_login_billed_per_token_to_the_person() {
     place.week("claude:plan", BasisPoints::ZERO, soon).await;
     let on_plan = (Room::Ready, vec!["claude:plan".to_owned()]);
     assert_eq!(opus(&[]), on_plan);
+}
+
+// [limit.switch]
+/// A start that names no login uses none that is billed per token. So the screen doesn't promise
+/// room there, or the pane would open and end at once, after the prompt has left the screen.
+#[tokio::test]
+async fn a_start_without_a_login_finds_no_room_on_one_billed_per_token() {
+    let place = Place::new();
+    let claude = ProviderKind::Claude;
+    place
+        .login("claude:paid", claude, AccountReadiness::Ready)
+        .await;
+    place.answers(&[
+        ("claude:paid", "opus", "claude-opus-5-6"),
+        ("claude:plan", "opus", "claude-opus-5-6"),
+        ("codex:plan", "astra", "gpt-6.3-astra"),
+    ]);
+    let start = |login| launch(&place.1, Family::Opus, login).map_err(|no| no.0);
+    assert_eq!(start(None), Ok(()), "the client has no other login");
+    let out = AccountReadiness::SignedOut;
+    place.login("claude:plan", claude, out).await;
+    assert_eq!(start(None), Ok(()), "nobody is signed in on the other one");
+
+    let soon = DaemonState::now_secs() + 90_000;
+    let codex = ProviderKind::Codex;
+    place.week("claude:plan", BasisPoints::FULL, soon).await;
+    place
+        .week_for("codex:plan", codex, BasisPoints::ZERO, soon)
+        .await;
+    assert_eq!(start(Some("claude:paid")), Ok(()), "the person chose it");
+    let astra = board(&place.1).1.instead.map(|instead| instead.choice);
+    let astra = astra.map(|choice| choice.target);
+    assert_eq!(
+        (start(None), astra),
+        (Err(Refusal::UsedUp), Some(Target::Model(Family::Astra))),
+        "Astra stands in for Opus"
+    );
+    let why = launch(&place.1, Family::Opus, None).unwrap_err().1;
+    let paid = "Only Claude paid has room for Opus";
+    assert!(why.starts_with(paid), "{why}");
 }
 
 #[tokio::test]

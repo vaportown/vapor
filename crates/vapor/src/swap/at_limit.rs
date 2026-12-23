@@ -126,7 +126,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     model = Some(named.clone());
                 }
                 let mut login = describe(row, model.as_deref(), now);
-                login.per_token = pool.person_only(&self.config, row, true);
+                login.per_token = pool.person_only(&self.config, row, |_| true);
                 if login.id == *own {
                     if login.door != Door::Shut || own_door == Door::Open {
                         login.door = own_door;
@@ -218,7 +218,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// Whether a login offers less than the session runs, when that opens again. That is enough
-    /// where no login of the client has the model, apart from those on hold or signed out.
+    /// where the session can wait on no login of the client that has its model.
     pub(super) fn opens_with_less_on(
         &self,
         login: &AccountRecord,
@@ -230,7 +230,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         let has_it = |other: &AccountRecord| {
             let shut = other.readiness == AccountReadiness::SignedOut
-                || ranking::operator_hold(&other.readiness);
+                || ranking::operator_hold(&other.readiness)
+                || vapor_providers::interrupted::account_held(other)
+                || !ranking::admits(other, &self.config.host_id, &[], false);
             other.provider == login.provider && !shut && self.lists_it(&other.id, &wanted, lists)
         };
         !self.lists_it(&login.id, &wanted, lists) && pool.accounts.iter().any(has_it)

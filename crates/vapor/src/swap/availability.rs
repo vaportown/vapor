@@ -178,21 +178,22 @@ impl Snapshot {
     }
 
     /// Whether this login is left to the person, because it is billed per token. Nothing goes
-    /// there by itself while another login could take it, not even a full one. One that nobody
-    /// has read yet counts as a subscription, and the daemon reads it before the session goes
-    /// there. A worker waits for that, because nobody presses Enter for what it costs. `crosses`
-    /// says whether the session can go to another client.
+    /// there by itself while one of the others that `count` could take it, not even a full one.
+    /// One that nobody has read yet counts as a subscription, and the daemon reads it before the
+    /// session goes there. A worker waits for that, because nobody presses Enter for what it
+    /// costs.
     pub(super) fn person_only(
         &self,
         config: &RunnerConfig,
         login: &AccountRecord,
-        crosses: bool,
+        count: impl Fn(&AccountRecord) -> bool,
     ) -> bool {
         let could = |other: &&AccountRecord| {
             let pin = other.pinned_host.as_ref();
             pin.is_none_or(|pin| pin == &config.host_id)
                 && (other.provider == config.provider
-                    || crosses && config.allow_cross_provider && !self.same_client)
+                    || config.allow_cross_provider && !self.same_client)
+                && count(other)
         };
         ranking::per_token(login)
             && (config.worker || !ranking::unread(login))
@@ -311,7 +312,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || self.config.first_login.is_some()
             || self.config.worker
             || self.config.started.is_some()
-            || req.provider == ProviderKind::Claude
+            || req.provider != ProviderKind::Antigravity
             || req.allow_cross_provider;
         if needs_list {
             let pool = if initial { None } else { self.policy_file() };
@@ -364,7 +365,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The person can still choose one that costs money.
         let paid = before.accounts.iter().find(|login| {
             anywhere
-                && before.person_only(&self.config, login, true)
+                && before.person_only(&self.config, login, |_| true)
                 && before.allows_switch(&self.config, login.provider != active.provider)
                 && ranking::is_account_eligible(login, &self.config.host_id, &[], images, now)
         });

@@ -170,7 +170,7 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     // The mission named it.
     let named = |config: &mut RunnerConfig| config.first_login = Some(paid.id.clone());
     assert_eq!(starts(&[&paid, &full], &named), paid_id);
-    // The person names it, or types the name of a client that has no other login.
+    // The person names it, or has no other login that is signed in, or none of the client.
     let person = |config: &mut RunnerConfig| config.worker = false;
     let stands_in = |config: &mut RunnerConfig| {
         person(config);
@@ -185,10 +185,14 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
         config.pin_initial_provider = true;
         config.allow_cross_provider = false;
     };
+    let mut out = full.clone();
+    out.readiness = AccountReadiness::SignedOut;
     assert_eq!(starts(&[&paid, &full], &person), None);
+    assert_eq!(starts(&[&paid, &full], &typed), None);
     assert_eq!(starts(&[&paid, &full], &stands_in), None, "Vapor chose it");
     assert_eq!(starts(&[&paid, &full], &chosen), paid_id);
     assert_eq!(starts(&[&paid, &elsewhere], &typed), paid_id);
+    assert_eq!(starts(&[&paid, &out], &typed), paid_id);
     let session = runner(&[&paid, &full], &person);
     let says = session.lease_and_spawn().err().unwrap();
     let paid_too = "so Vapor leaves it to you. To use it, choose this login for a new session";

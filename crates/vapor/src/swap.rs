@@ -7789,10 +7789,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
         // A login billed per token takes a session only when somebody named it: the person, the
-        // mission of a worker, or the conversation that opens again. A login of a client that the
-        // start can't use doesn't count as another one.
+        // mission of a worker, or the conversation that opens again.
         let named = opens.is_some() || only.is_some() || self.config.worker;
         let crosses = req.allow_cross_provider || self.config.worker;
+        // Who starts a session has no other login where only that one is signed in, or where the
+        // others are of a client that the start can't use.
+        let count = |other: &AccountRecord| {
+            (crosses || other.provider == self.config.provider)
+                && (named || !initial || other.readiness != AccountReadiness::SignedOut)
+        };
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
             let own = own_login.as_ref() == Some(&login.id);
             if own && named {
@@ -7802,7 +7807,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.runs_less_on(login, &lists)
                     || opens.is_some() && self.opens_with_less_on(login, &lists, now)
             };
-            now.person_only(&self.config, login, crosses) || !own && less()
+            now.person_only(&self.config, login, count) || !own && less()
         };
         loop {
             if !current() {
