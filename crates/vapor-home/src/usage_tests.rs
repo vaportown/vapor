@@ -1196,7 +1196,7 @@ fn a_new_login_says_what_it_shares_with_one_thing_to_press() {
         let short = "     ↳ Uses your instructions  Keep separate";
         assert_eq!(list(&home, width), [short]);
     }
-    let phone = ["     ↳ Uses your instructions", "", "      Keep separate"];
+    let phone = ["     ↳ Uses your instructions", "      Keep separate"];
     assert_eq!(list(&home, 40), phone);
     let mut part = Usage::default();
     let tap = Tap("separate claude-b".into());
