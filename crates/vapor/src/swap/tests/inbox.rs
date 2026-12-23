@@ -583,7 +583,7 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     let router = InputRouter::new(Arc::clone(&pty.writer));
     router.set_at_limit(true);
     let mut before = availability::Snapshot::default();
-    let (mut empty, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    let mut empty = runner.park_at_limit(&pty.account, false, 0, &before);
     assert!(!empty.offer_reserve(&view, &pty, router.typing()));
 
     spare.usage.as_mut().unwrap().five_hour = Some(vapor_proto::QuotaWindow {
@@ -592,10 +592,10 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
         window_secs: 18_000,
     });
     before.accounts.push(spare);
-    let (mut park, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    let mut park = runner.park_at_limit(&pty.account, false, 0, &before);
     assert!(park.offer_reserve(&view, &pty, router.typing()));
-    let (mut menu, _) = runner.park_at_limit(&pty.account, false, 0, &before);
-    let (mut lost, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    let mut menu = runner.park_at_limit(&pty.account, false, 0, &before);
+    let mut lost = runner.park_at_limit(&pty.account, false, 0, &before);
     assert!(lost.offer_reserve(&view, &pty, router.typing()));
     lost.watch.reserve = false;
     assert!(!lost.offer_reserve(&view, &pty, router.typing()));

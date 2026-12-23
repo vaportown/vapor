@@ -5,7 +5,7 @@
 //! reset. Only a parked session samples availability. A sample is a reason
 //! to run the normal selection again, never permission to launch or type.
 
-use super::at_limit::Question;
+use super::at_limit::{Question, Waits};
 use super::*;
 use vapor_core::order::{Answer, Step};
 use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
@@ -255,20 +255,41 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         images: bool,
         generation: u64,
         before: &Snapshot,
-    ) -> (Park, Duration) {
+    ) -> Park {
         let watch = Watch::new(self, active, images, before);
-        let until = match &watch.answer.step {
-            Step::Wait(Some((_, at))) => Some(at.saturating_sub(now_secs())),
-            _ => None,
+        let now = now_secs();
+        let name = |id: &AccountId| {
+            let login = before.accounts.iter().find(|login| login.id == *id);
+            label(login.map_or(&*id.0, |login| login.display_name()))
         };
-        let wait = rewalk_delay(until.map(Duration::from_secs), self.config.pace);
-        (Park::new(Instant::now() + wait, generation, watch), wait)
+        let nobody = watch.answer.line == 8 && watch.claim.is_none();
+        let (until, says) = match (&watch.claim, &watch.answer.step) {
+            (Some((login, at)), _) => {
+                let says = format!("Vapor is claiming the free reset of {}.", name(login));
+                (Some(*at), Some(says))
+            }
+            (None, Step::Wait(Some((login, at)))) => {
+                let offset = vapor_os::terminal::utc_offset(*at).unwrap_or(0);
+                let back = vapor_core::usage_outlook::back(*at, now, offset);
+                (Some(*at), Some(format!("{} is {back}.", name(login))))
+            }
+            _ => (None, None),
+        };
+        let until = until.map(|at| Duration::from_secs(at.saturating_sub(now)));
+        let waits = Waits {
+            at_most: rewalk_delay(until, self.config.pace),
+            anywhere: nobody && (says.is_none() || !before.own_only),
+            says,
+        };
+        Park::new(waits, generation, watch)
     }
 }
 
 pub(super) struct Watch {
     /// What the session does by the last reading.
     pub(super) answer: Answer,
+    /// The login whose free reset Vapor is claiming, and until when the session waits for that.
+    claim: Option<(AccountId, u64)>,
     /// The logins that the session tried in vain, with the sessions that each had then. One
     /// deserves another try when fewer are left, or once it had no room in between.
     out: BTreeMap<AccountId, (u32, u32)>,
@@ -303,27 +324,42 @@ impl Watch {
                 line: 8,
                 step: Step::Wait(None),
             },
+            claim: None,
             out: out.collect(),
             own_only: before.own_only,
             reserve: false,
             limited_models: before.limited_models.clone(),
             same_client: before.same_client,
-            next: Instant::now() + interval(runner.config.pace),
+            next: Instant::now(),
             pending: None,
             images,
         };
         watch.ask(&question);
+        let first = watch.interval(runner.config.pace);
+        watch.next += first;
         watch
     }
 
-    /// Whether the session has somewhere to go.
+    /// Whether the session has somewhere to go, or a free reset to claim.
     fn ask(&mut self, question: &Question) -> bool {
         let answer = |use_reserve| question.answer(|id| self.out.contains_key(id), use_reserve);
         let goes = |answer: &Answer| matches!(answer.step, Step::Move(_));
         let now = answer(false);
         self.reserve = !goes(&now) && goes(&answer(true));
+        self.claim = question.waits_for_claim(&now);
         self.answer = now;
-        goes(&self.answer)
+        goes(&self.answer) || matches!(self.answer.step, Step::Claim(_)) && self.claim.is_none()
+    }
+
+    fn interval(&self, pace: Pace) -> Duration {
+        let usual = pace.idle_recheck.max(Duration::from_secs(1));
+        // The readings after a claim come within seconds.
+        let claims = self.claim.is_some();
+        if claims {
+            usual.min(Duration::from_secs(5))
+        } else {
+            usual
+        }
     }
 
     pub(super) fn switching(&mut self, enabled: bool, now: Instant) {
@@ -351,10 +387,9 @@ impl Watch {
                 return false;
             }
             self.pending = None;
-            self.next = now + interval(runner.config.pace);
             // A failed read says nothing about any login. Only an unconfirmed offer goes.
             self.reserve = false;
-            return result.is_ok_and(|mut sample| {
+            let changed = result.is_ok_and(|mut sample| {
                 sample.own_only = self.own_only;
                 sample.limited_models.clone_from(&self.limited_models);
                 self.same_client = sample.same_client;
@@ -368,9 +403,11 @@ impl Watch {
                 });
                 self.ask(&question)
             });
+            self.next = now + self.interval(runner.config.pace);
+            return changed;
         }
         if now >= self.next {
-            self.next = now + interval(runner.config.pace);
+            self.next = now + self.interval(runner.config.pace);
             let transport = Arc::clone(&runner.transport);
             let pool = runner.policy_file();
             let previous = self.same_client;
@@ -395,10 +432,6 @@ impl Watch {
         }
         false
     }
-}
-
-fn interval(pace: Pace) -> Duration {
-    pace.idle_recheck.max(Duration::from_secs(1))
 }
 
 #[cfg(test)]
@@ -917,7 +950,10 @@ mod tests {
                 at: now,
                 ..Default::default()
             };
-            let (_, wait) = runner.park_at_limit(&current, false, 1, &before);
+            let wait = runner
+                .park_at_limit(&current, false, 1, &before)
+                .waits
+                .at_most;
             let unknown = runner.config.pace.rewalk_unknown;
             assert_eq!(wait > unknown, known, "{model}: {wait:?}");
         }
@@ -1218,8 +1254,7 @@ mod tests {
         runner
             .sample_for_lease(&request, false, &mut before)
             .unwrap();
-        let (park, _) = runner.park_at_limit(&current, false, 1, &before);
-        let mut watch = park.watch;
+        let mut watch = runner.park_at_limit(&current, false, 1, &before).watch;
         let goes = |watch: &Watch| match &watch.answer.step {
             Step::Move(to) => Some(to.0.clone()),
             _ => None,
@@ -1321,13 +1356,63 @@ mod tests {
         }
     }
 
+    // [limit.wait] A free reset that comes up while the session waits ends the wait.
+    #[test]
+    fn a_waiting_session_claims_a_free_reset_that_comes_up() {
+        use vapor_core::order::FreeReset;
+        let runner = runner().with_claim_reset_callback(|_| None);
+        let a = account("a");
+        let now = now_secs();
+        let refused = own_login::OwnWait::new(&a, now - 60, None, 0);
+        runner.own_wait.replace(Some(refused));
+        let pool = |reset| {
+            let mut a = a.clone();
+            a.usage = Some(UsageSnapshot {
+                observed_at_secs: now,
+                weekly: Some(QuotaWindow {
+                    used: BasisPoints::FULL,
+                    resets_at_secs: Some(now + 345_600),
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            });
+            let notes = vapor_providers::at_limit::Notes { at_work: 0, reset };
+            notes.put_on(&mut a);
+            Snapshot {
+                accounts: vec![a],
+                at: now,
+                ..Default::default()
+            }
+        };
+        let free = |claimed_at| {
+            Some(FreeReset {
+                ends: None,
+                claimed_at,
+            })
+        };
+        let mut watch = Watch::new(&runner, &a, false, &pool(None));
+        let mut poll = |sample| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(sample).unwrap();
+            watch.pending = Some(rx);
+            let changed = watch.changed(Instant::now(), &runner, &a);
+            (changed, watch.next)
+        };
+        assert!(!poll(pool(None)).0);
+        assert!(poll(pool(free(None))).0);
+        // Vapor is claiming that one already. Its new reading is only seconds away.
+        let (changed, next) = poll(pool(free(Some(now))));
+        assert!(!changed);
+        assert!(next <= Instant::now() + Duration::from_secs(5));
+    }
+
     #[test]
     fn retry_only_a_failed_start_once_without_replacing_the_reset_wait() {
         use SwitchMiss::{Asks, DidNotStart, Limited, StartupFailed};
         let asks = Asks(StartQuestion::Hooks, "codex".into());
         let runner = runner();
         let a = account("a");
-        let (mut park, _) = runner.park_at_limit(&a, false, 7, &Snapshot::default());
+        let mut park = runner.park_at_limit(&a, false, 7, &Snapshot::default());
         let normal = park.rewalk_at;
         let mut launch = StartupRetry::default();
         let misses = |kinds: &[SwitchMiss]| {
@@ -1375,8 +1460,8 @@ mod tests {
             same_client: false,
             ..Default::default()
         };
-        let (mut park, wait) = runner.park_at_limit(&a, false, 7, &before);
-        assert_eq!(wait, runner.config.pace.rewalk_unknown);
+        let mut park = runner.park_at_limit(&a, false, 7, &before);
+        assert_eq!(park.waits.at_most, runner.config.pace.rewalk_unknown);
         let deadline = park.rewalk_at;
         let now = park.watch.next;
         let (tx, rx) = mpsc::channel();

@@ -4,8 +4,12 @@
 //! Resume the interrupted turn in the editor that still owns the conversation.
 
 use super::*;
-use vapor_core::order::Door;
+use vapor_core::order::{CLAIM_SECS, Door, Login};
+use vapor_proto::{BasisPoints, LimitKind, QuotaWindow};
 use vapor_providers::at_limit::describe;
+
+const FIVE_HOURS: u64 = 5 * 60 * 60;
+const WEEK: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy)]
 enum WaitFor {
@@ -22,6 +26,11 @@ pub(super) struct OwnWait {
     pub(super) turn: bool,
     waiting_for: WaitFor,
     refused: u64,
+    /// The limit that the client named.
+    pub(super) limit: Option<LimitKind>,
+    /// The free resets that the session asked for since then. The worker that asks can outlive
+    /// the refusal.
+    claims: Arc<Mutex<BTreeMap<AccountId, Claim>>>,
     /// When the client said that the limit ends.
     ends: Option<u64>,
     /// The same, until a later reading knows better.
@@ -30,6 +39,15 @@ pub(super) struct OwnWait {
     available: bool,
     blocked: bool,
     pub(super) ready_since: Option<Instant>,
+}
+
+/// A free reset that the session asked for.
+#[derive(Clone, Copy)]
+pub(super) struct Claim {
+    /// What the daemon said to it, once it did.
+    answer: Option<ClaimResetStatus>,
+    /// Another claim would do no more before this time.
+    again: u64,
 }
 
 impl OwnWait {
@@ -44,6 +62,8 @@ impl OwnWait {
             turn: true,
             waiting_for: WaitFor::Usage,
             refused,
+            limit: None,
+            claims: Arc::default(),
             ends: reset,
             // A second refusal needs a newer reading even after the displayed reset.
             reset: reset.filter(|_| failures == 0),
@@ -57,6 +77,57 @@ impl OwnWait {
     pub(super) fn require_recovery(&mut self) {
         self.waiting_for = WaitFor::Unavailable;
         self.reset = None;
+    }
+
+    /// The person can take the session over before the daemon answers.
+    pub(super) fn note_claim(&self, login: &AccountId, answer: Option<ClaimResetStatus>) {
+        let wait = match answer {
+            None | Some(ClaimResetStatus::Restored | ClaimResetStatus::Submitted) => CLAIM_SECS,
+            // Each question has the daemon read the login anew.
+            Some(_) => 30 * 60,
+        };
+        let again = now_secs() + wait;
+        let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        claims.insert(login.clone(), Claim { answer, again });
+    }
+
+    /// The last claim on this login, for as long as another one would do no more.
+    pub(super) fn claim_of(&self, login: &AccountId, now: u64) -> Option<Claim> {
+        let claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        claims.get(login).copied().filter(|claim| now < claim.again)
+    }
+
+    /// What the daemon said to a claim on the session's own login a moment ago.
+    fn own_claim(&self, now: u64) -> Option<ClaimResetStatus> {
+        self.claim_of(&self.account, now)?.answer
+    }
+
+    /// Whether Vapor has just claimed the free reset of the session's own login.
+    pub(super) fn claimed(&self) -> bool {
+        let done = [ClaimResetStatus::Restored, ClaimResetStatus::Submitted];
+        let answer = self.own_claim(now_secs());
+        answer.is_some_and(|answer| done.contains(&answer))
+    }
+
+    /// A reading from before the refusal can show room. The limit that it is about is full.
+    pub(super) fn fill(&self, login: &mut Login, read: Option<u64>) {
+        if read.is_some_and(|at| at > self.refused) {
+            return;
+        }
+        let far = self.ends.is_some_and(|at| at > self.refused + FIVE_HOURS);
+        let (limit, window_secs) = match self.limit {
+            Some(LimitKind::Model) => (&mut login.model, WEEK),
+            Some(LimitKind::Week) => (&mut login.week, WEEK),
+            Some(LimitKind::Session) => (&mut login.five_hour, FIVE_HOURS),
+            None if far => (&mut login.week, WEEK),
+            None => return,
+        };
+        let limit = limit.get_or_insert(QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: self.ends,
+            window_secs,
+        });
+        limit.used = BasisPoints::FULL;
     }
 
     fn ready(&self, now: u64, at: Instant) -> bool {
@@ -145,7 +216,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         wait.available = eligible
             && !full
             && match wait.waiting_for {
-                WaitFor::Usage => reading.is_some_and(|at| at > wait.refused && at <= now),
+                WaitFor::Usage => {
+                    // The reading that confirms a claim has the time at which that began.
+                    let confirmed = wait.own_claim(now) == Some(ClaimResetStatus::Restored);
+                    reading.is_some_and(|at| {
+                        at <= now && (at > wait.refused || confirmed && at == wait.refused)
+                    })
+                }
                 WaitFor::Unavailable => false,
                 WaitFor::Restored => login.readiness == AccountReadiness::Ready,
             };
@@ -179,10 +256,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 }
 
+/// The limit that the client's refusal names. Codex names none.
+pub(super) fn named_limit(active: &LivePty) -> Option<LimitKind> {
+    if active.provider == ProviderKind::Claude && claude_limited_model(&active.screen).is_some() {
+        return Some(LimitKind::Model);
+    }
+    let lines = active.screen.visible_lines();
+    let refusal = lines
+        .iter()
+        .rev()
+        .find_map(|line| line.split_once("hit your "));
+    let (_, limit) = refusal?;
+    if limit.starts_with("weekly limit") {
+        Some(LimitKind::Week)
+    } else if limit.starts_with("session limit") || limit.starts_with("5-hour limit") {
+        Some(LimitKind::Session)
+    } else {
+        None
+    }
+}
+
 /// A timestamp printed by a client can outlive the connection to the service.
 /// Read only the refusal's rows, never an arbitrary date in a conversation.
 pub(super) fn reset_time(screen: &VtScreen, refused_at: u64) -> Option<u64> {
-    const WEEK: u64 = 7 * 24 * 60 * 60;
     if !screen.frame_complete() || !screen.drawn_since_resize() {
         return None;
     }

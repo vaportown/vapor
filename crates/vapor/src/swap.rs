@@ -397,7 +397,7 @@ pub type HandoffCallback = Arc<dyn Fn(&HandoffReceipt) + Send + Sync>;
 pub type EventCallback = Arc<dyn Fn(PoolEvent) + Send + Sync>;
 type ReportCallback = Arc<dyn Fn(PoolEvent, Option<vapor_proto::LimitProgress>) + Send + Sync>;
 
-/// Optional callback invoked to attempt inline earned-reset redemption on a limited account.
+/// Has the daemon claim the free reset of a login.
 pub type ClaimResetCallback =
     Arc<dyn Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync>;
 
@@ -2769,7 +2769,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Self::from_shared(config, Arc::new(transport))
     }
 
-    fn from_shared(config: RunnerConfig, transport: Arc<T>) -> Self {
+    /// For a pool that others change too.
+    pub fn from_shared(config: RunnerConfig, transport: Arc<T>) -> Self {
         let size = TermSize {
             rows: config.rows.max(1),
             cols: config.cols.max(1),
@@ -2951,7 +2952,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
-    /// Attaches a callback used to attempt inline earned-reset redemption (e.g., Codex).
+    /// Lets a session at its limit claim the free resets of its logins.
     pub fn with_claim_reset_callback<F>(mut self, f: F) -> Self
     where
         F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
@@ -3642,8 +3643,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut parked_transcript_failure: Option<String> = None;
         let mut consumed_transcript_failures: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        let mut reset_tried_epoch: Option<u64> = None;
-        let mut reset_tried_transcript_id: Option<String> = None;
         let mut limit = LimitLatch::default();
         // When no harness could take over, how long the session waits at its limit.
         let mut park: Option<Park> = None;
@@ -3930,15 +3929,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                         LimitHold::Keep(reason) => {
-                            if tracker.hold_kind().is_none() && park.is_some() {
-                                tracker.set_hold(Some(Status::needs_you(
-                                    AttentionKind::Limit,
-                                    rotation_failed_headline(
-                                        reason,
-                                        claude_limited_model(&active.screen).as_ref(),
-                                        &self.switch_misses.borrow(),
-                                    ),
-                                )));
+                            if tracker.hold_kind().is_none()
+                                && let Some(park) = &park
+                            {
+                                tracker.set_hold(Some(self.hold(reason, &active, &park.waits)));
                             }
                         }
                         LimitHold::Leave => {}
@@ -4039,15 +4033,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     }
                                 }
                                 LimitHold::Keep(reason) => {
-                                    if tracker.hold_kind().is_none() && park.is_some() {
-                                        tracker.set_hold(Some(Status::needs_you(
-                                            AttentionKind::Limit,
-                                            rotation_failed_headline(
-                                                reason,
-                                                claude_limited_model(&active.screen).as_ref(),
-                                                &self.switch_misses.borrow(),
-                                            ),
-                                        )));
+                                    if tracker.hold_kind().is_none()
+                                        && let Some(park) = &park
+                                    {
+                                        let hold = self.hold(reason, &active, &park.waits);
+                                        tracker.set_hold(Some(hold));
                                     }
                                 }
                                 LimitHold::Leave => {}
@@ -4132,16 +4122,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     park = None;
                 } else if !reserve && self.own_ready(now) {
                     // The menu handler below can still move to the free wait choice.
-                    let (turn, since) = {
+                    let (turn, since, claimed) = {
                         let mut wait = self.own_wait.borrow_mut();
                         let wait = wait.as_mut().unwrap();
-                        (wait.turn, *wait.ready_since.get_or_insert(now))
+                        let since = *wait.ready_since.get_or_insert(now);
+                        (wait.turn, since, wait.claimed())
                     };
+                    // A client can draw its refusal again when its login comes back.
+                    let settled = now.duration_since(active.last_change.max(since))
+                        >= self.config.pace.output_quiet;
                     // Without a turn to go on with, the session just stops waiting.
                     if !turn
-                        || now.duration_since(active.last_change) >= self.config.pace.output_quiet
-                            && (active.can_continue(&view) || active.codex_model_offer())
+                        || settled && (active.can_continue(&view) || active.codex_model_offer())
                     {
+                        if claimed {
+                            let banner = login_banner("Free reset claimed on", &active.account);
+                            host_out
+                                .write_all(banner.as_bytes())
+                                .and_then(|()| host_out.flush())
+                                .map_err(|e| format!("failed to write a banner: {e}"))?;
+                        }
                         let sent =
                             turn && active.continue_the_turn(&mut host_out, input, &self.config)?;
                         view = ScreenView::read(&active);
@@ -4169,6 +4169,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             )?;
                         } else {
                             tracker.set_hold(None);
+                            if !turn {
+                                // Nothing has run in this client since its refusal.
+                                tracker.set_base(Status::idle());
+                            }
                         }
                     } else if now.duration_since(since) >= keeper::DEADLINE {
                         own_login::report(&mut tracker, own_login::UNSENT);
@@ -4745,103 +4749,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if !advisory_only && !limit.reported && !login_blocked {
                     self.start_limit(&active, selection);
                 }
-                // Inline Codex earned-reset redemption: try claiming before rotating.
-                let earned_reset_hint = active
-                    .account
-                    .usage
-                    .as_ref()
-                    .is_some_and(|u| u.earned_reset_available);
-                let claim_untried = match &transcript_failure_id {
-                    Some(fid) => reset_tried_transcript_id.as_deref() != Some(fid.as_str()),
-                    None => reset_tried_epoch != Some(screen_epoch),
-                };
-                if active.provider == ProviderKind::Codex
-                    && !login_blocked
-                    && !advisory_only
-                    && !limit.reported
-                    && attempts.refusals == 0
-                    && (earned_reset_hint || self.on_claim_reset.is_some())
-                    && claim_untried
-                    && let Some(cb) = &self.on_claim_reset
-                {
-                    if let Some(fid) = &transcript_failure_id {
-                        reset_tried_transcript_id = Some(fid.clone());
-                    } else {
-                        reset_tried_epoch = Some(screen_epoch);
-                    }
-                    let claim = Arc::clone(cb);
-                    let account = active.account.clone();
-                    let response = active.ask_at_limit(
-                        &mut host_out,
-                        self.config.answer_status_query,
-                        &router,
-                        input_at_detection,
-                        move |reply| reply.send(claim(&account)),
-                    )?;
-                    view = ScreenView::read(&active);
-                    let Some(resp) = response else {
-                        limit.read(
-                            view.classification,
-                            router.enters() + active.enters_written.get(),
-                        );
-                        router.set_at_limit(is_limit_state(view.classification).is_some());
-                        continue;
-                    };
-                    if let Some(notice) = resp
-                        .as_ref()
-                        .and_then(|resp| reset_not_redeemed_notice(resp, &active.account))
-                    {
-                        host_out
-                            .write_all(notice.as_bytes())
-                            .and_then(|()| host_out.flush())
-                            .map_err(|e| format!("failed to write earned-reset notice: {e}"))?;
-                    }
-                    if let Some(resp) = resp
-                        && resp.status == ClaimResetStatus::Restored
-                    {
-                        let banner = login_banner("Earned reset redeemed on", &active.account);
-                        host_out
-                            .write_all(banner.as_bytes())
-                            .and_then(|()| host_out.flush())
-                            .map_err(|e| format!("failed to write earned-reset banner: {e}"))?;
-                        emit_osc_force(
-                            &mut host_out,
-                            ProgramStatus::Working,
-                            &format!("Earned reset redeemed on {}", active.account.label),
-                            &mut last_osc_status,
-                        )?;
-                        self.emit_event(PoolEvent::LimitHit {
-                            session_id: self.config.session_id.clone(),
-                            account_id: active.account.id.clone(),
-                            provider: active.provider,
-                            reason: reason.to_string(),
-                            resolved_by_reset: true,
-                        });
-                        suppressed_limit_epoch = Some(screen_epoch);
-                        if let Some(fid) = transcript_failure_id {
-                            consumed_transcript_failures.insert(fid);
-                        }
-                        router.forget_draft_at(input_at_detection);
-                        // The login stays, so no switch continues the turn that the
-                        // limit cut off. The latch takes this Enter into account.
-                        if action == stage::HandoffAction::Resume {
-                            // Codex can repaint the refusal in pieces as soon as the
-                            // reset is claimed. Let the keeper see the settled editor.
-                            active.queue_continuation(selection, self.config.pace.output_quiet);
-                        }
-                        if let Some(blocked) = &active.blocked_handoff {
-                            emit_osc_force(
-                                &mut host_out,
-                                ProgramStatus::Blocked,
-                                &blocked.message,
-                                &mut last_osc_status,
-                            )?;
-                        }
-                        limit.set_redeemed(router.enters() + active.enters_written.get());
-                        continue;
-                    }
-                }
-
                 if !advisory_only && !limit.reported {
                     let refused_at = match active.provider {
                         ProviderKind::Codex => limit
@@ -4864,6 +4771,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         wait.require_recovery();
                     }
                     wait.turn = self.config.auto_continue && action == stage::HandoffAction::Resume;
+                    wait.limit = screen_limit.and_then(|_| own_login::named_limit(&active));
                     self.own_wait.replace(Some(wait));
                     limit.reported = true;
                     limit.enters_at = router.enters() + active.enters_written.get();
@@ -5089,8 +4997,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     last_work_input = input_before_walk;
                     suppressed_limit_epoch = None;
                     parked_transcript_failure = None;
-                    reset_tried_epoch = None;
-                    reset_tried_transcript_id = None;
                     limit = LimitLatch::default();
                     // A new client is on screen; it was admitted before the swap.
                     answerer = FolderAnswerer::finished(Instant::now());
@@ -5175,7 +5081,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         suppressed_limit_epoch = None;
                     } else if still_at_limit {
                         let images = rotation.queued_prompts().iter().any(|p| p.has_images);
-                        let (mut waiting, wait) = self.park_at_limit(
+                        let mut waiting = self.park_at_limit(
                             &active.account,
                             images,
                             selection.generation,
@@ -5183,10 +5089,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         );
                         let misses = self.switch_misses.borrow();
                         let retry_start = limit.startup_retry.schedule(&mut waiting, &misses);
-                        park = Some(waiting);
                         let own_ready = self.own_ready(Instant::now());
-                        // With switching off, nobody asked for another login.
-                        if !own_ready && before_lease.allows_switch(&self.config, false) {
+                        // A session that keeps its login by the rules has missed nothing.
+                        if !own_ready
+                            && before_lease.allows_switch(&self.config, false)
+                            && (waiting.waits.anywhere || !misses.is_empty())
+                        {
                             let why = if matches!(delivery, SwitchDelivery::NoAnswer) {
                                 SwitchMissedWhy::NoAnswer
                             } else if misses.iter().any(|(_, miss)| *miss != SwitchMiss::Limited) {
@@ -5196,7 +5104,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             };
                             self.switch_missed(&active, &mut limit, why);
                         }
-                        let notice = rotation_wait_notice(wait, &misses, own_ready, retry_start);
+                        let notice =
+                            rotation_wait_notice(&waiting.waits, &misses, own_ready, retry_start);
                         host_out
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -5207,15 +5116,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         } else if login_blocked {
                             tracker.set_hold(Some(Status::needs_you(AttentionKind::Auth, reason)));
                         } else if attempts.refusals < 3 {
-                            tracker.set_hold(Some(Status::needs_you(
-                                AttentionKind::Limit,
-                                rotation_failed_headline(
-                                    reason,
-                                    claude_limited_model(&active.screen).as_ref(),
-                                    &misses,
-                                ),
-                            )));
+                            tracker.set_hold(Some(self.hold(reason, &active, &waiting.waits)));
                         }
+                        park = Some(waiting);
                     }
                 }
             }
@@ -7556,8 +7459,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let tried = &req.exclude_accounts;
                 let answer = question.answer(|id| tried.contains(id), use_reserve);
                 before.out.clone_from(tried);
-                let order::Step::Move(to) = answer.step else {
-                    return Ok(None);
+                let waits = question.waits_for_claim(&answer).is_some();
+                let to = match answer.step {
+                    order::Step::Move(to) => to,
+                    order::Step::Claim(login)
+                        if !waits && self.claim_free_reset(&login, before) =>
+                    {
+                        continue;
+                    }
+                    _ => return Ok(None),
                 };
                 before.out.push(to.clone());
                 let mut logins = before.accounts.iter();
@@ -10353,6 +10263,7 @@ struct LimitInput {
 /// A session that found no harness to take over at its limit, waiting to walk the pool
 /// again.
 struct Park {
+    waits: at_limit::Waits,
     generation: u64,
     offered: Option<ScreenClassification>,
     watch: availability::Watch,
@@ -10370,12 +10281,13 @@ struct Park {
 const PARK_KEYS: u32 = 6;
 
 impl Park {
-    fn new(rewalk_at: Instant, generation: u64, watch: availability::Watch) -> Self {
+    fn new(waits: at_limit::Waits, generation: u64, watch: availability::Watch) -> Self {
         Self {
+            rewalk_at: Instant::now() + waits.at_most,
+            waits,
             generation,
             offered: None,
             watch,
-            rewalk_at,
             answered: false,
             keys: 0,
             last_key: None,
@@ -10406,22 +10318,6 @@ fn wait_words(wait: Duration) -> String {
 
 /// The environment variable that names the session to the client Vapor starts in it.
 pub(crate) const SESSION_ID_ENV: &str = "VAPOR_SESSION_ID";
-
-/// What the session tells the person when the daemon redeemed no earned reset because one
-/// was redeemed for this limit window already: why, and how to redeem another by hand.
-fn reset_not_redeemed_notice(resp: &ClaimResetResponse, account: &AccountRecord) -> Option<String> {
-    (resp.status == ClaimResetStatus::NotClaimed
-        && resp.reason_code == Some(vapor_proto::ClaimResetReason::SpentOnThisWindow))
-    .then(|| {
-        format!(
-            "\r\n[vapor] No earned reset was redeemed on {}: one was redeemed for this limit \
-             window already. To redeem another, run `vapor harness claim-reset {}` in your own \
-             terminal, outside this session.\r\n",
-            label(&account.label),
-            label(&account.id.0)
-        )
-    })
-}
 
 /// A line of Vapor's own between the client's screens.
 fn login_banner(says: &str, account: &AccountRecord) -> String {
@@ -10471,7 +10367,7 @@ fn codex_refusal(misses: &[(String, SwitchMiss)]) -> Option<&str> {
 }
 
 fn rotation_wait_notice(
-    wait: Duration,
+    waits: &at_limit::Waits,
     misses: &[(String, SwitchMiss)],
     own_ready: bool,
     retry_start: bool,
@@ -10492,13 +10388,19 @@ fn rotation_wait_notice(
         });
         if let Some(question) = asks {
             sentences.push(question);
-        } else if sentences.is_empty() {
+        } else if sentences.is_empty() && waits.anywhere {
             sentences.push("No login has room.".into());
         }
-        sentences.push(format!(
-            "Vapor will try again when space opens or in {}.",
-            wait_words(wait)
-        ));
+        match &waits.says {
+            None => sentences.push(format!(
+                "Vapor will try again when space opens or in {}.",
+                wait_words(waits.at_most)
+            )),
+            Some(says) if waits.anywhere => {
+                sentences.push(format!("Vapor will try again when space opens. {says}"));
+            }
+            Some(says) => sentences.push(format!("{says} The session goes on after that.")),
+        }
     }
     if sentences.is_empty() {
         return String::new();
@@ -10533,6 +10435,7 @@ fn rotation_failed_headline(
     reason: &str,
     model: Option<&LimitedModel>,
     misses: &[(String, SwitchMiss)],
+    waits: &at_limit::Waits,
 ) -> String {
     let refusal = codex_refusal(misses);
     let mut text = match model {
@@ -10572,8 +10475,12 @@ fn rotation_failed_headline(
         text.push_str(" No other harness took over: ");
         text.push_str(&outcomes.join(", and "));
         text.push('.');
-    } else if refusal.is_none() {
+    } else if refusal.is_none() && waits.anywhere {
         text.push_str(" No login has room.");
+    }
+    if let Some(says) = &waits.says {
+        text.push(' ');
+        text.push_str(says);
     }
     if !commands.is_empty() {
         let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
@@ -11034,6 +10941,7 @@ mod tests {
 
     mod approval_input;
     mod continuity;
+    mod free_resets;
     mod inbox;
     mod limit_record;
     mod renderer;
@@ -11632,62 +11540,12 @@ mod tests {
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
-    fn a_claim_refused_for_its_window_tells_the_person_why_and_how_to_claim() {
-        let dir = unique_temp_dir("reset-refused");
-        let account = codex_account("codex:a", "Codex A", &dir, true);
-        let mut resp = ClaimResetResponse {
-            account_id: account.id.clone(),
-            provider: ProviderKind::Codex,
-            status: ClaimResetStatus::NotClaimed,
-            reason: Some("worded by the daemon".into()),
-            reason_code: Some(vapor_proto::ClaimResetReason::SpentOnThisWindow),
-            claim_url: None,
-            source: "native:codex".into(),
-        };
-        let notice = reset_not_redeemed_notice(&resp, &account).unwrap();
-        assert!(
-            notice.contains("No earned reset was redeemed on Codex A"),
-            "{notice}"
-        );
-        assert!(
-            notice.contains("`vapor harness claim-reset codex:a`"),
-            "{notice}"
-        );
-        // Any other answer is not this notice.
-        // The code decides, not the wording; any other code is not this notice.
-        resp.reason = Some(vapor_providers::codex_rpc::already_spent_on_this_window(
-            "codex:a",
-        ));
-        resp.reason_code = Some(vapor_proto::ClaimResetReason::Other);
-        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
-        resp.reason_code = None;
-        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
-        resp.status = ClaimResetStatus::Restored;
-        assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
-    }
-
-    #[test]
     fn a_logins_name_is_text_in_vapors_own_lines() {
         let name = "A\u{1b}[2J\u{202e}\r\nB";
         let account = codex_account("codex:a\u{7}", name, Path::new("/tmp"), true);
         assert_eq!(
             login_banner("Continued on", &account),
             "\r\n── Continued on A [2J   B ──\r\n"
-        );
-        let refused = ClaimResetResponse {
-            account_id: account.id.clone(),
-            provider: ProviderKind::Codex,
-            status: ClaimResetStatus::NotClaimed,
-            reason: None,
-            reason_code: Some(vapor_proto::ClaimResetReason::SpentOnThisWindow),
-            claim_url: None,
-            source: "native:codex".into(),
-        };
-        let notice = reset_not_redeemed_notice(&refused, &account).unwrap();
-        let said = notice.trim_matches(['\r', '\n']);
-        assert!(
-            !said.contains(|c: char| c.is_control() || c == '\u{202e}'),
-            "{notice:?}"
         );
     }
 
@@ -18901,10 +18759,22 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             ),
         );
 
-        let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, true))
-            .unwrap();
+        let store = Arc::new(LocalPoolStore::in_memory());
+        // What the daemon knows about the login before and at the limit, and after the claim.
+        let a_with = {
+            let (pool, folder) = (Arc::clone(&store), cfg_a.to_string_lossy().into_owned());
+            move |percent, free: bool| {
+                let reset = free.then(|| free_resets::free(None)).flatten();
+                let login = AccountRecord {
+                    label: "Codex A".into(),
+                    config_dir: Some(folder.clone()),
+                    ..free_resets::login("codex:a", percent, reset)
+                };
+                pool.upsert_account(login).unwrap();
+            }
+        };
+        a_with(60, true);
+        let refused = a_with.clone();
         store
             .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
             .unwrap();
@@ -18922,18 +18792,22 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
         let out = BufWriter::default();
         let terminal = std::thread::current().id();
-        let outcome = PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::from_shared(config, store)
             .with_spawn_customizer(move |_acc, mut spec| {
                 spec.program = script_str.clone();
                 spec.argv.clear();
                 spec
             })
             .with_event_callback(move |ev| {
+                if matches!(ev, PoolEvent::LimitHit { .. }) {
+                    refused(100, true);
+                }
                 events_cb.lock().unwrap().push(ev);
             })
             .with_claim_reset_callback(move |acc| {
                 assert_ne!(terminal, std::thread::current().id());
                 claim_calls_cb.fetch_add(1, Ordering::SeqCst);
+                a_with(0, false);
                 Some(ClaimResetResponse {
                     account_id: acc.id.clone(),
                     provider: acc.provider,
@@ -18959,16 +18833,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         // The client waits at its limit until somebody types.
         assert_eq!(fs::read_to_string(&typed).unwrap(), CONTINUE_PROMPT);
         assert!(
-            captured.contains("── Earned reset redeemed on Codex A ──"),
-            "expected earned reset banner in:\n{captured}"
+            captured.contains("── Free reset claimed on Codex A ──"),
+            "expected the claim's banner in:\n{captured}"
         );
-        assert!(
-            captured.contains(&encode_osc_7501(
-                ProgramStatus::Working,
-                "Earned reset redeemed on Codex A"
-            )),
-            "expected OSC 7501 working after reset in:\n{captured}"
-        );
+        assert!(!captured.contains("No login has room"), "{captured}");
 
         let recorded = events.lock().unwrap();
         assert!(
@@ -18977,16 +18845,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 .any(|e| matches!(e, PoolEvent::SessionStarted { .. })),
             "expected SessionStarted event: {recorded:?}"
         );
-        assert!(
-            recorded.iter().any(|e| matches!(
-                e,
-                PoolEvent::LimitHit {
-                    resolved_by_reset: true,
-                    ..
-                }
-            )),
-            "expected resolved LimitHit event: {recorded:?}"
-        );
+        let limits = recorded
+            .iter()
+            .filter(|e| matches!(e, PoolEvent::LimitHit { .. }));
+        assert_eq!(limits.count(), 1, "{recorded:?}");
         let ended = recorded.iter().find_map(|e| match e {
             PoolEvent::SessionEnded {
                 exit_code,
@@ -19938,7 +19800,7 @@ esac
     fn a_refused_codex_setting_keeps_the_limit_and_the_way_to_continue() {
         let reason = "Vapor can't set `sandbox_mode` with Codex 0.181.0, so run `vapor update` or install an older Codex.";
         let mut misses = vec![("work".into(), SwitchMiss::launch_failure(reason))];
-        let wait = Duration::from_secs(120);
+        let wait = &waits(None);
         assert_eq!(
             rotation_wait_notice(wait, &misses, false, false),
             format!(
@@ -19951,7 +19813,7 @@ esac
         );
         let model = LimitedModel::Named("Fable".into());
         let headline = |misses: &[_]| {
-            rotation_failed_headline("Claude usage limit reached", Some(&model), misses)
+            rotation_failed_headline("Claude usage limit reached", Some(&model), misses, wait)
         };
         let hint = "To keep working, press Esc and switch models with /model.";
         assert_eq!(
@@ -19980,6 +19842,43 @@ esac
         );
     }
 
+    fn waits(says: Option<&str>) -> at_limit::Waits {
+        at_limit::Waits {
+            at_most: Duration::from_secs(120),
+            anywhere: true,
+            says: says.map(str::to_owned),
+        }
+    }
+
+    // [limit.wait] The person reads which login is back first, and when.
+    #[test]
+    fn a_waiting_session_says_what_it_waits_for() {
+        let known = waits(Some("Work is back at 7:30pm."));
+        assert_eq!(
+            rotation_wait_notice(&known, &[], false, false),
+            "\r\n[vapor] No login has room. Vapor will try again when space opens. Work is back \
+             at 7:30pm.\r\n"
+        );
+        let headline =
+            |waits| rotation_failed_headline("Codex usage limit reached", None, &[], waits);
+        assert_eq!(
+            headline(&known),
+            "Codex usage limit reached. No login has room. Work is back at 7:30pm."
+        );
+        // It stays with its own login, whether or not another one has room.
+        let mut claims = waits(Some("Vapor is claiming the free reset of Work."));
+        claims.anywhere = false;
+        assert_eq!(
+            rotation_wait_notice(&claims, &[], false, false),
+            "\r\n[vapor] Vapor is claiming the free reset of Work. The session goes on after \
+             that.\r\n"
+        );
+        assert_eq!(
+            headline(&claims),
+            "Codex usage limit reached. Vapor is claiming the free reset of Work."
+        );
+    }
+
     /// What a session that could not move off a limit says to the person: the limit, what
     /// became of each harness tried, and the way out a model limit leaves open.
     #[test]
@@ -20002,7 +19901,7 @@ esac
             ("work", SwitchMiss::Limited),
             ("home", asks(StartQuestion::Hooks)),
         ]);
-        let wait = Duration::from_secs(120);
+        let wait = &waits(None);
         assert_eq!(
             rotation_wait_notice(wait, &mixed, false, false),
             "\r\n[vapor] home asks whether to trust its hooks. Vapor will try again when space \
@@ -20012,7 +19911,7 @@ esac
             rotation_wait_notice(wait, &mixed[..1], false, false).contains("No login has room")
         );
         assert_eq!(
-            rotation_failed_headline("Codex usage limit reached", None, &mixed),
+            rotation_failed_headline("Codex usage limit reached", None, &mixed, wait),
             "Codex usage limit reached. No other harness took over: work is at its limit too, \
              and home asks whether to trust its hooks. To answer, run \
              `CODEX_HOME='/logins/my home' codex` in this session's folder."
@@ -20020,11 +19919,11 @@ esac
         home.config_dir = None;
         assert_eq!(command_to_open(&home), "codex");
         assert_eq!(
-            rotation_failed_headline("Claude usage limit reached", None, &[]),
+            rotation_failed_headline("Claude usage limit reached", None, &[], wait),
             "Claude usage limit reached. No login has room."
         );
         assert_eq!(
-            rotation_failed_headline("Claude usage limit reached", Some(&fable), &[]),
+            rotation_failed_headline("Claude usage limit reached", Some(&fable), &[], wait),
             "Claude Fable limit reached. No login has room. \
              To keep working, press Esc and switch models with /model."
         );
@@ -20036,6 +19935,7 @@ esac
                     ("work", SwitchMiss::DidNotStart),
                     ("personal", SwitchMiss::Limited)
                 ]),
+                wait,
             ),
             "Claude Fable limit reached. No other harness took over: personal is at its limit \
              too, and work did not reach its prompt. \
@@ -20046,6 +19946,7 @@ esac
                 "Claude usage limit reached",
                 Some(&LimitedModel::Unnamed),
                 &tried(&[("personal", SwitchMiss::Limited)]),
+                wait,
             ),
             "Claude model limit reached. No other harness took over: personal is at its limit \
              too. To keep working, press Esc and switch models with /model."
@@ -20059,6 +19960,7 @@ esac
                     ("b", SwitchMiss::Limited),
                     ("c", SwitchMiss::DidNotStart)
                 ]),
+                wait,
             ),
             "Codex usage limit reached. No other harness took over: a and b are at their limits \
              too, and c did not reach its prompt."
@@ -20072,6 +19974,7 @@ esac
                     ("b", SwitchMiss::DidNotStart),
                     ("c", SwitchMiss::DidNotStart)
                 ]),
+                wait,
             ),
             "Claude usage limit reached. No other harness took over: a, b, and c did not reach \
              their prompts."

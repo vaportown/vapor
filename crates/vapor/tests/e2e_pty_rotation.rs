@@ -4375,11 +4375,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             .unwrap()
     }
 
-    /// A Codex client at its limit gets one earned reset redeemed in place. The client
-    /// redraws its refusal in two pieces; that is the same limit, so nothing is claimed
-    /// again. Once the person types a turn at the prompt and submits it, and the client
-    /// refuses it, that limit is a new one, and a reset is claimed for it, though no screen
-    /// at work was read between.
+    /// Vapor claims the free reset of a Codex login at its limit, and the session goes on
+    /// there. The client redraws its refusal in two pieces; that is the same limit, so nothing
+    /// is claimed again. Once the person types a turn at the prompt and submits it, and the
+    /// client refuses it, that limit is a new one, and a reset is claimed for it, though no
+    /// screen at work was read between.
     fn real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces() {
         let dir = unique_temp_dir("reset-redrawn");
         let cfg = dir.join("cfg-a");
@@ -4390,10 +4390,24 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         }});
         fs::write(&rollout, format!("{meta}\n")).unwrap();
         let reset = signal_fifo(&dir.join("reset.fifo"));
-        let store = LocalPoolStore::in_memory();
-        let mut account = make_claude_account("codex:a", "Codex A", &cfg);
-        account.provider = ProviderKind::Codex;
-        store.upsert_account(account).unwrap();
+        let store = Arc::new(LocalPoolStore::in_memory());
+        // What the daemon knows about the login, which offers a free reset until it claims one.
+        let read = {
+            let (store, cfg) = (Arc::clone(&store), cfg.clone());
+            move |week, free: bool| {
+                let mut login = make_claude_account("codex:a", "Codex A", &cfg);
+                login.provider = ProviderKind::Codex;
+                login.usage = Some(claude_reading(0, 0, week));
+                let reset = free.then_some(vapor_core::order::FreeReset {
+                    ends: None,
+                    claimed_at: None,
+                });
+                vapor_providers::at_limit::Notes { at_work: 0, reset }.put_on(&mut login);
+                store.upsert_account(login).unwrap();
+            }
+        };
+        read(50, true);
+        let at_limit = read.clone();
         let refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         // This time Codex replaces the editor with the model offer. Check
@@ -4447,25 +4461,21 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             }
             let _ = keys.send(b"go\r".to_vec());
         });
-        let outcome = PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::from_shared(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script.clone();
                 spec.argv.clear();
                 spec
             })
             .with_event_callback(move |event| {
-                if matches!(
-                    event,
-                    PoolEvent::LimitHit {
-                        resolved_by_reset: true,
-                        ..
-                    }
-                ) {
-                    writeln!(&reset, "restored").unwrap();
+                if matches!(event, PoolEvent::LimitHit { .. }) {
+                    at_limit(100, true);
                 }
             })
             .with_claim_reset_callback(move |account| {
                 counted.fetch_add(1, Ordering::SeqCst);
+                read(0, false);
+                writeln!(&reset, "restored").unwrap();
                 Some(ClaimResetResponse {
                     account_id: account.id.clone(),
                     provider: account.provider,
@@ -4489,7 +4499,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         let (first, second) = captured.split_once("WAITING").unwrap();
         for turn in [first, second] {
             assert_eq!(
-                turn.matches("Earned reset redeemed").count(),
+                turn.matches("Free reset claimed on Codex A").count(),
                 1,
                 "{captured}"
             );
@@ -10251,14 +10261,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 tx.send(b"x".to_vec()).unwrap();
             })
         });
-        let claims = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&claims);
         let outcome = PtySessionRunner::new(config, ObservedPool::new(store, Some(signal)))
             .with_event_callback(sink)
-            .with_claim_reset_callback(move |_| {
-                counted.fetch_add(1, Ordering::SeqCst);
-                None
-            })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
@@ -10390,10 +10394,6 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 if reason == expected
             )));
         }
-        assert_eq!(
-            claims.load(Ordering::SeqCst),
-            u64::from(refused && login_refusal.is_none())
-        );
         if resumed
             || typing_at_launch
             || new_turn
@@ -11285,14 +11285,6 @@ perl -0777 -e '
                 {
                     signal.write_all(b"ready\n").unwrap();
                 }
-            })
-            .with_claim_reset_callback(move |account| {
-                assert_eq!(
-                    account.id.0,
-                    if disputed { "codex:a" } else { "codex:b" },
-                    "A warning must not spend a reset"
-                );
-                None
             })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = match account.id.0.as_str() {
