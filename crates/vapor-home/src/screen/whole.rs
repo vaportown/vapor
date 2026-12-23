@@ -572,7 +572,7 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     }
 }
 
-// [usage.first-run]
+// [settings.first-run]
 #[test]
 fn the_first_screen_says_its_name_and_what_enter_does() {
     for (cols, rows) in [(30, 24), (36, 24), (54, 30), (80, 12), (104, 39), (156, 82)] {
@@ -1010,6 +1010,35 @@ fn a_late_start_leaves_the_preview_where_the_person_put_it() {
     }
 }
 
+// [screen.rows] [usage.login]
+#[test]
+fn an_open_mission_goes_up_into_empty_rows_before_a_login_loses_its_row() {
+    for (cols, rows) in [(54, 36), (80, 34), (99, 60), (156, 60)] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        home.sessions.truncate(1);
+        home.missions.truncate(1);
+        home.usage.logins.truncate(2);
+        let ids: Vec<_> = home.usage.logins.iter().map(|l| l.id.clone()).collect();
+        let mut screen = opened(home, true, cols, rows);
+        let logins = |screen: &mut Screen| {
+            let rows = filled(screen.frame()).filter(|row| row.region == Region::Main);
+            let keys: HashSet<_> = rows.map(|row| row.key.clone()).collect();
+            ids.iter().filter(|id| keys.contains(*id)).count()
+        };
+        assert_eq!(logins(&mut screen), 2, "{cols}x{rows}");
+        for ms in (1_000..).step_by(1_000).take(9) {
+            if screen.focus != Which::Missions {
+                press(&mut screen, Code::Down, ms);
+            }
+        }
+        press(&mut screen, Code::Right, 20_000);
+        let shown = text(&mut screen);
+        assert!(shown.contains("Pause"), "{cols}x{rows}\n{shown}");
+        assert_eq!(logins(&mut screen), 2, "{cols}x{rows}\n{shown}");
+    }
+}
+
 // [screen.rows] [missions.list]
 #[test]
 fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
@@ -1044,7 +1073,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     };
     assert!(!requests(&before).is_empty());
     assert_eq!(requests(after), requests(&before));
-    // The list of logins has no shorter form, so the mission may go up into the empty rows.
+    // No login gives its row away, so the mission may go up into the empty rows.
     let moved = mission.y - after.rows[after.target().unwrap()].y;
     assert!(moved <= 1, "it moved by {moved} rows");
     assert!(
@@ -1060,7 +1089,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
     for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
@@ -1275,10 +1304,10 @@ fn a_slash_among_the_rows_searches_the_sessions() {
 // [screen.rows] [sessions.count]
 #[test]
 fn a_few_sessions_stay_in_view_in_every_low_pane() {
-    let sizes = [(54, 38), (104, 39), (54, 40), (99, 45)];
-    let asked = sizes.map(|at| (at, true));
-    let quiet = [(54, 24), (80, 30)].into_iter().chain(sizes);
-    for ((cols, rows), asked) in asked.into_iter().chain(quiet.map(|at| (at, false))) {
+    let sizes = [(54, 24), (54, 38), (104, 39), (54, 40), (99, 45)];
+    let asked = [(36, 24)].into_iter().chain(sizes);
+    let quiet = [(80, 30)].into_iter().chain(sizes).map(|at| (at, false));
+    for ((cols, rows), asked) in asked.map(|at| (at, true)).chain(quiet) {
         let mut home = sample::busy();
         if !asked {
             home.needs.clear();
@@ -1468,7 +1497,7 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     assert_eq!((screen.board, screen.focus), (false, Which::Queue));
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
     for (cols, rows) in [(104, 39), (156, 82), (315, 87)] {
@@ -1686,7 +1715,7 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     press(&mut screen, Code::Enter, 2_000);
     let session = |screen: &mut Screen| {
         let rows = screen.frame().rows.iter();
-        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s3");
+        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s0");
         rows.next().map(|row| (row.margins.left + 4, row.y))
     };
     assert!(text(&mut screen).contains("✓ All clear"));
@@ -1700,12 +1729,12 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
         })
     };
     screen.clock(sample::NOW + 2, 0);
-    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s3"));
+    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s0"));
     assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
     // The second half of a double-click hits a row that nobody aimed at.
     assert_eq!(opens(&mut screen, 4_150), None);
     let other = opens(&mut screen, 5_000);
-    assert!(other.is_some_and(|other| other != "s3"));
+    assert!(other.is_some_and(|other| other != "s0"));
 }
 
 // [screen.tap] [screen.letters]
@@ -1961,7 +1990,12 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         // The same rows, including the gaps, as closing the list and moving up.
         screen.input(find.clone(), 4_000);
         screen.input(key(Code::Esc), 5_000);
-        screen.input(key(Code::Up), 6_000);
+        for ms in (6_000..).step_by(1_000).take(9) {
+            screen.frame();
+            if screen.focus != Which::Queue {
+                screen.input(key(Code::Up), ms);
+            }
+        }
         assert_eq!(&after, screen.frame(), "{cols} columns");
     }
 }
