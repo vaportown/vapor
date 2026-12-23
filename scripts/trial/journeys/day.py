@@ -42,7 +42,7 @@ def one_session(home):
     me = home.screen()
     home.start_session("Fix the upload", "opus", "max")
     first = here = home.client("Fix the upload")
-    ran = [choice(first["args"])]
+    ran = [strength(first)]
     me.tap("Fix the upload")
     home.front("Fix the upload")
 
@@ -55,7 +55,7 @@ def one_session(home):
         home.front(says, picture=f"step-{step}")
         lines = [line for line in home.app.text().splitlines() if line.startswith("── Continued")]
         home.check(len(lines) == step - 1 and says in lines[-1], f"after the move to step {step} the pane says: {lines}")
-        ran.append(choice(here["args"]))
+        ran.append(strength(here))
         until(lambda: len(home.calls("prompt")) >= step, f"nobody tells it to go on with step {step}", 45)
         home.plan(**{GOES_ON: turn(step + 1, *seconds)})
         home.check(len(home.calls("prompt")) == step, f"Vapor typed more than one text before step {step}")
@@ -81,7 +81,7 @@ def one_session(home):
     time.sleep(3)
     home.check(len(home.calls("prompt")) == 5, "the message arrived more than once")
     home.say("the models and levels, step by step:", ran)
-    home.check(ran[1] == ran[3] == ran[0] and "astra" in str(ran[2][0]) and ran[2][1] == "max", f"the session got weaker on the way: {ran}")
+    home.check([r[:2] for r in ran] == [("opus", "max"), ("opus", "max"), ("astra", "max"), ("opus", "max")], f"the session got weaker on the way: {ran}")
 
 
 @journey("limit.switch", "limit.wait", "limit.safe", limit=330)
@@ -118,55 +118,80 @@ def four_sessions(home):
     home.check(not comes(lambda: len(home.calls("prompt")) > 12, 6), "a session was told to go on more than once")
 
 
-def ran(client):
-    """What a client was started as: whether it has Opus, its level, and whether Claude Code's ultracode is on."""
+def strength(client):
+    """What a client was started as: its model, however it is written, its level, and whether Claude Code's ultracode is on."""
     model, level = choice(client["args"])
     settings = [value for name, value in zip(client["args"], client["args"][1:]) if name == "--settings"]
-    return "opus" in str(model), level, any('"ultracode":true' in value.replace(" ", "") for value in settings)
+    return (next((name for name in ("opus", "astra") if name in str(model)), model), level,
+            any('"ultracode":true' in value.replace(" ", "") for value in settings))
 
 
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=290, new=True)
 def after_update(home):
-    """The first evening with a new release. Four sessions of 0.7.85 share a login, with Opus, `max`, and ultracode. After the update each
-    one is closed and opened again by its ID. Then their login's week is used up, and all four go on with the other one, as strong as before."""
+    """The first evening with a new release. Four sessions of 0.7.85 share a login: two that the person started, one from Vapor's prompt,
+    and one that `vapor sessions resume` opened. After the update each one is closed and opened again by its ID. Then their login's week
+    is used up, and all four go on with the other one, as strong as before."""
     home.set("reports", True)
     me = Person(home, clients=("claude",), week=7, week_resets=108, out_of_credits=True)
-    work = {"upload": "Fix the upload", "photos": "Sort the photos", "letter": "Write the letter", "door": "Test the door"}
-    home.plan(**{words: [["work", 1], ["say", "Half of it is done."], ["wait"]] for words in work.values()},
+    half = [["work", 1], ["say", "Half of it is done."], ["wait"]]
+    home.plan(**{words: half for words in ("Fix the upload", "Sort the photos", "Write the letter", "Test the door")},
               **{"other half": [["work", 900]], GOES_ON: [["work", 3], ["say", "It is done."]]})
     strong = "--model", "opus", "--effort", "max", "--settings", '{"ultracode":true}'
-    old = [me.session(name, words, "claude", *strong) for name, words in work.items()]
-    talks = {s.id: me.client(s)["id"] for s in old}
+
+    def now(talk):
+        """The client that has this conversation open."""
+        return next((c for c in home.clients() if c["id"] == talk), None)
+
+    def closes(talk):
+        home.tell(talk, "type", text="/exit")
+        home.tell(talk, "key", key="enter")
+        until(lambda: not now(talk), f"{talk} doesn't end")
+
+    def opens(talk, by):
+        home.app.open(f"again-{talk[:4]}", ["vapor", "sessions", "resume", by], home.root / "work")
+        return until(lambda: now(talk), lambda: f"`vapor sessions resume {by}` doesn't open the conversation: {home.app.text()[-300:]}", 30)
+
+    upload, photos, door = (me.session(name, words, "claude", *strong) for name, words in
+                            (("upload", "Fix the upload"), ("photos", "Sort the photos"), ("door", "Test the door")))
+    me.act_old("/v1/dispatch", prompt="Write the letter", cwd=str(home.root / "work"), provider="claude")
+    letter = home.client("Write the letter", 40)
     until(lambda: len([r for r in home.calls("step") if r["step"] == "say"]) == 4, "not all four end their first turn", 40)
+    talks = {name: me.client(s)["id"] for name, s in (("upload", upload), ("photos", photos), ("door", door))}
+    talks["letter"] = letter["id"]
+    time.sleep(3)
+    closes(talks["door"])
+    opens(talks["door"], talks["door"])
+    was = {name: strength(now(talk)) for name, talk in talks.items()}
+    home.say("before the update they run:", was)
     screen = me.update()
-    wrong, again = [], {}
-    for s in old:
-        s.tab.type("/exit")
-        s.tab.key("enter")
-        until(lambda: not any(c["pid"] == s.pid for c in home.clients()), f"“{s.name}” doesn't end")
-        tab = home.screen(f"again-{s.name}", command=("vapor", "sessions", "resume", s.id))
-        c = until(lambda: next((c for c in home.clients() if c["id"] == talks[s.id]), None),
-                  lambda: f"“{s.name}” doesn't come back with its conversation: {tab.text()[-300:]}", 30)
-        again[s.name] = c
-        if ran(c) != (True, "max", True):
-            wrong.append(f"“{s.name}” comes back as {ran(c)}: {c['args']}")
-        tab.type("Do the other half")
-        tab.key("enter")
+    wrong = []
+    for name, talk in talks.items():
+        # Vapor keeps a session that it opened, so its own ID works, too. One that the person started leaves with its client.
+        by = now(talk)["task"] if name in ("letter", "door") else talk
+        closes(talk)
+        client = opens(talk, by)
+        if strength(client) != was[name]:
+            wrong.append(f"“{name}” was {was[name]} and comes back as {strength(client)}")
+        home.tell(talk, "type", text="Do the other half")
+        home.tell(talk, "key", key="enter")
     screen.picture("again")
-    until(lambda: len(home.calls("prompt")) == 8, lambda: f"{len(home.calls('prompt'))} prompts instead of eight")
+    before = until(lambda: len(home.calls("prompt")) == 8 and 8, lambda: f"{len(home.calls('prompt'))} prompts instead of eight")
     second_login(home)
     time.sleep(3)
-    for c in again.values():
-        home.tell(str(c["pid"]), "steps", steps=[["limit", "week", 108 * 3600]])
+    here = {c["session"]: c for c in home.clients()}
+    names = {now(talk)["session"]: name for name, talk in talks.items()}
+    for c in here.values():
+        home.tell(c["id"], "steps", steps=[["limit", "week", 108 * 3600]])
     since = time.time()
 
     def all_told():
         there = home.clients()
-        return there if len(home.calls("prompt")) >= 12 and [c["login"] for c in there] == ["bea@example.com"] * 4 else None
-    new = until(all_told, lambda: f"not all four go on by themselves: {[(c['login'], c['state'], c['first']) for c in home.clients()]}", 100)
-    home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in home.calls("prompt")[8:]))
-    wrong += [f"“{c['first'][:40]}” goes on as {ran(c)}: {c['args']}" for c in new if ran(c) != (True, "max", True)]
+        return there if len(home.calls("prompt")) >= before + 4 and [c["login"] for c in there] == ["bea@example.com"] * 4 else None
+    new = until(all_told, lambda: f"not all four go on by themselves: {[(names.get(c['session']), c['login'], c['state']) for c in home.clients()]}", 100)
+    home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in home.calls("prompt")[before:]))
+    home.check({c["session"] for c in new} == set(here), "a session was lost, or a new one came")
+    wrong += [f"“{names[c['session']]}” was {was[names[c['session']]]} and goes on as {strength(c)}" for c in new if strength(c) != was[names[c["session"]]]]
     screen.picture("after")
-    home.check(not comes(lambda: len(home.calls("prompt")) != 12, 6), f"{len(home.calls('prompt')) - 8} texts for four sessions")
+    home.check(not comes(lambda: len(home.calls("prompt")) != before + 4, 6), f"{len(home.calls('prompt')) - before} texts for four sessions")
     home.check(not wrong, f"{len(wrong)} are weaker than before: {'; '.join(wrong)}")
     me.all_well()
