@@ -79,6 +79,27 @@ pub fn many(count: usize) -> Home {
     home
 }
 
+/// A quiet morning: one session works, one is done, and `closed` others ended the days before.
+pub fn morning(closed: usize) -> Home {
+    let mut home = busy();
+    let own = |session: &&Session| session.mission.is_none();
+    let all: Vec<Session> = home.sessions.iter().filter(own).cloned().collect();
+    let closed = (0..closed).zip(all.iter().cycle());
+    let closed = closed.map(|(n, from)| Session {
+        id: format!("closed-{n}"),
+        state: SessionState::Closed,
+        place: Place::Nowhere,
+        updated: NOW - 9 * HOUR * (n as Secs + 1),
+        ..from.clone()
+    });
+    home.sessions = vec![all[0].clone(), all[5].clone()];
+    home.sessions.extend(closed);
+    home.needs.clear();
+    let rests = |mission: &Mission| mission.state != MissionState::Working;
+    home.missions.retain(rests);
+    home
+}
+
 /// The busy day as it can be, too: titles, answers, and requests that don't fit, sessions that
 /// have said nothing yet, and letters that take two cells.
 pub fn rough() -> Home {
@@ -834,5 +855,8 @@ mod tests {
         let more = many(40);
         assert_eq!(more.sessions.len(), home.sessions.len() + 40 - 12);
         assert_eq!(more.recent.len(), home.recent.len() + 40 - 12);
+        let morning = morning(41).sessions;
+        let open = morning.iter().filter(|s| s.state != SessionState::Closed);
+        assert_eq!((morning.len(), open.count()), (43, 2));
     }
 }
