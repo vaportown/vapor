@@ -19,6 +19,15 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - A session that asks for something only a person may do is refused. `[screen.person-only]`
 
+## What Vapor does by itself
+
+- Unless you turn them off, Vapor claims free usage resets, approves routine permissions, continues incomplete turns, switches logins at usage limits, and summarizes sessions. `[settings.on]`
+- The first run lists these five choices once. Enter keeps them. Vapor waits for your choice before writing summaries. `[settings.first-run]`
+- Vapor saves a change on the screen or with `vapor settings` and applies it at once, including in open sessions. `[settings.now]`
+- Only you can change a setting. Vapor refuses an agent that tries. `[settings.person]`
+- With “Continue incomplete turns” off, Vapor types nothing on its own to continue a session you started. `[settings.quiet]`
+- An update keeps what you had turned off. `[settings.kept]`
+
 ## Prompt
 
 - Enter uses the client, model, effort, and folder shown below the prompt. Vapor never chooses a model from the words in the prompt. Running `vapor` in a project sets the folder only for an empty prompt. `[prompt.choice]`

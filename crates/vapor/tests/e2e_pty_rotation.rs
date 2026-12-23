@@ -576,7 +576,7 @@ mod unix_e2e {
         }
     }
 
-    fn real_pty_codex_starts_without_a_retired_update_question() {
+    fn real_pty_codex_starts_without_retired_notice_settings() {
         let home = unique_temp_dir("codex-options");
         let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
         let mut account = make_claude_account("codex:work", "Work", &home);
@@ -594,6 +594,9 @@ esac
 case "$*" in
     *'check_for_update_on_startup='*)
         echo 'Error: unknown configuration field `check_for_update_on_startup` for -c/--config.' >&2
+        exit 1 ;;
+    *'notice.hide_rate_limit_model_nudge='*)
+        echo 'Error: unknown configuration field `notice.hide_rate_limit_model_nudge` for -c/--config.' >&2
         exit 1 ;;
     *'sandbox_mode='*)
         echo 'Error: unknown configuration field `sandbox_mode` for -c/--config.' >&2
@@ -637,7 +640,10 @@ esac
         }
         assert_eq!(
             fs::read_to_string(home.join("codex.probes")).unwrap(),
-            "-c check_for_update_on_startup=false features list\n"
+            concat!(
+                "-c check_for_update_on_startup=false -c notice.hide_rate_limit_model_nudge=true features list\n",
+                "-c notice.hide_rate_limit_model_nudge=true features list\n",
+            )
         );
         // Automatic review needs the workspace sandbox. Never launch without it.
         let blocked = launch("auto", "third");
@@ -10381,7 +10387,7 @@ perl -0777 -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
-        real_pty_codex_starts_without_a_retired_update_question,
+        real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,

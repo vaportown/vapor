@@ -371,7 +371,7 @@ fn named_limit_rule(above: &[String], row: usize) -> bool {
     let title = above[row].trim_end();
     title.ends_with('─')
         && title.trim_end_matches('─').ends_with("… ")
-        && inline_limit_notice(&above[..row])
+        && inline_limit_notice(&above[..row]).is_some()
 }
 
 fn is_pointer_row(line: &str) -> bool {
@@ -480,7 +480,7 @@ fn is_composer_top_banner(line: &str) -> bool {
         || (trimmed.chars().any(is_hint_separator) && contains_ci(trimmed, "/effort"))
 }
 
-fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
+fn inline_limit_notice_ending_at(above: &[String], end: usize) -> Option<&[String]> {
     let earliest = end.saturating_sub(INLINE_LIMIT_ROWS - 1);
     for start in (earliest..=end).rev() {
         if let Some((lead, body)) = inline_gutter_body(&above[start]) {
@@ -494,26 +494,24 @@ fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
                     && !trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷', '…'])
                     && !contains_ci(trimmed, "ctrl+o to expand")
             });
-            return cont_valid && matches_inline_limit_words(body, cont);
+            return (cont_valid && matches_inline_limit_words(body, cont))
+                .then_some(&above[start..=end]);
         }
         if is_blank(&above[start]) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
 /// Claude Code's `<synthetic>` usage-limit response drawn inline under `⎿` right above an
 /// idle composer's top rule (`You've hit your weekly limit · resets ...`).
-fn inline_limit_notice(above: &[String]) -> bool {
-    let Some(end) = (above.len().saturating_sub(4)..above.len())
+fn inline_limit_notice(above: &[String]) -> Option<&[String]> {
+    let end = (above.len().saturating_sub(4)..above.len())
         .rev()
-        .find(|&r| !is_blank(&above[r]))
-    else {
-        return false;
-    };
-    if inline_limit_notice_ending_at(above, end) {
-        return true;
+        .find(|&r| !is_blank(&above[r]))?;
+    if let Some(rows) = inline_limit_notice_ending_at(above, end) {
+        return Some(rows);
     }
     if end + 1 == above.len() && is_composer_top_banner(&above[end]) {
         let before = &above[..end];
@@ -524,7 +522,7 @@ fn inline_limit_notice(above: &[String]) -> bool {
             return inline_limit_notice_ending_at(before, prev_end);
         }
     }
-    false
+    None
 }
 
 /// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
@@ -577,7 +575,7 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
 pub fn claude_limit_in_history(lines: &[String]) -> bool {
     composer_bounds(lines).is_some_and(|(top, bottom, _)| {
         !lines.get(bottom + 1).is_some_and(|line| limit_notice(line))
-            && inline_limit_notice(&lines[..top])
+            && inline_limit_notice(&lines[..top]).is_some()
     })
 }
 
@@ -638,7 +636,8 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
             .rev()
             .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
             .is_some_and(|l| is_progress_row(l));
-    let limit_notice = status_limit_notice || (!working && inline_limit_notice(&lines[..top]));
+    let limit_notice =
+        status_limit_notice || (!working && inline_limit_notice(&lines[..top]).is_some());
     Some(Composer {
         empty,
         placeholder,
@@ -737,12 +736,35 @@ const HEADING_ROWS: usize = 3;
 /// Longest model name read from a heading. Claude Code names a family (`Fable`, `Opus`).
 const MODEL_NAME_CHARS: usize = 24;
 
-/// The model a Claude model-limit menu at the foot of the screen names, read only from
-/// the block right above its choices. `None` when the screen does not end in that menu,
-/// or when its heading, if in view, does not say the limit is on one model.
+/// The client's refusal can be inline by an idle editor, in a menu heading,
+/// or just above the menu rule on Claude Code 2.1.357.
 pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
-    let (heading, _) = model_limit_parts(lines)?;
-    let rows = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
+    let rows = if let Some((heading, _)) = model_limit_parts(lines) {
+        if heading
+            .last()
+            .is_some_and(|line| line.trim() == "What do you want to do?")
+        {
+            let question = lines
+                .iter()
+                .rposition(|l| l.trim() == "What do you want to do?")?;
+            let (rule, above) = lines[..question].split_last()?;
+            let rule = rule.trim_end();
+            if !rule.starts_with("▔▔▔▔▔▔▔▔") || !rule.chars().all(|c| c == '▔') {
+                return None;
+            }
+            let end = above.iter().rposition(|l| !is_blank(l))?;
+            inline_limit_notice_ending_at(above, end)?
+        } else {
+            &heading[heading.len().saturating_sub(HEADING_ROWS)..]
+        }
+    } else {
+        let editor = composer(lines)?;
+        if !editor.limit_notice || editor.working || !editor.empty {
+            return None;
+        }
+        let (top, _, _) = composer_bounds(lines)?;
+        inline_limit_notice(&lines[..top])?
+    };
     let text = rows
         .iter()
         .map(|row| row.trim())
@@ -1825,6 +1847,21 @@ mod tests {
             menu(&["⏺ Earlier reply.", "", "  You've hit your Sonnet limit."]),
             named("Sonnet")
         );
+        // Claude Code 2.1.357 puts the refusal above the rule, sometimes
+        // with blank rows between the last answer and the menu.
+        let recent = |line| menu(&[line, "", "", "▔▔▔▔▔▔▔▔", "  What do you want to do?"]);
+        assert_eq!(
+            recent("  ⎿  You've hit your Opus limit · resets Mon at 7pm"),
+            named("Opus")
+        );
+        assert_eq!(
+            recent("  ⏺ You've hit your Opus limit · resets Mon at 7pm"),
+            None
+        );
+        assert_eq!(
+            recent("  ⎿  You've hit your weekly limit · resets Mon at 7pm"),
+            None
+        );
         // A narrow window wraps the heading.
         assert_eq!(
             menu(&["  You've hit your", "  Fable limit"]),
@@ -1846,7 +1883,7 @@ mod tests {
             assert_eq!(menu(&[heading]), None, "{heading}");
         }
         assert_eq!(menu(&[]), None);
-        // Not a model-limit menu: nothing is read, whatever the conversation says.
+        // A reply quoting the refusal is not a notice from the client.
         assert_eq!(
             limited_model(&screen(&[
                 "⏺ You've hit your Fable limit",
@@ -1982,6 +2019,10 @@ mod tests {
             RULE,
             "  week 52% (resets Mon 19:00)",
         ]);
+        assert_eq!(
+            limited_model(&narrow_wrapped),
+            Some(LimitedModel::Named("Fable".into()))
+        );
         assert_eq!(
             crate::classify_claude_code_lines(&narrow_wrapped),
             crate::ClaudeCodeState::ClientResetWait

@@ -473,9 +473,9 @@ fn settled(screen: &VtScreen) -> bool {
     screen.frame_complete() && screen.drawn_since_resize()
 }
 
-/// The model a usage limit stopped, when the screen ends in Claude Code's model-limit menu.
-/// Only the heading right above the menu's choices is read, so a reply that quotes a limit
-/// names nothing. A screen between frames names nothing.
+/// The model a usage limit stopped, from Claude Code's menu or
+/// its own inline refusal by the idle editor.
+/// A reply quoting a limit or a screen between frames names nothing.
 #[must_use]
 pub fn claude_limited_model(screen: &VtScreen) -> Option<LimitedModel> {
     if !settled(screen) {

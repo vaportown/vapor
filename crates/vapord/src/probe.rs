@@ -178,7 +178,7 @@ impl Payers {
 }
 
 /// The account in the answer of `claude auth status`, without its name.
-fn payer(status: &Value) -> Option<String> {
+pub(crate) fn payer(status: &Value) -> Option<String> {
     if status["loggedIn"] != true || status["orgId"].as_str()?.trim().is_empty() {
         return None;
     }
@@ -204,7 +204,7 @@ pub(crate) struct Observation {
     pub account: AccountRecord,
     pub identity: Option<Identity>,
     pub native: bool,
-    /// The client confirmed room in a new window after the session reached a limit.
+    /// The client confirmed a drop in use after the session reached a limit.
     pub renewed: bool,
     pub login: Option<Login>,
     /// From this native reading and its two matching subscription checks only.
@@ -438,7 +438,7 @@ pub(crate) async fn probe_observations(
                         return (readiness_changed || had_usage)
                             .then_some((idx, Observation::without_meter(account)));
                     }
-                    allows_usage = signed_in.is_some();
+                    allows_usage = same_payer;
                     usage.map(|u| (u, identity))
                 }
                 ProviderKind::Codex => {
@@ -641,10 +641,12 @@ fn hold_use(previous: &UsageSnapshot, next: &mut UsageSnapshot) {
             .resets_at_secs
             .zip(new.resets_at_secs)
             .is_some_and(|(a, b)| a.abs_diff(b) <= RESET_JITTER_SECS);
-        let fell = old.used.0.saturating_sub(new.used.0);
         // A full limit that has room again is news.
-        if same && old.used < BasisPoints::FULL && fell < vapor_core::quota_history::RESET_DROP {
-            new.used = new.used.max(old.used);
+        if same
+            && old.used < BasisPoints::FULL
+            && crate::resets::meter_change(old, new) == crate::resets::Change::SmallDrop
+        {
+            new.used = old.used;
         }
     };
     hold(previous.five_hour.as_ref(), &mut next.five_hour);
@@ -711,30 +713,22 @@ fn read_after_session_limit(current: &AccountRecord, meter: &UsageSnapshot, now_
     }
 }
 
-/// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
-/// timed hold) that `fresh`'s native meter (observed strictly after the limit was noted)
-/// puts on some Claude models alone. Routing keeps skipping the exhausted models while the
-/// harness's other models return to routing.
-pub(crate) fn claude_model_only_session_limit(
+/// With no known shared cap, the first native reading after a refusal
+/// decides who can work. Clearing the pause leaves the model meters intact.
+/// A known full shared meter still needs the evidence in `session_window_renewed`.
+pub(crate) fn claude_session_can_resume(
     current: &AccountRecord,
     fresh: &AccountRecord,
     now_secs: u64,
-    summary_windows: Option<SummaryWindows>,
 ) -> bool {
-    let Some(meter) = &fresh.usage else {
-        return false;
-    };
-    if !read_after_session_limit(current, meter, now_secs) {
-        return false;
-    }
-    vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
-        || matches!(summary_windows, Some(SummaryWindows::WeeklyOnly(reset)) if
-            // This path has no session meter. Require a cooldown that ends at this exact
-            // named model reset.
-            vapor_providers::claude_usage::model_limit(fresh, Some("fable"), now_secs)
-                && !vapor_core::ranking::account_limit(current, now_secs)
-                && vapor_core::lease::account_quota_deadline(current, now_secs) == Some(reset)
-        )
+    current.id == fresh.id
+        && fresh.provider == ProviderKind::Claude
+        && current.provider == fresh.provider
+        && !vapor_core::ranking::account_limit(current, now_secs)
+        && fresh.usage.as_ref().is_some_and(|meter| {
+            read_after_session_limit(current, meter, now_secs)
+                && vapor_providers::claude_usage::has_model_room(meter, now_secs)
+        })
 }
 
 /// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
@@ -806,29 +800,35 @@ pub(crate) fn antigravity_windows_renewed(
         })
 }
 
-/// A session can hit a limit between readings. Its fallback deadline says
-/// nothing about which window the person reset. A normal rollover of an
-/// unrelated meter cannot release a login whose capped window hasn't changed.
+/// A person can claim a reset outside Vapor. Compare the same meter as a
+/// browser claim, and keep the pause if any other limit still blocks work.
 fn session_window_renewed(current: &AccountRecord, fresh: &UsageSnapshot, now_secs: u64) -> bool {
+    use crate::resets::{Change, meter_change, reset_evidence};
+
     let Some(previous) = &current.usage else {
         return false;
     };
-    if !read_after_session_limit(current, fresh, now_secs)
-        || !all_usage_windows(fresh).all(|w| {
-            w.used < BasisPoints::FULL
-                && w.resets_at_secs
-                    .map_or(w.used == BasisPoints::ZERO, |at| at > now_secs)
-        })
-    {
+    if !read_after_session_limit(current, fresh, now_secs) {
         return false;
     }
-
+    // Reopening the shared five-hour allowance doesn't reopen a full Fable week.
+    let claude = current.provider == ProviderKind::Claude;
+    let room = if claude && !fresh.groups.is_empty() {
+        vapor_providers::claude_usage::has_model_room(fresh, now_secs)
+    } else {
+        all_usage_windows(fresh)
+            .all(|w| w.used < BasisPoints::FULL && w.resets_at_secs.is_none_or(|at| at > now_secs))
+    };
+    if !room {
+        return false;
+    }
+    let mut changed = reset_evidence(previous, fresh, now_secs) == Some(Change::Reset);
     let shared = [
         (previous.five_hour.as_ref(), fresh.five_hour.as_ref()),
         (previous.weekly.as_ref(), fresh.weekly.as_ref()),
     ];
     // Only a reading for the same model can replace its full window.
-    let models = previous.groups.iter().flat_map(|old| {
+    let models = previous.groups.iter().filter(|_| !claude).flat_map(|old| {
         let new = fresh.groups.iter().find(|g| g.name == old.name);
         [
             (
@@ -838,27 +838,17 @@ fn session_window_renewed(current: &AccountRecord, fresh: &UsageSnapshot, now_se
             (old.weekly.as_ref(), new.and_then(|g| g.weekly.as_ref())),
         ]
     });
-    let mut changed = false;
     for (old, new) in shared.into_iter().chain(models) {
         let Some(old) = old else { continue };
-        let replaced = new.is_some_and(|new| {
-            new.window_secs == old.window_secs
-                && old.resets_at_secs.is_some_and(|before| {
-                    before > now_secs
-                        && new
-                            .resets_at_secs
-                            .map_or(old.used > BasisPoints::ZERO, |after| {
-                                after.abs_diff(before) > RESET_JITTER_SECS
-                            })
-                })
-        });
-        if old.used >= BasisPoints::FULL
-            && old.resets_at_secs.is_none_or(|at| at > now_secs)
-            && !replaced
-        {
+        if old.used < BasisPoints::FULL || old.resets_at_secs.is_some_and(|at| at <= now_secs) {
+            continue;
+        }
+        if !new.is_some_and(|new| {
+            new.window_secs == old.window_secs && meter_change(old, new) == Change::Reset
+        }) {
             return false;
         }
-        changed |= replaced;
+        changed = true;
     }
     changed
 }
@@ -1742,6 +1732,8 @@ if [ "$*" = 'auth status --json' ]; then
     mkdir -p "$dir"
     if [ -f "$dir/status" ]; then cat "$dir/status"; else echo '{"loggedIn":false}'; fi
     if [ -f "$dir/after" ]; then mv "$dir/after" "$dir/status"; fi
+elif [ -f "$dir/usage" ]; then
+    cat "$dir/usage"
 elif grep -q '"loggedIn":true' "$dir/status" 2>/dev/null; then
     printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)"}'
 else
@@ -1870,6 +1862,37 @@ fi
         fs::write(profile.join("status"), status("first")).unwrap();
         fs::write(profile.join("after"), status("second")).unwrap();
         assert!(row(&probe().await, &bare.id).usage.is_none());
+
+        // The default profile can have a weekly allowance without a session meter.
+        let now = DaemonState::now_secs();
+        fs::write(
+            profile.join("usage"),
+            serde_json::json!({
+                "type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,
+                "result":"Current week (all models): 54% used\nCurrent week (fable): 100% used"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        state
+            .ledger()
+            .write()
+            .await
+            .note_account_limit(&bare.id, now + 86_400, now - 1)
+            .unwrap();
+        let available = row(&probe().await, &bare.id);
+        assert_eq!(available.readiness, AccountReadiness::Ready);
+        let at = available.usage.as_ref().unwrap().observed_at_secs;
+        assert!(vapor_providers::claude_usage::model_limit(
+            &available,
+            Some("fable"),
+            at
+        ));
+        assert!(!vapor_providers::claude_usage::model_limit(
+            &available,
+            Some("opus"),
+            at
+        ));
     }
 
     #[cfg(unix)]
@@ -2750,24 +2773,22 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             }],
             earned_reset_available: false,
         });
-        assert!(claude_model_only_session_limit(&current, &fresh, now, None));
+        assert!(claude_session_can_resume(&current, &fresh, now));
 
         // Pre-limit and same-second meters (`observed_at_secs <= limit_noted_at`) never lift.
         for obs in [now - 11, now - 10] {
             fresh.usage.as_mut().unwrap().observed_at_secs = obs;
-            assert!(!claude_model_only_session_limit(
-                &current, &fresh, now, None
-            ));
+            assert!(!claude_session_can_resume(&current, &fresh, now));
         }
         fresh.usage.as_mut().unwrap().observed_at_secs = now;
 
         // A legacy `LIMIT_SEEN` without `limit_noted_at` still lifts on a fresh probe.
-        let mut legacy = sample_account("claude:legacy", "legacy", ProviderKind::Claude);
+        let mut legacy = sample_account("claude:a", "a", ProviderKind::Claude);
         legacy.readiness = AccountReadiness::Limited {
             resets_at_secs: Some(now + 4 * 86_400),
             reason: vapor_core::ranking::LIMIT_SEEN.into(),
         };
-        assert!(claude_model_only_session_limit(&legacy, &fresh, now, None));
+        assert!(claude_session_can_resume(&legacy, &fresh, now));
 
         // The client can write its reading down after the limit and before this pass. Without
         // the time of the limit, only a reading of this pass is surely newer.
@@ -2775,13 +2796,9 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         written.usage.as_mut().unwrap().observed_at_secs = now - 5;
         let mut weekly = written.clone();
         weekly.usage.as_mut().unwrap().five_hour = None;
-        let week_end = Some(SummaryWindows::WeeklyOnly(now + 4 * 86_400));
-        for (reading, windows) in [(&written, None), (&weekly, week_end)] {
+        for reading in [&written, &weekly] {
             for (row, lifts) in [(&current, true), (&legacy, false)] {
-                assert_eq!(
-                    claude_model_only_session_limit(row, reading, now, windows),
-                    lifts
-                );
+                assert_eq!(claude_session_can_resume(row, reading, now), lifts);
             }
         }
 
@@ -2798,9 +2815,9 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 reason: vapor_core::ranking::METER_LIMIT.into(),
             },
         ] {
-            let mut row = sample_account("claude:other", "other", ProviderKind::Claude);
+            let mut row = sample_account("claude:a", "a", ProviderKind::Claude);
             std::mem::swap(&mut row.readiness, &mut other);
-            assert!(!claude_model_only_session_limit(&row, &fresh, now, None));
+            assert!(!claude_session_can_resume(&row, &fresh, now));
         }
 
         // A timed hold with an underlying `LIMIT_SEEN` qualifies so `confirm_account_quota_reset`
@@ -2816,18 +2833,18 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         let held_with_limit = ledger
             .note_account_limit(&held_id, now + 4 * 86_400, now - 10)
             .unwrap();
-        assert!(claude_model_only_session_limit(
+        assert!(!claude_session_can_resume(&held_with_limit, &fresh, now));
+        let mut held_reading = held_with_limit.clone();
+        held_reading.usage.clone_from(&fresh.usage);
+        assert!(claude_session_can_resume(
             &held_with_limit,
-            &fresh,
-            now,
-            None,
+            &held_reading,
+            now
         ));
 
         // With the all-model weekly allowance used up, the whole harness waits.
         fresh.usage.as_mut().unwrap().weekly = Some(week(10_000));
-        assert!(!claude_model_only_session_limit(
-            &current, &fresh, now, None
-        ));
+        assert!(!claude_session_can_resume(&current, &fresh, now));
     }
 
     #[test]
@@ -3010,7 +3027,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
     // [usage.login] A person can claim the reset before the next probe, or after
     // the daemon has already read the full meter.
     #[test]
-    fn a_manual_reset_needs_a_new_window_read_after_the_session_limit() {
+    fn a_manual_reset_needs_a_drop_read_after_the_session_limit() {
         let now = 1_800_000_000;
         let noted = now - 30;
         let old = now + 3 * 86_400;
@@ -3035,14 +3052,18 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 for at in [noted - 1, noted] {
                     assert!(!session_window_renewed(&limited, &week(at, 800, new), now));
                 }
-                for reset in [old, old + RESET_JITTER_SECS] {
+                for reset in [old, old + RESET_JITTER_SECS, new] {
+                    assert!(session_window_renewed(
+                        &limited,
+                        &week(now, used - 500, reset),
+                        now
+                    ));
                     assert!(!session_window_renewed(
                         &limited,
-                        &week(now, 800, reset),
+                        &week(now, used - 499, reset),
                         now
                     ));
                 }
-                assert!(session_window_renewed(&limited, &week(now, 800, new), now));
                 let mut idle = week(now, 800, new);
                 idle.five_hour = Some(QuotaWindow {
                     used: BasisPoints::ZERO,
@@ -3051,7 +3072,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 });
                 assert!(session_window_renewed(&limited, &idle, now));
                 idle.weekly.as_mut().unwrap().resets_at_secs = None;
-                assert!(!session_window_renewed(&limited, &idle, now));
+                assert!(session_window_renewed(&limited, &idle, now));
                 idle.weekly.as_mut().unwrap().used = BasisPoints::ZERO;
                 assert!(session_window_renewed(&limited, &idle, now));
                 let full = ledger
@@ -3128,6 +3149,11 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         let limited = at_a_limit(ProviderKind::Claude, read(now - 80_000, 10_000), monday);
         assert!(!session_window_renewed(&limited, &read(now, 9_800), now));
         assert!(session_window_renewed(&limited, &read(now, 6_000), now));
+
+        // The session may have used up the week since the last reading.
+        let limited = at_a_limit(ProviderKind::Claude, read(now - 80_000, 400), monday);
+        assert!(!session_window_renewed(&limited, &read(now, 200), now));
+        assert!(session_window_renewed(&limited, &read(now, 0), now));
     }
 
     // [usage.login] A login that rested has an unused session window before and after. Codex
@@ -3138,12 +3164,12 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         let now = 1_800_000_000;
         let week_end = now + 3 * 86_400;
         for provider in [ProviderKind::Codex, ProviderKind::Claude] {
-            let ends = |at: u64| (provider == ProviderKind::Codex).then_some(at + 5 * 3_600);
             let read = |at: u64| UsageSnapshot {
                 observed_at_secs: at,
-                five_hour: five_hours(0, 0).map(|window| QuotaWindow {
-                    resets_at_secs: ends(at),
-                    ..window
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints::ZERO,
+                    window_secs: 5 * 3_600,
+                    resets_at_secs: (provider == ProviderKind::Codex).then_some(at + 5 * 3_600),
                 }),
                 weekly: week(9_900, week_end),
                 ..Default::default()
@@ -3174,7 +3200,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
     }
 
     #[test]
-    fn stale_codex_session_limit_clears_only_on_different_open_window() {
+    fn stale_codex_session_limit_needs_a_drop_and_room_on_all_meters() {
         let stale_codex_session_limit = |readiness: &AccountReadiness,
                                          previous: Option<&UsageSnapshot>,
                                          fresh: &UsageSnapshot,
@@ -3193,7 +3219,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             observed_at_secs: now,
             five_hour: None,
             weekly: Some(QuotaWindow {
-                used: BasisPoints(9_700),
+                used: BasisPoints(4_700),
                 resets_at_secs: Some(1_797_656_099),
                 window_secs: 604_800,
             }),
@@ -3217,7 +3243,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             now
         ));
 
-        // Same window (exact or within 60s clock/rounding jitter) must never clear.
+        // A small drop with a fixed or rounded end is not a reset.
         let same_window = UsageSnapshot {
             weekly: Some(QuotaWindow {
                 used: BasisPoints(9_700),
@@ -3247,8 +3273,8 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             now
         ));
 
-        // An open weekly meter cannot clear a session limit without a fresh primary reset.
-        for reset in [None, Some(now - 1), Some(now)] {
+        // An expired primary reading is stale.
+        for reset in [Some(now - 1), Some(now)] {
             let mut partial = open_other.clone();
             partial.five_hour = Some(QuotaWindow {
                 used: BasisPoints(2_000),
@@ -3385,18 +3411,14 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         ));
         let mut reopened = full_group.clone();
         let primary = reopened.groups[0].five_hour.as_mut().unwrap();
-        primary.used = BasisPoints(800);
+        primary.used = BasisPoints(9_900);
         assert!(!stale_codex_session_limit(
             &limit_seen,
             Some(&both_capped),
             &reopened,
             now
         ));
-        reopened.groups[0]
-            .five_hour
-            .as_mut()
-            .unwrap()
-            .resets_at_secs = Some(now + 18_000);
+        reopened.groups[0].five_hour.as_mut().unwrap().used = BasisPoints(800);
         assert!(stale_codex_session_limit(
             &limit_seen,
             Some(&both_capped),
@@ -3432,7 +3454,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
     }
 
     #[tokio::test]
-    async fn native_codex_probe_recognizes_a_replaced_weekly_meter() {
+    async fn native_codex_probe_recognizes_a_reset_with_the_same_weekly_end() {
         let home = unique_temp_dir("codex-stale-limit");
         let codex_dir = home.join(".codex");
         fs::create_dir_all(&codex_dir).unwrap();
@@ -3449,7 +3471,7 @@ while IFS= read -r line; do
     *'"method":"account/read"'*)
         reply='"result":{"account":{"type":"chatgpt","email":"switched@example.test","planType":"promax"}}' ;;
     *'"method":"account/rateLimits/read"'*)
-        reply='"result":{"rateLimits":{"primary":{"usedPercent":97,"windowDurationMins":10080,"resetsAt":1899999111}},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{"availableCount":0,"credits":[]}}' ;;
+        reply='"result":{"rateLimits":{"primary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":1899999999}},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{"availableCount":0,"credits":[]}}' ;;
     *) printf '{"id":%s}\n' "$id"; continue ;;
     esac
     printf '{"id":%s,%s}\n' "$id" "$reply"
@@ -3502,7 +3524,7 @@ done
                 .as_ref()
                 .and_then(|u| u.weekly.as_ref())
                 .map(|w| (w.used, w.resets_at_secs)),
-            Some((BasisPoints(9_700), Some(1_899_999_111)))
+            Some((BasisPoints(4_700), Some(1_899_999_999)))
         );
 
         // The session reached its limit between probes. The full reading came
@@ -3894,6 +3916,8 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
         for (before, after, resets, kept) in [
             (600, 500, 9_000, 600),
             (600, 700, 9_000, 700),
+            (400, 200, 9_000, 400),
+            (400, 0, 9_000, 0),
             // A claimed reset, another week, and room in a full one.
             (600, 0, 9_000, 0),
             (600, 500, 9_100, 500),
@@ -4019,7 +4043,7 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
     }
 
     #[tokio::test]
-    #[ignore = "polls mock clients for sixteen profiles (scripts/long-tests.sh)"]
+    #[ignore = "polls mock clients for seventeen profiles (scripts/long-tests.sh)"]
     async fn native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold() {
         let home = unique_temp_dir("claude-model-limit-probe");
         let claude_bin = home.join("mock-claude");
@@ -4125,8 +4149,7 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
                 .unwrap();
         }
 
-        // A complete weekly-only meter is meaningful on a confirmed Ultra
-        // subscription. The same report from a different plan proves less.
+        // Whether another model has room is independent of plan and reset offers.
         let weekly_only = format!(
             "You are currently using your subscription to power your Claude Code usage\n\n{missing_five_hour_body}"
         );
@@ -4137,11 +4160,19 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             ("recent-session", "max_20x", &weekly_only),
             ("longer-week", "max_20x", &full_week),
             ("fable-open", "max_20x", &fable_open),
-            ("wrong-plan", "max_5x", &weekly_only),
+            ("smaller-plan", "max_5x", &weekly_only),
+            ("offered", "max_20x", &weekly_only),
             ("partial", "max_20x", &missing_five_hour_body),
             ("other-reset", "max_20x", &weekly_only),
         ] {
             let mut acc = add_account(&format!("claude:{name}"), name, body);
+            if name == "offered" {
+                fs::write(
+                    home.join(name).join(".claude.json"),
+                    r#"{"cachedGrowthBookFeatures":{"tengu_cedar_ember":{"enabled":true}}}"#,
+                )
+                .unwrap();
+            }
             if matches!(name, "recent-session" | "longer-week") {
                 acc.usage = Some(UsageSnapshot {
                     observed_at_secs: now - 20,
@@ -4173,7 +4204,7 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
                 "Current session: 10% used · resets {session_reset}\nCurrent week (all models): 8% used · resets {week_reset}"
             ),
         );
-        let old_reset = now + 2 * 86_400;
+        let old_reset = week_ts;
         manual.usage = Some(UsageSnapshot {
             observed_at_secs: now - 20,
             weekly: Some(QuotaWindow {
@@ -4184,6 +4215,10 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             ..Default::default()
         });
         let id = manual.id.clone();
+        state.usage_payers().note(
+            &id,
+            payer(&serde_json::json!({"loggedIn":true, "orgId":"fixture"})),
+        );
         state.upsert_account(manual).await.unwrap();
         state
             .ledger()
@@ -4221,7 +4256,8 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
                 "claude:weekly-only",
                 "claude:recent-session",
                 "claude:fable-open",
-                "claude:wrong-plan",
+                "claude:smaller-plan",
+                "claude:offered",
                 "claude:partial",
             ] {
                 ledger
@@ -4373,6 +4409,26 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             ));
         }
 
+        for name in ["smaller-plan", "offered", "no-5h", "partial", "other-reset"] {
+            let row = by_id(&format!("claude:{name}"));
+            assert_eq!(row.readiness, AccountReadiness::Ready, "{name}");
+            let at = row.usage.as_ref().unwrap().observed_at_secs;
+            assert!(vapor_providers::claude_usage::model_limit(
+                row,
+                Some("fable"),
+                at
+            ));
+            assert!(!vapor_providers::claude_usage::model_limit(
+                row,
+                Some("opus"),
+                at
+            ));
+        }
+        // A refusal with no full meter lasts only until the next native reading.
+        assert_eq!(
+            by_id("claude:fable-open").readiness,
+            AccountReadiness::Ready
+        );
         let weekly = by_id("claude:weekly-only");
         assert_eq!(weekly.readiness, AccountReadiness::Ready);
         let weekly_usage = weekly.usage.as_ref().unwrap();
@@ -4443,11 +4499,6 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             "claude:weekly-full",
             "claude:five-full",
             "claude:all-capped",
-            "claude:no-5h",
-            "claude:fable-open",
-            "claude:wrong-plan",
-            "claude:partial",
-            "claude:other-reset",
         ] {
             assert!(
                 matches!(

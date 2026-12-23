@@ -5076,7 +5076,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         session_id: self.config.session_id.clone(),
                         account_id: active.account.id.clone(),
                         provider: active.provider,
-                        reason: reason.to_string(),
+                        reason: if active.provider == ProviderKind::Claude
+                            && let Some(LimitedModel::Named(name)) =
+                                claude_limited_model(&active.screen)
+                            && let Some(named) =
+                                vapor_providers::claude_usage::model_limit_reason(&name)
+                        {
+                            named.to_owned()
+                        } else {
+                            reason.to_owned()
+                        },
                         resolved_by_reset: false,
                     });
                     let pool = Arc::clone(&self.transport);
