@@ -101,7 +101,7 @@ pub struct Spot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     Words(Safe, Tone),
-    Bar { left: u8, pace: Option<u8> },
+    Bar { left: u8, tone: Tone },
     Curve(Slice),
     Mark(Client),
 }
@@ -458,8 +458,8 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                     let width = text.width();
                     (What::Words(text, tone), width, tap)
                 }
-                Piece::Bar { left, cells, pace } => {
-                    (What::Bar { left, pace }, usize::from(cells), None)
+                Piece::Bar { left, cells, tone } => {
+                    (What::Bar { left, tone }, usize::from(cells), None)
                 }
                 Piece::Curve(slice) => {
                     let width = usize::from(slice.cells);
@@ -1399,7 +1399,7 @@ mod tests {
             (0_u16..30).prop_map(|cells| Piece::Bar {
                 left: 40,
                 cells,
-                pace: None
+                tone: Tone::Text
             }),
             Just(Piece::Mark(Client::Codex)),
         ];
