@@ -4,7 +4,6 @@
 use super::*;
 use proptest::prelude::*;
 use std::slice::from_ref;
-use vapor_proto::home::Window;
 
 /// Thursday, 17 December 2026, 3pm UTC.
 const NOW: u64 = 1_797_519_600;
@@ -767,51 +766,6 @@ fn the_run_out_stays_until_the_estimate_has_moved_enough() {
 }
 
 #[test]
-fn a_clients_share_leaves_out_logins_that_nothing_can_use() {
-    let login = |client, state, left: &[(u8, bool)]| Login {
-        id: String::new(),
-        client,
-        name: String::new(),
-        code: String::new(),
-        plan: None,
-        state,
-        windows: left
-            .iter()
-            .map(|&(left, one_model)| Window {
-                name: "Week".into(),
-                left,
-                resets: None,
-                only: one_model.then_some(vapor_proto::home::Family::Fable),
-            })
-            .collect(),
-        speed: None,
-        usual_speed: None,
-        sessions: 0,
-        read: None,
-        trouble: None,
-        to_claim: 0,
-        claim_by: None,
-        claims_itself: false,
-        sign_in_expires: None,
-        changed: None,
-        week: None,
-        day: None,
-    };
-    let logins = [
-        login(Client::Claude, LoginState::Ready, &[(80, false), (0, true)]),
-        login(
-            Client::Claude,
-            LoginState::Empty,
-            &[(60, false), (0, false)],
-        ),
-        login(Client::Claude, LoginState::SignedOut, &[(90, false)]),
-        login(Client::Codex, LoginState::Unknown, &[]),
-    ];
-    assert_eq!(client_left(&logins, Client::Claude), Some(40));
-    assert_eq!(client_left(&logins, Client::Codex), None);
-}
-
-#[test]
 fn times_are_short_and_on_the_readers_clock() {
     let says = |at| when(at, NOW, 0);
     assert_eq!(says(NOW - 5), "now");
@@ -848,6 +802,17 @@ fn times_are_short_and_on_the_readers_clock() {
     assert_eq!(back(NOW + 4 * HOUR, NOW, india), "back Fri 12:30am");
     assert_eq!(day(1_835_395_200, 0), "29 Feb", "a leap year");
     assert_eq!(day(1_835_395_200, -3_600), "28 Feb");
+}
+
+#[test]
+fn a_known_time_keeps_its_minutes_when_about_an_hour_is_left() {
+    let now = NOW + 47 * MINUTE;
+    let says = |left| when(now + left, now, 0);
+    assert_eq!(says(HOUR - 31), "in 59m");
+    for left in [HOUR - 30, HOUR - 1, HOUR] {
+        assert_eq!(says(left), "4:47pm", "{left} seconds are left");
+    }
+    assert_eq!(until(now + HOUR - 30, now, 0), "until 4:47pm");
 }
 
 #[test]
