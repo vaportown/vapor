@@ -7,7 +7,8 @@
 use crate::DaemonState;
 use vapor_core::strength;
 use vapor_proto::dispatch::Started;
-use vapor_proto::missions::{Role, mission_of};
+use vapor_proto::home::Role;
+use vapor_proto::missions::mission_of;
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, AccountRecord, SessionId};
 use vapor_providers::model_cache::{Lists, client};
