@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Client, Family, MissionAct};
+use vapor_proto::home::{Client, Family, MissionAct, MissionState};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, NATIVE_SESSION_FACET, ProviderKind,
