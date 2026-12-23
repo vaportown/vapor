@@ -1269,6 +1269,17 @@ mod tests {
         end: u64,
         starts: &[u64],
     ) -> Played {
+        let (ended, played) = play_until(options, events, end, starts);
+        assert_eq!(ended, Ended::HungUp);
+        played
+    }
+
+    fn play_until(
+        options: &Options,
+        events: Vec<(u64, Event)>,
+        end: u64,
+        starts: &[u64],
+    ) -> (Ended, Played) {
         let ((listening, _input), (written, read), (feed, _feeds)) =
             (channel(), channel(), channel());
         let clock = Script {
@@ -1286,20 +1297,20 @@ mod tests {
         };
         let mut feeds = Feeds::new(feed);
         feeds.saved = options.saved.clone();
-        let ended = drive_by(&clock, &mut paper, &feeds, options);
-        assert_eq!(ended.unwrap(), Ended::HungUp);
+        let ended = drive_by(&clock, &mut paper, &feeds, options).unwrap();
         drop(paper);
         let written: Vec<String> = read.iter().collect();
         let mut terminal = VtScreen::new(24, 80, 0);
         for bytes in &written {
             terminal.feed(bytes.as_bytes());
         }
-        Played {
+        let played = Played {
             shown: terminal.visible_lines().join("\n"),
             written,
             wakes: clock.wakes.get(),
             requests: feeds.requests.into_inner().unwrap(),
-        }
+        };
+        (ended, played)
     }
 
     // [prompt.start]
@@ -1606,6 +1617,53 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(answers, [&Given::Text("first\nsecond".into())]);
+    }
+
+    // The line has asked for Esc since 12 s. A slow connection keeps their order, so the rest of
+    // the paste comes just before that key.
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn the_esc_that_a_stopped_paste_asks_for_can_come_late_without_leaving_the_answer() {
+        let sent = sent(
+            a_question(),
+            &[
+                (1_000, "\x1b[B"),
+                (2_000, "\x1b[200~first"),
+                (13_000, "\rsecond\x1b[201~\x1b"),
+                (14_000, " and third"),
+                (15_000, "\r"),
+            ],
+        );
+        let given = vapor_proto::home::Given::Text("first\nsecond and third".into());
+        assert!(
+            matches!(sent.as_slice(), [HomeRequest::Answer { given: text, .. }] if *text == given),
+            "{sent:?}"
+        );
+    }
+
+    // In a screen that has started again, the rest of the paste would be keys, and each of its
+    // line breaks an Enter.
+    // [screen.restart] [screen.letters]
+    #[test]
+    fn a_restart_waits_for_the_end_of_a_paste() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("screen.json");
+        let options = Options {
+            saved: Some(path.clone()),
+            ..Options::default()
+        };
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        let events = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home))),
+            (500, Event::bytes(b"\x1b[200~one")),
+            (600, Event::Daemon(1, FromDaemon::Restart)),
+            (1_500, Event::bytes(b"\rtwo\x1b[201~")),
+        ];
+        let (ended, _) = play_until(&options, events, 5_000, &[]);
+        assert_eq!(ended, Ended::Exit(Exit::Restart));
+        let kept = Saved::read(&path).and_then(|saved| saved.parts.get("prompt").cloned());
+        let text = kept.map(|prompt| prompt["field"]["text"].clone());
+        assert_eq!(text, Some("one\ntwo".into()), "what the next screen has");
     }
 
     // [screen.letters]

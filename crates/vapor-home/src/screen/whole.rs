@@ -810,6 +810,41 @@ fn tapping_either_line_of_the_stopped_paste_notice_restores_enter() {
     }
 }
 
+// The rest of the paste can come just before the tap that the line asked for.
+// [screen.tap] [prompt.choice]
+#[test]
+fn a_late_tap_on_the_stopped_paste_notice_changes_nothing() {
+    for cols in [40, 60, 80] {
+        let stopped = || {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(cols, 20);
+            let all = HomeEvent::All(Box::new(sample::quiet()));
+            screen.daemon(FromDaemon::Event(all), 0);
+            screen.input(Input::PasteStopped("draft".into()), 10_000);
+            screen.frame();
+            screen
+        };
+        let mut cells = Vec::new();
+        for row in stopped().frame.rows.iter().filter(|r| r.key == END_PASTE) {
+            for spot in &row.spots {
+                cells.extend((spot.x..spot.x + spot.width).map(|col| (col, row.y)));
+            }
+        }
+        assert!(!cells.is_empty());
+        for (col, row) in cells {
+            let mut screen = stopped();
+            screen.input(Input::PasteEnd, 11_000);
+            let before = screen.saved_parts();
+            screen.frame();
+            screen.input(Input::Tap { col, row }, 11_050);
+            screen.frame();
+            assert!(!screen.board, "{cols} columns, cell {col} opens the board");
+            assert_eq!(screen.saved_parts(), before, "{cols} columns, cell {col}");
+        }
+    }
+}
+
 // [screen.tap] [screen.guard]
 #[test]
 fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request() {

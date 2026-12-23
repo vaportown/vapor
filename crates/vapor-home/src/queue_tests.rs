@@ -5,6 +5,7 @@ use super::*;
 use crate::keys::{Input, Parser};
 use crate::layout::{Frame, What};
 use crate::link::FromDaemon;
+use crate::run::Exit;
 use crate::sample;
 use crate::screen::{self, Effect, Screen};
 use crate::view::Which;
@@ -1465,6 +1466,97 @@ fn esc_from_the_prompt_does_not_open_the_next_answer_field() {
     assert!(!queue.open());
     queue.changed(&home([]), &prompt);
     assert!(queue.lines(&home([]), &prompt).is_empty());
+}
+
+// What the daemon says waits while the person types. So someone who never pauses still answers
+// the old question, and the daemon says what became of it.
+// [queue.changed] [screen.letters]
+#[test]
+fn someone_who_types_without_a_pause_keeps_the_answer_to_a_question_that_ended() {
+    let words = "because it is clearer";
+    let next = need("tab", "Name the tab", "What should it be?", Reply::Text);
+    for (say, needs) in [
+        ("Already answered.", vec![]),
+        ("The time to answer is over.", vec![keys()]),
+        ("The question was replaced.", vec![next]),
+    ] {
+        for refusal_first in [true, false] {
+            let mut screen = at_the_queue((80, 30), feed([name()]));
+            let mut ms = 3_000;
+            for (n, letter) in words.chars().enumerate() {
+                ms += 150;
+                screen.input(pressed(Code::Char(letter)), ms);
+                if n == 5 {
+                    screen.daemon(feed(needs.clone()), ms + 50);
+                }
+                screen.settle(ms + 100);
+                screen.frame();
+            }
+            screen.effects();
+            ms += 150;
+            screen.input(pressed(Code::Enter), ms);
+            let number = screen
+                .effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    Effect::Ask(number, HomeRequest::Answer { .. }) => Some(number),
+                    _ => None,
+                });
+            let refused = HomeReply::Refused {
+                why: Refusal::Gone,
+                say: say.into(),
+            };
+            let refused = FromDaemon::Reply(number.unwrap(), refused);
+            if refusal_first {
+                screen.daemon(refused.clone(), ms + 100);
+            }
+            screen.settle(ms + 1_000);
+            if !refusal_first {
+                screen.daemon(refused, ms + 2_000);
+            }
+            let shown = on_screen(screen.frame());
+            let kept = words.split(' ').all(|word| shown.contains(word));
+            assert!(kept, "{say} Refusal first: {refusal_first}. {shown:?}");
+        }
+    }
+}
+
+// The daemon asks for this when an update brings another form of the feed, or when an older
+// release is back. Nobody has left the field.
+// [screen.restart] [queue.person-answers]
+#[test]
+fn a_restart_of_the_screen_leaves_the_cursor_in_the_answer() {
+    let day = || {
+        let mut home = sample::quiet();
+        home.needs = vec![name()];
+        FromDaemon::Event(HomeEvent::All(Box::new(home)))
+    };
+    let mut screen = at_the_queue((80, 30), day());
+    screen.input(Input::Paste("Bec".into()), 2_100);
+    screen.frame();
+    screen.daemon(FromDaemon::Restart, 3_000);
+    let ends = |effect: &Effect| matches!(effect, Effect::End(Exit::Restart));
+    if screen.effects().iter().any(ends) {
+        let saved = screen.save(None);
+        screen = Screen::new(screen::parts(), Some(saved), None);
+        screen.resize(80, 30);
+        screen.clock(NOW, 0);
+        screen.frame();
+        screen.daemon(day(), 3_500);
+        screen.settle(4_000);
+        screen.frame();
+    }
+    screen.input(Input::Paste("ause it is clearer".into()), 5_000);
+    screen.frame();
+    screen.effects();
+    screen.input(pressed(Code::Enter), 6_000);
+    let mut sent = asked(&mut screen);
+    sent.retain(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }));
+    assert!(
+        matches!(sent.as_slice(), [HomeRequest::Answer { given: Given::Text(text), .. }]
+            if text == "Because it is clearer"),
+        "{sent:?}"
+    );
 }
 
 // [screen.guard]
