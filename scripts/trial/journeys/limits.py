@@ -466,7 +466,7 @@ def free_reset(home):
     home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")
 
 
-@journey("limit.claim", limit=240, new=True)
+@journey("limit.claim", limit=240)
 def codex_free_reset(home):
     """The week of the session's login is used up, days before it ends. Vapor claims its free reset, once, and the session goes on where it is,
     although another login of Codex has room. A third one is used up, too. Its week ends within a day, so its free reset stays."""

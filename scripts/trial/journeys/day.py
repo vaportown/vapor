@@ -126,7 +126,7 @@ def four_sessions(home):
     home.check(not comes(lambda: len(home.calls("prompt")) > 12, 6), "a session was told to go on more than once")
 
 
-@journey("limit.other-client", "limit.switch", "limit.safe", "usage.order", limit=420, new=True)
+@journey("limit.other-client", "limit.switch", "limit.safe", "usage.order", limit=420)
 def claude_full(home):
     """Every login of Claude Code is used up until next week, three of Codex have a part of their week left, and Antigravity has nearly all of
     one that ends sooner. A long turn with agents and a shell in the background goes on in Codex, and so do two others. The login whose week
