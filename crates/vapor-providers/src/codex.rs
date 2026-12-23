@@ -540,7 +540,10 @@ impl std::io::Read for CheckedInput {
 /// status-only turn can have an answer without a corresponding request.
 struct CodexHistory {
     public: HandoffHistory,
-    active_prompt: Option<String>,
+    /// The current turn has a request.
+    asked: bool,
+    /// An earlier request that the answer to its question took up again.
+    resumed: Option<String>,
     completed: bool,
     /// The person stopped the newest request, and nothing was asked since.
     stopped: bool,
@@ -558,7 +561,8 @@ impl CodexHistory {
     fn new(limit: usize) -> Self {
         Self {
             public: HandoffHistory::new(limit),
-            active_prompt: None,
+            asked: false,
+            resumed: None,
             completed: false,
             stopped: false,
             last_user_was_item: None,
@@ -570,6 +574,12 @@ impl CodexHistory {
             forms: turn_status::Forms::default(),
             completions: turn_status::Completions::default(),
         }
+    }
+
+    /// What the current turn works on, or what it answered.
+    fn active_prompt(&self) -> Option<String> {
+        let own = || self.public.last_request().filter(|_| self.asked);
+        self.resumed.clone().or_else(own)
     }
 
     fn finish_message(&mut self) {
@@ -663,7 +673,8 @@ impl CodexHistory {
         if matches!(kind, Some("task_started" | "turn_started"))
             || (end && self.completed && !repeated_end)
         {
-            self.active_prompt = None;
+            self.asked = false;
+            self.resumed = None;
             self.last_user_was_item = None;
             self.completed = false;
             self.turn_id = None;
@@ -675,7 +686,8 @@ impl CodexHistory {
             )
             && self.public.ran_tool()
         {
-            self.active_prompt = self.public.last_request();
+            self.asked = true;
+            self.resumed = None;
         }
         // Older logs put the final text on an unlabelled agent event.
         // Keep it as progress until this same turn has a clean completion.
@@ -705,8 +717,11 @@ impl CodexHistory {
             }
         }
         let Some(turn) = parse_codex_turn(record) else {
-            if end && let Some(answer) = self.unlabelled.take() {
-                self.public.mark_answer(answer);
+            if end {
+                match self.unlabelled.take() {
+                    Some(answer) => self.public.mark_answer(answer),
+                    None => self.public.close(),
+                }
             }
             return;
         };
@@ -725,8 +740,9 @@ impl CodexHistory {
                 // Forms already kept the matched items. A replayed envelope
                 // must not duplicate them or become the new task.
                 self.last_user_was_item = None;
-                if self.completed || self.active_prompt.is_none() {
-                    self.active_prompt.clone_from(&self.forms.resumed_request);
+                if self.completed || self.active_prompt().is_none() {
+                    self.asked = false;
+                    self.resumed.clone_from(&self.forms.resumed_request);
                 }
                 self.completed = false;
                 return;
@@ -746,7 +762,8 @@ impl CodexHistory {
             }
             self.public.push(turn, false);
             // News of a merge, or Vapor's word to go on, names an earlier one.
-            self.active_prompt = self.public.last_request();
+            self.asked = true;
+            self.resumed = None;
             return;
         }
         self.last_user_was_item = None;
@@ -1046,11 +1063,11 @@ pub fn build_session_handoff(
         }
     }
 
+    let mut active_prompt = history.active_prompt();
     let background_note = history
         .public
-        .inherit(&mut source, &mut history.active_prompt);
+        .inherit(&mut source, &mut active_prompt, handoff_dir);
     let (recent_turns, last_final_answer_index) = history.public.finish();
-    let active_prompt = history.active_prompt;
 
     let extra_note = if let Some(staged) = &staged_transcript_path {
         Some(format!(
@@ -1496,7 +1513,8 @@ mod tests {
         drop(file);
         let (turns, _) = read_public_turns(&path).unwrap().public.finish();
         assert_eq!(turns.len(), MAX_RECENT_TURNS);
-        assert_eq!(turns[0].text, "10");
+        // Nobody answered any of them. The first one says what the work is about.
+        assert_eq!([&*turns[0].text, &*turns[1].text], ["0", "11"]);
         assert!(turns.iter().all(|t| t.text != "wrong"));
         assert_eq!(turns.last().unwrap().text, "last");
         fs::remove_dir_all(dir).unwrap();
@@ -1571,7 +1589,7 @@ mod tests {
         data.push_str("\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"Latest answer\"}}\n");
         fs::write(&path, data).unwrap();
         let history = read_public_turns(&path).unwrap();
-        assert!(history.active_prompt.is_none());
+        assert!(history.active_prompt().is_none());
         let (turns, answer) = history.public.finish();
         assert_eq!(turns[answer.unwrap()].text, "Latest answer");
         assert_eq!(turns.iter().filter(|turn| turn.role == "user").count(), 1);
@@ -1623,12 +1641,15 @@ mod tests {
                         .count(),
                     1
                 );
-                assert_eq!(history.active_prompt.as_deref(), Some("Check both builds."));
-                assert_eq!(history.public.last_request(), history.active_prompt);
+                assert_eq!(
+                    history.active_prompt().as_deref(),
+                    Some("Check both builds.")
+                );
+                assert_eq!(history.public.last_request(), history.active_prompt());
                 for i in 0..23 {
                     history.record(&json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("Progress {i}.")}}));
                 }
-                assert_eq!(history.public.last_request(), history.active_prompt);
+                assert_eq!(history.public.last_request(), history.active_prompt());
                 history.flush_replies();
                 let (turns, index) = history.public.finish();
                 assert_eq!(turns[index.unwrap()].text, "First build complete.");
@@ -1639,7 +1660,10 @@ mod tests {
                     history.record(row);
                 }
                 history.record(&message("Hold the release."));
-                assert_eq!(history.active_prompt.as_deref(), Some("Hold the release."));
+                assert_eq!(
+                    history.active_prompt().as_deref(),
+                    Some("Hold the release.")
+                );
             }
         }
     }
@@ -1666,7 +1690,7 @@ mod tests {
         fs::write(&path, &data).unwrap();
         let history = read_public_turns(&path).unwrap();
         assert_eq!(
-            history.active_prompt.as_deref(),
+            history.active_prompt().as_deref(),
             Some("Audit the verification setup.")
         );
         let (turns, _) = history.public.finish();
@@ -1826,14 +1850,21 @@ mod tests {
         assert!(window.contains("Match the page to these pictures.") && window.len() < 4096);
         let failure = crate::interrupted::codex_turn_failure(&window).unwrap();
         assert_eq!(failure.kind, crate::interrupted::FailureKind::UsageLimit);
-        let newest = Some("And here is the third.");
-        assert_eq!(history.active_prompt.as_deref(), newest);
+        assert_eq!(
+            history.active_prompt().as_deref(),
+            Some(
+                "Match the page to these pictures.\n\nThis is the second one.\n\nAnd here is the third."
+            )
+        );
 
         // One picture alone can be larger than the longest row that is kept.
         let request = asked("Copy this drawing.", 3 * 1024 * 1024);
         let (window, history) = read_back("large-picture", &[started(), request, ended(None)]);
         assert!(window.is_some_and(|rows| rows.contains("Copy this drawing.")));
-        assert_eq!(history.active_prompt.as_deref(), Some("Copy this drawing."));
+        assert_eq!(
+            history.active_prompt().as_deref(),
+            Some("Copy this drawing.")
+        );
     }
 
     #[test]
@@ -2003,7 +2034,7 @@ mod tests {
             ],
         );
         assert_eq!(first.user_prompt.as_deref(), Some("Check the builds."));
-        assert_eq!(history.active_prompt, first.user_prompt);
+        assert_eq!(history.active_prompt(), first.user_prompt);
         assert!(first.has_pending_question);
         // Older completions lack an ID. Two open markers still carry
         // their own matching ID and refer to this same request.
@@ -2020,7 +2051,7 @@ mod tests {
             ],
         );
         assert_eq!(replay.user_prompt, first.user_prompt);
-        assert_eq!(history.active_prompt, first.user_prompt);
+        assert_eq!(history.active_prompt(), first.user_prompt);
         assert!(replay.has_pending_question);
         let next = append(
             &mut log,
@@ -2028,7 +2059,7 @@ mod tests {
             vec![user("Check the logs instead."), complete("b")],
         );
         assert_eq!(next.user_prompt.as_deref(), Some("Check the logs instead."));
-        assert_eq!(history.active_prompt, next.user_prompt);
+        assert_eq!(history.active_prompt(), next.user_prompt);
         assert!(!next.has_pending_question);
     }
 

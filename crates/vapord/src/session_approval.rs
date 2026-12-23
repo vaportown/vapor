@@ -35,7 +35,7 @@ const MAX_LIVE: usize = 512;
 type Error = StatusCode;
 
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>);
+pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>, tokio::sync::Notify);
 
 /// A launch can request a decision before it starts polling the host.
 /// The process identity must survive the review even in that interval.
@@ -55,6 +55,35 @@ impl Sessions {
             && live.subject.task_id == task
         {
             live.wake.send_replace(());
+        }
+    }
+
+    /// After a restart Claude can reach the daemon just before its wrapper's
+    /// first poll. Wait for that poll before spending a judgment. Older wrappers
+    /// that never poll keep the original checks after a short wait.
+    pub(crate) async fn begin_hook(
+        &self,
+        db: &vapor_store::VaporStore,
+        subject: &Subject,
+        pid: Option<u32>,
+        provider: vapor_proto::ProviderKind,
+    ) -> Result<HookPolicy, Error> {
+        let mut joined = self.1.notified();
+        let first = self.hook_policy(db, subject, pid)?;
+        if first.instance.is_some() || provider != vapor_proto::ProviderKind::Claude {
+            return Ok(first);
+        }
+        let until = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let expired = tokio::time::timeout_at(until, joined).await.is_err();
+            joined = self.1.notified();
+            let current = self.hook_policy(db, subject, pid)?;
+            if current.birth != first.birth || current.revision != first.revision {
+                return Err(Error::CONFLICT);
+            }
+            if expired || current.instance.is_some() {
+                return Ok(current);
+            }
         }
     }
 
@@ -335,6 +364,9 @@ fn synchronize(
                 return Err(Error::NOT_FOUND);
             }
             let slot = sessions.entry(subject.session_id.clone());
+            if matches!(&slot, std::collections::hash_map::Entry::Vacant(_)) {
+                state.approval_controls().1.notify_waiters();
+            }
             let live = slot.or_insert_with(|| Presence {
                 subject: subject.clone(),
                 instance: req.instance.clone(),
@@ -501,6 +533,58 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    // A new daemon can issue the hook's credential before the wrapper reports
+    // its launch settings. Bind the review to that first report.
+    #[tokio::test(start_paused = true)]
+    async fn a_claude_hook_waits_for_its_wrapper_after_a_restart() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let task = adopted(&state, "hook").await;
+        let (subject, pid) = binding(&state, &task).unwrap();
+        let store = state.vapor_store().unwrap();
+        let controls = state.approval_controls();
+        let review = controls.begin_hook(&store, &subject, task.pid, ProviderKind::Claude);
+        tokio::pin!(review);
+        assert!(futures_util::poll!(&mut review).is_pending());
+
+        let req = Synchronize {
+            sequence: 1,
+            session_id: subject.session_id.clone(),
+            instance: "1".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Auto,
+                launch_questions: true,
+                transient_retries: true,
+            },
+            applied_revision: None,
+        };
+        synchronize(&state, Some(Peer::Process(pid)), &req, true).unwrap();
+        let std::task::Poll::Ready(Ok(policy)) = futures_util::poll!(&mut review) else {
+            panic!("the first poll should let the hook proceed");
+        };
+        assert_eq!(policy.instance, Some(req.instance));
+        assert_eq!(controls.hook_policy(&store, &subject, task.pid), Ok(policy));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turning_approval_back_on_does_not_revive_a_waiting_hook() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let task = adopted(&state, "waiting").await;
+        let (subject, _) = binding(&state, &task).unwrap();
+        let store = state.vapor_store().unwrap();
+        let controls = state.approval_controls();
+        let review = controls.begin_hook(&store, &subject, task.pid, ProviderKind::Claude);
+        tokio::pin!(review);
+        assert!(futures_util::poll!(&mut review).is_pending());
+        for enabled in [false, true] {
+            let (revision, _) = store.session_approval(&subject).unwrap();
+            store
+                .change_session_approval(&subject, revision, enabled)
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(review.await, Err(Error::CONFLICT));
     }
 
     #[tokio::test]

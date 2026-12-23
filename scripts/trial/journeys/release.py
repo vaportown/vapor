@@ -2,21 +2,31 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """An installed update takes over a pane without starting its client again."""
-import fcntl, json
+import fcntl, json, shutil
 
 from home import comes, until
 from journeys import journey
 
 
-@journey("prompt.start", "sessions.options", "sessions.reopen", limit=150)
+@journey("prompt.start", "sessions.options", "sessions.reopen", limit=330)
 def idle_wrapper(home):
     """Update once after the first turn and again after reopening the same conversation."""
     home.login("claude")
     home.approvals("off")
-    release = home.x / "release"
-    moved = home.x / "moved"
-    home.env["VAPOR_HANDOVER_PROGRAM"] = str(release)
+    # Let the wrapper see local installs. Keep background downloads off.
+    del home.env["VAPOR_DISABLE_UPDATES"]
+    home.env["VAPOR_DISABLE_AUTOUPDATE"] = "1"
+    home.env["VAPOR_UPDATE_URL"] = "http://127.0.0.1:9"
     home.begin()
+    # Give the build under test a newer version in the installer's directory.
+    data = home.root / ".local/share/vapor"
+    current = data / "current"
+    release = data / "versions/999.0.0"
+    release.mkdir(parents=True)
+    shutil.copy2(home.bin / "vapor", release / "vapor")
+    for helper in home.bin.glob("vapor*"):
+        if helper.name != "vapor":
+            (release / helper.name).hardlink_to(helper)
     prompt = "Sort the receipts"
     home.plan(**{prompt: [["work", 600]],
                  "Check the totals": [["work", 2], ["run", "make check"], ["say", "Checked."]]})
@@ -27,23 +37,17 @@ def idle_wrapper(home):
     def record():
         return json.loads(home.ask(f"/v1/tasks/{task}"))
 
-    def install():
-        # Only the exec of the new wrapper leaves a mark. Use the real program for both calls.
-        new = home.x / "install"
-        new.write_text('''#!/bin/sh
-if [ "$1" != __handover-check ]; then echo $$ > "$HOME/.trial/moved"; fi
-exec "$HOME/.local/bin/vapor" "$@"
-''')
-        new.chmod(0o755)
-        new.rename(release)
+    def install(before):
+        current.symlink_to(release.relative_to(data))
+        # Only the wrapper that took over the pane holds this release under the original PID.
+        return release / f".running.{before['pid']}"
 
-    def stays(why):
-        home.check(not comes(moved.exists, 2), f"the wrapper changed {why}")
+    def stays(marker, why, seconds):
+        home.check(not comes(marker.exists, seconds), f"the wrapper changed {why}")
 
-    def finish_update(client, before):
-        until(lambda: moved.exists() and moved.read_text().strip() == str(before["pid"]),
-              "the idle wrapper didn't take the update", 30)
-        release.unlink()
+    def finish_update(client, before, marker):
+        until(marker.exists, "the idle wrapper didn't take the update", 90)
+        current.unlink()
         # A second question proves the new wrapper still talks to this daemon and client.
         home.app.type("Check the totals")
         home.app.key("enter")
@@ -65,20 +69,20 @@ exec "$HOME/.local/bin/vapor" "$@"
                 home.check(False, "another wrapper could claim the running task")
         me.tap("Allow once")
         me.sees("1 done")
-        moved.unlink()
 
     me.sees("1 working")
-    install()
-    stays("during work")
+    marker = install(record())
+    # The first check is due after a minute. Once due, it needs three seconds of quiet output.
+    stays(marker, "during work", 65)
     home.tell(prompt, "steps", steps=[["run", "make test"], ["say", "Sorted."]])
     me.sees("make test", "Allow once")
-    stays("during a question")
+    stays(marker, "during a question", 5)
     before = record()
     home.check(before["facets"]["vapor.session_options"]["effort"] == "high", "the wrapper didn't register the chosen effort")
     me.tap("Allow once")
     home.act(do="open", session=task)
     home.front("Sorted.")
-    finish_update(first, before)
+    finish_update(first, before, marker)
 
     home.act(do="open", session=task)
     home.front("Checked.")
@@ -92,10 +96,10 @@ exec "$HOME/.local/bin/vapor" "$@"
     again = home.client(first["id"])
     home.check(again["pid"] != first["pid"], "the client never reopened")
     before = record()
-    install()
-    stays("with a draft")
+    marker = install(before)
+    stays(marker, "with a draft", 65)
     home.app.key("c", "ctrl")
     home.front("Checked.")
-    finish_update(again, before)
+    finish_update(again, before, marker)
     prompts = [r["prompt"] for r in home.calls("prompt") if r["conversation"] == first["id"]]
     home.check(prompts == [prompt, "Check the totals", "Check the totals"], "a turn was lost or repeated")

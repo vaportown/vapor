@@ -145,7 +145,7 @@ async fn watch(
                     return;
                 }
                 Offer::Retry => {
-                    gate.set_enabled(false);
+                    gate.disconnected();
                     sub.applied_revision = None;
                     tokio::time::sleep(RETRY).await;
                     continue;
@@ -206,7 +206,7 @@ async fn watch(
                 }
             }
             None => {
-                gate.set_enabled(false);
+                gate.disconnected();
                 sub.confirm_audit(&gate, None);
                 sub.applied_revision = None;
                 // Registration can precede enrollment. Keep answers off while
