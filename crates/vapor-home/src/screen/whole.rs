@@ -1008,7 +1008,7 @@ fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
         let has = |ids: &[String]| ["s0", "s7"].map(|id| ids.iter().any(|has| has == id));
         (has(&sessions), has(&rows))
     };
-    assert_eq!(asks(156, 82), ([false; 2], [true; 2]));
+    assert_eq!(asks(219, 59), ([false; 2], [true; 2]));
     assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
 }
 

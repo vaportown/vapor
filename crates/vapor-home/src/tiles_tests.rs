@@ -492,14 +492,13 @@ fn what_goes_on_has_rows_of_its_own_that_move_nothing_below() {
             id: "s0".into(),
             live: live.to_vec(),
         }];
-        let rows = preview(&session(state), Some(&upload()), &[], &home, &cx(60, 60));
+        let chapters: Vec<_> = home.chapters[..4].iter().rev().collect();
+        let rows = preview(&session(state), None, &chapters, &home, &cx(60, 60));
         let rows = text(&rows);
         let at = rows.iter().position(|row| row.starts_with("Now"));
-        let summary = rows
-            .iter()
-            .position(|row| row.starts_with("Found the race"));
-        let shown = at.map_or_else(Vec::new, |at| rows[at..summary.unwrap()].to_vec());
-        (shown, summary)
+        let below = rows.iter().position(|row| row == "Chapters · 4").unwrap();
+        let shown = at.map_or_else(Vec::new, |at| rows[at..below].to_vec());
+        (shown, below)
     };
     let doing = |words: &str| Live::Doing(words.into());
     let steps = Live::Steps {
@@ -535,6 +534,27 @@ fn what_goes_on_has_rows_of_its_own_that_move_nothing_below() {
     let merged = now(SessionState::Done, &[pull, doing("Reading")]).0;
     assert_eq!(merged, ["Now", "PR #402 merged", ""]);
     assert_eq!(now(SessionState::Done, &[]).0, [""; 0]);
+}
+
+// A mission shows its workers like this, one below the other.
+#[test]
+fn a_session_without_chapters_needs_no_heading_above_what_goes_on() {
+    let session = session(SessionState::Working);
+    let rows = text(&preview(&session, None, &[], &busy(), &cx(60, 20)));
+    assert_eq!(
+        rows,
+        [
+            "● Fix the flaky upload test  2m",
+            "Opus high   Claude B 43% left   /src/vapor",
+            "fix-upload-lock",
+            "",
+            "flaky-upload 4/8  3 in the background",
+            "Editing upload_test.rs",
+            "",
+            "Found the race: the retry starts before the lock is",
+            "released.",
+        ]
+    );
 }
 
 #[test]
@@ -947,8 +967,7 @@ fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
             "a test that covers more than one page",
             "Opus high   /src/vapor",
             "",
-            "Now  3 in the background",
-            "flaky-upload 4/8",
+            "flaky-upload 4/8  3 in the background",
             "Editing upload_test.rs",
         ]
     );
@@ -1048,7 +1067,7 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
         let rows = frame.rows.iter().filter(|r| r.region == Region::Tiles);
         rows.map(|r| r.margins.from).collect::<BTreeSet<_>>().len()
     };
-    for (cols, rows, across) in [(199, 60, 1), (220, 60, 2), (360, 93, 4)] {
+    for (cols, rows, across) in [(218, 60, 0), (219, 60, 2), (360, 93, 4)] {
         screen.resize(cols, rows);
         assert_eq!(columns(screen.frame()), across, "{cols}");
     }

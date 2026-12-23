@@ -8,7 +8,7 @@ from home import MAC, Miss, comes, until
 from journeys import journey
 from rex import TERMINAL, App
 
-LIST = 105  # In a window of 156 columns, the list of sessions begins about here.
+LIST = 69  # In a window of 156 columns, the list of sessions ends here, and the preview begins.
 
 
 def shell(home):
@@ -60,7 +60,7 @@ def tree(home):
 
 def listed(me, *words):
     """Where these words stand in the list, from the top. Those that aren't there are None."""
-    rows = [row[LIST:] for row in me.rows()]
+    rows = [row[:LIST] for row in me.rows()]
     return [next((n for n, row in enumerate(rows) if word in row), None) for word in words]
 
 

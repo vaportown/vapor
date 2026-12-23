@@ -12,7 +12,7 @@
 //! its summary.
 
 use crate::doing;
-use crate::fit::Token;
+use crate::fit::{self, Token};
 use crate::picker::short;
 use crate::view::{CellWidth, Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
 use std::borrow::Cow;
@@ -187,7 +187,7 @@ pub(crate) fn found(
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => (words, Vec::new()),
         _ => (Vec::new(), words),
     };
-    let now = now(session, home, cx, asks);
+    let now = now(session, home, cx, asks, !chapters.is_empty());
     let about = match chapters {
         [] => did,
         _ => contents(session, chapters, at, cx, mark),
@@ -214,19 +214,29 @@ pub(crate) fn found(
 }
 
 /// What goes on in the session, one thing in each row, and what it `asks`. While it works, there
-/// are at least two rows, so nothing below moves when the first or the second thing comes or goes.
-fn now(session: &Session, home: &Home, cx: &Cx, asks: Vec<Line>) -> Vec<Line> {
-    let (rows, beside) = doing::each(session, home, cx.width.saturating_sub(2));
-    let rows = rows.into_iter().map(|line| Line { indent: 2, ..line });
+/// are at least two rows, so nothing below moves when the first or the second thing comes or
+/// goes. The chapters have a heading, and `headed` gives these rows one, too.
+fn now(session: &Session, home: &Home, cx: &Cx, asks: Vec<Line>, headed: bool) -> Vec<Line> {
+    let works = session.state == SessionState::Working;
+    let (mut things, mut beside) = doing::each(session, home);
+    if works && things.is_empty() {
+        things.push(Token::new(Tone::Dim, "Working"));
+    }
+    let width = cx.width.saturating_sub(2);
+    let heading = headed.then(|| {
+        let beside = fit::line(Vec::new(), std::mem::take(&mut beside), width);
+        Line::heading("", "Now").right(beside.right)
+    });
+    let rows = things.into_iter().map(|thing| Line {
+        indent: 2,
+        ..fit::line(vec![thing], std::mem::take(&mut beside), width)
+    });
     let mut rows: Vec<_> = rows.chain(asks).collect();
-    if session.state == SessionState::Working {
-        if rows.is_empty() {
-            rows.push(words(Tone::Dim, "Working"));
-        }
+    if works {
         rows.resize(rows.len().max(2), Line::blank());
     }
     if !rows.is_empty() {
-        rows.insert(0, Line::heading("", "Now").right(beside));
+        rows.splice(0..0, heading);
     }
     rows
 }

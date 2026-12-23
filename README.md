@@ -15,7 +15,7 @@ Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex 
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
 - **Usage.** One line says when you'll run out or how much of your weekly allowance will expire unused. For example, `21% expires Thu 3pm` means 21% of the full week across your logins. Each row shows what's left and when it resets.
 
-At 100 columns, a preview opens on the right for the request or session you point at. At 150 columns, sessions appear beside the preview. At 219 columns, two sessions fit side by side. Taller panes also show recent activity.
+At 92 columns, a preview opens on the right for the request or session you point at. It shows what the session is doing, its chapters, and its last steps. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
 
 ## Install
 
