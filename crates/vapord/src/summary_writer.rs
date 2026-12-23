@@ -1019,10 +1019,8 @@ impl Job<'_> {
             }
             other => other?,
         };
-        let observations = self.state.begin_observation().await;
         let fallback::Receipt {
             mut attempt,
-            harness,
             model,
             provider,
         } = self
@@ -1041,48 +1039,13 @@ impl Job<'_> {
         let db = self.db.clone();
         let grant = self.grant.clone();
         let host = self.host.clone();
-        let measurements = observations.map(|permit| (permit, self.grant.session_id.clone()));
         let charged = crate::blocking::run(move || {
             let cost = Measured {
                 microfuel: amount,
                 basis: &basis,
             };
             let at = DaemonState::now_secs();
-            let charged = db.charge_summary(&host, &grant, (generation, prev), cost, at)?;
-            let operation = format!("summary/{}/{}", grant.exchange_id, grant.source_revision);
-            if charged && let Some((permit, session)) = measurements {
-                use vapor_store::local_health::{Purpose, Sample, Scope};
-                let scope = Scope {
-                    session: Some(&session),
-                    mission: None,
-                    harness: harness.as_deref(),
-                    model: Some(&model),
-                    client: None,
-                };
-
-                permit.record(
-                    scope,
-                    Sample::Fuel {
-                        purpose: Purpose::System,
-                        microfuel: amount,
-                    },
-                    Some(&operation),
-                );
-                if let Some(api_ms) = attempt.api_ms {
-                    permit.record(
-                        scope,
-                        Sample::ClientTurn {
-                            codex_review: false,
-                            first_token_at_ms: None,
-                            api_ms: Some(api_ms),
-                            output_tokens: Some(usage.output_tokens),
-                            first_token_ms: None,
-                        },
-                        Some(&operation),
-                    );
-                }
-            }
-            Ok::<_, String>(charged)
+            db.charge_summary(&host, &grant, (generation, prev), cost, at)
         })
         .await
         .ok()

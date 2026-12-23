@@ -15,7 +15,6 @@ base64.workspace = true
 miniz_oxide = "0.9.1"
 vapor-notify = { workspace = true }
 vapor-proto = { workspace = true }
-vapor-store = { workspace = true }
 vapor-search.workspace = true
 vapor-events = { workspace = true }
 vapor-core = { workspace = true }

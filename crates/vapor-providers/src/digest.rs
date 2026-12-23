@@ -101,8 +101,6 @@ pub struct CacheCreation {
 pub struct Attempt {
     /// Usage may be present for a call that returned an invalid answer.
     pub usage: Option<Usage>,
-    /// A single matching API request, including server wait and input processing.
-    pub api_ms: Option<u64>,
     pub digest: Option<Digest>,
     /// An independently verified turn with contradictory chapter instructions.
     pub turn_only: Option<String>,
@@ -171,15 +169,10 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
         .filter(|_| observed && envelope["is_error"] == false && envelope["subtype"] == "success")
         .map(|text| parse_answer(text, input))
         .unwrap_or_default();
-    let api_ms = usage
-        .as_ref()
-        .and_then(|_| envelope["duration_api_ms"].as_u64())
-        .filter(|time| *time > 0 && *time <= 86_400_000);
     Attempt {
         usage,
         digest,
         turn_only,
-        api_ms,
     }
 }
 
@@ -486,12 +479,9 @@ mod tests {
             "usage":{"input_tokens":120,"output_tokens":27,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"result":answer.to_string()});
         let read = |v: &Value| parse(&serde_json::to_vec(v).unwrap(), model, &source);
         assert_eq!(read(&envelope).digest.unwrap().outcome, Outcome::Asked);
-        assert!(read(&envelope).api_ms.is_none());
-        envelope["duration_api_ms"] = json!(500);
-        assert_eq!(read(&envelope).api_ms, Some(500));
         envelope["num_turns"] = json!(2);
         let extra_turn = read(&envelope);
-        assert!(extra_turn.api_ms.is_none() && extra_turn.digest.is_none());
+        assert!(extra_turn.digest.is_none());
         envelope["num_turns"] = json!(1);
         for (field, value) in [("asks", json!([])), ("outcome", json!("done"))] {
             let mut inconsistent = answer.clone();

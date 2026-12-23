@@ -7,7 +7,6 @@ pub(crate) mod archive;
 mod browser_needs;
 #[cfg(test)]
 mod codex_reset_tests;
-mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
 mod reset_checks;
@@ -222,7 +221,6 @@ struct RuntimeNotes {
     home: crate::home::Signal,
     home_kept: crate::home::sessions::Kept,
     usage: crate::home::usage::Notes,
-    health: health::Health,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     summary_checks: crate::prompt_history::automatic::check::Checks,
     account_import_lock: Mutex<()>,
@@ -290,7 +288,6 @@ impl Default for RuntimeNotes {
             home: crate::home::Signal::default(),
             home_kept: crate::home::sessions::Kept::default(),
             usage: crate::home::usage::Notes::default(),
-            health: health::Health::default(),
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),

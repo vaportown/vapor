@@ -115,6 +115,5 @@ pub(super) fn run(
         usage: Some(usage(&counts).ok_or(INVALID)?),
         digest,
         turn_only,
-        api_ms: None,
     })
 }

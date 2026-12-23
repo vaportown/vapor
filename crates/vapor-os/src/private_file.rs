@@ -4,7 +4,6 @@
 //! Files and folders only the person running Vapor can read.
 //!
 //! On Unix a private folder is created with mode 0700 and a private file with mode 0600.
-//! On Windows the app library inherits the user's local app data permissions.
 //! Private files and directories on Windows use an explicit per-user ACL.
 
 use std::fs::{File, Metadata};

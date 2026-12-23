@@ -117,14 +117,6 @@ impl SqlRow {
             _ => None,
         }
     }
-
-    pub fn get_blob(&self, idx: usize) -> Vec<u8> {
-        self.0
-            .get(idx)
-            .and_then(SqlVal::as_blob)
-            .map(ToOwned::to_owned)
-            .unwrap_or_default()
-    }
 }
 
 impl ToSql for SqlVal {
@@ -198,131 +190,8 @@ pub fn open_raw_for_tests(path: impl AsRef<Path>) -> rusqlite::Result<Connection
     Connection::open(path)
 }
 
-/// What a store error was, by SQLite's primary result code, so a caller can tell a
-/// condition that passes (another writer holding the database, a full disk) from a
-/// refusal, without reading the message, which a trigger's `RAISE` may write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fault {
-    /// `SQLITE_BUSY`: another connection holds the database.
-    Busy,
-    /// `SQLITE_LOCKED`: a table is locked within this connection's database.
-    Locked,
-    /// `SQLITE_FULL`: the disk, or the database's page limit, is full.
-    Full,
-    /// `SQLITE_READONLY`: the database cannot be written at the moment.
-    ReadOnly,
-    /// `SQLITE_CANTOPEN`: a file could not be opened, as when descriptors run out.
-    CannotOpen,
-    /// `SQLITE_IOERR`: the disk failed a read or a write.
-    Io,
-    /// `SQLITE_CORRUPT` or `SQLITE_NOTADB`: the file is damaged.
-    Corrupt,
-    /// `SQLITE_CONSTRAINT`, which a trigger's `RAISE` also gives.
-    Constraint,
-    /// Any other code.
-    Other,
-}
-
-impl Fault {
-    fn of(code: rusqlite::ErrorCode) -> Self {
-        use rusqlite::ErrorCode as C;
-        match code {
-            C::DatabaseBusy => Self::Busy,
-            C::DatabaseLocked => Self::Locked,
-            C::DiskFull => Self::Full,
-            C::ReadOnly => Self::ReadOnly,
-            C::CannotOpen => Self::CannotOpen,
-            C::SystemIoFailure => Self::Io,
-            C::DatabaseCorrupt | C::NotADatabase => Self::Corrupt,
-            C::ConstraintViolation => Self::Constraint,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// A store operation's diagnostic and the SQLite fault that produced it, if any.
-#[derive(Debug)]
-pub struct StoreError {
-    pub message: String,
-    pub fault: Option<Fault>,
-}
-
-impl From<String> for StoreError {
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            fault: None,
-        }
-    }
-}
-
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-std::thread_local! {
-    // Store APIs return strings. While a caller asks for the code as well, record it
-    // where SQLite supplies it. Most operations never need a diagnostic copy.
-    static CAPTURE: std::cell::RefCell<Option<FaultCapture>> = const { std::cell::RefCell::new(None) };
-}
-
-#[derive(Default)]
-struct FaultCapture {
-    last: Option<(String, Fault)>,
-}
-
-/// Run a synchronous store operation and retain SQLite's code in the returned error.
-/// The capture is scoped to this call. Its returned value can move between workers.
-pub fn with_fault<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, StoreError> {
-    struct Restore(Option<FaultCapture>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CAPTURE.set(self.0.take());
-        }
-    }
-
-    let _restore = Restore(CAPTURE.replace(Some(FaultCapture::default())));
-    work().map_err(|message| {
-        let fault = CAPTURE
-            .take()
-            .and_then(|capture| capture.last)
-            .filter(|(original, _)| *original == message)
-            .map(|(_, fault)| fault);
-        StoreError { message, fault }
-    })
-}
-
 fn text(e: rusqlite::Error) -> String {
-    let message = e.to_string();
-    CAPTURE.with_borrow_mut(|capture| {
-        if let Some(capture) = capture {
-            capture.last = e
-                .sqlite_error_code()
-                .map(|code| (message.clone(), Fault::of(code)));
-        }
-    });
-    message
-}
-
-/// A store error as SQLite would give it for `fault`, through the same path, so a
-/// test can make a caller meet each kind of failure.
-#[cfg(any(test, feature = "test-template"))]
-pub fn error_for_tests(fault: Fault) -> String {
-    use rusqlite::ffi;
-    let code = match fault {
-        Fault::Busy => ffi::SQLITE_BUSY,
-        Fault::Locked => ffi::SQLITE_LOCKED,
-        Fault::Full => ffi::SQLITE_FULL,
-        Fault::ReadOnly => ffi::SQLITE_READONLY,
-        Fault::CannotOpen => ffi::SQLITE_CANTOPEN,
-        Fault::Io => ffi::SQLITE_IOERR,
-        Fault::Corrupt => ffi::SQLITE_CORRUPT,
-        Fault::Constraint => ffi::SQLITE_CONSTRAINT,
-        Fault::Other => ffi::SQLITE_ERROR,
-    };
-    text(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+    e.to_string()
 }
 
 impl SqliteConn {
@@ -330,30 +199,6 @@ impl SqliteConn {
     /// Unix a connection goes on with a file that was replaced.
     pub(crate) fn file_current(&self) -> Result<bool, String> {
         vapor_os::sqlite_files_current(&self.0, &[c"main"]).map_err(text)
-    }
-
-    /// Observation writers must never queue behind a lock held by the workload.
-    /// Only the explicit opt-in command creates this database or configures WAL.
-    pub(crate) fn open_observer(path: &Path) -> Result<Self, String> {
-        Self::open_private(path, std::time::Duration::ZERO)
-    }
-
-    /// Open a prepared private file, without creating it or following links.
-    /// Even the first connection pragmas may need to wait for WAL cleanup.
-    pub(crate) fn open_private(path: &Path, timeout: std::time::Duration) -> Result<Self, String> {
-        sqlite_init();
-        let db = Self(
-            Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-            .map_err(text)?,
-        );
-        db.set_busy_timeout(timeout)?;
-        db.exec_batch("PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF;")?;
-        Ok(db)
     }
 
     /// Authoritative writers, including the file manifest in the same WAL.
@@ -562,54 +407,4 @@ fn rows_of(stmt: &mut rusqlite::Statement<'_>, params: &[SqlVal]) -> Result<Vec<
         })
         .map_err(text)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(text)
-}
-
-#[cfg(test)]
-mod fault_tests {
-    use super::*;
-
-    // A store error's fault comes from SQLite's result code, never its message: a
-    // trigger's RAISE that says "locked" is a constraint, and a text SQLite never gave
-    // has no fault.
-    #[test]
-    fn a_fault_is_named_by_its_code_and_not_by_its_message() {
-        let conn = SqliteConn::open_in_memory().unwrap();
-        conn.exec_batch(
-            "CREATE TABLE t(x); CREATE TRIGGER refuse BEFORE INSERT ON t \
-             BEGIN SELECT RAISE(ABORT, 'database is locked by the test'); END;",
-        )
-        .unwrap();
-        let err = with_fault(|| conn.execute("INSERT INTO t VALUES (1)", &[])).unwrap_err();
-        assert_eq!(err.message, "database is locked by the test");
-        assert_eq!(err.fault, Some(Fault::Constraint));
-        let other = with_fault(|| Err::<(), _>(err.message)).unwrap_err();
-        assert_eq!(
-            other.fault, None,
-            "an independent error may have the same message"
-        );
-        for fault in [Fault::Busy, Fault::Locked, Fault::Full, Fault::ReadOnly] {
-            let err = with_fault(|| Err::<(), _>(error_for_tests(fault))).unwrap_err();
-            assert_eq!(err.fault, Some(fault));
-        }
-    }
-
-    #[test]
-    fn other_threads_and_nested_calls_cannot_replace_a_store_operations_fault() {
-        let err = with_fault(|| {
-            let busy = error_for_tests(Fault::Busy);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let _ = with_fault(|| {
-                        let e = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT);
-                        Err::<(), _>(text(rusqlite::Error::SqliteFailure(e, Some(busy.clone()))))
-                    });
-                });
-            });
-            let nested = with_fault(|| Err::<(), _>(error_for_tests(Fault::Full))).unwrap_err();
-            assert_eq!(nested.fault, Some(Fault::Full));
-            Err::<(), _>(busy)
-        })
-        .unwrap_err();
-        assert_eq!(err.fault, Some(Fault::Busy));
-    }
 }

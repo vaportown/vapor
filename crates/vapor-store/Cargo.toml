@@ -13,8 +13,6 @@ vapor-notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-http = "1"
-ring = { workspace = true }
 vapor-os = { workspace = true, features = ["sqlite"] }
 
 # The static Linux build gives SQLite its own allocator (see src/sqlite_alloc.rs).

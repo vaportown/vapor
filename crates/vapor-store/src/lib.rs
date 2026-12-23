@@ -11,7 +11,6 @@ pub mod harness_health;
 pub mod harness_quota_history;
 mod history;
 pub mod landings;
-pub mod local_health;
 pub mod missions;
 pub mod notifications;
 mod schema;
