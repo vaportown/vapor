@@ -18,6 +18,7 @@ pub(crate) mod needs;
 mod recent;
 pub(crate) mod sessions;
 pub(crate) mod usage;
+pub(crate) mod used;
 
 use crate::events_v2::Guard;
 use crate::state::DaemonState;

@@ -16,6 +16,11 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use vapor_proto::ProviderKind;
+
+mod files;
+
+pub use files::{Helpers, Reader};
 
 /// The tokens of one answer. None of them is in two of these.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +47,8 @@ pub struct Answer {
 }
 
 /// Who wrote a file, and what for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Writer {
     /// A conversation of Claude Code, or one of its subagents.
     Claude,
@@ -136,6 +142,15 @@ impl Place {
 }
 
 impl Writer {
+    /// The client, as the sums name it.
+    pub const fn client(self) -> &'static str {
+        match self {
+            Self::Claude | Self::ClaudeCalls => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
     /// The answer that a line tells of. `own` is the ID of the conversation in this file.
     pub fn read(self, line: &[u8], own: &str, memory: &mut Memory) -> Option<Answer> {
         // Most of a file is what people, tools, and models said. That needs no parsing.
@@ -154,7 +169,7 @@ impl Writer {
 }
 
 /// Eight bytes tell answers apart: among a million, two are the same once in 40 million times.
-fn id(client: &str, name: &str) -> u64 {
+pub fn id(client: &str, name: &str) -> u64 {
     short(format!("{client}:{name}").as_bytes())
 }
 
@@ -360,6 +375,21 @@ struct CodexUsage {
     output_tokens: Option<u64>,
 }
 
+impl From<CodexUsage> for Tokens {
+    fn from(usage: CodexUsage) -> Self {
+        let all = usage.input_tokens.unwrap_or(0);
+        let read = usage.cached_input_tokens.unwrap_or(0).min(all);
+        let write = usage.cache_write_input_tokens.unwrap_or(0).min(all - read);
+        Self {
+            input: all - read - write,
+            cache_read: read,
+            cache_write: write,
+            cache_write_hour: 0,
+            output: usage.output_tokens.unwrap_or(0),
+        }
+    }
+}
+
 /// Codex also writes running totals. They start with the parent's in a forked conversation and
 /// leave out the calls that shorten one, so only the record of each answer counts.
 fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
@@ -375,23 +405,11 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
             return None;
         }
         memory.says = true;
-        let tokens = payload.usage.map(|usage| {
-            let all = usage.input_tokens.unwrap_or(0);
-            let read = usage.cached_input_tokens.unwrap_or(0).min(all);
-            let write = usage.cache_write_input_tokens.unwrap_or(0).min(all - read);
-            Tokens {
-                input: all - read - write,
-                cache_read: read,
-                cache_write: write,
-                cache_write_hour: 0,
-                output: usage.output_tokens.unwrap_or(0),
-            }
-        });
         return Some(Answer {
             id: id("codex", &payload.response_id),
             at,
             model: payload.model.into(),
-            tokens,
+            tokens: payload.usage.map(Tokens::from),
         });
     }
     // A Codex that writes no such records only has the totals.
@@ -437,6 +455,59 @@ fn antigravity(line: &str, own: &str) -> Option<Answer> {
         model: row.model.unwrap_or_default().into(),
         tokens: Some(tokens),
     })
+}
+
+/// What each model used in a run that keeps no conversation, from the frame that ends it.
+/// `None` when the frame doesn't say.
+pub fn of_run(
+    client: ProviderKind,
+    model: &str,
+    frame: &serde_json::Value,
+) -> Option<Vec<(String, Tokens)>> {
+    let one = |tokens| Some(vec![(model.to_owned(), tokens)]);
+    match client {
+        ProviderKind::Claude => {
+            let sum = ClaudeUsage::deserialize(&frame["usage"]).ok();
+            let sum = sum.map(Tokens::from);
+            let Some(models) = frame["modelUsage"].as_object() else {
+                return one(sum?);
+            };
+            // Only the sum tells how long the cache stays.
+            let mut hour = sum.unwrap_or_default().cache_write_hour;
+            let each = models.iter().map(|(model, its)| {
+                let count = |key: &str| its[key].as_u64().unwrap_or(0);
+                let written = count("cacheCreationInputTokens");
+                let long = hour.min(written);
+                hour -= long;
+                let tokens = Tokens {
+                    input: count("inputTokens"),
+                    cache_read: count("cacheReadInputTokens"),
+                    cache_write: written - long,
+                    cache_write_hour: long,
+                    output: count("outputTokens"),
+                };
+                (model.clone(), tokens)
+            });
+            Some(each.collect())
+        }
+        ProviderKind::Codex => {
+            let usage = CodexUsage::deserialize(&frame["usage"]).ok()?;
+            usage.input_tokens?;
+            one(usage.into())
+        }
+        ProviderKind::Antigravity => {
+            let usage = &frame["result"]["usage"];
+            let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+            // Unlike its conversations, this counts the cached tokens as input too.
+            let (all, read) = (usage["input_tokens"].as_u64()?, count("cache_read_tokens"));
+            one(Tokens {
+                input: all.saturating_sub(read),
+                cache_read: read.min(all),
+                output: count("output_tokens"),
+                ..Tokens::default()
+            })
+        }
+    }
 }
 
 #[cfg(test)]
