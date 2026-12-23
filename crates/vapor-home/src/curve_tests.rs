@@ -181,6 +181,34 @@ fn only_the_curve_of_all_logins_says_how_much_is_left() {
     assert_eq!(little[0].text(), "[~1%]", "a little is not nothing");
 }
 
+#[test]
+fn no_line_runs_through_the_words() {
+    // It falls until a reset, which comes soon or not in these days.
+    let falls = |from: u16, reset: u16| {
+        let left = |hour| match hour < reset {
+            true => from.saturating_sub(hour * 20),
+            false => 600,
+        };
+        curve(vec![from], (1..=104).map(left).collect())
+    };
+    for (left, reset) in [30, 230, 500, 810, 970]
+        .into_iter()
+        .flat_map(|left| [3, 8, 14, 105].map(|reset| (left, reset)))
+    {
+        for tall in 3..=6 {
+            let rows = rows(&falls(left, reset), Form::All, (28, tall));
+            let words = |row: &Slice| Some((row.label()?, row.draw((10, 20), INK)));
+            let ((at, words), image) = rows.iter().find_map(words).unwrap();
+            let end = usize::from(at) + words.len();
+            // Only the color under the line goes on behind them.
+            for x in i64::from(at) * 10..end as i64 * 10 {
+                let most = (4..16).map(|y| image.solid(x, y)).fold(0.0, f32::max);
+                assert!(most < 0.1, "{words} {reset} {tall}: {most} in column {x}");
+            }
+        }
+    }
+}
+
 /// Points in tenths of a percent.
 fn points(most: usize) -> impl Strategy<Value = Vec<u16>> {
     proptest::collection::vec(0_u16..=1_000, 0..most)
