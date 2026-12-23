@@ -10,7 +10,9 @@ mod git;
 mod hands;
 mod keep;
 mod seen;
-pub(crate) use keep::{Memory, act, any_active, hold, turns};
+pub(crate) use keep::{Memory, hold, turns};
+#[allow(unused_imports)] // The lanes `missions` and `usage` call these next.
+pub(crate) use keep::{act, any_active};
 mod capacity;
 pub(crate) mod forum_wake;
 mod live_fuel;
