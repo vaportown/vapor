@@ -2903,6 +2903,84 @@ fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
     }
 }
 
+/// The question has its time again and again while the service is away. The client as a whole
+/// has no more than any other.
+#[test]
+fn a_hidden_client_never_waits_for_good_for_a_service_that_stays_away() {
+    use vapor_vt::samples;
+    let (mut pty, reader, written, _) = idle_handoff_client();
+    let gate = SessionApproval::new(true);
+    let (now, pace) = (Instant::now(), Pace::default().faster(20));
+    pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+    let question = samples::CLAUDE_ACCOUNT_COPY_QUESTION;
+    reader.send(PtyEvent::Output(question.into())).unwrap();
+    gate.disconnected();
+    let result = wait_for_replacement_admission(
+        &mut pty,
+        Duration::from_millis(600),
+        &gate,
+        FolderAnswerer::finished(now),
+        |_, _| now.elapsed() < Duration::from_secs(20),
+    );
+    assert!(matches!(result, AdmissionResult::TimedOut));
+    assert_eq!(written.text(), "");
+}
+
+/// What Vapor pressed before the service went away isn't forgotten: the same picture gets no
+/// second key, and a question that took its place gets none for the old one.
+#[test]
+fn a_service_that_comes_back_repeats_no_key_and_answers_no_other_question() {
+    use vapor_vt::samples;
+    const OWN: &str = "user@example.com";
+    const OTHER: &str = "other@example.com";
+    let picture = |row: usize, login: &str| {
+        let label = ["Exit Claude Code", "Change login", "Copy to"][row];
+        samples::CLAUDE_ACCOUNT_COPY_QUESTION
+            .replace('❯', " ")
+            .replace(&format!("  {label}"), &format!("❯ {label}"))
+            .replace(OWN, login)
+    };
+    // Where the pointer stands before the first key, and what the client shows after it.
+    for (first, then, login) in [
+        (2, 2, OWN),
+        (2, 2, OTHER),
+        (0, 0, OWN),
+        (0, 2, OWN),
+        (1, 2, OTHER),
+    ] {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        let gate = SessionApproval::new(true);
+        let (now, pace) = (Instant::now(), Pace::default().faster(20));
+        pty.copier = AccountCopier::new(true, Some(OWN.into()), now, pace);
+        let (mut looks, mut key) = (0, None);
+        wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(30),
+            &gate,
+            FolderAnswerer::finished(now),
+            |_, _| {
+                looks += 1;
+                let send = |frame: String| reader.send(PtyEvent::Output(frame.into())).unwrap();
+                match &key {
+                    None if looks == 1 => send(picture(first, OWN)),
+                    None if !written.text().is_empty() => {
+                        key = Some((looks, written.text()));
+                        gate.disconnected();
+                        send(picture(then, login));
+                    }
+                    None => {}
+                    Some((away, _)) if looks == away + 8 => gate.set_enabled(true),
+                    Some((away, _)) => return looks < away + 60,
+                }
+                true
+            },
+        );
+        let (_, key) = key.expect("no key at all");
+        assert_eq!(key == "\r", first == 2, "{first}: {key:?}");
+        assert_eq!(written.text(), key, "{first} {then} {login}");
+    }
+}
+
 /// After a passing error a session waits up to half an hour for its next try, and the service
 /// can restart in that time. Only the person's own change of the setting ends the wait.
 #[test]
