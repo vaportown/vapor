@@ -79,9 +79,11 @@ async fn settled(state: &DaemonState) {
 #[test]
 fn a_session_that_began_before_this_rex_ended_with_the_last_one() {
     assert_eq!(end(99, 101, 100, 101), End::WithRex);
+    // Rex was back within the second in which the session began.
+    assert_eq!(end(100, 101, 100, 101), End::WithRex);
     // The link takes a moment to say that Rex is gone.
-    assert_eq!(end(100, 500, 100, 499 + ENDING), End::Unsure);
-    assert_eq!(end(100, 500, 100, 500 + ENDING), End::Alone);
+    assert_eq!(end(101, 500, 100, 499 + ENDING), End::Unsure);
+    assert_eq!(end(101, 500, 100, 500 + ENDING), End::Alone);
 }
 
 // [sessions.reopen]
@@ -226,7 +228,7 @@ async fn a_session_that_the_person_closed_is_not_offered() {
 async fn a_session_that_ended_alone_is_not_offered() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
-    lose(&state, "one", "b-1", STARTED);
+    lose(&state, "one", "b-1", STARTED + 1);
     let _rex = serve(&fake);
     until(&state, Rex::Connected).await;
     look(&state).await;
