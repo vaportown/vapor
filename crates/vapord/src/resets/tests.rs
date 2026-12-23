@@ -671,6 +671,21 @@ async fn a_limit_in_a_session_uses_a_reset_if_the_week_is_what_ran_out() {
     }
 }
 
+// Claude can give everybody a reset between two looks.
+#[tokio::test(start_paused = true)]
+async fn a_limit_in_a_session_finds_a_reset_that_is_newer_than_the_last_look() {
+    let scene = Scene::new(3_800).await;
+    scene.change(|account| account.offers.clear());
+    scene.pass().await;
+    scene.change(|account| {
+        account.offers.push(row(scene.ends));
+        account.used = BasisPoints(10_000);
+    });
+    scene.state.note_login_limit(&scene.id).await;
+    scene.rest().await;
+    assert_eq!(scene.presses(), 1);
+}
+
 // [limit.wait] An open session meter says nothing about the week.
 #[tokio::test(start_paused = true)]
 async fn only_a_verified_current_week_can_clear_the_limit() {

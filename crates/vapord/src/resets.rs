@@ -78,6 +78,8 @@ struct Seen {
     claim: u64,
     /// The login was nearly empty at the last look.
     nearly_empty: bool,
+    /// The last look succeeded and the list was empty.
+    no_offers: bool,
     /// The page confirmed a reset, but the queue still says the numbers are missing.
     awaiting_week: bool,
     /// The end of the offer that the person has answered about, if it has one.
@@ -361,7 +363,8 @@ impl DaemonState {
     /// A session has reached a limit on this login, which its meters can show minutes later.
     pub(crate) fn reset_at_limit(&self, id: &AccountId) {
         let offer = self.usage_notes().offer(id, Self::now_secs());
-        if offer.is_none() || self.reset_browser().is_none() {
+        if (offer.is_none() && !self.resets().seen(id).no_offers) || self.reset_browser().is_none()
+        {
             return;
         }
         let (state, id) = (self.clone(), id.clone());
@@ -394,7 +397,9 @@ impl DaemonState {
             notes.note(id, |seen| seen.awaiting_week = false);
         }
         let nearly_empty = nearly_empty(week.0, row.active_sessions);
+        // Claude can add a reset between looks. A session limit can outdate an empty list.
         if (seen.look <= now && (!at_limit || seen.unread.is_some()))
+            || (at_limit && seen.no_offers)
             || (!at_limit && nearly_empty && !seen.nearly_empty && seen.unread.is_none())
         {
             let ends = self.usage_notes().offer(id, now).and_then(|(ends, _)| ends);
@@ -417,6 +422,7 @@ impl DaemonState {
             };
             notes.note(id, |seen| {
                 (seen.look, seen.nearly_empty) = (look, nearly_empty);
+                seen.no_offers = found.as_ref().is_ok_and(Vec::is_empty);
                 seen.unread = unread;
             });
             if let Ok(offers) = found {
