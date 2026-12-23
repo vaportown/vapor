@@ -193,6 +193,11 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Whether the sign of something that works moves. Without colors it stands still, too.
+    pub fn moves(&self) -> bool {
+        self.motion && self.depth != Depth::None
+    }
+
     /// The colors, when shades of them can be shown.
     pub fn shades(&self) -> Option<Colors> {
         self.colors.filter(|_| self.depth == Depth::Full)

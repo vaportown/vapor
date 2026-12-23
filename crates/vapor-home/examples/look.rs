@@ -498,7 +498,9 @@ impl Shot {
             pictures: !self.plain && !self.color,
             motion: true,
         };
-        Ok((Canvas::new(screen.frame(), self.rows, &theme), theme))
+        let mut canvas = Canvas::new(screen.frame(), self.rows, &theme);
+        canvas.turn(0);
+        Ok((canvas, theme))
     }
 }
 

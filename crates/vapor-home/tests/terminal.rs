@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use vapor_home::link::{FromDaemon, Link};
 use vapor_home::run::{Options, run};
 use vapor_home::sample;
-use vapor_proto::home::{HomeEvent, HomeRequest};
+use vapor_proto::home::{Home, HomeEvent, HomeRequest, SessionState};
 use vapor_vt::VtScreen;
 
 /// Says what the stand-in for the daemon does. Only the program in the terminal has it.
@@ -47,6 +47,8 @@ fn the_program_in_the_terminal() {
     let options = Options {
         saved: std::env::var_os(SAVED).map(PathBuf::from),
         terminal: "test".into(),
+        // Each step of a sign is a frame, and most tests count those that a key makes.
+        motion: role.starts_with("works"),
         ..Options::default()
     };
     let link = StandIn {
@@ -70,9 +72,10 @@ impl Link for StandIn {
             "restart" => into.send(FromDaemon::Restart).unwrap(),
             "silent" => {}
             role => {
-                let home = match role {
-                    "many" => sample::many(40),
-                    _ => sample::busy(),
+                let home = match role.split_once(' ') {
+                    _ if role == "many" => sample::many(40),
+                    Some((_, count)) => all_at_work(count.parse().unwrap()),
+                    None => sample::busy(),
                 };
                 let all = HomeEvent::All(Box::new(home));
                 into.send(FromDaemon::Event(all)).unwrap();
@@ -82,6 +85,19 @@ impl Link for StandIn {
     }
 
     fn ask(&self, _number: u64, _request: HomeRequest, _into: Sender<FromDaemon>) {}
+}
+
+/// This many sessions, and each of them works.
+fn all_at_work(count: usize) -> Home {
+    let mut home = sample::many(count);
+    home.needs.clear();
+    home.missions.clear();
+    home.sessions.retain(|session| session.mission.is_none());
+    home.sessions.truncate(count);
+    for session in &mut home.sessions {
+        session.state = SessionState::Working;
+    }
+    home
 }
 
 struct Window {
@@ -183,6 +199,18 @@ impl Window {
                     self.screen.visible_lines()
                 ),
             }
+        }
+    }
+
+    /// Reads whatever comes for this long.
+    fn read_for(&mut self, long: Duration) {
+        let end = Instant::now() + long;
+        while let Ok(bytes) = self
+            .output
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
+            self.screen.feed(&bytes);
+            self.seen.extend(bytes);
         }
     }
 
@@ -437,6 +465,62 @@ fn time_the_first_frame_and_each_key() {
     }
     println!("PERF_METRIC home_first_frame_ms_p95={:.2}", worst.0);
     println!("PERF_METRIC home_key_to_frame_ms_p95={:.2}", worst.1);
+}
+
+/// Prints what the signs of working sessions cost on a large display, with this many of them:
+/// the bytes, and how much of one processor core. The same command as above.
+// [screen.fast]
+#[test]
+#[ignore = "It times the screen, which says nothing about a debug build."]
+fn time_the_signs_that_move() {
+    const SECONDS: u64 = 20;
+    for count in [9, 40] {
+        // The same day with the signs standing still, for what else goes on.
+        let [moves, still] = ["works", "still"].map(|role| {
+            let mut window = Window::open(&format!("{role} {count}"), 360, 93, None);
+            window.until_shown("Fix the flaky upload test");
+            window.read_for(Duration::from_secs(2));
+            let id = window.child.process_id().unwrap();
+            let (before, seen) = (worked(id), window.seen.len());
+            window.read_for(Duration::from_secs(SECONDS));
+            let cost = (worked(id) - before, window.seen.len() - seen);
+            let signs = |c: &char| ('\u{2801}'..='\u{28ff}').contains(c);
+            let shown = window.screen.visible_lines().concat();
+            window.signal("-TERM");
+            window.end();
+            (cost, shown.chars().filter(signs).count())
+        });
+        let ((worked, bytes), signs) = moves;
+        let share = |worked: Duration| worked.as_secs_f64() * 100.0 / SECONDS as f64;
+        println!(
+            "PERF_METRIC home_signs_{count}: {signs} signs in view, {} bytes a second, {:.3}% of \
+             a core, and {:.3}% while they stand still",
+            bytes as u64 / SECONDS,
+            share(worked),
+            share(still.0.0),
+        );
+    }
+}
+
+/// How long the processor has worked for this program so far.
+fn worked(id: u32) -> Duration {
+    // Linux counts it for each thread, in nanoseconds.
+    if let Ok(threads) = std::fs::read_dir(format!("/proc/{id}/task")) {
+        let each = threads.filter_map(|thread| {
+            let line = std::fs::read_to_string(thread.ok()?.path().join("schedstat")).ok()?;
+            line.split(' ').next()?.parse::<u64>().ok()
+        });
+        return Duration::from_nanos(each.sum());
+    }
+    // Everywhere else, `ps` says it as `0:01.23`.
+    let id = id.to_string();
+    let said = Command::new("ps").args(["-o", "time=", "-p", &id]).output();
+    let said = String::from_utf8(said.unwrap().stdout).unwrap();
+    let parts = said
+        .trim()
+        .split(':')
+        .map(|part| part.parse::<f64>().unwrap());
+    Duration::from_secs_f64(parts.fold(0.0, |all, part| all * 60.0 + part))
 }
 
 /// Replay only on failure. A frame that ended one wait too soon can put the

@@ -84,7 +84,7 @@ impl Default for Options {
             depth: Depth::Full,
             terminal: String::new(),
             pictures: true,
-            motion: true,
+            motion: false,
             setup: None,
             folder: None,
             feed: None,
@@ -472,10 +472,21 @@ fn drive_loop<'a>(
     let mut keep_due: Option<u64> = None;
     let mut ended = 'ended: loop {
         let changes = clock.ms() + screen.changes_in() * 1_000;
-        let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
-        let wake = wake.flatten().fold(changes, u64::min);
-        let Ok(mut event) = clock.wait(&events, wake) else {
-            break Ended::HungUp;
+        let due = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
+        let due = due.flatten().fold(changes, u64::min);
+        // Until then, only the signs of what works go on.
+        let mut event = loop {
+            let wake = painter.wake_at().map_or(due, |step| step.min(due));
+            let Ok(event) = clock.wait(&events, wake) else {
+                break 'ended Ended::HungUp;
+            };
+            let ms = clock.ms();
+            if event.is_some() || ms >= due {
+                break event;
+            }
+            if let Err(e) = host.write(painter.step(ms).as_bytes()) {
+                break 'ended gone(e)?;
+            }
         };
         tell_time(&mut screen);
         let drawn_by = clock.ms() + TOGETHER;
@@ -621,6 +632,7 @@ fn drive_loop<'a>(
                 let _ = into.send(edits.save(screen.save(own.look(options)), None));
             }
         }
+        painter.elsewhere = screen.elsewhere();
         let mut bytes = painter.draw(screen.prepare(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);
@@ -2283,6 +2295,38 @@ mod tests {
         let hour = play(Vec::new(), 3_600_000);
         assert_eq!(hour.written, start.written);
         assert_eq!((start.wakes, hour.wakes), (0, 60));
+    }
+
+    // [screen.fast]
+    #[test]
+    fn signs_step_while_something_works_and_slower_while_the_person_is_elsewhere() {
+        // Writes in the ten seconds after the first ten.
+        let writes = |works: bool, options: &Options, elsewhere: bool| {
+            let until = |end| {
+                let mut home = sample::busy();
+                home.needs.clear();
+                if !works {
+                    home.missions.clear();
+                    let sessions = home.sessions.iter_mut();
+                    sessions.for_each(|s| s.state = vapor_proto::home::SessionState::Done);
+                }
+                let home = HomeEvent::All(Box::new(home));
+                let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+                if elsewhere {
+                    events.push((5_000, Event::bytes("\x1b[O")));
+                }
+                play_with(options, events, end).written.len()
+            };
+            until(20_000) - until(10_000)
+        };
+        let moves = Options {
+            motion: true,
+            ..Options::default()
+        };
+        assert_eq!(writes(true, &moves, false), 50);
+        assert_eq!(writes(true, &moves, true), 10);
+        assert_eq!(writes(false, &moves, false), 0);
+        assert_eq!(writes(true, &Options::default(), false), 0);
     }
 
     // [screen.fast]

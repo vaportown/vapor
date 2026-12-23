@@ -7,6 +7,7 @@
 use super::*;
 use crate::first_run::{FirstRun, Found, Here, Startup};
 use crate::layout::What;
+use crate::motion;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
@@ -425,14 +426,17 @@ fn walk(cases: u32) {
                 prop_assert_eq!(main, Some(focus),
                     "the highlight is in view, {}x{}, last first: {:?}\n{}", cols, rows, so_far, shown);
             }
-            let bytes = painter.draw(frame, rows, ms);
-            let control = only_ours(&bytes, pictures).chars().find(|c| c.is_control());
-            prop_assert_eq!(control, None);
-            terminal.feed(bytes.as_bytes());
-            for (row, seen) in shown.lines().zip(terminal.visible_lines()) {
-                // The test's terminal gives every letter one cell.
-                if row.chars().all(|c| c.width() == Some(1)) {
-                    prop_assert_eq!(row, seen.trim_end());
+            for bytes in [painter.draw(frame, rows, ms), painter.step(ms + motion::STEP)] {
+                let control = only_ours(&bytes, pictures).chars().find(|c| c.is_control());
+                prop_assert_eq!(control, None);
+                terminal.feed(bytes.as_bytes());
+                for (row, seen) in shown.lines().zip(terminal.visible_lines()) {
+                    // The test's terminal gives every letter one cell.
+                    if row.chars().all(|c| c.width() == Some(1)) {
+                        // The sign of what works moves.
+                        let seen = seen.replace(|c| ('\u{2801}'..='\u{28ff}').contains(&c), "●");
+                        prop_assert_eq!(row, seen.trim_end());
+                    }
                 }
             }
         }
