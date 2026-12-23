@@ -244,6 +244,25 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
 }
 
 #[test]
+fn many_answers_stand_closer_together_when_that_saves_a_row() {
+    let row = |labels: [(&str, &str); 4], cx: &Cx| {
+        let answers = answers(&labels);
+        let store = need("store", "Limits", "Which one?", Reply::One { answers });
+        let home = home([store]);
+        let row = drawn(entered(&home).lines(&home, cx));
+        row.lines().last().unwrap().to_owned()
+    };
+    let stores = ["Redis", "Postgres", "In memory", "Other…"].map(|label| (label, label));
+    let far = "[Redis]   Postgres    In memory    Other…    Later  | Open";
+    assert!(row(stores, &cx(WIDE)).ends_with(far));
+    let close = "[Redis]  Postgres   In memory   Other…   Later  | Open";
+    assert!(row(stores, &column(40)).ends_with(close));
+    // A thumb needs the space.
+    let short = ["Yes", "No", "Why?", "Ask"].map(|label| (label, label));
+    assert_eq!(row(short, &cx(PHONE)), "  | Open");
+}
+
+#[test]
 fn a_long_answer_has_rows_of_its_own_and_is_not_cut() {
     let long = "Use the new parser, and delete the old one with its tests";
     let reply = Reply::One {
