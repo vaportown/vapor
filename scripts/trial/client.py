@@ -918,7 +918,7 @@ class Client:
             self.slow = q["secs"]
         return {"id": self.id, "pid": os.getpid(), "client": NAME, "state": self.state, "session": os.environ.get("VAPOR_SESSION_ID"),
                 "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "login": LOGIN.get("email"), "menu": self.menu, "pointer": self.pointer, "first": self.first, "said": self.said[-2:],
-                "typed": self.typed, "model": self.model, "args": ARGS}
+                "typed": self.typed, "model": release(self.model), "args": ARGS}
 
     def run(self):
         door = f"{X}/c/{os.getpid()}"

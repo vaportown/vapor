@@ -9,6 +9,27 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Which readers the person saw named when accepting summaries. Older
+/// screens can confirm the whole list without ever naming another client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SummaryReaders {
+    #[default]
+    Claude,
+    ClaudeCodexAntigravity,
+}
+
+impl SummaryReaders {
+    pub const fn notice(self) -> &'static str {
+        match self {
+            Self::Claude => "Session text goes to Claude, at most 20 cents a day.",
+            Self::ClaudeCodexAntigravity => {
+                "Session text goes to Claude, Codex, or Antigravity, at most 20 cents a day."
+            }
+        }
+    }
+}
+
 /// Each one is a single promise, so that one sentence can explain it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -78,20 +99,16 @@ impl Setting {
     /// What Vapor does while it is on.
     pub const fn says(self) -> &'static str {
         match self {
-            Self::ClaimResets => {
-                "Only free ones, right before a limit stops you or the offer ends."
-            }
+            Self::ClaimResets => "Free ones only, never paid ones.",
             Self::ApprovePermissions => {
-                "Rules and a model check each request. Money, secrets, and large deletions still come to you."
+                "Including pushes and deploys. Money, secrets, and large deletions need you."
             }
             Self::ContinueTurns => {
-                "After an error or a limit, or when the last answer leaves requested work undone."
+                "After an error, a limit, or an answer that leaves requested work undone."
             }
-            Self::SwitchLogins => {
-                "The session goes on in the same pane with another of your logins."
-            }
+            Self::SwitchLogins => "The conversation goes along to another of your logins.",
             Self::SummarizeSessions => {
-                "Claude reads their text and writes titles and chapters, for at most 20 cents a day."
+                "Session text goes to a small model on your logins, at most 20 cents a day."
             }
             Self::OtherClients => "When no login of the session's own client has room.",
             Self::RenewSignIns => {
@@ -176,7 +193,7 @@ impl QualityRow {
 pub struct Row {
     pub setting: Setting,
     pub on: bool,
-    /// A temporary explanation. The switch stays editable.
+    /// What the saved choice allows, or why it is waiting. The switch stays editable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Why the person can't change it here, in words for them. A variable that Vapor's service

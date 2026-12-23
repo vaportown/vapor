@@ -49,6 +49,7 @@ pub mod tiles;
 pub mod missions;
 
 pub mod forecast;
+pub mod settings;
 pub mod usage;
 
 pub mod first_run;

@@ -143,6 +143,10 @@ fn a_native_antigravity_limit_can_follow_an_answer_but_cannot_complete_it() {
         }
         for after in [
             vec![quota.clone()],
+            vec![
+                json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
+                "error":"authentication expired; please sign in again"}),
+            ],
             vec![quota.clone(), checkpoint.clone(), quota.clone()],
         ] {
             let mut rows = vec![answer.clone()];
