@@ -1,6 +1,6 @@
 # Follow a mission
 
-Choose **Mission** beside the prompt in the Rex screen. Describe what should keep happening, the folder to work in, and what counts as done. For example, ask the manager to keep a tutorial's first example runnable and report any change that needs a decision.
+At the Vapor prompt, press Tab and choose **Mission**. Check the folder, write the brief, and press Enter. For example, ask the manager to keep a tutorial’s first example runnable and report any change that needs a decision.
 
 ```sh
 vapor mission list
@@ -11,7 +11,7 @@ Replace `Tutorial` with the title or ID from the list. Add `--json` to either co
 
 ## Change the brief or stop work
 
-Open the mission's chat to change the brief or direct its workers. The manager checks the log and starts workers as needed. A worker can report a result or a problem. It cannot rewrite the brief.
+Open the mission’s chat to change the brief or direct its workers. You can also use `vapor mission edit` from your own terminal. Workers can report results and problems, but only you and the chat can edit the brief.
 
 ```sh
 vapor mission pause "Tutorial"
@@ -23,7 +23,7 @@ Pausing stops new starts. Check the log for work already in progress. Archive a 
 
 ## What happens without you
 
-The manager runs in `vapord`. It wakes a model on one of your logins when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes.
+The manager runs in `vapord`. It wakes a model on one of your logins when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
 
 The model reads the log, each worker's last answer, and the changes on each worker's branch. With Claude Code, it can also open files in the folders of the mission and its workers. Codex and Antigravity get the information in their prompts. The manager can't run commands, change files, or open web pages, even if a file or a worker asks it to.
 
@@ -49,4 +49,4 @@ vapor mission log --result "The first example passes on Linux."
 vapor ask --no-wait "Should the tutorial also cover macOS?"
 ```
 
-The answer goes into the mission log. Keep private material out of shared reports. Run `vapor mission --help` for the worker and schedule options.
+The answer goes into the mission log. Keep private material out of the log. Run `vapor mission --help` for the worker and schedule options.

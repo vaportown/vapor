@@ -444,6 +444,7 @@ mod tests {
     }
 
     // [screen.rows]
+    // [screen.wide]
     #[test]
     fn a_wider_pane_adds_columns_at_the_right() {
         assert_eq!(cells(99), [(3, 94)]);
