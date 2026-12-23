@@ -178,6 +178,7 @@ mod tests {
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
     use vapor_proto::home::Chapter;
+    use vapor_proto::settings::Setting;
 
     fn daemon() -> DaemonState {
         DaemonState::new(RoutingPolicy::default(), None, None)
@@ -327,7 +328,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_slow_transcript_lets_requests_usage_and_sessions_through() {
+    async fn a_slow_transcript_lets_requests_settings_and_sessions_through() {
         let bed = Bed::new().await;
         let state = &bed.state;
         let mut feed = Feed::new(state.clone(), None);
@@ -352,7 +353,8 @@ mod tests {
         let (update, ()) = tokio::join!(biased; next, notify);
         let update = update.expect("the feed waited for the transcript");
         assert_eq!(update.needs.unwrap()[0].session.as_deref(), Some("b"));
-        assert!(update.usage.unwrap().same_client);
+        let settings = update.settings.unwrap();
+        assert!(!settings.row(Setting::OtherClients).unwrap().on);
         assert_eq!(update.sessions[0].id, "b");
         assert!(update.recent.is_empty());
 

@@ -48,14 +48,44 @@ impl Refusal {
         if account.readiness != AccountReadiness::Ready
             || fresh.observed_at_secs <= self.at
             || fresh.observed_at_secs > now
-            || !windows(fresh).all(|(_, w)| {
-                w.used < BasisPoints::FULL && w.resets_at_secs.is_some_and(|end| end > now)
-            })
         {
             return false;
         }
-        let mut previous = self.usage.iter().flat_map(windows).peekable();
-        if previous.peek().is_none() {
+        // When Claude confirms the claim before the new meters arrive,
+        // the daemon publishes just the time of that receipt.
+        if account.provider == ProviderKind::Claude
+            && fresh.groups.is_empty()
+            && fresh.five_hour.is_none()
+            && fresh.weekly.is_none()
+        {
+            return true;
+        }
+        let previous = self
+            .usage
+            .as_ref()
+            .filter(|usage| windows(usage).next().is_some());
+        if account.provider != ProviderKind::Antigravity
+            && let Some(old) = previous
+        {
+            return vapor_providers::reset_eligibility::session_renewed(
+                account.provider,
+                old,
+                fresh,
+                now,
+            );
+        }
+        if !windows(fresh).all(|(_, w)| {
+            w.used < BasisPoints::FULL
+                && match w.resets_at_secs {
+                    Some(end) => end > now,
+                    None => {
+                        account.provider != ProviderKind::Antigravity && w.used == BasisPoints::ZERO
+                    }
+                }
+        }) {
+            return false;
+        }
+        let Some(previous) = previous else {
             // Without an old meter, the start of the window itself can prove a reset.
             return windows(fresh).any(|(_, w)| {
                 w.resets_at_secs.is_some_and(|end| {
@@ -63,11 +93,11 @@ impl Refusal {
                     start > self.at && start <= fresh.observed_at_secs
                 })
             });
-        }
+        };
         // A reset time can move by a minute just from rounding. A different
         // group's reset cannot replace a meter we saw full.
         let mut changed = false;
-        for (group, old) in previous {
+        for (group, old) in windows(previous) {
             let replaced = windows(fresh).any(|(name, new)| {
                 group == name
                     && old.window_secs == new.window_secs
@@ -481,6 +511,149 @@ mod tests {
         let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
         config.allow_cross_provider = false;
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
+    }
+
+    // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.
+    #[test]
+    fn a_rested_login_without_a_date_is_back_after_its_reset() {
+        let now = 1_800_000_000;
+        let refusal = now - 120;
+        let meter = |(used, reset): (u16, Option<u64>), window_secs| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: reset,
+                window_secs,
+            })
+        };
+        let reading = |at, five_hours, week| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: meter(five_hours, 18_000),
+            weekly: meter(week, 604_800),
+            ..Default::default()
+        };
+        let (soon, days) = (Some(now + 3_600), Some(now + 300_000));
+        // After an upgrade the old meters may be missing. Only the new
+        // week's start can prove a reset here, not the idle five hours.
+        let unknown = Refusal::after_upgrade(refusal, now + 300_000);
+        let mut login = account("claude:b");
+        login.provider = ProviderKind::Claude;
+        login.usage = Some(reading(now, (0, None), (100, days)));
+        assert!(!unknown.renewed(&login, now));
+        login.usage = Some(reading(now, (0, None), (100, Some(now + 604_800))));
+        assert!(unknown.renewed(&login, now));
+        for (refused, renewed) in [
+            // The five hours were full, and the week goes on.
+            (
+                reading(refusal, (10_000, soon), (4_000, days)),
+                reading(now, (0, None), (4_000, days)),
+            ),
+            // The week was full, and a claimed reset empties both.
+            (
+                reading(refusal, (6_000, soon), (10_000, days)),
+                reading(now, (0, None), (0, None)),
+            ),
+        ] {
+            let mut runner = runner();
+            runner.config.provider = ProviderKind::Claude;
+            let mut current = account("claude:a");
+            current.provider = ProviderKind::Claude;
+            let mut other = account("claude:b");
+            other.provider = ProviderKind::Claude;
+            other.usage = Some(refused.clone());
+            runner.note_limited(&other, refusal);
+            let mut watch = Watch::new(&runner, &current, false, &Snapshot::default());
+            let mut poll = |usage: UsageSnapshot| {
+                let mut row = other.clone();
+                row.usage = Some(usage);
+                let (tx, rx) = mpsc::channel();
+                tx.send(Snapshot {
+                    accounts: vec![row],
+                    at: now,
+                    same_client: false,
+                    ..Default::default()
+                })
+                .unwrap();
+                watch.pending = Some(rx);
+                watch.changed(Instant::now(), &runner, &current)
+            };
+            // A reading from before the refusal proves nothing, and neither does a full meter.
+            assert!(!poll(UsageSnapshot {
+                observed_at_secs: refusal,
+                ..renewed.clone()
+            }));
+            assert!(!poll(UsageSnapshot {
+                observed_at_secs: now,
+                ..refused
+            }));
+            assert!(poll(renewed));
+            assert!(runner.limited.borrow().is_empty());
+        }
+    }
+
+    // [limit.wait] After a free reset, Claude Code names no reset time for the unused
+    // five-hour limit. Its own `/limit-reset` says that "your weekly reset day stays".
+    #[test]
+    fn a_login_is_back_in_the_walk_after_its_free_reset() {
+        let now = 1_800_000_000;
+        let (refused, claimed) = (now - 7_200, now - 3_600);
+        let week_ends = now + 3 * 86_400;
+        let window = |(used, resets_at_secs), window_secs| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs,
+                window_secs,
+            })
+        };
+        let reading = |at, five_hour, weekly| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: window(five_hour, 18_000),
+            weekly: window(weekly, 604_800),
+            ..Default::default()
+        };
+        let full = (10_000, Some(week_ends));
+        let back = |five_hour, weekly| {
+            let runner = runner();
+            let mut login = account("claude:b");
+            login.provider = ProviderKind::Claude;
+            login.usage = Some(reading(refused - 60, (4_000, Some(now + 3_600)), full));
+            runner.note_limited(&login, refused);
+            login.usage = Some(reading(now - 60, five_hour, weekly));
+            let pool = Snapshot {
+                accounts: vec![login],
+                at: now,
+                ..Default::default()
+            };
+            pool.still_limited(&runner).is_empty()
+        };
+        let unused = back((0, None), (100, Some(claimed + 604_800)));
+        let same_end = back((300, Some(now + 14_400)), (100, Some(week_ends)));
+        assert_eq!((unused, same_end), (true, true));
+        // A new date or a rollover of the other meter cannot release this week.
+        assert!(!back((0, None), (9_501, Some(claimed + 604_800))));
+        assert!(back((0, None), (9_500, Some(week_ends))));
+    }
+
+    // [limit.wait] Claude can acknowledge a claim before the meters are available.
+    #[test]
+    fn a_receipt_after_the_refusal_reopens_only_a_ready_claude_login() {
+        let refusal = Refusal::after_upgrade(100, 500);
+        let mut row = account("claude:b");
+        row.provider = ProviderKind::Claude;
+        for at in [99, 100, 101, 103] {
+            row.usage = Some(UsageSnapshot {
+                observed_at_secs: at,
+                ..Default::default()
+            });
+            assert_eq!(refusal.renewed(&row, 102), at == 101);
+        }
+        row.usage.as_mut().unwrap().observed_at_secs = 101;
+        row.readiness = AccountReadiness::Held {
+            reason: "hold".into(),
+        };
+        assert!(!refusal.renewed(&row, 102));
+        row.readiness = AccountReadiness::Ready;
+        row.provider = ProviderKind::Codex;
+        assert!(!refusal.renewed(&row, 102));
     }
 
     // [limit.wait] The daemon can learn of a reset before our fallback timer expires.
