@@ -8,6 +8,50 @@ use super::{
     typed_input, unix_ms,
 };
 
+/// A client can refuse the first turn before writing even the user message.
+/// Keep the request in the file only. Never invent a transcript row or send
+/// the launch arguments to the replacement as a second prompt.
+pub(super) fn keep_launch_request(
+    bundle: &mut HandoffBundle,
+    request: Option<&str>,
+    dir: &std::path::Path,
+) -> Result<bool, String> {
+    let Some(request) = request else {
+        return Ok(false);
+    };
+    if bundle.active_prompt.is_some()
+        || bundle.last_final_answer_index.is_some()
+        || bundle.recent_turns.iter().any(|turn| turn.role == "user")
+    {
+        return Ok(false);
+    }
+    // Keep Antigravity's private log paths out of its public handoff.
+    bundle.active_prompt = Some(
+        if bundle.source_provider == vapor_proto::ProviderKind::Antigravity
+            && vapor_providers::antigravity::contains_private_transcript_path(request)
+        {
+            vapor_providers::antigravity::sanitize_public_screen_tail(request)
+        } else {
+            request.to_owned()
+        },
+    );
+    let note = bundle.background_note.get_or_insert_default();
+    if !note.is_empty() {
+        note.push(' ');
+    }
+    note.push_str(
+        "The first client reached its limit and left the request in active_prompt unanswered. \
+                   Check for progress before repeating work.",
+    );
+    // The adapter already saved its account of the turn. Replace it atomically
+    // before starting a client that could be told to read it.
+    stage::write_handoff_json(dir, bundle).map_err(|err| {
+        let _ = std::fs::remove_file(stage::handoff_json_path(dir, &bundle.handoff_id));
+        format!("Could not save the first request in the handoff: {err}")
+    })?;
+    Ok(true)
+}
+
 /// A late replay can have a plausible start and end in the short tail,
 /// while the full history places that answer *before* the new request.
 /// Check the order as well as the text. Two builds can say the same thing.

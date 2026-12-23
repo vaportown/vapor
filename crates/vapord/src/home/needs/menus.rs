@@ -322,6 +322,10 @@ mod tests {
             assert_eq!(menus.reply("t", newer), None, "it is sent once");
             // The answer is on its way, so nobody can give another one.
             assert!(!menus.press("t", &seen, false).await);
+            // The wrapper stops offering the menu before the client takes Enter.
+            let (pending, _) = menus.take("t", 7, says(None, None));
+            assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+            assert_eq!(answer(menus.reply("t", pending)), None);
             menus.take("t", 7, says(None, Some((1, true))));
         };
         assert!(tokio::join!(person, wrapper).0);
