@@ -1428,6 +1428,12 @@ pub enum HomeReply {
     },
 }
 
+// Temporary: the tests turn off one rule at a time.
+thread_local!(pub static OFF: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
+pub fn off(rule: &str) -> bool {
+    OFF.with(|off| off.get() == rule)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

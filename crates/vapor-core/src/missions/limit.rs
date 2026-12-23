@@ -189,10 +189,10 @@ impl View<'_> {
     /// A session asks for more than the person allows. Only the person can say yes.
     pub fn wish(self, limit: Limit) -> Result<Step, String> {
         let old = match self.mission.limit {
-            Some(old) if limit.raises(Some(old)) => old,
+            Some(old) if limit.raises(Some(old)) || vapor_proto::home::off("wish more") => old,
             _ => return Err("That is no higher limit.".into()),
         };
-        if self.mission.status == Status::Archived {
+        if self.mission.status == Status::Archived && !vapor_proto::home::off("archived") {
             return Err("This mission is archived. Reopen it first.".into());
         }
         let wish = match limit {
@@ -255,7 +255,7 @@ impl Work<'_> {
             grouped(full.limit),
             weekday(full.until, self.view.now, week.utc_offset)
         );
-        if before.is_none() {
+        if before.is_none() || vapor_proto::home::off("says it once") {
             self.step.manager.limit.asked = None;
             self.about_the_limit(text.clone());
         }
@@ -274,7 +274,11 @@ impl Work<'_> {
             self.step.manager.limit.heard = entry.seq;
             match reply {
                 Reply::Raise(new) if new.raises(limit) => limit = new.fuel(),
-                Reply::Set(new) if limit.is_some() => limit = Some(new),
+                Reply::Set(new)
+                    if limit.is_some() || vapor_proto::home::off("set needs a limit") =>
+                {
+                    limit = Some(new)
+                }
                 Reply::Wait => self.step.manager.limit.waits_at = limit,
                 Reply::Pause if self.active() => self.step.status = Status::Paused,
                 // Somebody changed the limit or paused the mission before the answer came.

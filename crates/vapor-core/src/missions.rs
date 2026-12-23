@@ -1967,7 +1967,7 @@ impl<'a> Work<'a> {
         match e.kind {
             // The first check is for the first brief.
             EntryKind::Brief => e.seq > 1,
-            EntryKind::Answer if limit::settles(e) => false,
+            EntryKind::Answer if limit::settles(e) && !vapor_proto::home::off("settles") => false,
             EntryKind::Answer | EntryKind::Message | EntryKind::Problem => {
                 e.author != Author::Manager
             }
