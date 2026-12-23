@@ -5,6 +5,7 @@
 //! requests.
 
 use crate::VaporClient;
+use crate::shared::label;
 use std::env;
 use vapor_core::forge::{
     FORGE_COVERAGE_MATRIX, parse_change_request_target, valid_forge_host, valid_forge_repo,
@@ -493,13 +494,14 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     Some(f) => format!("{}: {}", f.target_repo, f.goal),
                     None => "-".to_owned(),
                 };
-                println!(
+                let row = format!(
                     "{:<16} {:<12} {pr_col:<28} {kind:<9} {:<8} {flags_str:<10} {action:<16} {followup}",
                     rec.id, forge_col, rec.state
                 );
+                println!("{}", label(&row));
             }
             if let Some(note) = note {
-                println!("{note}");
+                println!("{}", label(&note));
             }
             Ok(0)
         }
@@ -518,16 +520,16 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             for packet in revivals {
-                println!(
-                    "[{} / {}] {}#{} ({}) key={}\n  {}",
+                let about = format!(
+                    "[{} / {}] {}#{} ({}) key={}",
                     packet.forge.as_str(),
                     packet.action.as_str(),
                     packet.repo,
                     packet.pr,
                     packet.url,
-                    packet.event_key,
-                    packet.evaluation_prompt
+                    packet.event_key
                 );
+                println!("{}\n  {}", label(&about), label(&packet.evaluation_prompt));
             }
             Ok(0)
         }
@@ -630,7 +632,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     resp.followups_triggered
                 );
                 for packet in &resp.revivals {
-                    println!(
+                    let row = format!(
                         "  Revival needed for {} {}#{} [{}]: {} ({})",
                         packet.forge.as_str(),
                         packet.repo,
@@ -639,6 +641,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                         packet.summary,
                         packet.url
                     );
+                    println!("{}", label(&row));
                 }
             }
             Ok(0)

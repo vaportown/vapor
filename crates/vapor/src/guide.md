@@ -9,7 +9,7 @@ Vapor started this session. It wraps the client you run in, moves the session to
 - A shell tool may stop a long wait. Add `--key <key>` so that asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves something to read later and never interrupts. Add `--problem` when something went wrong. Write a long report as a Markdown file in the project, and name the file.
 - The person answers on the screen that `vapor` opens, under Needs you. `vapor notification ls` lists what waits there.
-- Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission. Only **Allow once** exits 0. Check that the printed receipt has the same title, host, and session, with `resolution.action` of `allow_once`. Stop on anything else. The command changes nothing by itself.
+- Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission to do that once. Only **Allow once** exits 0. Stop on any other result. The command changes nothing by itself.
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
 

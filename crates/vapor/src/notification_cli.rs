@@ -52,10 +52,10 @@ While a question with the same --key is open, asking again finds it instead of o
 a second one. Once it is answered, the same key asks anew. Keys belong to the session
 that asks.
 
-Use --permission inside a session outside a Mission. Quote one action and its
+Use --permission inside a session outside a mission. Quote one action and its
 target. The person can allow or reject it once. The request expires after 300
 seconds or the --wait interval of 1 to 300 seconds. Only Allow once exits 0.
-Reject once exits 6. Stop on any other result. Vapor never performs the action or
+Reject exits 6. Stop on any other result. Vapor never performs the action or
 changes an approval setting.";
 
 const REPORT_HELP: &str = "Leave the person a report or a problem.
