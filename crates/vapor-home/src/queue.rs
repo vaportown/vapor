@@ -913,9 +913,12 @@ impl Queue {
             .is_none_or(|row| row == shown.text.len())
     }
 
-    /// Enter sends what the person wrote or said.
+    /// Enter sends what the person wrote or said, and the last row says so.
     fn is_on_words(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
-        let words = matches!(shown.choice(), Some(Choice::Write | Choice::Send));
+        let words = match shown.choice() {
+            Some(Choice::Write) => self.writing,
+            choice => choice == Some(Choice::Send),
+        };
         words && self.can_choose(shown, cx)
     }
 

@@ -814,6 +814,23 @@ fn copy_typed_over(asked: Option<Instant>, typed_ago: Option<Duration>, now: Ins
     }
 }
 
+/// Ends what was begun under the person's `earlier` setting, once they changed it. While the
+/// service is away no key goes out, and what waits goes on when it is back.
+fn end_if_person_changed(
+    policy: SessionPolicy,
+    earlier: SessionPolicy,
+    now_ms: u64,
+    continuation: &mut Continuation,
+    answerer: &mut FolderAnswerer,
+    copier: &mut AccountCopier,
+) {
+    if policy.changed_by_person(earlier) {
+        continuation.client_replaced(now_ms);
+        answerer.yield_current();
+        copier.yield_current();
+    }
+}
+
 /// How long after the copy its new conversation is looked for ([`Pace::copy_watch_every`]
 /// says how often).
 const COPY_WATCH_FOR: Duration = Duration::from_secs(600);
@@ -5415,13 +5432,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     pending.completed = None;
                 }
                 followup_cancel.cancel();
-                if interrupted {
-                    continuation.client_replaced(now_ms);
-                }
-                if policy.changed_by_person(last_policy) {
-                    answerer.yield_current();
-                    active.copier.yield_current();
-                }
+                end_if_person_changed(
+                    policy,
+                    last_policy,
+                    now_ms,
+                    &mut continuation,
+                    &mut answerer,
+                    &mut active.copier,
+                );
                 if let Some(record) =
                     approver.apply_session_policy(policy.setting(), interrupted, now_secs())
                 {

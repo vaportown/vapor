@@ -907,13 +907,20 @@ fn inline_limit_notice(above: &[String]) -> Option<&[String]> {
     last_inline_limit(above, 4)
 }
 
-/// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
-/// connection, an overloaded or failed server). Like the welcome example, it stands in for
-/// an empty draft.
-const RESEND_HINT: &str = "Resend your message to try again";
+/// What Claude Code draws in its empty editor after a request fails. Another try can cure
+/// the first (a dropped connection, an overloaded or failed server). After the second the
+/// person has to fix something, such as the sign-in, and after the third the conversation
+/// holds too much for one request. The last is from earlier clients. Like the welcome
+/// example, each stands in for an empty draft.
+const FAILURE_HINTS: [&str; 4] = [
+    "Send a message to try again",
+    "Once fixed, send a message",
+    "Run /rewind to go back",
+    "Resend your message to try again",
+];
 
-/// One of Claude Code's own placeholders for an empty editor: the welcome example or the
-/// resend hint. Claude Code sets a no-break space after its mark; older clients drew a
+/// One of Claude Code's own placeholders for an empty editor: the welcome example or a
+/// failure hint. Claude Code sets a no-break space after its mark; older clients drew a
 /// plain one.
 ///
 /// Missing for lack of ink: the client draws its placeholder dim, and the grid does not
@@ -931,7 +938,7 @@ fn placeholder(prompt: &str) -> bool {
     else {
         return false;
     };
-    eq_norm_words(text, RESEND_HINT)
+    FAILURE_HINTS.iter().any(|hint| eq_norm_words(text, hint))
         || strip_prefix_norm(text, "Try \"")
             .and_then(|example| strip_suffix_norm(example, "\""))
             .is_some_and(|example| {
@@ -1852,6 +1859,9 @@ mod tests {
         for (placeholder, column) in [
             ("❯\u{a0}Try \"fix lint errors\"", 2),
             ("❯ Try \"how does main.rs work?\"", 2),
+            ("❯\u{a0}Send a message to try again", 2),
+            ("❯\u{a0}Once fixed, send a message", 2),
+            ("❯\u{a0}Run /rewind to go back", 2),
             ("❯ Resend your message to try again", 2),
             (" ❯ Try \"fix lint errors\"", 3),
         ] {
@@ -1872,6 +1882,9 @@ mod tests {
             &["❯ Press up to edit queued messages"],
             &["❯ Try \"a\" and \"b\""],
             &["❯ Try this"],
+            &["❯ Send a message to try again tomorrow"],
+            &["❯ Once fixed, send a message to the group"],
+            &["❯ /rewind"],
             &["! ls -la"],
             &["# remember this"],
         ] {
