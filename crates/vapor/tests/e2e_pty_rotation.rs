@@ -11920,6 +11920,272 @@ exit 8
         );
     }
 
+    /// The pool of a whole day. How much of each login is used follows from the refusals so
+    /// far. The first one has rested once Vapor has said that it waits, and the second one
+    /// after the fourth refusal.
+    struct DayPool {
+        dir: PathBuf,
+        store: LocalPoolStore,
+        began: u64,
+        seen: Mutex<Option<(usize, bool)>>,
+    }
+
+    impl DayPool {
+        fn new(dir: &Path) -> Self {
+            let began = claude_reading(0, 0, 0).observed_at_secs;
+            Self {
+                dir: dir.to_owned(),
+                store: LocalPoolStore::in_memory(),
+                began,
+                seen: Mutex::new(None),
+            }
+        }
+
+        fn look(&self) -> &LocalPoolStore {
+            let refusals = lines_left(&self.dir, "limits").len();
+            let waits = !lines_left(&self.dir, "waits").is_empty();
+            let mut seen = self.seen.lock().unwrap();
+            if seen.replace((refusals, waits)) == Some((refusals, waits)) {
+                return &self.store;
+            }
+            for (id, provider, days) in [
+                ("a", ProviderKind::Claude, 1),
+                ("b", ProviderKind::Claude, 2),
+                ("c", ProviderKind::Codex, 3),
+            ] {
+                let rested = matches!((id, refusals), ("a" | "b", 4..)) || id == "a" && waits;
+                let used = match (id, refusals) {
+                    ("a", 0) | ("b", 0 | 1) | ("c", 0..=2) => 50,
+                    ("a", 3) | ("b", 4) if rested => 0,
+                    _ => 100,
+                };
+                let mut usage = claude_reading(0, used.min(30), used);
+                let days = if rested { days + 7 } else { days };
+                usage.weekly.as_mut().unwrap().resets_at_secs = Some(self.began + days * 86_400);
+                let profile = self.dir.join(id);
+                fs::create_dir_all(&profile).unwrap();
+                let label = format!("Login {}", id.to_uppercase());
+                let mut account = make_claude_account(id, &label, &profile);
+                account.provider = provider;
+                account.usage = Some(usage);
+                self.store.upsert_account(account).unwrap();
+            }
+            &self.store
+        }
+    }
+
+    impl vapor_core::contracts::PoolTransport for DayPool {
+        fn acquire_lease(
+            &self,
+            req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            self.look().acquire_lease(req)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            self.store.renew_lease(token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            self.store.release_lease(token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            self.look().list_accounts()
+        }
+    }
+
+    /// The lines that a stand-in left in this file.
+    fn lines_left(dir: &Path, name: &str) -> Vec<String> {
+        let text = fs::read_to_string(dir.join(name)).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// The pane while the person looks on. With each piece of output the terminal reports the
+    /// mouse, the focus, or the wheel, once a client has asked for that. Nobody types a key.
+    struct LooksOn {
+        pane: TypeAtNotice,
+        reports: usize,
+    }
+
+    impl Write for LooksOn {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            const REPORTS: [&[u8]; 4] =
+                [b"\x1b[<35;10;5M", b"\x1b[O", b"\x1b[I", b"\x1b[<64;10;5M"];
+            let count = self.pane.write(bytes)?;
+            if self.reports < 400 && self.pane.host.as_string().contains("\x1b[?1003h") {
+                let report = REPORTS[self.reports % REPORTS.len()];
+                self.reports += 1;
+                let _ = self.pane.tx.send(report.to_vec());
+            }
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.pane.flush()
+        }
+    }
+
+    /// One session does a piece of work in ten steps, and each login has room for two of them.
+    /// It goes from Claude Code to its second login, on to Codex, waits there until the first
+    /// login has room again, and finishes on the second one. Returns what went wrong: what a
+    /// client didn't know, what was typed twice or at the wrong time, and what the pane didn't
+    /// say. A lively day adds the best model with ultracode, the mouse, and a workflow that
+    /// goes on reporting at the limit.
+    fn work_through_a_day(lively: bool) -> Vec<String> {
+        const REQUEST: &str =
+            "Do the ten steps of the move to the new interface, one after the other.";
+        const WEEKLY_MENU: &str = concat!(
+            "\x1b[2J\x1b[H  ⎿  You've hit your weekly limit · resets Dec 28 at 1pm\r\n",
+            "────────────────────────────────────────\r\n",
+            " What do you want to do?\r\n\r\n ❯ 1. Stop and wait for limit to reset\r\n",
+            "   2. Wait here, then continue automatically at Dec 28 at 1pm\r\n",
+            "   3. Switch to usage credits\r\n\r\n",
+            " enter to confirm · esc to cancel"
+        );
+        let dir = unique_temp_dir("day");
+        let cwd = dir.to_string_lossy().into_owned();
+        let wide = |screen: &str| screen.replace(&"─".repeat(40), &"─".repeat(80));
+        let copy = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
+            .map(|(confirm, pointer)| account_copy_frame(confirm, pointer));
+        let day = serde_json::json!({
+            "cwd": cwd,
+            "slug": slug_for_cwd(&cwd),
+            "request": REQUEST,
+            "lively": lively,
+            "claude": {
+                "idle": wide(samples::CLAUDE_IDLE),
+                "history": wide(samples::CLAUDE_LIMIT_HISTORY),
+                "working": wide(samples::CLAUDE_WORKING),
+                "limit": wide(WEEKLY_MENU),
+                "copy": copy,
+            },
+            "codex": {
+                "idle": samples::CODEX_IDLE,
+                "working": samples::CODEX_WORKING,
+                "limit": samples::CODEX_USAGE_LIMIT,
+            },
+        });
+        fs::write(dir.join("day.json"), day.to_string()).unwrap();
+        let client = dir.join("client");
+        write_executable_script(&client, include_str!("day_client.pl"));
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.initial_prompt = Some(REQUEST.into());
+        config.handoff_dir = dir.join("handoffs");
+        config.pin_initial_provider = true;
+        config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
+        if lively {
+            config.pace.limit_background_grace = Duration::from_millis(120);
+            config.extra_args = ["--model", "claude-opus-5-6", "--effort", "max"]
+                .into_iter()
+                .chain(["--settings", r#"{"ultracode":true}"#])
+                .map(str::to_owned)
+                .collect();
+        }
+        let screen = SharedBuf::default();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let waits = fs::File::create(dir.join("waits")).unwrap();
+        let pane = TypeAtNotice {
+            host: screen.clone(),
+            cues: Default::default(),
+            tx,
+            signal: Some(("[vapor] No login has room".into(), waits)),
+        };
+        let (events, sink) = event_log();
+        let runner = PtySessionRunner::new(config, DayPool::new(&dir))
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            });
+        let outcome = if lively {
+            runner.run_with_writer(LooksOn { pane, reports: 0 }, Some(rx))
+        } else {
+            runner.run_with_writer(pane, Some(rx))
+        };
+
+        let mut wrong = lines_left(&dir, "wrong");
+        for (what, expected) in [
+            ("starts", "a, b, c, a, b"),
+            ("work", "1 a, 2 a, 3 b, 4 b, 5 c, 6 c, 7 a, 8 a, 9 b, 10 b"),
+            ("typed", "b, c, a, b"),
+        ] {
+            let found = lines_left(&dir, what).join(", ");
+            if found != expected {
+                wrong.push(format!("{what}: {found}. It should be: {expected}"));
+            }
+        }
+        match outcome {
+            Ok(end) => {
+                let end = (end.active_account_id.0, end.exit_code, end.swap_epoch);
+                if end != ("b".into(), 0, SwapEpoch(4)) {
+                    wrong.push(format!("it ended with {end:?}"));
+                }
+            }
+            Err(error) => wrong.push(format!("Vapor gave up: {error}")),
+        }
+        // Each move and the wait get one line of Vapor's own in the pane.
+        let screen = screen.as_string();
+        let said: Vec<&str> = screen
+            .split("\r\n")
+            .filter(|line| {
+                line.starts_with("[vapor] ") || line.starts_with("── ") && line.ends_with(" ──")
+            })
+            .collect();
+        let steps = [
+            "Login B",
+            "Login C",
+            "No login has room",
+            "Login A",
+            "Login B",
+        ];
+        if said.len() != steps.len()
+            || !said
+                .iter()
+                .zip(steps)
+                .all(|(line, step)| line.contains(step))
+        {
+            wrong.push(format!("the pane said {said:#?}. It should name {steps:?}"));
+        }
+        if lively {
+            for start in 1..=lines_left(&dir, "starts").len() {
+                let options = lines_left(&dir, &format!("options-{start}")).join("\n");
+                let missing = if start == 3 {
+                    missing_in_codex(&options)
+                } else {
+                    missing_from(&options)
+                };
+                if !missing.is_empty() {
+                    wrong.push(format!("client {start} started without {missing:?}"));
+                }
+            }
+        }
+        if !wrong.is_empty() {
+            for start in 2..=5 {
+                let typed = lines_left(&dir, &format!("prompt-{start}")).join("\n");
+                wrong.push(format!("typed into client {start}: {typed}"));
+            }
+            wrong.push(format!("events: {:?}", events.lock().unwrap()));
+        }
+        wrong
+    }
+
+    /// A session works through three logins of two clients, waits for one to rest, and finishes
+    /// its work on the way back. At each step the next client knows the request and what is
+    /// done, nothing is typed twice, and one line in the pane says what happened.
+    fn real_pty_a_session_works_through_every_login_and_finishes_its_work() {
+        let wrong = work_through_a_day(false);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The same day with Opus at `max` and ultracode, a mouse that crosses the pane all the
+    /// time, and a workflow that goes on reporting at each limit. No step is weaker than the
+    /// one before.
+    fn real_pty_a_session_in_use_works_through_every_login_and_is_never_weaker() {
+        let wrong = work_through_a_day(true);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// While the next client starts, Claude Code adds a row to its own file that begins no turn:
     /// the title it gives the conversation, or the end of a background command. The refusal
     /// stands as it did, and the move goes through with the client that was started for it.
@@ -12520,5 +12786,7 @@ exit 8
         real_pty_claude_recaps_a_limit_until_the_person_answers_every_question,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,
         real_pty_claude_limit_dialog_rotates_after_grace_while_quiet,
+        real_pty_a_session_works_through_every_login_and_finishes_its_work,
+        real_pty_a_session_in_use_works_through_every_login_and_is_never_weaker,
     ];
 }
