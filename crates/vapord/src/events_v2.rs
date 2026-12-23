@@ -390,7 +390,13 @@ pub(crate) fn record_reset_claimed_by_person(
         "source": response.source,
         "status": response.status,
     });
-    record_harness(state, "harness.reset.claimed", &response.account_id, None, data);
+    record_harness(
+        state,
+        "harness.reset.claimed",
+        &response.account_id,
+        None,
+        data,
+    );
 }
 
 /// Records what the person or a session changed about a harness.

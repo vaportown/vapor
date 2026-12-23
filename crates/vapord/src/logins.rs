@@ -78,7 +78,7 @@ pub(crate) async fn claimer(
 ) -> Result<ClaimRequester, Refusal> {
     let state = state.clone();
     off_thread(move || {
-        let writer = guard.authenticated_writer(&headers, peer).ok();
+        let writer = guard.authenticated_writer(&headers).ok();
         let named = peer.map(|peer| peer.named_by(&headers));
         match writer {
             Some(Writer::Person) if not_from_a_session(&state, named).is_ok() => {
@@ -118,25 +118,29 @@ mod tests {
         let inside = Peer::Process(agent.id());
         let wrapper = Peer::Process(std::process::id());
         let terminal = Peer::Process(1);
-        let send = async |method: &str, path: &str, token: Option<&str>, peer: Peer, body: Value| {
-            let mut request = Request::builder()
-                .method(method)
-                .uri(format!("/v1/{path}"))
-                .header("content-type", "application/json")
-                .extension(ConnectInfo(peer));
-            if let Some(token) = token {
-                request = request.header("authorization", format!("Bearer {token}"));
-            }
-            let request = request.body(Body::from(body.to_string())).unwrap();
-            let router = crate::http::router(state.clone());
-            router.oneshot(request).await.unwrap().status().as_u16()
-        };
+        let send =
+            async |method: &str, path: &str, token: Option<&str>, peer: Peer, body: Value| {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(format!("/v1/{path}"))
+                    .header("content-type", "application/json")
+                    .extension(ConnectInfo(peer));
+                if let Some(token) = token {
+                    request = request.header("authorization", format!("Bearer {token}"));
+                }
+                let request = request.body(Body::from(body.to_string())).unwrap();
+                let router = crate::http::router(state.clone());
+                router.oneshot(request).await.unwrap().status().as_u16()
+            };
         let here = state.host_id().clone();
         let session = json!({
             "session_id": "one", "pid": std::process::id(), "host_id": here, "cwd": "/work",
             "account_id": "antigravity:a", "provider": "antigravity",
         });
-        assert_eq!(send("POST", "sessions/adopt", None, wrapper, session).await, 200);
+        assert_eq!(
+            send("POST", "sessions/adopt", None, wrapper, session).await,
+            200
+        );
         let (wrappers, agents) = state.tokens().issue("one", "report").unwrap().unwrap();
         let login = json!({
             "id": "antigravity:a", "label": "a", "provider": "antigravity", "readiness": "ready",
@@ -149,13 +153,23 @@ mod tests {
             assert_ne!(ask(None, terminal).await, 200, "{method} {path}");
             assert_eq!(ask(Some("person"), inside).await, 403, "{method} {path}");
             let expected = if a_session_may { 200 } else { 403 };
-            assert_eq!(ask(Some(&*agents), inside).await, expected, "{method} {path}");
+            assert_eq!(
+                ask(Some(&*agents), inside).await,
+                expected,
+                "{method} {path}"
+            );
             assert_eq!(ask(Some("person"), terminal).await, 200, "{method} {path}");
         };
         check("POST", "accounts", login, true).await;
         check("POST", "accounts/antigravity:a/hold", json!({}), true).await;
         check("POST", "accounts/antigravity:a/unhold", json!({}), true).await;
-        check("POST", "accounts/antigravity:a/claim-reset", json!({}), false).await;
+        check(
+            "POST",
+            "accounts/antigravity:a/claim-reset",
+            json!({}),
+            false,
+        )
+        .await;
 
         // At a limit, a session's own wrapper claims. One that began under 0.7 sends no token.
         let claim = "accounts/antigravity:a/claim-reset";
@@ -168,8 +182,17 @@ mod tests {
             "exclude_accounts": [], "allow_model_fallback": false, "allow_cross_provider": false,
             "has_queued_images": false, "ttl_secs": 60,
         });
-        assert_eq!(send("POST", "leases/acquire", None, wrapper, lease).await, 200);
-        check("DELETE", "accounts/antigravity:a?force=true", json!({}), false).await;
+        assert_eq!(
+            send("POST", "leases/acquire", None, wrapper, lease).await,
+            200
+        );
+        check(
+            "DELETE",
+            "accounts/antigravity:a?force=true",
+            json!({}),
+            false,
+        )
+        .await;
 
         // The log says who it was.
         let record = state.task_id_for_session("one");

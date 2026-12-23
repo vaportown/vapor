@@ -22,10 +22,10 @@ use vapor_core::{RemoveAccountError, Renewal};
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
-    AttachTaskRequest,
-    ClaimResetResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
-    HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken, PoolEvent,
-    PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord, TaskState,
+    AttachTaskRequest, ClaimResetResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
+    FocusTaskResponse, HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
+    PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
+    TaskState,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
 
@@ -610,7 +610,10 @@ async fn upsert_account(
     Json(account): Json<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     let before = state.account(&account.id).await.map(|row| row.readiness);
-    let saved = state.upsert_account(account).await.map_err(internal_error)?;
+    let saved = state
+        .upsert_account(account)
+        .await
+        .map_err(internal_error)?;
     let signed_out = |readiness: &AccountReadiness| *readiness == AccountReadiness::SignedOut;
     let change = match before {
         None => Some("harness.added"),

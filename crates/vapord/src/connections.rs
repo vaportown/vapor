@@ -30,6 +30,12 @@ impl IntoResponse for Refused {
     }
 }
 
+impl From<Refused> for (StatusCode, String) {
+    fn from(refused: Refused) -> Self {
+        (refused.0, refused.1)
+    }
+}
+
 fn refuse(status: StatusCode, message: impl Into<String>) -> Refused {
     Refused(status, message.into())
 }
@@ -43,6 +49,11 @@ fn wrapper_pids(state: &DaemonState) -> Vec<u32> {
         .into_iter()
         .filter_map(|t| t.pid)
         .collect()
+}
+
+/// Whether the wrapper of any session sent a request.
+pub(crate) fn from_a_wrapper(state: &DaemonState, peer: Option<Peer>) -> bool {
+    peer.is_none_or(|peer| wrapper_pids(state).into_iter().any(|pid| peer.is(pid)))
 }
 
 /// Refuses a request whose sending process descends from a running session's
