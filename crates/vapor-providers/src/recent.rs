@@ -14,6 +14,7 @@ mod tail;
 use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -155,6 +156,32 @@ struct Entry {
     moment: Moment,
 }
 
+/// Keep the brief or task from a mission opening, before a long log can crowd it out.
+/// An ordinary request can have the same headings, so check how Vapor addresses the agent.
+pub fn mission_request(text: &str) -> Cow<'_, str> {
+    const CHAT: &str = "You are the chat of a Vapor mission. The person talks to you here.";
+    const RESTART: &str = "\n\nYou began this before, and Vapor can't bring that conversation \
+                           back. This came after it:\n\n";
+    let prompt = text.trim_start();
+    if prompt.starts_with(CHAT) {
+        let brief = prompt.split_once("\n\nThe brief:\n\n");
+        return Cow::Borrowed(brief.map_or("", |(_, brief)| brief));
+    }
+    let first = prompt.lines().next().unwrap_or_default();
+    if first.starts_with("You are ")
+        && first.contains(", a worker of the Vapor mission \"")
+        && first.contains("\". Do the work below and nothing else.")
+    {
+        let work = prompt.split_once("\n\nYour work:\n\n");
+        let task = work.map_or("", |(_, task)| task);
+        if let Some((task, next)) = task.split_once(RESTART) {
+            return Cow::Owned(format!("{task}\n\n{next}"));
+        }
+        return Cow::Borrowed(task);
+    }
+    Cow::Borrowed(text)
+}
+
 impl Shelf {
     fn add(&mut self, call: &str, kind: MomentKind, text: &str) -> &mut Entry {
         self.changed = true;
@@ -188,9 +215,16 @@ impl Shelf {
 
     /// What the person or the agent wrote. Vapor types into sessions, too, and that is neither.
     fn words(&mut self, kind: MomentKind, text: &str) {
-        let vapor = is_vapor_automated_prompt(text) || is_question_reply(text);
-        if !text.trim().is_empty() && (kind != MomentKind::Asked || !vapor) {
-            self.add("", kind, text);
+        let text = if kind == MomentKind::Asked {
+            if is_vapor_automated_prompt(text) || is_question_reply(text) {
+                return;
+            }
+            mission_request(text)
+        } else {
+            Cow::Borrowed(text)
+        };
+        if !text.trim().is_empty() {
+            self.add("", kind, &text);
         }
     }
 
