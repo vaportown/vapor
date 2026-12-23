@@ -1,13 +1,14 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""The update from 0.8.0 to a later release, and the way back. Skipped while the programs under test are 0.8.0 themselves."""
+"""The update from an earlier 0.8 to the programs under test, and the way back. Skipped while these are that release themselves."""
 import json, time
 from collections import Counter
 
 from home import comes, processes, until
 from journeys import journey
 from journeys.update import ended, now_missions, prompts
+from old import LAST
 from update import Person, program
 
 
@@ -16,7 +17,7 @@ def versions(home):
     return dict(Counter(filter(None, map(program, processes(home.root)))))
 
 
-@journey("sessions.count", "queue.answer-once", limit=290, new=True)
+@journey("sessions.count", "queue.answer-once", limit=290)
 def sessions(home):
     """Sessions that work, ask, and are idle go on through the update, the way back, and a second update. Those at rest change to the new
     program by themselves. One of Vapor's screens stands open during the update."""
@@ -26,7 +27,7 @@ def sessions(home):
         # Right after the person's Enter a request can be answered in its pane only.
         "Clean up": [["work", 2], ["run", "rm -rf build", "Remove the old build"], ["work", 1], ["say", "Cleaned."], ["wait"]],
         "Say hello": [["say", "Hello."], ["wait"]]})
-    me = Person(home, moves=True, since="0.8.0")
+    me = Person(home, moves=True, since=LAST)
     earlier = me.open()
     writer = me.session("writer", "Write the text")
     asks = me.session("asks", "Clean up")
@@ -64,7 +65,7 @@ def sessions(home):
     me.all_well()
 
 
-@journey("limit.wait", limit=290, new=True)
+@journey("limit.wait", limit=290)
 def waits(home):
     """Two sessions wait at their limit during the update: one of Codex for two minutes, and one of Claude for days, until the person claims a
     reset at the maker. Both still wait afterwards, and each goes on once."""
@@ -72,7 +73,7 @@ def waits(home):
     home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", "week", 108 * 3600]],
                  "Test the door": [["work", 1], ["say", "It sticks."], ["limit", "five", 100]],
                  "ontinu": [["work", 2], ["say", "It is done."], ["wait"]]})
-    me = Person(home, clients=("claude", "codex"), moves=True, since="0.8.0")
+    me = Person(home, clients=("claude", "codex"), moves=True, since=LAST)
     home.vapor("settings", "other-clients", "off")
     far = me.session("far", "Fix the upload")
     near = me.session("near", "Test the door", "codex")
@@ -103,7 +104,7 @@ def waits(home):
     me.all_well()
 
 
-@journey("queue.answer-once", "queue.person-answers", limit=290, new=True)
+@journey("queue.answer-once", "queue.person-answers", limit=290)
 def questions(home):
     """Two questions are open during the update: one whose `vapor ask` waits, and one that no program waits for. The person answers the first
     after the update and the second after the way back. Each answer arrives once."""
@@ -149,7 +150,7 @@ def questions(home):
     me.all_well()
 
 
-@journey("missions.list", "missions.wait", limit=400, new=True)
+@journey("missions.list", "missions.wait", limit=400)
 def mission(home):
     """A mission whose worker is at work goes through the update, the way back, and a second update. The worker goes on, its manager looks again
     after the result, and nothing starts twice."""
@@ -159,7 +160,7 @@ def mission(home):
          "actions": [{"do": "start", "client": "codex", "model": "astra", "effort": None, "brief": "Fix the screen test at 80 columns"}]},
         {"when": "Keep the suite green", "status": "The screen test is fixed.", "next_check": 3600, "done": False, "actions": []}])
     home.plan(**{"Fix the screen test": [["work", 900]]})
-    me = Person(home, clients=("claude", "codex"), since="0.8.0")
+    me = Person(home, clients=("claude", "codex"), since=LAST)
     screen = me.open()
     screen.type("Keep the suite green")
     screen.key("tab")

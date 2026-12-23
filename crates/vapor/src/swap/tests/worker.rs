@@ -95,8 +95,8 @@ fn a_session_goes_on_in_another_client_with_an_equal_model_or_waits() {
         let mut request = asks(&runner.config);
         request.exclude_accounts.push(full.id.clone());
         let before = &mut Default::default();
-        let lease = runner.acquire(request, Some((before, false))).unwrap();
-        lease.map(|lease| lease.account_id.0)
+        let lease = runner.acquire(request, Some((&full.id, before, false)));
+        lease.unwrap().map(|lease| lease.account_id.0)
     };
     for worker in [false, true] {
         let equal = Some("codex:3-equal".to_owned());
@@ -106,6 +106,31 @@ fn a_session_goes_on_in_another_client_with_an_equal_model_or_waits() {
         let low = Some("codex:2-low".to_owned());
         assert_eq!(goes(&logins, worker, Effort::High), low);
     }
+}
+
+// [limit.switch]
+/// The service can refuse a conversation on a login that has room. The switch then leaves the
+/// session's own login in.
+#[test]
+fn a_new_conversation_begins_on_the_same_login_while_that_has_room() {
+    let goes = |used: u16, anew: bool| {
+        let own = login("codex:own", Some(used));
+        let store = LocalPoolStore::in_memory();
+        for login in [own.clone(), login("codex:other", Some(0))] {
+            store.upsert_account(login).unwrap();
+        }
+        let runner = PtySessionRunner::new(RunnerConfig::new(ProviderKind::Codex, "/work"), store);
+        let mut request = asks(&runner.config);
+        if !anew {
+            request.exclude_accounts.push(own.id.clone());
+        }
+        let before = &mut Default::default();
+        let lease = runner.acquire(request, Some((&own.id, before, false)));
+        lease.unwrap().unwrap().account_id.0
+    };
+    assert_eq!(goes(5_000, true), "codex:own");
+    assert_eq!(goes(10_000, true), "codex:other");
+    assert_eq!(goes(5_000, false), "codex:other");
 }
 
 // [missions.wait]
@@ -142,24 +167,79 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     assert_eq!(starts(&[&paid], &as_is), paid_id);
     let one_client = |config: &mut RunnerConfig| config.allow_cross_provider = false;
     assert_eq!(starts(&[&paid, &elsewhere], &one_client), paid_id);
+    // No worker runs on a separate login.
+    let mut separate = free.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
+    assert_eq!(starts(&[&paid, &separate], &as_is), paid_id);
     // The mission named it.
     let named = |config: &mut RunnerConfig| config.first_login = Some(paid.id.clone());
     assert_eq!(starts(&[&paid, &full], &named), paid_id);
-    // What the person starts goes there as before.
+    // The person names it, or has no other login that is signed in, or none of the client.
     let person = |config: &mut RunnerConfig| config.worker = false;
-    assert_eq!(starts(&[&paid, &full], &person), paid_id);
+    let stands_in = |config: &mut RunnerConfig| {
+        person(config);
+        named(config);
+    };
+    let chosen = |config: &mut RunnerConfig| {
+        stands_in(config);
+        config.pin_initial_provider = true;
+    };
+    let typed = |config: &mut RunnerConfig| {
+        person(config);
+        config.pin_initial_provider = true;
+        config.allow_cross_provider = false;
+    };
+    let mut out = full.clone();
+    out.readiness = AccountReadiness::SignedOut;
+    assert_eq!(starts(&[&paid, &full], &person), None);
+    assert_eq!(starts(&[&paid, &full], &typed), None);
+    assert_eq!(starts(&[&paid, &full], &stands_in), None, "Vapor chose it");
+    assert_eq!(starts(&[&paid, &full], &chosen), paid_id);
+    assert_eq!(starts(&[&paid, &elsewhere], &typed), paid_id);
+    assert_eq!(starts(&[&paid, &out], &typed), paid_id);
+    let session = runner(&[&paid, &full], &person);
+    let says = session.lease_and_spawn().err().unwrap();
+    let paid_too = "so Vapor leaves it to you. To use it, choose this login for a new session";
+    assert!(
+        says.contains("codex:paid shows") && says.contains(paid_too),
+        "{says}"
+    );
 
-    // At a limit, it waits.
+    // At a limit, every session waits. The person can still switch it by hand.
     let moves = |change: &dyn Fn(&mut RunnerConfig)| {
         let runner = runner(&[&paid, &full], change);
-        let mut request = asks(&runner.config);
-        request.exclude_accounts.push(full.id.clone());
+        let request = asks(&runner.config);
         let before = &mut Default::default();
-        let lease = runner.acquire(request, Some((before, false))).unwrap();
+        let lease = runner.acquire(request, Some((&full.id, before, false)));
+        let lease = lease.unwrap();
         lease.map(|lease| lease.account_id.0)
     };
     assert_eq!(moves(&as_is), None);
-    assert_eq!(moves(&person), paid_id);
+    assert_eq!(moves(&person), None);
+    // It says why, and names the other one, too.
+    let says = |other: &AccountRecord| {
+        let session = runner(&[other, &full], &person);
+        let mut request = asks(&session.config);
+        request.exclude_accounts.push(full.id.clone());
+        let mut before = availability::Snapshot::default();
+        let lease = session.acquire(request, Some((&full.id, &mut before, false)));
+        assert!(lease.unwrap().is_none());
+        let parked = session.park_at_limit(&full, false, 0, &before);
+        parked.waits.says.unwrap()
+    };
+    let back = "codex:full is back";
+    let leaves =
+        "codex:paid shows no limits and can be billed per token, so Vapor leaves it to you.";
+    let said = says(&paid);
+    assert!(said.starts_with(back) && said.ends_with(leaves), "{said}");
+    // No session comes to a separate one, so it isn't a choice here.
+    let mut separate = paid.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
+    let said = says(&separate);
+    assert!(
+        said.starts_with(back) && !said.contains("codex:paid"),
+        "{said}"
+    );
 }
 
 // [missions.wait]
@@ -219,9 +299,11 @@ fn a_worker_opens_again_on_a_subscription_that_came_later() {
     assert_eq!(opens(&plan, &["codex:plan"], true), "codex:paid");
     let mut out = plan.clone();
     out.readiness = AccountReadiness::SignedOut;
+    let mut separate = plan.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
     let mut elsewhere = login("claude:plan", Some(0));
     elsewhere.provider = ProviderKind::Claude;
-    for other in [out, elsewhere, login("codex:small", Some(0))] {
+    for other in [out, separate, elsewhere, login("codex:small", Some(0))] {
         assert_eq!(opens(&other, &[], true), "codex:paid");
     }
 }
@@ -281,7 +363,8 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
             runner.acquire(request, None).unwrap()
         } else {
             request.exclude_accounts.push(full.id.clone());
-            runner.acquire(request, Some((before, false))).unwrap()
+            let replacement = Some((&full.id, before, false));
+            runner.acquire(request, replacement).unwrap()
         };
         let held = runner.transport.0.snapshot().unwrap().leases.len();
         assert_eq!(held, usize::from(lease.is_some()));
@@ -289,15 +372,134 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
     };
     let (paid, free) = (login("codex:paid", None), login("codex:free", Some(0)));
     let small = login("codex:small", Some(0));
-    for starts in [false, true] {
-        assert_eq!(gets(paid.clone(), true, starts), None);
-        let found = Some("codex:free".to_owned());
-        assert_eq!(gets(free.clone(), true, starts), found);
+    assert_eq!(gets(paid.clone(), true, true), None);
+    let found = Some("codex:free".to_owned());
+    assert_eq!(gets(free.clone(), true, true), found);
+    assert_eq!(gets(small.clone(), false, true), None);
+    // The person can name it.
+    assert_eq!(gets(paid.clone(), false, true), None);
+    // A move only goes where the list shows room, so it finds the new login when it looks again.
+    for joins in [paid, free, small] {
+        assert_eq!(gets(joins, true, false), None);
     }
-    for worker in [false, true] {
-        assert_eq!(gets(small.clone(), worker, false), None);
+}
+
+// [limit.switch] The daemon reads a login that nobody has read yet when a session goes there.
+#[test]
+fn a_login_that_nobody_has_read_counts_as_a_subscription() {
+    let goes = |shows: Option<u16>, worker: bool| {
+        let read = Mutex::new(Some(login("codex:new", shows)));
+        let pool = Joins(LocalPoolStore::in_memory(), read);
+        let own = login("codex:own", Some(10_000));
+        let mut new = login("codex:new", None);
+        new.usage = None;
+        for login in [own.clone(), new] {
+            pool.0.upsert_account(login).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
+        config.worker = worker;
+        let runner = PtySessionRunner::new(config, pool);
+        let mut request = asks(&runner.config);
+        request.exclude_accounts.push(own.id.clone());
+        let before = &mut Default::default();
+        let lease = runner.acquire(request, Some((&own.id, before, false)));
+        let lease = lease.unwrap().map(|lease| lease.account_id.0);
+        let held = runner.transport.0.snapshot().unwrap().leases.len();
+        assert_eq!(held, usize::from(lease.is_some()));
+        lease
+    };
+    assert_eq!(goes(Some(0), false).as_deref(), Some("codex:new"));
+    assert_eq!(goes(Some(10_000), false), None, "it is full");
+    assert_eq!(goes(None, false), None, "it is billed per token");
+    assert_eq!(goes(Some(0), true), None, "a worker waits for the reading");
+}
+
+// [limit.other-client] The daemon reads the full logins of a client once more before a session
+// leaves it.
+#[test]
+fn a_login_that_got_room_again_comes_before_another_client() {
+    let back = Mutex::new(Some(login("codex:b", Some(0))));
+    let pool = Joins(LocalPoolStore::in_memory(), back);
+    let mut other = login("claude:c", Some(0));
+    other.provider = ProviderKind::Claude;
+    let full = ["codex:a", "codex:b"].map(|id| login(id, Some(10_000)));
+    for login in full.into_iter().chain([other]) {
+        pool.0.upsert_account(login).unwrap();
     }
-    // The person may use it.
-    let found = Some("codex:paid".to_owned());
-    assert_eq!(gets(paid, false, false), found);
+    let config = RunnerConfig::new(ProviderKind::Codex, "/work");
+    let runner = PtySessionRunner::new(config, pool);
+    let mut request = asks(&runner.config);
+    let own = AccountId("codex:a".into());
+    request.exclude_accounts.push(own.clone());
+    let before = &mut Default::default();
+    let lease = runner.acquire(request, Some((&own, before, false)));
+    assert_eq!(lease.unwrap().unwrap().account_id.0, "codex:b");
+}
+
+/// A pool in which another session comes to the second login between the list and the first
+/// lease. It can also refuse that login whatever the session saw.
+struct Crowd(LocalPoolStore, Mutex<u32>, bool);
+
+impl PoolTransport for Crowd {
+    fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String> {
+        unreachable!()
+    }
+    fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        _: bool,
+        saw: u32,
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        if !req.exclude_accounts.contains(&AccountId("codex:b".into())) {
+            *self.1.lock().unwrap() = 1;
+            if saw < 1 || self.2 {
+                return Ok(None);
+            }
+        }
+        self.0.acquire_lease(req)
+    }
+    fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+        unreachable!()
+    }
+    fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+        unreachable!()
+    }
+    fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+        let mut logins = self.0.list_accounts()?;
+        let at_work = *self.1.lock().unwrap();
+        let crowded = logins.iter_mut().find(|login| login.id.0 == "codex:b");
+        vapor_providers::at_limit::Notes {
+            at_work,
+            reset: None,
+        }
+        .put_on(crowded.unwrap());
+        Ok(logins)
+    }
+}
+
+// [limit.switch] Several sessions reach their limit at once, and see the same logins.
+#[test]
+fn a_session_looks_again_when_another_one_was_faster() {
+    let goes = |used: [u16; 2], refuses: bool| {
+        let pool = Crowd(LocalPoolStore::in_memory(), Default::default(), refuses);
+        let own = login("codex:a", Some(10_000));
+        let others = [("codex:b", used[0]), ("codex:c", used[1])];
+        let others = others.map(|(id, used)| login(id, Some(used)));
+        for login in others.into_iter().chain([own.clone()]) {
+            pool.0.upsert_account(login).unwrap();
+        }
+        let config = RunnerConfig::new(ProviderKind::Codex, "/work");
+        let runner = PtySessionRunner::new(config, pool);
+        let mut request = asks(&runner.config);
+        request.exclude_accounts.push(own.id.clone());
+        let before = &mut Default::default();
+        let lease = runner.acquire(request, Some((&own.id, before, false)));
+        lease.unwrap().unwrap().account_id.0
+    };
+    // There is room for both.
+    assert_eq!(goes([6_000, 5_000], false), "codex:b");
+    // The other session took what one can use there.
+    assert_eq!(goes([8_800, 9_000], false), "codex:c");
+    // The pool knows more about that login.
+    assert_eq!(goes([6_000, 5_000], true), "codex:c");
 }

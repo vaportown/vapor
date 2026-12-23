@@ -1789,7 +1789,7 @@ fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
     let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification).is_some();
     pty.draw(conversation);
     assert!(limited(&pty), "a client that opened nothing");
-    pty.opening_history = Some(0);
+    pty.opening_history = Some((0, 0));
     // A client draws the conversation again after its window changed.
     for _ in 0..2 {
         pty.draw(conversation);
@@ -1816,7 +1816,7 @@ fn an_old_refusal_in_a_codex_conversation_is_history() {
     };
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (true, false), "a client that opened nothing");
-    pty.opening_history = Some(0);
+    pty.opening_history = Some((0, 0));
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (false, true));
     pty.enters_written.set(1);
@@ -2451,6 +2451,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         wake_tx,
         cwd: cwd_str.clone(),
         started_at: started_after,
+        opened_at: None,
         probed_output: None,
         probe: None,
         probe_finished: None,
@@ -2567,6 +2568,7 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         wake_tx,
         cwd: "/Users/dev/src/vapor".into(),
         started_at: UNIX_EPOCH,
+        opened_at: None,
         probed_output: Some(output),
         probe: Some(ConversationProbe { output, result }),
         probe_finished: Some(output),
@@ -2841,6 +2843,142 @@ fn a_hidden_client_gets_every_key_although_it_writes_at_the_same_moment() {
     }
 }
 
+/// The service can be away for a moment while a hidden client asks. That is no choice of the
+/// person, so the question waits. Only when they turn answers off does the client count as lost.
+#[test]
+fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
+    use vapor_vt::samples;
+    for (question, accept) in [
+        (samples::CLAUDE_ACCOUNT_COPY_QUESTION, "Copy to"),
+        (samples::CLAUDE_FOLDER_QUESTION, "Yes, I trust"),
+        (samples::CLAUDE_ADDED_FOLDER_QUESTION, "Yes, add it"),
+    ] {
+        let question = question.replace('❯', " ");
+        let question = question.replace(&format!("  {accept}"), &format!("❯ {accept}"));
+        for (away_from, allowed) in [(1, true), (2, true), (2, false)] {
+            // Without an answer, the wait for this one ends only with the client's time.
+            if !allowed && question.contains("Yes, add it") {
+                continue;
+            }
+            let (mut pty, reader, written, _) = idle_handoff_client();
+            let gate = SessionApproval::new(true);
+            // The eight looks take as long as the machine needs. A question from before the
+            // service went away has no time left then, and gets it anew.
+            let (now, mut pace) = (Instant::now(), Pace::default().faster(20));
+            pace.deadline = Duration::from_secs(if away_from == 1 { 30 } else { 0 });
+            pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+            let project = vec![samples::FOLDER.to_owned()];
+            pty.adds = vec![AddedAnswerer::new(true, project.clone(), now, pace)];
+            let mut looks = 0;
+            let result = wait_for_replacement_admission(
+                &mut pty,
+                Duration::from_secs(30),
+                &gate,
+                FolderAnswerer::new(true, project, now, pace),
+                |_, _| {
+                    looks += 1;
+                    if looks == away_from {
+                        gate.disconnected();
+                    }
+                    match looks {
+                        1 => reader
+                            .send(PtyEvent::Output(question.clone().into()))
+                            .unwrap(),
+                        8 => {
+                            assert_eq!(written.text(), "");
+                            gate.set_enabled(allowed);
+                        }
+                        _ if !written.text().is_empty() => reader
+                            .send(PtyEvent::Output(samples::CLAUDE_IDLE.into()))
+                            .unwrap(),
+                        _ => {}
+                    }
+                    true
+                },
+            );
+            assert_eq!(matches!(result, AdmissionResult::Admitted), allowed);
+            assert_eq!(written.text(), if allowed { "\r" } else { "" });
+            assert!(looks >= 8);
+        }
+    }
+}
+
+/// After a passing error a session waits up to half an hour for its next try, and the service
+/// can restart in that time. Only the person's own change of the setting ends the wait.
+#[test]
+fn a_waiting_retry_and_a_question_outlive_a_service_that_was_away() {
+    use crate::autopilot::LeftToPerson::Disabled;
+    use vapor_providers::interrupted::{FailureKind, TurnFailure};
+    for by_person in [false, true] {
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        let now = Instant::now();
+        pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+        let question = AccountCopyQuestion {
+            stage: vapor_vt::AccountCopyStage::OtherAccount,
+            login: "user@example.com".into(),
+            selected: 2,
+            accept: 2,
+            choice_count: 3,
+        };
+        pty.answer_copy(now, Some(&question), None);
+        let mut answerer = FolderAnswerer::new(true, Vec::new(), now, pace);
+
+        let failed_at = 60_000;
+        let look = |retry: &mut Continuation, secs: u64, working: bool| {
+            let seen = Observed {
+                now: now + Duration::from_secs(secs),
+                now_ms: failed_at + secs * 1_000,
+                at_empty_prompt: !working,
+                working,
+                last_typed_ms: None,
+                clear_to_submit: !working,
+            };
+            let failure = TurnFailure {
+                id: "failure".into(),
+                kind: FailureKind::Transient,
+                at_ms: failed_at,
+                summary: "API error: overloaded".into(),
+                recent: 1,
+            };
+            retry.tick(seen, &TermModes::default(), &mut || Some(failure.clone()))
+        };
+        let mut retry = Continuation::new(true, 1);
+        for (secs, working) in [(0, true), (1, false), (4, false)] {
+            assert_eq!(look(&mut retry, secs, working), ContinueAction::Nothing);
+        }
+        assert!(!retry.is_quiet(), "the next try waits for its time");
+
+        let gate = SessionApproval::new(true);
+        let mut earlier = gate.current();
+        for back in [false, true] {
+            if back || by_person {
+                gate.set_enabled(back);
+            } else {
+                gate.disconnected();
+            }
+            let policy = gate.current();
+            let copier = &mut pty.copier;
+            end_if_person_changed(
+                policy,
+                earlier,
+                failed_at + 5_000,
+                &mut retry,
+                &mut answerer,
+                copier,
+            );
+            earlier = policy;
+        }
+        let (typed, left) = if by_person {
+            (ContinueAction::Nothing, Some(Disabled))
+        } else {
+            let sentence = CONTINUE_PROMPT.as_bytes().to_vec();
+            (ContinueAction::Type(sentence), None)
+        };
+        assert_eq!(look(&mut retry, 60, false), typed);
+        assert_eq!(pty.copier.left_to_person(), left);
+    }
+}
+
 /// In a pane that the person sees, a key that stayed back goes out only if they haven't typed.
 #[test]
 fn a_key_that_stayed_back_waits_for_the_output_and_never_follows_the_person() {
@@ -3012,6 +3150,95 @@ fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
         };
         assert_eq!(asked, expected);
         assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+    }
+}
+
+/// Claude Code at its question about a project that imports files from outside. It draws what
+/// each key does.
+struct AsksAboutImports {
+    screen: ScriptedReader,
+    on_yes: bool,
+    keys: BufWriter,
+}
+
+impl AsksAboutImports {
+    fn draw(&self) {
+        let (no, yes) = if self.on_yes {
+            (' ', '❯')
+        } else {
+            ('❯', ' ')
+        };
+        let rows = format!(
+            "\x1b[2J\x1b[H  Allow external CLAUDE.md file imports?\r\n\r\n  \
+             {no} No, disable external imports\r\n  {yes} Yes, allow external imports\r\n\r\n  \
+             enter to confirm · esc to disable"
+        );
+        let sent = self.screen.send(PtyEvent::Output(rows.into_bytes()));
+        sent.unwrap();
+    }
+}
+
+impl Write for AsksAboutImports {
+    fn write(&mut self, key: &[u8]) -> io::Result<usize> {
+        if key == b"\r" {
+            let editor = vapor_vt::samples::CLAUDE_IDLE.as_bytes().to_vec();
+            self.screen.send(PtyEvent::Output(editor)).unwrap();
+        } else {
+            self.on_yes = key == b"\x1b[B";
+            self.draw();
+        }
+        self.keys.write(key)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Claude Code asks once on each login, and nobody sees the next client.
+#[test]
+fn a_hidden_claude_gets_the_answer_about_imports_from_the_login_before() {
+    let dir = unique_temp_dir("asks-about-imports");
+    let project = dir.canonicalize().unwrap().display().to_string();
+    let (allowed, asked) = (
+        "hasClaudeMdExternalIncludesApproved",
+        "hasClaudeMdExternalIncludesWarningShown",
+    );
+    for (said, keys) in [
+        (Some(true), Some("\x1b[B\r")),
+        (Some(false), Some("\r")),
+        (None, None),
+    ] {
+        let said = said.map(|said| serde_json::json!({allowed: said, asked: true}));
+        let record = serde_json::json!({"projects": {project.as_str(): said}});
+        fs::write(dir.join(".claude.json"), record.to_string()).unwrap();
+        let (mut pty, screen, written, pace) = idle_handoff_client();
+        pty.cwd = project.clone();
+        pty.leaves = Some(claude_account(
+            "claude:before",
+            &dir,
+            AccountReadiness::Ready,
+        ));
+        let client = AsksAboutImports {
+            screen,
+            on_yes: false,
+            keys: written.clone(),
+        };
+        client.draw();
+        pty.writer = Arc::new(Mutex::new(Box::new(client)));
+        let admission = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(5),
+            &SessionApproval::new(true),
+            FolderAnswerer::new(true, Vec::new(), Instant::now(), pace.faster(20)),
+            |_, _| true,
+        );
+        assert_eq!(written.text(), keys.unwrap_or_default(), "{record}");
+        assert!(match admission {
+            AdmissionResult::Admitted => keys.is_some(),
+            AdmissionResult::Asks(StartQuestion::Imports) => keys.is_none(),
+            _ => false,
+        });
     }
 }
 

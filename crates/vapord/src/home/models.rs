@@ -17,7 +17,8 @@ use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
 use vapor_core::order::{self, Offered, Step};
 use vapor_core::ranking::{
-    RESERVE, RESERVE_ENDS_SECS, leaves_reserve, lifts_at, limit_is_a_guess, per_token, rank_key,
+    RESERVE, RESERVE_ENDS_SECS, for_new_work, kept_apart, leaves_reserve, lifts_at,
+    limit_is_a_guess, per_token, rank_key, unread,
 };
 use vapor_core::strength::{self, Fit};
 use vapor_core::usage_outlook::clock;
@@ -28,7 +29,7 @@ use vapor_proto::home::{
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::{Quality, Setting};
-use vapor_proto::{AccountId, AccountRecord};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord};
 use vapor_providers::at_limit::describe;
 use vapor_providers::mission_routing::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
@@ -94,7 +95,8 @@ pub(crate) fn for_worker(state: &DaemonState, allowed: &[Family]) -> Vec<ModelRo
         let mut families = Family::ALL.into_iter().filter(may);
         families.any(|family| shelf.lists.offer(&login.id, family).is_some())
     };
-    shelf.included_only = !shelf.logins.iter().filter(could).all(per_token);
+    let open = for_new_work(&shelf.logins).into_iter();
+    shelf.included_only = Some(!open.filter(could).all(per_token));
     shelf.rows()
 }
 
@@ -107,7 +109,8 @@ pub(super) struct Reset {
 
 /// The board combines logins, but a waiting session may be tied to just one.
 /// Keep the login with each offer and read its meters once for all waiting sessions.
-pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
+/// The second list names the separate logins.
+pub(super) fn resets(state: &DaemonState) -> (Vec<Reset>, Vec<AccountId>) {
     let shelf = Shelf::read(state);
     let mut offers = Vec::new();
     for login in &shelf.logins {
@@ -132,7 +135,9 @@ pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
             });
         }
     }
-    offers
+    let separate = shelf.logins.iter().filter(|login| login.is_separate());
+    let separate = separate.map(|login| login.id.clone()).collect();
+    (offers, separate)
 }
 
 /// Whether some login can start this model at once, or the one login that the person chose. If
@@ -156,7 +161,20 @@ pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) ->
     };
     let (why, say) = match room {
         Room::Ready => return Ok(()),
-        Room::UsedUp { .. } => (Refusal::UsedUp, format!("No login has room for {name}.")),
+        Room::UsedUp { .. } => {
+            let paid = shelf.logins.iter().find(|login| {
+                shelf.room_unnamed(login, family) != Room::Ready
+                    && shelf.starts_on(&login.id.0, family).is_ok()
+            });
+            let say = paid.map_or(format!("No login has room for {name}."), |login| {
+                let who = usage::items::name(login, &shelf.logins);
+                format!(
+                    "Only {who} has room for {name}, and it can be billed per token. Choose that \
+                     login to use it."
+                )
+            });
+            (Refusal::UsedUp, say)
+        }
         Room::NoLogin => (
             Refusal::SignedOut,
             format!("No signed-in login offers {name}."),
@@ -168,14 +186,14 @@ pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) ->
 /// What this machine's logins offer.
 struct Shelf {
     lists: Lists,
-    /// In the order in which sessions take them.
+    /// In the order in which sessions take them, the separate ones too.
     logins: Vec<AccountRecord>,
     choices: Choices,
     opencode: Vec<Offer>,
     /// The logins that hold the managers' reserve, while a mission is active.
     reserve: Option<Vec<AccountId>>,
-    /// Only the person may use a login that is billed per token.
-    included_only: bool,
+    /// For a worker: whether only the person may use a login that is billed per token.
+    included_only: Option<bool>,
     now: Secs,
 }
 
@@ -190,7 +208,7 @@ impl Shelf {
             lists,
             choices: current(state).choices,
             reserve: usage::reserve(state, logins.iter(), now),
-            included_only: false,
+            included_only: None,
             logins,
             now,
         }
@@ -222,7 +240,7 @@ impl Shelf {
     /// Whether this login can start the family. What a mission's manager needs to go on is
     /// no room for anything else, as in a lease.
     fn room(&self, login: &AccountRecord, family: Family) -> Room {
-        if self.included_only && per_token(login) {
+        if self.included_only == Some(true) && per_token(login) {
             return Room::UsedUp { until: None };
         }
         let room = model_cache::room(login, family, self.now);
@@ -233,6 +251,21 @@ impl Shelf {
             };
         }
         room
+    }
+
+    /// The same for a start that names no login. One that is billed per token is left to the
+    /// person while its client has another one that is signed in.
+    fn room_unnamed(&self, login: &AccountRecord, family: Family) -> Room {
+        let included = |other: &AccountRecord| {
+            other.provider == login.provider
+                && !per_token(other)
+                && other.readiness != AccountReadiness::SignedOut
+        };
+        let paid = self.included_only.is_none() && per_token(login) && !unread(login);
+        if paid && for_new_work(&self.logins).into_iter().any(included) {
+            return Room::UsedUp { until: None };
+        }
+        self.room(login, family)
     }
 
     fn lacks_room(&self, wish: &Started) -> bool {
@@ -263,13 +296,17 @@ impl Shelf {
                 && !per_token(login);
             fits.then_some(found.runs)
         };
-        let able = self.logins.iter();
-        let able: Vec<_> = able.filter_map(|l| Some((l, runs(l)?))).collect();
-        let logins = able.iter();
-        let logins = logins.map(|(login, runs)| describe(login, Some(runs.family), self.now));
-        let logins: Vec<_> = logins.collect();
         let mut kinds = self.logins.iter().map(|login| login.provider);
         let home = kinds.find(|kind| model_cache::client(*kind) == wish.family.client())?;
+        let is_apart = kept_apart(&self.logins, None, home, state.host_id(), &[]);
+        let able = self.logins.iter().filter(|login| !is_apart(login));
+        let able: Vec<_> = able.filter_map(|l| Some((l, runs(l)?))).collect();
+        let logins = able.iter();
+        let logins = logins.map(|(login, runs)| {
+            let model = runs.family.name().to_ascii_lowercase();
+            describe(login, Some(&model), self.now)
+        });
+        let logins: Vec<_> = logins.collect();
         let session = order::Session {
             login: AccountId(String::new()),
             client: home,
@@ -350,14 +387,28 @@ impl Shelf {
     /// level that one of them offers for it.
     fn model(&self, family: Family) -> Option<Model> {
         let mine = |login: &&AccountRecord| model_cache::client(login.provider) == family.client();
-        let logins = self.logins.iter().filter(mine);
+        let open = for_new_work(&self.logins);
+        let logins = open.iter().copied().filter(mine);
         let offer = |login: &AccountRecord| {
             let offer = self.lists.offer(&login.id, family)?;
-            Some((self.room(login, family), offer))
+            Some((self.room_unnamed(login, family), offer))
         };
         let mut offers: Vec<_> = logins.clone().filter_map(offer).collect();
         if let Some(offer) = self.opencode.iter().find(|o| o.family == family) {
             offers.push((Room::Ready, offer.clone()));
+        }
+        // Where only separate logins have the model, a start has to name one of them.
+        let mut by_name = Vec::new();
+        if offers.is_empty() {
+            for login in self.logins.iter().filter(mine) {
+                let Some((room, offer)) = offer(login) else {
+                    continue;
+                };
+                if room != Room::NoLogin {
+                    by_name.push(login.id.0.clone());
+                }
+                offers.push((Room::NoLogin, offer));
+            }
         }
         offers.sort_by_key(|(room, offer)| (back(*room), Reverse(version(offer))));
 
@@ -379,7 +430,7 @@ impl Shelf {
         // Until a login has answered, the name is a guess.
         let known = family.client() == Client::OpenCode || self.lists.newest(family).is_some();
         let mut efforts: Vec<_> = Effort::ALL.into_iter().filter(offered).collect();
-        let ready = logins.filter(|login| self.room(login, family) == Room::Ready);
+        let ready = logins.filter(|login| self.room_unnamed(login, family) == Room::Ready);
         let ranked = |effort| {
             self.lists
                 .takes(ready.clone(), &Started::new(family, effort), self.now)
@@ -389,7 +440,7 @@ impl Shelf {
                 .collect::<Vec<_>>()
         };
         let usual = choice::fit(&efforts, choice::usual(&self.choices, family));
-        let order = ranked(usual);
+        let mut order = ranked(usual);
         let mut by_effort = Vec::new();
         if order.len() > 1 {
             // The switches of Codex stand among its levels, and a login may lack them too.
@@ -402,6 +453,7 @@ impl Shelf {
                 }
             }
         }
+        order.extend(by_name);
         // Claude Code has it as a setting beside the level, for every model with this one.
         if family.client() == Client::Claude && efforts.contains(&Effort::Xhigh) {
             efforts.push(Effort::Ultra);
@@ -1058,7 +1110,7 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
         logins: vec![],
         choices: Home::empty().choices,
         reserve: None,
-        included_only: false,
+        included_only: None,
         now: 1,
     };
     let row = shelf.row(Client::OpenCode).unwrap();

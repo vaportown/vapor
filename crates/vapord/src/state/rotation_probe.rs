@@ -1,7 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Give a recovered local login a chance before a session changes providers.
+//! Give a recovered local login a chance before a session changes providers, and read a login
+//! that nobody has read yet before a session goes there.
 
 use super::*;
 use vapor_core::lease::provider_readiness;
@@ -15,46 +16,58 @@ const SEAT_CHECK_GRACE: Duration = Duration::from_secs(1);
 
 pub(super) type Candidates = BTreeMap<AccountId, u64>;
 
+/// Whether a first reading would be about this login. One without a folder of its own shares the
+/// client's, and that can be anybody's.
+fn unread(row: &AccountRecord) -> bool {
+    vapor_core::ranking::unread(row) && row.config_dir.is_some()
+}
+
 impl DaemonState {
     async fn rotation_candidates(&self, req: &AcquireLeaseRequest) -> Candidates {
         let now = Self::now_secs();
-        let mut preview = {
+        let (moves, mut preview) = {
             let ledger = self.inner.ledger.read().await;
-            if !ledger.leases().any(|lease| {
+            let moves = ledger.leases().any(|lease| {
                 lease.session_id == req.session_id
                     && lease.host_id == req.host_id
                     && lease.provider == req.provider
                     && lease.expires_at_secs > now
                     && req.exclude_accounts.contains(&lease.account_id)
                     && self.local_leases().includes(lease)
-            }) {
-                return Candidates::new();
-            }
-            ledger.clone()
+            });
+            (moves, ledger.clone())
         };
         // Ask a copy. The live pool must not lease the fallback.
         let slot = vapor_providers::antigravity::slot_admission(&preview, req, true, || {
             Some(self.host_id().clone())
         });
         let reserve = crate::home::usage::reserve(self, preview.accounts(), now);
-        if preview
-            .acquire_with_selection(
-                req,
-                now,
-                &self.inner.policy,
-                vapor_core::lease::LeaseSelection {
-                    slot: &slot,
-                    reserve: reserve.as_deref(),
-                },
-            )
-            .is_none_or(|next| next.provider == req.provider)
-        {
+        let next = preview.acquire_with_selection(
+            req,
+            now,
+            &self.inner.policy,
+            vapor_core::lease::LeaseSelection {
+                slot: &slot,
+                reserve: reserve.as_deref(),
+            },
+        );
+        let Some(next) = next else {
+            return Candidates::new();
+        };
+        // A start asks only about a login that nobody has read yet.
+        let leaves = moves && next.provider != req.provider;
+        if !leaves && !preview.get_account(&next.account_id).is_some_and(unread) {
             return Candidates::new();
         }
         preview
             .accounts()
             .filter(|row| {
-                if row.provider != req.provider
+                let asked = if leaves {
+                    row.provider == req.provider || unread(row)
+                } else {
+                    row.provider == next.provider && unread(row)
+                };
+                if !asked
                     || operator_hold(&row.readiness)
                     || is_retired_managed_codex(row)
                     || !crate::trail::local_enrollment(row, self.host_id())
@@ -66,7 +79,9 @@ impl DaemonState {
                     row.provider == ProviderKind::Codex && rechecking_seat(&underlying);
                 if !rechecking
                     && (*underlying != AccountReadiness::Ready
-                        || (lifts_at(&row.readiness).is_none() && !account_limit(row, now)))
+                        || (!unread(row)
+                            && lifts_at(&row.readiness).is_none()
+                            && !account_limit(row, now)))
                 {
                     return false;
                 }
@@ -80,7 +95,7 @@ impl DaemonState {
             .collect()
     }
 
-    pub(super) async fn probe_before_cross_provider(&self, req: &AcquireLeaseRequest) {
+    pub(super) async fn probe_before_lease(&self, req: &AcquireLeaseRequest) {
         let refresh = async {
             let mut ids = self.rotation_candidates(req).await;
             if ids.is_empty() {
@@ -397,7 +412,7 @@ mod tests {
     async fn a_recovered_login_can_finish_its_seat_check_before_the_switch() {
         let (state, req, id) = fixture().await;
         let probe = state.inner.probe_lock.lock().await;
-        let mut wait = std::pin::pin!(state.probe_before_cross_provider(&req));
+        let mut wait = std::pin::pin!(state.probe_before_lease(&req));
         assert!(futures_util::poll!(&mut wait).is_pending());
         tokio::time::advance(Duration::from_millis(300)).await;
         restored_meter(&state, &req, &id).await;
@@ -426,7 +441,7 @@ mod tests {
         for held in [false, true] {
             let (state, req, id) = fixture().await;
             let _busy = state.inner.probe_lock.lock().await;
-            let mut wait = std::pin::pin!(state.probe_before_cross_provider(&req));
+            let mut wait = std::pin::pin!(state.probe_before_lease(&req));
             assert!(futures_util::poll!(&mut wait).is_pending());
             restored_meter(&state, &req, &id).await;
             if held {
@@ -539,6 +554,48 @@ mod tests {
                 .set_account_readiness(&id, readiness)
                 .unwrap();
             assert!(state.rotation_candidates(&req).await.is_empty());
+        }
+    }
+
+    // [limit.switch] Nobody knows yet what a login has left that has just been added.
+    #[tokio::test]
+    async fn a_login_that_nobody_has_read_is_read_before_a_session_goes_there() {
+        let (state, req, peer) = fixture().await;
+        let mut new = state.account(&peer).await.unwrap();
+        new.readiness = AccountReadiness::Ready;
+        new.config_dir = Some("/fixture/new".into());
+        let mut from_claude = req.clone();
+        from_claude.provider = ProviderKind::Claude;
+        from_claude.exclude_accounts = vec![AccountId("claude:other".into())];
+        from_claude.session_id = SessionId("other".into());
+        let now = DaemonState::now_secs();
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.upsert_account(new.clone());
+            ledger.confirm_account_quota_reset(&peer);
+            let mut first = from_claude.clone();
+            first.exclude_accounts.clear();
+            first.allow_cross_provider = false;
+            let lease = ledger.acquire(&first, now, &state.inner.policy).unwrap();
+            state.local_leases().acquired(&ledger, &lease, true);
+        }
+        let own = AccountId("codex:source".into());
+        let mut stays = req.clone();
+        stays.allow_cross_provider = false;
+        from_claude.exclude_accounts.push(own);
+        let mut starts = stays.clone();
+        starts.session_id = SessionId("new".into());
+        for request in [&stays, &from_claude, &starts] {
+            let asked = state.rotation_candidates(request).await;
+            assert!(asked.into_keys().eq([peer.clone()]));
+        }
+        new.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: now,
+            ..Default::default()
+        });
+        state.ledger().write().await.upsert_account(new);
+        for request in [&stays, &from_claude, &starts] {
+            assert!(state.rotation_candidates(request).await.is_empty());
         }
     }
 

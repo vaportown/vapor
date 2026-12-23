@@ -80,7 +80,7 @@ def choice(args):
     return model, effort
 
 
-PORTS = itertools.count(20_000 + os.getpid() * 4 % 12_000)
+PORTS = itertools.count(int(os.environ.get("VAPOR_TRIAL_PORT") or 20_000 + os.getpid() * 4 % 12_000))
 
 
 def free_port():
@@ -347,12 +347,12 @@ class Home:
             raise Miss(f"Vapor refuses {what}: {answer['say']}")
         return answer
 
-    def start_session(self, prompt, model, effort="high", folder="work"):
-        """Starts a session without the prompt line, and returns its ID."""
+    def start_session(self, prompt, model, effort="high", folder="work", **more):
+        """Starts a session without the prompt line, and returns its ID. `ultra=True` turns Ultra on."""
         self.say("starts a session:", prompt)
         (self.root / folder).mkdir(parents=True, exist_ok=True)
         answer = self.act(do="start", key=uuid.uuid4().hex, prompt=prompt,
-                          choice={"target": {"model": model}, "folder": str(self.root / folder), "effort": effort})
+                          choice={"target": {"model": model}, "folder": str(self.root / folder), "effort": effort, **more})
         if answer.get("result") != "started":
             raise Miss(f"the start of “{prompt}” says {answer}")
         return answer["id"]

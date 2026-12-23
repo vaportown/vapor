@@ -1,0 +1,5 @@
+{
+  "claude": {"version": "2.1.357"},
+  "codex": {"version": "0.180.0"},
+  "agy": {"version": "1.6.3", "build": "6436761342181376"}
+}

@@ -16,6 +16,7 @@ use crate::state::DaemonState;
 use crate::tasks::EARLIER;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 use vapor_core::missions::{FUEL, Week, whole};
 use vapor_proto::home::{Client, Gap, MissionFuel, Secs};
@@ -37,6 +38,8 @@ const QUIET: Duration = Duration::from_secs(60);
 /// A session that nothing happened in for so long has no new file.
 const SEARCH: Secs = 600;
 const DAY: Secs = 86_400;
+/// So many looks in a row that came to nothing are no moment's trouble.
+const TRIES: u32 = 4;
 /// So many days later, no copy of an answer counts, so nobody has to remember the answer.
 const REMEMBERED: i64 = 60;
 
@@ -53,18 +56,47 @@ pub(crate) struct Shown {
 #[derive(Debug, Default)]
 pub(crate) struct Board {
     shown: Mutex<HashMap<String, Shown>>,
+    /// The looks in a row that came to nothing.
+    failed: AtomicU32,
     pub(crate) wake: tokio::sync::Notify,
 }
 
 impl Board {
     pub(crate) fn of(&self, mission: &str) -> Shown {
         let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        shown.get(mission).cloned().unwrap_or_default()
+        let mut its = shown.get(mission).cloned().unwrap_or_default();
+        if self.fails() {
+            // The mission may have used more since, and may be at its limit by now.
+            its.week = None;
+            its.fuel = its.fuel.map(incomplete);
+        }
+        its
+    }
+
+    /// Whether Vapor has tried for minutes and couldn't count.
+    pub(crate) fn fails(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) >= TRIES
+    }
+
+    /// Notes whether a look came to its end. Says whether the screen has something new to show.
+    fn ended(&self, whole: bool) -> bool {
+        let before = self.fails();
+        let failed = self.failed.load(Ordering::Relaxed).saturating_add(1);
+        self.failed
+            .store(if whole { 0 } else { failed }, Ordering::Relaxed);
+        self.fails() != before
+    }
+
+    /// As if one look after another had come to nothing.
+    #[cfg(test)]
+    pub(crate) fn fail(&self) {
+        self.failed.store(TRIES, Ordering::Relaxed);
     }
 
     /// As if a look had found this.
     #[cfg(test)]
     pub(crate) fn set(&self, mission: &str, week: Week) {
+        self.failed.store(0, Ordering::Relaxed);
         let shown = Shown {
             week: Some(week),
             ..Shown::default()
@@ -99,6 +131,9 @@ pub(crate) async fn keep(state: DaemonState) {
             Err(why) => (Books::default(), Err(why.to_string())),
         };
         books = back;
+        if state.used().ended(books.whole) {
+            super::touch(&state);
+        }
         let (more, why) = match looked {
             Ok(more) => (more, String::new()),
             Err(why) => (false, why),
@@ -107,9 +142,15 @@ pub(crate) async fn keep(state: DaemonState) {
             eprintln!("vapord: can't count what the missions used: {why}");
         }
         said = why;
-        tokio::select! {
-            () = tokio::time::sleep(if more { SOON } else { LOOK }) => {}
-            () = state.used().wake.notified() => {}
+        let next = tokio::time::sleep(if more { SOON } else { LOOK });
+        if books.whole {
+            tokio::select! {
+                () = next => {}
+                () = state.used().wake.notified() => {}
+            }
+        } else {
+            // A moment's trouble fails one look, however often somebody asks for another.
+            next.await;
         }
     }
 }
@@ -207,6 +248,8 @@ struct Books {
     today: Option<i64>,
     /// Everything was read once since the daemon started.
     counted: bool,
+    /// The last look came to its end.
+    whole: bool,
 }
 
 impl Books {
@@ -237,6 +280,7 @@ impl Books {
 
     /// Says whether there is more to read.
     fn look(&mut self, db: &VaporStore, at: &At<'_>, ask: &mut Ask<'_>) -> Result<bool, String> {
+        self.whole = false;
         let (mut missions, began) = db.counted_missions(at.now)?;
         letters::keep(db, &mut missions)?;
         let today = day(at.now, (at.offset)(at.now));
@@ -245,11 +289,13 @@ impl Books {
             db.forget_used(today - REMEMBERED - 1)?;
         }
         let mut why = None;
+        // What can't be read of one mission doesn't stop the others.
+        let mut partly = HashSet::new();
         let open = |m: &&Counted| !m.settled;
         for mission in missions.iter().filter(open) {
-            // What can't be read of one mission doesn't stop the others.
             if let Err(e) = self.sessions(db, mission, began, at) {
                 why = Some(e);
+                partly.insert(&mission.id);
             }
         }
         self.rollouts(&missions, at.now);
@@ -261,7 +307,10 @@ impl Books {
                     self.files.remove(&mission.id);
                 }
                 Ok(_) => {}
-                Err(e) => why = Some(e),
+                Err(e) => {
+                    why = Some(e);
+                    partly.insert(&mission.id);
+                }
             }
         }
         self.counted |= left > 0 || why.is_some();
@@ -275,11 +324,16 @@ impl Books {
             }
             let days = db.used_days(&mission.id)?;
             let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
-            let (fuel, week) = fuel(&days, at, &mut price);
+            let (mut fuel, mut week) = fuel(&days, at, &mut price);
+            if partly.contains(&mission.id) {
+                week.at_least = true;
+                fuel = fuel.map(incomplete);
+            }
             let week = self.counted.then_some(week);
             self.shown
                 .insert(mission.id.clone(), Shown { code, fuel, week });
         }
+        self.whole = true;
         // Without prices there may be nothing to show, and then the next look tries again.
         self.today = answers.then_some(today);
         match why {
@@ -606,6 +660,14 @@ async fn receipt(
         Some(price) => Ok(Some(price)),
         None if said["reason"] == "unpriced_call" => Ok(None),
         None => Err(()),
+    }
+}
+
+/// Something of the last seven days may be missing.
+fn incomplete(fuel: MissionFuel) -> MissionFuel {
+    MissionFuel {
+        gap: Some(Gap::Week),
+        ..fuel
     }
 }
 

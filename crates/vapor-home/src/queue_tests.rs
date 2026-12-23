@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::keys::{Input, Parser};
-use crate::layout::{Frame, What};
+use crate::layout::{Frame, Spot, What};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::sample;
@@ -1184,7 +1184,7 @@ fn what_another_screen_puts_off_comes_last_here_too() {
     assert_eq!(ids(&queue, &other), ["name", "keys", "store"]);
 }
 
-// [approvals.person]
+// [approvals.person] [queue.person-answers]
 #[test]
 fn a_risky_request_has_no_answer_one_key_away() {
     let risky = Need {
@@ -2566,6 +2566,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
 // ---- Voice ----
 
 const LISTENS: &str = r#"{"is":"listening"}"#;
+const LEVEL: &str = r#"{"is":"level","level":5}"#;
 const DRAFT: &str = r#"{"is":"draft","text":"settings"}"#;
 const WORDS: &str = r#"{"is":"words","text":"Settings and themes."}"#;
 const OVER: &str = r#"{"is":"over"}"#;
@@ -2922,6 +2923,29 @@ fn nobody_speaks_into_a_queue_without_the_highlight() {
     assert_eq!(answer_to(&queue, &home.needs[0]), "Settings and themes.");
 }
 
+/// A pane of 24 columns leaves 22 cells for the last row.
+#[test]
+fn the_last_row_of_a_spoken_answer_is_never_cut() {
+    let home = home([name()]);
+    let (mut queue, _voice) = speaking(&home);
+    for pause in [false, true] {
+        if pause {
+            press(&mut queue, &home, &[Code::Char(' ')]);
+        }
+        for width in 22..=80 {
+            let foot = queue.foot(&home, &cx(width));
+            let row = fit::line(foot.left, foot.right, width);
+            let cells: usize = row.left.iter().chain(&row.right).map(Piece::width).sum();
+            let text = row.text();
+            assert!(cells + 2 <= width.into(), "{width}: {text}");
+            let all = ["● Voice", "Esc", "↵"]
+                .iter()
+                .all(|word| text.contains(word));
+            assert!(all, "{width}: {text}");
+        }
+    }
+}
+
 /// In a low pane the heading is out of view, and the last row says that somebody listens.
 #[test]
 fn a_low_pane_shows_that_the_voice_is_on() {
@@ -3033,7 +3057,7 @@ fn act() -> impl Strategy<Value = Act> {
     let items = proptest::collection::vec((0_usize..5, 0_usize..4), 0..5);
     prop_oneof![
         8 => key.prop_map(Act::Key),
-        4 => proptest::sample::select(vec![LISTENS, DRAFT, WORDS, OVER]).prop_map(Act::Hear),
+        4 => proptest::sample::select(vec![LISTENS, LEVEL, DRAFT, WORDS, OVER]).prop_map(Act::Hear),
         4 => (0_usize..40).prop_map(Act::Tap),
         1 => (turns, 0_u16..230).prop_map(|(by, col)| Act::Wheel(by, col)),
         2 => items.prop_map(Act::Feed),
@@ -3041,6 +3065,27 @@ fn act() -> impl Strategy<Value = Act> {
         1 => (24_u16..230, 9_u16..70).prop_map(|(cols, rows)| Act::Resize(cols, rows)),
         6 => (0_u64..900).prop_map(Act::Wait),
     ]
+}
+
+/// Someone speaks, and goes on before the last words are there. Keys that come one by one hardly
+/// ever get this far.
+fn speaks() -> impl Strategy<Value = Vec<Act>> {
+    let next = proptest::sample::select(vec![
+        Code::Up,
+        Code::Down,
+        Code::Left,
+        Code::Right,
+        Code::Enter,
+        Code::Esc,
+    ]);
+    let next = proptest::collection::vec(next, 1..5);
+    (0_usize..40, next).prop_map(|(place, next)| {
+        let key = |code| Act::Key(Key::plain(code));
+        let first = [Act::Wait(400), Act::Tap(place), key(Code::F2)];
+        let voice = [LISTENS, DRAFT].map(Act::Hear);
+        let next = next.into_iter().map(key);
+        first.into_iter().chain(voice).chain(next).collect()
+    })
 }
 
 /// An item whose words and answers occur nowhere else.
@@ -3053,7 +3098,9 @@ fn unique(id: usize, version: usize) -> Need {
     let labels: Vec<_> = (0..3)
         .map(|n| (n.to_string(), format!("{name}a{n}")))
         .collect();
-    let labels: Vec<_> = labels.iter().map(|(id, label)| (&**id, &**label)).collect();
+    let labels = labels.iter().map(|(id, label)| (&**id, &**label));
+    let field = (id % 2 == 1).then_some((OTHER, "Other…"));
+    let labels: Vec<_> = labels.chain(field).collect();
     let answers = answers(&labels);
     let reply = match (id + version) % 5 {
         0 | 1 => Reply::One { answers },
@@ -3080,15 +3127,58 @@ fn words(need: &Need) -> impl Iterator<Item = &str> {
     need.text.split_whitespace().skip(1).chain(detail)
 }
 
-/// The words in the queue on screen.
-fn on_screen(frame: &Frame) -> HashSet<String> {
+fn spots(frame: &Frame) -> impl Iterator<Item = &Spot> {
     let rows = frame.rows.iter().filter(|row| row.which == Which::Queue);
-    let spots = rows.flat_map(|row| &row.spots);
-    let words = spots.filter_map(|spot| match &spot.what {
-        What::Words(text, _) => Some(text.as_str().split_whitespace()),
-        What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
-    });
-    words.flatten().map(str::to_owned).collect()
+    rows.flat_map(|row| &row.spots)
+}
+
+/// The words in the queue on screen, and the names of what takes a tap.
+fn on_screen(frame: &Frame) -> HashSet<String> {
+    let mut all = HashSet::new();
+    for spot in spots(frame) {
+        all.extend(says(&spot.what).split_whitespace().map(str::to_owned));
+        all.extend(spot.tap.iter().map(|tap| tap.0.clone()));
+    }
+    all.extend(voice_keys(frame));
+    all
+}
+
+/// The keys of a voice in the last row, as one word.
+fn voice_keys(frame: &Frame) -> Option<String> {
+    let mut rows = frame.rows.iter();
+    let row = rows.find(|row| row.which == Which::Queue && row.key == "foot")?;
+    let voice = |spot: &Spot| {
+        says(&spot.what)
+            .split_whitespace()
+            .any(|word| word == "Voice")
+    };
+    row.spots.iter().any(voice).then(|| {
+        let taps = row.spots.iter().filter(|spot| spot.tap.is_some());
+        taps.map(|spot| says(&spot.what)).collect()
+    })
+}
+
+/// What the last row says that Enter does. A narrow one says only that it does something.
+fn enter(frame: &Frame) -> Option<String> {
+    let mut says = spots(frame).map(|spot| says(&spot.what));
+    says.find_map(|says| {
+        let mut words = says.split_whitespace().skip_while(|word| *word != "↵");
+        words.nth(1).map(str::to_owned)
+    })
+}
+
+/// The highlighted answer.
+fn lit(frame: &Frame) -> Option<String> {
+    let mut answers = spots(frame).filter(|spot| spot.tap.is_some());
+    let lit = answers.find(|spot| matches!(spot.what, What::Words(_, Tone::On)));
+    lit.map(|spot| says(&spot.what))
+}
+
+fn says(what: &What) -> String {
+    match what {
+        What::Words(text, _) => text.as_str().trim().to_owned(),
+        What::Bar { .. } | What::Curve(_) | What::Mark(_) => String::new(),
+    }
 }
 
 /// What the screen asks for next. As in the loop of the program, what is on screen can call for
@@ -3113,8 +3203,9 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     let mut ms = 1_000;
     let mut queue: Vec<Need> = Vec::new();
     let mut answered = Vec::new();
-    // When Enter was pressed for spoken words, and what was there then. They go out later.
-    let mut spoken: Option<(u64, HashMap<String, u64>)> = None;
+    // When the person sent spoken words, and what was there then. They go out later.
+    let mut spoken: Vec<(u64, HashMap<String, u64>)> = Vec::new();
+    let (mut on, mut does) = (None, None::<String>);
     // Every word that was on screen for a moment, and since when those have been there that are
     // there right now.
     let (mut read, mut there) = (HashSet::new(), HashMap::<String, u64>::new());
@@ -3123,6 +3214,17 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
         let pressed = |code| matches!(act, Act::Key(key) if *key == Key::plain(code));
         let open = |state| matches!(state, State::Starting | State::Listening | State::Paused);
         let was = open(voice.now().state);
+        // Another key has ended the recording, and the last words are on their way.
+        let comes = voice.now().state == State::Finishing;
+        // What the person means: what is highlighted, or what they tap on. A tap on a key's name
+        // is as good as the key.
+        let enter = pressed(Code::Enter) && does.take().is_none_or(|does| does == "send");
+        let mut means = on.take().filter(|_| enter);
+        let field = |on: &String| ["Write an answer", "Other…", "Send"].contains(&on.as_str());
+        let mut sends = enter && means.as_ref().is_none_or(field);
+        // Elsewhere, Esc has nothing to do with the words that are on their way.
+        let voiced = voice_keys(screen.frame());
+        let mut cancels = pressed(Code::Esc) && voiced.is_some();
         match act {
             Act::Key(key) => screen.input(Input::Key(*key), ms),
             Act::Hear(line) => {
@@ -3136,12 +3238,21 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                 let rows = rows.filter(|row| row.which == Which::Queue);
                 let spots = rows.flat_map(|row| {
                     let spots = row.spots.iter().filter(|spot| spot.tap.is_some());
-                    spots.map(|spot| (spot.x + spot.width / 2, row.y))
+                    spots.map(|spot| (spot.x + spot.width / 2, row.y, says(&spot.what)))
                 });
                 let spots: Vec<_> = spots.collect();
-                if let Some(&(col, row)) = spots.get(n % spots.len().max(1)) {
+                if let Some((col, row, says)) = spots.get(n % spots.len().max(1)) {
+                    let (col, row) = (*col, *row);
                     let input = match act {
-                        Act::Tap(_) => Input::Tap { col, row },
+                        Act::Tap(_) => {
+                            sends = ["↵ send", "↵", "Send"].contains(&says.as_str());
+                            // Nobody taps on keys that have only just come.
+                            let since = voiced.as_ref().and_then(|keys| there.get(keys));
+                            let stood = since.is_some_and(|since| ms >= since + 400);
+                            cancels = says.starts_with("Esc") && stood;
+                            means = Some(says.clone());
+                            Input::Tap { col, row }
+                        }
                         _ => Input::Point { col, row },
                     };
                     screen.input(input, ms);
@@ -3163,38 +3274,55 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             }
         }
         let is = open(voice.now().state);
-        if pressed(Code::Enter) && was && !is {
-            spoken = Some((ms, there.clone()));
-        } else if pressed(Code::Esc) || is && !was {
-            // The next words need an Enter of their own.
-            spoken = None;
+        if cancels && (was || comes) || is && !was {
+            // The next words have to be sent, too.
+            spoken.clear();
+        }
+        let earlier = spoken.len();
+        if sends && (was || comes) && !is {
+            spoken.push((ms, there.clone()));
         }
         let mut asked_for = VecDeque::new();
         while let Some(effect) = next(&mut screen, &mut asked_for) {
             let Effect::Ask(number, HomeRequest::Answer { need, seen, given }) = effect else {
                 continue;
             };
-            let by_hand = pressed(Code::Enter) || matches!(act, Act::Tap(_));
-            let here = by_hand.then(|| (ms, there.clone()));
-            let before = spoken.clone().filter(|_| matches!(given, Given::Text(_)));
-            if here.is_none() && before.is_none() {
-                return Err(format!("{act:?} answered"));
-            }
             let id: usize = need[1..].parse().unwrap();
+            let own = matches!(given, Given::Text(_));
+            let meant = |words: &str| match &means {
+                Some(on) => on == words,
+                // In a low pane, only the last row can say what is highlighted.
+                None => enter,
+            };
+            let by_hand = match &given {
+                Given::One(answer) => meant(&format!("{id}v{seen}a{answer}")),
+                Given::Several(_) => meant("Send"),
+                Given::Text(_) => sends,
+            };
+            if !by_hand && !(own && !spoken.is_empty()) {
+                return Err(format!(
+                    "{act:?} answered {given:?}, and it meant {means:?}"
+                ));
+            }
+            let here = by_hand.then(|| (ms, there.clone()));
             let asked = unique(id, seen.parse().unwrap());
             if let Some(word) = words(&asked).find(|word| !read.contains(*word)) {
                 return Err(format!("nobody can have read {word}"));
             }
+            // In a low pane, its answers can stand there without the request.
             let end = words(&asked).last().unwrap();
+            let its = format!(" {need} {seen}");
             let stood = |(ms, there): &(u64, HashMap<String, u64>)| {
-                there.get(end).is_some_and(|since| *ms >= since + 400)
+                let mut open = there
+                    .iter()
+                    .filter(|(on, _)| *on == end || on.ends_with(&its));
+                open.any(|(_, since)| *ms >= since + 400)
             };
-            if !here.iter().chain(&before).any(stood) {
-                return Err(format!("the end of {need} had only just come"));
+            if !here.iter().chain(&spoken).any(stood) {
+                return Err(format!("{need} had only just come"));
             }
-            if !by_hand {
-                spoken = None;
-            }
+            // One Enter is good for one answer.
+            spoken.truncate(if by_hand { earlier } else { 0 });
             answered.push(need.clone());
             let labels = match given {
                 Given::One(answer) => vec![answer],
@@ -3224,6 +3352,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             }
         }
         let now = on_screen(screen.frame());
+        (on, does) = (lit(screen.frame()), self::enter(screen.frame()));
         let mut spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
         let sign = |what: &What| match what {
             What::Words(text, _) => text.as_str().split_whitespace().any(|w| w == "Voice"),
@@ -3247,7 +3376,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
 }
 
 /// Whatever arrives and whatever the person presses, an answer goes out only by Enter or a tap,
-/// for words that were all on screen and stood still, and it says what was on screen.
+/// for words that were all on screen and stood still, and it is the one that the person meant.
 // [queue.person-answers] [queue.show-all]
 #[test]
 fn only_what_was_on_screen_is_answered() {
@@ -3293,6 +3422,106 @@ fn an_answer_counts_from_the_enter_that_was_pressed_for_it() {
     assert_eq!(until(300, &[Act::Wait(900)]), Ok(Vec::new()));
 }
 
+/// With the mouse, too, only "send" sends what somebody said.
+// [queue.person-answers] [queue.answer-once]
+#[test]
+fn a_tap_on_send_sends_spoken_words_and_no_other_tap_does() {
+    let key = |code| Act::Key(Key::plain(code));
+    let tapped = |place| {
+        let acts = [
+            Act::Feed(vec![(1, 0), (0, 3)]),
+            Act::Wait(16),
+            Act::Wait(384),
+            Act::Tap(0),
+            key(Code::Down),
+            key(Code::F2),
+            Act::Wait(400),
+            Act::Hear(DRAFT),
+            Act::Tap(place),
+            key(Code::Down),
+        ];
+        follow((160, 50), &acts)
+    };
+    // A walk came upon it. Of these eight places, 36 is the fifth.
+    assert_eq!(tapped(36), Ok(vec!["n0".to_owned()]));
+    for place in [0, 1, 2, 3, 5, 6, 7] {
+        assert_eq!(tapped(place), Ok(Vec::new()), "place {place}");
+    }
+}
+
+/// The time and the meter of a recording change all the time, and a tap on a key beside them
+/// counts.
+// [screen.tap]
+#[test]
+fn a_tap_on_send_counts_while_the_meter_moves() {
+    let key = |code| Act::Key(Key::plain(code));
+    let meter = (0..8).flat_map(|_| [Act::Wait(100), Act::Hear(LEVEL)]);
+    let sent = |place| {
+        let mut acts = vec![
+            Act::Feed(vec![(0, 3)]),
+            key(Code::Down),
+            key(Code::F2),
+            Act::Hear(LISTENS),
+            Act::Hear(DRAFT),
+        ];
+        acts.extend(meter.clone());
+        acts.extend([Act::Tap(place), Act::Hear(WORDS), Act::Hear(OVER)]);
+        follow((160, 50), &acts) == Ok(vec!["n0".to_owned()])
+    };
+    assert_eq!((0..8).filter(|place| sent(*place)).count(), 1);
+}
+
+/// Walks that look wrong at first.
+// [queue.show-all] [queue.answer-once]
+#[test]
+fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
+    let key = |code| Act::Key(Key::plain(code));
+    let once = Ok(vec!["n0".to_owned()]);
+    // Another key ends the recording, and Enter comes before the last words.
+    let ended = [
+        Act::Resize(92, 27),
+        Act::Feed(vec![(0, 3)]),
+        key(Code::Down),
+        key(Code::F2),
+        Act::Hear(LISTENS),
+        Act::Wait(400),
+        Act::Key(Key {
+            alt: true,
+            ..Key::plain(Code::Enter)
+        }),
+        key(Code::Enter),
+        Act::Hear(WORDS),
+        Act::Hear(OVER),
+    ];
+    assert_eq!(follow((80, 24), &ended), once);
+    // The answers take the place of a request that the person has read.
+    let low = [
+        Act::Resize(38, 9),
+        Act::Feed(vec![(0, 0)]),
+        Act::Wait(400),
+        Act::Tap(3),
+        Act::Wait(400),
+        Act::Tap(3),
+        key(Code::Right),
+        Act::Wait(400),
+        Act::Tap(0),
+    ];
+    assert_eq!(follow((80, 24), &low), once);
+    // The pane gets lower while somebody speaks, so Enter shows the rest first.
+    let lower = [
+        Act::Feed(vec![(0, 3)]),
+        key(Code::Down),
+        key(Code::Enter),
+        key(Code::F2),
+        Act::Hear(DRAFT),
+        Act::Resize(24, 9),
+        Act::Wait(400),
+        key(Code::Enter),
+        key(Code::Down),
+    ];
+    assert_eq!(follow((160, 50), &lower), Ok(Vec::new()));
+}
+
 fn walk(cases: u32) {
     let config = ProptestConfig {
         cases,
@@ -3301,9 +3530,114 @@ fn walk(cases: u32) {
     };
     proptest!(config, |(
         size in proptest::sample::select(vec![(80, 24), (160, 50)]),
-        acts in proptest::collection::vec(act(), 1..60),
+        acts in proptest::collection::vec(
+            prop_oneof![19 => act().prop_map(|act| vec![act]), 1 => speaks()],
+            1..60,
+        ),
     )| {
+        let acts = acts.concat();
         let followed = follow(size, &acts).map(drop);
         prop_assert_eq!(followed.map_err(|why| format!("{why}, {size:?}, after {acts:?}")), Ok(()));
     });
+}
+
+/// The voice for the field of this item, with a draft.
+fn speaking_to(home: &Home, answers: usize) -> (Queue, Voice) {
+    let voice = Voice::pretend();
+    let mut queue = Queue::default().with_voice(voice.clone(), true);
+    queue.enter(From::Above, home, &cx(WIDE));
+    press(&mut queue, home, &vec![Code::Right; answers]);
+    press(&mut queue, home, &[Code::F2]);
+    assert_eq!(hear(&mut queue, home, &voice, &[LISTENS, DRAFT]), None);
+    (queue, voice)
+}
+
+/// Someone who speaks and then moves to another answer means that one, also while the last words
+/// are on their way.
+// [queue.person-answers]
+#[test]
+fn enter_on_another_answer_sends_that_answer_and_not_the_words() {
+    let reply = Reply::One {
+        answers: answers(&[("yes", "Yes"), ("no", "No"), ("other", "Other…")]),
+    };
+    let home = home([need("go", "Go on", "Go on with it?", reply)]);
+    let (mut queue, voice) = speaking_to(&home, 2);
+    press(&mut queue, &home, &[Code::Up, Code::Left]);
+    assert_eq!(voice.now().state, State::Finishing);
+    assert_eq!(foot(&queue, &home, WIDE), "Question · No  ↵ send");
+    let no = answer("go", Given::One("no".into()));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), no);
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+}
+
+/// Outside the field, Enter opens it again. The last row says so.
+// [queue.person-answers]
+#[test]
+fn enter_outside_the_field_opens_it_and_sends_nothing() {
+    let reply = Reply::One {
+        answers: answers(&[("yes", "Yes"), ("other", "Other…")]),
+    };
+    let home = home([need("go", "Go on", "Go on with it?", reply)]);
+    let (mut queue, voice) = speaking_to(&home, 1);
+    press(&mut queue, &home, &[Code::Up]);
+    assert_eq!(voice.now().state, State::Finishing);
+    let last = foot(&queue, &home, WIDE);
+    assert_eq!(last, "Question · Your own words  ↵ write");
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert!(foot(&queue, &home, WIDE).contains("↵ send"));
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+    let sent = Did::And(Then::Ask(said(&home.needs[0], "Settings and themes.")));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), sent);
+}
+
+/// "Send" is about the words from wherever the highlight is.
+// [queue.answer-once]
+#[test]
+fn a_tap_on_send_waits_for_the_last_words_from_another_answer() {
+    let reply = Reply::Several {
+        answers: answers(&[("0", "Unit tests"), ("other", "Other…")]),
+    };
+    let home = home([need("checks", "Merge", "What should run?", reply)]);
+    let (mut queue, voice) = speaking_to(&home, 1);
+    press(&mut queue, &home, &[Code::Up, Code::Left]);
+    assert_eq!(foot(&queue, &home, WIDE), "Question · Unit tests  ↵ choose");
+    assert_eq!(tap(&mut queue, &home, "Send"), Did::Done);
+    let sent = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
+    assert_eq!(sent, Some(said(&home.needs[0], "Settings and themes.")));
+}
+
+/// A pane can get lower while somebody speaks. As with typed words, the rest comes first.
+// [queue.show-all]
+#[test]
+fn spoken_words_wait_until_the_rest_of_the_request_was_in_view() {
+    let reply = Reply::One {
+        answers: answers(&[("yes", "Yes"), ("no", "No"), ("other", "Other…")]),
+    };
+    let steps = "Stop it.\nMove it.\nStart it.\nLook at it.\nTell Ana.";
+    let home = home([need("go", "Go on", steps, reply)]);
+    let (mut queue, voice) = speaking_to(&home, 2);
+    let low = Cx {
+        rows: 6,
+        ..cx(WIDE)
+    };
+    let last = queue.foot(&home, &low);
+    let last = fit::line(last.left, last.right, WIDE).text();
+    assert!(last.ends_with("↵ show all"), "{last}");
+    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), Did::Done);
+    assert!(queue.open());
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+
+    let ends = |queue: &Queue| {
+        let shown = queue.shown(&home.needs[0], &home, &under(&low));
+        queue.can_choose(&shown, &under(&low))
+    };
+    for _ in 0..9 {
+        read(&mut queue, &home, &low);
+        if !ends(&queue) {
+            press_in(&mut queue, &home, &[Code::Down], &low);
+        }
+    }
+    assert!(ends(&queue));
+    let sent = Did::And(Then::Ask(said(&home.needs[0], "Settings and themes.")));
+    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), sent);
 }

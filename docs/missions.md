@@ -49,6 +49,8 @@ The manager runs in `vapord`. It uses Opus on Claude Code or Astra on Codex at y
 
 Vapor looks for your chosen model or a stronger one for each new worker. Workers inherit the effort you chose in the mission chat, then your saved default or Model quality. The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. When its login is full, a worker moves to another client only if you allow the model that it would use there. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
 
+In a mission's chat and its workers, Claude Code doesn't suggest your next prompt, because each suggestion costs a request to the model. In other sessions, your Claude Code setting decides.
+
 If no login has room at that strength, the worker waits. It gets a weaker model only if you put that model on the mission's list, and a lower effort only if no login offers yours. The mission list shows why while the worker runs, and you get one message in the mission chat. It uses a login that is billed per token only if none of your other logins could run the mission.
 
 The model reads the log, each worker's last answer, and the changes each worker committed inside the mission's folder. For changes elsewhere in the repository, Git shows only file names and counts of lines added and removed.
@@ -79,7 +81,7 @@ An archived mission closes its tabs. After a restart of Rex, the tab of a finish
 
 Press → on a mission to see how much fuel it used in the last seven days and in all. One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
 
-The details say “at least” when Vapor can’t price a part of the work. Codex’s automatic review has no price, fast mode costs more than Vapor counts, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
+The details say “at least” when Vapor can’t read or price a part of the work, or hasn’t been able to count for two minutes. Codex’s automatic review has no price, fast mode costs more than Vapor counts, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
 
 A mission has no limit until you set one. Tell its chat “at most 500 fuel a week,” or set it from your own terminal:
 
@@ -87,7 +89,9 @@ A mission has no limit until you set one. Tell its chat “at most 500 fuel a we
 vapor mission edit "Tutorial" --limit 500
 ```
 
-The limit is for the last seven days. At the limit, no worker starts or gets more work, and workers finish the turn they are in. The manager still tells you what is left to do, and **Needs you** asks once whether to raise the limit, wait, or pause. The mission goes on by itself on the first day that leaves room, and the list names that day. The chat can lower a limit. When it wants a higher one, Vapor asks you. Work without a price doesn’t count toward the limit. `--limit off` takes the limit away.
+The limit is for the last seven days. At the limit, no worker starts or gets more work, and workers finish the turn they are in. News about their pull requests waits until the mission goes on, and so it does while a mission is paused. The manager still tells you what is left to do, and **Needs you** asks once whether to raise the limit, wait, or pause. The mission goes on by itself on the first day that leaves room, and the list names that day. The chat can lower a limit. When it wants a higher one, Vapor asks you. Work without a price doesn’t count toward the limit. `--limit off` takes the limit away.
+
+After a start, Vapor first counts what a mission with a limit used, and starts nothing new there until it has. If it can’t count for about two minutes, the list says so, and **Needs you** asks once whether to go on without the count, wait, or pause. The limit applies again as soon as Vapor can count.
 
 ## Report from a worker
 

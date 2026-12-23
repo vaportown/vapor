@@ -7,7 +7,7 @@ use crate::view::Which;
 use proptest::prelude::*;
 use vapor_proto::home::{
     Client, Effort, Family, Gap, Group, LineKind, LogKind, LogLine, MissionFuel, Moment,
-    MomentKind, MomentLine, Place, Recent, Role,
+    MomentKind, MomentLine, NeedKind, Place, Recent, Role,
 };
 
 /// Tuesday, 22 December 2026, 18:00 UTC.
@@ -593,7 +593,7 @@ fn a_limit_shows_from_eighty_percent_on() {
 
 #[test]
 fn a_mission_has_the_sign_of_a_session_in_the_same_state() {
-    let home = Home::empty();
+    let mut home = home();
     let until = Some(NOW + 3_600);
     for (mission, state) in [
         (MissionState::NeedsYou, SessionState::NeedsYou),
@@ -608,7 +608,39 @@ fn a_mission_has_the_sign_of_a_session_in_the_same_state() {
             state,
             ..session("s", "Session", 0, Role::Chat)
         };
-        assert_eq!(sign(mission), tiles::sign(&session, &home), "{mission:?}");
+        home.missions[3].state = mission;
+        let own = sign(&home.missions[3], &home);
+        assert_eq!(own, tiles::sign(&session, &home), "{mission:?}");
+    }
+}
+
+/// A question looks the same in the queue, in the sessions, and here.
+#[test]
+fn a_mission_that_needs_you_has_the_sign_of_its_request() {
+    let mut home = home();
+    home.missions[3].state = MissionState::NeedsYou;
+    let chat = Session {
+        state: SessionState::NeedsYou,
+        ..session("ship", "Ship 0.8", 0, Role::Chat)
+    };
+    let mut need = crate::sample::busy().needs.remove(0);
+    (need.session, need.mission) = (Some("ship".into()), Some("ship".into()));
+    // Finished work can come first in the queue, but nothing waits for that.
+    let review = Need {
+        kind: NeedKind::Review,
+        ..need.clone()
+    };
+    for (kind, mark) in [
+        (NeedKind::Permission, "!"),
+        (NeedKind::Question, "?"),
+        (NeedKind::SignIn, "◇"),
+    ] {
+        need.kind = kind;
+        home.needs = vec![review.clone(), need.clone()];
+        assert_eq!(sign(&home.missions[3], &home), tiles::sign(&chat, &home));
+        let rows = text(&Missions::default().lines(&home, &tall(48, 6)));
+        let first = format!(" {mark} Ship 0.8  needs you\n");
+        assert!(rows.starts_with(&first), "{rows}");
     }
 }
 

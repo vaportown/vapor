@@ -1236,6 +1236,15 @@ impl DaemonState {
             crate::home::sessions::note(self, task);
             self.name_session(task, None);
         }
+        let is_over = match &event {
+            PoolEvent::TaskUpdated(task) => {
+                matches!(task.state, TaskState::Exited | TaskState::Failed)
+            }
+            event => matches!(event, PoolEvent::TaskRemoved { .. }),
+        };
+        if is_over {
+            crate::home::usage::session_ended(self);
+        }
         let _ = self.inner.events.send(event);
         crate::home::touch(self);
         seq
@@ -2455,9 +2464,23 @@ impl DaemonState {
         account_id: &AccountId,
         sharing: vapor_proto::Sharing<'_>,
     ) -> io::Result<Option<AccountRecord>> {
+        let set = |ledger: &mut PoolLedger| ledger.set_account_sharing(account_id, sharing);
+        self.change_sharing(set).await
+    }
+
+    /// The same as this copy of a login says it.
+    pub(crate) async fn copy_sharing(&self, copy: &AccountRecord) -> io::Result<()> {
+        let set = |ledger: &mut PoolLedger| ledger.copy_account_sharing(copy);
+        self.change_sharing(set).await.map(drop)
+    }
+
+    async fn change_sharing(
+        &self,
+        change: impl FnOnce(&mut PoolLedger) -> Option<AccountRecord>,
+    ) -> io::Result<Option<AccountRecord>> {
         let updated = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.set_account_sharing(account_id, sharing)
+            change(&mut ledger)
         };
         if let Some(stored) = &updated {
             self.persist().await?;
@@ -2844,12 +2867,16 @@ impl DaemonState {
         account_id: &AccountId,
         force: bool,
     ) -> Result<u32, RemoveAccountStateError> {
-        let revoked = {
+        let (login, revoked) = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger
-                .remove_account(account_id, force)
-                .map_err(RemoveAccountStateError::Ledger)?
+            let login = ledger.accounts().find(|login| login.id == *account_id);
+            let login = login.filter(|login| login.shared_with().is_some()).cloned();
+            let revoked = ledger.remove_account(account_id, force);
+            (login, revoked.map_err(RemoveAccountStateError::Ledger)?)
         };
+        if let Some(login) = login {
+            self.usage_notes().login_left(login);
+        }
 
         self.forget_resets(account_id);
         self.forget_claude_login(account_id);
@@ -4223,7 +4250,20 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, use_reserve, false).await
+        self.acquire_next(req, local, use_reserve, None).await
+    }
+
+    /// For a move. Grants nothing when more than `at_work` sessions work on the login that it
+    /// goes to. Another one was faster then, and the session has to look again.
+    pub(crate) async fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        local: bool,
+        use_reserve: bool,
+        at_work: Option<u32>,
+    ) -> io::Result<Option<Lease>> {
+        self.acquire_by(req, local, use_reserve, false, at_work)
+            .await
     }
 
     /// For a session that opens again while no login of its client has room.
@@ -4232,7 +4272,7 @@ impl DaemonState {
         req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, false, true).await
+        self.acquire_by(req, local, false, true, None).await
     }
 
     async fn acquire_by(
@@ -4241,14 +4281,12 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
         at_limit: bool,
+        at_work: Option<u32>,
     ) -> io::Result<Option<Lease>> {
-        if local
-            && req.allow_cross_provider
-            && !self.usage_notes().same_client()
-            && self.inner.policy.allow_cross_provider
-            && !req.exclude_accounts.is_empty()
-        {
-            self.probe_before_cross_provider(&req).await;
+        if local {
+            let mut asks = req.clone();
+            asks.allow_cross_provider &= !self.usage_notes().same_client();
+            self.probe_before_lease(&asks).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
         let closed = crate::missions::closed_to(self, &req.session_id).await;
@@ -4298,7 +4336,7 @@ impl DaemonState {
                     slot: &slot,
                     reserve: reserve.as_deref(),
                 };
-                self.lease_in_order(&mut ledger, &req, now, selection, &resting)
+                self.lease_in_order(&mut ledger, &req, now, selection, &resting, at_work)
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);
@@ -4379,11 +4417,20 @@ impl DaemonState {
 
     /// Releases a live lease by fencing token, persisting and broadcasting on success.
     pub async fn release_lease(&self, token: LeaseToken) -> io::Result<bool> {
-        let released = {
+        let (released, shares) = {
             let mut ledger = self.inner.ledger.write().await;
             self.local_leases().forget(token);
-            ledger.release(token)
+            let released = ledger.release(token);
+            let login = released.as_ref();
+            let login = login.and_then(|lease| ledger.get_account(&lease.account_id));
+            let shares = login
+                .is_some_and(|login| login.active_sessions == 0 && login.shared_with().is_some());
+            (released, shares)
         };
+        // The change of a login's files can have waited for this session.
+        if shares {
+            crate::home::usage::items::refresh(self);
+        }
 
         if let Some(lease) = released {
             self.inner.runtime.trail_leases.write().await.remove(&token);

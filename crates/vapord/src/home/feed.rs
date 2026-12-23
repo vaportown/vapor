@@ -320,9 +320,11 @@ mod tests {
         assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
         let newer = ask(FORMAT + 1, "fixture").await.unwrap();
         assert_eq!(newer.status(), StatusCode::UPGRADE_REQUIRED);
-        // A screen that 0.8.0 left open starts itself again, and so becomes this version's.
-        let earlier = ask(1, "fixture").await.unwrap();
-        assert_eq!(earlier.status(), StatusCode::UPGRADE_REQUIRED);
+        // A screen that 0.8.0 or 0.8.1 left open starts itself again, and so becomes this version's.
+        for earlier in 1..FORMAT {
+            let answer = ask(earlier, "fixture").await.unwrap();
+            assert_eq!(answer.status(), StatusCode::UPGRADE_REQUIRED);
+        }
         assert_eq!(screens(), 0);
 
         let answer = ask(FORMAT, "fixture").await.unwrap();

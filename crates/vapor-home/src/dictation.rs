@@ -103,6 +103,22 @@ impl Dictation {
         self.voice.as_ref().is_some_and(Voice::can_listen)
     }
 
+    /// Whether the key does anything here, if only to say why nobody is heard.
+    pub const fn answers(&self) -> bool {
+        self.voice.is_some()
+    }
+
+    /// The field to save while an Enter waits for the last words. A pane that closes before they
+    /// come sends nothing, and what was typed since then stands behind the text.
+    pub fn kept(&self, field: &Field) -> Option<Field> {
+        let next = &self.spoken.as_ref()?.next;
+        (!next.is_empty()).then(|| {
+            let mut field = field.clone();
+            write(&mut field, next.clone());
+            field
+        })
+    }
+
     /// What was typed and pasted after an Enter that waits for the last words.
     #[cfg(test)]
     pub(crate) fn typed_ahead(&self) -> String {
@@ -134,6 +150,16 @@ impl Dictation {
     pub fn now(&self) -> Option<Now> {
         self.speaking()
             .filter(|now| now.state != State::Finishing || self.sends())
+    }
+
+    /// Enter starts what somebody typed or chose while the last words are on their way, so it
+    /// waits for them. False when nothing is on its way.
+    pub fn wait(&mut self) -> bool {
+        let Some(spoken) = &mut self.spoken else {
+            return false;
+        };
+        spoken.send = true;
+        true
     }
 
     // ---- Keys ----
@@ -347,7 +373,7 @@ impl Dictation {
         ];
         if now.seconds > 0 || matches!(now.state, State::Listening | State::Paused) {
             let time = format!("{}:{:02}", now.seconds / 60, now.seconds % 60);
-            words.push(Token::new(Tone::Text, time));
+            words.push(Token::new(Tone::Text, time).or(90, ""));
         }
         match now.state {
             State::Listening if !self.still => {
@@ -376,15 +402,20 @@ impl Dictation {
             State::Asking => "download",
             _ => does,
         };
-        let space = space.map(|space| key(space, taps.speak).or(60, "Space"));
+        let space = space.map(|space| key(space, taps.speak).or(60, "Space").or(80, ""));
         let enter = key(&format!("{sign} {does}"), taps.enter).or(50, sign);
-        let keys = [key("Esc cancel", taps.cancel), enter];
+        let keys = [key("Esc cancel", taps.cancel).or(70, "Esc"), enter];
         space.into_iter().chain(keys).collect()
     }
 }
 
-/// Puts what was typed and pasted into the text, because the Enter before it sent nothing.
+/// Puts what was typed and pasted into the text, because the Enter before it sent nothing. It was
+/// meant for the next text, so it begins a row.
 pub(crate) fn write(field: &mut Field, later: Vec<Later>) {
+    let before = field.text()[..field.at()].chars().next_back();
+    if !later.is_empty() && before.is_some_and(|c| c != '\n') {
+        field.insert("\n");
+    }
     for input in later {
         match input {
             Later::Key(key) => {
@@ -411,9 +442,11 @@ fn correct(field: &mut Field, draft: Draft, words: &str) -> (Draft, bool) {
         return (draft, true);
     };
     let (before, old) = draft.text.split_at(draft.from);
+    // Letters that stand right behind the draft belong to its last word.
+    let joined = old.chars().next_back().is_some_and(|c| !c.is_whitespace());
     let new = match words {
         "" => String::new(),
-        words => fitted(before, words, after),
+        words => fitted(before, words, if joined { "" } else { after }),
     };
     if new != old && !field.mend(draft.from..draft.text.len(), &new) {
         return (draft, false);

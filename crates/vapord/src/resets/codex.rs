@@ -4,10 +4,24 @@
 //! Questions about Codex credits and late limit reports after a confirmed reset.
 
 use super::*;
+use vapor_providers::at_limit;
 use vapor_providers::codex_rpc::automatic_claim_blocked;
 
 pub(super) const ASK: &str = "codex-reset:";
 pub(super) const RESULT: &str = "codex-reset-result:";
+
+/// Whether to use a reset of this login now although no session asks. Codex gives it back within
+/// a second, so Vapor waits until a limit is full, unless the offer ends before that.
+pub(crate) fn codex_due(row: &AccountRecord, ends: Option<u64>, now: u64) -> bool {
+    row.usage.as_ref().is_some_and(|usage| {
+        let in_time = usage.earned_reset_available || ends.is_some_and(|at| at <= now + DAY);
+        let week = at_limit::week(usage).filter(|_| in_time);
+        week.is_some_and(|week| {
+            let sessions = row.active_sessions;
+            due(row.provider, week, sessions, ends, now, utc_offset)
+        })
+    })
+}
 
 impl DaemonState {
     /// Only the logins that Codex itself just reported can open a question.
@@ -43,22 +57,14 @@ impl DaemonState {
         {
             return None;
         }
-        let usage = row.usage.as_ref()?;
-        let week = usage.weekly.as_ref()?;
-        let reset = week.resets_at_secs?;
-        // At a full week, Codex gives back the fraction of the week still ahead.
-        if !usage.earned_reset_available
-            || self.usage_trouble().all().contains_key(&row.id)
-            || !vapor_core::ranking::window_limited(week, usage.observed_at_secs, now)
-            || reset <= now.saturating_add(DAY)
-            || (reset - now).saturating_mul(3) < week.window_secs
-        {
-            return None;
-        }
+        let reset = at_limit::week(row.usage.as_ref()?)?.resets_at_secs?;
         // A count alone has no credit ID. Only a native reading banks a credit.
         let (ends, true) = self.usage_notes().offer(&row.id, now)? else {
             return None;
         };
+        if self.usage_trouble().all().contains_key(&row.id) || !codex_due(row, ends, now) {
+            return None;
+        }
         let why = self.may_claim(row).err()?;
         let journal = self.state_dir().join("codex-resets.json");
         if automatic_claim_blocked(&journal, &row.id.0, now) {

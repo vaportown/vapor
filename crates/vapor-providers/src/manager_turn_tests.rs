@@ -7,7 +7,7 @@ use super::*;
 use crate::claude_usage::test_dir;
 use std::{collections::BTreeMap, time::SystemTime};
 use vapor_core::missions::{
-    Doing, FUEL, Folder, Full, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
+    Count, Doing, FUEL, Folder, Full, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
 };
 use vapor_proto::home::{
     Chapter, Client, Family, Login, LoginState, Mission, MissionState, ModelRow,
@@ -110,6 +110,7 @@ impl Bench {
             folder: Folder::Own,
             usual: Family::Opus,
             week: None,
+            count_fails: false,
         };
         let entry = |seq, author, kind, text: &str, session: Option<&str>| Entry {
             seq,
@@ -245,6 +246,7 @@ impl Bench {
             claim_by: None,
             claims_itself: false,
             sign_in_expires: None,
+            uses: None,
             changed: None,
             week: None,
             day: None,
@@ -392,6 +394,14 @@ fn the_manager_knows_the_limit_and_what_waits_for_it() {
     shows(&bench, "Say in `status` what is left to do.");
     shows(&bench, "## w2, Sol at high effort: waits for the limit");
     assert!(!bench.prompt().contains("may use 1,500 fuel"));
+    (bench.manager.limit.full, bench.seen.week) = (None, None);
+    bench.manager.limit.count = Count::Fails;
+    shows(
+        &bench,
+        "- This mission has a limit, and Vapor can't count what it used. No worker starts or gets \
+         more work until Vapor can count again",
+    );
+    shows(&bench, "## w2, Sol at high effort: waits for the count");
 }
 
 /// Claude Code can open a file that is cut off in its prompt. The others can't open any.

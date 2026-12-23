@@ -1,15 +1,16 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The usage probe redeems a banked Codex reset for an exhausted native account.
-
+//! After each reading of Codex's own numbers, Vapor claims the free reset of a login that has run
+//! out, or whose offer is about to end.
 //!
 //! Reset credits are consumable, so every condition must hold on a native reading from
 //! this probe pass, and an attempt that may have spent a credit is never retried here.
 
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
-use vapor_providers::codex_rpc::{ClaimRequester, automatic_claim_blocked, worth_a_reset};
+use vapor_providers::codex_rpc::{ClaimRequester, automatic_claim_blocked};
 
+use crate::resets::codex::codex_due;
 use crate::state::DaemonState;
 
 /// `VAPOR_AUTO_CLAIM_RESET`: unset, empty, or a plain "on" leaves automatic claims on.
@@ -24,12 +25,12 @@ pub(crate) fn unattended_allowed(row: &AccountRecord) -> bool {
         && *vapor_core::lease::provider_readiness(row) == AccountReadiness::Ready
 }
 
-fn exhausted(row: &AccountRecord, now: u64) -> bool {
+/// Whether to claim the reset that this login has until `ends`.
+fn due(row: &AccountRecord, ends: Option<u64>, now: u64) -> bool {
     row.provider == ProviderKind::Codex
         && !vapor_providers::onboarding::is_retired_managed_codex(row)
         && unattended_allowed(row)
-        && (row.usage.as_ref())
-            .is_some_and(|usage| usage.earned_reset_available && worth_a_reset(usage, now))
+        && codex_due(row, ends, now)
 }
 
 impl DaemonState {
@@ -49,15 +50,17 @@ impl DaemonState {
         let journal = self.state_dir().join("codex-resets.json");
         for (id, revision) in observed {
             let now = Self::now_secs();
-            let Some(row) = self.account(id).await.filter(|row| exhausted(row, now)) else {
+            // A count alone names no credit to claim.
+            let Some((ends, _)) = self.usage_notes().offer(id, now) else {
+                continue;
+            };
+            let Some(row) = self.account(id).await.filter(|row| due(row, ends, now)) else {
                 continue;
             };
             if !self.claims_resets() {
                 return;
             }
-            // A count alone names no credit to claim.
-            if self.usage_notes().offer(id, now).is_none()
-                || automatic_claim_blocked(&journal, &id.0, now)
+            if automatic_claim_blocked(&journal, &id.0, now)
                 || !self.begin_auto_claim(id, *revision, now).await
             {
                 continue;
@@ -141,9 +144,16 @@ while IFS= read -r line; do
     *'"method":"account/rateLimits/read"'*)
         if [ -f "$root/reads" ]; then echo 1 >> "$root/reads"; fi
         if [ -f "$root/restored" ]; then used=0; else setting used 100; used=$value; fi
-        setting reset_in 86400
+        setting reset_in 432000
         if [ "$used" -lt 100 ]; then allowed=true; else allowed=false; fi
-        credits='{"creditId":"credit","status":"available","resetType":"codexRateLimits"}'
+        credit='"creditId":"credit","status":"available","resetType":"codexRateLimits"'
+        credits="{$credit}"
+        if [ -f "$root/ends_in" ]; then
+            ends=$value
+            setting ends_in
+            credits="{$credit,\"expiresAt\":$((now + value))}"
+            value=$ends
+        fi
         [ -f "$root/no_credit" ] && credits=''
         reply="\"result\":{\"rateLimits\":{\"secondary\":{\"usedPercent\":$used,\"windowDurationMins\":10080,\"resetsAt\":$((now + value))}},\"ordinaryUsageAllowed\":$allowed,\"rateLimitResetCredits\":{\"credits\":[$credits]}}" ;;
     *'"method":"account/rateLimitResetCredit/consume"'*)
@@ -151,6 +161,7 @@ while IFS= read -r line; do
         setting mode ok
         reply='"result":{"outcome":"reset"}'
         [ "$value" = ok ] && : > "$root/restored"
+        [ "$value" = nothing ] && reply='"result":{"outcome":"nothingToReset"}'
         [ "$value" = error ] && reply='"error":{"code":1,"message":"lost"}' ;;
     *) printf '{"id":%s}\n' "$id"; continue ;;
     esac
@@ -508,7 +519,8 @@ esac
     #[tokio::test]
     #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/long-tests.sh)"]
     async fn probe_keeps_the_credit_when_a_condition_is_missing() {
-        let missing = [("used", "99"), ("reset_in", "3500"), ("no_credit", "")].map(
+        // Codex starts a new week, so two days of the old one are too little.
+        let missing = [("used", "99"), ("reset_in", "172800"), ("no_credit", "")].map(
             |(file, value)| async move {
                 let fixture = Fixture::new();
                 fixture.set(file, value);
@@ -535,6 +547,39 @@ esac
             assert_eq!(fixture.consumed(), 0, "opted out");
         };
         tokio::join!(join_all(missing), held, opted_out);
+    }
+
+    // [limit.claim] [usage.actions]
+    /// A reset that nobody uses is lost. What Codex answers before a limit is full is unknown, so
+    /// that answer costs nothing at the limit.
+    #[tokio::test]
+    #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/long-tests.sh)"]
+    async fn a_codex_reset_is_used_before_it_is_lost() {
+        // Five days of the week are left.
+        for (used, minutes, mode, claims) in [
+            ("70", 70, "ok", 1),
+            ("50", 70, "ok", 0),
+            ("50", 50, "ok", 1),
+            ("20", 50, "ok", 0),
+            ("70", 70, "nothing", 1),
+        ] {
+            let fixture = Fixture::new();
+            fixture.set("used", used);
+            fixture.set("ends_in", &(minutes * 60).to_string());
+            fixture.set("mode", mode);
+            fixture.probe(&fixture.state().await).await;
+            assert_eq!(
+                fixture.consumed(),
+                claims,
+                "{used} used, {minutes} minutes left"
+            );
+            if mode == "nothing" {
+                fixture.set("used", "100");
+                fixture.set("mode", "ok");
+                fixture.probe(&fixture.state().await).await;
+                assert_eq!(fixture.consumed(), 2, "at the limit");
+            }
+        }
     }
 
     #[tokio::test]
@@ -623,20 +668,21 @@ esac
             observed_at_secs: now,
             weekly: Some(vapor_proto::QuotaWindow {
                 used: vapor_proto::BasisPoints(10_000),
-                resets_at_secs: Some(now + 3_601),
+                resets_at_secs: Some(now + 3 * 86_400),
                 window_secs: 604_800,
             }),
             earned_reset_available: true,
             ..Default::default()
         });
-        assert!(super::exhausted(&row, now));
+        assert!(super::due(&row, None, now));
         let mut retired = row.clone();
         retired.id = AccountId(format!("codex:managed:{}", "a".repeat(64)));
         retired.config_dir = None;
         let mut ledger = vapor_core::PoolLedger::new();
         ledger.upsert_account(row.clone());
         assert!(ledger.sync_meter_readiness(&row.id, now));
-        assert!(super::exhausted(ledger.get_account(&row.id).unwrap(), now));
+        let limited = ledger.get_account(&row.id).unwrap();
+        assert!(super::due(limited, None, now));
         for reason in [
             "Local seat identity unavailable",
             "Duplicate provider seat",
@@ -647,11 +693,11 @@ esac
                 reason: reason.into(),
                 resets_at_secs: None,
             };
-            assert!(!super::exhausted(&other, now), "{reason}");
+            assert!(!super::due(&other, None, now), "{reason}");
             let limited = ledger
                 .observe_account_readiness(&row.id, other.readiness)
                 .unwrap();
-            assert!(!super::exhausted(&limited, now), "meter over {reason}");
+            assert!(!super::due(&limited, None, now), "meter over {reason}");
         }
         let mut signed_out = row.clone();
         signed_out.readiness = AccountReadiness::SignedOut;
@@ -666,7 +712,7 @@ esac
         timed_hold.readiness =
             vapor_core::ranking::hold_readiness("maintenance".into(), Some(now + 4_000));
         for other in [retired, signed_out, unknown_reset, timed_hold] {
-            assert!(!super::exhausted(&other, now), "{other:?}");
+            assert!(!super::due(&other, None, now), "{other:?}");
         }
     }
 
@@ -678,7 +724,7 @@ esac
         let now = 1_000;
         let window = |used, hours: u64| vapor_proto::QuotaWindow {
             used: vapor_proto::BasisPoints(used),
-            resets_at_secs: Some(now + 4 * 3_600),
+            resets_at_secs: Some(now + hours * 3_600 * 4 / 5),
             window_secs: hours * 3_600,
         };
         let mut row = fixture.account();
@@ -690,7 +736,7 @@ esac
                 earned_reset_available: true,
                 ..Default::default()
             });
-            super::exhausted(&row, now)
+            super::due(&row, None, now)
         };
         assert!(!claims(Some(window(10_000, 5)), None));
         assert!(!claims(Some(window(10_000, 5)), Some(window(3_000, 168))));

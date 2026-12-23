@@ -922,8 +922,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         .and_then(|v| serde_json::from_value::<Launched>(v.clone()).ok())
         .filter(|ran| ran.client == client);
     // A client can get less than what was chosen. Codex has Ultra among its levels, and Claude
-    // Code's report has only its level.
+    // Code's report has only its level. It gets Ultra whenever the session's choice has it.
     let ultra = match &launch {
+        Some(_) if client == Client::Claude && Started::is_kept_up(task) => {
+            Started::of(task).is_some_and(|choice| choice.ultra == Some(true))
+        }
         Some(ran) if ran.changed || client == Client::Codex => ran.effort == Some(Effort::Ultra),
         _ => started.as_ref().is_some_and(|s| s.ultra == Some(true)),
     };
@@ -1046,10 +1049,14 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = &'a mut Session
     use vapor_proto::settings::Setting;
     let switch = crate::settings::is_on(state, Setting::SwitchLogins);
     let cross = switch && crate::settings::is_on(state, Setting::OtherClients);
-    let resets = super::models::resets(state);
+    let (resets, separate) = super::models::resets(state);
+    let is_separate = |login: &str| separate.iter().any(|id| id.0 == login);
     for session in waiting {
+        let own = session.login.as_deref();
+        let stays = !switch || own.is_some_and(is_separate);
         let allowed = |reset: &&super::models::Reset| {
-            if !switch && session.login.as_ref() != Some(&reset.login.0) {
+            let to = reset.login.0.as_str();
+            if own != Some(to) && (stays || is_separate(to)) {
                 return false;
             }
             if reset.family.client() == session.client {

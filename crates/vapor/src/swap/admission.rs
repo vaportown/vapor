@@ -5,6 +5,7 @@
 //! retried once before the original session falls back to its reset timer.
 
 use super::*;
+use crate::autopilot::{LaunchAnswerer, LaunchQuestion};
 
 /// Escapes sent to close a recap card before admission waits it out.
 const MAX_RECAP_ESCAPES: u8 = 3;
@@ -33,6 +34,8 @@ pub(super) enum StartQuestion {
     /// Codex asks it again for every folder with a new or changed hook.
     Hooks,
     Folder,
+    /// Claude Code asks it once for each project on each login.
+    Imports,
     Model,
     Other,
 }
@@ -43,6 +46,7 @@ impl StartQuestion {
         match self {
             Self::Hooks => "asks whether to trust its hooks",
             Self::Folder => "asks whether to trust this folder",
+            Self::Imports => "asks whether this project may import files from outside",
             Self::Model => "asks to change its model",
             Self::Other => "asks a question at its start",
         }
@@ -57,9 +61,40 @@ impl StartQuestion {
             Some(Self::Hooks)
         } else if view.model_change || is_codex_warning(view.classification) {
             Some(Self::Model)
+        } else if vapor_vt::read_imports_question(&rep.screen).is_some() {
+            Some(Self::Imports)
         } else {
             view.person_question().then_some(Self::Other)
         }
+    }
+}
+
+impl LivePty {
+    /// Answers a question on a terminal that nobody sees. Whether the answer is on its way.
+    fn answer_unseen<Q: LaunchQuestion>(
+        &mut self,
+        now: Instant,
+        answerer: &mut LaunchAnswerer<Q>,
+        question: Option<&Q>,
+    ) -> bool {
+        let quiet = now.duration_since(self.last_output);
+        if let Some(key) = answerer.observe(now, question, quiet, false, &self.modes) {
+            let mut unread = false;
+            match self.send_keys_or_defer(key, || true, || unread = true) {
+                Ok(true) if key == b"\r" => self.pressed_enter(),
+                Ok(true) => {}
+                _ if unread => answerer.key_deferred_for_output(),
+                _ => answerer.key_withheld(),
+            }
+        }
+        question.is_some() && answerer.answering(now)
+    }
+
+    /// What the person said on the login that the session leaves, when Claude Code asked
+    /// whether this project may import files from outside.
+    fn said_about_imports(&self) -> Option<bool> {
+        let login = provider_config_dir(self.leaves.as_ref()?, ProviderKind::Claude)?;
+        vapor_providers::folder_trust::imports(&login, Path::new(&self.cwd))
     }
 }
 
@@ -79,11 +114,11 @@ pub(super) fn wait_for_replacement_admission(
     let (mut drew, mut ended) = (None, None);
     let mut view = ScreenView::default();
     let mut last = Instant::now();
-    let admitted_policy = gate.current();
     let mut starting = true;
     let mut pending_output = None;
     let mut switching = settings::Watch::default();
     let mut resumes = answerer.beside::<vapor_vt::ResumeQuestion>();
+    let (mut imports, mut said) = (answerer.beside(), None);
     let mut recap_escapes = 0u8;
     let mut last_recap_escape: Option<Instant> = None;
 
@@ -176,17 +211,28 @@ pub(super) fn wait_for_replacement_admission(
         if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
             continue;
         }
-        let permitted = gate.if_current(admitted_policy, || {
+        let policy = gate.current();
+        let added = gate.if_current(policy, || {
             rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
             rep.answer_copy(now, view.account_copy.as_ref(), None);
+            rep.answer_added(now, None)
         });
+        if added.is_none() {
+            answerer.begin_again();
+            rep.copier.begin_again();
+            rep.adds.iter_mut().for_each(AddedAnswerer::begin_again);
+        }
         // No person can answer on the hidden terminal. Wait for a redraw
         // after Enter and consume any newer output before giving up.
-        let cannot_answer_folder = view.folder_question.is_some()
+        let cannot_answer_folder = policy.known
+            && view.folder_question.is_some()
             && !answerer.engaged()
             && !answerer.answered()
             && rep.output_current();
-        if (permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()))
+        // Only the person turns answers off. While the service is away, the question waits.
+        let refused = policy.setting() == Some(false)
+            && (view.folder_question.is_some() || view.account_copy.is_some());
+        if refused
             || cannot_answer_folder
             || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
         {
@@ -197,19 +243,20 @@ pub(super) fn wait_for_replacement_admission(
                 AdmissionResult::TimedOut
             };
         }
+        if added == Some(true) {
+            continue;
+        }
         // The conversation goes on, however long it is.
         let question = vapor_vt::read_resume_question(&rep.screen);
-        let quiet = now.duration_since(rep.last_output);
-        if let Some(key) = resumes.observe(now, question.as_ref(), quiet, false, &rep.modes) {
-            let mut unread = false;
-            match rep.send_keys_or_defer(key, || true, || unread = true) {
-                Ok(true) if key == b"\r" => rep.pressed_enter(),
-                Ok(true) => {}
-                _ if unread => resumes.key_deferred_for_output(),
-                _ => resumes.key_withheld(),
-            }
+        if rep.answer_unseen(now, &mut resumes, question.as_ref()) {
+            continue;
         }
-        if question.is_some() && resumes.answering(now) {
+        // A project that could import files on the last login can do so here, too.
+        let question = vapor_vt::read_imports_question(&rep.screen).and_then(|asked| {
+            let said = *said.get_or_insert_with(|| rep.said_about_imports());
+            said.map(|allow| asked.answered(allow))
+        });
+        if rep.answer_unseen(now, &mut imports, question.as_ref()) {
             continue;
         }
         if let Some(question) = StartQuestion::read(rep, &view) {

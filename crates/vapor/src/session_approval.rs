@@ -29,6 +29,13 @@ impl Policy {
     pub(crate) fn setting(self) -> Option<bool> {
         self.known.then_some(self.enabled)
     }
+
+    /// Whether the person changed the setting after `earlier`. They can turn it off and on
+    /// again between two looks. A service that is away for a moment is no choice of theirs.
+    pub(crate) fn changed_by_person(self, earlier: Self) -> bool {
+        let twice = self.revision > earlier.revision.saturating_add(1);
+        self.known && (!self.enabled || earlier.enabled || twice)
+    }
 }
 
 #[derive(Clone)]
@@ -416,6 +423,33 @@ mod tests {
         gate.set_enabled(false);
         gate.disconnected();
         assert_eq!(gate.current().setting(), Some(false));
+    }
+
+    #[test]
+    fn only_the_persons_own_change_leaves_a_question_to_them() {
+        let gate = SessionApproval::new(true);
+        let first = gate.current();
+        gate.disconnected();
+        let away = gate.current();
+        assert!(!away.changed_by_person(first));
+        gate.set_enabled(true);
+        let back = gate.current();
+        assert!(!back.changed_by_person(away));
+
+        // Off, seen at once, and off and on again between two looks.
+        gate.set_enabled(false);
+        let off = gate.current();
+        assert!(off.changed_by_person(back));
+        gate.set_enabled(true);
+        let on = gate.current();
+        assert!(on.changed_by_person(back));
+        assert!(!on.changed_by_person(off));
+
+        // Off while the service was away.
+        gate.disconnected();
+        let away = gate.current();
+        gate.set_enabled(false);
+        assert!(gate.current().changed_by_person(away));
     }
 
     #[test]
