@@ -12653,6 +12653,7 @@ exit 8
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
+    // [limit.switch]
     /// The person types while Claude Code works, and it keeps the message until the turn ends.
     /// The limit ends that turn. The next login gets the message once, typed or in the handoff
     /// file. It never gets one that they took back.
