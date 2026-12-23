@@ -772,6 +772,46 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn settings_first_run_retries_quality_after_the_final_write_fails() {
+        use std::os::unix::fs::symlink;
+        use vapor_proto::home::HomeRequest;
+
+        let dir = crate::TempDir::new("settings-quality-write");
+        let profile = dir.join("profile");
+        let path = profile.join(Saved::FILE);
+        let state = daemon(&dir).with_home_dir(profile);
+        let folder = path.parent().unwrap();
+        fs::create_dir_all(folder.parent().unwrap()).unwrap();
+        // Reading a new profile succeeds, but the missing directory behind the link
+        // prevents the writer from creating its temporary file.
+        symlink("shared", folder).unwrap();
+        let change = HomeRequest::Set {
+            to: [(ClaimResets, false)].into(),
+            quality: Some(Quality::Balanced),
+            confirm: true,
+        };
+        let HomeReply::Refused { why, say } = home::carry_out(&state, change.clone()).await else {
+            panic!("accepted choices the daemon could not save");
+        };
+        assert_eq!(why, Refusal::Failed);
+        assert!(say.contains("couldn't save settings.json"), "{say}");
+        assert!(!path.exists());
+        assert!(folder.is_symlink());
+
+        fs::create_dir(folder.with_file_name("shared")).unwrap();
+        let pending = read(&state);
+        assert!(!pending.confirmed);
+        assert!(pending.row(ClaimResets).unwrap().on);
+        assert_eq!(pending.quality.unwrap().value, Quality::Best);
+        assert_eq!(home::carry_out(&state, change).await, HomeReply::Done);
+        let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.model_quality, Some(Quality::Balanced));
+        assert_eq!(saved.claim_resets, Some(false));
+        assert!(saved.confirmed.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn settings_first_run_waits_for_broken_links_to_be_repaired() {
         use std::os::unix::fs::symlink;
 
