@@ -47,6 +47,7 @@ use vapor_store::VaporStore;
 use vapor_store::landings::{LandingReaders, LandingRow};
 
 use crate::spawn_background;
+pub(crate) use browser_needs::Raised;
 
 pub use crate::tasks::{CLOSED_FROM_VAPOR, CLOSED_IN_REX};
 

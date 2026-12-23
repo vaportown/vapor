@@ -48,6 +48,7 @@ struct World {
     readiness: Option<AccountReadiness>,
     /// The login of every turn that ran.
     turns: Vec<String>,
+    manager_args: Vec<String>,
     refused: Vec<(AccountId, Family)>,
     /// The sessions whose pane Vapor cleared.
     cleared: Vec<String>,
@@ -169,10 +170,6 @@ impl Hands for Stand {
         logins.find(|(id, _)| *id == login.0).unwrap().1 = Some(until);
     }
 
-    fn usual(&self) -> Family {
-        Family::Opus
-    }
-
     fn begin(&self, new: NewSession) -> Result<String, No> {
         let id = new.key;
         if self.world().checks_program {
@@ -190,7 +187,8 @@ impl Hands for Stand {
             task.cwd = new.folder;
             task.state = TaskState::Launching;
             task.facets.insert(FACET.into(), facet(&mission, role));
-            let started = Started::new(new.family, new.effort);
+            let mut started = Started::new(new.family, new.effort);
+            started.ultra = started.ultra.or(new.ultra.then_some(true));
             task.facets.insert(Started::FACET.into(), json!(started));
             if new.family.client() != Client::OpenCode {
                 // Its conversation, with the login that has it.
@@ -262,6 +260,7 @@ impl Hands for Stand {
         assert!(job.dir.join("brief.md").is_file(), "it has nothing to read");
         let mut world = self.world();
         world.turns.push(job.login.id.0.clone());
+        world.manager_args = job.model.to_vec();
         world.open = job.folders.iter().map(|at| at.to_path_buf()).collect();
         if world.real.is_some() {
             return job.call();
@@ -690,6 +689,55 @@ fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     assert!(!bed.worker(&id).owes);
     assert_eq!(bed.worker(&id).failed, 0);
     assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
+}
+
+#[test]
+fn a_manager_uses_the_level_of_the_mission_chat_before_the_default() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.stand.change(&format!("{id}-chat"), |task| {
+        let start = Started::new(Family::Opus, Some(Effort::Medium));
+        task.facets.insert(Started::FACET.into(), json!(start));
+    });
+    bed.wait(120);
+    let world = bed.stand.world();
+    assert_eq!(
+        world.manager_args,
+        ["--model", "opus", "--effort", "medium"]
+    );
+}
+
+#[test]
+fn a_manager_raises_only_the_level_after_two_repairs() {
+    let offer = |family| model_cache::Offer {
+        login: AccountId("one".into()),
+        family,
+        release: String::new(),
+        efforts: Effort::ALL.to_vec(),
+    };
+    for family in [Family::Opus, Family::Astra] {
+        let wish = Started::new(family, Some(Effort::Medium));
+        for (repairs, want) in [(0, Effort::Medium), (1, Effort::Medium), (2, Effort::Max)] {
+            let start = manager_start(&wish, Quality::Best, &offer(family), repairs);
+            assert_eq!(start, Started::new(family, Some(want)));
+        }
+        for (quality, level) in [
+            (Quality::Best, Effort::Max),
+            (Quality::Balanced, Effort::Medium),
+        ] {
+            let start = manager_start(&Started::new(family, None), quality, &offer(family), 0);
+            assert_eq!(start.effort, Some(level));
+        }
+    }
+    let mut wish = Started::new(Family::Opus, Some(Effort::Low));
+    wish.ultra = Some(true);
+    let start = manager_start(&wish, Quality::Best, &offer(Family::Astra), 0);
+    assert_eq!(start, Started::new(Family::Astra, Some(Effort::Medium)));
+    let neon = Started::new(Family::Neon, Some(Effort::Xhigh));
+    assert_eq!(
+        manager_start(&neon, Quality::Best, &offer(Family::Opus), 0).effort,
+        Some(Effort::Max)
+    );
 }
 
 #[test]
@@ -1916,6 +1964,91 @@ fn a_worker_waits_for_a_login_and_starts_by_itself() {
     assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
 }
 
+// A manager that names no level leaves it to the person's own one.
+#[test]
+fn a_worker_without_a_level_runs_at_the_persons_level() {
+    use vapor_proto::home::{Choice, Target};
+
+    let bed = Bed::new();
+    let best = Choice {
+        target: Target::Model(Family::Opus),
+        effort: Some(Effort::Max),
+        ultra: false,
+        folder: None,
+    };
+    let saved = crate::home::models::set_default(&bed.stand.state, best);
+    bed.stand.tokio.block_on(saved).unwrap();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    let task = bed.stand.state.get_task(&session).unwrap();
+    let started = Started::of(&task).unwrap();
+    let want = (Family::Opus, Some(Effort::Max));
+    assert_eq!((started.family, started.effort), want);
+}
+
+#[test]
+fn a_worker_inherits_ultra_only_from_the_mission() {
+    use vapor_proto::home::{Choice, Target};
+
+    for on in [false, true] {
+        let bed = Bed::new();
+        let saved = Choice {
+            target: Target::Model(Family::Opus),
+            effort: Some(Effort::Max),
+            ultra: !on,
+            folder: None,
+        };
+        let save = crate::home::models::set_default(&bed.stand.state, saved);
+        bed.stand.tokio.block_on(save).unwrap();
+        let id = bed.start("Uploads");
+        bed.stand.change(&format!("{id}-chat"), |task| {
+            let mut start = Started::new(Family::Opus, Some(Effort::Xhigh));
+            start.ultra = Some(on);
+            task.facets.insert(Started::FACET.into(), json!(start));
+        });
+        let mut actions = hire();
+        actions[0]["model"] = json!("astra");
+        actions[0]["client"] = json!("codex");
+        actions[0]["effort"] = json!("low");
+        bed.clients([says("w1 has it.", T0 + DAY, actions)]);
+        bed.wait(120);
+        bed.wait(30);
+        let session = bed.worker(&id).session.unwrap();
+        let task = bed.stand.state.get_task(&session).unwrap();
+        let started = Started::of(&task).unwrap();
+        assert_eq!(started.effort, Some(Effort::Xhigh));
+        assert_eq!(bed.worker(&id).effort, started.effort);
+        assert_eq!(started.ultra == Some(true), on);
+    }
+}
+
+#[test]
+fn a_worker_can_think_harder_but_cannot_switch_on_ultra() {
+    let low = Started::new(Family::Opus, Some(Effort::Low));
+    for (named, wanted) in [
+        (None, Effort::Medium),
+        (Some(Effort::Low), Effort::Medium),
+        (Some(Effort::High), Effort::High),
+        (Some(Effort::Ultra), Effort::Medium),
+        (Some(Effort::Persistent), Effort::Medium),
+    ] {
+        let worker = worker_start(&low, Quality::Best, Family::Astra, named);
+        assert_eq!(worker.effort, Some(wanted));
+        assert_ne!(worker.ultra, Some(true));
+        assert!(!worker.persistent);
+    }
+    let best = Started::new(Family::Opus, None);
+    let neon = worker_start(&best, Quality::Best, Family::Neon, None);
+    assert_eq!(neon.effort, Some(Effort::Xhigh));
+    let opus = worker_start(&best, Quality::Balanced, Family::Opus, None);
+    assert_eq!(opus.effort, Some(Effort::Medium));
+    let local = Started::new(Family::Local, None);
+    assert_eq!(
+        worker_start(&local, Quality::Best, Family::Local, None),
+        local
+    );
+}
+
 #[test]
 fn the_end_of_a_turn_counts_although_no_daemon_heard_of_it() {
     let bed = Bed::new();
@@ -2555,7 +2688,7 @@ fn a_chat_retry_waits_for_its_saved_folder() {
 
 /// One turn of a real client, to see by hand whether its installed version takes our options and
 /// gives an answer that counts. The mission is made up and lives in a temporary folder, but the
-/// turn uses up a little of the login. VAPOR_TEST_TURN is `claude`, `codex`, or `antigravity`
+/// turn uses up a little of the login. VAPOR_TEST_TURN is `claude` or `codex`
 /// and the folder of its login. VAPOR_TEST_STORY is a file such as this one, in which only the
 /// title and the brief must be there:
 ///
@@ -2649,8 +2782,11 @@ fn a_real_client_takes_a_turn() {
         };
         bed.db().add_to_mission(&id, &entry, bed.now()).unwrap();
     }
-    let mut providers = providers.into_iter();
-    login.provider = providers.find(|(name, _)| *name == client).unwrap().1;
+    login.provider = match client {
+        "claude" => ProviderKind::Claude,
+        "codex" => ProviderKind::Codex,
+        _ => panic!("The manager needs Claude Code or Codex."),
+    };
     login.id = AccountId(format!("{client}:real"));
     login.config_dir = Some(folder.into());
     bed.stand.world().real = Some(login);
