@@ -499,7 +499,7 @@ pub(super) struct Completions {
     closed: ClosedTurns,
     current: ClosedTurn,
     expected: Option<Fingerprint>,
-    aborted: bool,
+    pub(super) aborted: bool,
     bare_error: ErrorOwner,
     replay: Option<Replay>,
     id: Option<String>,

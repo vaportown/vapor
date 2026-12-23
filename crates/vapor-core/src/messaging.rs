@@ -5,7 +5,33 @@
 //! queued message may be typed into a wrapped session, whether to route it
 //! through `/btw` side-chat, and how to attach bidirectional reply handles.
 
-use vapor_proto::{MessageDeliveryMode, SessionDeliveryState};
+use vapor_proto::{MessageDeliveryMode, SessionDeliveryState, selection_effects::PREFIX};
+
+/// Who queues lines for a session, by the first segment of a line's key. Add a
+/// new sender here, and the daemon's test that goes through every line asks
+/// which of them are work and which are notices.
+pub const SENDERS: [&str; 9] = [
+    "ask",
+    crate::landing::MESSAGE_SOURCE,
+    "landing-ended",
+    "landing-queue",
+    "landing-recall",
+    "mission",
+    "msg",
+    "reply",
+    "shepherd",
+];
+
+/// Whether a line that Vapor typed only tells the session something. Every other
+/// line is work, and a session goes on with it after a limit. A merge is the one
+/// piece of news that asks for nothing.
+#[must_use]
+pub fn is_notice(prompt: &str) -> bool {
+    prompt
+        .trim()
+        .strip_prefix(PREFIX)
+        .is_some_and(crate::landing::is_merged_line)
+}
 
 /// Decision taken when a wrapper session polls for its next inbox message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,8 +140,7 @@ pub fn format_courteous_message(
 /// [`vapor_proto::selection_effects::MAX_TYPED`] without truncation.
 #[must_use]
 pub const fn max_inbox_text_chars(mode: MessageDeliveryMode) -> usize {
-    let base =
-        vapor_proto::selection_effects::MAX_TYPED - vapor_proto::selection_effects::PREFIX.len();
+    let base = vapor_proto::selection_effects::MAX_TYPED - PREFIX.len();
     match mode {
         MessageDeliveryMode::BtwSideChat => base - "/btw ".len(),
         MessageDeliveryMode::MainTurn | MessageDeliveryMode::UrgentInterrupt => base,
@@ -239,6 +264,20 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_merge_alone_is_a_notice_and_a_merge_with_anything_more_is_work(
+            prs in proptest::collection::vec(("[a-z]{1,6}/[a-z.-]{1,6}|[a-z]{0,6}", 1u64..999), 1..6),
+            more in "[a-z#,. ]{0,20}[a-z]",
+        ) {
+            let labels: Vec<String> = prs.iter().map(|(repo, pr)| format!("{repo}#{pr}")).collect();
+            let line = crate::landing::merged_line(&labels);
+            let typed = format!("{PREFIX}{line}");
+            prop_assert!(is_notice(&typed), "{}", typed);
+            for work in [line.clone(), format!("{typed} {more}"), format!("{PREFIX}{more}{line}")] {
+                prop_assert!(!is_notice(&work), "{}", work);
+            }
+        }
+
         #[test]
         fn actively_working_never_delivers_main_turn_and_human_active_never_delivers(
             mode_idx in 0u8..3,
