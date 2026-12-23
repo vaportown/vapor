@@ -219,10 +219,12 @@ print(json.dumps(answer))'
     def update(self):
         """Installs the new version while everything runs, and types `vapor`. Returns the new screen."""
         self.install(self.new)
-        if self.version() != self.old:
+        # From 0.8.0 on the service finds the new program by itself within a minute, and then `vapor` has nothing to say.
+        waits = self.old.startswith("0.7.")
+        if waits and self.version() != self.old:
             raise Miss(f"right after the installer the daemon is {self.version()}")
         screen = self.open()
-        if UPDATED not in self.typed.text():
+        if waits and UPDATED not in self.typed.text():
             raise Miss(f"`vapor` started the new service and said: {self.typed.text()[:300]}")
         self.runs(self.new)
         return screen
