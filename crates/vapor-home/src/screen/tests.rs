@@ -288,7 +288,7 @@ fn home() -> Home {
 fn need(id: &str, text: &str) -> vapor_proto::home::Need {
     vapor_proto::home::Need {
         id: id.into(),
-        kind: NeedKind::Permission,
+        kind: NeedKind::Question,
         from: "Rotate the keys".into(),
         client: None,
         session: None,
@@ -852,7 +852,7 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     }
     let away = away("The daemon isn't installed.", true);
     stage.screen.daemon(away, 5);
-    let words = "▎ text   Claude  Opus   The daemon isn't installed.";
+    let words = "▎ text   The daemon isn't installed.";
     assert_eq!(stage.text().concat().trim(), words);
 
     // The daemon never ran, but setup knows this computer and says what to do.
@@ -981,9 +981,28 @@ fn a_daemon_that_restarts_moves_nothing_and_one_that_stays_away_is_missed() {
     assert_eq!(stage.text(), before);
     stage.screen.settle(8_300);
     assert_eq!(stage.screen.wake_at(), None);
-    assert_eq!(stage.row(lost), stage.row("Claude  Opus") + 1);
+    assert!(stage.text().concat().contains(lost));
     stage.needs(3, Vec::new(), 9_000);
     assert_eq!(stage.text(), before);
+}
+
+#[test]
+fn words_about_the_daemon_move_nothing_that_stands_below() {
+    // They need two rows, or one, or one more than what Vapor said before.
+    for (cols, said) in [(40, false), (48, false), (80, false), (80, true)] {
+        let mut stage = Stage::new();
+        stage.screen.resize(cols, 24);
+        if said {
+            stage.parts[PROMPT].answer(Did::And(Then::Say("Nothing to start.".into())));
+            stage.press(Code::Enter, 500);
+        }
+        let (before, below) = (stage.text(), usize::from(stage.row("count")));
+        let words = "The daemon isn't running. Run `vapor daemon start`.";
+        stage.screen.daemon(away(words, true), 1_000);
+        let now = stage.text();
+        assert!(now[below - 2].ends_with("start`."), "{now:#?}");
+        assert_eq!(now[below..], before[below..]);
+    }
 }
 
 #[test]
