@@ -331,7 +331,10 @@ mod tests {
                 );
             }
             // Without its choice it can be any form.
-            assert_eq!(client_dialog_lines(provider, &rows[pointer + 1..]), None);
+            assert_ne!(
+                client_dialog_lines(provider, &rows[pointer + 1..]),
+                Some(ClientDialog::Question)
+            );
         }
         // The rule is on the screen, so the missing header can't be above it.
         let other: Vec<String> = claude

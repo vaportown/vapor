@@ -43,6 +43,7 @@ pub fn menu_waits(provider: ProviderKind, lines: &[String], cols: usize) -> bool
             // Its footer stands under a menu as it does under the editor.
             let is_footer = |row: &str| {
                 antigravity_screen::model_footer(row)
+                    || antigravity_screen::only_model(row)
                     || starts_with_ci(row.trim_start(), "esc to cancel")
             };
             let end = lines
