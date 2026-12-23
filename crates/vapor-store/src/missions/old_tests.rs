@@ -466,7 +466,7 @@ fn nothing_in_the_database_ties_missions_to_forum_any_more() {
     drop(db);
 
     let db = VaporStore::open(&path, HOST).unwrap();
-    let left = "SELECT name FROM sqlite_schema WHERE type='trigger' AND sql LIKE '%mission_%'
+    let left = "SELECT name FROM sqlite_schema WHERE type='trigger' AND sql GLOB '*mission_*'
                 AND (tbl_name='notifications' OR tbl_name GLOB 'plugin_forum__*')";
     let left = db.read_missions(|conn| conn.query(left, &[])).unwrap();
     let left: Vec<_> = left.iter().map(|row| row.text(0)).collect();
