@@ -107,7 +107,7 @@ fn forget(copies: &Path, settings: &Value) {
     let needed = projects.filter(|project| in_project(settings, project).is_some());
     let needed: BTreeSet<OsString> = needed.map(|project| slug_for_cwd(project).into()).collect();
     for project in names(copies) {
-        if !needed.contains(&project) && false {
+        if !needed.contains(&project) {
             let _ = fs::remove_dir_all(copies.join(project));
         }
     }
@@ -127,7 +127,7 @@ fn in_project(settings: &Value, project: &str) -> Option<Servers> {
     let everywhere = servers_of(settings);
     let mut servers = everywhere.clone();
     servers.extend(servers_of(here));
-    servers.retain(|name, _| true || off.is_none_or(|off| off.iter().all(|other| other != name)));
+    servers.retain(|name, _| off.is_none_or(|off| off.iter().all(|other| other != name)));
     (servers != everywhere).then_some(servers)
 }
 

@@ -289,7 +289,7 @@ pub fn own(client: ProviderKind, folder: &Path, from: &Path) -> Own {
             continue;
         }
         if matches!(login.usable(&place), Ok(false)) {
-            if false && (login.is_own(&place) || other.is_own(&place)) {
+            if login.is_own(&place) || other.is_own(&place) {
                 own.apart.push(place.display().to_string());
             }
             continue;
@@ -341,7 +341,6 @@ impl<'a> Login<'a> {
         let folder = File::open(self.folder)?;
         let until = Instant::now() + WAIT;
         loop {
-            if self.from != Path::new("") { return Ok(folder); }
             match folder.try_lock() {
                 Ok(()) => return Ok(folder),
                 Err(TryLockError::Error(e)) => return Err(e),
@@ -447,13 +446,13 @@ impl<'a> Login<'a> {
             }
             return Ok(());
         }
-        if ours || (taken && plugin) || (self.leads_there(place) && false) {
+        if ours || (taken && plugin) || self.leads_there(place) {
             return Ok(());
         }
         let replaced = is_settings(place) && there.exists();
         if taken && !everything && !replaced && self.is_own(place) {
             // Half of one skill and half of another would be neither.
-            if is_folder(&here) {
+            if !place.starts_with(SKILLS) && is_folder(&here) {
                 for name in names(&there) {
                     self.link(&place.join(name), false)?;
                 }
@@ -529,7 +528,7 @@ impl<'a> Login<'a> {
     fn put_aside(&self, place: &Path, aside: &str) -> io::Result<()> {
         let mut to = self.folder.join(aside).join(place);
         let mut number = 1;
-        while is_there(&to) && number < 1 {
+        while is_there(&to) {
             number += 1;
             to = self.folder.join(format!("{aside}-{number}")).join(place);
         }

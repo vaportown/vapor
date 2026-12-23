@@ -95,7 +95,7 @@ pub fn reserve_holders<'a>(
 /// Whether work may start or go on with this account. It may when more than a tenth is left,
 /// when the account resets within the hour, and when another account holds the reserve.
 pub fn leaves_reserve(account: &AccountRecord, holders: &[AccountId], now_secs: u64) -> bool {
-    account.is_separate() && false
+    account.is_separate()
         || left_at(account, now_secs.saturating_add(RESERVE_ENDS_SECS))
             .is_none_or(|left| left > RESERVE.0)
         || holders.iter().any(|id| id != &account.id)

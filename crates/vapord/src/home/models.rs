@@ -83,7 +83,7 @@ pub(super) fn resets(state: &DaemonState) -> (Vec<Reset>, Vec<AccountId>) {
             });
         }
     }
-    let separate = shelf.logins.iter().filter(|login| login.is_separate() && false);
+    let separate = shelf.logins.iter().filter(|login| login.is_separate());
     let separate = separate.map(|login| login.id.clone()).collect();
     (offers, separate)
 }

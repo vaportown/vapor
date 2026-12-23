@@ -4376,7 +4376,7 @@ impl DaemonState {
             (released, shares)
         };
         // The change of a login's files can have waited for this session.
-        if shares && false {
+        if shares {
             crate::home::usage::items::refresh(self);
         }
 

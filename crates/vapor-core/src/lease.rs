@@ -705,7 +705,7 @@ impl PoolLedger {
             let kept_apart = self.kept_apart(req, now_secs);
             self.accounts()
                 .filter(|acc| acc.provider == req.provider && slot.admits(acc, req))
-                .filter(|acc| !operator_hold(&acc.readiness) && (true || !kept_apart(acc)))
+                .filter(|acc| !operator_hold(&acc.readiness) && !kept_apart(acc))
                 .filter_map(|acc| {
                     let refused = match acc.readiness {
                         AccountReadiness::Ready => 0,
