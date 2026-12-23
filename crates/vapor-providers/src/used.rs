@@ -81,9 +81,6 @@ pub struct Place {
     at: u64,
     /// Stands for the bytes before `at`. When it is another one, somebody wrote the file anew.
     mark: u64,
-    /// Whether `at` is inside a line that is passed over.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    inside: bool,
     #[serde(default)]
     memory: Memory,
 }
@@ -107,7 +104,7 @@ impl Place {
         limit: u64,
     ) -> io::Result<(Vec<Answer>, bool)> {
         let len = file.metadata()?.len();
-        if self.at > len || self.before(file)? != self.mark {
+        if self.before(file)? != self.mark {
             *self = Self::default();
         }
         file.seek(SeekFrom::Start(self.at))?;
@@ -122,10 +119,10 @@ impl Place {
                 break;
             }
             self.at += read;
-            if whole && !self.inside {
+            // The end of a line that is too long isn't one, so nobody can read it.
+            if whole {
                 answers.extend(writer.read(&line, own, &mut self.memory));
             }
-            self.inside = !whole;
         }
         let more = self.at < len && self.at - from >= limit;
         self.mark = self.before(file)?;

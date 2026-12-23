@@ -158,8 +158,8 @@ def four_panes(home):
 
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True)
 def copied_twice(home):
-    """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing, and the closed session comes back
-    with the newest copy."""
+    """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing. The closed session comes back
+    with the newest copy, from the list and by the ID that the conversation began with."""
     claudes(home, "ben", "cem", week_resets=60)
     home.plan(**{"Fix the upload": [["work", 1], ["say", "Step 1 is done."], ["work", 1], ["limit", "week", 60 * 3600]],
                  "ontinu": [["work", 4], ["say", "Step 2 is done."], ["work", 1], ["limit", "week", 90 * 3600]]})
@@ -191,11 +191,17 @@ def copied_twice(home):
     home.app.key("enter")
     me.sees("1 closed")
     me.tap("1 closed")
-    me.sees("Find in titles", "Fix the upload")
+    me.sees("closed · all", "Fix the upload")
     me.tap("Fix the upload")
     again = until(lambda: next((c for c in home.clients() if c["pid"] != last["pid"]), None), "it doesn't come back")
     home.check((again["id"], again["login"]) == (last["id"], last["login"]), f"it comes back with {again['id']} on {again['login']}, and {last['id']} is the newest")
     home.front("Step 3 is done.", picture="again")
+    home.app.type("/exit")
+    home.app.key("enter")
+    until(lambda: not home.clients(), "the session doesn't end")
+    home.app.open("by-id", ["vapor", "sessions", "resume", first["id"]], home.root / "work")
+    by_id = until(lambda: next(iter(home.clients()), None), lambda: f"the first ID opens nothing: {home.app.text()[-300:]}", 30)
+    home.check(by_id["id"] == last["id"], f"the first ID opens {by_id['id']}, and {last['id']} is the newest")
 
 
 @journey("limit.switch", limit=200, new=True)
@@ -271,7 +277,9 @@ def no_login(home):
     me.picture("empty")
     text = me.text()
     first_reset = re.search(r"No login has room until (\S+)", text)[1]
-    home.check(first_reset in text.split("Codex ana", 1)[1][:80], f"the item says {first_reset}, and the row of Codex another time")
+    # A narrow row says `6:42p`.
+    codex = re.split("Codex ana|Cdx ana", text, maxsplit=1)[1][:80]
+    home.check(first_reset.rstrip("m") in codex, f"the item says {first_reset}, and the row of Codex another time: {codex}")
     row = text.rsplit("Fix the upload", 1)[1][:160]
     home.check(first_reset in row, f"the session doesn't name the first reset, {first_reset}: {row}")
     me.tap("Fix the upload")

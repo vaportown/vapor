@@ -11,6 +11,7 @@ pub mod browser;
 pub mod claude;
 pub mod claude_auth;
 pub mod claude_login;
+pub mod claude_payer;
 pub mod claude_reset;
 pub mod claude_running;
 pub mod claude_settings;
