@@ -238,8 +238,9 @@ pub(crate) fn account_runway(account: &AccountRecord) -> String {
     }
 }
 
-/// One line of text with control and direction characters blanked.
-fn label(text: &str) -> String {
+/// One line of text with control and direction characters blanked. What another program chose,
+/// such as the name of a folder, is printed through this, so that it stays text in its own row.
+pub(crate) fn label(text: &str) -> String {
     let unsafe_char = |c: char| {
         c.is_control()
             || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
@@ -257,7 +258,20 @@ pub(crate) fn session_table_header() -> String {
     )
 }
 
-pub(crate) fn format_task_state(state: TaskState) -> &'static str {
+/// One session in the table of `vapor sessions`.
+pub(crate) fn session_row(task: &TaskRecord) -> String {
+    label(&format!(
+        "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
+        task.id,
+        format_task_state(task.state),
+        task.project,
+        task.provider.as_str(),
+        task.title,
+        task.headline
+    ))
+}
+
+fn format_task_state(state: TaskState) -> &'static str {
     match state {
         TaskState::Launching => "launching",
         TaskState::Working => "working",
@@ -324,18 +338,8 @@ fn table(tasks: &[TaskRecord], scheduled: Option<&MissionList>, kept: Option<&Ke
         )
         .unwrap();
     }
-    for t in tasks {
-        writeln!(
-            result,
-            "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
-            label(&t.id),
-            format_task_state(t.state),
-            label(&t.project),
-            t.provider.as_str(),
-            label(&t.title),
-            label(&t.headline)
-        )
-        .unwrap();
+    for task in tasks {
+        writeln!(result, "{}", session_row(task)).unwrap();
     }
     if result.is_empty() {
         return "No sessions yet. Run `vapor dispatch <prompt...>` to start one.\n".into();
