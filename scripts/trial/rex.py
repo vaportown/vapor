@@ -174,7 +174,7 @@ class App:
     def __init__(self, path, cols, rows):
         self.views, self.fitted, self.shown, self.pages, self.fronts = {}, {}, None, [], []
         self.window = (cols, rows, 10, 20, "dark")
-        self.todo, self.lock = queue.Queue(), threading.RLock()
+        self.todo, self.lock, self.fitting = queue.Queue(), threading.RLock(), threading.Lock()
         self.rex = Rex(path, "app", self.event)
         self.call = self.rex.call
         self.call("session.attach_all", event_scope="all")
@@ -225,17 +225,19 @@ class App:
             self.fit(group)
 
     def fit(self, group):
-        """Every pane fills the window, because this stand-in shows one at a time."""
-        with self.lock:
-            cols, rows, w, h, theme = now = self.window
-            panes = [b["block_id"] for tab in self.views[group].get("windows") or [] for b in blocks(tab)]
-            new = [b for b in panes if self.fitted.get(b) != now]
-            self.fitted.update({b: now for b in new})
-        if new:
-            self.call("session.own_block", session_id=group, block_ids=new, mode="take")
-        for b in new:
-            self.call(TERMINAL + "set_theme", session_id=group, block_id=b, args=THEMES[theme])
-            self.call(TERMINAL + "resize", session_id=group, block_id=b, args={"columns": cols, "rows": rows, "cell_width_px": w, "cell_height_px": h})
+        """Every pane fills the window, because this stand-in shows one at a time. Two threads come here: one at a time, or an older size
+        could reach Rex last."""
+        with self.fitting:
+            with self.lock:
+                cols, rows, w, h, theme = now = self.window
+                panes = [b["block_id"] for tab in self.views[group].get("windows") or [] for b in blocks(tab)]
+                new = [b for b in panes if self.fitted.get(b) != now]
+                self.fitted.update({b: now for b in new})
+            if new:
+                self.call("session.own_block", session_id=group, block_ids=new, mode="take")
+            for b in new:
+                self.call(TERMINAL + "set_theme", session_id=group, block_id=b, args=THEMES[theme])
+                self.call(TERMINAL + "resize", session_id=group, block_id=b, args={"columns": cols, "rows": rows, "cell_width_px": w, "cell_height_px": h})
 
     def show(self, group, tab=None):
         if group not in self.views:
