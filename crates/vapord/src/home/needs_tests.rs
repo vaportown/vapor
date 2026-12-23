@@ -9,12 +9,14 @@ use axum::http::StatusCode;
 use tower::ServiceExt;
 use vapor_events::Trust;
 use vapor_notify::menu::{self, Menu, Report, Took};
-use vapor_notify::{Origin, Refs, Urgency};
+use vapor_notify::{Origin, Urgency};
 use vapor_proto::home::{ACT, Client, HomeRequest};
+use vapor_proto::missions::Author;
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttentionKind, PoolEvent, ProviderKind, SessionActivity,
     SessionId, TaskAttention,
 };
+use vapor_store::missions::NewMission;
 use vapor_store::notifications::{Write, fresh_id};
 
 const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
@@ -92,7 +94,10 @@ fn content(title: &str, session: Option<&str>, request: &str) -> Content {
 
 /// Opens a record as `vapor ask` does.
 fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request: &str) -> String {
-    let content = content(title, session, request);
+    open(state, content(title, session, request), at)
+}
+
+fn open(state: &DaemonState, content: Content, at: u64) -> String {
     let id = fresh_id().unwrap();
     let w = Write {
         host: &state.host_id().0,
@@ -102,7 +107,7 @@ fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request
         now: Timestamp::from_millis(at),
     };
     let db = state.vapor_store().unwrap();
-    let key = title.replace(' ', "-");
+    let key = content.title.replace(' ', "-");
     db.open_notification(w, &id, &key, content)
         .unwrap()
         .unwrap();
@@ -259,6 +264,68 @@ async fn an_item_goes_with_its_session_and_a_late_answer_hears_why() {
         let late = answer(&state, need.id, need.seen, first.clone()).await;
         assert_eq!(late, says("The session is closed."));
     }
+}
+
+// The wrapper of a session that was killed reports no end.
+#[tokio::test]
+async fn an_item_goes_with_a_session_that_was_killed() {
+    let state = state();
+    let db = state.vapor_store().unwrap();
+    let mission = NewMission {
+        key: "a".into(),
+        title: "Ship 0.8".into(),
+        brief: "Ship the new version.".into(),
+        folder: "/w".into(),
+        by: Author::Person,
+    };
+    let (mission, _) = db.create_mission(&mission, 1).unwrap();
+    let mut killed = std::process::Command::new("true").spawn().unwrap();
+    killed.wait().unwrap();
+    let one = wrapped(&state, "s1", killed.id()).await;
+    let store = ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    let mut kept = content("Go on?", Some(&one), TEXT);
+    kept.refs.mission = Some(mission.id);
+    open(&state, kept, 2);
+    prompts(&state, "s1", Some("git push needs approval"));
+    assert_eq!(read(&state).len(), 3);
+
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+    let left = || {
+        let needs = read(&state).into_iter();
+        needs.map(|need| need.text).collect::<Vec<_>>()
+    };
+    assert_eq!(left(), ["Go on?"], "it belongs to the mission");
+    let late = answer(&state, store.clone(), "1".into(), Given::One("0".into())).await;
+    assert_eq!(late, Err(No::new(Refusal::Gone, "The session is closed.")));
+
+    records::tick(&state, now()).unwrap();
+    let end = db.notification(&store).unwrap().unwrap().life.resolution;
+    assert_eq!(end.unwrap().reason, Reason::Withdrawn);
+    assert_eq!(left(), ["Go on?"]);
+    // It starts again, and its client asks for the same thing.
+    session(&state, "s1").await;
+    prompts(&state, "s1", Some("git push needs approval"));
+    assert_eq!(left(), ["Go on?", "git push needs approval"]);
+}
+
+// The client in a closed pane runs on for a minute, so that Rex can bring the pane back.
+#[tokio::test]
+async fn an_item_is_back_with_its_pane() {
+    let state = state();
+    let one = session(&state, "s1").await;
+    ask(&state, "Which store?", Some(&one), 1, CHOICE);
+    let closed = |task: &mut TaskRecord| {
+        let facets = &mut task.facets;
+        facets.insert(actions::ENDED.into(), json!(actions::Ended::Closed));
+    };
+    state.change_session(&one, closed).await;
+    assert_eq!(read(&state), []);
+    records::tick(&state, now()).unwrap();
+    let back = |task: &mut TaskRecord| {
+        task.facets.remove(actions::ENDED);
+    };
+    state.change_session(&one, back).await;
+    assert_eq!(read(&state)[0].text, "Which store?");
 }
 
 // "It changed" would say that nothing was pressed, and the client may be at work already.
@@ -493,6 +560,7 @@ async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
     let put_off = ["third", "own/note", "second", "first"];
     assert_eq!(order(&state), put_off);
     let restarted = DaemonState::new(Default::default(), Some(path), None);
+    restarted.reload_tasks();
     assert_eq!(order(&restarted), put_off);
 
     let gone = later(&state, "ntf_none".into()).await.unwrap_err();
