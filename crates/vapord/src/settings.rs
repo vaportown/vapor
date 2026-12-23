@@ -442,16 +442,18 @@ fn prepare(
 
 async fn change(
     state: &DaemonState,
-    to: BTreeMap<Setting, bool>,
+    mut to: BTreeMap<Setting, bool>,
     quality: Option<Quality>,
     confirm: bool,
-    readers: SummaryReaders,
 ) -> Reply {
+    // Reject conflicting answers before writing any part of the list.
+    // Older screens also send confirm, so that alone cannot add readers.
+    let approved = match to.remove(&Setting::SummarizeWithClaudeCodexAntigravity) {
+        None => false,
+        Some(true) if to.insert(Setting::SummarizeSessions, true).is_none() => true,
+        Some(_) => return Err(failed("Check the summary setting and try again.")),
+    };
     let _writer = state.usage_notes().settings.writer.lock().await;
-    // Keeping summaries on can change which clients may read them. The
-    // first-run confirmation alone never grants that permission.
-    let approved = readers == SummaryReaders::ClaudeCodexAntigravity
-        && to.get(&Setting::SummarizeSessions) == Some(&true);
     let reader = state.clone();
     let changes =
         crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
@@ -461,7 +463,7 @@ async fn change(
         usage::set_same_client(state, !on).await?;
     }
     if approved {
-        sessions::save_summaries(state, Some(readers)).await?;
+        sessions::save_summaries(state, Some(SummaryReaders::ClaudeCodexAntigravity)).await?;
     } else if let Some(on) = changes.summaries {
         sessions::set_summaries(state, on).await?;
     }
@@ -496,22 +498,12 @@ pub(crate) async fn set_choices(
     quality: Option<Quality>,
     confirm: bool,
 ) -> Reply {
-    set_with_readers(state, to, quality, confirm, SummaryReaders::default()).await
-}
-
-async fn set_with_readers(
-    state: &DaemonState,
-    to: BTreeMap<Setting, bool>,
-    quality: Option<Quality>,
-    confirm: bool,
-    readers: SummaryReaders,
-) -> Reply {
     #[cfg(test)]
     assert_ne!(state.effective_home_dir(), crate::state::default_home_dir());
     // A dropped connection must not release the lock while a file is still being written.
     let state = state.clone();
     crate::spawn_background(async move {
-        let result = change(&state, to, quality, confirm, readers).await;
+        let result = change(&state, to, quality, confirm).await;
         home::touch(&state);
         result
     })
@@ -567,6 +559,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_summary_answer_on_the_wire_identifies_the_notice() {
+        let dir = crate::TempDir::new("summary-answer");
+        let state = daemon(&dir);
+        let send = |line| home::carry_out(&state, serde_json::from_str(line).unwrap());
+        let notice = || {
+            read(&state)
+                .row(SummarizeSessions)
+                .unwrap()
+                .says()
+                .to_owned()
+        };
+        let old = r#"{"do":"set","to":{"summarize-sessions":true},"confirm":true}"#;
+        assert_eq!(send(old).await, HomeReply::Done);
+        assert_eq!(notice(), SummaryReaders::Claude.notice());
+        for invalid in [
+            r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":false}}"#,
+            r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":true,"summarize-sessions":false}}"#,
+        ] {
+            assert!(matches!(send(invalid).await, HomeReply::Refused { .. }));
+            assert_eq!(notice(), SummaryReaders::Claude.notice());
+        }
+        let yes = r#"{"do":"set","to":{"summarize-with-claude-codex-antigravity":true}}"#;
+        assert_eq!(send(yes).await, HomeReply::Done);
+        assert_eq!(notice(), SummaryReaders::ClaudeCodexAntigravity.notice());
+    }
+
+    #[tokio::test]
     async fn only_an_answer_to_the_new_notice_allows_another_summary_reader() {
         use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
         let dir = crate::TempDir::new("summary-readers");
@@ -591,14 +610,13 @@ mod tests {
         set(&state, choices.into(), true).await.unwrap();
         assert_eq!(policy(&state).vendors(), [Claude]);
         assert_eq!(notice(&state), SummaryReaders::Claude.notice());
-        set_with_readers(&state, [(ClaimResets, false)].into(), None, false, readers)
+        set(&state, [(ClaimResets, false)].into(), false)
             .await
             .unwrap();
         assert_eq!(policy(&state).vendors(), [Claude]);
 
-        set_with_readers(&state, choices.into(), None, true, readers)
-            .await
-            .unwrap();
+        let accepted = choices.map(|(setting, on)| (setting.answer(on, readers.notice()), on));
+        set(&state, accepted.into(), true).await.unwrap();
         let approved = policy(&state);
         assert_eq!(approved.vendors(), [Claude, Codex, Antigravity]);
         assert_eq!(notice(&state), readers.notice());
@@ -608,21 +626,13 @@ mod tests {
         );
         drop(state);
         let state = daemon(&dir);
-        set_with_readers(&state, choices.into(), None, true, readers)
-            .await
-            .unwrap();
+        set(&state, accepted.into(), true).await.unwrap();
         set(&state, choices.into(), true).await.unwrap();
         assert_eq!(policy(&state).revision(), approved.revision());
         assert_eq!(notice(&state), readers.notice());
-        set_with_readers(
-            &state,
-            [(SummarizeSessions, false)].into(),
-            None,
-            false,
-            readers,
-        )
-        .await
-        .unwrap();
+        set(&state, [(SummarizeSessions, false)].into(), false)
+            .await
+            .unwrap();
         assert!(!policy(&state).enabled);
         assert!(policy(&state).fallbacks.is_empty());
         set(&state, [(SummarizeSessions, true)].into(), false)
@@ -634,9 +644,7 @@ mod tests {
         let custom = db
             .set_auto_summary(&state.host_id().0, "claude", 10, 1, 1)
             .unwrap();
-        set_with_readers(&state, choices.into(), None, true, readers)
-            .await
-            .unwrap();
+        set(&state, accepted.into(), true).await.unwrap();
         assert_eq!(policy(&state).revision(), custom.revision());
         assert_eq!(
             notice(&state),
@@ -660,6 +668,26 @@ mod tests {
             notice(&state),
             "Session text goes to Claude or Codex, at most 1 cent a day."
         );
+    }
+
+    /// Someone who has had summaries for a while accepts the longer list of readers. Their running
+    /// sessions began before that answer, and still get their titles and chapters: the worker
+    /// leaves out every session that began before `since`.
+    #[tokio::test]
+    async fn second_look_more_readers_keep_the_sessions_that_are_being_summarized() {
+        let dir = crate::TempDir::new("summary-readers-since");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let before = db.set_auto_summary(&host, "all", 20, 2, 1).unwrap();
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting.answer(true, notice), true));
+        set(&state, choices.into(), true).await.unwrap();
+        let after = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        assert_eq!(after.vendors().len(), 3);
+        assert_eq!(after.since, before.since);
     }
 
     #[test]
