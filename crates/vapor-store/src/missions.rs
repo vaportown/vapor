@@ -410,8 +410,11 @@ fn append_with_key(
         .first()
         .ok_or("The log entry wasn't stored.")?
         .get_u64(0);
+    // While archived, updated dates the archive in the list. Late reports
+    // still advance the revision and have their own times in the log.
     conn.execute_cached(
-        "UPDATE missions SET revision=revision+1,updated=max(updated,?2) WHERE id=?1",
+        "UPDATE missions SET revision=revision+1,
+             updated=CASE WHEN status='archived' THEN updated ELSE max(updated,?2) END WHERE id=?1",
         &[id.into(), now.into()],
     )?;
     Ok(seq)
@@ -923,7 +926,7 @@ impl VaporStore {
                      check_at=?7,max_workers=?8,models=?9,done=CASE WHEN ?10 THEN 0 ELSE done END,
                      revision=revision+1,
                      brief_revision=CASE WHEN ?10 THEN revision+1 ELSE brief_revision END,
-                     updated=max(updated,?11) WHERE id=?1",
+                     updated=CASE WHEN status='archived' THEN updated ELSE max(updated,?11) END WHERE id=?1",
                 &[
                     id.into(),
                     title.into(),
@@ -992,13 +995,15 @@ impl VaporStore {
             }
             // Even two changes between looks need a fresh decision about the panes.
             conn.execute_cached(
-                "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1 WHERE id=?1",
+                "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1,
+                     updated=CASE WHEN ?2='archived' THEN ?6 ELSE updated END WHERE id=?1",
                 &[
                     id.into(),
                     word(&status)?.into(),
                     or_null(check_at.map(|at| run_at.map_or(at, |run| at.min(run)))),
                     or_null(run_at),
                     status_line.into(),
+                    now.into(),
                 ],
             )?;
             note(conn, id, words, now)?;
@@ -1185,7 +1190,8 @@ impl VaporStore {
             conn.execute_cached(
                 "UPDATE missions SET manager=?2,busy=?3,status=?4,status_line=?5,done=?6,
                      check_at=?7,run_at=?8,read_to=max(read_to,?9),revision=revision+1,
-                     updated=max(updated,?10) WHERE id=?1",
+                     updated=CASE WHEN status='archived' THEN updated
+                                  WHEN ?4='archived' THEN ?10 ELSE max(updated,?10) END WHERE id=?1",
                 &[
                     step.id.as_str().into(),
                     step.manager.as_str().into(),

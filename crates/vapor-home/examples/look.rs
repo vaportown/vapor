@@ -357,7 +357,7 @@ fn site() -> Home {
             "Codex A" => "Codex team",
             "Claude B" => "Claude work",
             "Claude A" => "Claude personal",
-            "Antigravity A" => "Antigravity personal",
+            "Antigravity A" => "Antigravity work",
             _ => return false,
         };
         login.name = name.into();

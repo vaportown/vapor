@@ -1163,6 +1163,68 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     Ok(week.kinds)
 }
 
+// [missions.stop]
+#[test]
+fn archiving_again_finds_a_chat_reopened_while_a_worker_was_closing() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.asks(0, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    let chat = "m-0-chat";
+    week.missions[0].record.status = Status::Archived;
+    week.look(0, |view| view.look())?;
+    assert!(
+        week.carries_out(
+            0,
+            Do::Close {
+                session: chat.into()
+            }
+        )
+        .is_none()
+    );
+    week.look(0, |view| view.look())?;
+    assert!(week.missions[0].busy);
+    assert!(!week.missions[0].manager.chat.closing);
+
+    // The person visits the chat and archives the mission again between looks.
+    week.missions[0].record.status = Status::Paused;
+    let session = week.sessions.get_mut(chat).unwrap();
+    session.alive = true;
+    session.stopped = false;
+    session.does(Doing::Idle { since: week.now }, week.now, None);
+    week.missions[0].record.status = Status::Archived;
+    week.keeps()?;
+    assert!(!week.sessions[chat].alive);
+    assert!(!week.sessions["m-0-w1"].alive);
+    assert!(!week.missions[0].busy);
+    Ok(())
+}
+
+// [missions.turn]
+#[test]
+fn a_withdrawal_cancels_only_earlier_asks_for_its_key() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.now += 120;
+    week.keeps()?;
+    let (turn, _) = week.missions[0].run.unwrap();
+    let ask = |key: &str| Act::Ask {
+        key: key.into(),
+        question: "Release today?".into(),
+        choices: Vec::new(),
+    };
+    let withdraw = |key: &str| Act::Withdraw { key: key.into() };
+    let answer = week.answer(vec![ask("a"), withdraw("b"), ask("b"), withdraw("a")]);
+    week.look(0, |view| view.ended(turn, answer))?;
+    let questions = &week.missions[0].questions;
+    assert_eq!(questions.len(), 1);
+    assert!(questions.contains_key("b"));
+    Ok(())
+}
+
 #[test]
 fn a_failed_replay_keeps_the_folder_of_a_worker_rex_already_accepted() -> Result<(), String> {
     for retry in [false, true] {

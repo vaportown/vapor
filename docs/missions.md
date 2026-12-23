@@ -21,6 +21,8 @@ vapor mission resume "Tutorial"
 
 Pausing stops new starts. Check the log for work already in progress. Archive a mission with `vapor mission archive "Tutorial"` and bring it back with `vapor mission reopen "Tutorial"`.
 
+After you archive the last mission, the mission count stays on the screen in dim text for seven days. Select the count to see the list. Choose **Open** to read a chat while the mission stays paused, or **Resume** to start work again.
+
 ## What happens without you
 
 The manager runs in `vapord`. It wakes a model on one of your logins when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
