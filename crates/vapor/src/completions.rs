@@ -103,6 +103,10 @@ const SETTING_NAMES: &[&str] = &[
     "renew-sign-ins",
 ];
 
+pub(super) fn switches() -> &'static [&'static str] {
+    &SETTING_NAMES[1..]
+}
+
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "claude",
@@ -405,7 +409,7 @@ fn generate_bash() -> String {
                 {}) COMPREPLY=( $(compgen -W 'on off --json' -- "$cur") ); return 0 ;;
                 on|off|best|balanced) COMPREPLY=( $(compgen -W '--json' -- "$cur") ); return 0 ;;
             esac"#,
-                SETTING_NAMES[1..].join("|")
+                switches().join("|")
             );
         }
         if spec.name == "doctor" {
@@ -501,7 +505,7 @@ fn generate_zsh() -> String {
                 {}) _values 'setting' 'on' 'off' '--json'; return ;;
                 on|off|best|balanced) _values 'output' '--json'; return ;;
             esac"#,
-                SETTING_NAMES[1..].join("|")
+                switches().join("|")
             );
         }
         if spec.name == "doctor" {
@@ -589,7 +593,7 @@ fn generate_fish() -> String {
             let _ = writeln!(
                 out,
                 "complete -c vapor -n '{condition}; and contains -- (commandline -opc)[-1] {}' -a 'on off'",
-                SETTING_NAMES[1..].join(" ")
+                switches().join(" ")
             );
             let _ = write!(
                 condition,
@@ -751,7 +755,7 @@ mod tests {
         use vapor_proto::settings::{Quality, Setting};
 
         assert_eq!(SETTING_NAMES[0], Quality::NAME);
-        assert_eq!(SETTING_NAMES[1..], Setting::ALL.map(Setting::name));
+        assert_eq!(switches(), Setting::ALL.map(Setting::name));
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
             let script = generate(shell);
             for &name in SETTING_NAMES {
