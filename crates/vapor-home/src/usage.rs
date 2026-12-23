@@ -17,7 +17,7 @@ mod head;
 mod rows;
 
 use crate::curve;
-use crate::fit::Token;
+use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, about, until, when};
 use crate::layout::is_blank;
 use crate::run::Event;
@@ -450,26 +450,26 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
     rows.collect()
 }
 
-/// The sessions that run on this login.
-fn sessions(login: &Login, home: &Home, width: usize, cx: &Cx) -> Vec<Line> {
+/// The sessions that run on this login, in rows like those of their own list.
+fn sessions(login: &Login, home: &Home, width: u16, cx: &Cx) -> Vec<Line> {
     let on_it = |session: &&Session| {
         session.login.as_ref() == Some(&login.id) && session.state != SessionState::Closed
     };
-    let row = |session: &Session| {
-        let title = Piece::new(Tone::Text, format!(" {}", session.title));
-        let age = age(cx.now, session.updated);
-        let right = if width >= 60 {
-            format!("{:<14}{age:>4}", tiles::model(session))
-        } else {
-            age
-        };
-        Line {
-            tap: Some(Tap(format!("open {}", session.id))),
-            right: vec![Piece::new(Tone::Dim, right)],
-            ..Line::new("", vec![tiles::sign(session, home), title])
-        }
+    let sessions: Vec<_> = home.sessions.iter().filter(on_it).collect();
+    let row = |session: &&Session| {
+        let sign = Token::of(tiles::sign(session, home)).cells(1);
+        let title = Token::title(Tone::Text, &*session.title, 24);
+        let age = Token::new(Tone::Dim, age(cx.now, session.updated));
+        let right = vec![tiles::model_word(session), age.cells(4).ends()];
+        (vec![sign, title], right)
     };
-    home.sessions.iter().filter(on_it).map(row).collect()
+    let rows: Vec<_> = sessions.iter().map(row).collect();
+    let rows = fit::table(&rows, width).into_iter().zip(sessions);
+    let rows = rows.map(|(line, session)| Line {
+        tap: Some(Tap(format!("open {}", session.id))),
+        ..line
+    });
+    rows.collect()
 }
 
 /// Both limits of a login with their curves, what else there is to know, and its sessions.
@@ -503,7 +503,7 @@ fn more(login: &Login, home: &Home, cx: &Cx) -> Vec<Line> {
     }
     lines.extend(blank(space));
     lines.extend(facts(login, home, has_day, width, cx));
-    let sessions = sessions(login, home, width, cx);
+    let sessions = sessions(login, home, cx.width, cx);
     if !sessions.is_empty() {
         lines.push(Line::blank());
         lines.extend(sessions);
@@ -1007,7 +1007,7 @@ impl Usage {
             // While the other parts are there, the list of all sessions names the login. Only a
             // list that has the column to itself hears of no limit.
             let hides = self.whole && cx.room.is_none();
-            let sessions = hides.then(|| sessions(login, home, room, cx));
+            let sessions = hides.then(|| sessions(login, home, width, cx));
             if let Some(sessions) = sessions.filter(|rows| !rows.is_empty()) {
                 lines.push(Line::blank());
                 lines.extend(sessions);
