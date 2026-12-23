@@ -1444,6 +1444,7 @@ fn only_words(from: &FromDaemon) -> bool {
         chapters,
         closed: None,
         summaries: None,
+        settings: None,
         needs: None,
         missions: None,
         usage: None,
