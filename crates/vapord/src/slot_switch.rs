@@ -1615,7 +1615,8 @@ mod tests {
 
         // The listener's local origin, not the placement string, has to
         // survive both renewal and a daemon restart.
-        assert!(state.renew_lease(lease.token, 600).await.unwrap());
+        let renewal = state.renew_lease(lease.token, 600).await.unwrap();
+        assert_eq!(renewal, vapor_core::Renewal::Kept);
         let state = DaemonState::load_for_host(
             Default::default(),
             Some(tmp.path().join("pool.json")),

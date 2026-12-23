@@ -497,8 +497,10 @@ pub(super) async fn run(running: Running) -> Result<i32, String> {
         session,
     } = running;
     let mut handlers = JoinSet::new();
+    let mut minute = tokio::time::interval(Duration::from_secs(60));
     loop {
         tokio::select! {
+            _ = minute.tick() => vapor_os::process::clear_orphans(child.id().as_slice()),
             result = child.wait() => {
                 let status = result.map_err(|_| "OpenCode stopped unexpectedly.")?;
                 handlers.shutdown().await;
