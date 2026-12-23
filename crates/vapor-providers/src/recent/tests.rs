@@ -353,9 +353,92 @@ fn claude_code_tells_what_it_did() {
         "Used tracker find_issue crash\n None open",
         "Asked And the docs",
         "Asked /review 12",
-        "Ran sleep 9",
     ];
     assert_eq!(told(ProviderKind::Claude), expected);
+}
+
+#[test]
+fn claude_waits_for_permission_and_keeps_refusal_instructions_out_of_the_preview() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        calls("1", "Bash", json!({"command": "make report"})),
+        calls("2", "PowerShell", json!({"command": "make index"})),
+    ]));
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[
+        back("2", "hidden", json!("User rejected tool use")),
+        back(
+            "1",
+            "The user doesn't want to proceed with this tool use. hidden",
+            Value::Null,
+        ),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Used Command make index\n!refused",
+        ]
+    );
+}
+
+#[test]
+fn codex_distinguishes_declined_commands_from_failed_exits() {
+    let mut bench = Bench::new(ProviderKind::Codex);
+    let command = |status: &str, code: Value| {
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "status": status, "command": ["sh", "-c", "cat notes"],
+            "parsed_cmd": [{"type": "read", "path": "notes"}], "exit_code": code}}})
+    };
+    bench.add(&lines(&[
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "status": "declined", "command": ["make", "report"],
+            "aggregated_output": "hidden"}}}),
+        command("declined", Value::Null),
+        command("in_progress", Value::Null),
+        command("unknown", Value::Null),
+        command("failed", Value::Null),
+        command("failed", json!(2)),
+        command("completed", json!(0)),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Used Command cat notes\n!refused",
+            "Used Command cat notes\n!failed",
+            "Ran cat notes\n!Exit code 2",
+            "Read notes",
+        ]
+    );
+}
+
+#[test]
+fn antigravity_hides_proposals_and_reports_denials_without_the_clients_instructions() {
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    let call = |cmd: &str| json!({"name": "run_command", "args": {"CommandLine": cmd}});
+    let result = |step: u64, status: &str, text: &str| json!({"type": "GENERIC", "step_index": step, "status": status, "content": text});
+    bench.add(&lines(&[
+        json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE",
+            "tool_calls": [call("make report"), call("make index")]}),
+        result(2, "WAITING", ""),
+    ]));
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[
+        result(2, "CANCELED", "hidden"),
+        result(
+            3,
+            "ERROR",
+            "Created At: 10:00\nUser denied permission to run command: hidden",
+        ),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Used Command make index\n!refused",
+        ]
+    );
 }
 
 #[test]

@@ -160,8 +160,8 @@ impl Shelf {
         self.changed = true;
         self.entries.push_back(Entry {
             call: call.to_owned(),
-            // A named edit call is a proposal until its result arrives.
-            open: kind == MomentKind::Edited && !call.is_empty(),
+            // A command or edit can still be refused until its result arrives.
+            open: matches!(kind, MomentKind::Ran | MomentKind::Edited) && !call.is_empty(),
             moment: Moment {
                 at: self.now,
                 kind,
@@ -250,11 +250,16 @@ fn printed(moment: &mut Moment, text: &str, code: i64) {
     }
 }
 
-/// The tool ran, but the file stayed as it was. Replace the proposed lines even
-/// when the client gave no reason.
-fn unsuccessful_edit(moment: &mut Moment, refused: bool) {
+/// Keep the proposal and its outcome. The client's instructions to the model
+/// and the lines of a proposed edit don't belong in the preview.
+fn unsuccessful(moment: &mut Moment, refused: bool) {
+    let tool = match moment.kind {
+        MomentKind::Ran => "Command ",
+        MomentKind::Edited => "Edit ",
+        _ => "",
+    };
     moment.kind = MomentKind::Used;
-    moment.text.insert_str(0, "Edit ");
+    moment.text.insert_str(0, tool);
     (moment.added, moment.removed) = (None, None);
     let outcome = if refused { "refused" } else { "failed" };
     came_back(moment, outcome, LineKind::Failed);
