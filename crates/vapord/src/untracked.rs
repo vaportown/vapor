@@ -4,8 +4,9 @@
 //! Finds a Claude conversation that was started outside Vapor, so `vapor sessions resume
 //! <conversation-id>` can open it under the wrapper.
 //!
-//! Reads only directory listings, file times, and the `cwd` field of transcript records
-//! near the end of a transcript. Never a credential.
+//! Reads only directory listings, file times, the `cwd` field of transcript records near the
+//! end of a transcript, and the ID of the conversation that a copy was made from. Never a
+//! credential.
 
 use std::path::{Path, PathBuf};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
@@ -53,6 +54,34 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         )
 }
 
+fn harnesses<'a>(home: &Path, accounts: &'a [AccountRecord]) -> Vec<(&'a AccountRecord, PathBuf)> {
+    let claude = accounts
+        .iter()
+        .filter(|a| a.provider == ProviderKind::Claude);
+    claude.map(|a| (a, profile_of(a, home))).collect()
+}
+
+/// Harness profiles first, so a copy a harness owns wins a tie with the default one.
+fn profiles(home: &Path, harnesses: &[(&AccountRecord, PathBuf)]) -> Vec<PathBuf> {
+    let mut profiles: Vec<PathBuf> = Vec::new();
+    let owned = harnesses.iter().map(|(_, dir)| dir.clone());
+    for dir in owned.chain([home.join(".claude")]) {
+        if !profiles.iter().any(|seen| same_dir(seen, &dir)) {
+            profiles.push(dir);
+        }
+    }
+    profiles
+}
+
+/// Whether Claude Code made conversation `id` as a copy of `original`, or of a copy of it.
+pub(crate) fn is_copy(home: &Path, accounts: &[AccountRecord], id: &str, original: &str) -> bool {
+    let profiles = profiles(home, &harnesses(home, accounts));
+    let from = |id: &String| claude::find_conversation_anywhere(&profiles, id)?.copied_from();
+    // A session keeps 32 earlier conversations. More steps than that lead in a circle.
+    let mut chain = std::iter::successors(Some(id.to_owned()), from).take(33);
+    chain.any(|id| id == original)
+}
+
 /// Finds Claude conversation `id` in the profile of every Claude harness in `accounts`
 /// and in the default profile `<home>/.claude`, and says where to resume its newest copy.
 /// `Ok(None)` when no profile keeps it.
@@ -66,22 +95,8 @@ pub(crate) fn locate(
     id: &str,
     now_secs: u64,
 ) -> Result<Option<Untracked>, String> {
-    let harnesses: Vec<(&AccountRecord, PathBuf)> = accounts
-        .iter()
-        .filter(|a| a.provider == ProviderKind::Claude)
-        .map(|a| (a, profile_of(a, home)))
-        .collect();
-    // Harness profiles first, so a copy a harness owns wins a tie with the default one.
-    let mut profiles: Vec<PathBuf> = Vec::new();
-    for dir in harnesses
-        .iter()
-        .map(|(_, dir)| dir.clone())
-        .chain([home.join(".claude")])
-    {
-        if !profiles.iter().any(|seen| same_dir(seen, &dir)) {
-            profiles.push(dir);
-        }
-    }
+    let harnesses = harnesses(home, accounts);
+    let profiles = profiles(home, &harnesses);
     let Some(found) = claude::find_conversation_anywhere(&profiles, id) else {
         return Ok(None);
     };
@@ -220,6 +235,41 @@ mod tests {
                 .is_none()
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Claude Code starts a copy with its own records, and each one it copied names the original.
+    #[test]
+    fn a_copy_leads_back_to_its_original_and_a_cleared_conversation_does_not() {
+        let root = temp_dir("copies");
+        let (home, a, b) = (root.join("home"), root.join("a"), root.join("b"));
+        let id = |n: u8| format!("0f8e6c1a-000{n}-4222-8333-444455556666");
+        let write = |profile: &Path, n: u8, from: Option<u8>| {
+            let path = claude::conversation_path(profile, "/work", &id(n));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let own = serde_json::json!({"type": "session-owner", "sessionId": id(n)});
+            let mut row = serde_json::json!({"type": "user", "sessionId": id(n)});
+            if let Some(from) = from {
+                row["forkedFrom"] = serde_json::json!({"sessionId": id(from), "messageUuid": "m"});
+            }
+            fs::write(path, format!("{own}\nnot json\n{row}\n")).unwrap();
+        };
+        write(&a, 1, None);
+        write(&b, 2, Some(1));
+        write(&a, 3, Some(2));
+        write(&a, 4, None);
+        write(&a, 5, Some(6));
+        write(&b, 6, Some(5));
+        let accounts = [
+            harness("claude:a", ProviderKind::Claude, Some(&a)),
+            harness("claude:b", ProviderKind::Claude, Some(&b)),
+        ];
+        let copy = |n, of| is_copy(&home, &accounts, &id(n), &id(of));
+        assert!(copy(2, 1), "for another login");
+        assert!(copy(3, 1), "a copy of a copy");
+        assert!(!copy(1, 2), "the original is no copy");
+        assert!(!copy(4, 1), "after /clear");
+        assert!(!copy(5, 1), "a circle ends");
+        assert!(!copy(9, 1), "a file that is gone");
     }
 
     #[test]

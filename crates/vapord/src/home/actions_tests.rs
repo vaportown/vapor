@@ -5,8 +5,8 @@ use super::*;
 use crate::rex_link::tests::{FakeRex, groups, until, willing};
 use std::fs;
 use std::path::PathBuf;
-use vapor_proto::PoolEvent;
 use vapor_proto::home::Rex;
+use vapor_proto::{AccountId, PoolEvent};
 use vapor_providers::claude::conversation_path;
 
 /// A daemon with this Rex, and a login of two clients.
@@ -890,6 +890,44 @@ async fn a_conversation_from_outside_becomes_one_session() {
         panic!("{asked:?}")
     };
     assert_eq!(pane["folder"], *folder);
+}
+
+/// Claude Code copies a conversation for another login, and only the copy grows. `/clear` leaves
+/// one behind that is complete.
+#[tokio::test]
+async fn the_old_id_of_a_copy_leads_to_the_session_that_goes_on() {
+    const NOW: &str = "0f8e6c1a-2222-4222-8333-444455556666";
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let (folder, _) = conversation(&state);
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let db = state.vapor_store().unwrap();
+    for id in [CONVERSATION, NOW] {
+        let mut task = working(&state);
+        task.provider = ProviderKind::Claude;
+        task.account_id = Some(AccountId("claude:a".into()));
+        let native = json!({"provider": "claude", "id": id, "account_id": "claude:a"});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), native);
+        state.hold_tasks().upsert(task.clone());
+        db.upsert_task(&task).unwrap();
+        let sid = trail_session_id("claude", id).unwrap();
+        db.remember_chapter_source(&state.host_id().0, &task, "birth", &sid)
+            .unwrap();
+    }
+    let login = state.effective_home_dir().join("logins/claude");
+    let file = conversation_path(&login, &folder, NOW);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let write = |from: Value| {
+        let own = json!({"type": "session-owner", "sessionId": NOW});
+        let first = json!({"type": "user", "cwd": folder, "sessionId": NOW, "forkedFrom": from});
+        fs::write(&file, format!("{own}\n{first}\n")).unwrap();
+    };
+    write(json!({"sessionId": CONVERSATION}));
+    assert_eq!(resume(&state, CONVERSATION).await, Ok(Some("one".into())));
+    write(Value::Null);
+    let other = resume(&state, CONVERSATION).await.unwrap().unwrap();
+    assert_ne!(other, "one");
 }
 
 #[tokio::test]
