@@ -6682,7 +6682,9 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     my $key = "";
     my $left = {tenths};
     my $ticks = {ticks};
-    print $question;
+    # As one frame, as Claude Code draws it: the choices without the row under them are a menu
+    # that nobody knows, and the terminal would hear at once that it waits for the person.
+    print "\033[?2026h$question\033[?2026l";
     while ($left-- > 0) {{
         for (1 .. $ticks) {{
             print "\033[?2026h\033[?2026l" if $ticks > 1;
@@ -14309,9 +14311,9 @@ exit 8
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit,
         real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit,
+        real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit,
         real_pty_claude_whose_rows_moved_goes_on_after_the_five_hour_limit,
-        real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
         real_pty_codex_resume_by_id_starts_the_login_that_holds_the_conversation,
