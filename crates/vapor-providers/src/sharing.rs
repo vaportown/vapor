@@ -140,7 +140,7 @@ pub fn source(rows: &[AccountRecord], client: ProviderKind, home: &Path) -> Opti
         .filter_map(|(sharing, is_usual, folder)| match sharing {
             Sharing::Separate => None,
             _ if is_usual => Some((0, usual.clone())),
-            Sharing::With(from) => Some((1, from.into())),
+            Sharing::With(from) if Path::new(from).is_dir() => Some((1, from.into())),
             _ if folder.starts_with(&made_by_vapor) => Some((4, folder)),
             _ => Some((2, folder)),
         });
@@ -331,7 +331,9 @@ impl<'a> Login<'a> {
             return Ok(());
         }
         let Some(usable) = self.usable(place) else {
-            return Ok(());
+            let say = format!("{} can't be read", there.display());
+            let unread = io::Error::new(io::ErrorKind::InvalidData, say);
+            return if everything { Err(unread) } else { Ok(()) };
         };
         let ours = self.is_ours(place);
         let taken = !ours && is_there(&here);
@@ -341,14 +343,16 @@ impl<'a> Login<'a> {
             .always
             .iter()
             .any(|name| place == Path::new(name));
-        if !usable || !always && !there.exists() {
-            return match () {
-                () if ours => fs::remove_file(&here),
-                () if taken && usable && everything && !plugin => self.put_aside(place, BEFORE),
-                () => Ok(()),
-            };
+        if !usable || (!always && !there.exists()) {
+            if ours {
+                return fs::remove_file(&here);
+            }
+            if taken && usable && everything && !plugin {
+                return self.put_aside(place, BEFORE);
+            }
+            return Ok(());
         }
-        if ours || plugin && taken || self.leads_there(place) {
+        if ours || (taken && plugin) || self.leads_there(place) {
             return Ok(());
         }
         let replaced = is_settings(place) && there.exists();
@@ -374,7 +378,7 @@ impl<'a> Login<'a> {
 
     /// Whether another login can use what the first one has at `place`. Settings that name an
     /// account, a key, or another service stay with their login. `None` when they can't be
-    /// read, for example because somebody is writing them.
+    /// read, because somebody writes them right now or made a mistake in them.
     fn usable(&self, place: &Path) -> Option<bool> {
         if !is_settings(place) {
             return Some(true);
