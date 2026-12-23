@@ -1495,11 +1495,9 @@ impl DaemonState {
         session: &vapor_proto::SessionId,
         account: &AccountId,
         now: u64,
-    ) -> Option<(ProviderKind, vapor_proto::ModelTier)> {
-        self.inner
-            .ledger
-            .read()
-            .await
+    ) -> Option<(ProviderKind, Option<vapor_proto::ModelTier>)> {
+        let ledger = self.inner.ledger.read().await;
+        ledger
             .leases()
             .filter(|lease| {
                 &lease.session_id == session
@@ -1507,7 +1505,10 @@ impl DaemonState {
                     && lease.expires_at_secs > now
             })
             .max_by_key(|lease| lease.token.0)
-            .map(|lease| (lease.provider, lease.tier))
+            .map(|lease| (lease.provider, Some(lease.tier)))
+            // A registration retried after an outage can outlive its lease.
+            // The login still identifies the client, but not the model tier.
+            .or_else(|| ledger.get_account(account).map(|row| (row.provider, None)))
     }
 
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
@@ -1619,7 +1620,7 @@ impl DaemonState {
             .registration_route(&req.session_id, &req.account_id, now)
             .await
             .filter(|(provider, _)| *provider == req.provider)
-            .map(|(_, tier)| tier);
+            .and_then(|(_, tier)| tier);
         let (task, invalidated) = {
             let mut store = self
                 .inner

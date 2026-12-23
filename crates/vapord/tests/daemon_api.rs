@@ -1741,6 +1741,55 @@ async fn a_started_session_can_register_the_replacement_without_a_receipt() {
 }
 
 #[tokio::test]
+async fn registration_recovers_a_move_after_the_daemon_missed_it_and_the_lease_expired() {
+    let mut old = launching("one", "switch");
+    old.session_id = Some(SessionId("switch".into()));
+    old.account_id = Some(AccountId("claude:a".into()));
+    old.tier = Some(ModelTier::Frontier);
+    old.state = TaskState::Waiting;
+    old.attention = Some(TaskAttention {
+        kind: AttentionKind::Limit,
+        message: "Waiting for usage".into(),
+        since_secs: 1,
+    });
+    let mock = Arc::new(MockRexClient::new());
+    let (_dir, state) = state_with("late-switch", &mock, std::slice::from_ref(&old));
+    let login = make_account("codex:b", ProviderKind::Codex);
+    let request = AttachTaskRequest {
+        session_id: old.session_id.clone().unwrap(),
+        account_id: login.id.clone(),
+        host_id: Some(state.host_id().clone()),
+        pid: std::process::id(),
+        rex_block: old.rex_block.clone(),
+        native_session_id: Some("new-conversation".into()),
+    };
+    state.ledger().write().await.upsert_account(login);
+    let moved = state
+        .attach_task(&old.id, request.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.provider, ProviderKind::Codex);
+    assert_eq!(moved.account_id.as_ref(), Some(&request.account_id));
+    assert_eq!(moved.tier, None);
+    assert_eq!(moved.state, TaskState::Working);
+    assert_eq!(moved.attention, None);
+    assert_eq!(
+        moved.facets[vapor_proto::NATIVE_SESSION_FACET],
+        serde_json::json!({"id":"new-conversation","provider":"codex","account_id":"codex:b"})
+    );
+
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: request.session_id.clone(),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    let again = state.attach_task(&old.id, request).await.unwrap().unwrap();
+    assert_eq!(again.state, TaskState::Idle);
+}
+
+#[tokio::test]
 async fn the_session_follows_the_committed_client_during_overlapping_leases() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
         .with_rex_client(Arc::new(MockRexClient::new()));
