@@ -5,6 +5,7 @@
 //! writes, and the test reads the commands that the daemon sends.
 
 use super::*;
+use std::fs::OpenOptions;
 
 /// The commands that Rex got.
 pub(crate) type Asked = Arc<Mutex<Vec<Value>>>;
@@ -40,9 +41,14 @@ impl FakeRex {
 
     /// A daemon that has this Rex.
     pub(crate) fn daemon(&self) -> DaemonState {
+        self.give(DaemonState::new(Default::default(), None, None))
+    }
+
+    /// Gives this Rex to a daemon.
+    pub(crate) fn give(&self, state: DaemonState) -> DaemonState {
         let program = self.home.path().join("rex");
         let client = crate::rex_client::CliRexClient::with_binary(program);
-        let state = DaemonState::new(Default::default(), None, None)
+        let state = state
             .with_home_dir(self.home.path().to_owned())
             .with_rex_client(Arc::new(client));
         keep_open(&state);
@@ -257,12 +263,12 @@ async fn a_jump_asks_the_app_only_when_the_group_changes() {
     focus(&state, "b-2", None).await.unwrap();
     let asked: Vec<_> = list(&rex)
         .iter()
-        .map(|ask| ["group", "block", "tab", "show", "from"].map(|key| ask[key].clone()))
+        .map(|ask| ["group", "block", "show", "from"].map(|key| ask[key].clone()))
         .collect();
     let expected = json!([
-        ["s-1", "b-2", "w-2", false, "b-1"],
-        ["s-2", "b-3", "w-3", true, "b-1"],
-        ["s-1", "b-2", "w-2", true, null],
+        ["s-1", "b-2", false, "b-1"],
+        ["s-2", "b-3", true, "b-1"],
+        ["s-1", "b-2", true, null],
     ]);
     assert_eq!(json!(asked), expected);
 }
@@ -327,6 +333,59 @@ async fn the_link_comes_back_after_rex_restarts_in_the_middle_of_a_jump() {
     let _second = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     focus(&state, "b-2", Some("b-1")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rex_that_stops_answering_makes_way_for_a_new_connection() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    // It gets one command, and stays silent and alive.
+    let _stuck = fake.serve(groups(), move |_| held.recv().ok().and(None));
+    until(&state, Rex::Connected).await;
+    // From here on, only the limits end the waiting.
+    time::pause();
+    // More than a pipe holds. Nobody may wait for room in it.
+    let jumps = (0..2_000).map(|_| focus(&state, "b-2", Some("b-1")));
+    for jump in futures_util::future::join_all(jumps).await {
+        assert_eq!(jump, Err(silent()));
+    }
+    time::resume();
+    until(&state, Rex::Connecting).await;
+    let _next = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    focus(&state, "b-2", Some("b-1")).await.unwrap();
+    drop(hold);
+}
+
+#[tokio::test]
+async fn a_rex_that_stays_silent_from_the_start_is_started_again() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let out = fake.out();
+    let starts = move || OpenOptions::new().write(true).open(out).unwrap();
+    let _silent = crate::blocking::run(starts).await.unwrap();
+    time::pause();
+    for _ in 0..=OPEN.as_secs() / SOON.as_secs() {
+        assert_eq!(ready(&state).await, Err(silent()));
+    }
+    time::resume();
+    until(&state, Rex::NotRunning).await;
+}
+
+#[tokio::test]
+async fn an_opening_that_nobody_wants_any_more_is_never_sent() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let opened = open_if(&state, new_pane("one"), |_| {}).await.unwrap();
+    assert_eq!(opened, Opened::Unsure);
+    assert_eq!(runs(&list(&rex)), ["group"]);
+    // Once it went out, its answer names the pane, whatever happens in the meantime.
+    let opened = open_if(&state, new_pane("one"), |send| send()).await;
+    let (group, block) = ("made-Sessions".into(), "b-new".into());
+    assert_eq!(opened.unwrap(), Opened::Pane { group, block });
 }
 
 #[tokio::test]

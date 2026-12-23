@@ -203,7 +203,8 @@ impl Hands for Stand {
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No> {
         let task = self.state.get_task(session).unwrap();
         if ended(&task).is_some() {
-            if !mission_receipts::allow(&self.state.effective_home_dir(), session).unwrap() {
+            let home = self.state.effective_home_dir();
+            if !mission_receipts::allow(&home, session, key).unwrap() {
                 return Err(No::new(Refusal::Failed, "This session is still closing."));
             }
             self.change(session, |task| {
@@ -836,6 +837,67 @@ async fn settling_a_mission_closes_the_unclaimed_pane_only() {
     assert_eq!(closed, [&json!("b-1")]);
 }
 
+#[tokio::test]
+async fn a_pane_that_opens_into_a_pause_starts_nothing_and_closes() {
+    use crate::home::actions::{self, tests::with_logins};
+    use crate::rex_link::tests::{FakeRex, groups, tab, until, willing};
+    use vapor_proto::home::Rex;
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let (fake, data) = (FakeRex::new(), tempfile::tempdir().unwrap());
+    let state = with_logins(fake.give(daemon(data.path()))).await;
+    let db = state.vapor_store().unwrap();
+    let new = NewMission {
+        key: "uploads".into(),
+        title: "Uploads".into(),
+        brief: "Fix uploads.".into(),
+        folder: "/".into(),
+        by: Author::Person,
+    };
+    let id = db.create_mission(&new, T0).unwrap().0.id;
+    let key = format!("{id}-w1");
+    let opening = json!({"opening": {"since": T0, "asked": false}});
+    let worker = json!({"name": "w1", "model": "fable", "brief": "", "key": key, "stage": opening});
+    let manager = json!({ "workers": [worker] }).to_string();
+    let sql = SqliteConn::open_file(&state.database_path().unwrap()).unwrap();
+    let change = "UPDATE missions SET manager=?1 WHERE id=?2";
+    let changed = sql.execute(change, &[manager.as_str().into(), id.as_str().into()]);
+    assert_eq!(changed, Ok(1));
+
+    let (host, mission) = (state.host_id().0.clone(), id.clone());
+    let rex = fake.serve(groups(), move |ask| {
+        let mut reply = willing(ask)?;
+        if ask["run"] == "open" {
+            // The person pauses while Rex opens the pane.
+            let pause = MissionAct::Pause;
+            db.set_mission(&host, &mission, pause, T0).unwrap();
+            let group =
+                json!({"id": "made-Missions", "name": "Missions", "tabs": [tab("w-9", "b-new")]});
+            reply["layout"] = json!({ "groups": [group] });
+        }
+        Some(reply)
+    });
+    until(&state, Rex::Connected).await;
+    let new = NewSession {
+        family: Family::Fable,
+        mission: Some((id.clone(), Role::Worker)),
+        ..chat(&id, &key)
+    };
+    actions::begin(&state, new).await.unwrap();
+    let block = state.get_task(&key).unwrap().rex_block;
+    assert_eq!(block.as_deref(), Some("b-new"));
+    let home = state.effective_home_dir();
+    assert!(
+        !mission_receipts::claim(&home, &key, 1),
+        "it works in a paused mission"
+    );
+    assert_eq!(actions::settle(&state, &key).await, Settled::Never);
+    let asked = rex.lock().unwrap();
+    let closed = asked.iter().filter(|ask| ask["run"] == "close");
+    let closed: Vec<_> = closed.map(|ask| &ask["block"]).collect();
+    assert_eq!(closed, [&json!("b-new")]);
+}
+
 #[test]
 fn a_pause_on_either_side_of_the_reply_settles_only_an_unstarted_pane() {
     for (started, early) in [(false, true), (true, true), (false, false), (true, false)] {
@@ -1131,7 +1193,7 @@ async fn reopening_waits_for_a_writable_receipt_before_asking_rex() {
     let home = state.effective_home_dir();
     let receipt = folder_of(&state).join("starts/docs");
     std::fs::create_dir_all(&receipt).unwrap();
-    let error = mission_receipts::allow(&home, "docs").unwrap_err();
+    let error = mission_receipts::allow(&home, "docs", "again").unwrap_err();
     let no = reopen(&state, "docs", "again", None).await.unwrap_err();
     assert_eq!(no.1, mission_receipts::start_error(&error));
     assert!(ended(&state.get_task("docs").unwrap()).is_some());
