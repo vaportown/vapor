@@ -21,15 +21,13 @@ def second_claude(home, **more):
     return "harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com"
 
 
-# Hours until the first login has room again, rounded up to a whole minute: 185 to 245 seconds. The service reads each login 180 seconds
-# after its start, and the next time at 360. So these sessions only go on in time if it reads once more after the reset.
-SOON = 185 / 3600
-
-
-def five_end(folder):
-    """When the five hours of the login in this folder end, by the reading that Vapor has. The client's refusal names the same time, because
-    a limit never moves the end of its window."""
-    return json.loads((folder / "trial.json").read_text())["five_resets"]
+def third_claude(home):
+    """A login whose five hours are used up when the day begins, and when they end: after 185 to 245 seconds. The service reads each login
+    180 seconds after its start, and the next time at 360. So a session only goes on there in time if it reads once more after the reset. No
+    session starts there, because one whose own login is back within ten minutes stays and waits."""
+    carl = home.login("claude", "carl@example.com", ".claude-carl", week_resets=72, five=100, five_resets=185 / 3600)
+    end = json.loads((carl / "trial.json").read_text())["five_resets"]
+    return ("harness", "add", "--provider", "claude", "--config-dir", str(carl), "--email", "carl@example.com"), end
 
 
 def turn(step, *seconds):
@@ -39,12 +37,14 @@ def turn(step, *seconds):
 
 @journey("limit.switch", "limit.other-client", "limit.wait", "limit.safe", limit=420)
 def one_session(home):
-    """Two logins of Claude Code, then Codex, a wait until the first login has room again, and back to it."""
-    ana = home.login("claude", week_resets=24, five_resets=SOON)
+    """Two logins of Claude Code, then Codex, a wait until a third login of Claude Code has room again, and back to Claude Code there."""
+    home.login("claude", week_resets=24, five_resets=2)
     add = second_claude(home, week_resets=48)
+    third, back = third_claude(home)
     home.login("codex", week_resets=72)
     home.begin()
     home.vapor(*add)
+    home.vapor(*third)
     home.plan(**{"Fix the upload": [*turn(1), ["work", 900]], GOES_ON: turn(2, 7200)})
     me = home.screen()
     home.start_session("Fix the upload", "opus", "max")
@@ -69,15 +69,14 @@ def one_session(home):
         home.check(len(home.calls("prompt")) == step, f"Vapor typed more than one text before step {step}")
 
     until(lambda: any(r["step"] == "say" for r in home.calls("step")), "step 1 isn't done")
-    back = five_end(ana)
-    home.tell("Fix the upload", "steps", steps=[["limit", "five", back - time.time() - 1]])
+    home.tell("Fix the upload", "steps", steps=[["limit", "five", 7200]])
     goes_on(2, "claude", "ben@example.com", "Copied to ben@example.com", 7200)
     goes_on(3, "codex", "ana@example.com", "Continued in Codex, ana@example.com")
     until(lambda: here["pid"] in [c["pid"] for c in home.clients() if c["state"] == "limit"], "Codex reaches no limit", 30)
     home.front("No login has room", picture="waits")
     me.sees("Fix the upload", "limit")
     me.picture("waits")
-    goes_on(4, "claude", "ana@example.com", "You are continuing", within=300)
+    goes_on(4, "claude", "carl@example.com", "You are continuing", within=300)
     late = home.calls("prompt")[3]["at"] - back
     home.say(f"it went on {late:.0f} s after the reset")
     home.check(0 <= late < 45, f"it went on {late:.0f} s after the reset")
@@ -95,11 +94,13 @@ def one_session(home):
 @journey("limit.switch", "limit.wait", "limit.safe", limit=420)
 def four_sessions(home):
     """Four sessions share a login when it is used up, and each goes on once with the next one. That one is used up, too, so they
-    wait together. After the first login's reset each goes on once more."""
-    ana = home.login("claude", week_resets=24, five_resets=SOON)
+    wait together. After a third login's reset each goes on once more."""
+    home.login("claude", week_resets=24, five_resets=2)
     add = second_claude(home, week_resets=48)
+    third, _ = third_claude(home)
     home.begin()
     home.vapor(*add)
+    home.vapor(*third)
     names = ["Fix the upload", "Sort the photos", "Write the letter", "Test the door"]
     home.plan(**{name: [["work", 900]] for name in names}, **{GOES_ON: [["work", 900]]})
     me = home.screen()
@@ -113,11 +114,10 @@ def four_sessions(home):
 
     here = until(lambda: all_on("ana@example.com"), "not all four work on the first login", 60)
     sessions = {c["session"] for c in here}
-    for login, within in (("ben@example.com", 90), ("ana@example.com", 320)):
+    for login, within in (("ben@example.com", 90), ("carl@example.com", 320)):
         before = len(home.calls("prompt"))
-        seconds = five_end(ana) - time.time() - 1 if before == 4 else 7200
         for c in here:
-            home.tell(c["session"], "steps", steps=[["say", "Half of it is done."], ["limit", "five", seconds]])
+            home.tell(c["session"], "steps", steps=[["say", "Half of it is done."], ["limit", "five", 7200]])
         here = until(lambda: all_on(login), lambda: f"not all four go on with {login}: {[(c['login'], c['state']) for c in home.clients()]}", within)
         me.picture(login.split("@")[0])
         home.check({c["session"] for c in here} == sessions, "a session was lost, or a new one came")
