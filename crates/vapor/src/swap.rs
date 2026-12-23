@@ -4321,7 +4321,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     router.forget_draft_at(input_at_detection);
                     parked_transcript_failure = None;
                     suppressed_limit_epoch = None;
-                } else if let Some(reason) = screen_limit
+                } else if (screen_limit.is_some() || !free && limit.reported)
                     && quiet >= self.config.pace.idle_settle
                     && !limit.walked
                     && !limit.redeemed
@@ -4329,6 +4329,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .hold_kind()
                         .is_none_or(|kind| kind == AttentionKind::Limit)
                 {
+                    // Text in the editor hides the limit from the reading of the screen.
+                    let reason = screen_limit.unwrap_or("Usage limit reached");
                     let next = if free {
                         "Vapor goes on by itself a minute after your last key."
                     } else {

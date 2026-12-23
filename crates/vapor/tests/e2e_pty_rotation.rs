@@ -3370,11 +3370,12 @@ exit 8
         (outcome.active_account_id.0, screen.as_string(), events)
     }
 
+    /// What the input is called, the client and its limit, the input, and the redraw.
+    type InputCase<'a> = (&'a str, (ProviderKind, &'a str), &'static [u8], &'a str);
+
     /// The cases of `input_while_waiting` in which the session did not move, or said that it
     /// gave up.
-    fn waits_that_ended(
-        cases: &[(&str, (ProviderKind, &str), &'static [u8], &str)],
-    ) -> Vec<String> {
+    fn waits_that_ended(cases: &[InputCase<'_>]) -> Vec<String> {
         std::thread::scope(|scope| {
             let runs: Vec<_> = cases
                 .iter()
