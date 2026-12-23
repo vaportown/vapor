@@ -10,7 +10,7 @@
 mod permission;
 
 use crate::VaporClient;
-use crate::shared::{answer, request_id, terminal_safe, token};
+use crate::shared::{answer, request_id, terminal_safe};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -396,16 +396,10 @@ async fn serves(client: &VaporClient) -> Result<(), String> {
 }
 
 async fn send(client: &VaporClient, path: &str, body: &Value) -> Result<Value, String> {
-    let token = token(client).await?;
-    let (status, reply) = client
-        .v2_send(
-            "POST",
-            path,
-            Some(body.to_string().as_bytes()),
-            Some(&token),
-            Duration::from_secs(10),
-        )
-        .await?;
+    let body = body.to_string();
+    let wait = Duration::from_secs(10);
+    let sent = crate::shared::send(client, "POST", path, Some(body.as_bytes()), wait);
+    let (status, reply) = sent.await?;
     write_result(path, status, &reply)
 }
 

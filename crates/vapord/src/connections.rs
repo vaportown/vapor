@@ -6,12 +6,14 @@
 //! rely on. `checked_name_text` passes its text through until its callers let go of it.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use crate::events_v2::Guard;
 use crate::http::Peer;
 use crate::state::DaemonState;
+use crate::tokens::Writer;
 
 impl DaemonState {
     pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {
@@ -101,6 +103,37 @@ pub(crate) fn from_session(
     Err(refuse(
         StatusCode::FORBIDDEN,
         "only a program that runs in this session can do this",
+    ))
+}
+
+/// Refuses a request about what belongs to `session`, such as its inbox, unless that session
+/// or the person sends it. A wrapper sends no token here, so its process counts.
+pub(crate) fn from_itself_or_the_person(
+    state: &DaemonState,
+    guard: &Guard,
+    headers: &HeaderMap,
+    peer: Option<Peer>,
+    session: &str,
+) -> Result<(), Refused> {
+    let writer = guard.authenticated_writer(headers).ok();
+    let own = match &writer {
+        Some(Writer::Wrapper { session: by } | Writer::Session { session: by }) => by == session,
+        _ => peer.is_none_or(|peer| {
+            state
+                .newest_wrapper_task(session, |_| true)
+                .and_then(|task| task.pid)
+                .is_some_and(|wrapper| peer.is(wrapper))
+        }),
+    };
+    if own {
+        return Ok(());
+    }
+    if writer == Some(Writer::Person) {
+        return not_from_a_session(state, peer.map(|peer| peer.named_by(headers)));
+    }
+    Err(refuse(
+        StatusCode::FORBIDDEN,
+        "only the session itself and the person at this computer can do this",
     ))
 }
 
