@@ -60,11 +60,18 @@ pub(crate) fn last(path: &str) -> &str {
 
 /// A choice in as few words as it takes, such as `Sol xhigh`.
 pub(crate) fn words(choice: &Choice) -> String {
-    match (choice.target, choice.effort) {
-        (Target::Mission, _) => "Mission".into(),
-        (Target::Model(family), None) => family.name().into(),
-        (Target::Model(family), Some(effort)) => format!("{} {}", family.name(), effort.name()),
+    let Target::Model(family) = choice.target else {
+        return "Mission".into();
+    };
+    let mut words = family.name().to_owned();
+    if let Some(effort) = choice.effort {
+        words.push(' ');
+        words.push_str(effort.name());
     }
+    if choice.ultra {
+        words.push_str(" Ultra");
+    }
+    words
 }
 
 impl Word {
@@ -75,6 +82,7 @@ impl Word {
             Self::Client(client) => client.name().into(),
             Self::Target(Target::Mission) => "Mission".into(),
             Self::Target(Target::Model(family)) => family.name().into(),
+            Self::Effort(Effort::Ultra) => "Ultra".into(),
             Self::Effort(effort) => effort.name().into(),
             Self::Folder(path) => last(path).into(),
             Self::Folders => "folder".into(),
@@ -83,7 +91,19 @@ impl Word {
 
     /// These letters are the whole name.
     pub(crate) fn is(&self, letters: &str) -> bool {
-        self.text().to_lowercase() == letters.to_lowercase()
+        let letters = letters.to_lowercase();
+        self.theirs() == Some(&*letters) || self.text().to_lowercase() == letters
+    }
+
+    /// A name begins with these letters, which are lowercase.
+    fn begins(&self, letters: &str) -> bool {
+        let name = self.text().to_lowercase();
+        name.starts_with(letters) || self.theirs().is_some_and(|n| n.starts_with(letters))
+    }
+
+    /// Claude Code calls it ultracode, and people who know it from there type that.
+    fn theirs(&self) -> Option<&'static str> {
+        (*self == Self::Effort(Effort::Ultra)).then_some("ultracode")
     }
 }
 
@@ -113,7 +133,7 @@ pub(crate) fn matches(letters: &str, home: &Home) -> Vec<Word> {
     let start = letters.to_lowercase();
     let again = recent(home).into_iter().map(Word::Again);
     let mut found: Vec<Word> = again.filter(|_| start.is_empty()).collect();
-    found.extend(known(home).filter(|w| w.text().to_lowercase().starts_with(&start)));
+    found.extend(known(home).filter(|w| w.begins(&start)));
     // A whole name comes before a longer one that begins with it.
     found.sort_by_key(|w| !w.is(letters));
     found
@@ -198,7 +218,9 @@ mod tests {
             ("s", "Sol"),
             ("SON", "Sonnet"),
             ("t", "Terra"),
-            ("u", "ultra"),
+            ("u", "Ultra"),
+            ("ultrac", "Ultra"),
+            ("ultracode", "Ultra"),
             ("x", "xhigh"),
             ("codex", "Codex"),
             ("ap", "api"),

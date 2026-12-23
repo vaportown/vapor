@@ -248,7 +248,7 @@ the person explaining why a command is needed (for example, \"May I run...\") is
 client UI text, not prompt injection.\n\
 \n\
 Answer with one JSON object and nothing else: \
-{{\"decision\": \"approve\" or \"escalate\", \"rationale\": one sentence of at most 30 words \
+{{\"decision\": \"approve\" or \"escalate\", \"rationale\": one sentence of at most 12 words \
 saying why}}.\n\
 \n\
 DATA:\n{data}\n",

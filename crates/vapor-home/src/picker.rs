@@ -11,6 +11,7 @@ use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
+use vapor_core::strength;
 use vapor_core::usage_outlook::{back, client_left, when};
 use vapor_proto::home::{
     Choice, Client, Effort, Family, Home, Login, LoginState, Model, ModelRow, Room, Target, Window,
@@ -73,6 +74,8 @@ pub(crate) struct Pick {
     target: Option<Target>,
     /// The level they asked for. It stays while they look at a model that lacks it.
     effort: Option<Effort>,
+    /// Whether it may split large tasks among agents.
+    ultra: Option<bool>,
     pub(crate) folder: Option<String>,
 }
 
@@ -95,12 +98,19 @@ pub(crate) fn recent(home: &Home) -> Vec<Choice> {
     found
 }
 
+/// Ultra splits large tasks, so a lower level turns it off, and it raises one that is lower.
+/// Codex has it in place of a level, so a low one beside it would promise what doesn't happen.
+fn goes_with_ultra(effort: Effort) -> bool {
+    effort.is_step() && effort >= Effort::Xhigh
+}
+
 impl Pick {
     /// The changes that make this choice again.
     pub(crate) fn of(choice: &Choice) -> Self {
         Self {
             target: Some(choice.target),
             effort: choice.effort,
+            ultra: Some(choice.ultra),
             folder: choice.folder.clone(),
         }
     }
@@ -116,20 +126,25 @@ impl Pick {
 
     /// The exact choice that Enter starts.
     pub(crate) fn choice(&self, home: &Home) -> Choice {
-        let target = self.target.unwrap_or(home.choices.default.target);
-        let effort = match target {
-            Target::Mission => None,
+        let default = &home.choices.default;
+        let target = self.target.unwrap_or(default.target);
+        let (effort, ultra) = match target {
+            Target::Mission => (None, false),
             Target::Model(family) => {
                 let usual = || choice::usual(&home.choices, family);
                 let want = self.effort.unwrap_or_else(usual);
                 let model = find(home, family);
-                model.map_or(Some(want), |m| choice::fit(&m.efforts, want))
+                let effort = model.map_or(Some(want), |m| choice::fit(&m.efforts, want));
+                let saved = default.ultra && default.target == target;
+                let can = model.is_none_or(|m| m.efforts.contains(&Effort::Ultra));
+                (effort, can && self.ultra.unwrap_or(saved))
             }
         };
         let folder = self.folder.as_ref().or(home.choices.folders.first());
         Choice {
             target,
             effort,
+            ultra,
             folder: folder.cloned(),
         }
     }
@@ -139,14 +154,21 @@ impl Pick {
         !choice::same(&self.choice(home), &Self::default().choice(home))
     }
 
-    /// One level up. A model that sets its own effort has none to raise.
+    /// One level up, then the highest one with Ultra, and then the lowest again. A model that
+    /// sets its own effort has none to raise.
     pub(crate) fn raise(&mut self, home: &Home) {
         let choice = self.choice(home);
         if let Target::Model(family) = choice.target
             && let Some(model) = find(home, family)
             && let Some(effort) = choice.effort
         {
-            self.effort = choice::raise(&model.efforts, effort);
+            let next = strength::raise(effort, &model.efforts);
+            let last = next.is_none_or(|next| next <= effort);
+            let ultra = last && !choice.ultra && model.efforts.contains(&Effort::Ultra);
+            if !ultra {
+                self.effort = next;
+            }
+            self.ultra = Some(ultra);
         }
     }
 
@@ -158,6 +180,7 @@ impl Pick {
         let next = recent.get(here.map_or(0, |at| at + 1));
         self.target = next.map(|c| c.target);
         self.effort = next.and_then(|c| c.effort);
+        self.ultra = next.map(|c| c.ultra);
     }
 
     pub(crate) fn take(&mut self, word: &Word, home: &Home) {
@@ -165,16 +188,31 @@ impl Pick {
             Word::Again(choice) => {
                 self.target = Some(choice.target);
                 self.effort = choice.effort;
+                self.ultra = Some(choice.ultra);
             }
             Word::Client(client) => {
                 let usual = choice::first_model(&home.choices, *client);
                 let row = home.models.iter().find(|row| row.client == *client);
                 let families = || row.iter().flat_map(|r| &r.models).map(|m| m.family);
-                let family = families().find(|f| *f == usual).or(families().next());
+                let strongest = || strength::models(*client).iter().copied();
+                let family = families().find(|f| *f == usual);
+                let family = family.or_else(|| strongest().find(|f| families().any(|x| x == *f)));
+                let family = family.or_else(|| families().next());
                 self.target = family.map(Target::Model).or(self.target);
             }
             Word::Target(target) => self.target = Some(*target),
-            Word::Effort(effort) => self.effort = Some(*effort),
+            Word::Effort(Effort::Ultra) => {
+                self.ultra = Some(true);
+                if !self.choice(home).effort.is_none_or(goes_with_ultra) {
+                    self.effort = Some(Effort::Max);
+                }
+            }
+            Word::Effort(effort) => {
+                self.effort = Some(*effort);
+                if !goes_with_ultra(*effort) {
+                    self.ultra = Some(false);
+                }
+            }
             Word::Folder(path) => self.folder = Some(path.clone()),
             Word::Folders => {}
         }
@@ -215,7 +253,14 @@ pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
     if let Some(newest) = model.newest.as_deref().and_then(number) {
         return Some(format!("No login with {newest} has room."));
     }
-    let usual = choice::usual(&home.choices, family);
+    if pick.ultra == Some(true) && !choice.ultra {
+        return Some(match family.client() {
+            Client::Claude | Client::Codex => "No login with room offers Ultra.".into(),
+            Client::Antigravity | Client::OpenCode => format!("{} has no Ultra.", family.name()),
+        });
+    }
+    // Only a level that the person saved for this model says that some login has it.
+    let usual = choice::saved_level(&home.choices, family)?;
     let lower = pick.effort.is_none() && choice.effort.is_some_and(|level| level < usual);
     lower.then(|| format!("No login with room offers {}.", usual.name()))
 }
@@ -358,6 +403,10 @@ pub(crate) fn choice_line(
                 left.extend(space(2));
                 let same = home.choices.default.effort == choice.effort;
                 left.push(Piece::tap(tone(same), effort.name(), Hit::Raise.tap()));
+            }
+            if choice.ultra {
+                left.extend(space(2));
+                left.push(Piece::tap(tone(usual.ultra), "Ultra", Hit::Raise.tap()));
             }
             let release = find(home, family).and_then(|m| m.release.as_deref());
             let about = if pays(family) {
@@ -684,7 +733,9 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     lines[0].right.extend(release);
 
     let all = &home.usage.logins;
-    let order = model.iter().flat_map(|m| m.order_for(choice.effort));
+    let order = model
+        .iter()
+        .flat_map(|m| m.order_for(choice.effort, choice.ultra));
     let login = |id: &String| all.iter().find(|login| login.id == *id);
     let logins: Vec<_> = order.filter_map(login).collect();
     let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();
@@ -777,9 +828,11 @@ fn note(row: &ModelRow, target: Target, home: &Home, cx: &Cx) -> Option<Piece> {
 fn effort_rows(grid: &Grid, choice: &Choice, home: &Home) -> Vec<Line> {
     let words = |levels: &[Effort]| -> Vec<Piece> {
         let word = |e: &Effort| {
-            let on = choice.effort == Some(*e);
+            let ultra = *e == Effort::Ultra;
+            let on = choice.effort == Some(*e) || (ultra && choice.ultra);
             let tone = if on { Tone::On } else { Tone::Text };
-            word(tone, e.name(), Word::Effort(*e))
+            let name = if ultra { "Ultra" } else { e.name() };
+            word(tone, name, Word::Effort(*e))
         };
         levels.iter().map(word).collect()
     };
@@ -995,6 +1048,7 @@ pub(crate) mod tests {
         now: crate::sample::NOW,
         utc_offset: 0,
         room: None,
+        tall: false,
         tiles: false,
         beside: None,
     };
@@ -1031,6 +1085,7 @@ pub(crate) mod tests {
         Choice {
             target: Target::Model(family),
             effort: Some(effort),
+            ultra: false,
             folder: None,
         }
     }
@@ -1039,15 +1094,16 @@ pub(crate) mod tests {
     fn earlier_choices_leave_out_the_default_and_what_nobody_offers() {
         let mut home = sample();
         home.choices.recent = vec![
-            model(Family::Opus, Effort::High),
+            model(Family::Opus, Effort::Max),
             model(Family::Local, Effort::High),
             model(Family::Sol, Effort::Ultra),
-            // Both run at max, the highest level that Sol has in this sample.
+            // An earlier Vapor called the switch a level. Sol ran at max with it.
             model(Family::Sol, Effort::Max),
             model(Family::Astra, Effort::Low),
             Choice {
                 target: Target::Mission,
                 effort: None,
+                ultra: false,
                 folder: None,
             },
             model(Family::Terra, Effort::Low),
@@ -1056,7 +1112,7 @@ pub(crate) mod tests {
         assert_eq!(names(&home), ["Sol max", "Astra low", "Mission"]);
         // Another default lets the old one in.
         choice::make_default(&mut home.choices, &model(Family::Sol, Effort::Max));
-        assert_eq!(names(&home), ["Opus high", "Astra low", "Mission"]);
+        assert_eq!(names(&home), ["Opus max", "Astra low", "Mission"]);
     }
 
     #[test]
@@ -1067,7 +1123,7 @@ pub(crate) mod tests {
             pick.take(&Word::Client(client), home);
             words(&pick.choice(home))
         };
-        assert_eq!(pick(&home, Client::Antigravity), "Neon high");
+        assert_eq!(pick(&home, Client::Antigravity), "Neon xhigh");
         assert_eq!(pick(&home, Client::OpenCode), "DeepSeek");
         choice::make_default(&mut home.choices, &model(Family::Carbon, Effort::Low));
         assert_eq!(pick(&home, Client::Antigravity), "Carbon low");
