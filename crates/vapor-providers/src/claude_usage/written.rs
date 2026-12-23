@@ -159,7 +159,7 @@ fn reading(settings: Settings, now: u64) -> Option<Written> {
         org_id: account.organization_uuid,
         report: ClaudeUsageReport {
             fable_weekly: fable.and_then(|group| group.weekly.clone()),
-            five_hour_limit_reset_offered: reset_offered(&features),
+            five_hour_limit_reset_offered: Some(reset_offered(&features)),
             summary_windows: summary_windows(&usage),
             reset_meter_verified: false,
             snapshot: usage,
@@ -404,12 +404,19 @@ mod tests {
             fs::write(&file, settings.to_string()).unwrap();
             let found = written(&file, NOW).unwrap();
             assert_eq!(shared(&found), (60, 1_230, 460));
-            assert_eq!(found.report.five_hour_limit_reset_offered, offered);
-            assert_eq!(limit_reset_offered(&dir), offered);
+            assert_eq!(found.report.five_hour_limit_reset_offered, Some(offered));
+            assert_eq!(limit_reset_offered(&dir), Some(offered));
         }
         // Half a file, as a crash can leave it.
         fs::write(&file, &settings.to_string()[..200]).unwrap();
         assert_eq!(written(&file, NOW), None);
+        assert_eq!(limit_reset_offered(&dir), None);
+        // A file that is too large to read can say anything.
+        fs::write(&file, settings.to_string()).unwrap();
+        let large = File::options().write(true).open(&file).unwrap();
+        large.set_len(LARGEST + 1).unwrap();
+        assert_eq!(written(&file, NOW), None);
+        assert_eq!(limit_reset_offered(&dir), None);
     }
 
     proptest! {
