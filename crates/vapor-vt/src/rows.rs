@@ -53,14 +53,18 @@ impl Cluster {
                     | '\u{1f000}'..='\u{1faff}'
             )
         };
-        let own = ch.width().unwrap_or(1).min(2);
+        let own = match ch {
+            // The sign for bytes that are no text comes after a single byte, too.
+            '\0'..='\x7f' | '\u{fffd}' => 1,
+            _ => by_table(|| ch.width().unwrap_or(1)).min(2),
+        };
         let joined = std::mem::replace(&mut self.joiner, ch == '\u{200d}') && emoji(ch);
         let more = match self.base {
             // Joined emoji are drawn as one.
             Some(base) if joined && self.columns == 2 && emoji(base) => Some(0),
             // The selector makes an emoji of a sign, and a skin tone colors the emoji before it.
             Some(base) if matches!(ch, '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}') => {
-                let both = String::from_iter([base, ch]).width();
+                let both = by_table(|| String::from_iter([base, ch]).width());
                 (both <= 2).then(|| both.saturating_sub(self.columns))
             }
             Some(_) if own == 0 => Some(0),
@@ -81,6 +85,18 @@ impl Cluster {
         }
         (Place::Joins(more), slack)
     }
+}
+
+/// What Unicode's tables say about a width.
+#[cfg(not(kani))]
+fn by_table(width: impl FnOnce() -> usize) -> usize {
+    width()
+}
+
+/// The verifier can't follow the tables, and the proofs hold for any answer.
+#[cfg(kani)]
+fn by_table(_: impl FnOnce() -> usize) -> usize {
+    kani::any()
 }
 
 /// How many columns more or fewer than here a program can give to `ch`. It can have no width by

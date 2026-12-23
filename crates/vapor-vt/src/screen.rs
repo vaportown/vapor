@@ -1306,7 +1306,10 @@ fn row_to_trimmed_string(row: &[char], marks: &[(usize, char)]) -> String {
 
 /// A row as its text, one character after the other.
 fn readable(row: Vec<char>, state: &RowState) -> Vec<char> {
-    if state.mixed {
+    // The verifier can't follow the text. It proves what the text relies on.
+    #[cfg(kani)]
+    assert!(state.marks.iter().all(|(col, _)| *col < row.len()));
+    if state.mixed && cfg!(not(kani)) {
         row_to_trimmed_string(&row, &state.marks).chars().collect()
     } else {
         row
