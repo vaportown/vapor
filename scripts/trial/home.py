@@ -12,7 +12,7 @@
     me.picture("answered")                          keeps the screen as SVG and as text
 
 `home.plan` says what the clients do with a prompt, and `home.tell` steers them while they run. `client.py` lists the steps."""
-import http.client, json, os, platform, shutil, signal, socket, subprocess, sys, time, uuid
+import http.client, json, os, platform, re, shutil, signal, socket, subprocess, sys, time, uuid
 from pathlib import Path
 
 from rex import App
@@ -39,6 +39,24 @@ def until(true, what, within=15):
         if time.monotonic() > end:
             raise Miss(f"{what()if callable(what) else what} (waited {within} s)")
         time.sleep(0.02)
+
+
+def comes(true, within):
+    """Waits like `until`, for something that may stay away."""
+    try:
+        return until(true, "", within)
+    except Miss:
+        return None
+
+
+def choice(args):
+    """The model and the effort that a client was started with."""
+    given = dict(zip(args, args[1:]))
+    model = next((given[name] for name in ("--model", "-m") if name in given), None)
+    effort = given.get("--effort") or next((a.split("=", 1)[1].strip('"') for a in args if a.startswith("model_reasoning_effort=")), None)
+    if model and not effort and "gemini" in model:
+        model, effort = model.rsplit("-", 1)
+    return model, effort
 
 
 class Home:
@@ -84,6 +102,18 @@ class Home:
         for program in Path(folder).iterdir():
             (self.bin / program.name).unlink(missing_ok=True)
             os.link(program, self.bin / program.name)  # macOS checks each new program for a second, but not a link to an old one
+
+    def keep(self):
+        """After a failure: the text of every pane in Rex, and what Vapor's own list says."""
+        try:
+            for group, _, tabs in self.app.tree():
+                for _, tab, panes in tabs:
+                    for block, label in panes:
+                        text = self.app.text({"session_id": group, "block_id": block})
+                        (self.out / f"last-pane-{re.sub(r'[^A-Za-z0-9]+', '-', label or tab)[:40]}-{block[-4:]}.txt").write_text(text)
+            (self.out / "last-sessions.txt").write_text(self.run("vapor", "sessions").stdout)
+        except Exception as e:
+            print(f"The panes aren't kept: {e}", flush=True)
 
     # Clients and their logins
 
@@ -344,6 +374,11 @@ class Screen:
     def size(self, cols, rows, theme=None):
         self.home.app.resize(cols, rows, theme)
         until(lambda: (self.tape.read().cols, self.tape.screen.rows) == (cols, rows), f"the {self.name} didn't get its new size")
+
+    def end(self):
+        """The person closes the tab."""
+        self.home.app.close(*self.tab)
+        until(lambda: self.tape.read() and self.tape.over, f"the {self.name} doesn't end")
 
     def picture(self, name):
         """Keeps the screen as it is now, as SVG and as text."""

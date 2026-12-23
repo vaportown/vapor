@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The first start of Vapor, up to a session that is done."""
+from home import until
 from journeys import journey
 
 
@@ -20,6 +21,8 @@ def three_clients(home):
     me.sees("Should Cmd+J bring you to Vapor from anywhere in Rex?")
     me.picture("key")
     me.tap("Add the key")
+    home.picture("rex-config", home.run("rex", "config", "check").stdout)
+    until((home.root / ".config/rex/init.lua").exists, "the key isn't in Rex's settings", 5)
     me.sees("Describe the work", "Add a login…")
     me.type("Fix the flaky upload test")
     me.key("enter")

@@ -27,6 +27,7 @@ def alone(name, root, programs, out):
     except Exception as e:
         wrong = str(e) if isinstance(e, (Miss, RexError)) else f"{type(e).__name__}: {e}"
         print(traceback.format_exc(), flush=True)
+        home.keep()
     home.end()
     if wrong:
         print(" ".join(wrong.split()), flush=True)
@@ -34,7 +35,7 @@ def alone(name, root, programs, out):
 
 
 def keep(root, out):
-    """What helps to understand a failure: the last screens, their recordings, and the programs' own logs."""
+    """What helps to understand a failure: the last screens, their recordings, and the programs' own logs. `Home.keep` adds the panes."""
     for tape in (root / ".trial").glob("*.tap"):
         screen = Recording(tape).read()
         (out / f"last-{tape.stem}.svg").write_text(screen.svg())

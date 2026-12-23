@@ -1,0 +1,86 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""The prompt and what it starts: the board, names, a login without room, two Enters, and a restart of the screen."""
+from home import choice, until
+from journeys import journey
+
+
+@journey("prompt.board", "prompt.choice", "prompt.start", limit=150)
+def board(home):
+    """Each client is picked on the board, with another model and a low effort."""
+    for client in ("claude", "codex", "agy"):
+        home.login(client)
+    home.begin()
+    me = home.screen()
+    me.sees("Describe the work", "Opus")
+    for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
+        prompt = f"Write a {client} note"
+        me.type(prompt)
+        me.key("tab")
+        me.sees("Claude", "Codex", "Antigravity", "Mission", "Effort", "Folder")
+        me.picture(f"board-{client}")
+        me.tap(name)
+        me.tap("low")
+        me.key("enter")
+        me.sees("Started with", name)
+        new = home.client(prompt)
+        got = choice(new["args"])
+        home.check(new["client"] == client and model in str(got[0]) and got[1] == "low", f"{name} low started {new['client']} with {got}")
+        me.sees("Describe the work")
+        home.check("Sonnet" not in me.text().split("Describe the work", 1)[1][:200] or client != "claude", "the next prompt keeps the model that isn't the default")
+    me.sees("3 done")
+    me.picture("three-started")
+
+
+@journey("prompt.names", limit=100)
+def names(home):
+    home.login("claude")
+    home.login("codex")
+    home.begin()
+    me = home.screen()
+    me.type("Ask ben@home.example @s")
+    me.sees("Sol", "Sonnet")
+    me.picture("names")
+    me.type("ol")
+    me.key("enter")
+    me.sees("Started with", "Sol")
+    new = home.client("Ask ben")
+    home.check(new["first"] == "Ask ben@home.example", f"the client got “{new['first']}”")
+    home.check("sol" in str(choice(new["args"])[0]), f"it runs {choice(new['args'])}")
+
+
+@journey("prompt.used-up", limit=100)
+def used_up(home):
+    home.login("claude", five=100, five_resets=1.5)
+    home.begin()
+    me = home.screen()
+    me.sees("0%")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("No login has room for", "Fix the upload")
+    me.picture("used-up")
+    home.check(not home.calls("prompt"), "a client got the prompt although its login is used up")
+
+
+@journey("prompt.start-once", "screen.restart", limit=120)
+def two_enters(home):
+    """The second Enter comes before the first one is answered. Then the screen ends with a prompt that wasn't sent."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.type("Fix the upload")
+    me.key("enter")
+    home.app.key("enter")
+    home.app.key("enter")
+    home.client("Fix the upload")
+    until(lambda: home.calls("step") and home.calls("step")[-1]["step"] == "say", "the session isn't done")
+    home.check(len(home.calls("prompt")) == 1, f"three Enters sent {len(home.calls('prompt'))} prompts")
+    me.type("Then write the notes")
+    me.key("tab")
+    me.tap("Sonnet")
+    me.sees("Sonnet")
+    me.end()
+    again = home.screen("again")
+    again.sees("Then write the notes", "Sonnet")
+    again.picture("after-restart")

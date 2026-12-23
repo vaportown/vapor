@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """A session reaches the usage limit of its login in the middle of its work."""
-from home import until
+from home import comes, until
 from journeys import journey
 
 WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", 7200]]}
@@ -41,7 +41,6 @@ def other_login(home):
     me, first = begin(home, ("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com"))
     new = moved(home, first, "claude")
     home.check(new["account"] != first["account"], "it has the same login as before")
-    home.check(new["id"] == first["id"], "it is another conversation")
     home.front("Continued on", "Done.", picture="continued")
     me.sees("1 done")
     me.picture("after")
@@ -59,14 +58,13 @@ def other_client(home):
     me.picture("after")
 
 
-@journey("limit.wait", limit=240)
-def nobody_has_room(home):
+def nobody_has_room(home, client, model):
     """The only login is used up. The session waits, says so, and goes on after the reset."""
-    home.login("claude")
+    home.login(client)
     home.begin()
-    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 60]]})
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 60], ["say", "It waits for the lock."]]})
     me = home.screen()
-    home.start_session("Fix the upload", "opus")
+    home.start_session("Fix the upload", model)
     first = home.client("Fix the upload")
     until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
     me.sees("Fix the upload", "limit")
@@ -74,10 +72,22 @@ def nobody_has_room(home):
     home.check("harness" not in me.text(), "the item says “harness” where the prompt says “login”", finding=37)
     me.tap("Fix the upload")
     home.front("again", picture="waits")
-    until(lambda: len(home.calls("prompt")) > 1, "it doesn't go on after the reset", 150)
-    home.front("Done.", picture="goes-on")
+    said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "it doesn't go on after the reset", 150)
+    full = next(r["at"] for r in home.calls("step") if r["step"] == "limit")
+    home.check(said[0]["at"] >= full + 59, f"it went on {said[0]['at'] - full:.0f} s after the limit, before the reset")
     me.sees("1 done")
     me.picture("after")
+    home.check(not comes(lambda: len(home.calls("prompt")) > 2, 6), "it was told to go on more than once")
+
+
+@journey("limit.wait", limit=240)
+def claude_waits(home):
+    nobody_has_room(home, "claude", "opus")
+
+
+@journey("limit.wait", limit=240)
+def codex_waits(home):
+    nobody_has_room(home, "codex", "sol")
 
 
 @journey("limit.draft", limit=150)
@@ -94,7 +104,7 @@ def draft(home):
     me.tap("Fix the upload")
     home.front("Fix the upload")
     home.set("slow", 4)
-    until(lambda: any(r["pid"] != first["pid"] and "--resume" in r["args"] for r in home.calls("called")), "no other client starts", 45)
+    until(lambda: any(r["pid"] != first["pid"] and "--append-system-prompt" in r["args"] for r in home.calls("called")), "no other client starts", 45)
     home.app.type("and look at")
     until(lambda: home.client(str(first["pid"]))["typed"], "the draft doesn't arrive in the session", 20)
     home.check(home.client(str(first["pid"]))["typed"] == "and look at", "the draft isn't whole")

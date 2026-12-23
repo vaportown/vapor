@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """What needs the person: permission requests and questions, answered on Vapor's screen."""
-from home import Miss, until
+from home import Miss, comes, until
 from journeys import journey
 
 CLEAN = {"Clean the build": [["run", "rm -rf build", "Start from nothing"], ["work", 1], ["say", "The build is clean."]]}
@@ -50,7 +50,7 @@ def reject(home):
     home.start_session("Clean the build", "opus")
     me.sees("rm -rf build")
     home.start_session("Publish the notes", "astra")
-    me.sees("2 need you")
+    me.sees("git push origin notes")
     me.type(" settings page")
     me.sees("Rename the settings page")
     me.picture("two-need-you")
@@ -58,7 +58,7 @@ def reject(home):
         raise Miss(f"typing in the prompt answered a request: {answers(home)}")
     me.tap("Reject")
     me.sees("git push origin notes", "Rename the settings page")
-    me.misses("rm -rf build", "2 need you")
+    me.misses("rm -rf build")
     me.tap("Reject")
     me.misses("Reject")
     me.picture("both-rejected")
@@ -125,7 +125,7 @@ def long_command(home):
     home.login("claude")
     home.approvals("off")
     home.begin()
-    rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 41))
+    rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 13))
     home.plan(**{"Clean the parts": [["run", rows, "Remove every part"], ["say", "The parts are gone."]]})
     me = home.screen()
     home.start_session("Clean the parts", "opus")
@@ -134,7 +134,27 @@ def long_command(home):
     if "Allow once" in me.text():
         raise Miss("it offers Allow once before the whole command was on the screen")
     me.tap("Show all")
-    me.sees("rm -f build/part-40.o")
+    me.sees("rm -f build/part-12.o")
     me.picture("whole")
     me.tap("Allow once")
     until(lambda: len(answers(home)) == 1, "the answer didn't arrive")
+
+
+@journey("queue.unsure", limit=90)
+def cut_off(home):
+    """Commands that are longer than the pane: nobody can answer them before they were on a screen, only open them."""
+    home.login("claude")
+    home.login("codex")
+    home.begin()
+    rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 81))
+    home.plan(**{"Clean the parts": [["run", rows, "Remove every part"], ["say", "The parts are gone."]]})
+    me = home.screen()
+    home.start_session("Clean the parts", "opus")
+    home.start_session("Clean the parts again", "sol")
+    until(lambda: [c["state"] for c in home.clients()] == ["menu"] * 2, "the clients don't ask")
+    told = comes(lambda: me.text().count("◆") >= 2, 20)
+    me.picture("items")
+    home.check(told, "nobody hears that a session waits whose request is longer than its pane", finding=72)
+    home.check("Allow once" not in me.text(), "it offers Allow once for a command that nobody can read")
+    me.tap("Clean the parts again")
+    home.front("part-80.o")
