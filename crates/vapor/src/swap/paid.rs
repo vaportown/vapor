@@ -78,8 +78,7 @@ impl Paid {
                 (self.by, self.limited) = (By::Client, false);
             } else if lasts {
                 // A shorter rest lies between two steps, or before a message that waited.
-                self.agreed =
-                    self.by == By::Person && (self.limited || self.agreed && pays());
+                self.agreed = self.by == By::Person && (self.limited || self.agreed && pays());
                 self.again = if self.stopped && self.by == By::Vapor {
                     self.again + 1
                 } else {
@@ -306,6 +305,7 @@ mod tests {
             assert!(client.paid.waits());
             assert_eq!(client.paid.again() as u64, again);
         }
+        client.rests(800, true);
         client.enters.0 += 1;
         assert!(!client.works(900));
         assert_eq!(client.paid.again(), 0);

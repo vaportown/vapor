@@ -4372,7 +4372,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !warning
                 && park.is_none()
                 && rotation.phase() == RotationPhase::Running
-                && (!untouched || parked_transcript_failure.is_some() || active.paid.waits())
+                && (!untouched
+                    || parked_transcript_failure.is_some()
+                    || active.paid.waits() && router.has_draft())
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
                 && active.output_current()
@@ -5229,7 +5231,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             };
                             self.switch_missed(&active, &mut limit, why);
                         }
-                        let notice = rotation_wait_notice(wait, &misses, own_ready, retry);
+                        let mut notice = rotation_wait_notice(wait, &misses, own_ready, retry);
+                        if active.paid.waits() && !notice.is_empty() {
+                            notice.truncate(notice.trim_end().len());
+                            notice.push_str(" Your next message uses paid credits.\r\n");
+                        }
                         // The line stays among the client's rows. One for each try would push
                         // its menu out of the pane.
                         if limit.said != notice {

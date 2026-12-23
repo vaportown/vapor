@@ -12452,6 +12452,140 @@ cat handoffs/* >> received 2>/dev/null || :
         assert!(!given.contains(TAKEN_BACK), "{start}");
     }
 
+    /// Claude Code 2.1.357 goes on with paid credits and says so above its editor. A tool of
+    /// that turn ends, and the next answer is paid for. Escape stops that answer, and no key may
+    /// come before. Then the client reads one message, and the turn of that one goes on. `room`
+    /// says whether another login can take the session.
+    fn paid_session(label: &str, room: bool) -> (vapor::SessionOutcome, String, Vec<PoolEvent>) {
+        let dir = unique_temp_dir(label);
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"].into_iter().take(1 + usize::from(room)) {
+            let profile = dir.join(id);
+            fs::create_dir_all(profile.join("projects").join(&slug)).unwrap();
+            fs::create_dir_all(profile.join("sessions")).unwrap();
+            let account = make_claude_account(id, id, &profile);
+            store.upsert_account(account).unwrap();
+        }
+        let screen = |status: &str, turn: &str, hint: &str| {
+            let rule = "─".repeat(60);
+            let above = "Now using usage credits";
+            format!(
+                "\x1b]7501;state={status}:app=claude-code\x07\x1b[2J\x1b[H{turn}\r\n{above:>58}\r\n\
+                 {rule}\r\n❯ \r\n{rule}\r\n  {hint}"
+            )
+        };
+        let works = "✽ Marinating… (8s · ↓ 20 tokens)";
+        let works = screen("working", works, "esc to interrupt");
+        let works = frame_file(&dir, "works", &works);
+        let stopped = "  ⎿  Interrupted · What should Claude do instead?";
+        let stopped = screen("idle", stopped, "? for shortcuts");
+        let stopped = frame_file(&dir, "stopped", &stopped);
+        let (first, next) = (dir.join("first.sh"), dir.join("next.sh"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+[ "$1" = "--session-id" ] || exit 2
+id=$2
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+row() {{ printf '{{"type":"%s","timestamp":"%s","sessionId":"%s","message":%s}}\n' "$1" "$({STAMP})" "$id" "$2" >> "$log"; }}
+answers() {{ row assistant '{{"id":"'"$1"'","role":"assistant","model":"claude-opus-5-6","content":[{{"type":"tool_use","id":"'"$1"'","name":"Bash","input":{{}}}}]}}'; }}
+ends() {{ row user '{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"'"$1"'","content":"ok"}}]}}'; }}
+key() {{ dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'; }}
+says() {{ echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"'"$1"'"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"; }}
+says busy
+row user '{{"role":"user","content":"Ship the patch."}}'
+answers a
+stty -icanon -echo min 0 time 15
+cat '{works}'
+early=$(key)
+[ -z "$early" ] || {{ echo "A_KEY_BESIDE_THE_TOOL $early"; exit 5; }}
+stty min 1 time 0
+ends a
+stop=$(key)
+[ "$stop" = 1b ] || {{ echo "NOT_STOPPED $stop"; exit 6; }}
+row user '{{"role":"user","content":[{{"type":"text","text":"[Request interrupted by user]"}}]}}'
+stty icanon
+says idle
+cat '{stopped}'
+IFS= read -r line || exit 7
+says busy
+row user '{{"role":"user","content":"'"$line"'"}}'
+answers b
+ends b
+stty -icanon min 0 time 20
+cat '{works}'
+again=$(key)
+[ -z "$again" ] || {{ echo "STOPPED_AGAIN $again"; exit 8; }}
+printf '\033[2J\033[HWENT_ON=[%s]\r\n' "$line"
+"#
+            ),
+        );
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        write_executable_script(
+            &next,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty -echo
+cat '{idle}'
+IFS= read -r line || exit 3
+printf '\033[2J\033[HNEXT=[%s]\r\n' "$line"
+"#
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let says: (&str, &[u8]) = ("No login has room. Vapor will try again", b"Go on anyway\r");
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: [says].into(),
+            tx,
+            signal: None,
+        };
+        let (events, sink) = event_log();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    &next
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host, Some(rx))
+            .unwrap();
+        let events = std::mem::take(&mut *events.lock().unwrap());
+        (outcome, screen.as_string(), events)
+    }
+
+    fn real_pty_claude_leaves_a_login_that_goes_on_with_paid_credits() {
+        let (outcome, screen, events) = paid_session("paid-move", true);
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert_eq!(outcome.active_account_id.0, "next", "{screen}");
+        let typed = format!("NEXT=[{CONTINUE_PROMPT}]");
+        assert!(screen.contains(&typed), "{screen}");
+        assert_eq!(missed(&events), []);
+    }
+
+    fn real_pty_claude_uses_paid_credits_only_for_what_the_person_sends_at_the_limit() {
+        let (outcome, screen, events) = paid_session("paid-wait", false);
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert!(screen.contains("WENT_ON=[Go on anyway]"), "{screen}");
+        let told = "Your next message uses paid credits.";
+        assert_eq!(screen.matches(told).count(), 1, "{screen}");
+        assert_eq!(missed(&events), [("first", SwitchMissedWhy::NoRoom)]);
+    }
+
     /// The second login can reach its limit too, before its client writes a word of what Vapor
     /// typed. The third one goes on with the work that the first limit stopped.
     fn real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first() {
@@ -14799,6 +14933,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
+        real_pty_claude_leaves_a_login_that_goes_on_with_paid_credits,
+        real_pty_claude_uses_paid_credits_only_for_what_the_person_sends_at_the_limit,
         real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good,
         real_pty_text_in_a_waiting_session_keeps_its_login_and_says_so,
         real_pty_a_next_client_that_starts_slowly_still_takes_over,

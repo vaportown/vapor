@@ -345,7 +345,8 @@ fn calls(row: &Value) -> impl Iterator<Item = &Value> {
 /// When the newest answer began, by the client's own clock, and the model that gives it.
 /// Nothing while a tool works for it. A helper agent isn't one: it costs what answers cost.
 pub(crate) fn answer_without_tool(rows: &str) -> Option<(u64, String)> {
-    let (mut newest, mut open) = (None, HashSet::new());
+    let mut newest: Option<(Option<String>, Option<(u64, String)>)> = None;
+    let mut open = HashSet::new();
     for row in (rows.lines()).filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
         let message = &row["message"];
         if row["type"] == "assistant" && main_record(&row) && !claude_failed(&row) {
@@ -355,8 +356,11 @@ pub(crate) fn answer_without_tool(rows: &str) -> Option<(u64, String)> {
                 let model = message["model"].as_str().unwrap_or_default().to_owned();
                 newest = Some((id, record_ms(&row["timestamp"]).map(|at| (at, model))));
             }
-            let tools = calls(&row).filter(|call| !matches!(call["name"].as_str(), Some("Agent" | "Task")));
-            open.extend(tools.filter_map(|call| call["id"].as_str()).map(str::to_owned));
+            for call in calls(&row) {
+                if !matches!(call["name"].as_str(), Some("Agent" | "Task")) {
+                    open.insert(call["id"].as_str().unwrap_or_default().to_owned());
+                }
+            }
         } else if row["type"] == "user" {
             for block in message["content"].as_array().into_iter().flatten() {
                 open.remove(block["tool_use_id"].as_str().unwrap_or_default());
@@ -553,6 +557,52 @@ pub(super) mod tests {
     fn part(id: &str, stop: Value, block: Value) -> Value {
         json!({"parentUuid": "p", "type": "assistant", "timestamp": at(1),
             "message": {"id": id, "role": "assistant", "stop_reason": stop, "content": [block]}})
+    }
+
+    #[test]
+    fn an_answer_counts_only_while_no_tool_works_for_it() {
+        let says = |id: &str, second: usize, blocks: Value| {
+            json!({"type": "assistant", "timestamp": at(second),
+                "message": {"id": id, "role": "assistant", "model": "claude-opus-5-6", "content": blocks}})
+        };
+        let call = |id: &str, name: &str| json!([{"type": "tool_use", "id": id, "name": name}]);
+        let ends = |id: &str| {
+            json!({"type": "user", "timestamp": at(9),
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id}]}})
+        };
+        let steps = [
+            (request("Ship it."), None),
+            (says("m1", 2, call("a", "Bash")), None),
+            (says("m1", 3, call("b", "Bash")), None),
+            (ends("a"), None),
+            // The message goes on while its first tools end.
+            (says("m1", 4, call("c", "Edit")), None),
+            (ends("c"), None),
+            (ends("b"), Some(2)),
+            // A helper costs what the answer costs.
+            (says("m2", 12, call("d", "Agent")), Some(12)),
+            (says("m2", 13, call("e", "Bash")), None),
+            (ends("e"), Some(12)),
+            // Its result never came. The next answer began without it.
+            (says("m3", 20, call("f", "Bash")), None),
+            (
+                says("m4", 25, json!([{"type": "text", "text": "Done."}])),
+                Some(25),
+            ),
+            // The client's own record of a failure isn't an answer.
+            (server_error(), Some(25)),
+        ];
+        let mut text = String::new();
+        for (row, second) in steps {
+            text.push_str(&format!("{row}\n"));
+            let began = second.map(|second| {
+                let at_ms = record_ms(&json!(at(second))).unwrap();
+                (at_ms, "claude-opus-5-6".to_owned())
+            });
+            assert_eq!(answer_without_tool(&text), began, "after {row}");
+            let kept = compact(&text).unwrap();
+            assert_eq!(answer_without_tool(&kept), began, "kept after {row}");
+        }
     }
 
     fn answer(text: &str) -> Value {
