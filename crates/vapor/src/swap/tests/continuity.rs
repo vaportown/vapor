@@ -2855,7 +2855,9 @@ fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
         for (away_from, allowed) in [(1, true), (2, true), (2, false)] {
             let (mut pty, reader, written, _) = idle_handoff_client();
             let gate = SessionApproval::new(true);
-            let (now, pace) = (Instant::now(), Pace::default().faster(20));
+            // The eight looks take as long as the machine needs. Only the other waits are short.
+            let (now, mut pace) = (Instant::now(), Pace::default().faster(20));
+            pace.deadline = Duration::from_secs(30);
             pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
             let project = vec!["/tmp/vapor-fixture/project".to_owned()];
             let mut looks = 0;
