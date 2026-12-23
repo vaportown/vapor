@@ -6187,6 +6187,72 @@ mod tests {
         assert!(db.landing(id).unwrap().unwrap().next_poll.is_none());
     }
 
+    // The primer tells every session to run `vapor land --no-merge`. The one
+    // that started the watch may have ended or handed the work on.
+    #[tokio::test]
+    async fn another_session_can_watch_the_same_pull_request() {
+        let watch = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+        for (ended, merge) in [(true, false), (false, false), (true, true), (false, true)] {
+            let h = WaitHarness::new().await;
+            let (_, alpha) = h.adopt_session("alpha").await;
+            let mut first = watch.clone();
+            first["merge"] = merge.into();
+            let (status, started) = h
+                .http("POST", "/v1/landings", Some(&alpha), Some(first))
+                .await;
+            assert_eq!(status, 200, "{started}");
+            if ended {
+                h.state.emit_event(vapor_proto::PoolEvent::SessionEnded {
+                    session_id: vapor_proto::SessionId("alpha".into()),
+                    account_id: vapor_proto::AccountId("codex:work".into()),
+                    provider: vapor_proto::ProviderKind::Codex,
+                    cwd: "/work".into(),
+                    exit_code: 0,
+                    transcript_path: None,
+                    duration_secs: 1,
+                });
+            }
+            let (record, beta) = h.adopt_session("beta").await;
+            let (status, reply) = h
+                .http("POST", "/v1/landings", Some(&beta), Some(watch.clone()))
+                .await;
+            assert_eq!(status, 200, "ended={ended} merge={merge}: {reply}");
+            // Watching along leaves the merge as it was.
+            assert_eq!(reply["landing"]["merge"], merge);
+            let db = h.state.landing_store().unwrap();
+            let id = reply["landing"]["id"].as_str().unwrap();
+            let row = db.landing(id).unwrap().unwrap();
+            assert!(row.sessions.iter().any(|s| s.session == record && !s.muted));
+        }
+    }
+
+    // `/new` mutes what the earlier conversation registered. Its merge goes on.
+    #[tokio::test]
+    async fn a_session_can_cancel_its_merge_after_it_starts_a_new_conversation() {
+        let h = WaitHarness::new().await;
+        let (record, alpha) = h.adopt_session("alpha").await;
+        let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":true});
+        let (status, started) = h
+            .http("POST", "/v1/landings", Some(&alpha), Some(request))
+            .await;
+        assert_eq!(status, 200, "{started}");
+        let id = started["landing"]["id"].as_str().unwrap();
+        let db = h.state.landing_store().unwrap();
+        db.inbox_reset("alpha", Some(&record), DaemonState::now_secs())
+            .unwrap();
+        // The list that `vapor land --cancel` reads has it, with its merge.
+        let (_, list) = h
+            .http("GET", "/v1/landings?session_id=alpha", Some(&alpha), None)
+            .await;
+        assert_eq!(list[0]["id"], id);
+        assert_eq!(list[0]["merge"], true);
+        let (status, left) = h
+            .http("DELETE", &format!("/v1/landings/{id}"), Some(&alpha), None)
+            .await;
+        assert_eq!(status, 200, "{left}");
+        assert!(db.landing(id).unwrap().unwrap().next_poll.is_none());
+    }
+
     #[tokio::test]
     async fn a_second_merge_waiter_does_not_take_the_first_sessions_answer() {
         let h = WaitHarness::new().await;
