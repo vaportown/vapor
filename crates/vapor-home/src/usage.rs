@@ -100,36 +100,13 @@ enum Until {
 
 // ---- What a login says ----
 
-/// What a person calls this login: its client and its account. What follows the `@` of an
-/// address is there only when two logins of the client would look the same without it.
+/// The same name as in the queue.
 pub fn name(login: &Login, all: &[Login]) -> String {
-    let client = login.client.name();
-    let short = |login: &Login| {
-        let name = own_name(login);
-        let who = name.split_once('@').map_or(name, |(who, _)| who);
-        if who.is_empty() { name } else { who }.to_owned()
-    };
-    let own = short(login);
-    let twin =
-        |other: &Login| other.id != login.id && other.client == login.client && short(other) == own;
-    let own = if all.iter().any(twin) {
-        own_name(login).to_owned()
-    } else {
-        own
-    };
-    let start = own.get(..client.len());
-    if start.is_some_and(|start| start.eq_ignore_ascii_case(client)) {
-        own
-    } else {
-        format!("{client} {own}")
-    }
-}
-
-/// A login without an address may have its ID as a name, such as `codex:work`.
-fn own_name(login: &Login) -> &str {
-    let parts = login.name.split_once(':');
-    let own = parts.filter(|(kind, _)| kind.eq_ignore_ascii_case(login.client.name()));
-    own.map_or(login.name.as_str(), |(_, own)| own)
+    let others = all
+        .iter()
+        .filter(|other| other.id != login.id && other.client == login.client)
+        .map(|other| other.name.as_str());
+    vapor_core::usage_outlook::login_name(login.client, &login.name, others)
 }
 
 fn week(login: &Login) -> Option<&Window> {
@@ -1212,6 +1189,23 @@ fn usage_pane(width: u16, now: Secs) -> Cx {
         room: None,
         tiles: false,
         beside: None,
+    }
+}
+
+// Trial 69. [usage.line]
+#[test]
+fn the_weekly_line_keeps_the_same_points_at_every_width() {
+    let mut home = crate::sample::quiet();
+    let thursday = 1_797_519_600;
+    home.usage.outlook = Outlook::Spare {
+        percent: 21,
+        expires: thursday,
+        several: false,
+    };
+    let part = Usage::default();
+    for width in [40, 60, 80] {
+        let lines = part.lines(&home, &usage_pane(width, thursday - 30 * HOUR));
+        assert_eq!(lines[0].text(), "21% expires Thu 3pm");
     }
 }
 

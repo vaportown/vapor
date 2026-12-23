@@ -23,7 +23,13 @@ impl Sessions {
     /// what fits.
     pub(super) fn short(&self, home: &Home, cx: &Cx) -> Vec<Row> {
         let Some(count) = count_open(home) else {
-            return Vec::new();
+            if home.recently_closed == 0 {
+                return Vec::new();
+            }
+            let words = format!("{} closed", home.recently_closed);
+            let mut line = Line::new("count", vec![Piece::new(Tone::Dim, words)]);
+            line.tap = Some(Tap("list".into()));
+            return vec![(Some(Item::Count), line)];
         };
         let mut line = Line::new("count", vec![Piece::new(Tone::Text, &*count)]);
         line.tap = Some(Tap("list".into()));
