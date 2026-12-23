@@ -44,6 +44,21 @@ impl Undrawn {
         out
     }
 
+    /// The beginning of a sequence that is still kept back. A terminal that gets everything
+    /// from here on needs it first, or it shows the end of that sequence as text.
+    #[must_use]
+    pub fn begun(&self) -> Vec<u8> {
+        match self.at {
+            At::Text | At::Passed | At::Left => Vec::new(),
+            At::Escape | At::PassedEscape => b"\x1b".to_vec(),
+            At::Charset => b"\x1b(".to_vec(),
+            At::Csi => [b"\x1b[", self.begun.as_slice()].concat(),
+            // No terminal shows the rest of this one.
+            At::Dropped => b"\x1b_".to_vec(),
+            At::DroppedEscape => b"\x1b_\x1b".to_vec(),
+        }
+    }
+
     fn next(&mut self, byte: u8, out: &mut Vec<u8>) {
         use At::{Charset, Csi, Dropped, DroppedEscape, Escape, Left, Passed, PassedEscape, Text};
         // Whatever cuts a string short, its terminal must not wait for the rest.
@@ -196,6 +211,14 @@ mod tests {
         }
     }
 
+    fn sequences() -> impl Strategy<Value = Vec<u8>> {
+        let control = "\x1b\\[[?>]?[0-9;]{0,3}[ !$]?[@-~]".prop_map(String::into_bytes);
+        let string = "\x1b[]P_X^][a-z0-9;]{0,6}\x1b\\\\".prop_map(String::into_bytes);
+        let charset = "\x1b[()][0AB]".prop_map(String::into_bytes);
+        proptest::collection::vec(prop_oneof![control, string, charset], 0..12)
+            .prop_map(|parts| parts.concat())
+    }
+
     fn output() -> impl Strategy<Value = Vec<u8>> {
         let control =
             "\x1b\\[[?>]?([0-9;]{0,3}|47|104[789])[ !$]?[@-~]".prop_map(String::into_bytes);
@@ -223,6 +246,19 @@ mod tests {
             prop_assume!(one.at != At::Left);
             screen.feed(&passed);
             prop_assert_eq!((screen.visible_lines(), screen.cursor()), before);
+        }
+
+        /// The terminal gets everything again from any byte on, and shows no end of a sequence.
+        #[test]
+        fn no_sequence_that_was_cut_becomes_text(output in sequences(), at in 0usize..60) {
+            let (first, second) = output.split_at(at.min(output.len()));
+            let mut one = Undrawn::default();
+            let mut passed = one.pass(first);
+            passed.extend(one.begun());
+            passed.extend(second);
+            let mut screen = VtScreen::new(3, 80, 0);
+            screen.feed(&passed);
+            prop_assert_eq!(screen.visible_lines(), ["", "", ""], "{:?}", passed);
         }
     }
 }
