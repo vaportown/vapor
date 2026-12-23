@@ -853,10 +853,14 @@ impl VaporClient {
     }
 
     /// A long list, which a busy daemon may take a while to send.
-    async fn read_list(&self, ep: &DaemonEndpoint, path: &str) -> Result<HttpResponse, String> {
+    async fn read_list(
+        &self,
+        ep: &DaemonEndpoint,
+        path: &str,
+    ) -> Result<HttpResponse, RequestFailure> {
         let token = self.bearer_token.as_deref();
         let wait = Duration::from_secs(18);
-        http_request_async_with_auth(ep, "GET", path, None, token, CONNECT_TIMEOUT, wait).await
+        dispatch_http(ep, "GET", path, None, token, CONNECT_TIMEOUT, wait).await
     }
 
     fn req_sync(
@@ -905,8 +909,12 @@ impl VaporClient {
                 Ok(resp) => {
                     return Err(format!("vapord /v1/snapshot returned HTTP {}", resp.status));
                 }
-                // The pool file says nothing about a daemon that runs and didn't answer.
-                Err(err) => return self.pool_file().await.ok_or(err)?.snapshot(),
+                // The daemon saves each login in the pool file. A sandbox that denies the
+                // connection doesn't mean that no daemon runs.
+                Err(failure) => {
+                    let pool = self.fallback.as_ref().filter(|_| !failure.is_denied());
+                    return pool.ok_or_else(|| failure.message())?.snapshot();
+                }
             }
         }
         self.fallback
@@ -1421,7 +1429,10 @@ impl VaporClient {
             .endpoint
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let resp = self.read_list(ep, "/v1/tasks").await?;
+        let resp = self
+            .read_list(ep, "/v1/tasks")
+            .await
+            .map_err(RequestFailure::message)?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord /v1/tasks returned HTTP {}", resp.status));
         }
@@ -2548,8 +2559,15 @@ impl From<String> for RequestFailure {
     }
 }
 impl RequestFailure {
+    fn is_denied(&self) -> bool {
+        matches!(self, Self::Connect(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+
     fn message(self) -> String {
         match self {
+            denied if denied.is_denied() => {
+                "a sandbox or another rule on this computer denied the connection".into()
+            }
             Self::Connect(error) => error.to_string(),
             Self::Other(message) => message,
         }

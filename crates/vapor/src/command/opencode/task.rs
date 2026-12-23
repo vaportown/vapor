@@ -27,17 +27,34 @@ fn login() -> AccountId {
     AccountId("opencode".into())
 }
 
+/// A second pane must leave the session that claimed the opening alone.
+async fn claim(
+    home: &Path,
+    id: &str,
+    report_failure: impl Future<Output = Result<(), String>>,
+) -> Result<bool, String> {
+    match mission_receipts::try_claim(home, id, std::process::id()) {
+        Ok(claimed) => Ok(claimed),
+        Err(error) => {
+            if let Err(why) = report_failure.await {
+                eprintln!("vapor: could not report the launch failure: {why}");
+            }
+            Err(mission_receipts::start_error(&error))
+        }
+    }
+}
+
 /// Runs the session `id`, and tells the daemon when it starts, waits, and ends.
 pub(super) async fn run(id: &str) -> Result<i32, String> {
     crate::client::require_person_context("OpenCode")?;
     let home = vapor_os::paths::local_client_home()
         .ok_or("Set HOME to an absolute path before running vapor opencode.")?;
-    let pid = std::process::id();
-    if !mission_receipts::claim(&home, id, pid) {
+    let client = VaporClient::from_env()?;
+    if !claim(&home, id, client.task_launch_failed(id)).await? {
         eprintln!("This session was closed or is already running.");
         return Ok(1);
     }
-    let client = VaporClient::from_env()?;
+    let pid = std::process::id();
     let task = own_record(&client, id).await?;
     let (began, now) = (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH));
     let now = now.unwrap_or_default().as_secs();
@@ -67,22 +84,10 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     };
     let event = status(SessionActivity::NeedsYou, Some(asks));
     let _ = client.emit_event(&event).await;
-    let result = match start(&home, &task).await {
-        Ok(Some(running)) => {
-            let works = running.works();
-            let say = async |activity| {
-                let _ = client.emit_event(&status(activity, None)).await;
-            };
-            let finished = finish(Some(running));
-            tokio::pin!(finished);
-            tokio::select! {
-                result = &mut finished => result,
-                () = follow(works, say) => finished.await,
-            }
-        }
-        Ok(None) => Ok(0),
-        Err(error) => Err(error),
+    let say = async |activity| {
+        let _ = client.emit_event(&status(activity, None)).await;
     };
+    let result = run_client(start(&home, &task).await, say).await;
     let ended = PoolEvent::SessionEnded {
         session_id: session.clone(),
         account_id: login(),
@@ -94,6 +99,23 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     };
     let _ = client.emit_event(&ended).await;
     result
+}
+
+async fn run_client(
+    started: Result<Option<super::Running>, String>,
+    say: impl AsyncFn(SessionActivity),
+) -> Result<i32, String> {
+    let Some(running) = started? else {
+        // Report an interrupt to the shell and the mission. No client ran a turn.
+        return Ok(130);
+    };
+    let works = running.works();
+    let finished = finish(Some(running));
+    tokio::pin!(finished);
+    tokio::select! {
+        result = &mut finished => result,
+        () = follow(works, say) => finished.await,
+    }
 }
 
 /// Says when the model works, and when it waits for the person. It gets a prompt at the start,
@@ -140,6 +162,41 @@ mod tests {
     use serde_json::json;
     use std::cell::RefCell;
     use tokio::time::sleep;
+
+    #[tokio::test]
+    async fn only_a_receipt_error_reports_a_failed_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let calls = std::cell::Cell::new(0);
+        let report = async || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(mission_receipts::fence(home, "closed"));
+        assert!(!claim(home, "closed", report()).await.unwrap());
+        assert_eq!(calls.get(), 0);
+
+        let receipt = home.join(".local/state/vapor/starts/blocked");
+        std::fs::create_dir(&receipt).unwrap();
+        let error = claim(home, "blocked", report()).await.unwrap_err();
+        assert!(error.contains("~/.local/state/vapor/starts"), "{error}");
+        assert!(!error.contains("already running"));
+        assert_eq!(calls.get(), 1);
+        std::fs::remove_dir(receipt).unwrap();
+        assert!(claim(home, "blocked", report()).await.unwrap());
+        assert!(!claim(home, "blocked", report()).await.unwrap());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn canceling_setup_reports_an_interruption_without_starting_a_client() {
+        async fn unexpected(_: SessionActivity) {
+            panic!("no client started");
+        }
+        assert_eq!(run_client(Ok(None), unexpected).await, Ok(130));
+        let error = "Could not start OpenCode.".to_owned();
+        assert_eq!(run_client(Err(error.clone()), unexpected).await, Err(error));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_session_waits_for_the_person_only_when_its_turn_is_over() {
