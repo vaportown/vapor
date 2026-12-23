@@ -249,7 +249,9 @@ async fn a_start_is_the_first_recent_choice_and_folder_after_a_restart() {
     let sol = choice(Family::Sol, Effort::Xhigh, "/src/api");
     started(&place.1, &sol);
     started(&place.1, &choice(Family::Opus, Effort::High, "/src/site"));
-    let again = choices(&Place::daemon(&place.0));
+    let again = Place::daemon(&place.0);
+    again.reload_tasks();
+    let again = choices(&again);
     let recent: Vec<_> = again.recent.iter().map(|c| c.target).collect();
     let want = [Target::Model(Family::Opus), Target::Model(Family::Sol)];
     assert_eq!(recent, want);
