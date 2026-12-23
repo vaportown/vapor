@@ -728,7 +728,7 @@ proptest! {
         rows in 0_u16..60,
         works in any::<bool>(),
     ) {
-        let recent = Recent { session: "s0".into(), seq: 1, moments, more: false };
+        let recent = Recent { session: "s0".into(), seq: 1, moments, more: false, live: Vec::new() };
         let state = if works { SessionState::Working } else { SessionState::NeedsYou };
         let (session, home, cx) = (session(state), busy(), cx(width, rows));
         let tile = tile(&session, Some(&recent), &home, &cx);
@@ -856,6 +856,7 @@ fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
         seq: 1,
         moments: Vec::new(),
         more: false,
+        live: Vec::new(),
     };
     let same = preview(&new, Some(&silent), &[], &busy(), &cx(60, 40));
     assert_eq!(text(&same), rows);

@@ -713,6 +713,7 @@ fn script() -> Home {
         seq: 1,
         moments: moments.into(),
         more: false,
+        live: Vec::new(),
     }];
     home.sessions = vec![session];
     home

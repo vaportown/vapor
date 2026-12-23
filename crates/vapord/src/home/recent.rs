@@ -243,6 +243,7 @@ impl Eyes {
                 seq: self.next_seq(),
                 moments: Vec::new(),
                 more: false,
+                live: Vec::new(),
             })
             .collect()
     }
@@ -407,6 +408,7 @@ impl Seen {
             seq: 0,
             more: !moments.is_empty() && self.record.as_ref().is_some_and(Record::more),
             moments,
+            live: Vec::new(),
         })
     }
 }

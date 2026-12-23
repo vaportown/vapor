@@ -382,6 +382,54 @@ pub struct Recent {
     /// Older moments may follow soon and stand before these. The preview leaves them room.
     #[serde(default, skip_serializing_if = "is_false")]
     pub more: bool,
+    /// What it is doing at this moment, the most important thing first. A row shows as many as
+    /// fit. Empty when nothing is known, and when it only waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<Live>,
+}
+
+/// One thing that a session is doing. Its words come from the client's own record or screen, so
+/// they go to a screen that shows the session and nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Live {
+    /// The session itself changes. This one stands alone.
+    Changing(Changing),
+    /// A named piece of work with a count: a workflow, a list of steps, or a test run.
+    Steps { name: String, done: u32, of: u32 },
+    /// A pull request that `vapor land` watches.
+    Pull {
+        number: u64,
+        state: PullState,
+        passed: u32,
+        checks: u32,
+    },
+    /// What the client does now, such as `Editing usage.rs`.
+    Doing(String),
+    /// Agents, commands, and tasks that run beside the turn.
+    Beside(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Changing {
+    /// It moves to the login with this [`Login::id`].
+    Login(String),
+    /// The client shortens its conversation.
+    Compacting,
+    /// Vapor brings its pane and its conversation back.
+    Reopening,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullState {
+    Checking,
+    /// Its checks passed, and the merge or a review is still to come.
+    Ready,
+    Failed,
+    Merged,
+    ClosedUnmerged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
