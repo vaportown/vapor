@@ -290,6 +290,70 @@ exit 0
         );
     }
 
+    /// Starts a session with every option that a release may lose, as the adapter and the
+    /// primer put them in front.
+    fn starts(bin: &Path) -> Result<Vec<String>, String> {
+        let primer = crate::primer::codex_setting();
+        let options = [["-c", &primer], NO_UPDATE_QUESTION, NO_MODEL_NUDGE];
+        let mut spec = SpawnSpec {
+            program: bin.to_string_lossy().into_owned(),
+            argv: options.concat().into_iter().map(String::from).collect(),
+            env: Vec::new(),
+            cwd: "/".into(),
+            initial_prompt_via_queue: true,
+        };
+        session(&mut spec, &[], &[])?;
+        Ok(spec.argv)
+    }
+
+    /// The words of Codex 0.180.0 for a field, or a table, that it doesn't know.
+    fn codex_without(home: &Path, name: &str) -> PathBuf {
+        let bin = home.join("codex");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n    --version) echo codex-cli 0.190.0; exit 0 ;;\n    \
+             *'-c {name}'*)\n        echo 'Error: unknown configuration field `{name}` for \
+             -c/--config. Use a dedicated flag or set the key in config.toml.' >&2\n        \
+             exit 1 ;;\nesac\nexit 0\n"
+        );
+        vapor_test_support::write_executable(&bin, &script, 0o700);
+        bin
+    }
+
+    /// Second look at codex-options. When Codex loses a whole table, it names only the table,
+    /// so nothing is left out and every session ends at once.
+    #[test]
+    fn second_look_a_session_starts_when_a_whole_table_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex_without(dir.path(), "notice");
+        let argv = starts(&bin).unwrap();
+        assert!(
+            !argv.iter().any(|word| word == NO_MODEL_NUDGE[1]),
+            "{argv:?}"
+        );
+        assert!(argv.iter().any(|word| word == NO_UPDATE_QUESTION[1]));
+    }
+
+    /// The same for a table that protects the person: the start is refused with the sentence,
+    /// not with Codex's own error.
+    #[test]
+    fn second_look_a_lost_table_that_protects_the_person_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex_without(dir.path(), "otel");
+        let mut args = Vec::from(["-c", r#"otel.exporter="none""#].map(String::from));
+        let refusal = helper(&bin, &mut args).unwrap_err();
+        assert!(refusal.contains("`otel"), "{refusal}");
+    }
+
+    /// The primer explains Vapor to the agent. A person's own `developer_instructions` replace
+    /// it without a word, so a release without the field is no reason to refuse every session.
+    #[test]
+    fn second_look_a_session_starts_without_the_primer() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex_without(dir.path(), "developer_instructions");
+        let argv = starts(&bin).unwrap();
+        assert_eq!(argv, [NO_UPDATE_QUESTION, NO_MODEL_NUDGE].concat());
+    }
+
     #[test]
     fn an_unexpected_reply_discards_even_an_earlier_refusal() {
         let dir = tempfile::tempdir().unwrap();

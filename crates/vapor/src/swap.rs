@@ -17350,6 +17350,143 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         }
     }
 
+    /// Closes and reopens a session that began on the first of these releases, at high, and whose
+    /// record has `rows`. Says what its client starts with: model, level, and ultracode.
+    fn reopened(
+        provider: ProviderKind,
+        releases: &[(&str, &str)],
+        rows: &[serde_json::Value],
+    ) -> (Option<String>, Option<String>, bool) {
+        use vapor_proto::home::{Effort, Family};
+        let id = "0198f0aa-1111-7222-8333-444455556666";
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let mut login = codex_account("login:a", "A", dir.path(), false);
+        login.provider = provider;
+        let claude = provider == ProviderKind::Claude;
+        let record = if claude {
+            vapor_providers::claude::conversation_path(dir.path(), cwd, id)
+        } else {
+            // The day on which this ID began.
+            let day = dir.path().join("sessions/2025/08/28");
+            day.join(format!("rollout-2025-08-28T12-32-14-{id}.jsonl"))
+        };
+        let header = serde_json::json!({
+            "type": "session_meta", "payload": {"id": id, "cwd": cwd, "model_provider": "openai"}
+        });
+        let rows = std::iter::once(&header).chain(rows);
+        let rows: String = rows.map(|row| format!("{row}\n")).collect();
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(&record, rows).unwrap();
+        let offers: Vec<_> = releases
+            .iter()
+            .map(|(family, release)| {
+                serde_json::json!({
+                    "login": "login:a", "family": family, "release": release,
+                    "efforts": ["high", "xhigh", "max"],
+                })
+            })
+            .collect();
+        let lists = serde_json::json!({"login:a": {
+            "folder": "", "program": "", "asked": 1, "read": 1, "offers": offers,
+        }});
+        let cache = dir.path().join(".cache/vapor");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("models.json"), lists.to_string()).unwrap();
+        let mut config = RunnerConfig::new(provider, cwd);
+        config.primer = false;
+        config.started = Some((
+            dir.path().to_owned(),
+            vapor_proto::dispatch::Started {
+                family: if claude { Family::Opus } else { Family::Sol },
+                effort: Some(Effort::High),
+            },
+        ));
+        config.resume = Some(ResumeConversation {
+            id: id.into(),
+            account: login.id.clone(),
+        });
+        // What Vapor saved when the session began.
+        let saved = vapor_providers::rex_recovery::Options {
+            model: Some(releases[0].1.into()),
+            effort: Some("high".into()),
+            permissions: "auto".into(),
+            ..Default::default()
+        };
+        crate::rex::recovery::apply(&mut config, &saved).unwrap();
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        runner.remember_what_it_resumes();
+        let argv = runner.build_spawn_spec(&login, true).unwrap().argv;
+        let runs = running::Kept::of(provider, &argv);
+        let [model, effort] = [runs.model(), runs.effort()].map(|word| word.map(String::from));
+        (model, effort, runs.has_ultracode())
+    }
+
+    /// What Claude Code leaves in its record when the person typed a command.
+    fn claude_answered(words: &str) -> serde_json::Value {
+        let content = format!("<local-command-stdout>{words}</local-command-stdout>");
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": content}})
+    }
+
+    const OPUS: (&str, &str) = ("opus", "claude-opus-5-6");
+
+    /// Second look at start-fixes. A session began at high, and the person raised it to max
+    /// with ultracode. It comes back that way, whether or not a turn ran since.
+    #[test]
+    fn second_look_a_reopened_session_keeps_max_with_ultracode() {
+        let reply = |effort: &str| {
+            let message = serde_json::json!({"model": OPUS.1});
+            serde_json::json!({"type": "assistant", "effort": effort, "message": message})
+        };
+        let said = "Ultracode on (this session only): dynamic workflows. Effort stays max";
+        let mut rows = vec![
+            reply("high"),
+            claude_answered("Set effort level to max (this session only): Maximum capability"),
+            claude_answered(said),
+        ];
+        let kept = (Some(OPUS.1.into()), Some("max".into()), true);
+        assert_eq!(reopened(ProviderKind::Claude, &[OPUS], &rows), kept);
+        let turn = serde_json::json!({"type": "ultra_effort_enter"});
+        rows.push(serde_json::json!({"type": "attachment", "attachment": turn}));
+        rows.push(reply("max"));
+        assert_eq!(reopened(ProviderKind::Claude, &[OPUS], &rows), kept);
+    }
+
+    /// Codex records what the person picks with /model at once, in a row of its own. The next
+    /// `turn_context` comes with the next prompt. A plain `codex resume` takes that row.
+    #[test]
+    fn second_look_a_reopened_codex_session_keeps_what_was_picked_while_idle() {
+        let sol = ("sol", "gpt-6.2-sol");
+        let rows = [
+            serde_json::json!({
+                "type": "turn_context", "payload": {"model": sol.1, "effort": "high"},
+            }),
+            serde_json::json!({"type": "event_msg", "payload": {
+                "type": "thread_settings_applied",
+                "thread_id": "0198f0aa-1111-7222-8333-444455556666",
+                "thread_settings": {"model": sol.1, "reasoning_effort": "max"},
+            }}),
+        ];
+        assert_eq!(
+            reopened(ProviderKind::Codex, &[sol], &rows),
+            (Some(sol.1.into()), Some("max".into()), false)
+        );
+    }
+
+    /// The same in Claude Code, whose answer to /model names the model as the person reads it.
+    #[test]
+    fn second_look_a_reopened_claude_session_keeps_the_model_picked_while_idle() {
+        let fable = ("fable", "claude-fable-5-2");
+        let rows = [
+            serde_json::json!({
+                "type": "assistant", "effort": "high", "message": {"model": OPUS.1},
+            }),
+            claude_answered("Set model to `Fable 5.2` and saved as your default for new sessions"),
+        ];
+        let (model, ..) = reopened(ProviderKind::Claude, &[OPUS, fable], &rows);
+        assert_eq!(model.as_deref(), Some(fable.1));
+    }
+
     // [prompt.newest]
     #[test]
     fn a_session_has_its_own_release_again_after_a_login_without_it() {

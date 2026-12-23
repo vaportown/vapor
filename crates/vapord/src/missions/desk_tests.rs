@@ -622,6 +622,27 @@ fn second_look_a_worker_waits_for_the_daemons_restart_after_an_update() {
     assert_eq!(bed.worker(&id).stage, Stage::Open, "{problems:?}");
 }
 
+/// Second look at start-fixes. This computer is in the worker's way, and no login lacks room:
+/// the row of the mission and the notes for its manager mustn't speak of usage.
+#[test]
+fn second_look_a_worker_without_a_program_does_not_wait_for_usage() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let old = "#!/bin/sh\necho vapor 0.0.1\n";
+    vapor_test_support::write_executable(&bed.home.path().join("vapor"), old, 0o755);
+    bed.stand.world().checks_program = true;
+    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
+    let (mission, manager) = bed.mission(&id);
+    let state = vapor_core::missions::shown(&mission, &manager, false, |_| None);
+    assert!(
+        !matches!(state, MissionState::WaitingForUsage { .. }),
+        "{state:?} although {:?}",
+        bed.log(&id, EntryKind::Problem)
+    );
+}
+
 // [missions.recover] [missions.any-client]
 #[test]
 fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
