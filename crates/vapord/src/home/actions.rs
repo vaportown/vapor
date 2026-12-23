@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use vapor_core::dispatch::check_direct_prompt;
 use vapor_core::naming::tidy_title;
+use vapor_proto::dispatch::DispatchRequestId;
 pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
@@ -143,11 +144,13 @@ pub(crate) async fn start(
     family: Family,
     mut choice: Choice,
 ) -> Reply {
+    // The key becomes the session's ID. Only the sessions of a mission have readable ones.
+    let key = DispatchRequestId::try_from(key).map_err(|why| No::new(Refusal::Failed, why))?;
     let folder = choice.folder.take();
     let folder = folder.unwrap_or_else(|| models::last_folder(state));
     choice.folder = Some(folder.clone());
     let new = NewSession {
-        key,
+        key: key.as_str().into(),
         prompt,
         title: None,
         family,

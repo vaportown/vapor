@@ -171,23 +171,32 @@ async fn a_mission_opens_its_sessions_in_a_group_of_their_own() {
 async fn the_screen_hears_the_new_session() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
-    let _rex = fake.serve(groups(), willing);
+    let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
-    let choice = Choice {
-        target: vapor_proto::home::Target::Model(Family::Fable),
-        effort: None,
-        folder: Some("/".into()),
+    let ask = async |key: &str| {
+        let choice = Choice {
+            target: vapor_proto::home::Target::Model(Family::Fable),
+            effort: None,
+            folder: Some("/".into()),
+        };
+        let prompt = "Look around".into();
+        start(&state, key.into(), prompt, Family::Fable, choice).await
     };
-    let reply = start(
-        &state,
-        "key".into(),
-        "Look around".into(),
-        Family::Fable,
-        choice,
-    )
-    .await;
-    let started = HomeReply::Started { id: "key".into() };
-    assert_eq!(reply.unwrap(), started);
+    let id = "0123456789abcdef0123456789abcdef";
+    let started = HomeReply::Started { id: id.into() };
+    assert_eq!(ask(id).await.unwrap(), started);
+    // Only the sessions of a mission have readable IDs.
+    for key in [
+        "m-12345678-w1",
+        "",
+        &id[1..],
+        &format!("{id}0"),
+        &id.replace('a', "g"),
+    ] {
+        assert_eq!(ask(key).await.unwrap_err().0, Refusal::Failed);
+        assert_eq!(state.get_task(key), None);
+    }
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }
 
 #[tokio::test]
