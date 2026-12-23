@@ -6,8 +6,8 @@
 //! to the person's local credential.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -214,4 +214,80 @@ async fn the_one_screen_never_takes_the_person_token_inside_a_session() {
         asked.is_err(),
         "the screen reached the daemon from a session"
     );
+}
+
+/// The daemon tells from the token who changes a login.
+#[tokio::test]
+async fn a_change_to_a_login_carries_the_token_of_whoever_makes_it() {
+    const SESSION: &str = "vapor-session-fixture";
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&changes);
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                if socket.read_line(&mut head).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let Some((call, headers)) = head.split_once(" HTTP/1.1\r\n") else {
+                continue;
+            };
+            let mut status = "404 Not Found";
+            if call.contains("/v1/accounts/") {
+                let token = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Authorization: "));
+                let token = token.unwrap_or_default().to_owned();
+                seen.lock().unwrap().push((call.to_owned(), token));
+                status = "200 OK";
+            }
+            let login = r#"{"id":"claude:a","label":"a","provider":"claude","readiness":"ready","usage":null,"active_sessions":0,"active_frontier_sessions":0,"supports_images":true}"#;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{login}",
+                login.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let run = |session: bool, args: &[&str]| {
+        let mut command = vapor_cmd(home.path());
+        command
+            .env("VAPOR_DAEMON_URL", &url)
+            .arg("harness")
+            .args(args);
+        if session {
+            command
+                .env("VAPOR_SESSION_ID", "session")
+                .env("VAPOR_SESSION_CREDENTIAL", SESSION);
+        }
+        command
+    };
+    for (session, token) in [(false, "person"), (true, SESSION)] {
+        for change in ["hold", "unhold"] {
+            let output = run(session, &[change, "claude:a"]).output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let sent = changes.lock().unwrap().drain(..).collect::<Vec<_>>();
+            let path = format!("POST /v1/accounts/claude:a/{change}");
+            assert_eq!(sent, [(path, format!("Bearer {token}"))]);
+        }
+    }
+    for change in ["rm", "switch", "claim-reset"] {
+        let output = run(true, &[change, "claude:a"]).output().await.unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains(&format!("vapor harness {change} claude:a")),
+            "{said}"
+        );
+        assert!(changes.lock().unwrap().is_empty());
+    }
+    server.abort();
 }
