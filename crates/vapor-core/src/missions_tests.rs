@@ -1014,6 +1014,18 @@ fn setting_the_clock_back_cannot_buy_a_seventh_turn() {
 }
 
 #[test]
+fn a_turn_queued_on_fable_before_an_update_cannot_start() {
+    let mut bed = Bed::new();
+    bed.now += 120;
+    bed.store(bed.view().plan().unwrap());
+    let id = bed.turn().id;
+    bed.seen.turn = Some(id);
+    bed.manager.turn.as_mut().unwrap().model = Family::Fable;
+    assert!(bed.view().begin(id).is_none());
+    assert!(bed.manager.began.is_empty());
+}
+
+#[test]
 fn a_queued_turn_spends_the_reserve_only_when_it_starts() {
     let mut bed = Bed::new();
     bed.now += 120;
@@ -1974,15 +1986,35 @@ fn a_check_from_a_wrong_clock_is_due() {
 }
 
 #[test]
-fn after_two_repairs_a_better_model_looks() {
+fn a_manager_thinks_with_opus_or_astra_only() {
+    for (client, best) in [
+        (Client::Claude, Family::Opus),
+        (Client::Codex, Family::Astra),
+    ] {
+        for repairs in 0..4 {
+            let model = manager_model(client, repairs);
+            assert_eq!(model, Some(best), "after {repairs} repairs");
+        }
+    }
+}
+
+#[test]
+fn a_repair_keeps_the_model_and_a_scheduled_check_ends_the_run_of_repairs() {
+    for client in [Client::Antigravity, Client::OpenCode] {
+        assert_eq!(manager_model(client, 0), None);
+        assert_eq!(manager_model(client, 2), None);
+    }
     let mut bed = Bed::checked();
-    for model in [Family::Opus, Family::Opus, Family::Fable] {
+    for repairs in 0..3 {
         bed.write(Author::Vapor, EntryKind::Problem, "A check failed.");
         bed.look();
-        assert_eq!(bed.turn().model, model);
+        assert_eq!(bed.turn().model, Family::Opus);
+        assert!(bed.turn().repair);
+        assert_eq!(bed.manager.repairs, repairs);
         bed.answer(bed.now + HOUR, false, Vec::new());
     }
     bed.wait(HOUR);
+    assert!(!bed.turn().repair);
     assert_eq!(bed.turn().model, Family::Opus);
     bed.answer(bed.now + HOUR, false, Vec::new());
     assert_eq!(bed.manager.repairs, 0);

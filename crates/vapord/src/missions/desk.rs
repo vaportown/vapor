@@ -23,8 +23,9 @@ use vapor_core::missions::{
 };
 use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
+use vapor_proto::home::{Choices, Effort, Family, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Author, EntryKind, MissionRecord, Status};
+use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
@@ -775,6 +776,26 @@ impl Desk {
         })
     }
 
+    /// The mission chat keeps the person's choice even when the client has moved.
+    fn wish(&self, mission: &MissionRecord, usual: Family, choices: &Choices) -> Started {
+        let chat = mission
+            .chat
+            .as_deref()
+            .and_then(|id| self.state.get_task(id));
+        let chosen = chat.as_ref().and_then(Started::of);
+        let family = vapor_core::missions::model_for(
+            &mission.models,
+            Some(chosen.as_ref().map_or(usual, |start| start.family)),
+        );
+        let mut wish = chosen
+            .filter(|start| start.family == family)
+            .unwrap_or_else(|| Started::new(family, None));
+        if wish.effort.is_none() {
+            wish.effort = vapor_core::choice::saved_level(choices, family).filter(|e| e.is_step());
+        }
+        wish
+    }
+
     /// Runs one turn of the manager, and returns what came of it.
     fn think(&self, mission: &str, turn: u64, stop: &AtomicBool, clock: Clock) -> Option<Outcome> {
         let stopped = || stop.load(Ordering::Relaxed);
@@ -866,6 +887,7 @@ impl Desk {
             .map(Path::new)
             .filter(|place| *place != folder && git::can_read(folder, place));
         let folders: Vec<_> = std::iter::once(folder).chain(copies).collect();
+        let wish = self.wish(mission, known.seen.usual, &shown.choices);
         // Other turns can use up the login while this one waits or reads Git.
         // Save the charge against the same mission revision as the prompt.
         let repairs = if turn.repair { manager.repairs } else { 0 };
@@ -882,13 +904,14 @@ impl Desk {
         };
         let offer = model_cache::offer(&home, &turn.login, turn.model);
         let offer = offer.ok_or_else(|| format!("This login has no {}.", turn.model.name()))?;
+        let start = manager_start(&wish, shown.choices.quality, &offer, repairs);
         if stop.load(Ordering::Relaxed) || !self.store(known, step, clock)? {
             return Ok(None);
         }
         self.hands
             .client(&Job {
                 login: &login,
-                model: &offer.args(&Started::new(turn.model, Some(Effort::High))),
+                model: &offer.args(&start),
                 dir,
                 folders: &folders,
                 prompt: &prompt,
@@ -1020,6 +1043,25 @@ impl Desk {
         let row = db.landing_for_pr(host, &landing.repo, landing.pr).ok()??;
         crate::landing::merged_head(&row, session, &landing).map(git::Merge::GitHub)
     }
+}
+
+/// Only the level travels to the manager. It never asks for helpers or an open turn.
+fn manager_start(
+    wish: &Started,
+    quality: Quality,
+    offer: &model_cache::Offer,
+    repairs: u32,
+) -> Started {
+    let family = offer.family;
+    let effort = if repairs >= 2 {
+        Some(Effort::Max)
+    } else {
+        vapor_core::strength::counterpart(wish, family.client(), quality, |model| {
+            (model == family).then(|| offer.efforts.clone())
+        })
+        .and_then(|choice| choice.runs.effort)
+    };
+    Started::new(family, effort)
 }
 
 /// The turn of a mission that runs, or waits to run.

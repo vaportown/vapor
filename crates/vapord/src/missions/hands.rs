@@ -114,11 +114,7 @@ impl Hands for Real {
     }
 
     fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room {
-        const CLIENTS: [ProviderKind; 3] = [
-            ProviderKind::Claude,
-            ProviderKind::Codex,
-            ProviderKind::Antigravity,
-        ];
+        const CLIENTS: [ProviderKind; 2] = [ProviderKind::Claude, ProviderKind::Codex];
         let clients = CLIENTS.into_iter().filter(|c| installed(*c));
         let clients: Vec<_> = clients.collect();
         let ask = |avoid: &[AccountId]| {
