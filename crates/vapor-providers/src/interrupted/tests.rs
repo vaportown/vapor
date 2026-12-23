@@ -29,6 +29,70 @@ fn lines(rows: &[Value]) -> String {
 }
 
 #[test]
+fn unfamiliar_failures_only_report_the_clients_redacted_words_until_work_resumes() {
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+
+    let words = format!(
+        "Request\n refused\tpassword=sample-value \u{1b}{}",
+        "界".repeat(150)
+    );
+    let error = worded(
+        api_error(1_000, "invalid_request", Value::Null, json!(400)),
+        &words,
+    );
+    let mut end = failed(1_000, json!("other"));
+    end["payload"]["error"]["message"] = json!(words);
+    let step_error = agy_failed(1, T, &words);
+    for (provider, row, next) in [
+        (Claude, error.clone(), prompt(0)),
+        (Codex, end, started(0)),
+        (
+            Antigravity,
+            step_error,
+            step(2, T + 1, "PLANNER_RESPONSE", "MODEL"),
+        ),
+    ] {
+        let read = |tail: &str| session_failure(provider, tail, Some(SESSION));
+        let tail = lines(std::slice::from_ref(&row));
+        let failure = read(&tail).unwrap();
+        assert_eq!(failure.kind, FailureKind::Unrecognized);
+        assert!(!failure.kind.can_move());
+        assert!(matches!(
+            decide(&failure, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+        assert!(
+            failure
+                .summary
+                .starts_with("Request refused password=[redacted] ")
+        );
+        assert_eq!(failure.summary.chars().count(), 120);
+        assert!(!failure.summary.chars().any(char::is_control));
+        assert_eq!(read(tail.trim_end()), None);
+        assert_eq!(read(&lines(&[row, next])), None);
+    }
+    assert_eq!(
+        session_failure(Claude, &lines(std::slice::from_ref(&error)), Some("other")),
+        None
+    );
+    let mut tool = error;
+    tool["message"]["content"][0]["type"] = json!("tool_result");
+    assert_eq!(
+        session_failure(Claude, &lines(&[tool]), Some(SESSION)),
+        None
+    );
+    let canceled = agy_failed(1, T, "Canceled by user");
+    assert_eq!(
+        session_failure(Antigravity, &lines(&[canceled]), None),
+        None
+    );
+    // A cut before redaction would lose the host and expose the password.
+    let prefix = format!("{} https://", "界".repeat(101));
+    let url = format!("{prefix}a:example-value@example.invalid/");
+    assert_eq!(unrecognized(&url).unwrap(), format!("{prefix}[redacted]"));
+}
+
+#[test]
 fn only_a_fresh_terminal_error_can_corroborate_the_final_screen_on_exit() {
     let record = |message| {
         json!({
