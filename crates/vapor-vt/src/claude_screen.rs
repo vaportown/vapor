@@ -625,7 +625,7 @@ const PAYS: [&str; 6] = [
 /// `Now using usage credits · draft stashed`. No row of a conversation stands there.
 fn above_editor(lines: &[String], top: usize, bottom: usize) -> Option<(&str, bool)> {
     let row = lines.get(top.checked_sub(1)?)?.trim_end();
-    if row.chars().count() + 2 != lines[bottom].trim_end().chars().count() {
+    if text_width(row) + 2 != text_width(lines[bottom].trim_end()) {
         return None;
     }
     let says = row.trim_start();
