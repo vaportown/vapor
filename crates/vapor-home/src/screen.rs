@@ -12,7 +12,7 @@ use crate::layout::{self, Frame, Region, Row, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
-use crate::targets::{self, HOLD, Hit, Targets};
+use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
     CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tiles, Tone, Which, cut, wrap,
 };
@@ -142,6 +142,8 @@ pub struct Screen {
     /// anything.
     known: bool,
     focus: Which,
+    /// When the prompt got the highlight back without the person asking for it.
+    prompt_returned: Option<Since>,
     /// The part that had the screen in the last frame, or the models to choose from.
     open: Option<Which>,
     board: bool,
@@ -220,6 +222,7 @@ impl Screen {
             known: home.is_some(),
             home: home.unwrap_or_else(Home::empty),
             focus: Which::Prompt,
+            prompt_returned: None,
             open: None,
             board: false,
             block,
@@ -442,6 +445,9 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        if let Some(since) = &mut self.prompt_returned {
+            since.show(ms);
+        }
     }
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
@@ -1026,7 +1032,7 @@ impl Screen {
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
         if self.focus == Which::Prompt {
-            return true;
+            return self.prompt_returned.is_none_or(|since| since.held(arrived));
         }
         let Some(at) = self.frame.target() else {
             return false;
@@ -1240,7 +1246,7 @@ impl Screen {
         }
         if new && !self.first_run() && self.focus == Which::Setup {
             // The first login is there. The prompt is the next step.
-            self.move_to(Which::Prompt);
+            self.return_to_prompt();
         }
         self.welcome();
     }
@@ -1329,6 +1335,7 @@ impl Screen {
             }
         }
         self.focus = which;
+        self.prompt_returned = None;
         let cx = self.cx(which);
         self.parts[which as usize].enter(from, &self.home, &cx);
     }
@@ -1367,8 +1374,14 @@ impl Screen {
     fn keep_focus(&mut self) {
         self.measure();
         if self.focus != Which::Prompt && !self.shows(self.focus) {
-            self.move_to(Which::Prompt);
+            self.return_to_prompt();
         }
+    }
+
+    /// Enter may still be meant for the part that just disappeared.
+    fn return_to_prompt(&mut self) {
+        self.move_to(Which::Prompt);
+        self.prompt_returned = Some(Since::Pending);
     }
 }
 
