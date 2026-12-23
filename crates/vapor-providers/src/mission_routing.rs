@@ -502,7 +502,7 @@ fn probe(
         cmd.current_dir(cwd);
         match account.provider {
             ProviderKind::Claude => {
-                cmd.env("CLAUDE_CONFIG_DIR", profile);
+                crate::claude_auth::use_folder(&mut cmd, program, profile);
             }
             ProviderKind::Codex => {
                 cmd.env("CODEX_HOME", profile);

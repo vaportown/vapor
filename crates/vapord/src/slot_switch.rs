@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Daemon-side coordination for host-exclusive login slots (such as Antigravity),
-//! pool-wide fuel horizon governance, and per-harness health telemetry.
+//! Daemon-side coordination for host-exclusive login slots (such as Antigravity) and
+//! per-harness health telemetry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -21,10 +21,10 @@ use vapor_notify::{
     AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
 };
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, DrainStrategy, EXCLUSIVE_SLOT_FACET,
-    ExclusiveSlotMeta, ExclusiveSlotState, HarnessHealthEvent, HarnessHealthEventKind,
-    HarnessHealthSummary, HealthComparisonReport, PoolEvent, PoolFuelHorizon, ProviderConcurrency,
-    ProviderKind, RecordHealthSignalRequest, SwitchSlotResponse,
+    AccountId, AccountReadiness, AccountRecord, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta,
+    ExclusiveSlotState, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
+    HealthComparisonReport, PoolEvent, PoolFuelHorizon, ProviderConcurrency, ProviderKind,
+    RecordHealthSignalRequest, SwitchSlotResponse,
 };
 use vapor_providers::agy_login::{
     AgySlotAuthDriver, SlotAuthDriver, SlotSwitchTarget, SwitchFailure,
@@ -283,25 +283,7 @@ fn fuel_governor_config_from_env() -> FuelGovernorConfig {
     cfg
 }
 
-pub(crate) fn drain_strategy_from_env() -> DrainStrategy {
-    match std::env::var("VAPOR_DRAIN_STRATEGY")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("spread") | Some("round_robin") => DrainStrategy::Spread,
-        _ => DrainStrategy::SequentialDrain,
-    }
-}
-
 impl DaemonState {
-    /// Returns the active drain strategy for routing across healthy harnesses.
-    pub(crate) fn drain_strategy(&self) -> DrainStrategy {
-        drain_strategy_from_env()
-    }
-
     /// Computes the live pool fuel horizon across active and parked harnesses and scheduled Missions.
     pub async fn pool_fuel_horizon(
         &self,
@@ -416,7 +398,6 @@ impl DaemonState {
             return;
         }
         let snapshot = self.snapshot().await;
-        let health = self.load_health_summaries(&snapshot.accounts, now_secs);
         let excluded: Vec<AccountId> = lock(&self.slot_switches().failed)
             .iter()
             .filter(|(_, (failed_at, _))| {
@@ -427,7 +408,6 @@ impl DaemonState {
         let plan = plan_slot_switch(
             &snapshot.accounts,
             &snapshot.leases,
-            &health,
             ProviderKind::Antigravity,
             self.host_id(),
             now_secs,
