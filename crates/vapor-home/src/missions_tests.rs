@@ -48,6 +48,8 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         summary: String::new(),
         mission: None,
         role: Some(role),
+        login: None,
+        branch: None,
     }
 }
 
@@ -412,6 +414,26 @@ fn a_report_that_is_the_status_shows_once() {
         let shown = draw(&part, &home, 76);
         assert_eq!(shown.matches("Started w1").count(), times, "{shown}");
         assert!(shown.contains("The build failed."), "{shown}");
+    }
+}
+
+#[test]
+fn what_agents_write_shows_without_the_signs_of_markdown() {
+    let mut home = home();
+    let ship = &mut home.missions[3];
+    ship.brief = "## Ship it\n\nTake **care**, and read [the plan](docs/plan.md).".into();
+    ship.status = "---\n**Merged.** `w1` fixes two tests.".into();
+    ship.log[0].text = "Started `w1`.".into();
+    let mut part = Missions::default();
+    press(&mut part, &home, &[Code::Enter, Code::Right]);
+    let list = text(&part.lines(&home, &cx(76)));
+    let preview = text(&part.preview("ship", &home, &beside(72, 60)));
+    for words in ["   Merged. w1 fixes two tests.", "  Started w1."] {
+        assert!(list.contains(words), "{list}");
+        assert!(preview.contains(words), "{preview}");
+    }
+    for words in ["   Ship it\n", "   Take care, and read the plan.\n"] {
+        assert!(preview.contains(words), "{preview}");
     }
 }
 

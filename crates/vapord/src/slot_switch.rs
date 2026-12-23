@@ -24,7 +24,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta,
     ExclusiveSlotState, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
     HealthComparisonReport, PoolEvent, PoolFuelHorizon, ProviderConcurrency, ProviderKind,
-    RecordHealthSignalRequest, SwitchSlotResponse,
+    SwitchSlotResponse,
 };
 use vapor_providers::agy_login::{
     AgySlotAuthDriver, SlotAuthDriver, SlotSwitchTarget, SwitchFailure,
@@ -339,37 +339,6 @@ impl DaemonState {
             harnesses,
             pool_horizon,
         }
-    }
-
-    /// Persists one health or quota-yield observation for `account_id` and returns its updated summary.
-    pub async fn record_harness_health_signal(
-        &self,
-        account_id: &AccountId,
-        req: RecordHealthSignalRequest,
-    ) -> io::Result<Option<HarnessHealthSummary>> {
-        let now = Self::now_secs();
-        let account = {
-            let snapshot = self.snapshot().await;
-            snapshot.accounts.into_iter().find(|a| a.id == *account_id)
-        };
-        let Some(account) = account else {
-            return Ok(None);
-        };
-        let event = HarnessHealthEvent {
-            account_id: account.id.clone(),
-            provider: account.provider,
-            recorded_at_secs: req.recorded_at_secs.unwrap_or(now).min(now),
-            kind: req.kind,
-            value: req.value,
-        };
-        let db = self.vapor_store().map_err(io::Error::other)?;
-        db.record_harness_health_event_at(&event, now)
-            .map_err(io::Error::other)?;
-        let since = now.saturating_sub(LONG_HEALTH_WINDOW_SECS);
-        let events = db
-            .load_harness_health_events_for(&account.id, since)
-            .map_err(io::Error::other)?;
-        Ok(Some(summarize_harness_health(&account, &events, now)))
     }
 
     /// Best-effort helper to record an internal health observation without failing callers.
@@ -1691,19 +1660,9 @@ mod tests {
         );
         state.upsert_account(a.clone()).await.expect("upsert a");
 
-        let summary = state
-            .record_harness_health_signal(
-                &a.id,
-                RecordHealthSignalRequest {
-                    kind: HarnessHealthEventKind::LatencyMs,
-                    value: 1_500,
-                    recorded_at_secs: None,
-                },
-            )
-            .await
-            .expect("record")
-            .expect("summary");
-        assert_eq!(summary.ttft_p50_ms, Some(1_500));
+        state.vapor_store().unwrap();
+        let latency = HarnessHealthEventKind::LatencyMs;
+        state.record_internal_health_event(&a.id, a.provider, latency, 1_500);
 
         let report = state
             .health_comparison_report(Some(ProviderKind::Antigravity))
