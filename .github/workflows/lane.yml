@@ -1,16 +1,21 @@
 name: Lane check
 
-# A try that only measures. It goes with the next commit.
+# One answer for the whole workspace on each push to a rebuild branch.
+# Pushes to rex-first also save their build, so a lane compiles only what it changed.
+# Remove this file and scripts/lane.sh before rex-first merges to main.
 on:
   push:
-    branches: ["rex/ci-speed"]
+    branches: ["rex/**", rex-first]
 
 permissions:
   actions: read
   contents: read
 
+# One check at a time for each branch: a newer push cancels the older one. On rex-first each part has a group of its own
+# below, so that a trial there always comes to its end.
 concurrency:
-  group: try-${{ github.sha }}
+  group: lane-${{ github.ref == 'refs/heads/rex-first' && github.sha || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -18,27 +23,116 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_TERM_COLOR: never
   PYTHONDONTWRITEBYTECODE: "1"
-  GH_TOKEN: ${{ github.token }}
 
 jobs:
-  try:
-    name: Lane try-${{ matrix.what }}
-    runs-on: macos-latest
-    timeout-minutes: 20
+  part:
+    name: Lane ${{ matrix.part }}
+    # Every ARM machine is equally fast. Of the others, some take twice as long.
+    runs-on: ${{ contains(matrix.part, 'mac') && 'macos-latest' || (startsWith(matrix.part, 'test') || matrix.part == 'trial-linux-arm') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    # A journey that fails doesn't fail the check until the journeys are complete.
+    continue-on-error: ${{ startsWith(matrix.part, 'trial') }}
+    # Of the trials that wait for the one before, GitHub keeps only the newest.
+    concurrency:
+      group: lane-${{ matrix.part }}-${{ github.ref }}
+      cancel-in-progress: ${{ !startsWith(matrix.part, 'trial') }}
     strategy:
       fail-fast: false
       matrix:
-        what: [lookup, journeys, timings]
+        # rex/next holds a merge that isn't on rex-first yet. It only has to compile.
+        # Marks in the message of a lane's newest commit add parts, and rex-first always has them.
+        part: >-
+          ${{ fromJSON(format('["lint"{0}{1}{2}]',
+          github.ref != 'refs/heads/rex/next' && ', "test-vapor", "test-vapord", "test-providers", "test-rest"' || '',
+          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]')) && ', "mac-core", "mac-programs", "mac-rest"' || '',
+          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) && ', "trial-linux", "trial-linux-arm", "trial-mac"' || '')) }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - &checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: matrix.what == 'timings'
-      - run: bash scripts/try8.sh ${{ matrix.what }}
+        with:
+          components: rustfmt, clippy
+      - name: Ensure system libsqlite3-dev
+        if: runner.os == 'Linux'
+        run: |
+          if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          fi
+      - name: Install Lua for the scripts that run inside Rex
+        if: matrix.part == 'lint'
+        run: sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends lua5.4
+      - name: Start from the last build of rex-first
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/lane.sh restore ${{ matrix.part }}
+      - name: Check the workspace
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: bash scripts/lane.sh ${{ matrix.part }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        # GitHub sometimes never answers an upload. The check itself is over by then.
+        timeout-minutes: 8
+        continue-on-error: true
         if: always()
         with:
-          name: result-try-${{ matrix.what }}
-          path: ${{ runner.temp }}/try/
+          name: result-${{ matrix.part }}
+          path: |
+            ${{ runner.temp }}/result.txt
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/look/
+          retention-days: 3
+      # The programs themselves, for whoever wants to try them without building.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 8
+        continue-on-error: true
+        if: always() && startsWith(matrix.part, 'trial')
+        with:
+          name: ${{ matrix.part == 'trial-mac' && 'bin-mac' || matrix.part == 'trial-linux' && 'bin-linux' || 'bin-linux-arm' }}
+          path: ${{ runner.temp }}/bin/
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Pack this build for the lanes
+        if: always() && github.ref == 'refs/heads/rex-first'
+        run: bash scripts/lane.sh pack
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 8
+        continue-on-error: true
+        if: always() && github.ref == 'refs/heads/rex-first'
+        with:
+          name: base-${{ matrix.part }}
+          path: ${{ runner.temp }}/base.tar.zst
+          compression-level: 0
+          retention-days: 3
+
+  lean:
+    name: Lane lean
+    if: contains(github.event.head_commit.message, '[lean]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: llvm-tools-preview
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            proofs/.lake
+            ~/.elan
+          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-
+      - name: Check the proofs
+        run: bash scripts/lane.sh lean
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 8
+        continue-on-error: true
+        if: always()
+        with:
+          name: result-lean
+          path: |
+            ${{ runner.temp }}/result.txt
+            ${{ runner.temp }}/logs/
           retention-days: 3
