@@ -243,7 +243,13 @@ proptest! {
         let wide = f32::from(cells * cell.0);
         let ring = form.pen()[2] * f32::from(cell.1);
         let within = (first.0 * wide + 2.0 * ring) as i64 + 2..(last.0 * wide - ring) as i64 - 1;
-        for x in within {
+        // Only behind the number it may have one.
+        let number = rows.iter().find_map(Slice::label).map_or(0..0, |(at, words)| {
+            let cells = [i64::from(at), i64::from(at) + words.len() as i64];
+            let [from, to] = cells.map(|cells| cells * i64::from(cell.0));
+            from..to
+        });
+        for x in within.filter(|x| !number.contains(x)) {
             let pixels = images.iter().flat_map(|image| {
                 (0..i64::from(cell.1)).map(move |y| image.solid(x, y))
             });
