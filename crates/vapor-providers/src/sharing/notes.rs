@@ -8,6 +8,7 @@
 //! line there. Two lists that are too long together stay two: the one that was written last is
 //! `MEMORY.md`, and its first line leads to the other one.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::SystemTime;
 
@@ -23,8 +24,8 @@ const MORE: &str = "- [More notes](";
 const MOST_LINES: usize = 180;
 const MOST_BYTES: usize = 22_000;
 
-/// Notes that got another name, with both names as they are in the list.
-type Renamed = Vec<(String, String)>;
+/// The new names of notes, by the names that the list has for them.
+type Renamed = BTreeMap<String, String>;
 
 /// Whether `folder` has a note that `from` lacks or has in other words.
 pub(super) fn any(folder: &Path, from: &Path) -> bool {
@@ -79,7 +80,7 @@ fn copy(here: &Path, there: &Path, below: &Path, renamed: &mut Renamed) -> io::R
             let got = add(&fs::read(note)?, &there.join(&place), at.modified()?, 1)?;
             if got != name {
                 let got = below.join(got);
-                renamed.push((place.display().to_string(), got.display().to_string()));
+                renamed.insert(place.display().to_string(), got.display().to_string());
             }
         }
     }
@@ -124,10 +125,8 @@ fn list(here: &Path, there: &Path, renamed: &Renamed) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         text => text,
     };
-    let (mut ours, theirs) = (read(here)?, read(there)?);
-    for (old, new) in renamed {
-        ours = ours.replace(&format!("]({old})"), &format!("]({new})"));
-    }
+    let (ours, theirs) = (with_new_names(&read(here)?, renamed), read(there)?);
+    let was = theirs.clone();
     // The person can keep the list elsewhere, with a link to it here.
     let file = there.canonicalize().unwrap_or_else(|_| there.to_owned());
     let more = match theirs.trim().is_empty() {
@@ -164,8 +163,27 @@ fn list(here: &Path, there: &Path, renamed: &Renamed) -> io::Result<()> {
     // Nothing gets lost if this ends here, and the next time finds the second list again.
     crate::stage::stage_atomic_with(&file, |list| {
         list.write_all(text.as_bytes())?;
-        list.set_modified(first.1)
+        list.set_modified(first.1)?;
+        match read(there)? == was {
+            true => Ok(()),
+            false => Err(io::Error::other("a session is writing its notes")),
+        }
     })
+}
+
+/// The list with the new names of its notes. One of them can be what another note was called.
+pub(super) fn with_new_names(list: &str, renamed: &Renamed) -> String {
+    let mut parts = list.split("](");
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        text.push_str("](");
+        let named = part.split_once(')');
+        match named.and_then(|(old, rest)| Some((renamed.get(old)?, rest))) {
+            Some((new, rest)) => text.extend([new.as_str(), ")", rest]),
+            None => text.push_str(part),
+        }
+    }
+    text
 }
 
 /// The lines of a list about notes that the other list lacks.

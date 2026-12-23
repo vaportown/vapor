@@ -528,6 +528,7 @@ async fn a_login_that_leaves_vapor_has_its_own_files() {
     bed.press("Use them").await;
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");
     // Its session goes on after “Remove anyway”.
+    bed.session("claude:work", &["claude:first"]).await;
     bed.task("claude:work", TaskState::Working);
     bed.act("claude:work", LoginAct::Remove { anyway: true })
         .await;
@@ -642,25 +643,4 @@ async fn a_login_isnt_left_without_rules_when_the_first_ones_folder_is_gone() {
     look(&bed.state).await;
     let question = "Claude work has its own instructions. Use those of Claude b?";
     assert!(bed.asked()[0].starts_with(question), "{:?}", bed.asked());
-}
-
-/// As above, with the lease that every session has.
-#[tokio::test(start_paused = true)]
-async fn look_b_a_login_removed_while_a_session_runs_gets_its_own_files_later() {
-    let bed = Bed::new(RULES).await;
-    bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
-        .await;
-    look(&bed.state).await;
-    bed.press("Use them").await;
-    assert_eq!(bed.read("work/CLAUDE.md"), "First.");
-    bed.session("claude:work", &["claude:first"]).await;
-    bed.task("claude:work", TaskState::Working);
-    bed.act("claude:work", LoginAct::Remove { anyway: true })
-        .await;
-    look(&bed.state).await;
-    assert_eq!(bed.read("work/CLAUDE.md"), "First.", "the session runs");
-    bed.task("claude:work", TaskState::Exited);
-    look(&bed.state).await;
-    bed.settle().await;
-    assert_eq!(bed.read("work/CLAUDE.md"), "Work.", "the session is over");
 }

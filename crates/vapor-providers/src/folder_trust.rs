@@ -137,18 +137,19 @@ fn codex_said(login: Option<&Path>, home: Option<&Path>) -> Option<Said> {
         Some(folder) => folder.to_path_buf(),
         None => home?.join(".codex"),
     };
-    let mut said = codex_settings(&folder)?;
+    let mut said = codex_settings(&folder.join("config.toml"))?;
     // A login that shares the settings of another one has its own ones put aside. Codex doesn't
     // read them there, but the no in them is the person's.
-    let before = codex_settings(&folder.join(crate::sharing::BEFORE))?;
+    let before = crate::sharing::before(&folder, Path::new("config.toml"));
+    let before = codex_settings(&before)?;
     said.extend(before.into_iter().filter(|(_, trusted)| !trusted));
     Some(said)
 }
 
 /// Codex writes a table for each project: `[projects."/src/app"]`, and in it
 /// `trust_level = "trusted"`. Every other level is a no.
-fn codex_settings(folder: &Path) -> Option<Said> {
-    let text = match text_of(&folder.join("config.toml"), RECORD) {
+fn codex_settings(file: &Path) -> Option<Said> {
+    let text = match text_of(file, RECORD) {
         Ok(text) => text,
         Err(e)
             if matches!(
@@ -393,6 +394,11 @@ mod tests {
         write("own/before-sharing/config.toml", &yes);
         assert_eq!(ask(), Some(Vec::new()));
         write("own/before-sharing/config.toml", &level(&app, "untrusted"));
+        assert_eq!(ask(), None);
+        // A relative link leads nowhere from the folder where it waits.
+        let aside = at.join("own/before-sharing/config.toml");
+        fs::rename(&aside, at.join("own/mine.toml")).unwrap();
+        vapor_os::private_file::link(Path::new("mine.toml"), &aside).unwrap();
         assert_eq!(ask(), None);
         // A folder in the place of the settings.
         fs::remove_dir_all(at.join("own")).unwrap();
