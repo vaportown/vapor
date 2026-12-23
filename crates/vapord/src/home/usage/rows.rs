@@ -419,13 +419,13 @@ mod tests {
         }
         .read(&history, NOW);
         // At one point an hour B lasts until A's five hours reset. A then
-        // spends 16 points before its week ends. Five of the original 25 expire.
+        // spends 16 points before its week ends. Five points of 200 expire.
         assert_eq!(shown.logins[0].id, "b");
         assert_eq!(shown.logins[0].speed, Some(10));
         assert_eq!(
             shown.outlook,
             Outlook::Spare {
-                percent: 20,
+                percent: 3,
                 expires: NOW + 20 * HOUR,
                 several: false,
             }

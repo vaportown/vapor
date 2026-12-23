@@ -182,6 +182,9 @@ impl Desk {
     /// Looks at every mission until nothing changes, and returns what there is to do.
     pub(super) fn look(&self, clock: Clock) -> Result<Vec<Task>, String> {
         let db = self.db()?;
+        if !super::keep::imported(&self.state, &db, clock)? {
+            return Ok(Vec::new());
+        }
         let mut all = usage::managed(&self.state, &db)?;
         // Whoever waits longest for usage goes first when some comes back.
         all.sort_by_cached_key(|m| {

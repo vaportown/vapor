@@ -137,17 +137,36 @@ impl Shelf {
         let unsure = logins.clone().any(sooner);
         // Until a login has answered, the name is a guess.
         let known = family.client() == Client::OpenCode || self.lists.newest(family).is_some();
-        let effort = Some(choice::usual(&self.choices, family));
+        let efforts: Vec<_> = Effort::ALL.into_iter().filter(offered).collect();
         let ready = logins.filter(|login| self.room(login, family) == Room::Ready);
-        let order = self
-            .lists
-            .takes(ready, &Started { family, effort }, self.now);
+        let ranked = |effort| {
+            self.lists
+                .takes(ready.clone(), &Started { family, effort }, self.now)
+                .into_iter()
+                .flatten()
+                .map(|login| login.0)
+                .collect::<Vec<_>>()
+        };
+        let usual = choice::fit(&efforts, choice::usual(&self.choices, family));
+        let order = ranked(usual);
+        let mut by_effort = Vec::new();
+        if order.len() > 1 {
+            for &level in &efforts {
+                if Some(level) != usual {
+                    let ids = ranked(Some(level));
+                    if ids != order {
+                        by_effort.push((level, ids));
+                    }
+                }
+            }
+        }
         Some(Model {
             family,
             release: Some(first.release.clone()).filter(|id| known && !id.is_empty()),
             newest: newest.filter(newer).map(|o| o.release.clone()),
-            order: order.into_iter().flatten().map(|login| login.0).collect(),
-            efforts: Effort::ALL.into_iter().filter(offered).collect(),
+            order,
+            by_effort,
+            efforts,
             room: match room {
                 Room::UsedUp { .. } if unsure => Room::UsedUp { until: None },
                 room => *room,
@@ -256,12 +275,33 @@ fn change(state: &DaemonState, change: impl FnOnce(&mut Saved)) -> io::Result<()
 }
 
 pub(crate) fn choices(state: &DaemonState) -> Choices {
+    choices_for(state, &read(state))
+}
+
+pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
     let Saved {
         chosen,
         mut choices,
     } = saved(state);
-    if !chosen && let Some(client) = first_client(state) {
-        choices.default.target = Target::Model(choice::first_model(&choices, client));
+    if let Target::Model(preferred) = choices.default.target {
+        let own = rows.iter().find(|row| row.client == preferred.client());
+        if let Some(row) = own.or_else(|| rows.first()) {
+            let family = if chosen {
+                preferred
+            } else {
+                choice::first_model(&choices, row.client)
+            };
+            let offered = row
+                .models
+                .iter()
+                .find(|m| m.family == family)
+                .or_else(|| row.models.first());
+            if let Some(model) = offered {
+                let effort = choice::usual(&choices, model.family);
+                choices.default.target = Target::Model(model.family);
+                choices.default.effort = choice::fit(&model.efforts, effort);
+            }
+        }
     }
     for folder in folders(state) {
         if choices.folders.len() < FOLDERS && !choices.folders.contains(&folder) {
@@ -273,18 +313,6 @@ pub(crate) fn choices(state: &DaemonState) -> Choices {
         choices.folders.push(home.to_string_lossy().into_owned());
     }
     choices
-}
-
-/// The first client that the person has. A person without Claude shouldn't have to say so.
-fn first_client(state: &DaemonState) -> Option<Client> {
-    let logins = logins(state, DaemonState::now_secs());
-    let has = |client: &Client| match client {
-        Client::OpenCode => !model_cache::opencode(&state.effective_home_dir()).is_empty(),
-        _ => logins
-            .iter()
-            .any(|l| model_cache::client(l.provider) == *client),
-    };
-    Client::ALL.into_iter().find(has)
 }
 
 /// The folders that sessions were started in, newest first.
@@ -310,7 +338,7 @@ fn folders(state: &DaemonState) -> Vec<String> {
 
 /// The folder for a choice that names none.
 pub(crate) fn last_folder(state: &DaemonState) -> String {
-    choices(state).folders.swap_remove(0)
+    choices_for(state, &[]).folders.swap_remove(0)
 }
 
 pub(crate) async fn set_default(state: &DaemonState, choice: Choice) -> Reply {
