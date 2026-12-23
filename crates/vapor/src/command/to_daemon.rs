@@ -275,14 +275,27 @@ mod tests {
     async fn a_turn_that_ends_while_the_daemon_is_away_reports_idle_on_return() {
         let (socket, says, telling) = wrapper();
         let idle = activity(SessionActivity::Idle);
-        offer(&says, idle.clone()).await;
         let title = |text: &str| PoolEvent::SessionTitle {
             session_id: SessionId("s".into()),
             title: text.into(),
         };
-        offer(&says, title("First")).await;
-        offer(&says, title("Last")).await;
         let listener = socket.listen(8).unwrap();
+        // Drop connections immediately. On a Mac, connecting before listen()
+        // can time out, which makes the client skip the next /v2/meta probe.
+        {
+            let away = async {
+                offer(&says, idle.clone()).await;
+                offer(&says, title("First")).await;
+                offer(&says, title("Last")).await;
+            };
+            tokio::pin!(away);
+            loop {
+                tokio::select! {
+                    () = &mut away => break,
+                    connection = listener.accept() => drop(connection.unwrap()),
+                }
+            }
+        }
         advance_retry().await;
         answer(&listener, "GET /v2/meta ", 404).await;
         assert_eq!(reported(&listener, 204).await, idle);
