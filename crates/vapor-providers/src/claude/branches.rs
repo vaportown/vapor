@@ -73,8 +73,8 @@ impl Origin {
     }
 }
 
-/// The last message of a conversation: when it was said, and its ID.
-fn last_message(found: &FoundConversation) -> Option<(String, String)> {
+/// The last message of the conversation in `file` below `profile`: when it was said, and its ID.
+pub(super) fn last_message(profile: &Path, file: &Path) -> Option<(String, String)> {
     #[derive(Deserialize)]
     struct Row {
         #[serde(rename = "type")]
@@ -82,7 +82,7 @@ fn last_message(found: &FoundConversation) -> Option<(String, String)> {
         timestamp: String,
         uuid: String,
     }
-    let file = open_profile_transcript(&found.profile, &found.path).ok()?;
+    let file = open_profile_transcript(profile, file).ok()?;
     let last = last_in_transcript(file, |line| {
         let row = serde_json::from_slice::<Row>(line).ok()?;
         let said = matches!(row.kind.as_str(), "user" | "assistant");
@@ -155,7 +155,7 @@ pub fn goes_on(profiles: &[PathBuf], id: &str) -> Option<GoesOn> {
     let mut at = 0;
     while let Some(&(from, _)) = chain.get(at) {
         let last = find_conversation_anywhere(profiles, from);
-        let last = last.and_then(|found| last_message(&found));
+        let last = last.and_then(|found| last_message(&found.profile, &found.path));
         for (copy, origin) in &origins {
             let goes_on = || {
                 let found = find_conversation_anywhere(profiles, copy);
@@ -174,7 +174,7 @@ pub fn goes_on(profiles: &[PathBuf], id: &str) -> Option<GoesOn> {
     // A copy in which nobody said anything yet has the last message of its original.
     let newest = chain.iter().enumerate().filter_map(|(at, (id, _))| {
         let found = find_conversation_anywhere(profiles, id)?;
-        Some((last_message(&found), at, found))
+        Some((last_message(&found.profile, &found.path), at, found))
     });
     let (_, mut at, found) = newest.max_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))?;
     let mut ids = vec![chain[at].0.to_owned()];
@@ -211,7 +211,7 @@ pub fn copied_for_login(profile: &Path, id: &str) -> Vec<String> {
     let mut copies: Vec<_> = copies
         .filter_map(|(copy, _)| {
             let found = find_conversation_anywhere(&profiles, copy)?;
-            Some((last_message(&found), copy.clone()))
+            Some((last_message(&found.profile, &found.path), copy.clone()))
         })
         .collect();
     copies.sort_by(|a, b| b.cmp(a));
