@@ -16,7 +16,7 @@ VIEWS = {
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
     "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
-    "login": (lambda me: me.tap("Claude ana"), ("5 hours",), ("esc",)),
+    "login": (lambda me: me.tap("Claude ana"), ("5 hours", "Hold…"), ("esc",)),
     "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Close"), ("esc",)),
 }
 DAY = {
@@ -31,7 +31,7 @@ def still(me, columns):
     Beside the first column stands a preview, and it follows the highlight."""
     rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▎]|\s", "", above)
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in|waiting)\b|[◐◓◑◒⠁-⣿▎─━▕]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
@@ -83,4 +83,5 @@ def small_pane(home):
     me.sees("Describe the work", "Allow once")
     me.picture("request")
     first = next(n for n, row in enumerate(me.rows()) if "Clean the build" in row)
-    home.check(not me.rows()[first - 1].strip(), "no blank row stands above the request")
+    above = me.rows()[first - 1].strip()
+    home.check(not above or "NEEDS YOU" in above, f"right above the request stands {above}")

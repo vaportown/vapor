@@ -146,7 +146,7 @@ def no_login(home):
     text = me.text()
     first_reset = re.search(r"No login has room until (\S+)", text)[1]
     home.check(first_reset in text.split("Codex ana", 1)[1][:80], f"the item says {first_reset}, and the row of Codex another time")
-    row = text.split("Sessions Fix the upload", 1)[-1][:160]
+    row = text.rsplit("Fix the upload", 1)[1][:160]
     home.check(first_reset in row, f"the session doesn't name the first reset, {first_reset}: {row}")
     me.tap("Fix the upload")
     shown = home.front("automatically at", picture="pane")
