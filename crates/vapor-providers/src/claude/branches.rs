@@ -13,6 +13,7 @@ use super::{
 use crate::antigravity::parse_rfc3339_to_unix_secs;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -95,26 +96,52 @@ impl Origin {
 }
 
 /// The last message of the conversation in `file` below `profile`: when it was said, and its ID.
+/// A refusal at a limit is none.
 pub(super) fn last_message(profile: &Path, file: &Path) -> Option<(String, String)> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Row {
         #[serde(rename = "type")]
         kind: String,
         timestamp: String,
         uuid: String,
+        #[serde(default)]
+        is_api_error_message: bool,
     }
     let file = open_profile_transcript(profile, file).ok()?;
     let last = last_in_transcript(file, |line| {
         let row = serde_json::from_slice::<Row>(line).ok()?;
-        let said = matches!(row.kind.as_str(), "user" | "assistant");
+        let said = matches!(row.kind.as_str(), "user" | "assistant") && !row.is_api_error_message;
         said.then_some((row.timestamp, row.uuid))
     });
     last.ok()?
 }
 
-/// Whether the copy at `found` was made with message `uuid` of its original in it. A copy has
-/// only what came after the last compaction, but always the last message at that time.
-fn holds(found: &FoundConversation, uuid: &str) -> bool {
+/// The IDs of the last answer in the original at `found` and of all that came after it.
+fn since_the_last_answer(found: &FoundConversation) -> Vec<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        #[serde(rename = "type")]
+        kind: String,
+        uuid: String,
+        #[serde(default)]
+        is_api_error_message: bool,
+    }
+    let ids = RefCell::new(Vec::new());
+    if let Ok(file) = open_profile_transcript(&found.profile, &found.path) {
+        let _ = last_in_transcript(file, |line| {
+            let row = serde_json::from_slice::<Row>(line).ok()?;
+            ids.borrow_mut().push(row.uuid);
+            (row.kind == "assistant" && !row.is_api_error_message).then_some(())
+        });
+    }
+    ids.into_inner()
+}
+
+/// Whether the copy at `found` was made with one of the messages `ids` of its original in it. A
+/// copy has only what came after the last compaction, but always the last message at that time.
+fn holds(found: &FoundConversation, ids: &[String]) -> bool {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row {
@@ -134,7 +161,7 @@ fn holds(found: &FoundConversation, uuid: &str) -> bool {
             continue;
         };
         match row.forked_from {
-            Some(from) if from.message_uuid == uuid => return true,
+            Some(from) if ids.contains(&from.message_uuid) => return true,
             // The copied messages come first.
             None if row.uuid.is_some() => return false,
             _ => {}
@@ -191,9 +218,10 @@ fn answered(found: &FoundConversation) -> bool {
 
 /// Follows conversation `id` through the copies in `profiles` to where it goes on. That is one
 /// place, unless the agent worked in several copies. The one with the newest message comes
-/// first. When somebody went on in the original after a copy was made, the copy is another
-/// conversation. With `moved`, only the copies count that were made for another account, and
-/// not the branches that a person made.
+/// first. When the agent answered in the original after a copy was made, the copy is another
+/// conversation. A request without an answer doesn't count: at a limit, the client can write it
+/// and its refusal into the original when the copy is made already. With `moved`, only the
+/// copies count that were made for another account, and not the branches that a person made.
 pub fn goes_on(profiles: &[PathBuf], id: &str, moved: bool) -> Vec<Place> {
     let origins = origins(profiles);
     let file = |id: &str| find_conversation_anywhere(profiles, id);
@@ -202,22 +230,26 @@ pub fn goes_on(profiles: &[PathBuf], id: &str, moved: bool) -> Vec<Place> {
     let mut chain: Vec<(&str, usize)> = vec![(id, 0)];
     let mut last = Vec::new();
     while let Some(&(from, _)) = chain.get(last.len()) {
-        let said = file(from).and_then(|found| last_message(&found.profile, &found.path));
+        let found = file(from);
+        let latest = found
+            .as_ref()
+            .map(since_the_last_answer)
+            .unwrap_or_default();
         for (copy, origin) in &origins {
             let holds_all =
-                |(_, uuid): &(String, String)| file(copy).is_some_and(|found| holds(&found, uuid));
+                || latest.is_empty() || file(copy).is_some_and(|found| holds(&found, &latest));
             let other = || {
                 owner(from).is_some_and(|had| origin.owner.as_ref().is_some_and(|has| has != had))
             };
             if origin.from.as_deref() == Some(from)
                 && chain.iter().all(|(known, _)| known != copy)
                 && (!moved || other())
-                && said.as_ref().is_none_or(holds_all)
+                && holds_all()
             {
                 chain.push((copy, last.len()));
             }
         }
-        last.push(said);
+        last.push(found.and_then(|found| last_message(&found.profile, &found.path)));
     }
     if chain.len() == 1 && file(id).is_none() {
         return Vec::new();
