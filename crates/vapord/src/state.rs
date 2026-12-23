@@ -24,8 +24,8 @@ mod trail_lease_tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -41,6 +41,7 @@ use vapor_proto::{
     HostId, ImportAccountsResponse, Lease, LeaseToken, PoolEvent, PoolSnapshot, ProjectInfo,
     ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
+use vapor_store::locks::{Mutex as StdMutex, RwLock as StdRwLock};
 
 use crate::rex_client::{CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
@@ -895,7 +896,7 @@ impl DaemonState {
     }
 
     /// The lock one wrapper report holds while it is checked and applied.
-    pub(crate) fn report_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn report_lock(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         self.inner
             .runtime
             .reports
@@ -1187,7 +1188,7 @@ impl DaemonState {
 
     /// Holds the session table's write lock, as a persist of it does. For tests.
     #[cfg(test)]
-    pub(crate) fn hold_tasks(&self) -> std::sync::RwLockWriteGuard<'_, TaskStore> {
+    pub(crate) fn hold_tasks(&self) -> vapor_store::locks::RwLockWriteGuard<'_, TaskStore> {
         self.inner.tasks.write().unwrap()
     }
 
@@ -1197,7 +1198,7 @@ impl DaemonState {
         self.inner.tasks.try_read().is_ok()
     }
 
-    fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn publish_order(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         self.event_log()
             .order
             .lock()
@@ -4264,6 +4265,7 @@ impl DaemonState {
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
         let closed = crate::missions::closed_to(self, &req.session_id).await;
         req.exclude_accounts.extend(closed);
+        let resting = self.resting();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
@@ -4308,7 +4310,7 @@ impl DaemonState {
                     slot: &slot,
                     reserve: reserve.as_deref(),
                 };
-                self.lease_in_order(&mut ledger, &req, now, selection, at_work)
+                self.lease_in_order(&mut ledger, &req, now, selection, &resting, at_work)
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);
@@ -4454,7 +4456,7 @@ impl DaemonState {
     /// A wrapper report, legacy exit, and dead-process sweep can arrive together.
     /// Take the order before changing history and keep it through the Trail queue,
     /// event log, and live send. Never hold the history or task table across I/O.
-    fn approval_order(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn approval_order(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         #[cfg(test)]
         self.event_log().note_wait("approval order");
         self.inner

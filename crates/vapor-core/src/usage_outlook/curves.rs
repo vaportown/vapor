@@ -8,8 +8,8 @@
 //! is none while the history is too short for a forecast, because it would be one dot.
 
 use super::{
-    DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, Walk, five_per_week, gone_on,
-    points, pool, rise, speed, speeds,
+    DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, Walk, five_per_week, points, pool,
+    rise, speed,
 };
 use vapor_proto::home::{Curve, Secs};
 
@@ -70,8 +70,7 @@ pub fn day(meter: &Meter, now: u64) -> Option<Curve> {
 }
 
 /// What is left over all logins that can take work, as a share of what they hold when full.
-pub fn all(meters: &[Meter], now: u64, reserve: bool) -> Option<Curve> {
-    let meters: Vec<_> = meters.iter().map(|m| gone_on(m, now)).collect();
+pub(super) fn all(meters: &[Meter], now: u64, walk: Option<&Walk>) -> Option<Curve> {
     let usable = meters.iter().filter(|m| m.usable);
     let usable: Vec<_> = usable
         .map(|m| (m.size, points(m, now, |r| Some(&r.weekly))))
@@ -93,11 +92,9 @@ pub fn all(meters: &[Meter], now: u64, reserve: bool) -> Option<Curve> {
     {
         return None;
     }
-    let pool = pool(&meters, now);
-    let full: f64 = pool.iter().map(|t| t.size * 100.0).sum();
-    let ahead = speeds(&meters, now).map_or_else(Vec::new, |(recent, usual)| {
-        let walk = Walk::new(pool, now, recent, usual, reserve);
-        let end = walk.end.min(now + WEEK_AHEAD);
+    let full: f64 = pool(meters, now).iter().map(|t| t.full).sum();
+    let ahead = walk.map_or_else(Vec::new, |walk| {
+        let end = walk.end[&None].min(now + WEEK_AHEAD);
         let hours = (now + HOUR..=end).step_by(HOUR as usize);
         let left = |t: u64| {
             let next = walk.path.partition_point(|(at, _)| *at <= t);

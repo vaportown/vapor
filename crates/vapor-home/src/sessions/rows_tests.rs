@@ -43,11 +43,11 @@ fn the_sessions_stand_in_their_groups_with_what_goes_on_in_each() {
    flaky-upload 4/8 · Editing upload_test.rs  3 in the background
  ! Rotate the signing keys  Cdx·coa Sol high           4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ! Add rate limits to the public API  Cld·clb Opus high          3m
+ ? Add rate limits to the public API  Cld·clb Opus high          3m
    Which store should hold the counters?
- ! Name the new settings page  Cld·clb Sonnet high        2m
+ ? Name the new settings page  Cld·clb Sonnet high        2m
    What should the page be called?
- ! Compare the two map libraries  Agy·ant Neon high          1m
+ ◇ Compare the two map libraries  Agy·ant Neon high          1m
    Signed out. Sign in to continue.
  ○ Draft the 2.4 release notes  Cld·clb Sonnet high       14m
    PR #402 merged · Lists the new upload lock and nine fixes.
@@ -83,9 +83,9 @@ fn a_narrow_row_keeps_the_title_and_the_age() {
         list,
         ">● Fix the flaky upload test    2m
  ! Rotate the signing keys    4m
- ! Add rate limits to the p…    3m
- ! Name the new settings pa…    2m
- ! Compare the two map libr…    1m
+ ? Add rate limits to the p…    3m
+ ? Name the new settings pa…    2m
+ ◇ Compare the two map libr…    1m
  ○ Draft the 2.4 release no…   14m
  ○ Trim the install script    1h
  ● Split billing into its o…    1m
