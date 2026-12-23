@@ -511,7 +511,7 @@ proptest! {
                     continue;
                 }
                 prop_assert_eq!(&lines[row], &second.line(row), "{:?}", control);
-                let goes_on = |col| second.screens[second.shown][row][col].is_none();
+                let goes_on = |col: usize| second.screens[second.shown][row][col].is_none();
                 for (col, cell) in cells.iter().enumerate() {
                     prop_assert_eq!(*cell == WIDE_END, goes_on(col), "{:?}", control);
                 }
