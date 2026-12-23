@@ -1503,6 +1503,14 @@ fn an_old_chat_turn_cannot_reset_the_count_of_failed_resumes() {
     bed.does(CHAT, Doing::Working);
     bed.wait(30);
     assert!(bed.todo().is_empty());
+    assert_eq!(bed.manager.chat.tries, 2);
+    bed.does(CHAT, crashed());
+    bed.look();
+    assert_eq!(bed.asks.len(), 1);
+    bed.finishes(CHAT, "new", "Back.");
+    bed.look();
+    assert_eq!(bed.manager.chat.tries, 0);
+    assert_eq!(bed.withdrawn, ["failure/chat"]);
 }
 
 #[test]
@@ -1557,6 +1565,15 @@ fn a_failed_resume_cannot_finish_work_with_an_old_turn() {
     assert_eq!(bed.count(EntryKind::Result), 0);
     assert_eq!(bed.worker("w1").failed, 1);
     assert_eq!(bed.worker("w1").say.as_deref(), Some(CARRY_ON));
+
+    // The reopened pane still shows the old answer when its client crashes.
+    bed.open("w1");
+    bed.does(W1, crashed());
+    bed.look();
+    assert_eq!(bed.count(EntryKind::Result), 0);
+    assert_eq!(bed.worker("w1").failed, WORKER_FAILURES);
+    assert_eq!(bed.asks.len(), 1);
+    assert_eq!(bed.asks[0].key, "failure/w1");
 }
 
 #[test]

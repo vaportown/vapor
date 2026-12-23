@@ -171,7 +171,7 @@ pub struct Worker {
     /// Earliest time to try again, even if the manager sends more work.
     #[serde(default)]
     pub retry_at: Secs,
-    /// Its newest turn that is in the log.
+    /// The last turn already accounted for, including one from before a retry.
     #[serde(default)]
     pub reported: Option<String>,
     /// The log says that it is silent, or that it can't start yet.
@@ -393,6 +393,20 @@ pub enum How {
 impl SeenSession {
     fn open(&self) -> bool {
         !matches!(self.doing, Doing::Opening | Doing::Closed(_))
+    }
+}
+
+/// A transcript visible before the client starts belongs to an earlier pane.
+/// Remember its turn so it can't count as progress after a retry or restart.
+fn remember_old_turn(session: Option<&SeenSession>, last: &mut Option<String>) {
+    if let Some(SeenSession {
+        doing: Doing::Opening | Doing::Closed(How::LaunchFailed(_)),
+        turn: Some((id, _)),
+        ..
+    }) = session
+        && last.as_ref() != Some(id)
+    {
+        *last = Some(id.clone());
     }
 }
 
@@ -993,10 +1007,8 @@ impl<'a> Work<'a> {
         let active = self.active();
         let chat = &mut self.step.manager.chat;
         let doing = session.map(|s| &s.doing);
-        if !matches!(
-            doing,
-            Some(Doing::Opening | Doing::Closed(How::LaunchFailed(_)))
-        ) && let Some((id, _)) = session.and_then(|s| s.turn.as_ref())
+        remember_old_turn(session, &mut chat.turn);
+        if let Some((id, _)) = session.and_then(|s| s.turn.as_ref())
             && chat.turn.as_ref() != Some(id)
         {
             if chat.tries >= CHAT_FAILURES {
@@ -1104,6 +1116,7 @@ impl<'a> Work<'a> {
         let seen = self.view.seen;
         let worker = &mut self.step.manager.workers[i];
         let session = worker.session.as_ref().and_then(|id| seen.sessions.get(id));
+        remember_old_turn(session, &mut worker.reported);
         let doing = session.map(|s| &s.doing);
         match &mut worker.stage {
             Stage::Queued if session.is_some_and(SeenSession::open) => {
@@ -1169,8 +1182,6 @@ impl<'a> Work<'a> {
     fn report(&mut self, i: usize, session: &SeenSession) {
         let over = match session.doing {
             Doing::Idle { since } => passed(self.view.now, since, REST),
-            // A failed resume can still show the previous pane's conversation.
-            Doing::Closed(How::LaunchFailed(_)) => false,
             Doing::Closed(_) => true,
             _ => false,
         };
