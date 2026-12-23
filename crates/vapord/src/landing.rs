@@ -2227,13 +2227,6 @@ impl DaemonState {
                 "This session can register only its own task.".into(),
             ));
         }
-        // MissionRecord has no merge grant. Neither a worker's prompt nor
-        // another subscriber's authorization grants the mission permission.
-        if req.merge && task.facets.contains_key(vapor_proto::missions::FACET) {
-            return Err(LandError::Forbidden(
-                "This mission has no permission to merge. Use `vapor land --no-merge` to watch the checks.".into()
-            ));
-        }
         Ok(Some((task.id, task.session_id.map(|s| s.0))))
     }
 
@@ -2372,7 +2365,7 @@ impl DaemonState {
                     )));
                 }
             };
-        // The task or its mission may have changed while the forge answered.
+        // The task may have changed while the forge answered.
         if session_scoped && self.registration_for(writer, req)?.as_ref() != bound {
             return Err(LandError::Forbidden(
                 "The session changed during registration.".into(),
@@ -2400,6 +2393,24 @@ impl DaemonState {
         };
         let (row, created) =
             joined(db.landing_join_after_lookup(&new, session_scoped, now, recipient.clone()))?;
+        if session_scoped
+            && req.merge
+            && row.merge
+            && let Some((record, _)) = bound
+            && let Some(task) = self.get_task(record)
+            && let Some((mission, _)) = vapor_proto::missions::mission_of(&task)
+        {
+            use vapor_proto::missions::{Author, EntryKind};
+            let entry = vapor_store::missions::NewEntry {
+                author: Author::Vapor,
+                kind: EntryKind::Note,
+                text: format!("Asked GitHub to merge #{} once its checks pass.", row.pr),
+                session: Some(record.clone()),
+                key: Some(format!("landing/{}/{record}", row.id)),
+            };
+            // Registration already succeeded. A retry uses the same log key.
+            let _ = db.add_to_mission(mission, &entry, now);
+        }
         Ok(JoinedLanding {
             row,
             created,
@@ -3332,14 +3343,6 @@ impl DaemonState {
         } else {
             observe(forge, &due.url, &due.repo, due.pr).await
         };
-        if due.merge
-            && due.sessions.iter().any(|s| {
-                self.get_task(&s.session)
-                    .is_some_and(|task| task.facets.contains_key(vapor_proto::missions::FACET))
-            })
-        {
-            db.landing_require_grant(id, now)?;
-        }
         // Read the row again: a registration during the read may have added a
         // session or asked to only watch, and the store decides both.
         let Some(mut row) = db.landing(id)? else {
@@ -5887,6 +5890,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mission_session_can_request_its_own_merge_and_logs_it_once() {
+        use vapor_proto::missions::{Author, EntryKind, FACET, facet};
+        use vapor_store::missions::NewMission;
+
+        let h = WaitHarness::new().await;
+        let (record, token) = h.adopt_session("worker").await;
+        let db = h.state.landing_store().unwrap();
+        let (mission, _) = db
+            .create_mission(
+                &NewMission {
+                    key: "land".into(),
+                    title: "Land the change".into(),
+                    brief: "Land pull request #12.".into(),
+                    folder: h.dir.path().to_string_lossy().into_owned(),
+                    by: Author::Person,
+                },
+                DaemonState::now_secs(),
+            )
+            .unwrap();
+        h.state.set_task_facet(
+            &record,
+            FACET,
+            facet(&mission.id, vapor_proto::home::Role::Worker),
+        );
+
+        let mut request = serde_json::json!({"repo":"o/r", "pr":12, "url":"", "merge":false});
+        let post = "/v1/landings";
+        let (status, watch) = h
+            .http("POST", post, Some(&token), Some(request.clone()))
+            .await;
+        assert_eq!(status, 200, "{watch}");
+        assert_eq!(watch["landing"]["merge"], false);
+        assert_eq!(db.mission_log(&mission.id, 10).unwrap().len(), 1);
+
+        request["merge"] = true.into();
+        request["upgrade_merge"] = true.into();
+        for route in [post, "/v1/landings/wait"] {
+            let (status, reply) = h
+                .http("POST", route, Some(&token), Some(request.clone()))
+                .await;
+            assert_eq!(status, 200, "{reply}");
+            assert_eq!(reply["landing"]["merge"], true);
+            assert_eq!(reply["landing"]["id"], watch["landing"]["id"]);
+            let log = db.mission_log(&mission.id, 10).unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].kind, EntryKind::Note);
+            assert_eq!(log[1].session.as_ref(), Some(&record));
+            assert_eq!(
+                log[1].text,
+                "Asked GitHub to merge #12 once its checks pass."
+            );
+        }
+
+        // A watch from 0.7.85 has only the landing's merge bit. A mission
+        // session keeps that request when the supervisor resumes it.
+        vapor_store::sqlite_ffi::open_raw_for_tests(h.state.database_path().unwrap())
+            .unwrap()
+            .execute_batch("UPDATE landing_sessions SET wants_merge = 0")
+            .unwrap();
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+        h.state
+            .landing_tick(DaemonState::now_secs() + 2)
+            .await
+            .unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
+    }
+
+    #[tokio::test]
     async fn sessions_register_and_cancel_only_their_own_interest() {
         let h = WaitHarness::new().await;
         let (a, wrapper, alpha) = h.adopt_session_tokens("alpha").await;
@@ -5903,6 +5974,11 @@ mod tests {
         let path = format!("{post}/{id}");
         let original = db.landing(id).unwrap().unwrap();
         assert_eq!(original.sessions[0].session, a);
+        h.state.set_task_facet(
+            &b,
+            vapor_proto::missions::FACET,
+            vapor_proto::missions::facet("test", vapor_proto::home::Role::Worker),
+        );
         for token in [&wrapper, &beta] {
             assert_eq!(h.http("DELETE", &path, Some(token), None).await.0, 403);
             let mut spoof = request.clone();
@@ -5911,23 +5987,15 @@ mod tests {
         }
         let mut spoof = request.clone();
         spoof["session_id"] = "alpha".into();
-        assert_eq!(h.http("POST", post, Some(&beta), Some(spoof)).await.0, 403);
-        assert_eq!(db.landing(id).unwrap().unwrap(), original);
-
-        // A mission has no merge grant. Neither registration route can borrow one.
-        h.state.set_task_facet(
-            &b,
-            vapor_proto::missions::FACET,
-            vapor_proto::missions::facet("test", vapor_proto::home::Role::Worker),
-        );
         for route in [post, "/v1/landings/wait"] {
             assert_eq!(
-                h.http("POST", route, Some(&beta), Some(request.clone()))
+                h.http("POST", route, Some(&beta), Some(spoof.clone()))
                     .await
                     .0,
                 403
             );
         }
+        assert_eq!(db.landing(id).unwrap().unwrap(), original);
         let mut watch = request.clone();
         watch["pr"] = 8.into();
         watch["merge"] = false.into();

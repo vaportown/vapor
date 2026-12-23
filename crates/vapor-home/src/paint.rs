@@ -323,9 +323,12 @@ const MOVES: &str = "\x1b[?1003h";
 /// so clicks have to be asked for again.
 const CLICKS: &str = "\x1b[?1003l\x1b[?1000h";
 
+/// The guard also has to finish a frame when a signal interrupts its write.
+pub(crate) const END_FRAME: &str = "\x1b[?2026l";
+
 /// The terminal shows everything between these two at once.
 fn together(bytes: &str) -> String {
-    format!("\x1b[?2026h{bytes}\x1b[?2026l")
+    format!("\x1b[?2026h{bytes}{END_FRAME}")
 }
 
 #[cfg(test)]

@@ -98,14 +98,16 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 
 ## Update
 
-An installation from the script looks for a signed release every 12 to 24 hours and installs it in the background. Your sessions keep running while `vapord` restarts. To be told about a release instead, put this in `~/.config/vapor/config.toml`:
+If you installed Vapor with the script, `vapord` checks for updates 2 to 10 minutes after it starts, then every 12 to 24 hours. It installs signed releases in the background. Your sessions keep running while `vapord` restarts. To get notifications without automatic installs, put this in `~/.config/vapor/config.toml`:
 
 ```toml
 [update]
 mode = "notify"
 ```
 
-Run `vapor update --check` to look at once, `vapor update` to install, or `vapor update --rollback` to return to the version before. If a package manager owns the installation, follow the instructions it reports.
+Run `vapor update --check` to see what's available and `vapor update` to install it. If your release was withdrawn, `vapor update` returns to an older release and keeps your update settings. If a package manager owns the installation, follow the instructions it reports.
+
+Run `vapor update --rollback` to return to a previous release and pause automatic installs. Vapor picks the most recent one it kept, skipping known withdrawals. If Vapor can't change the setting, it tells you how to set `notify` by hand. When you install a newer release with `vapor update`, the new daemon restores your previous update mode on startup unless you changed it.
 
 In its sessions, Vapor turns off Antigravity's own updater and Codex's question about updates. While you are signed in, `vapord` runs `agy update` and `codex update` in the background, at most every six hours. It updates only the copies that their own installers made. If you installed Codex another way, or chose a release, run `codex update` yourself. `vapor doctor` tells you if the last update failed.
 
