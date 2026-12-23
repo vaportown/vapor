@@ -2,14 +2,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-# Check a static (musl) build's SQLite allocator and speed:
-# 1. tests/sqlite_alloc.rs as shipped and with `test-template` (SQLite allocates through
-#    mimalloc; the one-time configuration runs whole in test builds too);
-# 2. on x86-64, the workload's wall time, held to `static_perf_budgets_ms`;
-# 3. the performance-budget workload's mmap plus munmap calls under strace, held to the
-#    budget `static_perf_mmap_calls` (it does not depend on the runner's CPU).
-# Both budgets are marked `"runner": "linux-static"`.
-# Usage: scripts/check-static-perf.sh <musl target>
+# Time session search and terminal frames, and check SQLite allocation on both musl targets.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -20,6 +13,10 @@ command -v strace >/dev/null || { echo "strace is required" >&2; exit 2; }
 
 CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || true; } | head -n 1)"
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
+
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" \
+  -p vapor-home -- --ignored --nocapture |
+  python3 -IB "$ROOT_DIR/scripts/check-metrics.py" home_first_frame_ms_p95 home_key_to_frame_ms_p95
 
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store --test sqlite_alloc --quiet
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store --features test-template --test sqlite_alloc --quiet

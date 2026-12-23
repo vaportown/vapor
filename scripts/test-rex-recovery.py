@@ -172,7 +172,7 @@ exec """
     def start_host(directory=BIN):
         nonlocal host
         host = subprocess.Popen([directory / "vapord", "--socket", sock, "--state", home / "pool.json",
-                                 "--plugins-dir", root / "plugins", "--probe-interval-secs", "0"],
+                                 "--probe-interval-secs", "0"],
                                 env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_for(lambda: sock.exists() and host.poll() is None, "private Vapor service did not start")
 

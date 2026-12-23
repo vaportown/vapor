@@ -191,8 +191,11 @@ enum Command {
     Update(Vec<String>),
 }
 
-/// Running sessions and old prompts still name Forum and Files, so say what replaced them.
-const GONE: &str = "Forum and Files are gone: use `vapor ask` for a question, and a Markdown file in the project for a report.";
+/// Running sessions and old prompts, also in other projects, still call these names. The sentence
+/// is what an agent acts on, so it says what to run instead. They go after one release.
+const FORUM_GONE: &str = "Forum left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
+const FIELD_GONE: &str = "Field left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
+const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
 
 fn parse_args<I>(args: I) -> Result<Command, String>
 where
@@ -228,7 +231,7 @@ where
                 .take_while(|a| *a != "--")
                 .any(|a| a == "--forum")
             {
-                return Err(GONE.into());
+                return Err(FORUM_GONE.into());
             }
             Ok(Command::Ask(args))
         }
@@ -237,7 +240,9 @@ where
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
-        "forum" | "files" => Err(GONE.into()),
+        "forum" => Err(FORUM_GONE.into()),
+        "field" => Err(FIELD_GONE.into()),
+        "files" => Err(FILES_GONE.into()),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -1790,8 +1795,20 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::PoolImport => {
             let client = VaporClient::from_env()?;
+            // The daemon doesn't see this shell's CLAUDE_CONFIG_DIR, so save it from here.
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("Set HOME first.")?;
+            let saved = crate::onboarding::logins::save_shell_folder(&client, &home).await?;
+            if let Some(stored) = &saved {
+                println!("{}", imported_line(stored));
+            }
             let resp = client.import_accounts().await?;
-            if resp.imported.is_empty() && resp.skipped.is_empty() && resp.inventory.is_empty() {
+            if saved.is_none()
+                && resp.imported.is_empty()
+                && resp.skipped.is_empty()
+                && resp.inventory.is_empty()
+            {
                 println!(
                     "No local sign-ins found. Sign in with Claude Code, Codex, or Antigravity on this machine, then run `vapor harness import` again."
                 );
@@ -1823,12 +1840,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 return Ok(0);
             }
             for stored in &resp.imported {
-                println!(
-                    "Imported `{}` ({}) -> {}",
-                    stored.id.0,
-                    stored.provider.as_str(),
-                    stored.config_dir.as_deref().unwrap_or("-")
-                );
+                println!("{}", imported_line(stored));
             }
             for skipped in &resp.skipped {
                 println!("Skipped  `{}` (already enrolled)", skipped.0);
@@ -2219,6 +2231,15 @@ async fn run_provider(
     launch: SessionLaunch,
     handover: Option<crate::swap::handover::Handover>,
 ) -> Result<i32, String> {
+    // Rex runs a pane's command again after a restart. That of a pass from before 0.8 must not
+    // start its old prompt as an ordinary session.
+    if task_id.is_some_and(crate::mission::is_run_id) {
+        return Err(
+            "An older version of Vapor used this pane for a mission. You can close it. \
+             `vapor mission list` shows your missions."
+                .into(),
+        );
+    }
     let handle = tokio::runtime::Handle::current();
     let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
     let mut handover = handover;
@@ -3165,6 +3186,15 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
     }
 }
 
+fn imported_line(stored: &AccountRecord) -> String {
+    format!(
+        "Imported `{}` ({}) -> {}",
+        stored.id.0,
+        stored.provider.as_str(),
+        stored.config_dir.as_deref().unwrap_or("-")
+    )
+}
+
 fn import_outcome(row: &vapor_proto::ImportInventoryRow) -> &'static str {
     use vapor_proto::ImportStatus;
     match row.status {
@@ -4013,14 +4043,15 @@ mod tests {
     }
 
     #[test]
-    fn forum_and_files_say_what_to_use_now() {
-        for args in [
-            &["forum"][..],
-            &["forum", "show", "post/p_123"],
-            &["files", "add", "report.md"],
-            &["ask", "--forum", "Which one?"],
+    fn forum_field_and_files_say_what_to_use_now() {
+        for (args, say) in [
+            (&["forum"][..], FORUM_GONE),
+            (&["forum", "post", "--title", "x"], FORUM_GONE),
+            (&["ask", "--forum", "Which one?"], FORUM_GONE),
+            (&["field", "select", "x"], FIELD_GONE),
+            (&["files", "add", "report.md"], FILES_GONE),
         ] {
-            assert_eq!(parse_args(vec_s(args)).unwrap_err(), GONE, "{args:?}");
+            assert_eq!(parse_args(vec_s(args)).unwrap_err(), say, "{args:?}");
         }
         assert!(parse_args(vec_s(&["ask", "--", "--forum"])).is_ok());
     }

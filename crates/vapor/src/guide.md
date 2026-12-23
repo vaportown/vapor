@@ -4,11 +4,11 @@ Vapor started this session. It wraps the client you run in, moves the session to
 
 ## Ask the person
 
-- `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers.
+- `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer.
 - The exit code says what happened: 0 answered, 2 the wait ran out, 3 the question expired, 4 it was withdrawn or replaced, and 5 the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so that asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves something to read later and never interrupts. Add `--problem` when something went wrong. Write a long report as a Markdown file in the project, and name the file.
-- `vapor notification ls` lists what needs the person on this host.
+- The person answers on the screen that `vapor` opens, under Needs you. `vapor notification ls` lists what waits there.
 - Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission. Only **Allow once** exits 0. Check that the printed receipt has the same title, host, and session, with `resolution.action` of `allow_once`. Stop on anything else. The command changes nothing by itself.
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.

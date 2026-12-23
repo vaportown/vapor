@@ -17,11 +17,12 @@ use vapor_app_core::presenter::trail_session_id;
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
-    Chapter, Client, Family, Group, HomeReply, LoginState, ModelRow, Place, Refusal, Room,
-    SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
+    Chapter, Client, Family, Group, HomeReply, LoginState, ModelRow, Need, NeedKind, Place,
+    Refusal, Room, SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
 };
 use vapor_proto::missions::mission_of;
-use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, ProviderKind, TaskRecord, TaskState};
+use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskRecord, TaskState};
+use vapor_providers::model_cache;
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
 
@@ -30,9 +31,14 @@ const SOMEWHERE: &str = "";
 
 const WAITS: SessionState = SessionState::WaitingForUsage { until: None };
 
-/// The open sessions and every chapter they have.
-pub(crate) fn read(state: &DaemonState) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
-    open(state, rex_link::layout(state).as_deref())
+/// The open sessions and every chapter they have. `needs` holds what waits for the person.
+pub(crate) fn read(
+    state: &DaemonState,
+    needs: &[Need],
+) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
+    let (groups, mut sessions, chapters) = open(state, rex_link::layout(state).as_deref());
+    wait_for_answers(needs, &mut sessions);
+    (groups, sessions, chapters)
 }
 
 fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
@@ -69,31 +75,44 @@ fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Sessio
 /// without any words.
 pub(crate) async fn find_closed(state: &DaemonState, words: String) -> Reply {
     let state = state.clone();
-    crate::blocking::run(move || closed(&state, &words))
+    crate::blocking::run(move || matching(&state, &words, false))
         .await
         .map(|(sessions, chapters)| HomeReply::Found { sessions, chapters })
         .map_err(|_| No::new(Refusal::Failed, "Vapor couldn't read the closed sessions."))
 }
 
-fn closed(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
+/// The best open and closed sessions for these words. It reads the database.
+pub(crate) fn search(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
+    let (mut sessions, chapters) = matching(state, words, true);
+    wait_for_answers(&super::needs::read(state), &mut sessions);
+    (sessions, chapters)
+}
+
+fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, Vec<Chapter>) {
     let query = Query::new(words);
-    let panes = Panes::of(None);
-    let (mut rows, mut seen) = (Vec::new(), HashSet::new());
+    let layout = rex_link::layout(state);
+    let panes = Panes::of(layout.as_deref());
+    let is_closed = |session: &Session| session.state == SessionState::Closed;
+    let mut rows = Vec::new();
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
-            let Some(id) = conversation(task) else {
-                continue;
-            };
-            if state_of(task) != SessionState::Closed {
-                seen.insert(id);
-            } else if mission_of(task).is_none() {
-                rows.push((session(task, &panes), id));
+            let session = session(task, &panes);
+            match conversation(task) {
+                // A mission lists its closed sessions itself.
+                Some(_) if is_closed(&session) && session.mission.is_some() => {}
+                Some(id) => rows.push((session, id)),
+                // It has only just started, so its conversation has no ID yet.
+                None if !is_closed(&session) => rows.push((session, task.id.clone())),
+                None => {}
             }
         }
     });
-    rows.sort_by_key(|(session, _)| Reverse(session.updated));
-    // A conversation may have a record for each time it was resumed. The newest stands for all.
+    rows.sort_by_key(|(session, _)| (is_closed(session), Reverse(session.updated)));
+    // A conversation may have a record for each time it was resumed. The open one stands for
+    // all, or else the newest.
+    let mut seen = HashSet::new();
     rows.retain(|(_, id)| seen.insert(id.clone()));
+    rows.retain(|(session, _)| open_too || is_closed(session));
 
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.
@@ -444,6 +463,21 @@ fn groups(layout: Option<&Layout>, sessions: &[Session]) -> Vec<Group> {
         .collect()
 }
 
+/// A session that ran `vapor ask` looks busy in its own record. So the list goes by the queue,
+/// and shows the same time.
+fn wait_for_answers(needs: &[Need], sessions: &mut [Session]) {
+    use NeedKind::{Permission, Question, SignIn};
+    // Finished work can wait, and a session without usage already says so.
+    let stops = |need: &&Need| matches!(need.kind, Permission | Question | SignIn);
+    for need in needs.iter().filter(stops) {
+        let asks = |session: &&mut Session| need.session.as_ref() == Some(&session.id);
+        if let Some(session) = sessions.iter_mut().find(asks) {
+            session.state = SessionState::NeedsYou;
+            session.updated = session.updated.max(need.since);
+        }
+    }
+}
+
 /// The table may hold records of another machine.
 fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
     task.host_id
@@ -472,18 +506,21 @@ fn conversation(task: &TaskRecord) -> Option<String> {
     trail_session_id(native["provider"].as_str()?, native["id"].as_str()?)
 }
 
+/// The client that a session runs. The record of an OpenCode session names the client that
+/// Vapor wraps it as.
+pub(crate) fn client(task: &TaskRecord) -> Client {
+    let runs = model_cache::client(task.provider);
+    started(task).map_or(runs, |started| started.family.client())
+}
+
+/// The model that a session started with, unless it moved to another client since.
+fn started(task: &TaskRecord) -> Option<Started> {
+    let runs = model_cache::client(task.provider);
+    Started::of(task).filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
+}
+
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
-    let runs = match task.provider {
-        ProviderKind::Claude => Client::Claude,
-        ProviderKind::Codex => Client::Codex,
-        ProviderKind::Antigravity => Client::Antigravity,
-    };
-    // A session that moved to another client doesn't run the model it started with.
-    let started = Started::of(task)
-        .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()));
-    let client = started
-        .as_ref()
-        .map_or(runs, |started| started.family.client());
+    let (client, started) = (client(task), started(task));
     let state = state_of(task);
     let (mission, role) = mission_of(task).unzip();
     Session {

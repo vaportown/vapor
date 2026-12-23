@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime};
 /// The launch goal belongs to the first conversation, even if the
 /// client changes its title or Vapor changes the harness.
 pub(super) struct ConversationContext<'a> {
-    initial_goal: Option<&'a str>,
+    pub(super) initial_goal: Option<&'a str>,
     pub(super) facts: SessionFacts,
     pub(super) titles: TitleWatch,
 }

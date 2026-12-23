@@ -90,7 +90,7 @@ for case in $cases; do
       else
         echo "C library: $(getconf GNU_LIBC_VERSION)"
       fi
-      mkdir -p /tmp/u /tmp/plugins
+      mkdir -p /tmp/u
       PATH="/tools:$PATH" sh /tools/install.sh > /tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }
       grep "^Installing vapor" /tmp/install.log
       grep -q "^Installing vapor $TAG for $EXPECTED: " /tmp/install.log
@@ -122,7 +122,7 @@ for case in $cases; do
       echo "vapor --version and vapord --version: ${TAG#v}"
       echo "vapor trail --version: $($BIN/vapor trail --version)"
       $BIN/vapor trail --db /tmp/trail.sqlite3 baseline > /dev/null
-      $BIN/vapord --socket /tmp/vapor.sock --state /tmp/pool.json --plugins-dir /tmp/plugins \
+      $BIN/vapord --socket /tmp/vapor.sock --state /tmp/pool.json \
         --probe-interval-secs 0 2> /tmp/vapord.log &
       daemon=$!
       for _ in $(seq 50); do

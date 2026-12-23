@@ -16,7 +16,6 @@ use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::Shown;
 use serde_json::json;
-use std::collections::HashSet;
 use vapor_events::Timestamp;
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
@@ -51,16 +50,6 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     needs.collect()
 }
 
-/// The sessions that wait for the person. The database counts, and not the session's own
-/// state: a session that ran `vapor ask` looks busy.
-pub(crate) fn waiting(state: &DaemonState) -> HashSet<String> {
-    let rows = state.vapor_store().map(|db| open(&db)).unwrap_or_default();
-    rows.into_iter()
-        .filter(|row| stops_an_agent(&row.content))
-        .filter_map(|row| row.content.refs.session)
-        .collect()
-}
-
 fn open(db: &VaporStore) -> Vec<NotificationRow> {
     let query = ListQuery {
         needs_person: true,
@@ -87,7 +76,7 @@ fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<N
     let mut need = Need {
         id: row.id.clone(),
         kind: kind(content.need),
-        from: from(db, content, task.as_ref(), mission.as_deref()),
+        from: from(state, db, content, task.as_ref(), mission.as_deref()),
         client: task.as_ref().map(client),
         session: refs.session.clone(),
         mission,
@@ -129,6 +118,7 @@ fn kind(need: Option<Asks>) -> NeedKind {
 }
 
 fn from(
+    state: &DaemonState,
     db: &VaporStore,
     content: &Content,
     task: Option<&TaskRecord>,
@@ -139,7 +129,7 @@ fn from(
         let id = content.refs.harness.as_deref()?;
         Some(id.split_once(':').map_or(id, |(_, name)| name).to_owned())
     };
-    task.map(|task| task.title.clone())
+    task.map(|task| super::sessions::title(state, task))
         .or_else(mission)
         .or_else(login)
         .unwrap_or_else(|| "Vapor".into())

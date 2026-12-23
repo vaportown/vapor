@@ -4,9 +4,8 @@
 use super::*;
 use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
-use vapor_proto::TaskAttention;
 use vapor_proto::home::{Effort, Home, Login, Model, Role};
-use vapor_proto::missions;
+use vapor_proto::{ProviderKind, TaskAttention, missions};
 use vapor_search::history::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText};
 
 /// A session that works in a terminal outside Rex.
@@ -150,6 +149,36 @@ fn what_a_session_does_decides_where_it_counts() {
     let state = daemon();
     put(&state, &closed);
     assert!(open(&state, None).1.is_empty());
+}
+
+#[test]
+fn a_session_in_the_queue_waits_for_the_person() {
+    use {NeedKind as Asks, SessionState as Is};
+    let after = |kind, was| {
+        let need = |session: &str, since| Need {
+            id: session.into(),
+            kind,
+            from: String::new(),
+            client: None,
+            session: Some(session.into()),
+            mission: None,
+            text: String::new(),
+            detail: None,
+            reply: vapor_proto::home::Reply::Text,
+            since,
+            seen: String::new(),
+        };
+        let mut sessions = [shown("a")];
+        sessions[0].state = was;
+        wait_for_answers(&[need("b", 90), need("a", 50), need("a", 5)], &mut sessions);
+        (sessions[0].state, sessions[0].updated)
+    };
+    // It ran `vapor ask`, and its own record only says that it works since 20.
+    assert_eq!(after(Asks::Question, Is::Working), (Is::NeedsYou, 50));
+    assert_eq!(after(Asks::SignIn, Is::Working), (Is::NeedsYou, 50));
+    // Finished work can wait.
+    assert_eq!(after(Asks::Review, Is::Done), (Is::Done, 20));
+    assert_eq!(after(Asks::Usage, WAITS), (WAITS, 20));
 }
 
 #[test]
@@ -431,7 +460,7 @@ fn closed_sessions_are_found_by_title_and_chapter() {
     book.talk(&mut worker, 4);
 
     let find = |words: &str| -> Vec<_> {
-        let (sessions, _) = closed(&book.state, words);
+        let (sessions, _) = matching(&book.state, words, false);
         sessions.into_iter().map(|session| session.id).collect()
     };
     assert_eq!(find(""), ["pager", "uploads"]);
@@ -440,9 +469,20 @@ fn closed_sessions_are_found_by_title_and_chapter() {
     assert_eq!(find("full uploads"), [""; 0]);
     // The first letters of two words find a title too.
     assert_eq!(find("tp"), ["pager"]);
-    let (sessions, chapters) = closed(&book.state, "pager");
+    let (sessions, chapters) = matching(&book.state, "pager", false);
     assert_eq!(sessions[0].place, Place::Nowhere);
     assert_eq!(chapters[0].title, "Locking");
+
+    // The command line searches the open ones too, also before they have a conversation.
+    let mut new = task("new");
+    new.title = "Rename the pager".into();
+    put(&book.state, &new);
+    let all = |words: &str| -> Vec<_> {
+        let (sessions, _) = search(&book.state, words);
+        sessions.into_iter().map(|session| session.id).collect()
+    };
+    assert_eq!(all("page"), ["new", "moved here", "pager"]);
+    assert_eq!(all("resum"), ["uploads"]);
 }
 
 #[test]
@@ -460,7 +500,7 @@ fn a_search_returns_the_best_fifty() {
         book.talk(&mut task, number);
     }
     let find = |words| -> Vec<_> {
-        let (sessions, _) = closed(&book.state, words);
+        let (sessions, _) = matching(&book.state, words, false);
         sessions
             .into_iter()
             .map(|session| session.updated)

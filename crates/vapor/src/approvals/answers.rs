@@ -70,9 +70,18 @@ impl Answers {
     }
 
     fn give_until(&self, answer: Answer, deadline: Instant) {
-        self.0.send_modify(|now| {
-            if now.menu.as_ref().is_some_and(|menu| menu.id == answer.id) {
-                now.answer.get_or_insert(PendingAnswer {
+        self.0.send_if_modified(|now| {
+            if now
+                .answer
+                .is_some_and(|pending| pending.choice.id == answer.id)
+                || now.took.is_some_and(|took| took.id == answer.id)
+            {
+                return false;
+            }
+            // A restarted daemon has no record of sending this answer. Stop
+            // listing the menu before the first key, even during a redraw.
+            if now.menu.take_if(|menu| menu.id == answer.id).is_some() {
+                now.answer = Some(PendingAnswer {
                     choice: answer,
                     deadline,
                 });
@@ -82,6 +91,7 @@ impl Answers {
                     pressed: false,
                 });
             }
+            true
         });
     }
 
@@ -187,7 +197,7 @@ impl Offers {
         };
         let exchange = self.answers.0.borrow();
         press.answer.id == *id
-            && exchange.menu.as_ref().is_some_and(|menu| menu.id == *id)
+            && exchange.last_id == *id
             && exchange
                 .answer
                 .is_some_and(|pending| pending.choice == press.answer && now() < pending.deadline)
@@ -421,6 +431,16 @@ mod tests {
             Some(self.answers.0.borrow().menu.as_ref()?.id)
         }
 
+        fn answering(&self) -> u64 {
+            self.answers
+                .0
+                .borrow()
+                .answer
+                .expect("a key needs a pending answer")
+                .choice
+                .id
+        }
+
         /// The client shows something else, after the key that was on its way.
         fn draw(&mut self, screen: Screen) {
             self.take_key(Screen::Working);
@@ -472,7 +492,7 @@ mod tests {
         /// The one place where Vapor's keys reach the client.
         fn send(&mut self, key: &'static [u8]) {
             let seed = self.seed;
-            let id = self.offer().expect("a key belongs to the menu on offer");
+            let id = self.answering();
             let allow = self.given[&id];
             let Screen::Menu(menu) = &self.screen else {
                 panic!("seed {seed}: a key with no menu on screen")
@@ -560,7 +580,7 @@ mod tests {
                 let written = if self.typed != menu_start || self.screen != screen {
                     Ok(false)
                 } else if let Glitch::Failed { arrived } = glitch {
-                    self.failed.extend(self.offer());
+                    self.failed.insert(self.answering());
                     if arrived {
                         self.send(key);
                     }
@@ -687,6 +707,7 @@ mod tests {
         );
     }
 
+    // [queue.answer-once]
     #[test]
     fn an_answer_is_pressed_once_on_the_choice_it_names() {
         for (allow, at, keys) in [
@@ -710,6 +731,7 @@ mod tests {
         }
     }
 
+    // [queue.unsure]
     #[test]
     fn a_menu_is_offered_only_while_the_person_can_answer_all_of_it() {
         let whole = menu("cargo test", None, 3);
@@ -768,6 +790,7 @@ mod tests {
         assert!(world.offer().is_some());
     }
 
+    // [queue.changed]
     #[test]
     fn an_answer_to_an_earlier_menu_presses_nothing() {
         let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
@@ -782,6 +805,46 @@ mod tests {
         assert_eq!(world.heard, BTreeMap::from([(earlier, false)]));
         assert!(world.finish().is_empty());
         assert_eq!(world.offer(), Some(later), "it still waits for an answer");
+    }
+
+    // [queue.answer-once]
+    #[test]
+    fn a_pending_answer_withdraws_the_menu_from_new_reports() {
+        let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
+        let id = world.offer().unwrap();
+        world.answer(id, false);
+        // A new reader has no record of the answer in flight.
+        let reports = world.answers.subscribe();
+        assert!(reports.borrow().menu.is_none());
+        world.pass(Glitch::HalfDrawn);
+        assert!(reports.borrow().took.is_none());
+        world.pass(Glitch::None);
+        assert_eq!(world.sent, Some(DOWN));
+        assert!(reports.borrow().menu.is_none());
+        world.take_key(Screen::Working);
+        assert_eq!(world.finish(), [DOWN, ENTER]);
+        assert_eq!(world.heard, BTreeMap::from([(id, true)]));
+    }
+
+    #[test]
+    fn a_repeated_reply_cannot_overwrite_an_unsent_confirmation() {
+        let answers = Answers::default();
+        let reports = answers.subscribe();
+        let mut offers = Offers::new(answers.clone());
+        let request = menu("cargo test", None, 3);
+        let at = Instant::now();
+        assert_eq!(offers.step(at, Seen::Menu(&request)), None);
+        let id = reports.borrow().menu.as_ref().unwrap().id;
+        let answer = Answer { id, allow: true };
+        answers.give_until(answer, at + PRESS_FOR);
+        assert_eq!(
+            offers.step(at, Seen::Menu(&request)),
+            Some(FolderStep::Confirm)
+        );
+        assert!(offers.written(Ok(true)));
+        answers.give_until(answer, at + PRESS_FOR);
+        assert_eq!(reports.borrow().took, Some(Took { id, pressed: true }));
+        assert_eq!(offers.step(at, Seen::Menu(&request)), None);
     }
 
     #[test]

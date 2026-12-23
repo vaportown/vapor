@@ -22,8 +22,7 @@ A heuristic over the text. It fails:
   the lines of any other file from the first `#[cfg(test)]` or `#[cfg(all(test` that
   opens a module (`mod name {`), where Rust code keeps its test module. A `#[cfg(test)]`
   on anything else, such as a test-only function or field, does not start test code.
-Read-only opens and lines that make folders are skipped, and so is `plugin_scaffold.rs`, which writes a
-plugin's files for a person and runs none.
+Read-only opens and lines that make folders are skipped.
 
 Known limits of a text heuristic, none of which the tree holds: a mode set more than 40
 lines after the write, or inside a helper function the write calls, and a write through a
@@ -33,7 +32,6 @@ Usage: check-test-scripts.py ROOT [FILE ...]
 import re
 import sys
 
-ALLOWED = {"crates/vapor/src/plugin_scaffold.rs"}
 WRITES = re.compile(r"\bfs::write\(|\bFile::create\(|\bOpenOptions\b")
 # Only remove a constructor when its whole builder chain proves it opens read-only.
 # Keep all newlines and every other write site for the diagnostic below.
@@ -81,8 +79,6 @@ def executable(arg, constants):
 
 def problems(root, files):
     for path in files:
-        if path in ALLOWED:
-            continue
         text = open(f"{root}/{path}", encoding="utf-8").read()
         constants = dict(CONSTANT.findall(text))
         lines = READ_ONLY_OPEN.sub("ReadOnlyOpen", text).split("\n")

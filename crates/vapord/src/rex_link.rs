@@ -122,6 +122,11 @@ pub(crate) fn layout(state: &DaemonState) -> Option<Arc<Layout>> {
     state.rex_link().now().layout.clone()
 }
 
+/// The labels in Rex, by the block of their pane.
+pub(crate) fn shown(state: &DaemonState) -> Arc<HashMap<String, Shown>> {
+    Arc::clone(&state.rex_link().now().shown)
+}
+
 /// Refuses in words when Rex can't take a request.
 pub(crate) async fn ready(state: &DaemonState) -> Result<(), No> {
     let link = state.rex_link();
@@ -204,12 +209,15 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
     let file = marks_file(&state.effective_home_dir());
     let layout = layout(state).unwrap_or_default();
     let instead = pane.instead.and_then(|block| layout.pane(&block));
+    // The new pane keeps the name that a person gave the old one.
+    let title = instead.and_then(|old| old.named.clone());
+    let title = title.unwrap_or(pane.title);
     let instead = instead.map(|old| json!({"group": old.group, "block": old.block}));
     // The person may have closed the group a moment ago. Then Vapor makes another.
     for _ in 0..3 {
         let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
         let mut ask = json!({
-            "group": group, "key": pane.key, "title": label(&pane.title), "folder": pane.folder,
+            "group": group, "key": pane.key, "title": label(&title), "folder": pane.folder,
             "command": pane.command,
         });
         if let Some(old) = &instead {
@@ -267,6 +275,25 @@ pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<bool, No> 
     }
 }
 
+/// Writes a label. Rex leaves it alone while a program other than `pid` is in front.
+pub(crate) async fn write_label(state: &DaemonState, block: &str, pid: u32, change: &Relabel) {
+    let layout = layout(state).unwrap_or_default();
+    let Some(pane) = layout.pane(block) else {
+        return;
+    };
+    let mut ask = json!({
+        "group": pane.group, "block": block, "pid": pid, "label": change.label,
+    });
+    if let Some(tab) = &change.tab {
+        ask["tab"] = tab.as_str().into();
+    }
+    if let Err(Miss::No(why)) = state.rex_link().ask(JUMP, "label", ask).await
+        && !missing(&why)
+    {
+        eprintln!("vapord: Rex didn't label a pane: {why}");
+    }
+}
+
 fn unopened(miss: Miss) -> No {
     let Miss::No(why) = miss else {
         return silent();
@@ -284,11 +311,15 @@ fn missing(why: &str) -> bool {
     why.contains("code=not_found") || why.contains("code=session_not_found")
 }
 
-/// Whether Rex gave this label by itself. Vapor's screen calls its own pane `Vapor`.
-fn is_default(label: &str) -> bool {
-    let id = label.strip_prefix("Window ").unwrap_or_default();
-    let numbered = id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
-    numbered || matches!(label, "" | "shell" | "main" | "Vapor")
+/// Whether nobody chose this label for its pane or tab. Rex gives most of these. Vapor's screen
+/// calls its own pane `Vapor`, and Vapor marks what it brings back after a crash of Rex.
+pub(crate) fn is_default(label: &str) -> bool {
+    let id = label.strip_prefix("Window ");
+    let id = id.or_else(|| label.strip_prefix("Block "));
+    let numbered = id.is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    numbered
+        || label.starts_with("Recovered · ")
+        || matches!(label, "" | "shell" | "main" | "Vapor")
 }
 
 /// Rex refuses control characters, and labels of more than 128.
@@ -298,6 +329,57 @@ pub(crate) fn label(title: &str) -> String {
         .filter(|word| !word.is_empty())
         .collect();
     words.join(" ").chars().take(128).collect()
+}
+
+/// What Rex calls a pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shown {
+    label: String,
+    /// The ID and the label of its tab, when the pane has the tab for itself.
+    tab: Option<(String, String)>,
+}
+
+/// What to write so that a pane shows a title.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Relabel {
+    label: String,
+    /// The tab that Vapor opened for the pane. It shows the title too.
+    tab: Option<String>,
+    /// Vapor's own labels that Rex shows before or after the change.
+    pub(crate) known: Vec<String>,
+}
+
+impl Shown {
+    fn labels(&self) -> impl Iterator<Item = &String> {
+        let tab = self.tab.as_ref().map(|(_, label)| label);
+        [Some(&self.label), tab].into_iter().flatten()
+    }
+
+    /// The label that a person chose. Vapor gave those in `given`.
+    fn named(&self, given: &[String]) -> Option<&String> {
+        let mut labels = self.labels();
+        labels.find(|label| !is_default(label) && !given.contains(label))
+    }
+
+    /// Nothing when the pane shows `label` already, or when the person named it or its tab.
+    pub(crate) fn relabel(&self, label: String, given: &[String]) -> Option<Relabel> {
+        if self.named(given).is_some() {
+            return None;
+        }
+        // A tab that the person opened keeps the label that Rex gave it.
+        let old = |(_, shown): &&(String, String)| given.contains(shown) && *shown != label;
+        let tab = self.tab.as_ref().filter(old).map(|(id, _)| id.clone());
+        if self.label == label && tab.is_none() {
+            return None;
+        }
+        let mut known = vec![label.clone()];
+        for shown in self.labels() {
+            if given.contains(shown) && !known.contains(shown) {
+                known.push(shown.clone());
+            }
+        }
+        Some(Relabel { label, tab, known })
+    }
 }
 
 /// Why a command didn't work.
@@ -319,6 +401,7 @@ pub(crate) struct Link {
 #[derive(Default)]
 struct Now {
     layout: Option<Arc<Layout>>,
+    shown: Arc<HashMap<String, Shown>>,
     /// The script's commands go in here. Dropping it ends the script.
     commands: Option<File>,
     asked: u64,
@@ -523,11 +606,24 @@ struct SeenPane {
     y: f64,
 }
 
-/// `given` has the labels that Vapor gave each pane.
+fn labels(seen: &Seen) -> HashMap<String, Shown> {
+    let mut shown = HashMap::new();
+    for tab in seen.groups.iter().flat_map(|group| &group.tabs) {
+        let alone = tab.panes.len() == 1;
+        for pane in &tab.panes {
+            let tab = alone.then(|| (tab.id.clone(), tab.name.clone()));
+            let label = pane.label.clone();
+            shown.insert(pane.block.clone(), Shown { label, tab });
+        }
+    }
+    shown
+}
+
+/// `named` tells which label of a pane a person chose.
 fn arrange(
     seen: &Seen,
     ours: impl Fn(&str) -> bool,
-    given: &HashMap<String, Vec<String>>,
+    named: impl Fn(&str) -> Option<String>,
 ) -> Layout {
     let mut layout = Layout::default();
     for group in &seen.groups {
@@ -545,17 +641,12 @@ fn arrange(
                     .then(a.x.total_cmp(&b.x))
             });
             for pane in panes {
-                let given = given.get(&pane.block).map_or(&[][..], Vec::as_slice);
-                let named = |label: &&String| !is_default(label) && !given.contains(label);
-                // The tab's label belongs to the only pane in it.
-                let tab_name = (tab.panes.len() == 1).then_some(&tab.name);
-                let mut labels = [Some(&pane.label), tab_name].into_iter().flatten();
                 layout.panes.push(Pane {
                     block: pane.block.clone(),
                     group: group.id.clone(),
                     tab: Some(tab.id.clone()),
                     order,
-                    named: labels.find(named).cloned(),
+                    named: named(&pane.block),
                 });
                 order += 1;
             }
@@ -739,20 +830,30 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
     }
     ended.too_old |= said.too_old;
     if let Some(seen) = said.layout {
-        let given = state.pane_labels();
+        let shown = labels(&seen);
+        let given = state.pane_labels(&shown);
+        let named = |block: &str| {
+            let given = given.get(block).map_or(&[][..], Vec::as_slice);
+            shown.get(block)?.named(given).cloned()
+        };
         let (before, layout) = {
             let now = link.now();
-            let layout = arrange(&seen, |group| now.marks.ours(group), &given);
+            let layout = arrange(&seen, |group| now.marks.ours(group), named);
             (now.layout.clone(), Arc::new(layout))
         };
         // The panes that are missing after a new connection may have gone with the server.
         let before = before.filter(|_| ended.was_up);
         // First the records, so that no list shows a closed session without its pane.
         state.note_panes(before.as_deref(), &layout);
-        link.now().layout = Some(layout);
+        {
+            let mut now = link.now();
+            now.layout = Some(layout);
+            now.shown = Arc::new(shown);
+        }
         ended.was_up = true;
         link.rex.send_replace(Rex::Connected);
         crate::home::touch(state);
+        state.wake_titles();
     }
 }
 
