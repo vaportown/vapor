@@ -68,9 +68,12 @@ esac
 "#;
 
 /// What the person does in the browser: pick the next account, or give up. When there is a pipe
-/// with the name `browser`, this waits until somebody writes to it.
+/// with the name `browser`, this waits for an explicit answer.
 const SIGN_IN: &str = r#"
-[ ! -p "$HOME/browser" ] || cat "$HOME/browser"
+if [ -p "$HOME/browser" ]; then
+    echo "Choosing an account"
+    read -r answer < "$HOME/browser" && [ "$answer" = continue ] || exit 1
+fi
 who=$(head -n 1 "$HOME/next")
 tail -n +2 "$HOME/next" > "$HOME/rest"
 mv "$HOME/rest" "$HOME/next"
