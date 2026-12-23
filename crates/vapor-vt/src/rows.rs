@@ -400,11 +400,6 @@ pub(crate) fn split_once_hint_sep(text: &str) -> Option<(&str, &str)> {
     text.split_once(is_hint_separator)
 }
 
-/// Splits `text` on the last `is_hint_separator`.
-pub(crate) fn rsplit_once_hint_sep(text: &str) -> Option<(&str, &str)> {
-    text.rsplit_once(is_hint_separator)
-}
-
 /// A row without the vertical edges of a box drawn around it.
 pub(crate) fn strip_box_frame(line: &str) -> &str {
     let mut s = line.trim();
