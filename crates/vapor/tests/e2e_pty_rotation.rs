@@ -779,6 +779,17 @@ esac
         release_handover(Release::Fails("s/^/x/"));
     }
 
+    // Neither an option nor a value that the new release doesn't know ends the client.
+    fn real_pty_a_session_with_options_the_release_does_not_know_goes_on() {
+        release_handover(Release::Reads(
+            r#"s/"access_key":/"opening":{"provider":"codex","task_id":null,"receipt_fd":null,"started":null,"resume":null,"allow_cross_provider":false,"options":{"model":"gpt-6.3-astra","effort":"tremendous","sandbox":"read-only","approval":"on-request","mode":null,"permissions":"off","native_review":false,"launch_questions":false,"retries":false,"followup":false,"primer":false,"colour":"green"},"native_review":false,"mission":null,"recoverable":true},$&/"#,
+        ));
+    }
+
+    fn real_pty_a_release_that_refuses_the_message_leaves_the_session_where_it_is() {
+        release_handover(Release::Refuses);
+    }
+
     // The session asks first, and stays where it is until the release can list the logins.
     fn real_pty_a_release_takes_no_session_before_it_can_list_the_logins() {
         use std::io::Read as _;
@@ -823,10 +834,14 @@ esac
         Bare {
             login_returns: bool,
         },
+        /// It gets the message with this change, and still has the client.
+        Reads(&'static str),
         /// The client first asks what the person can decline, and the message has to say so.
         Told(&'static str),
         /// This change to the message leaves it without the client.
         Fails(&'static str),
+        /// It says no once it has seen the message.
+        Refuses,
     }
 
     fn release_handover(release: Release) {
@@ -840,12 +855,22 @@ esac
         let mut account = make_claude_account("codex:work", "Work", &home);
         account.provider = ProviderKind::Codex;
         store.upsert_account(account.clone()).unwrap();
+        let asked = home.join("asked");
         // A release that agrees to take the session and starts with a changed message.
         let stand_in = |change: &str, args: &str| {
             let path = home.join("release");
+            let answer = match release {
+                Release::Refuses => {
+                    format!(
+                        "grep -q '\"session_id\"' && echo >> '{}'; exit 1",
+                        asked.display()
+                    )
+                }
+                _ => "exit 0".to_owned(),
+            };
             let script = format!(
                 r#"#!/bin/sh
-[ "$1" = __handover-check ] && exit 0
+[ "$1" = __handover-check ] && {{ {answer}; }}
 exec perl -e '
   $^F = 255;
   open my $in, "<&=$ENV{{VAPOR_HANDOVER_FD}}" or die $!;
@@ -868,7 +893,10 @@ exec perl -e '
                 r#"s/"config_dir":"[^"]*",//"#,
                 "no-such-command --approvals",
             ),
-            Release::Told(change) | Release::Fails(change) => stand_in(change, r#""$@""#),
+            Release::Reads(change) | Release::Told(change) | Release::Fails(change) => {
+                stand_in(change, r#""$@""#)
+            }
+            Release::Refuses => stand_in("s/^/x/", r#""$@""#),
         };
         let asks = matches!(release, Release::Told(_));
         if asks {
@@ -999,9 +1027,17 @@ exec perl -e '
             fs::remove_dir(&work).unwrap();
             store.remove_account(&account.id, false).unwrap();
         }
-        // The new copy makes the client draw everything once it holds the terminal: one row
-        // smaller, then at the size of the terminal.
-        wait_for("REDRAW 24\r", 0);
+        if let Release::Refuses = release {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !asked.exists() {
+                assert!(std::time::Instant::now() < deadline, "{:?}", shown());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
+            // The new copy makes the client draw everything once it holds the terminal: one row
+            // smaller, then at the size of the terminal.
+            wait_for("REDRAW 24\r", 0);
+        }
         keys.write_all(b"hello\r").unwrap();
         wait_for(&format!("GOT:hello pid={pid}\r"), 0);
         if let Release::Bare {
@@ -1011,6 +1047,9 @@ exec perl -e '
             let start = seen.lock().unwrap().len();
             store.upsert_account(account).unwrap();
             wait_for("REDRAW 24\r", start);
+        }
+        if let Release::Refuses = release {
+            assert!(!shown().contains("REDRAW"), "{:?}", shown());
         }
         keys.write_all(b"quit\r").unwrap();
         let status = wrapper.wait().unwrap();
@@ -14997,6 +15036,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_moved_session_looks_for_its_login_again,
         real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
         real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
+        real_pty_a_session_with_options_the_release_does_not_know_goes_on,
+        real_pty_a_release_that_refuses_the_message_leaves_the_session_where_it_is,
         real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_answers_codexs_launch_question_for_its_own_folder,

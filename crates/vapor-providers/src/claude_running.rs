@@ -20,6 +20,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
+use vapor_core::choice;
 
 /// What the transcript says a conversation last ran with.
 ///
@@ -34,6 +35,9 @@ use std::path::Path;
 pub struct Running {
     /// The model ID from the latest main-thread reply, turn start, or `/model` confirmation.
     pub model: Option<String>,
+    /// How the person typed that model after `/model`: as an exact ID, or by a name such as
+    /// `opus`, which means the newest release. Absent when they took it from the list.
+    pub typed: Option<bool>,
     /// The effort of that reply, or the effort a later `/effort` command set.
     pub effort: Option<String>,
     /// Whether ultracode was last turned on: by the record Claude Code writes when a turn
@@ -57,6 +61,8 @@ pub struct Aside {
     level: bool,
     /// The picked model has no ultracode, so the client ends it until the next one.
     ultracode: bool,
+    /// See [`Running::typed`]. The row of the command comes before the one of its output.
+    typed: Option<bool>,
 }
 
 /// The longest transcript line that is parsed. A reply or a command's output is far
@@ -64,6 +70,7 @@ pub struct Aside {
 const LONGEST_LINE: usize = 8 * 1024 * 1024;
 
 const OUTPUT: &str = "<local-command-stdout>";
+const MODEL_TYPED: &str = "<command-name>/model</command-name>";
 /// Claude Code writes an attachment row of type `ultra_effort_enter` when a turn starts
 /// with ultracode on, and one of type `ultra_effort_exit` when ultracode ends.
 const ULTRACODE_ROW: &str = "\"ultra_effort_";
@@ -213,6 +220,7 @@ impl Running {
         let said = [
             "\"assistant\"",
             OUTPUT,
+            MODEL_TYPED,
             ULTRACODE_ROW,
             MODEL_ROW,
             PERMISSION_MODE,
@@ -281,9 +289,9 @@ impl Running {
                 }
             }
             (Some("system"), _) => {
-                if let Some(model) = row.replaced.0.filter(|id| trail::model_id(id)) {
-                    self.aside.model = Some(model.clone());
-                    self.model = Some(model);
+                // The model that stands in for another one can be replaced in turn.
+                if self.runs(row.replaced.0.clone()) {
+                    self.aside.model = row.replaced.0;
                 }
             }
             _ => {}
@@ -300,12 +308,20 @@ impl Running {
             return false;
         }
         self.aside.model = None;
-        self.model = Some(model);
+        if self.model.as_ref() != Some(&model) {
+            (self.model, self.typed) = (Some(model), None);
+        }
         true
     }
 
     fn command_said(&mut self, content: &str) {
-        let Some(text) = content.trim_start().strip_prefix(OUTPUT) else {
+        let content = content.trim_start();
+        if let Some(row) = content.strip_prefix(MODEL_TYPED) {
+            let word = row.split_once("<command-args>").map(|(_, rest)| rest);
+            let word = word.and_then(|rest| rest.split('<').next()).map(str::trim);
+            self.aside.typed = word.filter(|word| !word.is_empty()).map(choice::is_exact);
+        }
+        let Some(text) = content.strip_prefix(OUTPUT) else {
             return;
         };
         // Before the next turn, /model only records the display name, such as Sonnet 5.6. For
@@ -325,6 +341,7 @@ impl Running {
             };
             if trail::model_id(&id) {
                 (self.aside.model, self.model) = (None, Some(id));
+                self.typed = self.aside.typed.take();
             }
         }
         if let Some(effort) = text
@@ -638,6 +655,41 @@ mod tests {
         assert_eq!(read(&rows).model.as_deref(), Some("claude-opus-5-9"));
     }
 
+    /// The rows of Claude Code 2.1.357. Its answer names the release in either case.
+    #[test]
+    fn an_exact_model_is_told_from_the_name_of_one() {
+        let command = |args: &str| {
+            let text = format!(
+                "<command-name>/model</command-name>\n            <command-message>model\
+                 </command-message>\n            <command-args>{args}</command-args>"
+            );
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": text}})
+                .to_string()
+        };
+        let answer = output("Set model to `Opus 5.5` and saved as your default for new sessions");
+        for (args, typed) in [
+            ("claude-opus-5-5", Some(true)),
+            ("opus", Some(false)),
+            ("opus[1m]", Some(false)),
+            // Taken from the list.
+            ("", None),
+        ] {
+            let mut rows = vec![command(args), answer.clone()];
+            for _ in 0..2 {
+                let said = read(&rows);
+                assert_eq!(said.model.as_deref(), Some("claude-opus-5-5"));
+                assert_eq!(said.typed, typed, "{args}");
+                // The reply names the same model, and nobody typed that.
+                rows.push(reply("claude-opus-5-5", Some("max")));
+            }
+            rows.push(reply("claude-opus-5-6", Some("max")));
+            assert_eq!(read(&rows).typed, None);
+        }
+        // A command without an answer changed nothing, and the next answer isn't its own.
+        let said = read(&[command("claude-opus-5-5"), command(""), answer]);
+        assert_eq!(said.typed, None);
+    }
+
     fn prompt(text: &str) -> String {
         serde_json::json!({
             "isSidechain": false, "type": "user", "permissionMode": "auto", "sessionId": "s",
@@ -702,6 +754,19 @@ mod tests {
             assert_eq!(said.model.as_deref(), Some("claude-opus-4-8"));
             assert_eq!(said.effort.as_deref(), Some("high"));
         }
+        // Another one can stand in for the one that stood in.
+        let mut again: Value =
+            serde_json::from_str(&replaced("model_fallback", "model_not_found")).unwrap();
+        again["originalModel"] = "claude-opus-4-8".into();
+        let said = read(&[
+            reply("claude-opus-5-6", Some("max")),
+            replaced("model_refusal_fallback", "refusal"),
+            again.to_string(),
+            reply("claude-opus-4-8", Some("high")),
+            reply("claude-sonnet-5-6", Some("high")),
+        ]);
+        assert_eq!(said.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(said.effort.as_deref(), Some("max"));
         // It's over as soon as the session's own model replies.
         let said = read(&[
             replaced("model_fallback", "model_not_found"),
