@@ -47,7 +47,9 @@ def goes_on(home, session, request, login="bea@example.com"):
     client = until(found, lambda: f"{session.name} doesn't go on: {(session.tab or home.app).text()[-300:]}", 90)
     told = until(lambda: [call["prompt"] for call in home.calls("prompt") if call["pid"] == client["pid"]], f"{session.name} isn't told to go on", 30)[0]
     file = re.search(r"/[^`\s]+/handoff-\w+\.json", told)
-    files = [Path(file[0])] if file else home.root.glob(f".claude-bea/projects/*/{home.client(str(client['pid']))['id']}.jsonl")
+    # The client gets a new ID with the copy of the conversation. The digits of its pid can be part of any other ID.
+    same = lambda: next((c["id"] for c in home.clients() if c["pid"] == client["pid"]), None)
+    files = [Path(file[0])] if file else home.root.glob(f".claude-bea/projects/*/{until(same, f'the client of {session.name} ended')}.jsonl")
     home.check(any(request in f.read_text() for f in files), f"“{request}” doesn't reach the client that goes on with {session.name}. It is told: {told[:500]}")
     home.check(client["login"] == login, f"{session.name} goes on as {client['login']}")
     if session.tab:

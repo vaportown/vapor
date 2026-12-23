@@ -349,12 +349,10 @@ pub(crate) fn claude_transient(row: &Value) -> bool {
         Some("unknown") => claude_transient_kind(kind) && server_status(status),
         // A 429 that the client calls a moment's hold, or the server shedding a model's
         // load. The client can mark a 429 it can't place as transient, a spend limit among
-        // them, and a usage limit can come without its kind, so quota figures or a reset
-        // time rule it out.
+        // them, and a usage limit can come without its kind.
         Some("rate_limit") => {
             kind.is_null()
-                && row["quotaLimits"].is_null()
-                && !claude_limit_words(row)
+                && !claude_usage_limit(row)
                 && (row["apiErrorIsTransient"] == true && (status.is_null() || status == 429)
                     || claude_high_load(row))
         }
@@ -363,20 +361,30 @@ pub(crate) fn claude_transient(row: &Value) -> bool {
 }
 
 fn claude_synthetic_usage_limit_notice(words: &str) -> bool {
-    let trimmed = words.trim().trim_start_matches('⚠').trim_start();
-    if trimmed.starts_with("Usage limit reached") {
-        return true;
-    }
-    let hit = trimmed
-        .strip_prefix("You've hit your ")
-        .or_else(|| trimmed.strip_prefix("You\u{2019}ve hit your "));
-    hit.is_some_and(|rest| {
-        rest.contains("limit")
-            && (rest.contains("resets")
-                || rest.contains("/upgrade")
-                || rest.contains("/usage-credits")
-                || rest.contains("/extra-usage"))
-    })
+    let words = words.replace('\u{2019}', "'");
+    let words = words.trim().trim_start_matches('⚠').trim_start();
+    // What is paid for beyond a plan can be used up too, and gives no reset time.
+    [
+        "Usage limit reached",
+        "You're out of usage credits",
+        "You're out of extra usage",
+        "Your organization is out of usage credits",
+        "The organization you're using is out of usage credits",
+    ]
+    .iter()
+    .any(|start| words.starts_with(start))
+        || words.strip_prefix("You've hit your ").is_some_and(|rest| {
+            rest.contains("limit")
+                && [
+                    "resets",
+                    "monthly",
+                    "/upgrade",
+                    "/usage-credits",
+                    "/extra-usage",
+                ]
+                .iter()
+                .any(|part| rest.contains(part))
+        })
 }
 
 /// Whether Claude's record of a failed request says the account is out of usage: the limit's
@@ -395,7 +403,10 @@ pub(crate) fn claude_usage_limit(row: &Value) -> bool {
     }
     let synthetic_or_api_error =
         row["message"]["model"] == "<synthetic>" || row["isApiErrorMessage"] == true;
-    let compatible_error = matches!(row["error"].as_str(), None | Some("rate_limit" | "unknown"));
+    let compatible_error = matches!(
+        row["error"].as_str(),
+        None | Some("rate_limit" | "billing_error" | "unknown")
+    );
     synthetic_or_api_error
         && compatible_error
         && claude_error_words(row).any(claude_synthetic_usage_limit_notice)
