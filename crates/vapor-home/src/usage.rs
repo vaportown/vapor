@@ -12,9 +12,8 @@ use crate::forecast::{self, about, until, when};
 use crate::layout::is_blank;
 use crate::tiles;
 use crate::view::{
-    Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
+    CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
 };
-use unicode_width::UnicodeWidthStr;
 use vapor_core::usage_outlook::{LATE, curves::empty_at};
 use vapor_proto::home::{
     Changed, Client, FIVE_HOURS, Home, HomeReply, HomeRequest, Login, LoginAct, LoginState,
