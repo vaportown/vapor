@@ -1385,6 +1385,16 @@ fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
 }
 
 #[test]
+fn a_full_refresh_that_hides_every_tile_sends_one_empty_look() {
+    let mut stage = Stage::full();
+    assert!(!looks(&mut stage, 1_000).unwrap().is_empty());
+    stage.parts[SESSIONS].show(&[]);
+    stage.event(HomeEvent::All(Box::new(home())), 2_000);
+    assert_eq!(looks(&mut stage, 2_000), Some(Vec::new()));
+    assert_eq!(looks(&mut stage, 3_000), None);
+}
+
+#[test]
 fn the_daemon_reads_only_the_sessions_in_view() {
     let mut stage = Stage::full();
     let all: Vec<_> = (1..=9).map(|n| format!("s{n}")).collect();
