@@ -26,8 +26,9 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
 use vapor_proto::{
-    AccountId, AccountRecord, BasisPoints, ProviderKind, QuotaWindow, UsageSnapshot,
+    AccountId, AccountRecord, BasisPoints, PoolSnapshot, ProviderKind, QuotaWindow, UsageSnapshot,
 };
 use vapor_providers::antigravity::{
     FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
@@ -47,6 +48,10 @@ use vapor_providers::codex_rpc::{no_reading, probe_codex_usage_sync};
 const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// `claude auth status` took up to seven seconds there.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a pass waits for one login in all. Whoever asked for the pass waits a little
+/// longer, and so gets the new readings of all the others.
+const LOGIN_WITHIN: Duration = Duration::from_secs(25);
+const _: () = assert!(LOGIN_WITHIN.as_secs() < crate::state::PROBE_REPLY_WAIT.as_secs());
 const RESET_JITTER_SECS: u64 = 60;
 const CLAUDE_BROWSER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_RESET_CACHE_TTL_OFFER_SECS: u64 = 300;
@@ -198,12 +203,58 @@ impl Trouble {
     }
 }
 
+/// Who each Claude login's last reading is for. Without this, the limits of one account pass
+/// to the next one that signs in there. `pool.json` has it beside the readings.
+#[derive(Default)]
+pub(crate) struct Payers(Mutex<BTreeMap<AccountId, String>>);
+
+impl Payers {
+    const KEY: &str = "usage_payers";
+
+    fn known(&self) -> std::sync::MutexGuard<'_, BTreeMap<AccountId, String>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn note(&self, id: &AccountId, payer: Option<String>) {
+        match payer {
+            Some(payer) => self.known().insert(id.clone(), payer),
+            None => self.known().remove(id),
+        };
+    }
+
+    pub(crate) fn restore(&self, pool: &PoolSnapshot) {
+        if let Some(saved) = pool.metadata.get(Self::KEY)
+            && let Ok(saved) = serde_json::from_str(saved)
+        {
+            *self.known() = saved;
+        }
+    }
+
+    pub(crate) fn save(&self, pool: &mut PoolSnapshot) {
+        let mut known = self.known();
+        known.retain(|id, _| pool.accounts.iter().any(|row| row.id == *id));
+        if !known.is_empty() {
+            let known = serde_json::json!(*known).to_string();
+            pool.metadata.insert(Self::KEY.into(), known);
+        }
+    }
+}
+
+/// The account in the answer of `claude auth status`, without its name.
+fn payer(status: &Value) -> String {
+    let account =
+        ["accountId", "orgId", "email", "authMethod", "apiProvider"].map(|part| &status[part]);
+    let account = serde_json::json!(account).to_string();
+    vapor_providers::trail::account_key(ProviderKind::Claude, &account)
+}
+
 #[derive(Default)]
 pub(crate) struct ProbeScope<'a> {
     pub collect_identity: bool,
     /// Limit native calls without changing which profiles share a login
     /// or how many Antigravity slots are enrolled.
     pub rotation: Option<&'a BTreeSet<AccountId>>,
+    pub payers: Option<&'a Payers>,
 }
 
 pub(crate) struct Observation {
@@ -213,6 +264,8 @@ pub(crate) struct Observation {
     pub login: Option<Login>,
     /// From this native reading and its two matching subscription checks only.
     pub summary_windows: Option<SummaryWindows>,
+    /// For [`Payers`].
+    pub payer: Option<String>,
 }
 
 impl Observation {
@@ -223,6 +276,7 @@ impl Observation {
             native: false,
             login: None,
             summary_windows: None,
+            payer: None,
         }
     }
 }
@@ -246,6 +300,7 @@ pub(crate) async fn probe_observations(
     let ProbeScope {
         collect_identity,
         rotation,
+        payers,
     } = scope;
     let full = rotation.is_none();
     let capacity = Arc::new(if full {
@@ -254,6 +309,7 @@ pub(crate) async fn probe_observations(
         None
     });
     let mut jobs = JoinSet::new();
+    let end = Instant::now() + LOGIN_WITHIN;
     let agy_owner = antigravity_meter_owner(accounts.iter());
     // A helper can consult the OS user's keychain even if given a different home.
     let show_logins = collect_identity
@@ -294,6 +350,7 @@ pub(crate) async fn probe_observations(
         let logins = Arc::clone(&logins);
         let trouble = Arc::clone(&trouble);
         let id = account.id.clone();
+        let last_payer = payers.and_then(|payers| payers.known().get(&id).cloned());
         let failed = move |why: &str| {
             let mut trouble = trouble.lock().unwrap_or_else(|e| e.into_inner());
             trouble.insert(id.clone(), why.to_owned());
@@ -304,6 +361,7 @@ pub(crate) async fn probe_observations(
             let mut reset_payer = None;
             let mut summary_windows = None;
             let mut login = None;
+            let mut signed_in = None;
             let stamp = if show_logins && unique_profile {
                 Profile::read(&account)
             } else {
@@ -318,17 +376,24 @@ pub(crate) async fn probe_observations(
                         local_claude || (unique_profile && p.is_absolute() && p.is_dir())
                     });
                     let sign_in = || async {
-                        match scope {
-                            Some(path) => {
-                                crate::trail::claude_status_within(&bin, path, STATUS_TIMEOUT).await
+                        let status = async {
+                            match scope {
+                                Some(path) => {
+                                    crate::trail::claude_status_within(&bin, path, STATUS_TIMEOUT)
+                                        .await
+                                }
+                                None if default_claude => {
+                                    crate::trail::claude_default_status(&bin, STATUS_TIMEOUT).await
+                                }
+                                None => None,
                             }
-                            None if default_claude => {
-                                crate::trail::claude_default_status(&bin, STATUS_TIMEOUT).await
-                            }
-                            None => None,
-                        }
+                        };
+                        timeout_at(end, status).await.ok().flatten()
                     };
+                    let asked = Instant::now();
                     let before = sign_in().await;
+                    // Leave the second question the time of the first, and a little more.
+                    let until = end - asked.elapsed() - Duration::from_secs(2);
                     // The pool records the sign-in of these profiles.
                     let owns_login = local_claude || default_claude;
                     // Only a profile one harness owns can say whose sign-in expires.
@@ -351,23 +416,26 @@ pub(crate) async fn probe_observations(
                         failed(NOT_SAID);
                         return None;
                     }
+                    signed_in = before.as_ref().map(payer);
                     if !discard && profile.is_none_or(Path::is_dir) {
-                        let reading =
-                            read_claude(&bin, &settings, &account, before.as_ref(), now_secs).await;
-                        if let Ok(report) = &reading
-                            && before.is_some()
-                        {
+                        let reading = match &before {
+                            Some(status) => {
+                                read_claude(&bin, &settings, &account, status, now_secs, until)
+                                    .await
+                            }
+                            // Someone else could sign in while the client answers.
+                            None => Err(NOT_SAID.to_owned()),
+                        };
+                        if let (Ok(report), Some(a)) = (&reading, &before) {
                             let after = sign_in().await;
                             observed = claude_auth::readiness(after.as_ref());
-                            let (Some(a), Some(b)) = (before.as_ref(), after.as_ref()) else {
+                            let Some(b) = &after else {
                                 // An interrupted bracket cannot establish the payer of this meter.
                                 failed(NOT_SAID);
                                 return None;
                             };
-                            discard = observed == AccountReadiness::SignedOut
-                                || ["accountId", "orgId", "email", "authMethod", "apiProvider"]
-                                    .iter()
-                                    .any(|key| a[key] != b[key]);
+                            discard =
+                                observed == AccountReadiness::SignedOut || payer(a) != payer(b);
                             if let Some(path) = scope
                                 && !discard
                                 && unique_profile
@@ -388,7 +456,7 @@ pub(crate) async fn probe_observations(
                                     // Verified Ultra subscriptions can omit the session meter.
                                     // The CLI identifies the former Max 20x plan by its old tier.
                                     summary_windows = report.summary_windows.filter(|windows| {
-                                        !report.five_hour_limit_reset_offered
+                                        report.five_hour_limit_reset_offered == Some(false)
                                             && (matches!(windows, SummaryWindows::SessionAndWeek)
                                                 || [a, b].iter().all(|status| {
                                                     status["apiProvider"] == "firstParty"
@@ -488,9 +556,16 @@ pub(crate) async fn probe_observations(
                 account.usage = None;
                 return readiness_changed.then_some((idx, Observation::without_meter(account)));
             };
+            // What one account used says nothing about another one. A `pool.json` of an older
+            // Vapor doesn't say whose its readings are.
+            let same_payer = last_payer
+                .as_ref()
+                .zip(signed_in.as_ref())
+                .is_none_or(|(last, now)| last == now);
             // Only a single native reading can authorize spending. A mix of
             // readings can keep a limit in effect, but cannot certify a reset.
             let carried = account.provider == ProviderKind::Claude
+                && same_payer
                 && account.usage.as_ref().is_some_and(|previous| {
                     retain_claude_limits(previous, &mut usage, now_secs, native)
                 });
@@ -498,14 +573,14 @@ pub(crate) async fn probe_observations(
                 summary_windows = None;
                 usage.earned_reset_available = false;
             } else if full && account.provider == ProviderKind::Claude {
-                usage.earned_reset_available = verify_claude_reset_offer(
+                let offer = verify_claude_reset_offer(
                     &account,
                     &usage,
                     now_secs,
                     &bin,
                     reset_payer.as_ref(),
-                )
-                .await;
+                );
+                usage.earned_reset_available = timeout_at(end, offer).await.unwrap_or(false);
             }
             account.usage = Some(usage);
             Some((
@@ -516,6 +591,8 @@ pub(crate) async fn probe_observations(
                     native: native && !carried,
                     login,
                     summary_windows,
+                    // A cached reading can be for anyone.
+                    payer: signed_in.or(last_payer).filter(|_| native || carried),
                 },
             ))
         });
@@ -538,27 +615,31 @@ pub(crate) async fn probe_observations(
 }
 
 const NOT_SAID: &str = "Claude Code didn't say who is signed in";
+const TOO_LONG: &str = "Claude Code took too long to answer";
 /// A panic can repeat what the client printed, so that stays out too.
 const UNREADABLE: &str = "Vapor couldn't read the answer";
 
 /// The limits of a login: what Claude Code wrote into its `settings` while that is recent, or
-/// else its answer. `status` says who is signed in.
+/// else its answer, if that comes before `until`. `status` says who is signed in.
 async fn read_claude(
     bin: &str,
     settings: &Path,
     account: &AccountRecord,
-    status: Option<&Value>,
+    status: &Value,
     now_secs: u64,
+    until: Instant,
 ) -> Result<ClaudeUsageReport, String> {
     let wrote = || claude_wrote(settings, account, status, now_secs);
     if let Some(report) = wrote().await {
         return Ok(report);
     }
-    match ask_claude(bin, account.config_dir.as_deref(), now_secs).await {
-        Ok(report) => Ok(report),
+    let answer = ask_claude(bin, account.config_dir.as_deref(), now_secs);
+    match timeout_at(until, answer).await {
+        Ok(Ok(report)) => Ok(report),
         // The client writes its answer down before it searches the conversations, so a new
         // one can be there although it ran out of time.
-        Err(why) => wrote().await.ok_or(why),
+        Ok(Err(why)) => wrote().await.ok_or(why),
+        Err(_) => wrote().await.ok_or_else(|| TOO_LONG.to_owned()),
     }
 }
 
@@ -567,10 +648,9 @@ async fn read_claude(
 async fn claude_wrote(
     settings: &Path,
     account: &AccountRecord,
-    status: Option<&Value>,
+    status: &Value,
     now_secs: u64,
 ) -> Option<ClaudeUsageReport> {
-    let status = status?;
     let known = account.usage.as_ref().map_or(0, |u| u.observed_at_secs);
     let settings = settings.to_owned();
     let read = move || vapor_providers::claude_usage::written(&settings, now_secs);
@@ -2648,6 +2728,7 @@ done
         vapor_test_support::write_executable(
             &fake_claude,
             r#"#!/bin/sh
+[ "$1" != auth ] || exec echo '{"loggedIn":true}'
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)\\nCurrent week (fable): 100%% used"}'
 "#,
             0o755,
@@ -2678,10 +2759,9 @@ done
             0o755,
         );
 
-        let accounts = vec![
-            sample_account("claude:native-c", "native-c", ProviderKind::Claude),
-            codex_account(&home, "native-x"),
-        ];
+        let mut signed_in = sample_account("claude:native-c", "native-c", ProviderKind::Claude);
+        signed_in.config_dir = Some(home.to_str().unwrap().into());
+        let accounts = vec![signed_in, codex_account(&home, "native-x")];
 
         // 1. Native Claude and Codex succeed and take precedence over usage.json.
         let updated = probe_local_usage_with_bins(
@@ -2781,6 +2861,7 @@ done
         vapor_test_support::write_executable(
             &slow_claude,
             r#"#!/bin/sh
+[ "$1" != auth ] || exec echo '{"loggedIn":true}'
 # A successful result proves that all six native probes overlapped.
 dir=${0%/*}
 : > "$dir/started.$$"
@@ -2803,11 +2884,13 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
 
         let accounts: Vec<AccountRecord> = (0..6)
             .map(|i| {
-                sample_account(
-                    &format!("claude:acct-{i}"),
-                    &format!("acct-{i}"),
-                    ProviderKind::Claude,
-                )
+                let name = format!("acct-{i}");
+                let folder = home.join(&name);
+                fs::create_dir(&folder).unwrap();
+                let id = format!("claude:{name}");
+                let mut row = sample_account(&id, &name, ProviderKind::Claude);
+                row.config_dir = Some(folder.to_str().unwrap().into());
+                row
             })
             .collect();
 
@@ -3444,6 +3527,7 @@ if [ "$*" = 'auth status --json' ]; then
     exit 0
 fi
 : > asked
+[ ! -f answer.json ] || exec cat answer.json
 [ ! -f next.json ] || cp next.json .claude.json
 echo 'you@example.com is offline' >&2
 exit 3
@@ -3506,6 +3590,11 @@ exit 3
                 fs::write(folder.join("usage-gauge.json"), gauge.to_string()).unwrap();
                 fs::write(folder.join("status.json"), before).unwrap();
                 fs::write(folder.join("after.json"), after).unwrap();
+                if *name == "silent" {
+                    let limits = "Current week (all models): 90% used";
+                    let answer = serde_json::json!({"num_turns": 0, "result": limits});
+                    fs::write(folder.join("answer.json"), answer.to_string()).unwrap();
+                }
                 let mut row = sample_account(name, name, ProviderKind::Claude);
                 row.config_dir = Some(folder.to_str().unwrap().into());
                 row.usage = Some(UsageSnapshot {
@@ -3530,7 +3619,7 @@ exit 3
             "missing-codex",
             ProbeScope {
                 collect_identity: true,
-                rotation: None,
+                ..Default::default()
             },
         )
         .await;
@@ -3564,10 +3653,134 @@ exit 3
                 ("slow", true, Some(0), None),
                 ("behind", true, None, offline),
                 ("another", true, None, offline),
-                ("silent", true, None, offline),
+                ("silent", false, None, Some(NOT_SAID)),
                 ("switched", false, None, None),
             ]
         );
+    }
+
+    /// Whoever asked for a pass got the old numbers of every login while one didn't answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_that_never_answers_cannot_hold_the_pass() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("claude");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+cd "$CLAUDE_CONFIG_DIR" || exit 2
+: > asked
+tries=0
+while [ ! -f over ] && [ "$tries" -lt 500 ]; do
+    tries=$((tries + 1))
+    sleep 0.01
+done
+exit 3
+"#,
+            0o700,
+        );
+        let config = home.path().join(".config/vapor");
+        fs::create_dir_all(&config).unwrap();
+        let capacity =
+            r#"{"codex": {"accounts": [{"id": "quick", "five_hour": {"usedPercent": 20}}]}}"#;
+        fs::write(config.join("usage.json"), capacity).unwrap();
+        let mut slow = sample_account("claude:slow", "slow", ProviderKind::Claude);
+        slow.config_dir = Some(home.path().to_str().unwrap().into());
+        let accounts = [slow, codex_account(home.path(), "quick")];
+        let pass = probe_observations(
+            &accounts,
+            home.path(),
+            1_700_000_000,
+            "missing-agy",
+            bin.to_str().unwrap(),
+            "missing-codex",
+            ProbeScope::default(),
+        );
+        let time_passes = async {
+            until_exists(&home.path().join("asked")).await;
+            tokio::time::pause();
+            tokio::time::advance(LOGIN_WITHIN).await;
+        };
+        let (pass, ()) = tokio::join!(pass, time_passes);
+        fs::write(home.path().join("over"), "").unwrap();
+        let read: Vec<_> = pass.observations.iter().map(|o| &o.account.id).collect();
+        assert_eq!(read, [&accounts[1].id]);
+        assert_eq!(pass.trouble[&accounts[0].id], TOO_LONG);
+    }
+
+    /// One account used up its five hours. Then another one signed in at the same place, with a
+    /// plan that has only a week.
+    #[tokio::test]
+    async fn a_limit_stays_with_the_account_that_reached_it() {
+        use crate::state::DaemonState;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("claude");
+        let status = "#!/bin/sh\ncat \"$CLAUDE_CONFIG_DIR/status.json\"\n";
+        vapor_test_support::write_executable(&bin, status, 0o700);
+        let folder = home.path().join("login");
+        fs::create_dir(&folder).unwrap();
+        let sign_in = |organization: &str, five_hour: Value| {
+            // Without how they signed in, nothing asks the browser for an offer.
+            let status = serde_json::json!({
+                "loggedIn": true, "orgId": organization, "email": "you@example.com",
+            });
+            let settings = serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "account",
+                    "organizationUuid": organization,
+                    "emailAddress": "you@example.com",
+                },
+                "cachedUsageUtilization": {
+                    "fetchedAtMs": DaemonState::now_secs() * 1_000,
+                    "accountUuid": "account",
+                    "utilization": {
+                        "five_hour": five_hour,
+                        "seven_day": {"utilization_precise": 0, "resets_at": null},
+                        "limits": [],
+                    },
+                },
+            });
+            fs::write(folder.join("status.json"), status.to_string()).unwrap();
+            fs::write(folder.join(".claude.json"), settings.to_string()).unwrap();
+        };
+        let pool = home.path().join("pool.json");
+        // The daemon starts again before every pass.
+        let read = || async {
+            let host = vapor_proto::HostId("here".into());
+            let state =
+                DaemonState::load_for_host(Default::default(), Some(pool.clone()), None, host)
+                    .unwrap();
+            if state.snapshot().await.accounts.is_empty() {
+                let mut row = sample_account("claude:a", "a", ProviderKind::Claude);
+                row.config_dir = Some(folder.to_str().unwrap().into());
+                state.upsert_account(row).await.unwrap();
+            }
+            let bin = bin.to_str().unwrap();
+            let pass = state
+                .probe_local_usage_with_home_and_bins(home.path(), "missing", bin, "missing")
+                .await
+                .unwrap();
+            let row = &pass.accounts[0];
+            let limited = row.usage.as_ref().unwrap().five_hour.is_some();
+            assert_eq!(
+                row.readiness == vapor_proto::AccountReadiness::Ready,
+                !limited
+            );
+            limited
+        };
+        let resets_at = vapor_update::rfc3339(DaemonState::now_secs() + 3_600);
+        sign_in(
+            "first",
+            serde_json::json!({"utilization_precise": 100, "resets_at": resets_at}),
+        );
+        assert!(read().await);
+        // The client can leave a limit out. That alone doesn't end it.
+        sign_in("first", Value::Null);
+        assert!(read().await);
+        assert!(read().await);
+        sign_in("second", Value::Null);
+        assert!(!read().await);
     }
 
     #[test]
@@ -3939,7 +4152,7 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             "missing-codex",
             ProbeScope {
                 collect_identity: true,
-                rotation: None,
+                ..Default::default()
             },
         )
         .await

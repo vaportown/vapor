@@ -16,12 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vapor_proto::{
     AccountId, AccountRecord, BasisPoints, ProviderKind, QuotaGroup, QuotaWindow, UsageSnapshot,
 };
@@ -82,7 +81,8 @@ static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct ClaudeUsageReport {
     pub snapshot: UsageSnapshot,
     pub fable_weekly: Option<QuotaWindow>,
-    pub five_hour_limit_reset_offered: bool,
+    /// `None` when the client's settings can't say.
+    pub five_hour_limit_reset_offered: Option<bool>,
     /// One complete, unambiguous native reading. A cached or partial snapshot
     /// can be displayed but cannot authorize a new summary before calibration.
     #[serde(skip)]
@@ -323,7 +323,7 @@ pub fn parse_claude_usage_json(
             groups: windows.groups,
             earned_reset_available: false,
         },
-        five_hour_limit_reset_offered: false,
+        five_hour_limit_reset_offered: None,
     })
 }
 
@@ -347,10 +347,14 @@ pub fn holiday_reset_season(now_secs: u64) -> bool {
 }
 
 /// Whether the client's settings in `config_dir` say that a reset of the five-hour limit is
-/// on offer.
-pub fn limit_reset_offered(config_dir: &Path) -> bool {
-    written::read_json::<Value>(&config_dir.join(".claude.json"))
-        .is_some_and(|settings| reset_offered(&settings["cachedGrowthBookFeatures"]))
+/// on offer. `None` when there are settings that Vapor can't read.
+pub fn limit_reset_offered(config_dir: &Path) -> Option<bool> {
+    let file = config_dir.join(".claude.json");
+    if let Ok(false) = file.try_exists() {
+        return Some(false);
+    }
+    let settings: Value = written::read_json(&file)?;
+    Some(reset_offered(&settings["cachedGrowthBookFeatures"]))
 }
 
 fn reset_offered(features: &Value) -> bool {
@@ -383,67 +387,29 @@ pub fn probe_claude_usage_sync(
     cmd.current_dir(temp_dir.path())
         .args(CLAUDE_USAGE_FLAGS)
         .args(CLAUDE_USAGE_ARGS)
-        .env("TZ", "UTC")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .env("TZ", "UTC");
 
     if let Some(dir) = config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Claude Code didn't start: {e}"))?;
-
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture child stdout".to_string())?;
-
-    let stdout_handle =
-        thread::spawn(move || read_bounded(stdout_pipe, MAX_SUBPROCESS_STREAM_BYTES));
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    return Err(format!(
-                        "Claude Code took more than {} seconds",
-                        timeout.as_secs()
-                    ));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(remaining.min(Duration::from_millis(10)));
+    let (status, stdout) = crate::native_output::read(cmd, timeout, MAX_SUBPROCESS_STREAM_BYTES)
+        .map_err(|e| match e.kind() {
+            ErrorKind::TimedOut => {
+                format!("Claude Code took more than {} seconds", timeout.as_secs())
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                return Err(format!("failed while waiting for Claude Code: {e}"));
-            }
-        }
-    };
-
-    let stdout_bytes = stdout_handle
-        .join()
-        .map_err(|_| "stdout reader thread panicked".to_string())??;
+            _ => format!("Claude Code gave no usable answer: {e}"),
+        })?;
 
     if !status.success() {
         return Err(format!("Claude Code stopped with {status}"));
     }
 
-    let stdout_str = String::from_utf8(stdout_bytes)
+    let stdout = String::from_utf8(stdout)
         .map_err(|e| format!("claude /usage stdout was not valid UTF-8: {e}"))?;
 
-    let mut report = parse_claude_usage_json(&stdout_str, observed_at_secs)?;
-    report.five_hour_limit_reset_offered = config_dir.is_some_and(limit_reset_offered);
+    let mut report = parse_claude_usage_json(&stdout, observed_at_secs)?;
+    report.five_hour_limit_reset_offered = config_dir.and_then(limit_reset_offered);
     Ok(report)
 }
 
@@ -2198,7 +2164,7 @@ mod tests {
     #[test]
     fn limit_reset_offered_reads_growthbook_flag_safely() {
         let dir = PrivateTempDir::create().expect("temp dir");
-        assert!(!limit_reset_offered(dir.path()));
+        assert_eq!(limit_reset_offered(dir.path()), Some(false));
 
         let claude_json = dir.path().join(".claude.json");
         fs::write(
@@ -2206,14 +2172,14 @@ mod tests {
             r#"{"cachedGrowthBookFeatures":{"tengu_cedar_ember":{"enabled":false}}}"#,
         )
         .expect("write false");
-        assert!(!limit_reset_offered(dir.path()));
+        assert_eq!(limit_reset_offered(dir.path()), Some(false));
 
         fs::write(
             &claude_json,
             r#"{"cachedGrowthBookFeatures":{"tengu_cedar_ember":{"enabled":true}}}"#,
         )
         .expect("write true");
-        assert!(limit_reset_offered(dir.path()));
+        assert_eq!(limit_reset_offered(dir.path()), Some(true));
     }
 
     #[cfg(unix)]
@@ -2285,7 +2251,7 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
         )
         .expect("probe should succeed");
 
-        assert!(report.five_hour_limit_reset_offered);
+        assert_eq!(report.five_hour_limit_reset_offered, Some(true));
         assert!(!report.snapshot.earned_reset_available);
         assert!(is_weekly_reset_candidate(&report.snapshot, obs));
         assert_eq!(
@@ -2302,6 +2268,50 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
             report.snapshot.groups[0].weekly.as_ref().unwrap().used,
             BasisPoints(3_000)
         );
+    }
+
+    /// Every login waits for the pass, so a client that leaves a helper behind with its output
+    /// open mustn't hold it.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_ends_although_a_helper_keeps_the_output_open() {
+        let dir = test_dir();
+        let client = dir.join("claude");
+        vapor_test_support::write_executable(
+            &client,
+            r#"#!/bin/sh
+cd "$CLAUDE_CONFIG_DIR" || exit 2
+(
+    tries=0
+    while [ ! -f returned ] && [ "$tries" -lt 500 ]; do
+        tries=$((tries + 1))
+        sleep 0.01
+    done
+    if [ -f returned ]; then echo after; else echo before; fi > ended
+) &
+"#,
+            0o755,
+        );
+        let why = probe_claude_usage_sync(
+            client.to_str().unwrap(),
+            Some(&dir),
+            1_800_000_000,
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        fs::write(dir.join("returned"), "").unwrap();
+        let started = std::time::Instant::now();
+        let helper = loop {
+            if let Ok(ended) = fs::read_to_string(dir.join("ended"))
+                && !ended.is_empty()
+            {
+                break ended;
+            }
+            assert!(started.elapsed().as_secs() < 10, "the helper didn't run");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(helper, "after\n");
+        assert_eq!(why, "Claude Code took more than 0 seconds");
     }
 
     proptest! {
