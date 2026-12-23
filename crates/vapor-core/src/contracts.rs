@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, HandoffBundle, HostId, Lease, LeaseToken,
-    ModelTier, ProviderKind, QueuedPrompt, SessionId, SwapEpoch, TranscriptWatermark,
+    ProviderKind, QueuedPrompt, SessionId, SwapEpoch, TranscriptWatermark,
 };
 
 /// Deterministic clock abstraction (real wall clock in production, `SimClock` in DST).
@@ -230,21 +230,4 @@ impl Default for RoutingPolicy {
             preferred_host: None,
         }
     }
-}
-
-/// Outcome of routing on limit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
-pub enum LimitDecision {
-    RedeemEarnedReset {
-        account_id: AccountId,
-    },
-    SwitchAccount {
-        account_id: AccountId,
-        provider: ProviderKind,
-        tier: ModelTier,
-    },
-    Wait {
-        reason: String,
-    },
 }

@@ -66,24 +66,6 @@ pub fn active_slot_account<'a>(
     None
 }
 
-/// Resolves a local exclusive-slot harness by observed lowercase email address.
-#[must_use]
-pub fn match_slot_by_email<'a>(
-    accounts: &'a [AccountRecord],
-    provider: ProviderKind,
-    host_id: &HostId,
-    observed_email: &str,
-) -> Option<&'a AccountRecord> {
-    let needle = observed_email.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return None;
-    }
-    accounts.iter().find(|acc| {
-        is_local_slot_member(acc, provider, host_id)
-            && ExclusiveSlotMeta::email_for(acc).is_some_and(|email| email == needle)
-    })
-}
-
 /// Plans whether `host_id`'s exclusive login slot for `provider` should stay put,
 /// drain active sessions, switch to a parked harness, or wait for a reset.
 #[must_use]
@@ -329,15 +311,7 @@ mod tests {
         pinned.pinned_host = remote.host_id.clone();
         let mut different = a.clone();
         different.provider = ProviderKind::Claude;
-        let mut accounts = vec![remote, pinned, different];
-        assert_eq!(active(&accounts), None);
-        assert!(match_slot_by_email(&accounts, provider, &host, "one@example.com").is_none());
-        accounts.push(a.clone());
-        assert_eq!(
-            match_slot_by_email(&accounts, provider, &host, " ONE@EXAMPLE.COM "),
-            Some(&a)
-        );
-        assert!(match_slot_by_email(&accounts, provider, &host, "  ").is_none());
+        assert_eq!(active(&[remote, pinned, different]), None);
         let mut first = a;
         first.facets.clear();
         assert_eq!(active(std::slice::from_ref(&first)), Some(first.id.clone()));

@@ -23,8 +23,9 @@ use vapor_proto::home::{
 
 /// From this width on, a mission has room for what it does and for its next check.
 const ROOMY: u16 = 52;
-/// Rows of a mission under the count: an empty one, its title, and the manager's last word.
-const EACH: usize = 3;
+/// Rows of a mission under the count of the closed list: an empty one, its title, and the
+/// manager's last word. Then without the empty one, and at last its title alone.
+const FORMS: [usize; 3] = [3, 2, 1];
 /// A longer line is hard to read.
 const LONGEST: usize = 80;
 /// Rows of the brief and entries of the log in the list. The preview has more of both.
@@ -128,13 +129,16 @@ fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
     missions
 }
 
-/// Whether the pane has room for every mission under the count of the closed list. That depends
-/// on how many there are and never on what they say, so nothing moves by itself.
-fn fit(home: &Home, cx: &Cx) -> bool {
+/// The first form in which the pane has room for every mission under the count of the closed
+/// list. That depends on how many there are and never on what they say, so nothing moves by
+/// itself.
+fn form(home: &Home, cx: &Cx) -> Option<usize> {
     let missions = home.missions.iter();
     let missions = missions.filter(|m| m.state != MissionState::Archived);
-    let rows = 1 + EACH * missions.count();
-    cx.room.is_some_and(|room| rows <= usize::from(room))
+    let (missions, room) = (missions.count(), usize::from(cx.room?));
+    // Where the missions stand close together, an empty row parts them from the count.
+    let rows = |each: usize| 1 + usize::from(each < FORMS[0]) + each * missions;
+    FORMS.into_iter().find(|each| rows(*each) <= room)
 }
 
 /// `5 missions active / 2 paused`, or none when there is nothing to open.
@@ -317,7 +321,7 @@ impl Missions {
     fn rows(&self, home: &Home, cx: &Cx) -> Vec<Row> {
         if !self.open {
             let mut rows = vec![Row::Count];
-            if fit(home, cx) {
+            if form(home, cx).is_some() {
                 let missions = in_order(home, false).into_iter();
                 rows.extend(missions.map(|m| Row::Mission(m.id.clone())));
             }
@@ -396,19 +400,20 @@ impl Missions {
         self.find(home, cx);
     }
 
-    fn items(&self, missions: &[&Mission], home: &Home, cx: &Cx) -> Vec<Line> {
+    /// The missions with `each` rows, as in [`FORMS`]. The open list has two.
+    fn items(&self, missions: &[&Mission], each: usize, home: &Home, cx: &Cx) -> Vec<Line> {
         let mut lines = Vec::new();
         for (n, mission) in missions.iter().enumerate() {
             // What can be done with the open one stands apart from the next one.
-            if n > 0 && (!self.open || self.shows_more(missions[n - 1])) {
+            if n > 0 && (each == FORMS[0] || self.shows_more(missions[n - 1])) {
                 lines.push(Line::blank());
             }
-            lines.extend(self.item(mission, home, cx));
+            lines.extend(self.item(mission, each, home, cx));
         }
         lines
     }
 
-    fn item(&self, mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
+    fn item(&self, mission: &Mission, each: usize, home: &Home, cx: &Cx) -> Vec<Line> {
         let more = self.shows_more(mission);
         let id = mission.id.as_str();
         let marked = cx.focused && self.at == Row::Mission(id.into());
@@ -418,6 +423,14 @@ impl Missions {
         title.right.extend(says);
         title.marked = marked;
         title.tap = tap.clone();
+        if each == 1 {
+            // There is no second row for the check.
+            if !title.right.is_empty() && check.is_some() {
+                title.right.push(Piece::new(Tone::Dim, "  "));
+            }
+            title.right.extend(check);
+            return vec![title];
+        }
         let mut lines = vec![title];
         let mut under = |line: Line| {
             lines.push(Line {
@@ -519,17 +532,17 @@ impl Part for Missions {
         let Some(count) = count(home) else {
             return Vec::new();
         };
-        let alone = !self.open && !fit(home, cx);
+        let each = if self.open { Some(2) } else { form(home, cx) };
         let mut top = Line::new("missions", vec![Piece::new(Tone::Text, count)]);
         top.stick = Stick::Top;
-        top.marked = cx.focused && (alone || self.at == Row::Count);
+        top.marked = cx.focused && (each.is_none() || self.at == Row::Count);
         top.tap = Some(Tap("count".into()));
         let mut lines = vec![top];
-        if alone {
+        let Some(each) = each else {
             return lines;
-        }
+        };
         lines.push(Line::blank());
-        lines.extend(self.items(&in_order(home, false), home, cx));
+        lines.extend(self.items(&in_order(home, false), each, home, cx));
         let archived = in_order(home, true);
         if !self.open || archived.is_empty() {
             return lines;
@@ -542,7 +555,7 @@ impl Part for Missions {
         heading.tap = Some(Tap("archived".into()));
         lines.push(heading);
         if self.archived {
-            lines.extend(self.items(&archived, home, cx));
+            lines.extend(self.items(&archived, each, home, cx));
         }
         lines
     }
@@ -554,7 +567,7 @@ impl Part for Missions {
         // The pane may have another size since the last key.
         self.find(home, cx);
         let last = self.rows(home, cx).len() - 1;
-        // A mission takes two rows or more.
+        // In the open list, a mission takes two rows or more.
         let page = usize::from(cx.rows / 2).max(1);
         match (key.code, self.at.clone()) {
             (Code::Up, _) if self.index == 0 => return Did::Pass,

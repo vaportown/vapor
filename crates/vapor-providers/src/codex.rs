@@ -13,7 +13,7 @@ use crate::stage::{
 };
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
@@ -35,107 +35,11 @@ impl CodexAdapter {
     }
 }
 
-/// Scans a Codex rollout JSONL transcript and returns the latest refusal message, if any.
-///
-/// Recognizes Responses API refusal content items (`{"type":"refusal","refusal":"..."}`),
-/// wrapped `response_item` / `message` payloads, direct refusal objects, and error/event
-/// records carrying refusal or policy-violation codes.
-pub fn parse_rollout_latest_refusal(jsonl: &str) -> Option<String> {
-    let mut latest: Option<String> = None;
-
-    for line in jsonl.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        if let Some(refusal) = extract_refusal_from_value(&val) {
-            latest = Some(refusal);
-        }
-    }
-
-    latest
-}
-
-fn extract_refusal_from_value(val: &Value) -> Option<String> {
-    // Unwrap `payload` when present (Codex rollout `response_item` / `event_msg` envelope).
-    let target = val.get("payload").unwrap_or(val);
-
-    // 1. Direct `"refusal": "..."` string field on the object or payload.
-    if let Some(s) = target.get("refusal").and_then(Value::as_str) {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-
-    // 2. Object whose own `type == "refusal"`.
-    if target.get("type").and_then(Value::as_str) == Some("refusal") {
-        for key in ["refusal", "text", "message", "reason"] {
-            if let Some(s) = target.get(key).and_then(Value::as_str) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-    }
-
-    // 3. Message `content` array containing a `{"type": "refusal", ...}` item.
-    if let Some(content) = target.get("content").and_then(Value::as_array) {
-        let mut found = None;
-        for item in content {
-            if item.get("type").and_then(Value::as_str) == Some("refusal") {
-                for key in ["refusal", "text", "message"] {
-                    if let Some(s) = item.get(key).and_then(Value::as_str) {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            found = Some(trimmed.to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if found.is_some() {
-            return found;
-        }
-    }
-
-    // 4. Error / abort event explicitly tagged as a refusal or policy/content filter.
-    let obj_type = target.get("type").and_then(Value::as_str).unwrap_or("");
-    if matches!(obj_type, "error" | "turn_aborted" | "response.failed") {
-        let code_or_reason = target
-            .get("code")
-            .or_else(|| target.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if code_or_reason.contains("refusal")
-            || code_or_reason.contains("policy")
-            || code_or_reason.contains("content_filter")
-        {
-            for key in ["message", "reason", "code"] {
-                if let Some(s) = target.get(key).and_then(Value::as_str) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
 /// Extracts public user/assistant conversation turns from a Codex rollout JSONL transcript.
 ///
 /// Omits developer/system instructions, reasoning traces, and tool calls.
-pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
+#[cfg(test)]
+pub(crate) fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     if max_turns == 0 {
         return Vec::new();
     }
@@ -975,50 +879,6 @@ pub(crate) fn extract_text_content(content: &Value, user: bool) -> Option<String
     }
 }
 
-/// Finds the newest conversation outside a worker or side chat for history
-/// readers. The live wrapper supplies its own writer to the handoff.
-#[must_use]
-pub fn find_latest_rollout(codex_home: &Path) -> Option<PathBuf> {
-    let mut best = None;
-    crate::conversation::visit_codex_rollouts(codex_home, |path, modified| {
-        let candidate = (modified, path);
-        if best.as_ref().is_none_or(|current| candidate > *current)
-            && !crate::conversation::is_secondary_codex_rollout(&candidate.1)
-        {
-            best = Some(candidate);
-        }
-    });
-    best.map(|(_, path)| path)
-}
-
-/// Finds the newest primary record in the requested folder. A legacy
-/// history with no session headers can supply its newest unscoped entry.
-#[must_use]
-pub fn find_latest_rollout_for_cwd(codex_home: &Path, cwd: &str) -> Option<PathBuf> {
-    let mut best = None;
-    let mut legacy = None;
-    let mut saw_header = false;
-    crate::conversation::visit_codex_rollouts(codex_home, |path, modified| {
-        let candidate = (modified, path);
-        if best.as_ref().is_some_and(|current| candidate <= *current) {
-            return;
-        }
-        match crate::conversation::codex_rollout_matches_primary_cwd(&candidate.1, cwd) {
-            Some(matches) => {
-                saw_header = true;
-                if matches {
-                    best = Some(candidate);
-                }
-            }
-            None if !saw_header && legacy.as_ref().is_none_or(|current| candidate > *current) => {
-                legacy = Some(candidate);
-            }
-            None => {}
-        }
-    });
-    if saw_header { best } else { legacy }.map(|(_, path)| path)
-}
-
 /// Stages only the file the wrapper identified. Losing that file must not
 /// substitute a different conversation from the same folder or profile.
 pub fn build_handoff_with_rollout(
@@ -1245,6 +1105,7 @@ impl ProviderAdapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use vapor_proto::{AccountId, AccountReadiness};
 
@@ -1333,29 +1194,6 @@ mod tests {
             let settings = format!("model = \"m\"\n{theirs}\n");
             assert!(options(&settings).is_empty(), "{theirs}");
         }
-    }
-
-    #[test]
-    fn parse_rollout_latest_refusal_finds_latest_and_ignores_normal_turns() {
-        let normal = concat!(
-            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#,
-            "\n",
-            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}"#,
-            "\n"
-        );
-        assert_eq!(parse_rollout_latest_refusal(normal), None);
-
-        let with_refusals = concat!(
-            "not valid json\n",
-            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"First refusal"}]}}"#,
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"error","code":"policy_violation","message":"Second refusal"}}"#,
-            "\n"
-        );
-        assert_eq!(
-            parse_rollout_latest_refusal(with_refusals).as_deref(),
-            Some("Second refusal")
-        );
     }
 
     #[test]
@@ -2100,33 +1938,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_headerless_history_can_supply_an_unscoped_result() {
-        let home = unique_temp_dir("legacy-rollout");
-        let day = home.join("sessions");
-        fs::create_dir_all(&day).unwrap();
-        let before = day.join("rollout-a.jsonl");
-        let after = day.join("rollout-b.jsonl");
-        let now = SystemTime::now();
-        for path in [&before, &after] {
-            fs::write(path, r#"{"type":"event_msg"}"#).unwrap();
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(now)
-                .unwrap();
-        }
-        assert_eq!(find_latest_rollout_for_cwd(&home, "/work/app"), Some(after));
-        fs::write(
-            before,
-            r#"{"type":"session_meta","payload":{"cwd":"/work/other"}}"#,
-        )
-        .unwrap();
-        assert!(find_latest_rollout_for_cwd(&home, "/work/app").is_none());
-        let _ = fs::remove_dir_all(home);
-    }
-
-    #[test]
     fn build_handoff_excludes_side_chat_subagent_and_other_cwd_rollouts() {
         let dir = unique_temp_dir("primary-handoff-filter");
         let codex_home = dir.join("codex-home");
@@ -2189,12 +2000,6 @@ mod tests {
             60,
         );
 
-        assert_eq!(find_latest_rollout(&codex_home).as_ref(), Some(&other));
-        assert_eq!(
-            find_latest_rollout_for_cwd(&codex_home, "/work/demo").as_ref(),
-            Some(&primary)
-        );
-        assert!(find_latest_rollout_for_cwd(&codex_home, "/work/missing").is_none());
         let src = account_for(ProviderKind::Codex, "codex:src", Some(&codex_home));
         let dst = account_for(ProviderKind::Codex, "codex:dst", None);
         let adapter = CodexAdapter::new();

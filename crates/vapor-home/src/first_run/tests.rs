@@ -447,8 +447,17 @@ fn rex_gets_a_key_after_a_yes_and_a_no_is_kept() {
     let failed = "Rex refused: the file has an error.";
     assert_eq!(stage.does(Err(failed)), "add the key");
     assert_eq!(stage.last(), failed);
-    stage.does(Ok(()));
+    stage.enter();
+    assert_eq!(stage.last(), "> Adding the key…    No");
+    stage.answers.send(Ok(())).unwrap();
+    stage.wait();
+    assert_eq!(stage.calls.recv_timeout(PATIENCE).unwrap(), "add the key");
+    assert_eq!(rows(&stage.part, &stage.home), ["> Cmd+J opens Vapor."]);
+    assert_eq!(stage.part.save(), serde_json::Value::Null);
+    stage.part.leave();
     assert!(rows(&stage.part, &stage.home).is_empty());
+    let already_set = Stage::in_rex(sample::quiet(), ready.clone(), false);
+    assert!(rows(&already_set.part, &already_set.home).is_empty());
 
     let home = sample::quiet();
     let mut part = FirstRun::without_key(ready.clone());

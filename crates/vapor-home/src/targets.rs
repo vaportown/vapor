@@ -418,6 +418,86 @@ mod tests {
         assert!(!enter(&["b", "d"], "d", 7_000, true));
     }
 
+    // [screen.guard]
+    #[test]
+    fn enter_reveals_a_hidden_tile_and_waits_for_it_to_stand_still() {
+        use crate::keys::Input;
+        use crate::link::FromDaemon;
+        use crate::sample;
+        use crate::screen::{Effect, Screen, parts};
+        use crate::view::{Code, Key};
+        use vapor_proto::home::{HomeEvent, HomeRequest, Place, Summaries};
+
+        for summaries in [Summaries::NotAsked, Summaries::Off] {
+            let mut home = sample::many(40);
+            home.sessions
+                .retain(|s| matches!(s.place, Place::Rex { .. }));
+            home.summaries = summaries;
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(220, 24);
+            screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+            screen.frame();
+            let find = Key {
+                ctrl: true,
+                ..Key::plain(Code::Char('f'))
+            };
+            screen.input(Input::Key(find), 1_000);
+            screen.frame();
+            screen.input(Input::Key(Key::plain(Code::End)), 1_900);
+            let frame = screen.frame();
+            let tile = &frame.rows[frame.target().unwrap()];
+            assert!(tile.marked && tile.region == Region::Tiles);
+            let key = tile.key.clone();
+            let expected = if summaries == Summaries::NotAsked {
+                assert_eq!(key, "offer");
+                HomeRequest::Summaries { on: true }
+            } else {
+                HomeRequest::Open {
+                    session: key.clone(),
+                    from: None,
+                }
+            };
+
+            let col = tile.margins.left;
+            screen.input(Input::Wheel { col, by: -100 }, 1_950);
+            let frame = screen.frame();
+            assert!(
+                frame
+                    .rows
+                    .iter()
+                    .any(|r| r.key == "find" && r.cursor.is_some())
+            );
+            assert!(
+                !frame
+                    .rows
+                    .iter()
+                    .any(|r| r.region == Region::Tiles && r.key == key)
+            );
+            assert_eq!(frame.target(), None);
+            screen.effects();
+
+            let enter = || Input::Key(Key::plain(Code::Enter));
+            screen.input(enter(), 2_000);
+            assert!(
+                screen.effects().is_empty(),
+                "the search field cannot stand in for {key}"
+            );
+            let frame = screen.prepare();
+            assert_eq!(frame.rows[frame.target().unwrap()].key, key);
+            // The terminal held up the write. The double Enter guard has already
+            // expired when the next key arrives, but the tile is still new.
+            screen.shown(2_300);
+            screen.input(enter(), 2_699);
+            assert!(screen.effects().is_empty());
+            screen.frame();
+            screen.input(enter(), 3_099);
+            assert!(
+                matches!(screen.effects().as_slice(), [Effect::Ask(_, request)] if *request == expected)
+            );
+        }
+    }
+
     // [queue.show-all]
     #[test]
     fn an_answer_waits_until_the_preview_has_shown_the_whole_request() {
