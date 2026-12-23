@@ -389,7 +389,7 @@ mod tests {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;
         state.set_local_token("person".into());
-        let _rex = fake.serve(groups(), willing);
+        let rex = fake.serve(groups(), willing);
         until(&state, Rex::Connected).await;
         let app = crate::http::router(state.clone());
         let neon = json!({"prompt":"Fix the build","route":{"choice":"neon","ultra":false}});
@@ -406,8 +406,32 @@ mod tests {
         assert_eq!((status, &reply["task"]["provider"]), (200, &json!("codex")));
         let id = reply["task"]["id"].as_str().unwrap();
         let path = format!("/v1/tasks/{id}/resume");
+        // Dispatch opened a pane, but the wrapper has yet to report a conversation.
+        let (status, why) = send(&app, &path, Some("person"), &Value::Null).await;
+        assert_eq!(status, 409);
+        assert!(why.as_str().unwrap().contains("Closed"), "{why}");
+
+        let wrapper = AttachTaskRequest {
+            pid: 0,
+            host_id: None,
+            session_id: SessionId("wrapper".into()),
+            account_id: AccountId("codex:a".into()),
+            rex_block: None,
+            native_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
+        };
+        state
+            .hold_tasks()
+            .attach(
+                id,
+                &wrapper,
+                Some(state.host_id()),
+                None,
+                DaemonState::now_secs(),
+            )
+            .unwrap();
         let (status, reply) = send(&app, &path, Some("person"), &Value::Null).await;
         assert_eq!((status, &reply["task"]["id"]), (200, &json!(id)));
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
         let nobody = "/v1/tasks/nobody/resume";
         assert_eq!(
             send(&app, nobody, Some("person"), &Value::Null).await.0,

@@ -104,7 +104,6 @@ async fn report(
                 .note_limit_seen(&session_id, &account_id, provider, &reason)
                 .await
                 .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-            state.record_limit_reached(&account_id, provider).await;
         }
         state.persist_reported_limits().await.map_err(|e| {
             eprintln!("vapord: could not persist a reported limit: {e}");

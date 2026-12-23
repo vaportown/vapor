@@ -111,13 +111,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
 /// A timestamp printed by a client can outlive the connection to the service.
 /// Read only the refusal's rows, never an arbitrary date in a conversation.
-pub(super) fn reset_time(screen: &VtScreen, now: u64) -> Option<u64> {
+pub(super) fn reset_time(screen: &VtScreen, refused_at: u64) -> Option<u64> {
+    const WEEK: u64 = 7 * 24 * 60 * 60;
+    if !screen.frame_complete() || !screen.drawn_since_resize() {
+        return None;
+    }
+    let deadline = |seconds| {
+        (1..=WEEK)
+            .contains(&seconds)
+            .then(|| refused_at.saturating_add(seconds))
+    };
+    let antigravity = screen.antigravity_limit();
+    if let Some(seconds) = antigravity.and_then(|notice| notice.reset_after_secs) {
+        return deadline(seconds);
+    }
     let lines = screen.visible_lines();
     let start = lines.iter().rposition(|line| {
+        // An Antigravity refusal without a delay can still name a clock
+        // time. Stop at its warning even if only an older turn names one.
+        if antigravity.is_some() {
+            return line.starts_with("⚠ ");
+        }
         let row = line.trim_start();
         row.starts_with("⚠ Usage limit reached")
-            || row.starts_with("⚠ Individual quota reached")
-            || row.starts_with("⚠ You've reached your Google AI Pro quota limit")
             || row.starts_with('⎿') && row.contains("hit your")
             || row.starts_with('■') && row.contains("hit your usage limit")
             || row.contains("Wait here, then continue automatically at")
@@ -141,8 +157,7 @@ pub(super) fn reset_time(screen: &VtScreen, now: u64) -> Option<u64> {
                 span = rest;
             }
         }
-        return (span.is_empty() && (1..=604800).contains(&seconds))
-            .then(|| now.saturating_add(seconds));
+        return deadline(seconds).filter(|_| span.is_empty());
     }
     let end = time.find("am").into_iter().chain(time.find("pm")).min()? + 2;
     let utc = time[end..].trim_start().starts_with("(utc)")
@@ -154,13 +169,13 @@ pub(super) fn reset_time(screen: &VtScreen, now: u64) -> Option<u64> {
             vapor_os::terminal::utc_offset(at).map(i64::from)
         }
     };
-    let local = now.checked_add_signed(offset(now)?)?;
+    let local = refused_at.checked_add_signed(offset(refused_at)?)?;
     let label = format!("{} (UTC)", &time[..end]);
-    let reset = vapor_providers::claude_usage::parse_utc_reset_label(&label, local, 604800)?;
-    let estimate = reset.checked_add_signed(-offset(now)?)?;
+    let reset = vapor_providers::claude_usage::parse_utc_reset_label(&label, local, WEEK)?;
+    let estimate = reset.checked_add_signed(-offset(refused_at)?)?;
     reset
         .checked_add_signed(-offset(estimate)?)
-        .filter(|&at| at > now)
+        .filter(|&at| at > refused_at)
 }
 
 pub(super) const UNSENT: &str = "Vapor couldn't continue the turn. Check the editor.";
@@ -426,6 +441,62 @@ impl LivePty {
                             && pty.can_continue(&ScreenView::read(pty)))
             })
             .unwrap_or(false))
+    }
+}
+
+#[test]
+fn antigravity_delays_start_when_the_wrapper_first_saw_the_refusal() {
+    let (_, editor) = vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT
+        .split_once("Error ID:")
+        .unwrap();
+    let refused_at = 12_345;
+    for (notice, delay) in [
+        (
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            Some(44_u64),
+        ),
+        (
+            "⚠ Third-party quota reached. Please switch to Gemini models\r\n\
+             or upgrade your subscription to increase your limits. Resets in 7d.",
+            Some(604_800),
+        ),
+        (
+            "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait\r\n\
+             for your limit to reset. Resets in 1h12m3s.",
+            Some(4_323),
+        ),
+        ("⚠ You have exhausted your quota on this model.", None),
+    ] {
+        let mut screen = VtScreen::new(24, 100, 0);
+        // A previous notice cannot supply a missing reset.
+        screen.feed("  ⚠ Usage limit reached · limit resets 10pm (UTC)\r\n\r\n".as_bytes());
+        screen.feed(format!("\x1b[?2026h{notice}\r\nError ID:{editor}").as_bytes());
+        assert_eq!(reset_time(&screen, refused_at), None);
+        screen.feed(b"\x1b[?2026l");
+        assert_eq!(
+            reset_time(&screen, refused_at),
+            delay.map(|s| refused_at + s),
+            "{notice}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_accepts_only_delays_from_one_second_through_one_week() {
+    for (span, expected) in [
+        ("0s", None),
+        ("1s", Some(101)),
+        ("7d", Some(604_900)),
+        ("7d1s", None),
+        ("3s1h", None),
+    ] {
+        let mut screen = VtScreen::new(16, 54, 0);
+        screen.feed(
+            vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT
+                .replace("21h4m32s", span)
+                .as_bytes(),
+        );
+        assert_eq!(reset_time(&screen, 100), expected, "{span}");
     }
 }
 

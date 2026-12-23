@@ -2345,7 +2345,7 @@ impl DaemonState {
         Ok(updated)
     }
 
-    /// A wrapper can report a refusal only for its live lease.
+    /// Record a wrapper's refusal. Only a login-wide limit starts a cooldown.
     pub(crate) async fn note_limit_seen(
         &self,
         session_id: &vapor_proto::SessionId,
@@ -2353,9 +2353,69 @@ impl DaemonState {
         provider: ProviderKind,
         reason: &str,
     ) -> io::Result<()> {
-        self.note_refusal(account_id, Some((session_id, provider, reason)), None)
-            .await;
+        if provider == ProviderKind::Antigravity
+            && reason == "Antigravity third-party usage limit reached"
+        {
+            self.record_third_party_limit(session_id, account_id).await;
+        } else {
+            self.note_refusal(account_id, Some((session_id, provider, reason)), None)
+                .await;
+            self.record_limit_reached(account_id, provider).await;
+        }
         Ok(())
+    }
+
+    fn holds_login(
+        ledger: &PoolLedger,
+        session: &vapor_proto::SessionId,
+        account: &AccountId,
+        provider: ProviderKind,
+        now: u64,
+    ) -> bool {
+        ledger.leases().any(|lease| {
+            &lease.session_id == session
+                && &lease.account_id == account
+                && lease.provider == provider
+                && lease.expires_at_secs > now
+        })
+    }
+
+    /// The top-level windows can belong to Gemini. Use only the third-party
+    /// meter for history, leaving any existing login limit or hold untouched.
+    async fn record_third_party_limit(
+        &self,
+        session: &vapor_proto::SessionId,
+        account_id: &AccountId,
+    ) {
+        let now = Self::now_secs();
+        let usage = {
+            let ledger = self.inner.ledger.read().await;
+            if !Self::holds_login(&ledger, session, account_id, ProviderKind::Antigravity, now) {
+                return;
+            }
+            ledger
+                .get_account(account_id)
+                .and_then(|row| row.usage.as_ref())
+                .and_then(|usage| {
+                    usage
+                        .groups
+                        .iter()
+                        .find(|g| vapor_providers::antigravity::is_third_party_group(g))
+                })
+                .map(|group| vapor_proto::UsageSnapshot {
+                    five_hour: group.five_hour.clone(),
+                    weekly: group.weekly.clone(),
+                    ..Default::default()
+                })
+        };
+        let mut mark = vapor_core::quota_history::limit_reached(
+            account_id,
+            ProviderKind::Antigravity,
+            usage.as_ref(),
+            now,
+        );
+        mark.group = Some("3p".into());
+        self.record_quota_marks(&[mark]);
     }
 
     pub(crate) async fn note_manager_limit(
@@ -2383,12 +2443,7 @@ impl DaemonState {
         let (updated, model_only) = {
             let mut ledger = self.inner.ledger.write().await;
             if let Some((session, provider, _)) = report
-                && !ledger.leases().any(|lease| {
-                    &lease.session_id == session
-                        && &lease.account_id == account_id
-                        && lease.provider == provider
-                        && lease.expires_at_secs > now
-                })
+                && !Self::holds_login(&ledger, session, account_id, provider, now)
             {
                 return;
             }

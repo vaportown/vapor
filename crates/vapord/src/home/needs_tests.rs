@@ -535,6 +535,25 @@ async fn later_and_an_answer_for_a_replaced_question_leave_its_successor_alone()
     assert_eq!(read(&state)[0].id, second);
 }
 
+// The screen uses this refusal to keep the words with the question that ended.
+// [queue.changed]
+#[tokio::test]
+async fn an_answer_in_words_to_a_question_that_ended_hears_that_it_is_gone() {
+    let state = state();
+    let first = ask(&state, "Deploy?", None, 1, TEXT);
+    let mut next = content("Deploy?", None, TEXT);
+    next.body = Some("Production".into());
+    let second = open(&state, next, 2);
+    let says = |words| Err(No::new(Refusal::Gone, words));
+    let text = |words: &str| Given::Text(words.into());
+    let late = answer(&state, first, "1".into(), text("Yes")).await;
+    assert_eq!(late, says("The question was replaced."));
+    let other = answer(&state, second.clone(), "2".into(), text("From the phone")).await;
+    assert_eq!(other, Ok(HomeReply::Done));
+    let late = answer(&state, second, "2".into(), text("From the Mac")).await;
+    assert_eq!(late, says("Already answered."));
+}
+
 #[tokio::test]
 async fn a_question_with_a_deadline_stays_answerable_after_its_session_ends() {
     let state = state();
