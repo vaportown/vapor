@@ -6,7 +6,7 @@
 
 use super::*;
 use vapor_core::lease::provider_readiness;
-use vapor_core::ranking::{account_limit, lifts_at, operator_hold, unread};
+use vapor_core::ranking::{account_limit, lifts_at, operator_hold};
 use vapor_providers::onboarding::{is_retired_managed_codex, rechecking_seat};
 
 // Leave two seconds of the wrapper's five-second request for saving the pool,
@@ -15,6 +15,12 @@ const ROTATION_WAIT: Duration = Duration::from_secs(2);
 const SEAT_CHECK_GRACE: Duration = Duration::from_secs(1);
 
 pub(super) type Candidates = BTreeMap<AccountId, u64>;
+
+/// Whether a first reading would be about this login. One without a folder of its own shares the
+/// client's, and that can be anybody's.
+fn unread(row: &AccountRecord) -> bool {
+    vapor_core::ranking::unread(row) && row.config_dir.is_some()
+}
 
 impl DaemonState {
     async fn rotation_candidates(&self, req: &AcquireLeaseRequest) -> Candidates {
@@ -541,6 +547,7 @@ mod tests {
                 "manual".into(),
                 Some(DaemonState::now_secs() + 60),
             ),
+            AccountReadiness::Ready,
         ] {
             state
                 .ledger()
@@ -558,6 +565,7 @@ mod tests {
         let (state, req, peer) = fixture().await;
         let mut new = state.account(&peer).await.unwrap();
         new.readiness = AccountReadiness::Ready;
+        new.config_dir = Some("/fixture/new".into());
         let mut from_claude = req.clone();
         from_claude.provider = ProviderKind::Claude;
         from_claude.exclude_accounts = vec![AccountId("claude:other".into())];
@@ -565,7 +573,8 @@ mod tests {
         let now = DaemonState::now_secs();
         {
             let mut ledger = state.ledger().write().await;
-            ledger.confirm_account_quota_reset(&peer).unwrap();
+            ledger.upsert_account(new.clone());
+            ledger.confirm_account_quota_reset(&peer);
             let mut first = from_claude.clone();
             first.exclude_accounts.clear();
             first.allow_cross_provider = false;
@@ -578,7 +587,7 @@ mod tests {
         from_claude.exclude_accounts.push(own);
         for request in [&stays, &from_claude] {
             let asked = state.rotation_candidates(request).await;
-            assert_eq!(asked.into_keys().collect::<Vec<_>>(), [peer.clone()]);
+            assert!(asked.into_keys().eq([peer.clone()]));
         }
         new.usage = Some(vapor_proto::UsageSnapshot {
             observed_at_secs: now,
