@@ -109,7 +109,7 @@ copy.write_text(text, "utf-8")
 
 telling = re.compile(r"^(error|FAIL: |\S+:\d+:\d+: error)|^Diff in |FAILED$|^    [a-z_0-9:]+$|^test result: FAILED"
                      r"|could not compile|^assertion |left:|right:|Test failed: |minimal failing input"
-                     r"|^[A-Za-z.]*(Error|Expired):")
+                     r"|^[A-Za-z.]*(Error|Expired):|^  File .* line \d+ in ")
 long = re.compile(r"failing input|Test failed|^assertion |^AssertionError")
 over = re.compile(r"note: run with|---- |failures:|test .+ \.\.\. |test result: |     Running |   Doc-tests ")
 shown, seen, message = [], set(), 0
@@ -148,8 +148,10 @@ step() { # name, command...
       awk '/has been running for over 60 seconds/ { late[$2] } /^test .* \.\.\. / { delete late[$2] }
         END { for (name in late) print "error: " name " never ended" }' "$log" > "$log.late"
       cat "$log.late" >> "$log"
+      # Without the program that it waits for, it may still say what went wrong. If not, Python says where it was.
       pkill -P "$pid" || true
-      kill "$pid" || true
+      sleep 3
+      kill -ABRT "$pid" || true
     fi
   done
   wait "$pid" || code=$?
@@ -200,9 +202,6 @@ every_ignored_test() {
 trial() { # shard, as in 1/2
   local bins="$RUNNER_TEMP/bins"
   if [[ ! -f scripts/trial/run.py ]]; then echo "This commit has no trial yet."; return; fi
-  if [[ "$GITHUB_REF" == refs/heads/rex-first && "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" != "$GITHUB_SHA" ]]; then
-    echo "rex-first has a newer commit, which gets a trial of its own."; return
-  fi
   if [[ ! -f "$bins/vapor" || ! -f "$bins/vapord" ]]; then
     mkdir -p "$RUNNER_TEMP/out"; echo "FAIL: this commit's programs are missing. Did they compile?" | tee "$RUNNER_TEMP/out/result.txt"; return 1
   fi
@@ -247,8 +246,8 @@ case "$part" in
   programs) tests ;;
   mac-programs)
     tests
-    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
-    step restart python3 scripts/test-daemon-restart.py target/debug || failed=1 ;;
+    step restart-guard python3 -X faulthandler scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
+    step restart python3 -X faulthandler scripts/test-daemon-restart.py target/debug || failed=1 ;;
   mac-rest)
     tests
     speed || failed=1 ;;

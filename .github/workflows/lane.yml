@@ -11,9 +11,9 @@ permissions:
   actions: read
   contents: read
 
-# A lane's newer push replaces its older run. Pushes to rex-first run side by side.
+# One check at a time for each branch. A newer push cancels it, so a merge into rex-first waits until its check is over.
 concurrency:
-  group: lane-${{ github.ref == 'refs/heads/rex-first' && github.sha || github.ref }}
+  group: lane-${{ github.ref }}
   cancel-in-progress: true
 
 env:
