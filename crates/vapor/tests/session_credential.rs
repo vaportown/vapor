@@ -66,11 +66,13 @@ async fn blank_session_credential_never_falls_back_to_local_token_on_notificatio
         }
     });
 
-    for (env_name, env_value) in [
-        ("VAPOR_SESSION_CREDENTIAL", ""),
-        ("VAPOR_SESSION_CREDENTIAL", "   "),
-        ("VAPOR_SESSION_LINK_CREDENTIAL", "unavailable"),
-        ("VAPOR_SESSION_TOKEN", ""),
+    let empty = "The session credential is empty";
+    let unknown = "Vapor could not verify this session";
+    for (env_name, env_value, refusal) in [
+        ("VAPOR_SESSION_CREDENTIAL", "", empty),
+        ("VAPOR_SESSION_CREDENTIAL", "   ", empty),
+        ("VAPOR_SESSION_LINK_CREDENTIAL", "unavailable", unknown),
+        ("VAPOR_SESSION_TOKEN", "", empty),
     ] {
         for args in [&["ask", "Need confirmation"][..]] {
             let output = tokio::time::timeout(
@@ -89,10 +91,7 @@ async fn blank_session_credential_never_falls_back_to_local_token_on_notificatio
                 "{args:?} unexpectedly succeeded with {env_name}={env_value:?}"
             );
             let err = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                err.contains("empty") && err.contains("local token"),
-                "expected empty session credential refusal for {args:?}, got: {err}"
-            );
+            assert!(err.contains(refusal), "{args:?} with {env_name}: {err}");
         }
     }
 

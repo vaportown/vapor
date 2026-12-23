@@ -366,7 +366,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
 
 async fn send(request: &Request) -> Result<Reply, String> {
     let client = VaporClient::from_env()?;
-    let token = crate::shared::token(&client)?;
+    let token = crate::shared::token(&client).await?;
     let body = serde_json::to_vec(request).map_err(|e| e.to_string())?;
     let (status, reply) = client
         .v2_send(
