@@ -77,12 +77,14 @@ impl Bed {
         self.append(&format!(".codex/sessions/2026/12/22/{name}"), &row);
     }
 
-    pub(crate) fn look(&self, screen: Option<Peer>, sessions: &[&str]) {
-        let sessions = sessions.iter().map(|id| (*id).to_owned()).collect();
-        self.state
-            .home_signal()
-            .looks
-            .update(screen, sessions, None);
+    /// These sessions have a tile.
+    pub(crate) fn look(&self, screen: Option<Peer>, tiles: &[&str]) {
+        self.shows(screen, tiles, &[]);
+    }
+
+    fn shows(&self, screen: Option<Peer>, tiles: &[&str], rows: &[&str]) {
+        let looks = &self.state.home_signal().looks;
+        looks.update(screen, view(tiles, rows), None);
     }
 
     /// Every file under the home folder.
@@ -99,6 +101,15 @@ impl Bed {
             }
         }
         files
+    }
+}
+
+pub(in crate::home) fn view(tiles: &[&str], rows: &[&str]) -> View {
+    let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    View {
+        tiles: own(tiles),
+        rows: own(rows),
+        count: 0,
     }
 }
 
@@ -272,7 +283,7 @@ async fn a_pause_follows_a_turn_that_took_long() {
     bed.look(None, &["a"]);
     eyes.due().await;
     tokio::time::advance(PACE * 3).await;
-    assert_eq!(eyes.news().await.len(), 1);
+    assert_eq!(eyes.news().await.recent.len(), 1);
     let read = Instant::now();
     eyes.due().await;
     assert!(read.elapsed() >= PACE);
@@ -457,7 +468,7 @@ async fn a_read_started_before_a_switch_cannot_restore_the_old_words() {
     let bed = Bed::new().await;
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a"]);
-    assert_eq!(eyes.news().await.len(), 1);
+    assert_eq!(eyes.news().await.recent.len(), 1);
     bed.asks(TALK, "Late");
     let release = eyes.hold_read().await;
     // A handoff can change the client before registration replaces the native ID.
@@ -465,8 +476,8 @@ async fn a_read_started_before_a_switch_cannot_restore_the_old_words() {
     next.provider = ProviderKind::Codex;
     bed.put(next);
     release.send(()).unwrap();
-    assert!(eyes.news().await[0].moments.is_empty());
-    assert!(eyes.news().await.is_empty());
+    assert!(eyes.news().await.recent[0].moments.is_empty());
+    assert!(eyes.news().await.recent.is_empty());
     assert!(eyes.all().iter().all(|recent| recent.moments.is_empty()));
 }
 
@@ -477,7 +488,7 @@ async fn a_full_refresh_uses_the_latest_look_even_during_a_read() {
     bed.asks(OTHER, "Still visible");
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a", "b"]);
-    assert_eq!(eyes.news().await.len(), 2);
+    assert_eq!(eyes.news().await.recent.len(), 2);
 
     bed.asks(TALK, "Two");
     let release = eyes.hold_read().await;
@@ -490,8 +501,8 @@ async fn a_full_refresh_uses_the_latest_look_even_during_a_read() {
     bed.look(None, &["a", "b"]);
     bed.asks(TALK, "Three");
     release.send(()).unwrap();
-    assert!(eyes.news().await.is_empty());
-    let fresh = eyes.news().await;
+    assert!(eyes.news().await.recent.is_empty());
+    let fresh = eyes.news().await.recent;
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh[0].session, "a");
     assert_eq!(fresh[0].moments.last().unwrap().text, "Three");
@@ -500,7 +511,7 @@ async fn a_full_refresh_uses_the_latest_look_even_during_a_read() {
     bed.look(None, &[]);
     assert!(eyes.all().is_empty());
     bed.look(None, &["a"]);
-    assert_eq!(eyes.news().await[0].moments, fresh[0].moments);
+    assert_eq!(eyes.news().await.recent[0].moments, fresh[0].moments);
 }
 
 #[tokio::test(start_paused = true)]
@@ -508,7 +519,7 @@ async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
     let bed = Bed::new().await;
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a"]);
-    let first = eyes.news().await;
+    let first = eyes.news().await.recent;
     assert_eq!(first.len(), 1);
 
     bed.asks(TALK, "Two");
@@ -516,10 +527,10 @@ async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
     assert_eq!(eyes.all(), first);
     eyes.forget(&["a".into()]);
     release.send(()).unwrap();
-    assert!(eyes.news().await.is_empty());
+    assert!(eyes.news().await.recent.is_empty());
     assert!(eyes.all().is_empty());
     // A closed session still in view gets a fresh look.
-    assert_eq!(eyes.news().await[0].moments.len(), 2);
+    assert_eq!(eyes.news().await.recent[0].moments.len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -568,28 +579,24 @@ async fn only_the_newest_look_for_this_feed_counts() {
     let other = Eyes::new(&bed.state, Some(Peer::Process(2)));
     let send = |feed: &str, number: u64, ids: &[&str]| {
         let header = format!("{feed}.{number}").parse().unwrap();
-        looks.update(
-            screen,
-            ids.iter().map(|id| (*id).into()).collect(),
-            Some(&header),
-        );
+        looks.update(screen, view(ids, &[]), Some(&header));
     };
     send(&first.feed, 1, &["a"]);
-    assert_eq!(first.news().await.len(), 1);
+    assert_eq!(first.news().await.recent.len(), 1);
     send(&first.feed, 3, &[]);
     send(&first.feed, 2, &["a"]);
     send(&first.feed, 3, &["a"]);
     send(&other.feed, 4, &["a"]);
     bed.look(screen, &["a"]);
-    assert!(first.look.borrow().is_empty());
-    assert!(other.look.borrow().is_empty());
+    assert!(first.look.borrow().tiles.is_empty());
+    assert!(other.look.borrow().tiles.is_empty());
 
     let again = Eyes::new(&bed.state, screen);
     send(&first.feed, 5, &["a"]);
-    assert!(again.look.borrow().is_empty());
+    assert!(again.look.borrow().tiles.is_empty());
     drop(first);
     send(&again.feed, 1, &["a"]);
-    assert_eq!(&*again.look.borrow(), &["a"]);
+    assert_eq!(again.look.borrow().tiles, ["a"]);
     drop(again);
     assert_eq!(looks.0.lock().unwrap().len(), 1);
     drop(other);
@@ -604,7 +611,7 @@ async fn replacing_a_feed_discards_its_outstanding_read() {
     let release = first.hold_read().await;
     let _next = Eyes::new(&bed.state, None);
     release.send(()).unwrap();
-    assert!(first.news().await.is_empty());
+    assert!(first.news().await.recent.is_empty());
     assert!(first.all().is_empty());
 }
 
@@ -635,7 +642,7 @@ async fn words_leave_the_memory_with_the_tile() {
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a", "b"]);
     eyes.due().await;
-    assert_eq!(eyes.news().await.len(), 2);
+    assert_eq!(eyes.news().await.recent.len(), 2);
     assert_eq!(eyes.all().len(), 2);
     bed.look(None, &["b"]);
     eyes.due().await;
@@ -877,7 +884,7 @@ async fn only_the_person_can_look() {
     assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
     let looks = || {
         let looks = bed.state.home_signal().looks.0.lock().unwrap();
-        looks[0].sessions.borrow().len()
+        looks[0].view.borrow().tiles.len()
     };
     assert_eq!(looks(), 0);
     // Earlier screens send no header.
