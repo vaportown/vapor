@@ -79,6 +79,25 @@ fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error(
 }
 
 #[test]
+fn a_failure_while_codex_shortens_a_conversation_is_read_like_any_other() {
+    let signed_out = "Your access token could not be refreshed. Please log out and sign in again.";
+    for (why, kind) in [
+        (
+            "stream disconnected before completion: reset",
+            FailureKind::Transient,
+        ),
+        ("Your account has been suspended.", FailureKind::AccountHeld),
+        (signed_out, FailureKind::SignInExpired),
+    ] {
+        let mut row = failed(1_000, json!("other"));
+        let words = format!("Error running remote compact task: {why}");
+        row["payload"]["error"]["message"] = json!(words);
+        let failure = codex_turn_failure(&lines(&[row]));
+        assert_eq!(failure.map(|failure| failure.kind), Some(kind), "{why}");
+    }
+}
+
+#[test]
 fn unfamiliar_failures_only_report_the_clients_redacted_words_until_work_resumes() {
     use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
 
