@@ -10,6 +10,7 @@ use crate::names::Word;
 use crate::picker::{self, Hit, Pick};
 use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, LIST, Line, Piece, Tone, Which};
 use vapor_core::choice;
+use vapor_core::usage_outlook::short;
 use vapor_proto::dispatch::{Launched, Started};
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState, Room, Target};
 
@@ -141,17 +142,22 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
         return words;
     }
     if let Some(back) = picker::away(choice.target, home, cx) {
-        let tone = match picker::room(choice.target, home) {
-            Room::NoLogin => Tone::Low,
-            _ => wait,
+        let words = |tone| Token::new(tone, back.as_str());
+        let words = match picker::room(choice.target, home) {
+            Room::NoLogin => words(Tone::Low),
+            Room::UsedUp { until: Some(at) } if back.starts_with("back ") => {
+                words(wait).or(45, short(at, cx.now, cx.utc_offset))
+            }
+            _ => words(wait),
         };
-        return vec![Token::new(tone, back)];
+        // The last row says the same.
+        return vec![words.or(80, "")];
     }
     if family == Family::Local {
         return vec![Token::new(Tone::Dim, "no limit")];
     }
     if family.client() == Client::OpenCode {
-        return vec![Token::new(Tone::Dim, "pay per use")];
+        return vec![Token::new(Tone::Dim, "pay per use").or(45, "$")];
     }
     login(choice, home).map_or_else(Vec::new, |login| left_on(login, family, cx))
 }

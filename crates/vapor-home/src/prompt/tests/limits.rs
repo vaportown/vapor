@@ -91,8 +91,10 @@ fn a_key_takes_under_eight_milliseconds() {
     }
 }
 
+type State = (&'static str, fn(&mut Try));
+
 /// What can stand around the text while no list is open.
-const STATES: [(&str, fn(&mut Try)); 15] = [
+const STATES: [State; 15] = [
     ("as it opens", |_| ()),
     ("medium", |t| _ = t.press("shift+tab shift+tab shift+tab")),
     ("with Ultra", |t| _ = t.press("shift+tab")),
@@ -155,19 +157,13 @@ fn no_width_cuts_a_word_around_the_text() {
         for tall in [false, true] {
             for width in 27..=200 {
                 (t.cx.width, t.cx.tall) = (width, tall);
-                for row in rows(&t) {
-                    let text = row.text();
-                    let cells = picker::width(&row.left) + picker::width(&row.right);
-                    if cells > width.into() || text.contains('…') {
-                        cut.insert(format!("{state} at {width}: {text}"));
-                    }
-                    drawn.push(text);
-                }
+                cut.extend(too_long(&t).map(|row| format!("{state} at {width}: {row}")));
+                drawn.extend(rows(&t).iter().map(Line::text));
             }
         }
         let words: BTreeSet<&str> = (drawn.iter().flat_map(|row| row.split_whitespace()))
             .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
-            .filter(|word| word.starts_with(char::is_alphabetic))
+            .filter(|word| word.len() > 1 && word.starts_with(char::is_alphabetic))
             .collect();
         for word in &words {
             // In this order, a word that goes on where this one ends comes next.
@@ -177,7 +173,44 @@ fn no_width_cuts_a_word_around_the_text() {
             }
         }
     }
+    // The longest names stand on the narrowest panes.
+    let models = Try::new()
+        .home
+        .models
+        .into_iter()
+        .flat_map(|row| row.models);
+    for family in models.map(|model| model.family) {
+        let until = Some(NOW + 3 * 86_400);
+        for room in [Room::Ready, Room::UsedUp { until }, Room::NoLogin] {
+            for ultra in [false, true] {
+                let mut t = Try::new();
+                crate::sample::name_models(&mut t.home);
+                t.prompt.pick = Pick::default().with(Target::Model(family));
+                if ultra {
+                    t.prompt.pick.switch_ultra(&t.home);
+                }
+                for model in t.home.models.iter_mut().flat_map(|row| &mut row.models) {
+                    model.room = room;
+                }
+                for (width, tall) in (27..=60).flat_map(|n| [(n, false), (n, true)]) {
+                    (t.cx.width, t.cx.tall) = (width, tall);
+                    cut.extend(too_long(&t).map(|row| format!("{room:?} at {width}: {row}")));
+                }
+            }
+        }
+    }
     assert!(cut.is_empty(), "{cut:#?}");
+}
+
+/// The rows that don't fit, or that end in the middle of a word. A path may begin at one of its
+/// folders.
+fn too_long(t: &Try) -> impl Iterator<Item = String> {
+    let width = usize::from(t.cx.width);
+    rows(t).into_iter().filter_map(move |row| {
+        let text = row.text();
+        let cells = picker::width(&row.left) + picker::width(&row.right);
+        (cells > width || text.replace("…/", "").contains('…')).then_some(text)
+    })
 }
 
 #[test]
