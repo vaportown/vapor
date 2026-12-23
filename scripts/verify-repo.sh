@@ -67,12 +67,14 @@ manual = {
 # These commands run the ignored tests from each file after the timed suite.
 long_tests = Path("scripts/long-tests.sh").read_text().splitlines()
 wrapper = "--package vapor --lib --quiet -- --ignored swap::tests:: home_link::tests::"
+providers = "--package vapor-providers --lib --quiet -- --ignored"
 after_timer = {
     "crates/vapor/tests/first_session.rs": "--test first_session --quiet -- --ignored",
     "crates/vapor/src/swap.rs": wrapper,
     "crates/vapor/src/swap/tests/continuity.rs": wrapper,
     "crates/vapor/src/home_link/tests.rs": wrapper,
-    "crates/vapor-providers/src/claude_usage.rs": "--package vapor-providers --lib --quiet -- --ignored",
+    "crates/vapor-providers/src/claude_reset_tests.rs": providers,
+    "crates/vapor-providers/src/claude_usage.rs": providers,
 }
 paths = subprocess.check_output(["git", "ls-files", "-z", "--", "crates/*.rs"]).decode().split("\0")
 for path in filter(None, paths):
