@@ -4310,7 +4310,7 @@ impl DaemonState {
             if lease.provider.concurrency_mode()
                 == vapor_proto::ProviderConcurrency::ExclusiveHostSlot
             {
-                self.maybe_auto_switch_exclusive_slot(Self::now_secs())
+                self.maybe_auto_switch_exclusive_slot(Self::now_secs(), true)
                     .await;
             }
             Ok(true)

@@ -78,14 +78,14 @@ impl DaemonState {
             {
                 Ok(response) => eprintln!(
                     "vapord: automatic reset claim for {}: {:?} ({})",
-                    id.0,
+                    crate::probe::log_id(id),
                     response.status,
                     response.reason.as_deref().unwrap_or("no reason given")
                 ),
-                Err(err) => {
-                    let id = crate::probe::log_id(&id);
-                    eprintln!("vapord: automatic reset claim for {id} failed: {err}");
-                }
+                Err(err) => eprintln!(
+                    "vapord: automatic reset claim for {} failed: {err}",
+                    crate::probe::log_id(id)
+                ),
             }
         }
     }
