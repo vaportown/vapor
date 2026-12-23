@@ -252,7 +252,7 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     }
     // Require a composer bottom rule so ordinary terminal scrollback cannot pose as the
     // Antigravity status chrome.
-    let bottom_rule = rows.iter().rposition(|row| rule(row))?;
+    let bottom_rule = rows.iter().rposition(|row| lower_rule(row))?;
     // 1. Check rows below the bottom composer rule (footer / status bar).
     let footer_region = &rows[bottom_rule + 1..];
     if footer_region.iter().any(|row| contains_ctrl_k(row))
@@ -311,6 +311,15 @@ pub(crate) enum Composer {
 
 fn rule(row: &str) -> bool {
     row.chars().take(12).count() == 12 && row.chars().all(|c| c == '─')
+}
+
+/// The rule under the editor. In Antigravity's settings the person can let it say how full the
+/// context is: `──────────────────── ctx 42% ──`.
+fn lower_rule(row: &str) -> bool {
+    rule(row)
+        || row
+            .split_once(" ctx ")
+            .is_some_and(|(left, right)| rule(left) && right.ends_with('─'))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,7 +659,8 @@ fn menu_confirms_limit(lines: &[String]) -> bool {
     model_footer(footer)
         && rule(top.trim())
         && input.trim() == ">"
-        && top.trim() == bottom.trim()
+        && lower_rule(bottom.trim())
+        && reach(top.trim()) == reach(bottom.trim())
         && quota_refusal(before, Some((plan, reset))).is_some()
 }
 
@@ -718,7 +728,7 @@ pub(crate) fn ends_in_editor(lines: &[String]) -> bool {
 /// can be missing, too.
 fn ends_with_the_rule(rows: &[String]) -> bool {
     matches!(rows, [.., end, last]
-        if rule(end.trim()) && reach(end.trim_end()) == reach(last.trim_end()))
+        if lower_rule(end.trim()) && reach(end.trim_end()) == reach(last.trim_end()))
 }
 
 fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<ComposerRows<'_>> {
@@ -733,7 +743,7 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
     let [body @ .., end] = &rows[..rows.len() - usize::from(shown_footer)] else {
         return None;
     };
-    if !rule(end.trim()) {
+    if !lower_rule(end.trim()) {
         return None;
     }
     let top = body.iter().rposition(|row| rule(row.trim()))?;
@@ -1294,6 +1304,34 @@ mod tests {
             let rows = screen(&[RULE, "> /mod", RULE, other]);
             assert_eq!(composer(&rows), None, "{other}");
         }
+    }
+
+    #[test]
+    fn the_rule_under_the_editor_can_say_how_full_the_context_is() {
+        for context in ["ctx 0%", "ctx 100%", "ctx 420k/1M"] {
+            let left = "─".repeat(reach(RULE) - reach(context) - 4);
+            let under = format!("{left} {context} ──");
+            let model = last_row("", "A model · high");
+            for (draft, last, state) in [
+                (">", FOOTER, Composer::Empty),
+                (">", WORKING, Composer::WorkingEmpty),
+                ("> fix the build", FOOTER, Composer::Draft),
+                ("> fix the build", &model, Composer::Draft),
+            ] {
+                let rows = screen(&[RULE, draft, &under, last]);
+                assert_eq!(composer(&rows), Some(state), "{rows:?}");
+            }
+            // The upper rule says nothing.
+            assert_eq!(composer(&screen(&[&under, ">", RULE, FOOTER])), None);
+        }
+        // A draft that names the key is no request.
+        let cue = "Subagent needs approval · ctrl+k approve";
+        let under = format!("{} ctx 3% ──", "─".repeat(40));
+        let draft = format!("> {cue}");
+        let rows = screen(&[RULE, &draft, &under, WORKING]);
+        assert_eq!(subagent_approval_cue(&rows), None);
+        let rows = screen(&[RULE, ">", &under, cue, WORKING]);
+        assert_eq!(subagent_approval_cue(&rows), Some(cue));
     }
 
     /// The client draws the model first and the mode a frame later.

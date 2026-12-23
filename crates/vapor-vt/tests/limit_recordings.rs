@@ -470,3 +470,32 @@ fn antigravity_is_read_without_a_mode_beside_its_model() {
         );
     }
 }
+
+/// With every usage indicator on, the rule under the editor says how full the context is, and
+/// the quota follows the model.
+#[test]
+fn antigravitys_usage_indicators_do_not_hide_its_editor() {
+    let bytes = include_bytes!("fixtures/limits/agy-indicators.raw");
+    for (at, state) in [
+        (6_568, AntigravityState::EmptyInputBox),
+        (7_640, AntigravityState::Working),
+        (8_239, AntigravityState::EmptyInputBox),
+    ] {
+        assert_eq!(
+            classify_antigravity(&replay(&bytes[..at])),
+            state,
+            "byte {at}"
+        );
+    }
+    for at in [8_318, 8_381] {
+        assert_eq!(
+            prompt_echo(
+                ProviderKind::Antigravity,
+                &replay(&bytes[..at]),
+                "Do the small task."
+            ),
+            Some(PromptEcho::Complete),
+            "byte {at}"
+        );
+    }
+}
