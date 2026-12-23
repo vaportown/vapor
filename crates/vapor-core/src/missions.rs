@@ -20,7 +20,7 @@
 
 mod limit;
 
-pub use limit::{FUEL, Full, Held, Week, grouped, weekday, whole};
+pub use limit::{FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
 
 use crate::messaging::max_inbox_text_chars;
 use crate::secrets::redact_secrets;
@@ -1194,6 +1194,7 @@ impl<'a> View<'a> {
             ..
         } = self;
         let may_open = mission.status == Status::Active && self.seen.rex;
+        let new_work = manager.limit.full.is_none() && !self.uncounted();
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
@@ -1235,11 +1236,7 @@ impl<'a> View<'a> {
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
                 }),
-                Stage::Open
-                    if mission.status == Status::Active
-                        && manager.limit.full.is_none()
-                        && worker.owes =>
-                {
+                Stage::Open if mission.status == Status::Active && new_work && worker.owes => {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
                         && self.folder_free(&manager.workers, i)
                         && !tell.claimed
@@ -1707,7 +1704,8 @@ impl<'a> Work<'a> {
     fn tell(&mut self, i: usize, session: &SeenSession) {
         let now = self.view.now;
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
-        let ready = self.active() && self.view.folder_free(&self.step.manager.workers, i);
+        let ready = self.active() && !self.view.uncounted();
+        let ready = ready && self.view.folder_free(&self.step.manager.workers, i);
         let manager = &mut self.step.manager;
         let ready = ready && manager.limit.full.is_none();
         let worker = &mut manager.workers[i];
@@ -1923,7 +1921,8 @@ impl<'a> Work<'a> {
 
     /// Opens a pane for every worker that waits, as long as there are places.
     fn start_workers(&mut self) {
-        if !self.view.seen.rex || self.step.manager.limit.full.is_some() {
+        let full = self.step.manager.limit.full.is_some() || self.view.uncounted();
+        if !self.view.seen.rex || full {
             return;
         }
         loop {
