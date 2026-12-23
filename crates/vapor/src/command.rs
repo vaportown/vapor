@@ -34,6 +34,7 @@ mod usage;
 use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
 use to_daemon::{Registration, ToDaemon};
 pub(crate) use usage::asks_for_help;
+use vapor_providers::session_options::Saved;
 
 #[derive(Debug)]
 struct FileLock(fs::File);
@@ -1031,12 +1032,12 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
 #[tokio::main]
 pub async fn run_from_env() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    // A running session asks a newer release whether it reads its handover.
-    if let [check, protocol] = args.as_slice()
+    // A running session asks a newer release whether it can take the session over.
+    if let [check, asked @ ..] = args.as_slice()
         && check == crate::swap::handover::CHECK_COMMAND
     {
         use crate::swap::handover::{accepts, lists_logins};
-        return if accepts(protocol) && lists_logins() {
+        return if accepts(asked, std::io::stdin()) && lists_logins() {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
@@ -2114,7 +2115,9 @@ async fn run_provider(
     let mut config = RunnerConfig::new(provider, cwd.clone());
     let mut native_resume = false;
     let mut mission = None;
-    let mut kept = restore.as_ref().map(|item| item.options.clone());
+    let mut kept = restore
+        .as_ref()
+        .map(|item| Saved::from(item.options.clone()));
     let mut recoverable = task_id.is_none();
     let mut receipt_fd = None;
     let mut attach_task_id = task_id.map(str::to_owned);
@@ -2158,7 +2161,7 @@ async fn run_provider(
         if let Some(started) = picked_for(&task) {
             config.started = Some((home, started));
         }
-        kept = crate::rex::recovery::kept_options(&task)?;
+        kept = crate::rex::recovery::kept_options(&task);
         if reopens && !task.resumes_native_conversation() {
             return Err("This task does not name a native Claude resume.".into());
         }
@@ -2180,6 +2183,7 @@ async fn run_provider(
     // A session opened to resume a native session resumes that one: arguments that name
     // or start another would leave it unclear which, so they are refused.
     if let Some(resume) = &config.resume
+        && handover.is_none()
         && let Some(option) = names_a_session(&extra_args)
     {
         return Err(format!(
@@ -2232,8 +2236,9 @@ async fn run_provider(
         autopilot.approvals.is_some(),
         config.approvals.mode,
     );
-    let mut permissions = if let Some(options) = &kept {
-        crate::rex::recovery::apply(&mut config, options)?
+    let mut permissions = if let Some(saved) = &kept {
+        config.left_out.clone_from(&saved.left_out);
+        crate::rex::recovery::apply(&mut config, &saved.options)
     } else {
         crate::swap::settings::Permissions::default()
     };
@@ -2454,9 +2459,10 @@ async fn run_provider(
         .filter(|_| std::env::var_os(crate::swap::SESSION_ID_ENV).is_none())
         .cloned();
     let saved = crate::rex::recovery::for_registration(&config);
+    let left_out = config.left_out.clone();
     let original = config.provider;
     let outcome = tokio::task::spawn_blocking(move || {
-        use vapor_providers::session_options::WithOptions;
+        use vapor_providers::session_options::{Choices, WithOptions};
         let register_id = attach_task_id.clone();
         let register =
             move |pid,
@@ -2471,12 +2477,15 @@ async fn run_provider(
                     provider,
                     launch.as_ref(),
                 );
-                let options = Some(Box::new(options));
+                let choices = Choices {
+                    options: Some(Box::new(options)),
+                    left_out: left_out.clone(),
+                };
                 let registration = if let Some(tid) = &register_id {
                     Registration::Attach(
                         tid.clone(),
                         WithOptions {
-                            options,
+                            choices,
                             request: vapor_proto::dispatch::Attachment {
                                 launch,
                                 request: AttachTaskRequest {
@@ -2492,7 +2501,7 @@ async fn run_provider(
                     )
                 } else {
                     Registration::Adopt(WithOptions {
-                        options,
+                        choices,
                         request: AdoptSessionRequest {
                             native_session_id: native.map(str::to_owned),
                             pid,

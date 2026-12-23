@@ -434,13 +434,14 @@ impl TaskStore {
     pub(crate) fn keep_options(
         &mut self,
         mut task: TaskRecord,
-        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+        choices: vapor_providers::session_options::Choices,
     ) -> TaskRecord {
-        if let Some(options) = options {
-            task.facets.insert(
-                vapor_providers::session_options::FACET.into(),
-                serde_json::json!(options),
-            );
+        use vapor_providers::session_options::{FACET, LEFT_OUT};
+        if !choices.left_out.is_empty() {
+            task.facets.insert(LEFT_OUT.into(), choices.left_out.into());
+        }
+        if let Some(options) = choices.options {
+            task.facets.insert(FACET.into(), serde_json::json!(options));
             self.upsert(task.clone());
         }
         task

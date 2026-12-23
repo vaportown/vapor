@@ -54,23 +54,47 @@ pub(super) fn known(
         }
     }
     note(&mut opts, used);
-    // A word that no start may name is no reason to forget the others.
-    let fields: [fn(&mut Options) -> &mut Option<String>; 5] = [
-        |opts| &mut opts.model,
-        |opts| &mut opts.effort,
-        |opts| &mut opts.sandbox,
-        |opts| &mut opts.approval,
-        |opts| &mut opts.mode,
-    ];
-    for field in fields {
-        let mut one = Options::default();
-        field(&mut one).clone_from(field(&mut opts));
-        if arguments(kind, &one).is_none() {
-            *field(&mut opts) = None;
-            all = false;
-        }
-    }
+    all &= leave_out_unknown(kind, &mut opts).is_empty();
     (opts, all)
+}
+
+/// Takes out every word that no start of this client may name, and answers with the names of
+/// those options. One of them is no reason to forget the others.
+pub(super) fn leave_out_unknown(kind: ProviderKind, opts: &mut Options) -> Vec<&'static str> {
+    type Field = fn(&mut Options) -> &mut Option<String>;
+    let fields: [(&str, Field); 5] = [
+        ("model", |opts| &mut opts.model),
+        ("effort", |opts| &mut opts.effort),
+        ("sandbox", |opts| &mut opts.sandbox),
+        ("approval", |opts| &mut opts.approval),
+        ("mode", |opts| &mut opts.mode),
+    ];
+    let unknown = fields.into_iter().filter(|(_, field)| {
+        let mut one = Options::default();
+        field(&mut one).clone_from(field(opts));
+        let unknown = arguments(kind, &one).is_none();
+        if unknown {
+            *field(opts) = None;
+        }
+        unknown
+    });
+    unknown.map(|(name, _)| name).collect()
+}
+
+/// The strictest start of this client: it only reads, and the person answers its questions.
+pub(super) fn only_read(kind: ProviderKind, opts: &mut Options) {
+    if kind == Codex {
+        opts.sandbox = Some("read-only".into());
+        opts.approval = Some("on-request".into());
+    } else {
+        opts.mode = Some("plan".into());
+    }
+    opts.permissions = if opts.permissions.starts_with("no-copy:") {
+        "no-copy:off".into()
+    } else {
+        "off".into()
+    };
+    opts.native_review = false;
 }
 
 /// Takes one option with its value. An unknown one can change the workspace or the permission
