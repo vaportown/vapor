@@ -238,24 +238,23 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
 
 #[test]
 fn an_open_login_lists_its_sessions_only_where_no_other_part_does() {
-    let home = crate::sample::nine();
-    let sessions = |pane: Cx| {
-        let mut part = Usage::default();
+    let (mut part, home) = (Usage::default(), crate::sample::nine());
+    let opens = |line: &&Line| line.tap.as_ref().is_some_and(|t| t.0.starts_with("open "));
+    let count = |part: &Usage, pane: &Cx| part.lines(&home, pane).iter().filter(opens).count();
+    let (beside, low) = (None, cx(48));
+    let high = Cx {
+        beside,
+        ..tall(48, 60)
+    };
+    // A low pane may have to give it the whole column, and the screen finds out if it fits.
+    for (pane, takes) in [(high, false), (low, true)] {
+        part.leave();
         part.enter(From::Above, &home, &pane);
         press(&mut part, &home, &pane, &[Code::Enter]);
-        let opens = |line: &&Line| line.tap.as_ref().is_some_and(|t| t.0.starts_with("open "));
-        let count = part.lines(&home, &pane).iter().filter(opens).count();
-        (part.open(), count > 0)
-    };
-    let beside = None;
-    assert_eq!(
-        sessions(Cx {
-            beside,
-            ..tall(48, 60)
-        }),
-        (false, false)
-    );
-    assert_eq!(sessions(cx(48)), (true, true));
+        assert_eq!((part.open(), count(&part, &pane)), (takes, 0));
+    }
+    let alone = Cx { room: None, ..low };
+    assert!(count(&part, &alone) > 0);
 }
 
 // [usage.forecast]
@@ -866,8 +865,9 @@ fn an_open_login_says_everything_about_it() {
         part.open(),
         "a small screen has no room for it beside the others"
     );
+    let alone = Cx { room: None, ..pane };
     assert_eq!(
-        text(&part.lines(&home, &pane)[1..]),
+        text(&part.lines(&home, &alone)[1..]),
         "        Claude B  Claude Max 20x
         43% left, resets Mon 1pm
          Hold…    Read again    Claim a reset…    Sign in again…    Remove…
@@ -1534,7 +1534,7 @@ fn the_preview_shows_both_limits_with_their_curves_and_the_sessions() {
             " Signed in   2d ago, by you",
             "",
             " ● Fix the flaky upload test  Opus high       2m",
-            " ◆ Add rate limits to the public API  Opus high       3m",
+            " ! Add rate limits to the public API  Opus high       3m",
         ]
     );
     assert!(lines.iter().all(|line| line.key == "claude-b"));

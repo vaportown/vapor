@@ -989,8 +989,10 @@ impl Usage {
         if alone {
             lines.push(Line::blank());
             lines.extend(facts(login, home, false, room, cx));
-            // Among the other parts, the list of all sessions stands above and names the login.
-            let sessions = self.whole.then(|| sessions(login, home, room, cx));
+            // While the other parts are there, the list of all sessions names the login. Only a
+            // list that has the column to itself hears of no limit.
+            let hides = self.whole && cx.room.is_none();
+            let sessions = hides.then(|| sessions(login, home, room, cx));
             if let Some(sessions) = sessions.filter(|rows| !rows.is_empty()) {
                 lines.push(Line::blank());
                 lines.extend(sessions);
