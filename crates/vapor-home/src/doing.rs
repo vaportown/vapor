@@ -22,8 +22,7 @@ fn words(text: &str) -> Token {
 }
 
 /// The row in this many cells. It is quiet, so that a change in it never holds up an answer.
-pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line {
-    let live = home.live(&session.id);
+pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width: u16) -> Line {
     if let Some(change) = change(live, home) {
         return fit::line(vec![change], Vec::new(), width);
     }

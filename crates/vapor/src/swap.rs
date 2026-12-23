@@ -409,6 +409,9 @@ pub type ClaimResetCallback =
 /// Optional callback invoked when launch-time verification observes a signed-out Claude harness.
 pub type ClaudeSignedOutCallback = Arc<dyn Fn(&AccountId) + Send + Sync>;
 
+/// The title of the running session that has the conversation with this ID open.
+type OpenIn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 #[cfg(test)]
 type ClaudeAuthCheck = Arc<dyn Fn(&AccountRecord) -> Option<bool> + Send + Sync>;
 
@@ -518,8 +521,8 @@ pub struct RunnerConfig {
     pub allow_cross_provider: bool,
     /// Start on the explicitly selected provider. Later swaps follow rotation policy.
     pub pin_initial_provider: bool,
-    /// Start on this login, and never on another one in its place. Later swaps follow the
-    /// usual policy.
+    /// Start on this login. With `pin_initial_provider` the person chose it, and no other one
+    /// takes its place. Later swaps follow the usual policy.
     pub first_login: Option<AccountId>,
     /// A worker of a mission. It leaves a login that is billed per token to the person.
     pub worker: bool,
@@ -890,6 +893,10 @@ struct Launch {
 }
 
 const MISSING_FOLDER: &str = "The session folder is unavailable. Restore it and try again.";
+const HOLDS_A_MESSAGE: &str = "Codex holds a message that it hasn't sent. Take it back, then \
+                               send or delete it. Vapor goes on after that.";
+const NEW_CONVERSATION: &str =
+    "Codex refused the conversation of another login. The work goes on in a new one.";
 
 impl LivePty {
     fn spawn(
@@ -2763,6 +2770,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     followup_judge: Option<FollowupJudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_claude_signed_out: Option<ClaudeSignedOutCallback>,
+    open_in: Option<OpenIn>,
     #[cfg(test)]
     claude_auth_check: Option<ClaudeAuthCheck>,
     #[cfg(test)]
@@ -2851,6 +2859,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             followup_judge: None,
             on_claim_reset: None,
             on_claude_signed_out: None,
+            open_in: None,
             #[cfg(test)]
             claude_auth_check: None,
             #[cfg(test)]
@@ -3013,6 +3022,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
     {
         self.on_claim_reset = Some(Arc::new(f));
+        self
+    }
+
+    /// Attaches the question which running session has a conversation open.
+    pub fn with_open_conversations(
+        mut self,
+        f: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.open_in = Some(Box::new(f));
         self
     }
 
@@ -3247,6 +3265,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Some(handed) => self.adopt_handed(handed)?,
             None => {
                 let notice = self.name_what_continues()?;
+                self.opens_it_alone()?;
                 let (lease, mut active) = self.lease_and_spawn()?;
                 active.launch_notice = active.launch_notice.or(notice);
                 (lease, active)
@@ -3362,11 +3381,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
-    /// The login that the person chose for this session's start. A conversation that opens
-    /// again goes to its own login instead.
-    fn only_login(&self) -> Option<AccountId> {
+    /// The login on which this session starts. A conversation that opens again goes to its own
+    /// login instead.
+    fn first_login(&self) -> Option<AccountId> {
         let first = self.config.first_login.clone();
         first.filter(|_| self.opens().is_none())
+    }
+
+    /// The same, if the person chose it. Otherwise it stands in for the session's own client
+    /// while that has no room, and any other login that has some does so too.
+    fn only_login(&self) -> Option<AccountId> {
+        let first = self.first_login();
+        first.filter(|_| self.config.pin_initial_provider)
     }
 
     fn no_login_to_start(&self) -> String {
@@ -3463,6 +3489,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }),
             None => self.config.resume.clone(),
         }
+    }
+
+    /// Two clients never write to one conversation. A copy that the person asks for with
+    /// `--fork-session` has a file of its own, and a script means what it says.
+    fn opens_it_alone(&self) -> Result<(), String> {
+        let args = &self.config.extra_args;
+        if self.config.provider == ProviderKind::Claude
+            && self.opens().is_none()
+            && !claude::prints(args)
+            && let Some((_, id)) = claude::resumed_conversation(args)
+            && let Some(title) = self.open_in.as_ref().and_then(|open_in| open_in(&id))
+        {
+            return Err(format!(
+                "A running session has this conversation open: {title}. Go to it in Sessions on \
+                 the Vapor screen, or close it first."
+            ));
+        }
+        Ok(())
     }
 
     /// The conversation that this session starts from, also one that the person named.
@@ -3605,6 +3649,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut last_osc_status = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
         let mut parked_transcript_failure: Option<String> = None;
+        // Whether this client runs a new conversation because the last one was refused.
+        let mut began_anew = false;
         let mut consumed_transcript_failures: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut reset_tried_epoch: Option<u64> = None;
@@ -3637,7 +3683,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
         let asks = self.config.auto_approve_folder && !adopted;
-        let mut answerer = self.folder_answerer(asks, &active, active.started);
+        let mut answerer = self.folder_answerer(asks, &active, active.started, false);
         let first_start = active.started;
         // Codex draws an idle editor before it has configured the session.
         // Enter on that screen queues even a /btw command as a follow-up.
@@ -4283,11 +4329,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && router
                     .since_last_typed()
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
-                // Codex reads its limits again after a refusal, which can take 15 seconds. Then
-                // it sends the person's next message. Until then only the client has that one.
-                && !(now_for_limit.duration_since(active.last_change) < self.config.pace.person_left
-                    && active.provider == ProviderKind::Codex
-                    && vapor_vt::codex_holds_messages(&active.screen.visible_lines()))
             {
                 failures
                     .read_fresh_failure(active.last_change)
@@ -4299,7 +4340,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
-            let (transcript_limit, transcript_error) = split_failure(transcript_failure);
+            // Codex reads its limits again after a refusal, which can take 15 seconds. Then it
+            // sends the person's next message. Until then only the client has that one, and it
+            // would be gone with the client.
+            let holds = transcript_failure.is_some()
+                && active.provider == ProviderKind::Codex
+                && vapor_vt::codex_holds_messages(&active.screen.visible_lines());
+            if holds
+                && now_for_limit.duration_since(active.last_change) >= self.config.pace.person_left
+            {
+                let why = Status::needs_you(AttentionKind::Error, HOLDS_A_MESSAGE);
+                tracker.set_hold(Some(why));
+            }
+            let transcript_failure = transcript_failure.filter(|_| !holds);
+            let refused = |f: &TurnFailure| f.kind == FailureKind::ConversationRefused;
+            let anew = transcript_failure.as_ref().is_some_and(refused) && !began_anew;
+            let (transcript_limit, transcript_error) =
+                split_failure(transcript_failure.map(|mut failure| {
+                    // The new conversation is refused too. One more wouldn't help.
+                    if refused(&failure) && began_anew {
+                        failure.kind = FailureKind::Unrecognized;
+                    }
+                    failure
+                }));
             let login_blocked = transcript_limit
                 .as_ref()
                 .is_some_and(|failure| failure.kind.login_blocked());
@@ -4715,7 +4778,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
-                if !advisory_only && !limit.reported && !login_blocked {
+                // The login has room. Only this conversation is of no use there.
+                let no_limit = advisory_only || anew;
+                if !no_limit && !limit.reported && !login_blocked {
                     self.start_limit(&active, selection);
                 }
                 // Inline Codex earned-reset redemption: try claiming before rotating.
@@ -4730,7 +4795,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 if active.provider == ProviderKind::Codex
                     && !login_blocked
-                    && !advisory_only
+                    && !no_limit
                     && !limit.reported
                     && attempts.refusals == 0
                     && (earned_reset_hint || self.on_claim_reset.is_some())
@@ -4815,7 +4880,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
-                if !advisory_only && !limit.reported {
+                if !no_limit && !limit.reported {
                     let refused_at = match active.provider {
                         ProviderKind::Codex => limit
                             .codex_limit
@@ -4934,6 +4999,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         previous: pending.map(|p| p.bundle.as_ref()),
                     },
                     warning,
+                    anew,
                     failure_id: transcript_failure_id.as_deref(),
                     reader: &failures,
                     use_reserve: limit.reserve_at.take()
@@ -5033,6 +5099,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
+                    began_anew = anew;
                     attempts = Default::default();
                     self.own_wait.take();
                     active.heartbeat = Some(Arc::clone(&heartbeat.shared));
@@ -6031,7 +6098,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
                     match sent {
                         Some(Ok(true)) if bytes == b"\r" => continuation.submitted(seen),
-                        Some(Ok(true)) => {}
+                        Some(Ok(true)) => {
+                            followup.watch(CONTINUE_PROMPT, router.typing().generation);
+                        }
                         Some(Ok(false)) | None => continuation.refused(),
                         // Part of the text can be in the editor.
                         Some(Err(_)) => continuation.withheld(),
@@ -6296,6 +6365,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if !followup.judging() {
                     followup_cancel.cancel();
                 }
+                tracker.text_waits(followup.text_waits(now));
                 let allowed = match action {
                     FollowupAction::Nothing => Allowed::Yes,
                     _ => active.allows(&mut pending_output, |s| {
@@ -6617,23 +6687,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// What answers the folder question of `client`, which started at `started`, if `asks`.
-    fn folder_answerer(&self, asks: bool, client: &LivePty, started: Instant) -> FolderAnswerer {
+    /// `moves` when the session already worked there in the client before it.
+    fn folder_answerer(
+        &self,
+        asks: bool,
+        client: &LivePty,
+        started: Instant,
+        moves: bool,
+    ) -> FolderAnswerer {
         let own = session_folders(&self.config.cwd, &client.cwd);
-        let trusted = asks.then(|| self.trusted_elsewhere(client.provider, &own));
+        let trusted = asks.then(|| self.trusted_elsewhere(client.provider, &own, moves));
         FolderAnswerer::new(asks, own.folders, started, self.config.pace)
             .for_repositories(own.roots)
             .for_trusted(trusted.flatten())
     }
 
     /// Which of the repositories around the session's folder the person trusts on a login of
-    /// this client, as the client itself keeps it. Nothing comes if they said no to one of
-    /// them or to the folder, or if nobody can tell. Nothing comes either if the session moved
-    /// to a folder that they trust nowhere. The logins and their records are read on a thread
-    /// of their own. `None` when there is nothing to look up.
+    /// this client, as the client itself keeps it. When a session `moves`, their yes to another
+    /// client counts too, because it asked about the same files. Nothing comes if they said no
+    /// to this client, about one of them or about the folder, or if nobody can tell. Nothing
+    /// comes either if the session went to a folder that they trust nowhere. The logins and
+    /// their records are read on a thread of their own. `None` when there is nothing to look up.
     fn trusted_elsewhere(
         &self,
         provider: ProviderKind,
         own: &SessionFolders,
+        moves: bool,
     ) -> Option<mpsc::Receiver<Vec<String>>> {
         let looks = match provider {
             // It keeps no no, so its own folder needs no look.
@@ -6656,26 +6735,31 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Err(_) if provider == ProviderKind::Codex => return,
                 Err(_) => Vec::new(),
             };
-            // `None` is the folder that the client finds by itself.
-            let mut folders: Vec<Option<PathBuf>> = logins
-                .iter()
-                .filter(|login| login.provider == provider)
-                .map(|login| login.config_dir.as_deref().filter(|dir| !dir.is_empty()))
-                .map(|dir| dir.map(PathBuf::from))
-                .collect();
-            folders.push(None);
-            folders.sort();
-            folders.dedup();
             let home = vapor_os::paths::local_client_home();
-            if let Some(roots) = vapor_providers::folder_trust::trusted(
-                provider,
-                &folders,
-                home.as_deref(),
-                &own,
-                &roots,
-            ) && !(needs_one && roots.is_empty())
-            {
-                let _ = found.send(roots);
+            let on_logins_of = |client| {
+                // `None` is the folder that the client finds by itself.
+                let mut folders: Vec<Option<PathBuf>> = logins
+                    .iter()
+                    .filter(|login| login.provider == client)
+                    .map(|login| login.config_dir.as_deref().filter(|dir| !dir.is_empty()))
+                    .map(|dir| dir.map(PathBuf::from))
+                    .collect();
+                folders.push(None);
+                folders.sort();
+                folders.dedup();
+                let home = home.as_deref();
+                vapor_providers::folder_trust::trusted(client, &folders, home, &own, &roots)
+            };
+            let Some(mut trusted) = on_logins_of(provider) else {
+                return;
+            };
+            for other in [ProviderKind::Claude, ProviderKind::Codex] {
+                if moves && other != provider {
+                    trusted.extend(on_logins_of(other).into_iter().flatten());
+                }
+            }
+            if !(needs_one && trusted.is_empty()) {
+                let _ = found.send(trusted);
             }
         });
         Some(trusted)
@@ -6687,7 +6771,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         mut wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
         let asks = self.config.auto_approve_folder && !self.declinable.get();
-        let answerer = self.folder_answerer(asks, rep, Instant::now());
+        let answerer = self.folder_answerer(asks, rep, Instant::now(), true);
         wait_for_replacement_admission(
             rep,
             self.config.admission_timeout,
@@ -6790,7 +6874,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Work that was cut off never waits for that. When the conversation opened neither
         // on the first login nor on the next one, these get a new one with the handoff.
         let mut unopened: Vec<AccountId> = Vec::new();
-        let mut anew = false;
+        let mut anew = evidence.anew;
+        if anew {
+            unopened.push(active.account.id.clone());
+        }
         // Whether the replacement opens the same conversation, which needs no file to read. One
         // that never worked on the handoff it got has to hear of it again.
         let mut goes_on = false;
@@ -7331,9 +7418,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.note_limited(&active.account, now_secs());
                     }
 
-                    let replacement = pending_pty
+                    let mut replacement = pending_pty
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
+                    if evidence.anew {
+                        replacement.launch_notice = Some(NEW_CONVERSATION);
+                    }
                     let waiting = active
                         .keeper
                         .take()
@@ -7611,16 +7701,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .as_ref()
             .map(|resume| resume.account.clone())
             .filter(|_| self.config.provider != ProviderKind::Antigravity)
-            .or_else(|| only.clone());
+            .or_else(|| self.first_login().filter(|_| initial));
         let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
-        // A worker starts on a login billed per token by its name, and opens again on its own.
+        let tried = req.exclude_accounts.clone();
+        // A worker starts on a login billed per token by its name.
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
-            own_login.as_ref() != Some(&login.id)
-                && (now.person_only(&self.config, login) || self.runs_less_on(login, &lists))
+            if own_login.as_ref() == Some(&login.id) {
+                return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
+            }
+            now.person_only(&self.config, login) || self.runs_less_on(login, &lists)
         };
         loop {
             if !current() {
@@ -9007,8 +9100,9 @@ struct SessionFolders {
     folders: Vec<String>,
     /// The folder once more, for a client that calls it a repository.
     roots: Vec<String>,
-    /// Repositories around it. An answer needs a login of the same client that trusts the
-    /// root. Work in the folder is no reason: a client also works after a person's no.
+    /// Repositories around it. An answer needs a login that trusts the root, see
+    /// `trusted_elsewhere`. Work in the folder is no reason: a client also works after a
+    /// person's no.
     other_roots: Vec<String>,
     /// `/cd`, a worktree, or a conversation from elsewhere took the session here. An answer
     /// needs a login that trusts the folder too, unless the first one is the repository around
@@ -9272,13 +9366,13 @@ impl BeforeSwap {
         // its last exchange, before checking the original and locking input.
         let switching = active.switching_allowed(host_out)?;
 
-        // A rollout can reopen while the replacement starts. A
-        // handoff prepared without it has no watermark. Withdraw
+        // A rollout can reopen while the replacement starts, or another
+        // conversation can be the one on the screen by now. Withdraw
         // that attempt and stage from the live writer on the next
         // observation, before sending the replacement any text.
-        let writer_appeared = active.provider == ProviderKind::Codex
-            && evidence.source.path.is_none()
-            && evidence.reader.current_writer().is_some();
+        let writer_changed = active.provider == ProviderKind::Codex
+            && (evidence.reader.current_writer())
+                .is_some_and(|now| evidence.source.path != Some(now.as_path()));
         let transcript_confirmed = evidence
             .failure_id
             .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
@@ -9359,7 +9453,7 @@ impl BeforeSwap {
         let agy_changed = evidence.agy_snapshot.is_some_and(|logs| !logs.unchanged());
         let transcript_advanced = conversation_changed
             || agy_changed
-            || writer_appeared
+            || writer_changed
             || match change {
                 Some(change) => change != stage::TranscriptChange::Unchanged,
                 None => {
@@ -9414,6 +9508,8 @@ struct WalkEvidence<'a> {
     checkpoint: Option<&'a stage::SwitchCheckpoint>,
     source: stage::HandoffSource<'a>,
     warning: bool,
+    /// The running conversation is of no use on its login. A new one is, there too.
+    anew: bool,
     failure_id: Option<&'a str>,
     reader: &'a FailureReader,
     input_at_detection: u64,
@@ -12872,27 +12968,103 @@ mod tests {
         let _ = fs::remove_dir_all(&top);
     }
 
-    // [approvals.judge]
-    /// `/cd`, a worktree, and a conversation from elsewhere take a session to a folder where
-    /// nobody started it. That one needs a yes on a login of the same client, as a repository
-    /// around the first folder does.
-    #[test]
-    fn a_folder_to_which_the_session_moved_needs_a_login_that_trusts_it() {
-        use ProviderKind::{Antigravity, Claude, Codex};
-        let dir = unique_temp_dir("moved-folder");
-        let top = fs::canonicalize(&dir).unwrap();
+    /// A repository, a worktree of it, a folder below its root, and a folder of its own.
+    fn places(name: &str) -> (PathBuf, [PathBuf; 4]) {
+        let top = fs::canonicalize(unique_temp_dir(name)).unwrap();
         let text = |path: &Path| path.to_string_lossy().into_owned();
-        let [start, tree, other, repo, below] =
-            ["start", "tree", "other", "repo", "repo/crates"].map(|name| top.join(name));
-        // `tree` is a worktree of the repository in which the session started.
-        let entry = start.join(".git/worktrees/tree");
-        for folder in [&entry, &tree, &other, &repo.join(".git"), &below] {
+        let places = ["repo", "tree", "repo/crates", "other"].map(|name| top.join(name));
+        let [repo, tree, ..] = &places;
+        let entry = repo.join(".git/worktrees/tree");
+        for folder in std::iter::once(&entry).chain(&places) {
             fs::create_dir_all(folder).unwrap();
         }
         fs::write(entry.join("commondir"), "../..\n").unwrap();
         fs::write(entry.join("gitdir"), text(&tree.join(".git"))).unwrap();
         fs::write(tree.join(".git"), format!("gitdir: {}\n", text(&entry))).unwrap();
+        (top, places)
+    }
 
+    /// Whether Vapor answers when `client` asks in `works_in` about it, or about `root` around
+    /// it, at a launch or when the session `moves`. The person started the session in `first`,
+    /// and told a client before what `said` has: about which folder, and whether they trust it.
+    fn answers_for(
+        moves: bool,
+        client: ProviderKind,
+        [first, works_in]: [&Path; 2],
+        root: Option<&Path>,
+        said: &[(ProviderKind, &Path, bool)],
+    ) -> (bool, Option<crate::autopilot::LeftToPerson>) {
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let logins = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::in_memory();
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            let profile = logins.path().join(format!("{provider:?}"));
+            fs::create_dir_all(&profile).unwrap();
+            for (_, folder, trusts) in said.iter().filter(|(said_to, ..)| *said_to == provider) {
+                let (file, says) = match provider {
+                    ProviderKind::Codex => {
+                        let level = if *trusts { "trusted" } else { "untrusted" };
+                        let table = format!("[projects.\"{}\"]", text(folder));
+                        (
+                            "config.toml",
+                            format!("{table}\ntrust_level = \"{level}\"\n"),
+                        )
+                    }
+                    _ => {
+                        let project = serde_json::json!({"hasTrustDialogAccepted": trusts});
+                        let projects = serde_json::json!({"projects": {text(folder): project}});
+                        (".claude.json", projects.to_string())
+                    }
+                };
+                fs::write(profile.join(file), says).unwrap();
+            }
+            let name = format!("{provider:?}");
+            let mut login = claude_account(&name, &profile, AccountReadiness::Ready);
+            login.provider = provider;
+            store.upsert_account(login).unwrap();
+        }
+        let runner = PtySessionRunner::new(RunnerConfig::new(client, text(first)), store);
+        let (mut next, _reader, _, _) = idle_handoff_client();
+        (next.provider, next.cwd) = (client, text(works_in));
+        let question = FolderQuestion {
+            provider: match client {
+                ProviderKind::Claude => vapor_vt::ProviderKind::ClaudeCode,
+                ProviderKind::Codex => vapor_vt::ProviderKind::Codex,
+                ProviderKind::Antigravity => vapor_vt::ProviderKind::Antigravity,
+            },
+            folder: Some(text(works_in)),
+            repository: root.map(text),
+            selected: 0,
+            accept: 0,
+            choice_count: 2,
+        };
+        let (now, quiet) = (Instant::now(), Duration::from_secs(1));
+        let mut answerer = runner.folder_answerer(true, &next, now, moves);
+        let mut look = |at| {
+            answerer.observe(at, Some(&question), quiet, false, &TermModes::default());
+            (answerer.answered(), answerer.left_to_person())
+        };
+        // The logins are read on a thread of their own.
+        let mut found = look(now);
+        while found == (false, None) {
+            std::thread::yield_now();
+            found = look(now + quiet);
+        }
+        found
+    }
+
+    // [approvals.judge]
+    /// `/cd`, a worktree, and a conversation from elsewhere take a session to a folder where
+    /// nobody started it. That one needs a yes on a login, as a repository around the first
+    /// folder does.
+    #[test]
+    fn a_folder_to_which_the_session_moved_needs_a_login_that_trusts_it() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let (top, [start, tree, _, other]) = places("moved-folder");
+        let (repo, below) = (top.join("around"), top.join("around/crates"));
+        for folder in [&repo.join(".git"), &below] {
+            fs::create_dir_all(folder).unwrap();
+        }
         let mut wrong = Vec::new();
         for (provider, works_in, root, trusted, answers) in [
             (Claude, &start, None, None, true),
@@ -12907,59 +13079,68 @@ mod tests {
             // Its record of folders isn't read.
             (Antigravity, &other, None, None, false),
         ] {
-            let case = format!("{provider:?} in {works_in:?}, trusted: {trusted:?}");
-            let profile = dir.join("login");
-            let _ = fs::remove_dir_all(&profile);
-            fs::create_dir_all(&profile).unwrap();
-            if let Some(trusted) = trusted {
-                let trusted = text(trusted);
-                let (file, says) = match provider {
-                    Codex => (
-                        "config.toml",
-                        format!("[projects.\"{trusted}\"]\ntrust_level = \"trusted\"\n"),
-                    ),
-                    _ => (
-                        ".claude.json",
-                        serde_json::json!({"projects": {trusted: {"hasTrustDialogAccepted": true}}})
-                            .to_string(),
-                    ),
-                };
-                fs::write(profile.join(file), says).unwrap();
+            let said: Vec<_> = trusted
+                .map(|folder| (provider, folder.as_path(), true))
+                .into_iter()
+                .collect();
+            let root = root.map(PathBuf::as_path);
+            for moves in [false, true] {
+                let found = answers_for(moves, provider, [&start, works_in], root, &said);
+                if found.0 != answers {
+                    wrong.push((moves, provider, works_in, trusted, found));
+                }
             }
-            let mut login = claude_account("login", &profile, AccountReadiness::Ready);
-            login.provider = provider;
-            let store = LocalPoolStore::in_memory();
-            store.upsert_account(login).unwrap();
-            let runner = PtySessionRunner::new(RunnerConfig::new(provider, text(&start)), store);
-            let (mut client, _reader, _, _) = idle_handoff_client();
-            (client.provider, client.cwd) = (provider, text(works_in));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let _ = fs::remove_dir_all(&top);
+    }
 
-            let question = FolderQuestion {
-                provider: match provider {
-                    Claude => vapor_vt::ProviderKind::ClaudeCode,
-                    Codex => vapor_vt::ProviderKind::Codex,
-                    Antigravity => vapor_vt::ProviderKind::Antigravity,
-                },
-                folder: Some(text(works_in)),
-                repository: root.map(|root| text(root)),
-                selected: 0,
-                accept: 0,
-                choice_count: 2,
-            };
-            let (now, quiet) = (Instant::now(), Duration::from_secs(1));
-            let mut answerer = runner.folder_answerer(true, &client, now);
-            let mut look = |at| {
-                answerer.observe(at, Some(&question), quiet, false, &TermModes::default());
-                (answerer.answered(), answerer.left_to_person())
-            };
-            // The logins are read on a thread of their own.
-            let mut found = look(now);
-            while found == (false, None) {
-                std::thread::yield_now();
-                found = look(now + quiet);
-            }
-            if found.0 != answers {
-                wrong.push((case, found));
+    /// A session that moves can come to a client that nobody told anything about the folder.
+    /// The one before it asked about the same files, so a yes to that one counts. At a launch it
+    /// doesn't.
+    #[test]
+    fn a_yes_to_one_client_counts_when_the_session_moves_to_another() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let (top, [repo, tree, below, other]) = places("other-client");
+        let [yes, no] = [true, false];
+        let [repo, tree, below, other] = [&repo, &tree, &below, &other].map(PathBuf::as_path);
+        let mut wrong = Vec::new();
+        for (client, [first, works_in], said, answers) in [
+            // The person started it here, so nobody has to look.
+            (Codex, [repo, repo], vec![], true),
+            (Codex, [repo, tree], vec![], true),
+            // The first client asked about the repository around it.
+            (Codex, [tree, tree], vec![(Claude, repo, yes)], true),
+            (Codex, [below, below], vec![(Claude, repo, yes)], true),
+            (Claude, [tree, tree], vec![(Codex, repo, yes)], true),
+            // The session moved there in the first client.
+            (Codex, [repo, other], vec![(Claude, other, yes)], true),
+            (Antigravity, [repo, other], vec![(Claude, other, yes)], true),
+            // Nobody said yes about it.
+            (Codex, [tree, tree], vec![], false),
+            (Codex, [tree, tree], vec![(Claude, tree, yes)], false),
+            (Claude, [tree, tree], vec![(Codex, repo, no)], false),
+            // A no to the client that asks counts more than a yes to the other one.
+            (
+                Codex,
+                [repo, repo],
+                vec![(Claude, repo, yes), (Codex, repo, no)],
+                false,
+            ),
+            (
+                Codex,
+                [tree, tree],
+                vec![(Claude, repo, yes), (Codex, repo, no)],
+                false,
+            ),
+        ] {
+            let around = [tree, below].contains(&works_in).then_some(repo);
+            // At a launch, another client's yes doesn't count.
+            for (moves, answers) in [(true, answers), (false, answers && said.is_empty())] {
+                let found = answers_for(moves, client, [first, works_in], around, &said);
+                if found.0 != answers {
+                    wrong.push((moves, client, first, works_in, said.clone(), found));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -15162,6 +15343,7 @@ mod tests {
                     failure_id: None,
                     reader: &failures,
                     use_reserve: false,
+                    anew: false,
                     input_at_detection: 0,
                 },
             )
@@ -15450,6 +15632,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
@@ -15683,6 +15866,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
@@ -16100,6 +16284,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )

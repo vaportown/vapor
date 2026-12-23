@@ -520,6 +520,20 @@ mod unix_e2e {
         frame.replace(samples::FOLDER, &folder.to_string_lossy())
     }
 
+    /// Codex's question in `folder`, a worktree of the repository at `root` or a folder below
+    /// the root. Its answer is for the whole repository.
+    fn codex_repository_question(root: &Path, folder: &Path) -> String {
+        let named = format!("{}\r\n\r\n", folder.display());
+        let frame = codex_folder_question(folder);
+        assert_eq!(frame.matches(&named).count(), 1);
+        let note = "  Note: You’re in a subdirectory of a Git project. Trusting will apply to the \
+                    repository root:";
+        frame.replace(
+            &named,
+            &format!("{named}{note}\r\n  {}\r\n\r\n", root.display()),
+        )
+    }
+
     /// A mock Claude Code that asks `question` the way the real client does: the pointer
     /// starts on "No, exit" and moves only when an arrow key arrives. It records the exact
     /// keys it was sent, then runs `after`.
@@ -1596,8 +1610,8 @@ esac
         antigravity_quota_to_codex(AgyTurn::FullWriter, b"");
     }
 
-    fn real_pty_antigravity_quota_looks_again_at_a_file_it_cannot_read() {
-        antigravity_quota_to_codex(AgyTurn::Unreadable, b"");
+    fn real_pty_antigravity_quota_looks_again_at_a_file_out_of_reach() {
+        antigravity_quota_to_codex(AgyTurn::OutOfReach, b"");
     }
 
     fn real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing() {
@@ -1707,7 +1721,7 @@ esac
         LongWork,
         RecapOnly,
         Completed,
-        Unreadable,
+        OutOfReach,
         ShortAnswer,
         QuotaAfterShortAnswer,
         FullAnswerFirst,
@@ -1798,7 +1812,7 @@ esac
             || matches!(
                 turn,
                 AgyTurn::Completed
-                    | AgyTurn::Unreadable
+                    | AgyTurn::OutOfReach
                     | AgyTurn::LongWork
                     | AgyTurn::SignInExpired
                     | AgyTurn::AccountHeld
@@ -1832,10 +1846,10 @@ esac
         } else {
             r#""private answer""#
         };
-        let unreadable = matches!(turn, AgyTurn::Unreadable);
-        let transcript = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs/transcript.jsonl");
+        let unreadable = matches!(turn, AgyTurn::OutOfReach);
+        let logs = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
         let quota = if unreadable {
-            format!("\nchmod 000 '{}'", transcript.display())
+            format!("\nchmod 000 '{}'", logs.display())
         } else if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
             format!(
                 "\nprintf '{{\"step_index\":2,\"created_at\":\"%s\",\"type\":\"ERROR_MESSAGE\",\"source\":\"SYSTEM\",\"status\":\"DONE\",\"error\":\"quota exceeded\"}}\\n' \"$({STAMP})\" >&3"
@@ -2068,12 +2082,12 @@ perl -MTime::HiRes=sleep -e '
             }),
         };
         if unreadable {
-            // The file can be read again once Vapor has said what it waits for.
+            // The file is within reach again once Vapor has said what it waits for.
             let said = fs::File::open(dir.join("observed.fifo")).unwrap();
             std::thread::spawn(move || {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = io::BufRead::read_line(&mut io::BufReader::new(said), &mut String::new());
-                let _ = fs::set_permissions(transcript, fs::Permissions::from_mode(0o600));
+                let _ = fs::set_permissions(logs, fs::Permissions::from_mode(0o700));
             });
         }
         let outcome = PtySessionRunner::new(config, store)
@@ -2132,7 +2146,7 @@ perl -MTime::HiRes=sleep -e '
             AgyTurn::Interrupted
             | AgyTurn::RecapOnly
             | AgyTurn::Completed
-            | AgyTurn::Unreadable
+            | AgyTurn::OutOfReach
             | AgyTurn::ShortAnswer
             | AgyTurn::QuotaAfterShortAnswer
             | AgyTurn::LateHistory => &[],
@@ -5574,7 +5588,12 @@ perl -0777 -MIO::Select -e '
     fn real_pty_answers_the_replacements_folder_question_with_arrow_then_enter() {
         let dir = unique_temp_dir("trust-dialog");
         let cwd = dir.to_string_lossy().into_owned();
-        answers_the_replacements_question(&dir, &cwd, &claude_folder_question(&cwd));
+        answers_the_replacements_question(
+            ProviderKind::Claude,
+            &dir,
+            &cwd,
+            &claude_folder_question(&cwd),
+        );
     }
 
     /// The same when the question is the last thing that the client reports.
@@ -5585,7 +5604,7 @@ perl -0777 -MIO::Select -e '
             "\x1b]7501;state=blocked:app=claude-code:kind=permission:msg=dHJ1c3QgdGhpcyBmb2xkZXI=\x07{}",
             claude_folder_question(&cwd)
         );
-        answers_the_replacements_question(&dir, &cwd, &question);
+        answers_the_replacements_question(ProviderKind::Claude, &dir, &cwd, &question);
     }
 
     /// Below a repository's root Claude Code asks about the repository and names its root.
@@ -5595,7 +5614,12 @@ perl -0777 -MIO::Select -e '
         let (root, below, _) = repository(&dir);
         trusts(&dir.join("cfg-a"), &root);
         let question = claude_repository_question(&root, None);
-        answers_the_replacements_question(&dir, &below.to_string_lossy(), &question);
+        answers_the_replacements_question(
+            ProviderKind::Claude,
+            &dir,
+            &below.to_string_lossy(),
+            &question,
+        );
     }
 
     /// In a worktree the question names the main repository's root, and the worktree too.
@@ -5604,7 +5628,27 @@ perl -0777 -MIO::Select -e '
         let (root, _, tree) = repository(&dir);
         trusts(&dir.join("cfg-a"), &root);
         let question = claude_repository_question(&root, Some(&tree));
-        answers_the_replacements_question(&dir, &tree.to_string_lossy(), &question);
+        answers_the_replacements_question(
+            ProviderKind::Claude,
+            &dir,
+            &tree.to_string_lossy(),
+            &question,
+        );
+    }
+
+    /// The person started Claude Code in a worktree and trusts the repository there. Codex has
+    /// no answer on record, and it asks about the same root.
+    fn real_pty_a_move_to_codex_takes_the_yes_that_claude_code_has() {
+        let dir = unique_temp_dir("trust-other-client");
+        let (root, _, tree) = repository(&dir);
+        trusts(&dir.join("cfg-a"), &root);
+        let question = codex_repository_question(&root, &tree);
+        answers_the_replacements_question(
+            ProviderKind::Codex,
+            &dir,
+            &tree.to_string_lossy(),
+            &question,
+        );
     }
 
     /// Work in the folder is no reason to answer for the repository around it. It can have
@@ -5734,7 +5778,13 @@ perl -0777 -MIO::Select -e '
         assert!(pressed.is_empty(), "{pressed:?}\n{screen}");
     }
 
-    fn answers_the_replacements_question(dir: &Path, cwd: &str, question: &str) {
+    /// A Claude Code session at its limit goes on in `client`, which asks `question` first.
+    fn answers_the_replacements_question(
+        client: ProviderKind,
+        dir: &Path,
+        cwd: &str,
+        question: &str,
+    ) {
         let cfg_a = dir.join("cfg-a");
         let cfg_b = dir.join("cfg-b");
         let handoff_dir = dir.join("handoffs");
@@ -5750,23 +5800,43 @@ perl -0777 -MIO::Select -e '
             ),
         );
 
-        let script_b = dir.join("mock_claude_b_trust.sh");
-        let after = format!(
-            "cat '{}'\n\
-             IFS= read -r line\n\
-             printf \"\\033[2J\\033[HKEYS=%s,%s RECEIVED_HANDOFF: %s\\r\\n\" \"$k1\" \"$k2\" \"$line\"\n\
-             exit 0",
-            frame_file(dir, "idle", samples::CLAUDE_IDLE)
-        );
-        write_executable_script(&script_b, &folder_question_script(dir, question, &after));
+        let script_b = dir.join("mock_client_b_trust.sh");
+        let (body, keys) = if client == ProviderKind::Codex {
+            // Its pointer opens on the yes, so Enter alone answers.
+            let idle = frame_file(dir, "idle", samples::CODEX_IDLE);
+            let body = format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+                 key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n{}\n\
+                 printf \"\\033[2J\\033[HKEYS=%s RECEIVED_HANDOFF:\\r\\n\" \"$key\"\n\
+                 printf '\\033]7501;state=working:app=codex\\007'\nexit 0\n",
+                frame_file(dir, "question", question),
+                first_handoff_frame(&idle, "/dev/null", true)
+            );
+            (body, "KEYS=0d RECEIVED_HANDOFF:")
+        } else {
+            let after = format!(
+                "cat '{}'\n\
+                 IFS= read -r line\n\
+                 printf \"\\033[2J\\033[HKEYS=%s,%s RECEIVED_HANDOFF: %s\\r\\n\" \"$k1\" \"$k2\" \"$line\"\n\
+                 exit 0",
+                frame_file(dir, "idle", samples::CLAUDE_IDLE)
+            );
+            // Down arrow, then Enter (which the terminal delivers as a newline).
+            let body = folder_question_script(dir, question, &after);
+            (body, "KEYS=1b5b42,0a RECEIVED_HANDOFF:")
+        };
+        write_executable_script(&script_b, &body);
 
         let store = LocalPoolStore::in_memory();
         store
             .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
             .unwrap();
-        store
-            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
-            .unwrap();
+        let mut login = make_claude_account("claude:b", "Account B", &cfg_b);
+        if client != ProviderKind::Claude {
+            login.id = AccountId(format!("{}:b", client.as_str()));
+            login.provider = client;
+        }
+        store.upsert_account(login).unwrap();
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-trust-1".to_string());
@@ -5796,10 +5866,10 @@ perl -0777 -MIO::Select -e '
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
-        // Down arrow, then Enter (which the terminal delivers as a newline).
+        assert_eq!(outcome.active_provider, client);
         assert!(
-            captured.contains("KEYS=1b5b42,0a RECEIVED_HANDOFF:"),
-            "expected arrow then Enter, then the handoff:\n{captured}"
+            captured.contains(keys),
+            "expected {keys} and the handoff:\n{captured}"
         );
     }
 
@@ -6227,18 +6297,34 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
-        check_continuation(true, false);
+        check_continuation(true, false, false);
     }
 
     fn real_pty_does_not_submit_a_replaced_continuation() {
-        check_continuation(false, false);
+        check_continuation(false, false, false);
     }
 
     fn real_pty_new_work_in_the_log_cancels_a_continuation_enter() {
-        check_continuation(true, true);
+        check_continuation(true, true, false);
     }
 
-    fn check_continuation(matching: bool, resumed: bool) {
+    fn real_pty_a_retry_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter() {
+        check_continuation(true, false, true);
+    }
+
+    /// Whether the session said that text of Vapor waits in the editor, and took it back.
+    fn asked_for_enter(events: &[PoolEvent]) -> bool {
+        let mut statuses = events.iter().filter_map(|event| match event {
+            PoolEvent::SessionStatus { attention, .. } => Some(attention.as_ref()),
+            _ => None,
+        });
+        let waits = "Text that Vapor typed waits in the editor. Press Enter to send it.";
+        let asked = statuses.any(|why| why.is_some_and(|why| why.message == waits));
+        assert!(!asked || statuses.next() == Some(None), "{events:?}");
+        asked
+    }
+
+    fn check_continuation(matching: bool, resumed: bool, ignored: bool) {
         let dir = unique_temp_dir("auto-continue");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
@@ -6268,7 +6354,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
                  line=$(dd bs=1 count={size} 2>/dev/null)\n\
                  if {resumed}; then printf '{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"Wait here.\"}}}}\\n' >> \"{project}/$2.jsonl\"; fi\n\
                  cat '{draft}'\n\
-                 stty raw -echo min 0 time 9\n\
+                 {ignore}\n\
                  {read}\n\
                  cat '{working}'\n\
                  sleep 0.08\n\
@@ -6279,6 +6365,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
                  exit 0\n",
                 size = CONTINUE_PROMPT.len(),
                 draft = frame_file(&dir, "echo", &draft),
+                ignore = ignore_enter(ignored),
                 read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
@@ -6299,10 +6386,15 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
         // Read the conversation again several times while the mock waits at its second
         // prompt: every one of those readings finds the failure already continued.
         config.pace.idle_recheck = Duration::from_millis(50);
+        if ignored {
+            config.pace.text_waits = Duration::from_millis(200);
+        }
 
         let script_str = script.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
                 spec
@@ -6312,6 +6404,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
         let captured = host_out.as_string();
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(asked_for_enter(&events.lock().unwrap()), ignored);
         assert!(
             captured.contains(&format!("TYPED: {CONTINUE_PROMPT}")),
             "the interrupted turn should be continued:\n{captured}"
@@ -6419,6 +6512,15 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
     const READ_TEXT: &str = "text=$(dd bs=65536 count=1 2>/dev/null)";
     fn read_key(var: &str) -> String {
         format!("{var}=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')")
+    }
+
+    /// Shell for the wait before [`read_key`]. With `ignored` it leaves out the first key.
+    fn ignore_enter(ignored: bool) -> String {
+        if ignored {
+            format!("stty raw -echo min 0 time 90\n{}", read_key("ignored"))
+        } else {
+            "stty raw -echo min 0 time 9".into()
+        }
     }
 
     /// Runs a session over the mock client `script` with one message waiting in its
@@ -12113,14 +12215,20 @@ perl -0777 -e '
     }
 
     fn real_pty_follows_up_after_completed_turn_and_only_once() {
-        check_completed_followup(false);
+        check_completed_followup(false, false);
     }
 
     fn real_pty_a_split_clear_while_working_retires_the_launch_goal() {
-        check_completed_followup(true);
+        check_completed_followup(true, false);
     }
 
-    fn check_completed_followup(reset: bool) {
+    /// The client leaves the words in its editor at the first Enter. The session says that they
+    /// wait there until the next one works.
+    fn real_pty_a_followup_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter() {
+        check_completed_followup(false, true);
+    }
+
+    fn check_completed_followup(reset: bool, ignored: bool) {
         let dir = unique_temp_dir("auto-followup");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
@@ -12161,7 +12269,7 @@ perl -0777 -e '
                  cat '{idle}'\n\
                  line=$(dd bs=1 count={size} 2>/dev/null)\n\
                  cat '{draft}'\n\
-                 stty raw -echo min 0 time 9\n\
+                 {ignore}\n\
                  {read}\n\
                  cat '{working}'\n\
                  sleep 0.05\n\
@@ -12172,6 +12280,7 @@ perl -0777 -e '
                  exit 0\n",
                 size = expected_line.len(),
                 draft = frame_file(&dir, "echo", &draft),
+                ignore = ignore_enter(ignored),
                 read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
@@ -12190,6 +12299,9 @@ perl -0777 -e '
         config.pace = fast_pace();
         config.pace.idle_settle = Duration::from_millis(40);
         config.pace.idle_recheck = Duration::from_millis(30);
+        if ignored {
+            config.pace.text_waits = Duration::from_millis(200);
+        }
 
         let judge_calls = Arc::new(AtomicU64::new(0));
         let calls_ref = Arc::clone(&judge_calls);
@@ -12200,7 +12312,9 @@ perl -0777 -e '
         let (input, typed) = mpsc::channel();
         let script_str = script.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
                 spec
@@ -12240,6 +12354,7 @@ perl -0777 -e '
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(saw_launch.load(Ordering::SeqCst), !reset);
+        assert_eq!(asked_for_enter(&events.lock().unwrap()), ignored);
         assert!(
             saw_remaining.load(Ordering::SeqCst),
             "judge prompt should carry the completed assistant response"
@@ -13264,16 +13379,25 @@ sleep 15
             .map(str::to_owned)
             .to_vec();
         config.pace = fast_pace();
+        // Codex can hold the message for longer than Vapor leaves a session to its person.
+        config.pace.person_left = Duration::from_millis(400);
         config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
         let screen = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = client.to_string_lossy().into_owned();
                 spec
             })
+            .with_report_callback(move |event, _| sink(event))
             .run_with_writer(screen.clone(), None)
             .unwrap();
         let screen = screen.as_string();
+        let told = events.lock().unwrap().iter().any(|event| {
+            matches!(event, PoolEvent::SessionStatus { attention: Some(why), .. }
+                if why.message.starts_with("Codex holds a message"))
+        });
+        assert!(told, "nobody hears why the session waits: {screen}");
         let starts = fs::read_to_string(dir.join("starts")).unwrap();
         let starts: Vec<_> = starts.lines().collect();
         assert_eq!(starts.len(), 3, "{starts:?}\n{screen}");
@@ -13398,6 +13522,156 @@ sleep 15
                     || format!("{} {received} {notes}", starts[1]).contains("Write the import."),
                 "the next login knows nothing of the work: {seen}"
             );
+        }
+    }
+
+    // [limit.switch]
+    /// The service can refuse what another login's answers left encrypted in a conversation. The
+    /// next login has opened it by then, and every request there fails, also a message that Codex
+    /// kept and sends by itself. The work goes on in a new conversation there, and nobody takes
+    /// that login for a full one. Where the new conversation is refused too, the person hears it.
+    fn real_pty_codex_work_goes_on_in_a_new_conversation_where_the_service_refuses_the_same() {
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        let answer = serde_json::json!({"error":{"message":"The encrypted content could not be \
+            verified.","type":"invalid_request_error","param":null,
+            "code":"invalid_encrypted_content"}});
+        let answer = serde_json::to_string_pretty(&answer).unwrap();
+        for (kept, again) in [(false, false), (true, false), (false, true)] {
+            let dir = unique_temp_dir("codex-conversation-refused");
+            let cwd = dir.to_string_lossy().into_owned();
+            let file = format!("sessions/2026/12/22/rollout-2026-12-22T12-00-00-{ID}.jsonl");
+            let store = LocalPoolStore::in_memory();
+            for (id, age_secs) in [("codex:a", 0), ("codex:b", 3_600)] {
+                let profile = dir.join(id.replace(':', "-"));
+                fs::create_dir_all(profile.join("sessions/2026/12/22")).unwrap();
+                let mut account = make_claude_account(id, id, &profile);
+                account.provider = ProviderKind::Codex;
+                account.usage = Some(claude_reading(age_secs, 50, 50));
+                store.upsert_account(account).unwrap();
+            }
+            let error = |message: &str, info: &str| {
+                serde_json::json!({"message":message,"codex_error_info":info}).to_string()
+            };
+            let full = error("You hit your usage limit.", "usage_limit_exceeded");
+            fs::write(dir.join("full"), full).unwrap();
+            fs::write(dir.join("unread"), error(&answer, "other")).unwrap();
+            let shown = format!("\x1b[2J\x1b[H■ {}\r\n\r\n› ", answer.replace('\n', "\r\n"));
+            let shown = samples::CODEX_IDLE.replacen("\x1b[2J\x1b[H• Done.\r\n\r\n› ", &shown, 1);
+            let client = dir.join("client");
+            write_executable_script(
+                &client,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+stty -echo
+echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
+start=$(grep -c . '{cwd}/starts')
+file=$CODEX_HOME/{file}
+[ $start = 3 ] && file=$CODEX_HOME/sessions/2026/12/22/rollout-2026-12-22T14-00-00-01a29d9f-9b00-7222-8333-444455557777.jsonl
+exec 3>>"$file"
+row() {{ printf '{{"timestamp":"%s","type":"%s","payload":{{%s}}}}\n' "$({STAMP})" "$1" "$2" >&3; }}
+begins() {{ row session_meta '"id":"'$1'","cwd":"{cwd}","source":"cli","thread_source":"user","model_provider":"openai"'; }}
+turn() {{
+    row event_msg '"type":"task_started","turn_id":"'$1'"'
+    row turn_context '"turn_id":"'$1'","cwd":"{cwd}","model":"gpt-6.3-astra","effort":"high"'
+    row event_msg '"type":"user_message","message":"'"$2"'"'
+    cat '{working}'
+    sleep 0.3
+}}
+fails() {{ row event_msg '"type":"task_complete","turn_id":"'$1'","last_agent_message":null,"error":'"$(cat "{cwd}/$2")"; }}
+case $start in
+1)
+    begins {ID}
+    turn 1 'Finish the export.'
+    row event_msg '"type":"agent_message","message":"The first half is written."'
+    fails 1 full
+    cat '{limit}';;
+2)
+    cat '{limit}'
+    IFS= read -r request || exit 3
+    turn 2 "$request"
+    fails 2 unread
+    if [ {kept} = true ]; then
+        turn 3 'Then publish it.'
+        fails 3 unread
+    fi
+    cat '{shown}';;
+3)
+    cat '{idle}'
+    IFS= read -r request || exit 3
+    printf '%s\n' "$request" >> '{cwd}/received'
+    [ {again} = true ] || exit 0
+    begins 01a29d9f-9b00-7222-8333-444455557777
+    turn 4 'The note.'
+    fails 4 unread
+    cat '{shown}'
+    sleep 3
+    exit 0;;
+*) exit 7;;
+esac
+sleep 15
+"#,
+                    idle = frame_file(&dir, "idle", samples::CODEX_IDLE),
+                    limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                    working = frame_file(&dir, "working", samples::CODEX_WORKING),
+                    shown = frame_file(&dir, "shown", &shown),
+                ),
+            );
+            let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+            config.primer = false;
+            config.pace = fast_pace();
+            config.handoff_dir = dir.join("handoffs");
+            let (events, sink) = event_log();
+            let screen = SharedBuf::default();
+            let outcome = PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .with_report_callback(move |event, _| sink(event))
+                .run_with_writer(screen.clone(), None)
+                .unwrap();
+            let screen = screen.as_string();
+            let starts = fs::read_to_string(dir.join("starts")).unwrap();
+            let starts: Vec<_> = starts.lines().collect();
+            let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
+            let notes: String = fs::read_dir(dir.join("handoffs"))
+                .into_iter()
+                .flatten()
+                .filter_map(|file| fs::read_to_string(file.ok()?.path()).ok())
+                .collect();
+            let seen = format!("{starts:?}\ntyped: {received}\nnotes: {notes}\n{screen}");
+            assert_eq!(outcome.exit_code, 0, "{seen}");
+            assert_eq!(starts.len(), 3, "{seen}");
+            assert!(starts[1].ends_with(&format!("resume {ID}")), "{seen}");
+            assert!(!starts[2].contains("resume"), "{seen}");
+            let login = |start: usize| starts[start].split(':').next().unwrap();
+            assert_ne!(login(0), login(1), "{seen}");
+            assert_eq!(login(1), login(2), "{seen}");
+            assert_eq!(received.lines().count(), 1, "{seen}");
+            let told = format!("{} {received} {notes}", starts[2]);
+            assert!(told.contains("Finish the export."), "{seen}");
+            assert_eq!(told.contains("Then publish it."), kept, "{seen}");
+            let line = "Codex refused the conversation of another login.";
+            assert_eq!(screen.matches(line).count(), 1, "{seen}");
+            let full: Vec<_> = (events.lock().unwrap().iter())
+                .filter_map(|event| match event {
+                    PoolEvent::LimitHit { account_id, .. } => Some(account_id.0.replace(':', "-")),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(full, [login(0)], "{seen}");
+            let asked = events.lock().unwrap().iter().any(|event| {
+                matches!(event, PoolEvent::SessionStatus { attention: Some(why), .. }
+                    if why.kind == AttentionKind::Error)
+            });
+            assert_eq!(asked, again, "{seen}");
+            let turns = |login: &str| {
+                let said = fs::read_to_string(dir.join(login).join(&file)).unwrap();
+                said.matches("task_started").count()
+            };
+            assert_eq!(turns(login(0)), 1, "{seen}");
+            assert_eq!(turns(login(1)), if kept { 3 } else { 2 }, "{seen}");
         }
     }
 
@@ -15866,6 +16140,7 @@ exit 8
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
         real_pty_codex_goes_on_in_the_same_conversation_on_each_login,
         real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last,
+        real_pty_codex_work_goes_on_in_a_new_conversation_where_the_service_refuses_the_same,
         real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
@@ -16014,6 +16289,7 @@ exit 8
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_a_move_below_the_root_answers_for_the_repository,
         real_pty_a_move_in_a_worktree_answers_for_the_main_repository,
+        real_pty_a_move_to_codex_takes_the_yes_that_claude_code_has,
         real_pty_a_move_leaves_a_repository_that_no_login_trusts,
         real_pty_a_move_leaves_a_folder_declined_on_another_codex_login,
         real_pty_a_move_after_a_question_to_decline_leaves_the_next_one,
@@ -16053,6 +16329,8 @@ exit 8
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_follows_up_after_completed_turn_and_only_once,
         real_pty_a_split_clear_while_working_retires_the_launch_goal,
+        real_pty_a_followup_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter,
+        real_pty_a_retry_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
         real_pty_antigravity_pro_quota_continues_once_on_codex,
@@ -16067,7 +16345,7 @@ exit 8
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
         real_pty_antigravity_quota_sees_a_full_answer_before_the_preview,
         real_pty_antigravity_quota_finds_an_answer_with_only_the_full_writer_open,
-        real_pty_antigravity_quota_looks_again_at_a_file_it_cannot_read,
+        real_pty_antigravity_quota_looks_again_at_a_file_out_of_reach,
         real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing,
         real_pty_antigravity_quota_remembers_the_full_writer_until_the_preview_arrives,
         real_pty_antigravity_quota_progress_during_a_preview_wait_keeps_the_original,

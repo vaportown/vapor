@@ -208,6 +208,8 @@ pub struct Screen {
     focus: Which,
     /// When the prompt got the highlight back without the person asking for it.
     prompt_returned: Option<Since>,
+    /// Since when words are on screen that nobody may send unread. See [`Part::misheard`].
+    unread: Option<Since>,
     /// The open list, where it began, and whether it needed the whole column.
     open: Option<Which>,
     list_at: Option<usize>,
@@ -267,6 +269,10 @@ pub struct Screen {
     closed: Option<[Option<u16>; 6]>,
     frame: Frame,
     targets: Targets,
+    /// The frame that the person saw before this one, and what a tap on it was about.
+    before: Option<(Frame, Targets)>,
+    /// When the terminal took this frame.
+    shown_at: Option<u64>,
     /// Something changed since the last frame, and whether the daemon was the cause.
     stale: bool,
     /// The page with all keys is open, and this is how far it is scrolled.
@@ -315,6 +321,7 @@ impl Screen {
             home: home.unwrap_or_else(Home::empty),
             focus,
             prompt_returned: None,
+            unread: None,
             open: None,
             list_at: None,
             alone: false,
@@ -355,6 +362,8 @@ impl Screen {
             closed: None,
             frame: Frame::empty(80),
             targets: Targets::default(),
+            before: None,
+            shown_at: None,
             stale: true,
             help: None,
             by_daemon: false,
@@ -464,7 +473,7 @@ impl Screen {
     /// A restart loses these fields. Allow a minute after the last key to
     /// finish using them, since the old feed has already stopped.
     pub(crate) fn restart_at(&self) -> u64 {
-        if self.parts.iter().any(|part| part.is_busy()) {
+        if self.is_busy() {
             return self.ms + 1_000;
         }
         let editing = match self.focus {
@@ -701,6 +710,7 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        self.shown_at.get_or_insert(ms);
         // A paste notice can cover the reply for as long as the paste takes.
         if !self.stale
             && self.paste_notice.is_none()
@@ -728,9 +738,8 @@ impl Screen {
                 .rows
                 .extend(warning.map(|r| (r.y, r.margins.from..r.margins.end())));
         }
-        if let Some(since) = &mut self.prompt_returned {
-            since.show(ms);
-        }
+        let since = [&mut self.prompt_returned, &mut self.unread];
+        since.into_iter().flatten().for_each(|since| since.show(ms));
     }
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
@@ -743,14 +752,18 @@ impl Screen {
         if !std::mem::take(&mut self.stale) {
             return &self.frame;
         }
+        for part in &mut self.parts {
+            if part.misheard() {
+                self.unread = Some(Since::Pending);
+            }
+        }
         if self.words_due.take().is_some() {
             self.words_at = self.ms;
         }
         self.measure();
-        if self.prepare_help() {
+        if let Some(last) = self.prepare_help() {
             self.foot();
-            self.targets.prepare(&self.frame, self.by_daemon);
-            self.by_daemon = false;
+            self.replaced(last);
             return &self.frame;
         }
         let open = self.open_part();
@@ -787,16 +800,34 @@ impl Screen {
             stack = self.stack(Some(list));
             self.alone = true;
         }
-        self.frame = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
+        let next = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
+        let last = std::mem::replace(&mut self.frame, next);
         self.frame.cols = self.cols;
         // The highlight may move on to another tile here, and the foot is about where it stands.
         self.wall();
         self.foot();
         self.beside();
-        self.targets.prepare(&self.frame, self.by_daemon);
-        self.by_daemon = false;
+        self.replaced(last);
         self.want();
         &self.frame
+    }
+
+    /// The frame is laid out in the place of the last one. If the person saw that one, a tap can
+    /// be about it.
+    fn replaced(&mut self, last: Frame) {
+        let targets = self.targets.prepare(&self.frame, self.by_daemon);
+        self.by_daemon = false;
+        if self.shown_at.take().is_some() {
+            self.before = Some((last, targets));
+        }
+    }
+
+    /// Lays out what has changed. The person saw the rows as they were before a new second, so it
+    /// moves them only after what they do.
+    fn catch_up(&mut self) {
+        let ticked = std::mem::take(&mut self.ticked);
+        self.prepare();
+        self.ticked = ticked;
     }
 
     /// Use shorter forms below the list before moving it up into the spare rows. Rows without
@@ -1028,17 +1059,20 @@ impl Screen {
             return;
         }
         if self.foot_rows > 1 {
-            let all = Margins {
-                from: 0,
-                cols: self.cols,
-                width: self.cols.saturating_sub(margins.left + 1),
-                ..margins
-            };
             let (which, rule) =
                 hidden.map_or((Which::Prompt, Line::blank()), |l| (Which::Queue, l));
             let form = Form::Rule;
             let rule = (which, Line { form, ..rule });
-            self.frame.foot(Region::Main, all, last - 1, rule);
+            self.frame.foot(Region::Main, margins, last - 1, rule);
+            // Its words end with the last row, and only the line goes on to the edge of the pane.
+            if let Some(row) = self.frame.rows.last_mut() {
+                row.margins = Margins {
+                    from: 0,
+                    cols: self.cols,
+                    width: self.cols.saturating_sub(margins.left + 1),
+                    ..margins
+                };
+            }
         }
         self.frame.foot(Region::Main, margins, last, (which, line));
     }
@@ -1476,7 +1510,10 @@ impl Screen {
 
     // ---- What the person does ----
 
+    /// For a host that shows each change immediately.
     pub fn input(&mut self, input: Input, ms: u64) {
+        self.catch_up();
+        self.shown(ms);
         self.input_at(input, ms, ms);
         self.shown(ms);
     }
@@ -1498,11 +1535,8 @@ impl Screen {
             self.last_key = arrived;
         }
         self.tell_in_view(arrived);
-        // Keys that arrive together each act on what the one before them did. The person saw the
-        // rows as they were before a new second, so it moves them only after that.
-        let ticked = std::mem::take(&mut self.ticked);
-        self.prepare();
-        self.ticked = ticked;
+        // Keys that arrive together each act on what the one before them did.
+        self.catch_up();
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
         self.elsewhere = matches!(input, Input::Focus(false));
         if !self.elsewhere {
@@ -1561,6 +1595,11 @@ impl Screen {
             // It changes the pace. The pointer may have left too, and no terminal says so.
             Input::Focus(here) => {
                 self.stale |= !here && self.pointer.take().is_some();
+                if !here && self.close_voice() {
+                    let words = "Voice stopped when you left this pane. Press F2 to go on.";
+                    self.say(words.into(), None);
+                    self.stale = true;
+                }
             }
         }
     }
@@ -1741,6 +1780,9 @@ impl Screen {
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
+        if self.unread.is_some_and(|since| !since.held(arrived)) {
+            return false;
+        }
         if self.focus == Which::Prompt {
             return self.prompt_returned.is_none_or(|since| since.held(arrived));
         }
@@ -1835,7 +1877,17 @@ impl Screen {
     fn tap(&mut self, col: u16, row: u16, arrived: u64) {
         self.still_until = self.ms + HOLD;
         self.touched = true;
-        let hit = targets::hit(&self.frame, col, row);
+        // The rows may have moved since the frame that the person saw. The tap is about that one.
+        let unseen = self.shown_at.is_none_or(|at| arrived < at);
+        let before = self.before.as_ref().filter(|_| unseen);
+        let (frame, targets) = before.map_or((&self.frame, &self.targets), |(f, t)| (f, t));
+        let hit = targets::hit(frame, col, row);
+        let is = |check: fn(&Targets, usize, u64) -> bool| {
+            hit.as_ref()
+                .is_some_and(|hit| check(targets, hit.row, arrived))
+        };
+        let (settled, read) = (is(Targets::settled), is(Targets::has_read));
+        let now = hit.as_ref().and_then(|hit| self.still_there(hit, before));
         if let Some(notice) = self.paste_notice.take() {
             let there = hit
                 .as_ref()
@@ -1856,6 +1908,10 @@ impl Screen {
         }
         self.pressed = Some(arrived);
         self.quitting = false;
+        // Somebody aimed at what stood here before the words came.
+        if self.unread.is_some_and(|since| !since.held(arrived)) {
+            return;
+        }
         let Some(hit) = hit else {
             return;
         };
@@ -1868,10 +1924,12 @@ impl Screen {
             });
         // Typing and the board never wait. Elsewhere a double tap is one tap, and a row that
         // has just moved under the finger is not what the person aimed at.
-        if hit.which != Which::Prompt && (again || !self.targets.settled(hit.row, arrived)) {
+        if hit.which != Which::Prompt && (again || !settled) {
             return;
         }
-        let row = &self.frame.rows[hit.row];
+        let Some(row) = now.map(|at| &self.frame.rows[at]) else {
+            return;
+        };
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
         let unread = row.is_unread();
         let count = hit.which == Which::Queue && row.key == HIDDEN_COUNT;
@@ -1884,7 +1942,6 @@ impl Screen {
         });
         // Until all words of a request have been in the preview, a tap on an answer only brings
         // them there, as one on the row does.
-        let read = self.targets.has_read(hit.row, arrived);
         let Some(tap) = read.then_some(hit.tap).or(whole) else {
             return;
         };
@@ -1919,6 +1976,29 @@ impl Screen {
         let cx = self.cx(hit.which);
         let did = self.parts[hit.which as usize].tap_at(&tap, hit.cell, &self.home, &cx);
         self.done(hit.which, did);
+    }
+
+    /// The row of this frame that the tap is about. If it hit the frame `before` this one, the
+    /// same row has to be in both.
+    fn still_there(&self, hit: &Hit, before: Option<&(Frame, Targets)>) -> Option<usize> {
+        let Some((frame, targets)) = before else {
+            return Some(hit.row);
+        };
+        let was = &frame.rows[hit.row];
+        // The last row is about the highlight.
+        let about = |frame: &Frame| {
+            let row = &frame.rows[frame.target()?];
+            Some((row.region, row.which, row.key.clone()))
+        };
+        if was.form == Form::Foot && about(frame) != about(&self.frame) {
+            return None;
+        }
+        self.frame.rows.iter().enumerate().position(|(at, row)| {
+            let mut taps = row.spots.iter().map(|spot| &spot.tap).chain([&row.tap]);
+            row.item() == was.item()
+                && taps.any(|tap| tap.as_ref() == Some(&hit.tap))
+                && (hit.which == Which::Prompt || self.targets.same(at, targets, hit.row))
+        })
     }
 
     /// The person's editor closed. Without text, nothing was saved, and `words` say why.
@@ -2010,11 +2090,25 @@ impl Screen {
         }
     }
 
+    /// Somebody speaks into one of the parts.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.parts.iter().any(|part| part.is_busy())
+    }
+
+    /// Closes an open microphone, whichever part has it. What was said stays there.
+    pub(crate) fn close_voice(&mut self) -> bool {
+        let mut open = false;
+        for part in &mut self.parts {
+            open |= part.hush();
+        }
+        open
+    }
+
     /// Setup or the folder picker learned something about this computer.
     pub fn learned(&mut self, ms: u64) {
         self.ms = ms;
         // What somebody says is their own doing, like a key, so Enter needn't wait after it.
-        self.by_daemon |= !self.parts.iter().any(|part| part.is_busy());
+        self.by_daemon |= !self.is_busy();
         self.stale = true;
         // What a thread has read or heard is for one of these two.
         for which in [Which::Prompt, Which::Queue] {
@@ -2181,6 +2275,8 @@ impl Screen {
         if which == self.focus {
             return;
         }
+        // The queue can keep its place while the highlight is away, but nobody speaks into it.
+        self.parts[self.focus as usize].hush();
         self.side.start = None;
         let order = self.order();
         let place = |which| order.iter().position(|w| *w == which);

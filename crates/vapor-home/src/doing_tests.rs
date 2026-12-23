@@ -29,7 +29,7 @@ fn shown(live: Vec<Live>, width: u16) -> String {
         id: session.id.clone(),
         live,
     }];
-    line(&session, &home, &cx(width), width).text()
+    line(&session, home.live(&session.id), &home, &cx(width), width).text()
 }
 
 // [sessions.live]
@@ -48,7 +48,7 @@ fn a_pull_request_with_conflicts_stands_out() {
             id: session.id.clone(),
             live: vec![pull],
         }];
-        let row = line(&session, &home, &cx(width), width);
+        let row = line(&session, home.live(&session.id), &home, &cx(width), width);
         let amber = row
             .left
             .iter()
@@ -121,7 +121,10 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
         }];
         for state in states {
             session.state = state;
-            assert_eq!(line(&session, &home, &cx(60), 60).text(), words);
+            assert_eq!(
+                line(&session, home.live(&session.id), &home, &cx(60), 60).text(),
+                words
+            );
             assert_eq!(above(&session, &home, 60).unwrap().text(), words);
         }
     }

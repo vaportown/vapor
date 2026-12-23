@@ -181,7 +181,7 @@ fn empty(state: &DaemonState, logins: &[AccountRecord], told: bool, now: Secs) -
         return None;
     };
     let super::ManagerRoom::Empty { until: managers } =
-        super::room_for_manager(logins, state.host_id(), &[], 0, now)
+        super::room_for_manager(logins, state.host_id(), &[], true, 0, now)
     else {
         return None;
     };
