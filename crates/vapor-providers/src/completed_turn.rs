@@ -337,7 +337,7 @@ pub use antigravity::{
 };
 pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
 pub use claude::claude_completed_turn;
-pub(crate) use claude::compact as compact_claude;
+pub(crate) use claude::{compact as compact_claude, has_turn as claude_has_turn};
 
 /// The end of a conversation. Claude's holds the whole exchange, however long it is. A long
 /// result in another client's file can push the request, open questions, and earlier work out

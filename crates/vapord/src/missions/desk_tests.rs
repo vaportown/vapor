@@ -1975,6 +1975,8 @@ fn ready(family: Family, level: Effort) -> ModelRow {
         client: family.client(),
         models: vec![vapor_proto::home::Model {
             family,
+            name: None,
+            cost: None,
             release: None,
             newest: None,
             order: vec!["one".into()],
