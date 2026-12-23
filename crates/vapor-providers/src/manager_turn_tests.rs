@@ -789,7 +789,7 @@ fn hear(provider: ProviderKind, lines: Vec<String>) -> Outcome {
 }
 
 fn run(call: Call) -> Outcome {
-    call.run(PLENTY, &|| false).unwrap()
+    call.run(PLENTY, &|| false).outcome.unwrap()
 }
 
 /// What each client prints when its turn ends with `message`.
@@ -929,10 +929,10 @@ fn a_turn_ends_its_client_when_it_runs_out_of_time_or_has_to_stop() {
         shell(ProviderKind::Codex, script, Vec::new())
     };
     assert_eq!(
-        endless().run(Duration::ZERO, &|| false),
+        endless().run(Duration::ZERO, &|| false).outcome,
         Some(Outcome::Failed("It ran out of time".into()))
     );
-    assert_eq!(endless().run(PLENTY, &|| true), None);
+    assert_eq!(endless().run(PLENTY, &|| true).outcome, None);
 }
 
 #[test]

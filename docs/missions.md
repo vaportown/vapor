@@ -55,6 +55,12 @@ If you close the chat, Vapor archives the mission a minute later. If you close t
 
 An archived mission closes its tabs. After a restart of Rex, the tab of a finished worker closes too. A tab stays open if you've used the shell in it.
 
+## See what a mission used
+
+The missions list shows how much fuel each mission used in the last seven days and in all. One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
+
+The list says “at least” when Vapor can’t price a part of the work. Codex’s automatic review has no price, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
+
 ## Report from a worker
 
 Inside the mission, leave its ID out. Record the result and use a separate question for any decision you need.
