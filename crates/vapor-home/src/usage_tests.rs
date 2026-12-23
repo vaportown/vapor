@@ -795,6 +795,25 @@ fn a_speed_says_only_what_has_been_measured() {
     check(0, Some(20), "none over 3h, 2%/h over 2 days");
 }
 
+// [usage.login]
+#[test]
+fn what_a_login_says_breaks_at_a_comma_where_that_takes_no_more_rows() {
+    let home = one(|_| {});
+    let rows = facts(&home.usage.logins[0], &home, false, 33, &cx(33));
+    let rows: Vec<_> = rows.iter().map(Line::text).collect();
+    let speed = rows.iter().position(|row| row.starts_with("Speed"));
+    let speed = speed.map(|at| [rows[at].trim(), rows[at + 1].trim()]);
+    assert_eq!(
+        speed,
+        Some(["Speed       3%/h over 3h,", "2%/h over 2 days"])
+    );
+    let says = "one two three four, five six seven, eight nine ten";
+    assert_eq!(
+        phrases(says, 26),
+        ["one two three four, five", "six seven, eight nine ten"]
+    );
+}
+
 #[test]
 fn an_old_reading_shows_its_age_in_place_of_a_speed_and_a_forecast() {
     let mut home = one(|login| {
