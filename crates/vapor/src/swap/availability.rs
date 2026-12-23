@@ -7,6 +7,7 @@
 
 use super::*;
 use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+use vapor_providers::host_identity;
 
 type Ready = BTreeMap<AccountId, (u32, u32)>;
 
@@ -128,7 +129,17 @@ impl Snapshot {
         previous: bool,
         home: Option<&Path>,
     ) -> Result<Self, String> {
-        let accounts = transport.list_accounts()?;
+        let mut accounts = transport.list_accounts()?;
+        // A pin can name this machine by its installation, by its name, or as "local", and the
+        // session knows only one of them.
+        let installation = vapor_os::paths::local_client_home()
+            .and_then(|home| host_identity::load_host_id(&home));
+        let name = host_identity::local_hostname();
+        for login in &mut accounts {
+            if host_identity::local_enrollment(login, installation.as_ref(), &name) {
+                login.pinned_host = None;
+            }
+        }
         let at = now_secs();
         let same_client = pool.and_then(saved_same_client).unwrap_or(previous);
         // Keep disk reads off the terminal thread. A picked model can rule

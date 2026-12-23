@@ -74,6 +74,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .or_else(|| self.picked().filter(|_| client == self.config.provider))
     }
 
+    /// Whether the login that the session runs on has room. It runs on this machine, by whatever
+    /// name the login's pin knows it.
+    pub(super) fn own_eligible(&self, login: &AccountRecord, now: u64) -> bool {
+        let here = login.pinned_host.as_ref().unwrap_or(&self.config.host_id);
+        ranking::is_account_eligible(login, here, &[], false, now)
+    }
+
     pub(super) fn own_login_returned(&self, accounts: &[AccountRecord], now: u64) -> bool {
         let mut wait = self.own_wait.borrow_mut();
         let Some(wait) = wait.as_mut() else {
@@ -83,8 +90,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             wait.blocked = true;
             return false;
         };
-        let eligible =
-            vapor_core::ranking::is_account_eligible(login, &self.config.host_id, &[], false, now);
+        let eligible = self.own_eligible(login, now);
         wait.blocked = matches!(
             login.readiness,
             AccountReadiness::Held { .. } | AccountReadiness::SignedOut
