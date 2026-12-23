@@ -489,7 +489,7 @@ def came_over(me, cake):
         home.check(len(lines) == len(set(lines)), f"the log of “{name}” has a line twice: {lines}")
 
 
-@journey("missions.list", "missions.next-check", "missions.stop", limit=290)
+@journey("missions.list", "missions.wait", "missions.stop", limit=290)
 def missions(home):
     """Missions come over once, and what the old version does with them later counts, but starts nothing."""
     home.approvals("off")

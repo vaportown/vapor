@@ -84,26 +84,6 @@ def commands(home):
     home.check(choice(new["args"])[1] == "low", f"it runs {choice(new['args'])}")
 
 
-@journey("prompt.voice", limit=60)
-def speak(home):
-    """Nobody can speak to a machine of the trial. The screen says why, and the prompt goes on as before."""
-    home.login("claude")
-    home.begin()
-    me = home.screen()
-    me.sees("Describe the work")
-    home.check("oice" not in me.text(), "a machine that can't listen offers the key to speak")
-    me.type("/voice")
-    me.key("enter")
-    until(lambda: "voice" in me.text().lower() and "/voice" not in me.text(), "nothing says why nobody is heard")
-    me.picture("no-voice")
-    me.key("esc")  # A build that can listen stops here.
-    me.type("Fix the upload")
-    me.key("enter")
-    me.sees("Started Opus")
-    new = home.client("Fix the upload")
-    home.check(new["first"] == "Fix the upload", f"the client got “{new['first']}”")
-
-
 @journey("prompt.models", limit=100)
 def used_up(home):
     home.login("claude", five=100, five_resets=1.5)

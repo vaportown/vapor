@@ -363,11 +363,13 @@ pub(crate) enum ManagerRoom {
 }
 
 /// Finds a login for a manager's turn from what the daemon knows, without asking a provider.
-/// A login in `avoid`, whose last turn failed, comes after every other one.
+/// A login in `avoid`, whose last turn failed, comes after every other one, and the one that
+/// failed last comes last.
 pub(crate) async fn manager_room(
     state: &DaemonState,
     clients: &[ProviderKind],
     avoid: &[AccountId],
+    may_use_reserve: bool,
     repairs: u32,
 ) -> ManagerRoom {
     let now = DaemonState::now_secs();
@@ -375,13 +377,14 @@ pub(crate) async fn manager_room(
     rows.retain(|row| {
         clients.contains(&row.provider) && crate::trail::local_enrollment(row, state.host_id())
     });
-    room_for_manager(&rows, state.host_id(), avoid, repairs, now)
+    room_for_manager(&rows, state.host_id(), avoid, may_use_reserve, repairs, now)
 }
 
 fn room_for_manager(
     rows: &[AccountRecord],
     host: &HostId,
     avoid: &[AccountId],
+    may_use_reserve: bool,
     repairs: u32,
     now: u64,
 ) -> ManagerRoom {
@@ -401,7 +404,17 @@ fn room_for_manager(
     let spare = |row: &AccountRecord| leaves_reserve(row, &[], now);
     let first = rows()
         .filter(|row| crate::trail::local_ready(row, host, now) && room(row) == Room::Ready)
-        .min_by_key(|row| (avoid.contains(&row.id), !spare(row), rank_key(row, now)));
+        .min_by_key(|row| {
+            let failed = avoid.iter().position(|id| *id == row.id);
+            let last = !spare(row);
+            let closed = last && !may_use_reserve;
+            (
+                closed,
+                failed.map_or(0, |at| at + 1),
+                last,
+                rank_key(row, now),
+            )
+        });
     match first {
         Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
         Some(row) => ManagerRoom::Reserve(row.id.clone()),
@@ -485,7 +498,7 @@ mod tests {
 
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
-        room_for_manager(rows, &HostId("here".into()), &avoid, 0, NOW)
+        room_for_manager(rows, &HostId("here".into()), &avoid, true, 0, NOW)
     }
 
     // Finding 2. [usage.forecast]
@@ -615,6 +628,15 @@ mod tests {
         // A login whose last turn failed waits until even the reserve is gone.
         assert_eq!(room(&all, &["sooner", "later"]), reserve("tenth"));
         assert_eq!(room(&all, &["sooner", "later", "tenth"]), free("sooner"));
+        // Each has failed. The one that failed last may still be broken, so it comes last.
+        assert_eq!(room(&all, &["later", "tenth", "sooner"]), free("later"));
+        assert_eq!(room(&all, &["tenth", "later", "sooner"]), reserve("tenth"));
+        // Without the reserve, the same order holds among the others.
+        let host = HostId("here".into());
+        let failed = ["tenth", "later", "sooner"].map(|id| AccountId(id.into()));
+        let next = |failed: &[_]| room_for_manager(&all, &host, failed, false, 0, NOW);
+        assert_eq!(next(&failed), free("later"));
+        assert_eq!(next(&[]), free("sooner"));
         assert_eq!(room(&all[..1], &[]), reserve("tenth"));
         // What is left in the last hour before a reset would expire.
         assert_eq!(room(&[login("soon", 200, 3_600)], &[]), free("soon"));
@@ -648,7 +670,7 @@ mod tests {
             state.upsert_account(row).await.unwrap();
         }
         let room =
-            async |repairs| manager_room(&state, &[ProviderKind::Claude], &[], repairs).await;
+            async |repairs| manager_room(&state, &[ProviderKind::Claude], &[], true, repairs).await;
         // Fable's limit doesn't affect either kind of turn on Opus.
         assert_eq!(room(2).await, room(0).await);
         let ManagerRoom::Free(refused) = room(0).await else {
@@ -691,11 +713,11 @@ mod tests {
             state.upsert_account(row).await.unwrap();
             manager_limit(&state, &id, model).await;
             assert_eq!(
-                manager_room(&state, &[provider], &[], 2).await,
+                manager_room(&state, &[provider], &[], true, 2).await,
                 ManagerRoom::Empty { until: None }
             );
             assert_eq!(
-                manager_room(&state, &[provider], &[], 0).await,
+                manager_room(&state, &[provider], &[], true, 0).await,
                 ManagerRoom::Empty { until: None }
             );
         }
@@ -762,6 +784,10 @@ mod tests {
         let later = login("codex:later", 5_000, 300_000);
         let free = ManagerRoom::Free(later.id.clone());
         assert_eq!(room(&[full.clone(), later], &[]), free);
+        // On the other client, too, the last tenth is for managers.
+        let last = login("codex:last", 900, 300_000);
+        let reserve = ManagerRoom::Reserve(last.id.clone());
+        assert_eq!(room(&[full.clone(), last], &[]), reserve);
         let until = Some(NOW + 200_000);
         assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
     }

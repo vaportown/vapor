@@ -241,8 +241,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .map(|sent| sent == Some(true))
                 .map_err(|e| format!("Could not send the Antigravity retry ({e})"))
         };
-        if !pty.handoff_allowed(host, self.config.answer_status_query)? {
-            return Ok(Outcome::Rotate);
+        match pty.handoff_allowed(host, self.config.answer_status_query)? {
+            Allowed::Yes => {}
+            Allowed::No => return Ok(Outcome::Rotate),
+            Allowed::Unknown => return Ok(Outcome::Recheck),
         }
         if !send(pty, &typed)? {
             return Ok(Outcome::Recheck);
@@ -271,7 +273,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && pty.drain_before_key(host, self.config.answer_status_query)?
             && echo(pty)
             && pty.last_output.elapsed() >= step
-            && pty.handoff_allowed(host, self.config.answer_status_query)?
+            && pty.handoff_allowed(host, self.config.answer_status_query)? == Allowed::Yes
             && send(pty, b"\r")?;
         if let Some(client) = &mut pty.agy {
             client.attempted = Some(enters + u64::from(sent));

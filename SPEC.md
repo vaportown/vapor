@@ -11,11 +11,11 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - From top to bottom, the screen shows the prompt, what needs you, sessions, missions, and usage. Each has a heading and, from 24 rows on, rows of its own. An empty one takes no space, and a new request takes its rows from the sessions first. `[screen.rows]`
 - The last row spells out what the highlighted row shortens, such as a model's release or a login's name, and says what Enter does there. `[screen.foot]`
 - Where the sessions have room to spare, their last row counts those closed in the last seven days and leads to them. It goes away when the count reaches zero. `[screen.way-back]`
-- Letters and pasted text go to the text cursor, which starts in the prompt. `[screen.letters]`
+- Letters and pasted text go to the text cursor, which starts in the prompt. On a row or in an empty prompt, `?` shows every key on one page. On a row, `/` searches the sessions. `[screen.letters]`
 - A click or a tap can do everything that a key can do on a row. Pointing at a row only shades it and changes the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
-- An unchanged screen writes nothing, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
+- An unchanged screen writes nothing but the moving signs of what works, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - Only you can act through this screen. Vapor refuses an agent that tries to answer a request, change a setting, or open a session in Rex. `[screen.person-only]`
 
@@ -39,13 +39,13 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Needs you
 
 - The highlighted item shows who asks, the request, and its answers. The others have a row each where there is room, and the heading counts them all. `[queue.first]`
-- After an answer, the next item opens. `L` puts an item behind the others, and a tap on the heading shows the whole list. `[queue.next]`
+- After an answer, the next item opens. After the last one, the heading says “All clear” for a moment. `L` puts an item behind the others, and a tap on the heading shows the whole list. `[queue.next]`
 - Only Enter or a tap sends an answer, and a new item never takes the text cursor. `[queue.person-answers]`
 - An answer reaches the prompt it was given for, and reaches it once. `[queue.answer-once]`
 - When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
 - An answer to a long command or a change to files counts only after all of it was on screen. `[queue.show-all]`
 - Every prompt that waits for you is an item. One that Vapor can't read in full and with certainty offers no answers and opens in its pane. `[queue.unsure]`
-- With “Approve routine permissions” on, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. `[approvals.judge]`
+- With “Approve routine permissions” on, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. Vapor then also answers whether to trust the folder that a session starts in. It answers for a repository around that folder, or for a folder that the session moved to, only if a login of the same client trusts it already. When the session moves to another login, your yes to either Claude Code or Codex counts. If one of your Codex logins has a folder as untrusted, the question waits for you on all of them. `[approvals.judge]`
 - Vapor never denies a permission request, and fixed rules leave money, secrets, and large deletions to you without asking the judge. `[approvals.person]`
 - With “Approve routine permissions” off, `--approvals off`, or `{"mode":"off"}` in `~/.config/vapor/approvals.json`, permission requests wait for you. `[approvals.off]`
 
@@ -60,28 +60,28 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - In the list, Tab shows all, working, done, or closed sessions, and Shift+Tab sorts them by last update or in Rex's order. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
 - Opening a session brings its pane forward, with a median response time under 20 ms within a Rex group. `[sessions.open]`
-- Reopening a closed session resumes its saved conversation. If it has none, its request and choice go back to the prompt, and Enter starts it again. After Rex restarts, one item offers to reopen the sessions that ended with it and counts those cut off during work or a request. The list marks each until you open it or it works again. `[sessions.reopen]`
+- Reopening a closed session resumes its saved conversation. If it has none, its request and choice go back to the prompt, and Enter starts it again. After Rex restarts, one item offers to reopen the sessions that ended with it and counts those cut off during work or a request. The list marks each with ↺ until you open it or it works again. `[sessions.reopen]`
 - Reopening a session keeps its model, effort, and limits on automatic help even with Rex recovery off, and the preview shows the model and effort that run. `[sessions.options]`
 
 ## Missions
 
 - The heading counts active and paused missions and leads to the archived ones. The list shows what needs you first, then what works, the soonest next check, and what is paused. Enter opens a mission's chat, and → shows its brief, sessions, and log in place. `[missions.list]`
-- A bar compares what the active missions used in the last seven days. Vapor counts each answer of a mission's chat, its manager, and its workers once, including the agents that they start, on every login and client. The details say “at least” where a price or a number is missing. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
+- A bar compares what the active missions used in the last seven days. Vapor counts each answer of a mission's chat, its manager, and its workers once, including the agents that they start, on every login and client. The details say “at least” where Vapor can't read or price a part of it. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
+- A mission has no limit until you set one, such as 500 fuel in seven days, in its chat or with `vapor mission edit "Docs" --limit 500`. One fuel is one US cent at the API's price. At the limit, workers finish their turn, and none starts or gets more work until you raise it or enough of the seven days is over. Only you can raise it. `[missions.limit]`
 - You can pause, resume, check, archive, or reopen a mission from the list, and edit its brief in the chat or with `vapor mission edit`. `[missions.chat]`
-- An active mission always has a time for its next check. `[missions.next-check]`
 - When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`
 - A manager's turn takes effect whole or not at all, and never when you changed the brief, answered, or decided something meanwhile. `[missions.turn]`
 - A manager's turn has no way to run a command, change a file, or open a web page, whatever the files it reads ask for. It reads nothing outside the mission's folders. `[missions.reads-only]`
 - One start opens one pane, even after a crash. `[missions.start-once]`
-- A mission's workers can run on any client. They inherit the mission's effort or use a higher level. Only when no eligible login has room at that strength may a new worker use less. The mission list explains why, and the chat gets one message. Only the person can turn on Ultra for the mission. Its manager uses Opus on Claude Code or Astra on Codex at the chosen effort. After two unsuccessful repairs, the next repair uses max on the same model. `[missions.any-client]`
+- A mission's workers can run on any client. They inherit the mission's effort or use a higher level. Only when no eligible login has room at that strength may a new worker use less. The mission list explains why, and the chat gets one message. Only you can turn on Ultra for a mission. Its manager uses Opus on Claude Code or Astra on Codex at the chosen effort. After two unsuccessful repairs, the next repair uses max on the same model. `[missions.any-client]`
 - While a mission is active, the last login with room keeps 10% for managers until an hour before its reset. A session uses that only after you press Enter in it. `[missions.reserve]`
-- When every login is empty, missions wait and go on at the first reset, and one item in the queue says so when that takes hours. `[missions.wait]`
+- An active mission always has a time for its next check. When every login is empty, missions wait and go on at the first reset, and one item in the queue says so when that takes hours. A worker uses a login billed per token only when no other login could run its mission. `[missions.wait]`
 - A paused or archived mission starts nothing. `[missions.stop]`
 
 ## Usage
 
 - The heading says for each client when its logins will be empty, when one is back, or how much is left. Where the pane has room, words beside the curve of all logins say when every login will be empty and what resets next. If the logins last, they say what percentage of the full weekly allowance will expire unused. `[usage.line]`
-- The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
+- The forecast counts only resets that are scheduled or that Vapor claims by itself, and only logins that work can reach without you, each of them once. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, how long that lasts, when it resets, and its speed over three hours, or why it can't be used. Empty logins of a client that stand next to each other share a row until you open it. A pane without room for every login shows the most important ones, one for each client first, and a row that opens the rest. `[usage.login]`
 - Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. One that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
@@ -89,6 +89,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Behind the screen
 
+- When a login's week runs out, Vapor claims its free reset, unless the week soon resets by itself. It claims one from Claude also before the offer ends, if at least a third of the week comes back. A full five-hour limit alone uses none, and Vapor never buys one. When it can't or may not claim one, an item in the queue says so. `[limit.claim]`
 - At a usage limit, a session goes on in the same pane with another login of its client that has room, unless you turned off switching logins. Claude Code and Codex open the same conversation there. In Antigravity, or if that conversation doesn't open, the work goes on in a new one with a handoff. Logins with the same model release and effort come first, and the pane says so when only less is left. `[limit.switch]`
 - When no login of its client has room, the session goes on in another client, unless you turned off switching logins or clients. A new conversation starts there with a handoff. It runs the strongest model that the login has, at a matching effort or the next lower one. `[limit.other-client]`
 - When no eligible login has room, the session waits until one does. With switching off, it waits for its own login. `[limit.wait]`

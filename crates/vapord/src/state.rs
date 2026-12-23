@@ -44,6 +44,7 @@ use vapor_proto::{
 
 use crate::rex_client::{CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
+use vapor_providers::session_options::Choices;
 use vapor_store::VaporStore;
 use vapor_store::landings::{LandingReaders, LandingRow};
 
@@ -1571,7 +1572,7 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
-        self.attach_launch(id, req, None, None).await
+        self.attach_launch(id, req, None, Choices::default()).await
     }
 
     pub(crate) async fn attach_launch(
@@ -1579,7 +1580,7 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
         launch: Option<vapor_proto::dispatch::Launched>,
-        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+        choices: Choices,
     ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
         let route = self
@@ -1628,7 +1629,7 @@ impl DaemonState {
                     now,
                     launch.as_ref(),
                 )
-                .map(|task| store.keep_options(task, options));
+                .map(|task| store.keep_options(task, choices));
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -1656,13 +1657,13 @@ impl DaemonState {
 
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
-        self.adopt_with_options(req, None).await
+        self.adopt_with_options(req, Choices::default()).await
     }
 
     pub(crate) async fn adopt_with_options(
         &self,
         req: AdoptSessionRequest,
-        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+        choices: Choices,
     ) -> io::Result<TaskRecord> {
         self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
             .await?;
@@ -1692,7 +1693,7 @@ impl DaemonState {
                 now,
                 title,
             );
-            let task = store.keep_options(task, options);
+            let task = store.keep_options(task, choices);
             let invalidated = self
                 .inner
                 .runtime
@@ -4241,9 +4242,23 @@ impl DaemonState {
             self.probe_before_cross_provider(&req).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
+        let closed = crate::missions::closed_to(self, &req.session_id, &self.accounts().await);
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
+            if !closed.is_empty() {
+                // It can stay in the client where it is.
+                let own = |lease: &&Lease| {
+                    lease.session_id == req.session_id && lease.expires_at_secs > now
+                };
+                let here = ledger
+                    .leases()
+                    .find(own)
+                    .map_or(req.provider, |l| l.provider);
+                let others = ledger.accounts().filter(|a| a.provider != here);
+                let others = others.filter(|a| closed.contains(&a.id));
+                req.exclude_accounts.extend(others.map(|a| a.id.clone()));
+            }
             // A live lease identifies a move even for wrappers predating the
             // setting. Initial placement can also have exclusions.
             if !switching
@@ -4285,7 +4300,7 @@ impl DaemonState {
                     slot: &slot,
                     reserve: reserve.as_deref(),
                 };
-                ledger.acquire_with_selection(&req, now, &self.inner.policy, selection)
+                self.lease_in_order(&mut ledger, &req, now, selection)
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);

@@ -8,7 +8,7 @@
 
 use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
-use crate::dictation::{Dictation, End, Taps};
+use crate::dictation::{self, Dictation, End, Later, Taps};
 use crate::ends::{self, Enter};
 use crate::files::{Files, Found};
 use crate::fit::Token;
@@ -30,6 +30,7 @@ use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target, Type
 
 const HINT: &str = "Describe the work";
 const TOO_LONG: &str = "A prompt holds 1 MB. Save this as a file and name the file.";
+const STEPPED_BACK: &str = "A prompt holds 1 MB, so it didn't start. Ctrl+Z brings it back.";
 const CUT_OFF: &str = "Vapor closed before an answer came. Enter won't start this twice.";
 
 #[derive(Debug, Clone)]
@@ -67,6 +68,8 @@ pub struct Prompt {
     wish: Option<HomeRequest>,
     /// The effort in the heading has just changed in a way that is worth a short light.
     flash: bool,
+    /// Words came that nobody may send unread. The screen asks for it once.
+    unread: bool,
     /// When the last key came.
     now: Secs,
     /// The last shell in which they typed `vapor`, so that each time counts once.
@@ -257,6 +260,7 @@ impl Default for Prompt {
             voice: Dictation::default(),
             wish: None,
             flash: false,
+            unread: false,
             now: 0,
             came_from: None,
         }
@@ -329,7 +333,8 @@ impl Prompt {
     /// folder. What they have already written stays where it was meant to go.
     fn come_from(&mut self, shell: &TypedIn) {
         let last = self.came_from.as_ref();
-        if last.is_some_and(|last| last.at >= shell.at) {
+        // What goes out after the last words takes the folder that stood there at Enter.
+        if last.is_some_and(|last| last.at >= shell.at) || self.voice.sends() {
             return;
         }
         self.came_from = Some(shell.clone());
@@ -347,7 +352,7 @@ impl Prompt {
         self.said = Some(Said { tone, words, until });
     }
 
-    fn hush(&mut self, cx: &Cx) {
+    fn unsay(&mut self, cx: &Cx) {
         self.said.take_if(|said| cx.now >= said.until);
     }
 
@@ -695,8 +700,11 @@ impl Prompt {
     }
 
     fn insert_paste(&mut self, text: &str, home: &Home, cx: &Cx, whole: bool) -> Did {
-        self.hush(cx);
+        self.unsay(cx);
         self.hear(home, cx);
+        if self.voice.paste(text) {
+            return Did::Done;
+        }
         self.let_voice(Dictation::stop);
         self.started = None;
         if let Under::Folders(folders, _) = &mut self.under {
@@ -744,22 +752,52 @@ impl Prompt {
         (result, changed)
     }
 
-    /// Takes in what was said since the last look. After an Enter, the session starts with it.
-    fn hear(&mut self, home: &Home, cx: &Cx) {
-        let next = match self.let_voice(Dictation::hear).0 {
-            None | Some(End::Over) => return,
-            Some(End::Failed(why)) => return self.say(Tone::Text, why, cx.now + READ),
-            Some(End::Full) => return self.say(Tone::Low, TOO_LONG, 0),
-            Some(End::Send(next)) => next,
-        };
-        if !self.blank()
-            && ready(home)
-            && let Did::And(Then::Ask(request)) = self.start(home, cx)
-        {
-            self.wish = Some(request);
+    /// Takes in what was said since the last look. After an Enter, the session starts with it, and
+    /// what came after that Enter begins the next prompt. True when somebody has to read the words
+    /// before they may go out.
+    fn hear(&mut self, home: &Home, cx: &Cx) -> bool {
+        match self.let_voice(Dictation::hear).0 {
+            None | Some(End::Over) => return false,
+            Some(End::Send(later)) => {
+                if !self.blank()
+                    && ready(home)
+                    && let Did::And(Then::Ask(request)) = self.start(home, cx)
+                {
+                    self.wish = Some(request);
+                }
+                self.go_on(later, home, cx);
+                return false;
+            }
+            Some(End::Failed(why)) => self.say(Tone::Text, why, cx.now + READ),
+            Some(End::Full(later)) if later.is_empty() => self.say(Tone::Low, TOO_LONG, 0),
+            Some(End::Full(later)) => {
+                // Both have room only one after the other.
+                self.let_voice(|_, field| field.take());
+                self.go_on(later, home, cx);
+                self.say(Tone::Low, STEPPED_BACK, 0);
+            }
         }
-        if self.let_voice(|_, field| field.insert(&next)).1 {
-            self.typed(home);
+        self.unread = true;
+        true
+    }
+
+    /// Does what was pressed and pasted while an Enter waited for the last words.
+    fn go_on(&mut self, later: Vec<Later>, home: &Home, cx: &Cx) {
+        if !self.blank() {
+            // The prompt before it didn't start, so only words go behind it.
+            if self.let_voice(|_, field| dictation::write(field, later)).1 {
+                self.typed(home);
+            }
+            return;
+        }
+        for input in later {
+            let did = match input {
+                Later::Key(key) => self.key(key, home, cx),
+                Later::Paste(text) => self.paste(&text, home, cx),
+            };
+            if let Did::And(Then::Ask(request)) = did {
+                self.wish = Some(request);
+            }
         }
     }
 
@@ -879,14 +917,14 @@ impl Prompt {
     }
 
     fn touch(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
-        self.hush(cx);
+        self.unsay(cx);
         self.now = cx.now;
         let hit = Hit::read(tap);
-        // While somebody speaks, these three stand for their keys.
+        // These three stand for their keys, whatever those do at the moment.
         let key = match hit {
             Some(Hit::Speak) => Some(Code::F2),
             Some(Hit::Undo) => Some(Code::Esc),
-            Some(Hit::Start) if self.voice.now().is_some() => Some(Code::Enter),
+            Some(Hit::Start) => Some(Code::Enter),
             _ => None,
         };
         if let Some(code) = key.filter(|_| ready(home)) {
@@ -894,6 +932,9 @@ impl Prompt {
             return self.press(Key::plain(code), home, cx);
         }
         self.hear(home, cx);
+        if self.voice.sends() {
+            return Did::Done;
+        }
         self.let_voice(Dictation::stop);
         if self.field.tap(tap, cell, cx) {
             self.started = None;
@@ -922,15 +963,17 @@ impl Prompt {
             Hit::Ultra => self.pick.switch_ultra(home),
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
-            Hit::Start => return self.start(home, cx),
             Hit::Keys => return Did::And(Then::Keys),
-            Hit::Open | Hit::Undo | Hit::Speak | Hit::Pick(_) => {}
+            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) => {}
         }
         Did::Done
     }
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        self.hear(home, cx);
+        // The words came with this key, so nobody has read them yet.
+        if self.hear(home, cx) && key == Key::plain(Code::Enter) {
+            return Did::Done;
+        }
         if ready(home) || self.voice.is_open() {
             let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
             if taken {
@@ -1382,7 +1425,7 @@ impl Part for Prompt {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        self.hush(cx);
+        self.unsay(cx);
         self.now = cx.now;
         let did = self.noting_ultra(home, |prompt| prompt.press(key, home, cx));
         // What was started makes way for the choice once the person does anything else.
@@ -1393,7 +1436,8 @@ impl Part for Prompt {
     }
 
     fn awaits_text(&self) -> bool {
-        self.field.is_empty() && !matches!(self.under, Under::Folders(..))
+        let types = matches!(self.under, Under::Folders(..)) || self.voice.is_open();
+        self.field.is_empty() && !types
     }
 
     /// The letters were the start of a sentence, so the last one never chose anything.
@@ -1446,11 +1490,23 @@ impl Part for Prompt {
         self.said.take_if(|said| said.tone == Tone::Done);
     }
 
+    fn hush(&mut self) -> bool {
+        self.let_voice(Dictation::hush).0
+    }
+
+    fn misheard(&mut self) -> bool {
+        mem::take(&mut self.unread)
+    }
+
     fn changed(&mut self, home: &Home, cx: &Cx) {
         if let Under::Folders(folders, _) = &mut self.under {
             folders.completed();
         }
         self.hear(home, cx);
+        // macOS can take its time to ask, and the highlight may have gone on meanwhile.
+        if !cx.focused {
+            self.hush();
+        }
         self.look_again(home);
         // The choices go away with the last login, but the person may still be typing a path.
         if !ready(home) {

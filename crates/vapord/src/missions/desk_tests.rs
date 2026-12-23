@@ -107,7 +107,10 @@ impl Stand {
 fn login(id: &str) -> Login {
     Login {
         id: AccountId(id.into()),
-        client: Client::Claude,
+        client: match id.starts_with("codex") {
+            true => Client::Codex,
+            false => Client::Claude,
+        },
     }
 }
 
@@ -122,7 +125,10 @@ impl Hands for Stand {
             facets: Default::default(),
             id: AccountId((*id).into()),
             label: (*id).into(),
-            provider: ProviderKind::Claude,
+            provider: match login(id).client {
+                Client::Codex => ProviderKind::Codex,
+                _ => ProviderKind::Claude,
+            },
             host_id: None,
             pinned_host: None,
             config_dir: None,
@@ -317,7 +323,7 @@ fn ends_with(answer: &Value) -> String {
 
 /// A client at its limit. It says so in the place of its answer, and calls that an error.
 fn at_its_limit() -> String {
-    ends_with(&json!("You've hit your limit · resets 5pm")).replace(
+    ends_with(&json!("You've hit your weekly limit · resets 5pm")).replace(
         "\"type\":\"result\"",
         "\"type\":\"result\",\"is_error\":true",
     )
@@ -796,6 +802,25 @@ fn a_manager_raises_only_the_level_after_two_repairs() {
         manager_start(&neon, Quality::Best, &offer(Family::Opus), 0).effort,
         Some(Effort::Max)
     );
+}
+
+// [missions.wait] The last readings of all three logins of Claude Code still showed room. Three
+// failures would stop the manager for an hour.
+#[test]
+fn a_mission_goes_on_with_codex_once_every_login_of_claude_code_is_full() {
+    let bed = Bed::new();
+    let more = [("claude:c", None), ("codex:a", None)];
+    bed.stand.world().logins.extend(more);
+    let id = bed.start("Uploads");
+    let looked = says("Looked at it.", T0 + DAY, json!([]));
+    bed.clients([at_its_limit(), at_its_limit(), at_its_limit(), looked]);
+    bed.wait(120);
+    assert_eq!(bed.turns(), ["claude:a", "claude:b", "claude:c", "codex:a"]);
+    let model = bed.stand.world().manager_args[1].clone();
+    assert!(model.contains("astra"), "{model}");
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status_line, "Looked at it.");
+    assert_eq!((manager.trouble.failed, manager.turn), (0, None));
 }
 
 #[test]
@@ -2182,8 +2207,18 @@ fn a_worker_looks_on_every_client_before_accepting_less() {
         pick(&[ready(Family::Opus, Effort::High), neon], &[]),
         Family::Neon
     );
+    // The rows have Codex before Antigravity.
+    let gemini = ready(Family::Neon, Effort::Xhigh);
+    assert_eq!(pick(&[astra.clone(), gemini.clone()], &[]), Family::Astra);
+    // It never gets a smaller model, or less effort elsewhere, unless the person listed it.
+    let less = ready(Family::Astra, Effort::High);
+    assert_eq!(pick(&[less.clone(), gemini], &[]), Family::Neon);
+    assert_eq!(pick(&[less], &[]), Family::Opus);
     astra.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
-    assert_eq!(pick(&[sonnet.clone(), astra], &[]), Family::Sonnet);
+    let rows = [sonnet.clone(), astra, ready(Family::Sol, Effort::Max)];
+    assert_eq!(pick(&rows, &[]), Family::Opus);
+    let listed = [Family::Opus, Family::Sonnet];
+    assert_eq!(pick(&rows, &listed), Family::Sonnet);
     // Waiting for Opus is the only choice the person left.
     assert_eq!(pick(&[sonnet], &[Family::Opus]), Family::Opus);
     let excluded = [
@@ -2209,11 +2244,114 @@ fn a_mission_names_a_login_billed_per_token() {
     }
 }
 
+// The person can change the list while a worker waits.
+#[test]
+fn a_worker_never_starts_on_a_model_that_isnt_allowed_any_more() {
+    let opus = Started::new(Family::Opus, Some(Effort::Max));
+    let mut astra = ready(Family::Astra, Effort::Max);
+    astra.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
+    let rows = [ready(Family::Opus, Effort::Max), astra];
+    let pick =
+        |allowed: &[Family]| available_worker(&opus, Quality::Best, &opus, &rows, allowed).family;
+    // It waits for Astra, although Opus has room.
+    assert_eq!(pick(&[Family::Astra]), Family::Astra);
+    assert_eq!(pick(&[Family::Astra, Family::Opus]), Family::Opus);
+    assert_eq!(pick(&[]), Family::Opus);
+}
+
+#[test]
+fn a_worker_moves_only_to_a_client_with_a_model_that_its_mission_allows() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    let wrapper = SessionId("wrapper".into());
+    let its = wrapper.clone();
+    bed.stand.change(&session, |t| t.session_id = Some(its));
+    let state = bed.stand.state.clone();
+    let login = |id: &str, provider| {
+        let window = vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(1_000),
+            resets_at_secs: Some(DaemonState::now_secs() + 90_000),
+            window_secs: 604_800,
+        };
+        let usage = vapor_proto::UsageSnapshot {
+            observed_at_secs: DaemonState::now_secs(),
+            weekly: Some(window),
+            ..Default::default()
+        };
+        AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(usage),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    };
+    let full = AccountId("claude:full".into());
+    for row in [
+        login(&full.0, ProviderKind::Claude),
+        login("codex:work", ProviderKind::Codex),
+    ] {
+        let saved = bed.stand.tokio.block_on(state.upsert_account(row));
+        saved.unwrap();
+    }
+    // The worker reached the limit of its login.
+    let moves = |provider| {
+        let request = vapor_proto::AcquireLeaseRequest {
+            session_id: wrapper.clone(),
+            host_id: state.host_id().clone(),
+            provider,
+            tier: vapor_proto::ModelTier::Standard,
+            exclude_accounts: vec![full.clone()],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let tokio = &bed.stand.tokio;
+        let lease = tokio.block_on(state.acquire_lease(request)).unwrap()?;
+        tokio.block_on(state.release_lease(lease.token)).unwrap();
+        Some(lease.account_id.0)
+    };
+    let allow = |models: &[Family]| {
+        let edit = vapor_proto::missions::Edit {
+            models: Some(models.to_vec()),
+            ..Default::default()
+        };
+        let db = bed.db();
+        db.edit_mission(&id, &edit, Author::Person, None, bed.now())
+            .unwrap();
+    };
+    let there = Some("codex:work".to_owned());
+    assert_eq!(moves(ProviderKind::Claude), there);
+    allow(&[Family::Opus]);
+    assert_eq!(moves(ProviderKind::Claude), None);
+    allow(&[Family::Opus, Family::Astra]);
+    assert_eq!(moves(ProviderKind::Claude), there);
+}
+
 #[test]
 fn a_weaker_worker_explains_itself_in_the_list_and_once_in_chat() {
     let mut bed = Bed::new();
     bed.stand.world().models = vec![ready(Family::Sonnet, Effort::Max)];
-    let id = bed.works("Uploads");
+    let id = bed.start("Uploads");
+    let listed = vapor_proto::missions::Edit {
+        models: Some(vec![Family::Opus, Family::Sonnet]),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &listed, Author::Person, None, bed.now())
+        .unwrap();
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
     let worker = bed.worker(&id);
     assert_eq!(worker.model, Family::Sonnet);
     let task = bed

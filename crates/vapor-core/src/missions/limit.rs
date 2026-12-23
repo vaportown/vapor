@@ -33,18 +33,19 @@ pub struct Week {
 
 impl Week {
     pub fn fuel(&self) -> u32 {
-        self.newest(self.days.len())
+        whole(self.newest(self.days.len()))
     }
 
     /// What the newest `n` of these days add up to.
-    fn newest(&self, n: usize) -> u32 {
-        whole(self.days[..n].iter().map(|(used, _)| used).sum())
+    fn newest(&self, n: usize) -> u128 {
+        self.days[..n].iter().map(|(used, _)| used).sum()
     }
 
     /// When a mission at this limit is below it again. Nothing if it is below it now.
     pub(super) fn until(&self, limit: u32) -> Option<Secs> {
         let mut days = (0..=self.days.len()).rev();
-        let below = days.find(|&n| self.newest(n) < limit)?;
+        // A part of a fuel isn't a whole one yet.
+        let below = days.find(|&n| self.newest(n) < u128::from(limit) * FUEL)?;
         Some(self.days.get(below)?.1)
     }
 
@@ -157,6 +158,13 @@ pub(super) fn reply(entry: &Entry) -> Option<Reply> {
     }
 }
 
+/// Whether the person or the chat set another limit with the command.
+fn edits(entry: &Entry) -> bool {
+    entry.kind == EntryKind::Decision
+        && matches!(entry.author, Author::Person | Author::Chat)
+        && Limit::is_logged(&entry.text)
+}
+
 /// Whether the rules did what an entry asks for, so that the manager needn't.
 pub(super) fn settles(entry: &Entry) -> bool {
     reply(entry).is_some()
@@ -266,6 +274,8 @@ impl Work<'_> {
     fn answers(&mut self) -> Option<u32> {
         let old = self.view.mission.limit;
         let mut limit = old;
+        let edits = self.view.unread.iter().filter(|entry| edits(entry));
+        let edited = edits.map(|entry| entry.seq).max().unwrap_or_default();
         for entry in self.view.unread {
             let Some(reply) = reply(entry) else { continue };
             if entry.seq <= self.step.manager.limit.heard {
@@ -273,10 +283,12 @@ impl Work<'_> {
             }
             self.step.manager.limit.heard = entry.seq;
             match reply {
+                Reply::Pause if self.active() => self.step.status = Status::Paused,
+                // Somebody has set another limit since, and that one counts.
+                _ if entry.seq < edited => {}
                 Reply::Raise(new) if new.raises(limit) => limit = new.fuel(),
                 Reply::Set(new) if limit.is_some() => limit = Some(new),
                 Reply::Wait => self.step.manager.limit.waits_at = limit,
-                Reply::Pause if self.active() => self.step.status = Status::Paused,
                 // Somebody changed the limit or paused the mission before the answer came.
                 Reply::Raise(_) | Reply::Set(_) | Reply::Pause | Reply::Keep => {}
             }
