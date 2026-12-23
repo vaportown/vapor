@@ -233,11 +233,12 @@ impl Fold {
     /// The kept rows in the file's order.
     pub(super) fn text(&self) -> String {
         let (jobs, waiting) = (self.jobs.running(), self.inbox.waiting());
-        let held = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting}).to_string();
-        let held: Kept = (u64::MAX, held.into());
-        let held = Some(&held).filter(|_| !jobs.is_empty() || !waiting.is_empty());
+        let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
+            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
+            (u64::MAX, row.to_string().into())
+        });
         // Where one row is kept twice, the later copy is the fuller one.
-        let rows: BTreeMap<u64, &str> = (held.into_iter().chain(&self.last).chain(&self.work))
+        let rows: BTreeMap<u64, &str> = (held.iter().chain(&self.last).chain(&self.work))
             .chain(self.waiting.iter().map(|(row, _)| row))
             .chain(self.prior.iter().flatten())
             .chain(&self.requests)
@@ -586,6 +587,8 @@ pub(super) mod tests {
         rows.insert(9, queue("enqueue", NOTICE));
         let end = |last: &[Value]| {
             std::fs::write(&path, text(&[&rows[..], last].concat())).unwrap();
+            // This look waits for the long read, and the next one has its result.
+            let _ = read_completed_turn(ProviderKind::Claude, &path);
             let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
             let waiting = tail.waiting().into_iter().map(|m| (m.text, m.typed));
             (tail.records().to_owned(), waiting.collect::<Vec<_>>())
