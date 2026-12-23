@@ -45,6 +45,8 @@ pub struct Prompt {
     kept: Option<usize>,
     /// The person's own folder, which reads as `~`.
     me: Option<String>,
+    /// Only a running terminal looks up paths on disk.
+    pub(crate) reader: Option<crate::run::FolderReader>,
     /// The last shell in which they typed `vapor`, so that each time counts once.
     came_from: Option<TypedIn>,
 }
@@ -176,6 +178,7 @@ impl Default for Prompt {
             said: None,
             kept: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
+            reader: None,
             came_from: None,
         }
     }
@@ -604,6 +607,8 @@ impl Prompt {
         let me = self.me.as_deref();
         match key.code {
             Code::Esc => self.under = Under::back_to(board.take()),
+            Code::Tab
+                if key == Key::plain(Code::Tab) && folders.complete(me, self.reader.as_mut()) => {}
             Code::Enter | Code::Tab => {
                 if ready(home)
                     && let Some(path) = folders.chosen(home, me)
@@ -771,6 +776,9 @@ impl Part for Prompt {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        if let Under::Folders(folders, _) = &mut self.under {
+            folders.completed();
+        }
         // The choices go away with the last login, but the person may still be typing a path.
         if !ready(home) {
             match &mut self.under {
@@ -2012,6 +2020,87 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.press("ctrl+c"), Did::Pass);
         t.press("ctrl+z");
         assert_eq!(t.text(), TEXT, "undo brings the text back");
+    }
+
+    // [prompt.choice]
+    #[test]
+    fn tab_finishes_a_path_in_place_and_only_enter_chooses_it() {
+        use std::fs::{create_dir, write};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let code = dir.path().join("code");
+        create_dir(&code).unwrap();
+        create_dir(dir.path().join(".other")).unwrap();
+        for name in ["shop", "shell", ".settings", "cat猫", "cat犬"] {
+            create_dir(code.join(name)).unwrap();
+        }
+        write(code.join("short"), "").unwrap();
+        let (wake, events) = channel();
+        let mut t = Try::new();
+        t.prompt.me = Some(dir.path().to_str().unwrap().to_owned());
+        t.prompt.reader = Some(crate::run::FolderReader::new(wake));
+        let complete = |t: &mut Try, path: &str, expected: &str| {
+            t.press("@folder enter");
+            t.paste(path);
+            t.press("tab");
+            events.recv_timeout(Duration::from_secs(5)).unwrap();
+            t.prompt.changed(&t.home, &t.cx);
+            let lines = t.prompt.lines(&t.home, &t.cx);
+            let field = lines.iter().find(|line| line.key == "folder").unwrap();
+            assert_eq!(field.text(), expected);
+            assert_eq!(t.text(), TEXT);
+            assert!(t.sent.is_empty());
+        };
+        for (typed, want) in [
+            ("~/", "~/code/"),
+            ("~/code/s", "~/code/sh"),
+            ("~/code/sh", "~/code/sh"),
+            ("~/code/ca", "~/code/cat"),
+            ("~/code/.", "~/code/.settings/"),
+            ("~/code/no", "~/code/no"),
+            ("~/missing/no", "~/missing/no"),
+        ] {
+            complete(&mut t, typed, want);
+            t.press("esc");
+        }
+        complete(&mut t, "~/code/sho", "~/code/shop/");
+        t.press("enter");
+        assert_eq!(folder(&t), code.join("shop").to_str().unwrap());
+        assert!(t.sent.is_empty());
+    }
+
+    #[test]
+    fn a_late_folder_match_cannot_replace_edits_or_reopen_the_field() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("shop")).unwrap();
+        let (wake, events) = channel();
+        let mut t = Try::new();
+        t.prompt.reader = Some(crate::run::FolderReader::new(wake));
+        let path = dir.path().join("sh");
+        let path = path.to_str().unwrap();
+        t.press("@folder enter");
+        t.paste(path);
+        t.press("tab enter");
+        // The keys reach the prompt before the wake reaches the screen.
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        t.press("e");
+        t.prompt.changed(&t.home, &t.cx);
+        t.press("enter");
+        assert_eq!(folder(&t), format!("{path}e"));
+        t.press("@folder enter");
+        t.paste(path);
+        t.press("tab");
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        t.press("esc");
+        t.prompt.changed(&t.home, &t.cx);
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        assert_eq!(t.text(), TEXT);
+        assert!(t.sent.is_empty());
     }
 
     #[test]
