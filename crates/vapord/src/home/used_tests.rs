@@ -142,6 +142,12 @@ impl Bed {
         self.db().upsert_task(&session).unwrap();
     }
 
+    /// Changes the database behind the store's back.
+    fn sql(&self, statement: &str) {
+        let db = vapor_store::sqlite_ffi::open_raw_for_tests(self.path("vapor.db"));
+        db.unwrap().execute_batch(statement).unwrap();
+    }
+
     fn path(&self, file: &str) -> PathBuf {
         self.dir.path().join(file)
     }
@@ -302,14 +308,20 @@ fn a_conversation_on_another_login_adds_only_what_is_new() {
     bed.write(&chat("two"), &[]);
     std::fs::write(bed.path(&chat("two")), old).unwrap();
     bed.write(&chat("two"), &[claude("f", NOON + HOUR, WORK)]);
-    // Claude Code copies such files without a mark, with their old times.
+    // In a fork every old line stands again. Vapor never saw the conversation with `g`.
+    let mut fork = [claude("a", NOON + 60, WORK), claude("g", NOON + 300, HELP)];
+    for row in &mut fork {
+        row["forkedFrom"] = json!({"sessionId": id(1), "messageUuid": "a"});
+    }
+    bed.write(&chat("two"), &fork);
+    // Claude Code copies the files of helpers without a mark, with their old times.
     let copied = [
         claude("old", NOON - DAY, WORK),
         claude("c", NOON + 90, HELP),
     ];
     bed.write(&helper("two", "y"), &copied);
     bed.session("chat", ProviderKind::Claude, "two", &id(1));
-    assert_eq!(bed.fuel(), exactly(ALL + 20));
+    assert_eq!(bed.fuel(), exactly(ALL + 30));
 }
 
 #[test]
@@ -416,12 +428,10 @@ fn a_daemon_that_starts_again_goes_on_where_it_was() {
     // The database can't take the last part, so it doesn't know its answers, and it isn't read.
     bed.write(&chat("one"), &[claude("g", NOON + HOUR, WORK)]);
     let before = bed.db().used_files(&bed.mission.id).unwrap();
-    let sql = |stmt: &str| {
-        let db = vapor_store::sqlite_ffi::open_raw_for_tests(bed.dir.path().join("vapor.db"));
-        db.unwrap().execute_batch(stmt).unwrap();
-    };
-    sql("CREATE TRIGGER no_file BEFORE INSERT ON used_files
-         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;");
+    bed.sql(
+        "CREATE TRIGGER no_file BEFORE INSERT ON used_files
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+    );
     let home = bed.dir.path().to_owned();
     let at = At {
         home: &home,
@@ -431,7 +441,7 @@ fn a_daemon_that_starts_again_goes_on_where_it_was() {
     };
     let failed = Books::default().look(&bed.db(), &at, &mut |_, _, _| Ok(None));
     assert!(failed.is_err());
-    sql("DROP TRIGGER no_file");
+    bed.sql("DROP TRIGGER no_file");
     assert_eq!(bed.db().used_files(&bed.mission.id).unwrap(), before);
     bed.books = Books::default();
     assert_eq!(bed.fuel(), exactly(ALL + 40));
@@ -454,12 +464,10 @@ fn a_week_is_today_and_the_six_days_before_it() {
 #[test]
 fn a_mission_from_before_the_counting_says_at_least() {
     let mut bed = Bed::whole();
-    let db = vapor_store::sqlite_ffi::open_raw_for_tests(bed.dir.path().join("vapor.db"));
-    let began = format!(
-        "UPDATE _vapor_meta SET value='{}' WHERE key='used_since'",
-        NOON + HOUR
-    );
-    db.unwrap().execute_batch(&began).unwrap();
+    let began = NOON + HOUR;
+    bed.sql(&format!(
+        "UPDATE _vapor_meta SET value='{began}' WHERE key='used_since'"
+    ));
     assert_eq!(bed.fuel(), at_least(ALL));
     bed.now = NOON + 7 * DAY;
     let later = MissionFuel {
@@ -499,11 +507,7 @@ fn prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again() {
 fn an_archived_mission_rests_once_everything_is_read() {
     let mut bed = Bed::whole();
     bed.fuel();
-    let sql = |stmt: &str| {
-        let db = vapor_store::sqlite_ffi::open_raw_for_tests(bed.dir.path().join("vapor.db"));
-        db.unwrap().execute_batch(stmt).unwrap();
-    };
-    sql("UPDATE missions SET status='archived', busy=0, check_at=NULL, revision=revision+1");
+    bed.sql("UPDATE missions SET status='archived', busy=0, check_at=NULL, revision=revision+1");
     let settled = |bed: &Bed| bed.db().counted_missions(NOON).unwrap().0[0].settled;
     bed.fuel();
     assert!(!settled(&bed), "a client may still write its last lines");
@@ -526,7 +530,7 @@ fn an_archived_mission_rests_once_everything_is_read() {
     // Nothing is read any more, until somebody opens it again.
     bed.write(&chat("one"), &[claude("f", NOON + HOUR, WORK)]);
     assert_eq!(bed.fuel(), exactly(ALL));
-    sql("UPDATE missions SET status='paused', revision=revision+1");
+    bed.sql("UPDATE missions SET status='paused', revision=revision+1");
     assert_eq!(bed.fuel(), exactly(ALL + 20));
 }
 
@@ -563,4 +567,102 @@ fn a_model_goes_by_the_name_that_the_price_list_has() {
     for (client, model, name) in names {
         assert_eq!(listed(client, model), name, "{model}");
     }
+}
+
+// Temporary: it fails on purpose and prints what a look costs.
+#[test]
+fn measure() {
+    let mut bed = Bed::new();
+    let db = bed.db();
+    let mut missions = vec![bed.mission.clone()];
+    for n in 1..30 {
+        let new = NewMission {
+            key: format!("m{n}"),
+            title: format!("Mission {n}"),
+            brief: "Check the examples.".into(),
+            folder: format!("/work/app{n}"),
+            by: Author::Person,
+        };
+        missions.push(db.create_mission(&new, NOON).unwrap().0);
+    }
+    let chat = |n: u64| format!("one/projects/-work-app/{}.jsonl", id(n));
+    let mut bytes = 0;
+    for n in 0..100_u64 {
+        bed.mission = missions[n as usize % 30].clone();
+        if n % 4 == 3 {
+            bed.session(
+                &format!("s{n}"),
+                ProviderKind::Codex,
+                "codex",
+                &id(1_000 + n),
+            );
+            let own = id(1_000 + n);
+            let mut rows = vec![codex_head(&own, None)];
+            rows.extend(
+                (0..300)
+                    .map(|m| codex(&own, &format!("r{n}-{m}"), NOON + m, "gpt-6.3-astra", OTHER)),
+            );
+            bed.write(&rollout(1_000 + n), &rows);
+            continue;
+        }
+        bed.session(
+            &format!("s{n}"),
+            ProviderKind::Claude,
+            "one",
+            &id(1_000 + n),
+        );
+        let words = "made up ".repeat(500);
+        let mut rows = Vec::new();
+        for m in 0..150 {
+            let mut row = claude(&format!("q{n}-{m}"), NOON + m, WORK);
+            row["message"]["content"][0]["text"] = json!(words);
+            rows.extend([row.clone(), row]);
+            rows.push(json!({"type": "user", "message": {"content": words}}));
+        }
+        bed.write(&chat(1_000 + n), &rows);
+        for h in 0..10 {
+            let file = format!(
+                "one/projects/-work-app/{}/subagents/agent-{h}.jsonl",
+                id(1_000 + n)
+            );
+            bed.write(&file, &[claude(&format!("h{n}-{h}"), NOON + 90, HELP)]);
+        }
+        bytes += std::fs::metadata(bed.path(&chat(1_000 + n))).unwrap().len();
+    }
+    // As many rollouts of other sessions, with heads as long as Codex makes them.
+    let long = "made up ".repeat(3_000);
+    for n in 0..2_000 {
+        let mut head = codex_head(&id(5_000 + n), None);
+        head["payload"]["base_instructions"] = json!(long);
+        bed.write(&rollout(5_000 + n), &[head]);
+    }
+    let mut said = format!("\n{bytes} bytes of chats, 2,000 other rollouts\n");
+    let start = std::time::Instant::now();
+    let mut looks = 1;
+    while bed.look() {
+        looks += 1;
+    }
+    said += &format!("first: {looks} looks in {:?}\n", start.elapsed());
+    let start = std::time::Instant::now();
+    for _ in 0..200 {
+        bed.look();
+    }
+    let each = start.elapsed() / 200;
+    said += &format!("nothing new: {each:?} each\n");
+    let mut spent = Duration::ZERO;
+    for round in 0..20 {
+        for n in (0..100_u64).filter(|n| n % 4 != 3) {
+            let rows = [claude(&format!("n{round}-{n}"), NOON + 200, WORK)];
+            bed.write(&chat(1_000 + n), &rows);
+        }
+        let start = std::time::Instant::now();
+        bed.look();
+        spent += start.elapsed();
+    }
+    said += &format!("75 sessions wrote: {:?} each\n", spent / 20);
+    let shown = serde_json::to_string(&bed.books.shown[&bed.mission.id].fuel).unwrap();
+    said += &format!("fuel: {shown}\n");
+    let size = std::fs::metadata(bed.path("vapor.db")).unwrap().len();
+    said += &format!("database: {size} bytes\n");
+    panic!("no failure, only the numbers: {said}");
 }

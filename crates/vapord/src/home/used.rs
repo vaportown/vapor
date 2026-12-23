@@ -412,8 +412,8 @@ impl Books {
             let changed = meta.modified().ok();
             let age = changed.and_then(|changed| changed.elapsed().ok());
             quiet &= age.is_some_and(|age| age > QUIET);
-            let now = Some((meta.len(), changed));
-            while file.done != now {
+            let whole = Some((meta.len(), changed));
+            while file.done != whole {
                 if *left == 0 {
                     return Ok(false);
                 }
@@ -422,7 +422,7 @@ impl Books {
                     break;
                 };
                 if !rest {
-                    file.done = now;
+                    file.done = whole;
                 }
             }
         }
@@ -435,7 +435,13 @@ impl Books {
             return Price::default();
         };
         let price = self.prices.entry((provider, model.to_owned())).or_default();
-        if price.asked.is_none_or(|asked| now > asked + DAY) && *answers {
+        // The list learns a new model's price within hours.
+        let good = if price.rates == [None; 5] {
+            DAY / 24
+        } else {
+            DAY
+        };
+        if price.asked.is_none_or(|asked| now > asked + good) && *answers {
             let rates = [0, 1, 2, 3, 4].map(|kind| {
                 let mut tokens = [0; 5];
                 tokens[kind] = PROBE;
@@ -552,9 +558,10 @@ async fn receipt(
         "cache_write": cache_write + hour,
         "cache_write_1h": (hour > 0).then_some(hour),
     });
+    let body = body.to_string();
     let mut command = tokio::process::Command::new(trail);
     command.arg("helper-receipt");
-    let said = crate::trail::revisions::pipe(command, Some(body.to_string().as_bytes()), 65_536);
+    let said = crate::trail::revisions::pipe(command, Some(body.as_bytes()), 65_536);
     let said = said.await.ok_or(())?;
     let said: serde_json::Value = serde_json::from_slice(&said).map_err(|_| ())?;
     match said["microfuel"].as_u64() {

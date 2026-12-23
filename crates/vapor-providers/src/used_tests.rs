@@ -66,12 +66,22 @@ fn every_line_of_an_answer_has_the_same_id_and_the_same_numbers() {
 }
 
 #[test]
-fn what_a_fork_copied_and_what_claude_code_wrote_itself_used_nothing() {
-    let mut copied = claude_row("req-1", "a");
-    copied["forkedFrom"] = json!({"sessionId": "other", "messageUuid": "a"});
-    let mut own_error = claude_row("req-2", "b");
+fn what_claude_code_wrote_itself_used_nothing() {
+    let mut own_error = claude_row("req-1", "a");
     own_error["message"]["model"] = json!("<synthetic>");
-    assert_eq!(read(Writer::Claude, &[copied, own_error]), []);
+    assert_eq!(read(Writer::Claude, &[own_error]), []);
+}
+
+#[test]
+fn a_fork_has_the_same_answers_as_the_conversation_before_it() {
+    let row = claude_row("req-1", "a");
+    let mut copied = row.clone();
+    copied["forkedFrom"] = json!({"sessionId": "other", "messageUuid": "a"});
+    copied["sessionId"] = json!("another");
+    assert_eq!(
+        read(Writer::Claude, &[copied]),
+        read(Writer::Claude, &[row])
+    );
 }
 
 #[test]

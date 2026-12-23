@@ -190,9 +190,6 @@ struct ClaudeRow<'a> {
     timestamp: Cow<'a, str>,
     #[serde(rename = "requestId", borrow)]
     request: Option<Cow<'a, str>>,
-    /// A fork marks what it copied from the conversation before it.
-    #[serde(rename = "forkedFrom")]
-    forked: Option<IgnoredAny>,
     #[serde(borrow)]
     message: Option<ClaudeMessage<'a>>,
 }
@@ -239,9 +236,6 @@ impl From<ClaudeUsage> for Tokens {
 
 fn claude(line: &str) -> Option<Answer> {
     let row: ClaudeRow = serde_json::from_str(line).ok()?;
-    if row.forked.is_some() {
-        return None;
-    }
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     if row.subtype == "compact_boundary" {
         // An older Claude Code doesn't write down the call that shortened the conversation.

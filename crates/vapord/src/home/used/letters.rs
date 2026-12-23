@@ -74,8 +74,8 @@ mod tests {
     fn letters(missions: &[Counted]) -> Vec<&str> {
         let code = |m: &Counted| m.code.as_ref().map(|(_, _, code)| code.len());
         assert!(missions.iter().all(|m| code(m) == Some(3)));
-        let code = |m: &'_ Counted| m.code.as_ref().unwrap().2.as_str();
-        missions.iter().map(code).collect()
+        let codes = missions.iter().filter_map(|m| m.code.as_ref());
+        codes.map(|(_, _, code)| code.as_str()).collect()
     }
 
     /// Makes a mission in each of these folders, in this order.
