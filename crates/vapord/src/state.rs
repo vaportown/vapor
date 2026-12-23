@@ -1473,6 +1473,7 @@ impl DaemonState {
     }
 
     /// Reads the session table without copying it. `read` must not lock the table again.
+    #[track_caller]
     pub(crate) fn with_tasks<T>(&self, read: impl FnOnce(&TaskStore) -> T) -> Option<T> {
         self.inner.tasks.read().ok().map(|tasks| read(&tasks))
     }
@@ -2932,6 +2933,7 @@ impl DaemonState {
 
     /// Keep the live task identity fixed through a session-control handoff or settings
     /// transaction. Reattachment uses the write side of this same lock.
+    #[track_caller]
     pub(crate) fn with_approval_task<T>(
         &self,
         id: &str,
