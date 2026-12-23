@@ -2,6 +2,11 @@
 
 Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts each agent in its own [Rex](https://www.superlogical.com/rex) pane, shows which ones need an answer, and says when your usage will run out.
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/screen-light.png">
+  <img alt="Vapor in a wide Rex pane. At the left, the prompt, two requests, missions, and the usage of each login. In the middle, one permission request in full, with its answers. At the right, all sessions." src="docs/images/screen.png">
+</picture>
+
 Run `vapor` in any Rex pane on macOS or Linux. One screen opens, in a Rex group of its own:
 
 - **The prompt.** Type what you want and press Enter. The session starts in the background, and you stay at the prompt. Tab opens a board to choose the client, the model, and the effort.
