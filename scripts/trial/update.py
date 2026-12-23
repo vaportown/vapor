@@ -233,6 +233,7 @@ print(json.dumps(answer))'
         self.home.vapor("update", "--rollback")
         self.home.vapor("daemon", "restart", "--force")
         self.runs(self.old)
+        time.sleep(1)  # Nobody types `vapor` faster. Until then the new version's open screen ends, and its tab with it.
 
     def session(self, name, prompt, client="claude", *flags):
         """Starts a client in a tab of its own, and types a prompt."""
