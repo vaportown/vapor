@@ -52,9 +52,11 @@ vapor msg send "$SESSION_ID" "Which empty input failed?" --expect-reply
 
 ### Bidirectional ask and reply
 
+Vapor identifies the sender by the session key. If you use `--from`, name your own session. Outside a session, you send as the person and have no session to receive replies.
+
 The command reports a queue entry. A queued message can be waiting for the recipient's prompt. With `--expect-reply`, Vapor puts the reply command and a correlation ID ahead of the question so a shortened message keeps the return address.
 
-In the receiving session, use the ID from that message. Vapor routes the answer back to the session that asked.
+Only the receiving session can reply. Use the ID from that message. Vapor routes the answer back to the session that asked.
 
 ```sh
 vapor msg reply "$CORRELATION_ID" "The empty string failed. A single newline passed."
