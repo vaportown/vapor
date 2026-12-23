@@ -27,3 +27,9 @@ def journey(*says, limit=60, new=False, classic=False):
 
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
+
+# Only on this branch.
+for n in range(8):
+    JOURNEYS[f"limits.refused-at-once-classic-again-{n}"] = JOURNEYS["limits.refused-at-once-classic"]
+    JOURNEYS[f"limits.copied-twice-classic-again-{n}"] = JOURNEYS["limits.copied-twice-classic"]
+JOURNEYS["limits.refused-at-once-again-0"] = JOURNEYS["limits.refused-at-once"]
