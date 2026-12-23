@@ -447,3 +447,31 @@ fn one_that_cannot_be_read_stays_behind_alone() {
         ["good"]
     );
 }
+
+// SQLite refuses to work with a trigger whose table is gone, and Forum's tables go next.
+#[test]
+fn nothing_in_the_database_ties_missions_to_forum_any_more() {
+    let dir = TestDir::new("vapor-old-triggers");
+    let path = dir.join("vapor.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    for (name, table) in [
+        ("mission_forum_insert", "plugin_forum__questions"),
+        ("mission_forum_answer", "plugin_forum__questions"),
+        ("vapor_mission_mailbox_changed", "notifications"),
+    ] {
+        let body = "BEGIN UPDATE mission_records SET due=NULL; END";
+        let made = format!("CREATE TRIGGER {name} AFTER UPDATE ON {table} {body}");
+        sql(&db, &made, &[]);
+    }
+    drop(db);
+
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let left = "SELECT name FROM sqlite_schema WHERE type='trigger' AND sql LIKE '%mission_%'
+                AND (tbl_name='notifications' OR tbl_name GLOB 'plugin_forum__*')";
+    let left = db.read_missions(|conn| conn.query(left, &[])).unwrap();
+    let left: Vec<_> = left.iter().map(|row| row.text(0)).collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    sql(&db, "DROP TABLE plugin_forum__questions", &[]);
+    moved(&db);
+}
