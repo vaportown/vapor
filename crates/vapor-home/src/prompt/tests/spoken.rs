@@ -67,6 +67,27 @@ impl Try {
     }
 }
 
+/// Space takes only a whole name, so "@me" in a sentence stays text there.
+// [prompt.voice]
+#[test]
+fn letters_that_are_no_whole_name_change_no_choice_when_somebody_speaks() {
+    let spoken_after = |typed| {
+        let (mut t, voice) = heard("");
+        t.press(typed);
+        t.press("f2");
+        voice.say(LISTENS);
+        t.words(&voice, "Fix it.");
+        t.press("enter");
+        t.hear(&voice, OVER);
+        let (_, text, choice) = t.starts().remove(0);
+        (text, choice)
+    };
+    let (_, usual) = spoken_after("");
+    let seen = ["ask space @me", "ask space @"].map(spoken_after);
+    let text = ["ask @me Fix it.", "ask @Fix it."];
+    assert_eq!(seen, text.map(|text| (text.to_owned(), usual.clone())));
+}
+
 #[test]
 fn the_words_appear_where_the_cursor_is() {
     let (mut t, voice) = heard("Fix the upload in shop");
