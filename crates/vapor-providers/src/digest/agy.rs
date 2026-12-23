@@ -5,7 +5,7 @@
 //! every tool in the program at startup. Check the agent, model, folder, and
 //! permission mode before sending input. Stop the group and discard the turn
 //! as soon as the stream reports an unexpected step. A single worker removes
-//! saved summary and manager conversations after the client exits, even on failure.
+//! summary, manager, and review conversations after the client exits, even on failure.
 
 mod exchange;
 pub(crate) mod forget;
