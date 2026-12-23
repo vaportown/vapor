@@ -266,6 +266,7 @@ fn home() -> Home {
         id: "claude-1".into(),
         client: vapor_proto::home::Client::Claude,
         name: "Work".into(),
+        code: "wor".into(),
         plan: None,
         state: LoginState::Ready,
         windows: Vec::new(),
