@@ -59,13 +59,29 @@ struct Request {
     wake: Option<mpsc::Sender<PtyEvent>>,
 }
 
+/// What the settings say right before a key or a move.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Allowed {
+    Yes,
+    /// The person's own choice. Nothing else gives up a key or a move for good.
+    No,
+    /// The client drew something first, or this computer is busy. The next pass asks again.
+    Unknown,
+}
+
+impl From<bool> for Allowed {
+    fn from(yes: bool) -> Self {
+        if yes { Self::Yes } else { Self::No }
+    }
+}
+
 /// Why the settings aren't known right before a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unread {
-    /// The client wrote something first, or this computer is busy. Nobody said no, so the
-    /// next pass asks again.
+    /// As with [`Allowed::Unknown`].
     Later,
-    /// Nobody reads them any more.
+    /// Nobody reads them any more, so it's left to the person.
     Gone,
 }
 
@@ -294,20 +310,19 @@ impl Watch {
 
 impl LivePty {
     /// While checking a proposed key, give any new output back to the main loop.
-    /// A late reply cannot approve another key or delay terminal output. `None` is no
-    /// answer yet, and whoever gives up for it gives up for good.
+    /// A late reply cannot approve another key or delay terminal output.
     pub(super) fn allows(
         &self,
         pending: &mut Option<PtyEvent>,
         permitted: impl FnOnce(&SessionSettings) -> bool,
-    ) -> Option<bool> {
+    ) -> Allowed {
         if self.settings.is_none() {
-            return Some(true);
+            return Allowed::Yes;
         }
         match self.read_settings(pending) {
-            Ok(settings) => Some(permitted(&settings)),
-            Err(Unread::Later) => None,
-            Err(Unread::Gone) => Some(false),
+            Ok(settings) => permitted(&settings).into(),
+            Err(Unread::Later) => Allowed::Unknown,
+            Err(Unread::Gone) => Allowed::No,
         }
     }
 
@@ -339,45 +354,62 @@ impl LivePty {
         }
     }
 
-    /// During a switch, keep forwarding redraws while the settings worker answers.
+    /// Whether Vapor may type a handoff into the frame that stands now. Another one that the
+    /// client draws first is no answer.
     pub(super) fn handoff_allowed(
         &mut self,
         host: &mut impl std::io::Write,
         answer_query: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Allowed, String> {
         if self.skip_handoff {
-            return Ok(false);
+            return Ok(Allowed::No);
         }
-        self.allowed_during_switch(host, answer_query, |s| s.handoff)
+        let frame = self.handoff_frame();
+        let same = |pty: &Self| pty.handoff_frame() == frame;
+        self.ask_settings(host, answer_query, |s| s.handoff, same)
     }
 
-    pub(super) fn allowed_during_switch(
+    /// Whether the person leaves switching on. The move began with it on, so only their choice
+    /// takes that back, not what the full client draws or that it ends meanwhile.
+    pub(super) fn switching_allowed(
+        &mut self,
+        host: &mut impl std::io::Write,
+    ) -> Result<bool, String> {
+        let allowed = self.ask_settings(host, false, |s| s.switch_logins, |_| true)?;
+        Ok(allowed != Allowed::No)
+    }
+
+    /// Keeps forwarding redraws while the settings worker answers.
+    fn ask_settings(
         &mut self,
         host: &mut impl std::io::Write,
         answer_query: bool,
         permits: impl Fn(&SessionSettings) -> bool,
-    ) -> Result<bool, String> {
+        accept: impl Fn(&Self) -> bool,
+    ) -> Result<Allowed, String> {
         let Some(reader) = &self.settings else {
-            return Ok(true);
+            return Ok(Allowed::Yes);
         };
         let mut answer = reader.read(Some(self.wake_tx.clone()));
-        let frame = self.handoff_frame();
-        let mut allowed = false;
+        let mut allowed = Allowed::Unknown;
         let wait = self.pump_while(
             host,
             answer_query,
             Duration::from_secs(1),
             |_| {
                 match answer.try_recv() {
-                    Ok((settings, _)) => allowed = permits(&settings),
-                    Err(oneshot::error::TryRecvError::Closed) => {}
+                    Ok((settings, _)) => allowed = permits(&settings).into(),
+                    Err(oneshot::error::TryRecvError::Closed) => allowed = Allowed::No,
                     Err(oneshot::error::TryRecvError::Empty) => return false,
                 }
                 true
             },
-            |pty| pty.handoff_frame() == frame,
+            accept,
         )?;
-        Ok(wait == super::prompt::PromptWait::Ready && allowed)
+        Ok(match wait {
+            super::prompt::PromptWait::Ready => allowed,
+            _ => Allowed::Unknown,
+        })
     }
 }
 
