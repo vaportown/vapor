@@ -729,6 +729,36 @@ fn a_request_stays_in_sight_when_its_client_missed_the_look() {
     );
 }
 
+// [queue.unsure]
+/// The mouse crossed the pane in the second before a long request appeared. Nobody typed, so the
+/// request takes the way of every other one: to the rules, to a judge, or to the person.
+#[test]
+fn a_mouse_that_had_just_moved_sends_no_long_request_to_the_person() {
+    for recorded in &RECORDED {
+        let [still, moved] = [false, true].map(|moved| {
+            let mut session = Session::new(recorded, ApprovalMode::Auto);
+            session.typing = moved;
+            session.waits(300);
+            session.typing = false;
+            session.waits(20);
+            session.redraws(recorded.large, LARGE);
+            session.redraws(recorded.small, SMALL);
+            session.waits(1_000);
+            let asks = session.approver.waiting_message().is_some();
+            (
+                session.judged.len(),
+                session.approver.answering(session.at()),
+                asks,
+            )
+        });
+        assert_eq!(
+            moved, still,
+            "{:?}: a judge, a key, the person",
+            recorded.provider
+        );
+    }
+}
+
 /// The rows of `drawn_by_claude`, each put in its place, as a client draws that clears nothing.
 fn drawn_row_by_row(boxed: &[String], (rows, cols): (u16, u16)) -> Vec<u8> {
     let words = [

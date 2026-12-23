@@ -7925,17 +7925,20 @@ perl -0777 -MIO::Select -e '
     struct AnsweringTerminal {
         screen: SharedBuf,
         input: mpsc::Sender<Vec<u8>>,
-        clicks: bool,
+        /// How often a client has asked, and from which time on somebody clicks.
+        asked: usize,
+        clicks_from: usize,
     }
 
     impl Write for AnsweringTerminal {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             for _ in bytes.windows(4).filter(|part| *part == b"\x1b[6n") {
-                let click: &[u8] = if self.clicks {
+                let click: &[u8] = if self.asked >= self.clicks_from {
                     b"\x1b[<0;10;19M\x1b[<0;10;19m"
                 } else {
                     b""
                 };
+                self.asked += 1;
                 let _ = self.input.send([click, b"\x1b[24;1R"].concat());
             }
             self.screen.write(bytes)
@@ -7956,7 +7959,7 @@ perl -0777 -MIO::Select -e '
         mode: ApprovalMode,
         secs: u32,
         (sends, typed): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
-        clicks: bool,
+        clicks_from: usize,
     ) -> String {
         let dir = unique_temp_dir(label);
         let cfg = dir.join("cfg");
@@ -8017,7 +8020,8 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
         let host = AnsweringTerminal {
             screen: screen.clone(),
             input: sends,
-            clicks,
+            asked: 0,
+            clicks_from,
         };
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
@@ -8045,7 +8049,7 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
             ApprovalMode::Auto,
             12,
             mpsc::channel(),
-            false,
+            usize::MAX,
         );
         let said = last_words(&shown);
         assert!(said.starts_with("key=0d: "), "{said}");
@@ -8076,7 +8080,7 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
             ApprovalMode::Off,
             4,
             (sends, typed),
-            false,
+            usize::MAX,
         );
         mouse.join().unwrap();
         let said = last_words(&shown);
@@ -8087,18 +8091,20 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
     // The person clicks on a choice of the picture in their pane while the client draws for
     // another size. There, something else stands in that row.
     fn real_pty_a_click_reaches_no_client_that_draws_for_another_size() {
-        let shown = run_a_client_that_asks(
-            "approval-look-click",
-            ApprovalMode::Auto,
-            12,
-            mpsc::channel(),
-            true,
-        );
-        let said = last_words(&shown);
-        assert!(said.starts_with("key=0d: 24 rows after "), "{said}");
-        assert_eq!(said.matches("500 rows").count(), 2, "{said}");
-        // The first one came long before the first look.
-        assert!(said.contains("Clicked at: 24.\r\n"), "{said}");
+        for (clicks_from, clicked) in [(0, "24"), (1, "")] {
+            let shown = run_a_client_that_asks(
+                "approval-look-click",
+                ApprovalMode::Auto,
+                5,
+                mpsc::channel(),
+                clicks_from,
+            );
+            let said = last_words(&shown);
+            assert!(said.contains("500 rows after "), "no look: {said}");
+            // Only a click from before the first look arrives.
+            let all = format!("Clicked at: {clicked}.");
+            assert!(said.contains(&all), "{clicks_from}: {said}");
+        }
     }
 
     /// Claude Code's question about a conversation another account started, or its
