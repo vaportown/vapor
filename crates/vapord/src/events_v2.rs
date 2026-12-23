@@ -952,10 +952,8 @@ async fn meta(
             vapor_proto::chapters::SUMMARIES_FEATURE,
             vapor_proto::chapters::BOUND_SUMMARIES_FEATURE,
             vapor_proto::chapters::REPLY_EXCERPT_FEATURE,
-            vapor_proto::chapters::ORIGINAL_FEATURE,
             "history-auto-summaries-v1",
             "history-auto-summaries-v2",
-            "routing-review-v1",
         ] {
             let levels = if name == vapor_proto::session_approval::FEATURE {
                 vec![
