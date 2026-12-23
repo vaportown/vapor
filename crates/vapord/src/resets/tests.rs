@@ -726,7 +726,9 @@ fn a_session_stops(state: &DaemonState, id: &AccountId) {
 // stops during the claim gets the new week like the others.
 #[tokio::test(start_paused = true)]
 async fn a_limit_reached_during_the_claim_ends_with_it() {
-    let scene = Scene::new(9_900).await;
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.change(|account| account.used = BasisPoints(9_900));
     let (state, id) = (scene.state.clone(), scene.id.clone());
     let account = Arc::clone(&scene.account);
     let stopped = std::sync::atomic::AtomicBool::new(false);
@@ -734,12 +736,18 @@ async fn a_limit_reached_during_the_claim_ends_with_it() {
         .as_mut()
         .unwrap()
         .reading = Arc::new(move || {
+        // The claim reads the login once more before it opens the page.
         if !stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
             a_session_stops(&state, &id);
         }
         (ORG.into(), reading(&lock(&account)))
     });
-    scene.pass().await;
+    let claim = scene
+        .state
+        .claim_reset(&scene.id, ClaimRequester::Unattended)
+        .await
+        .unwrap();
+    assert_eq!(claim.status, ClaimResetStatus::Submitted);
     scene.rest().await;
     assert_eq!((scene.presses(), scene.items()), (1, vec![]));
     let row = scene.state.account(&scene.id).await.unwrap();

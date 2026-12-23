@@ -3114,20 +3114,53 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         }
     }
 
-    // [usage.login] The reset time of an unused window moves with every reading. That says
-    // nothing about the week that ran out.
+    // [usage.login] Somebody claims on the phone and goes on with the login on another machine,
+    // while this one sleeps. Use never falls within a week, so room proves the reset.
     #[test]
-    fn an_unused_window_that_slides_along_is_no_reset() {
+    fn a_week_reset_elsewhere_counts_although_much_of_it_is_used_again() {
         let now = 1_800_000_000;
-        let week_end = now + 3 * 86_400;
-        let read = |at: u64| UsageSnapshot {
+        let monday = now + 3 * 86_400;
+        let read = |at, used| UsageSnapshot {
             observed_at_secs: at,
-            five_hour: five_hours(0, at + 5 * 3_600),
-            weekly: week(9_900, week_end),
+            weekly: week(used, monday),
             ..Default::default()
         };
-        let limited = at_a_limit(ProviderKind::Codex, read(now - 600), now + 3_000);
-        assert!(!session_window_renewed(&limited, &read(now), now));
+        let limited = at_a_limit(ProviderKind::Claude, read(now - 80_000, 10_000), monday);
+        assert!(!session_window_renewed(&limited, &read(now, 9_800), now));
+        assert!(session_window_renewed(&limited, &read(now, 6_000), now));
+    }
+
+    // [usage.login] A login that rested has an unused session window before and after. Codex
+    // moves its reset time with every reading, and Claude names none. Neither says anything
+    // about the week that ran out.
+    #[test]
+    fn an_unused_window_beside_the_full_week_is_no_reset() {
+        let now = 1_800_000_000;
+        let week_end = now + 3 * 86_400;
+        let codex = |at: u64| five_hours(0, at + 5 * 3_600);
+        let claude = |_: u64| {
+            five_hours(0, 0).map(|window| QuotaWindow {
+                resets_at_secs: None,
+                ..window
+            })
+        };
+        let windows: [(ProviderKind, &dyn Fn(u64) -> Option<QuotaWindow>); 2] = [
+            (ProviderKind::Codex, &codex),
+            (ProviderKind::Claude, &claude),
+        ];
+        for (provider, unused) in windows {
+            let read = |at: u64| UsageSnapshot {
+                observed_at_secs: at,
+                five_hour: unused(at),
+                weekly: week(9_900, week_end),
+                ..Default::default()
+            };
+            let limited = at_a_limit(provider, read(now - 600), now + 3_000);
+            assert!(
+                !session_window_renewed(&limited, &read(now), now),
+                "{provider:?}"
+            );
+        }
     }
 
     // [usage.login] A new week doesn't bring back a session window that ran out.
