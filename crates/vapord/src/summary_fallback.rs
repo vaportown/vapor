@@ -29,10 +29,7 @@ pub(super) struct Receipt {
 
 impl Job<'_> {
     pub(super) fn fallbacks(&self) -> &[Fallback] {
-        match &self.authority {
-            Authority::Automatic(approval) => &approval.job.policy.fallbacks,
-            Authority::Manual(_) => &[],
-        }
+        &self.approval.job.policy.fallbacks
     }
 
     pub(super) async fn choose<'i>(
@@ -41,10 +38,7 @@ impl Job<'_> {
         input: &'i Input<'i>,
         abbreviated: Option<&'i Input<'i>>,
     ) -> Result<Selection<'i>, &'static str> {
-        let choice = match &self.authority {
-            Authority::Automatic(a) => Some(&a.job.policy.choice),
-            Authority::Manual(_) => None,
-        };
+        let choice = &self.approval.job.policy.choice;
         let mut blocked =
             match qualified(self.state, self.db, &self.grant, session.clone(), choice).await {
                 Ok(seat) => {
@@ -62,10 +56,7 @@ impl Job<'_> {
             deferred.push(ProviderKind::Claude);
         }
         for &destination in self.fallbacks() {
-            let Authority::Automatic(approval) = &self.authority else {
-                return Err("withdrawn");
-            };
-            if !automatic::current(self.state, approval).await {
+            if !automatic::current(self.state, &self.approval).await {
                 return Err("withdrawn");
             }
             let family = match destination {
@@ -208,11 +199,8 @@ impl Job<'_> {
     }
 
     async fn check_local_approval(&self) -> Result<(), &'static str> {
-        let Authority::Automatic(approval) = &self.authority else {
-            return Err("withdrawn");
-        };
         let db = self.db.clone();
-        let approval = approval.clone();
+        let approval = self.approval.clone();
         crate::blocking::run(move || {
             db.with_summary_approval(&approval, DaemonState::now_secs(), || ())
         })
@@ -228,15 +216,12 @@ impl Job<'_> {
         model: &str,
         lineage: (u64, u64),
     ) -> Result<Reserved, &'static str> {
-        let Authority::Automatic(approval) = &self.authority else {
-            return Err("withdrawn");
-        };
-        if !approval.job.policy.fallbacks.contains(&Fallback::Opencode)
-            || !automatic::current(self.state, approval).await
+        let approval = self.approval.clone();
+        if !self.fallbacks().contains(&Fallback::Opencode)
+            || !automatic::current(self.state, &approval).await
         {
             return Err("withdrawn");
         }
-        let approval = approval.clone();
         let history = history_op(&self.history, Ok).await?;
         let model = model.to_owned();
         let db = self.db.clone();

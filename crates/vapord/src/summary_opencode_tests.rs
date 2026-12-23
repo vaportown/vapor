@@ -208,7 +208,7 @@ async fn full_context_wins_then_one_shorter_turn_can_reach_the_same_checked_weig
 async fn only_the_checked_local_weights_receive_one_tool_free_request() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use vapor_search::history::DigestSource;
-    use vapor_store::mission_effects::digest::Reserved;
+    use vapor_store::summaries::digest::Reserved;
     let allowed = Arc::new(AtomicBool::new(true));
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let tags = Arc::new(Mutex::new(json!({"models":[weights()]})));

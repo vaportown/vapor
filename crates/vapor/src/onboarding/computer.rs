@@ -300,6 +300,14 @@ impl Computer for ThisComputer {
             _ => Err(format!("Open {page} in your browser.")),
         }
     }
+
+    fn lacks_key(&self) -> bool {
+        crate::rex::is_inside_rex() && !crate::rex::settings::has_key()
+    }
+
+    fn add_key(&self) -> Result<(), String> {
+        crate::rex::settings::add_key()
+    }
 }
 
 #[cfg(test)]
@@ -537,6 +545,21 @@ mod tests {
             fs::write(home.0.join("no-browser"), "").unwrap();
             let named = Err(format!("Open {page} in your browser."));
             assert_eq!(apart(|| computer.show_page(codex)), named);
+        });
+    }
+
+    #[test]
+    fn outside_rex_no_key_can_go_to_the_screen() {
+        alone(|home| async move { assert!(!computer(&home).lacks_key()) });
+    }
+
+    #[test]
+    fn a_screen_in_rex_can_have_a_key_that_goes_to_it() {
+        alone_in_shell(&[("REX_BLOCK", "pane")], |home| async move {
+            let computer = computer(&home);
+            assert!(computer.lacks_key());
+            assert_eq!(computer.add_key(), Ok(()));
+            assert!(!computer.lacks_key());
         });
     }
 

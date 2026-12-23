@@ -65,9 +65,7 @@ impl Job<'_> {
         generation: u64,
         previous: u64,
     ) -> Result<Publication, &'static str> {
-        let Authority::Automatic(approval) = &self.authority else {
-            return Err("withdrawn");
-        };
+        let approval = self.approval.clone();
         let sid = &self.grant.session_id;
         let request = json!({
             "session_id": sid, "exchange_id": next_id,
@@ -94,10 +92,9 @@ impl Job<'_> {
             finalized: None,
         };
         self.verify_context(&record, generation, previous).await?;
-        if !automatic::current(self.state, approval).await {
+        if !automatic::current(self.state, &approval).await {
             return Err("withdrawn");
         }
-        let approval = approval.clone();
         let grant = self.grant.clone();
         let store = self.db.clone();
         let host = self.host.clone();
