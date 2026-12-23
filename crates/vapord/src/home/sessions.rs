@@ -921,8 +921,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         .and_then(|v| serde_json::from_value::<Launched>(v.clone()).ok())
         .filter(|ran| ran.client == client);
     // A client can get less than what was chosen. Codex has Ultra among its levels, and Claude
-    // Code's report has only its level.
+    // Code's report has only its level. It gets Ultra whenever the session's choice has it.
     let ultra = match &launch {
+        Some(_) if client == Client::Claude && Started::is_kept_up(task) => {
+            Started::of(task).is_some_and(|choice| choice.ultra == Some(true))
+        }
         Some(ran) if ran.changed || client == Client::Codex => ran.effort == Some(Effort::Ultra),
         _ => started.as_ref().is_some_and(|s| s.ultra == Some(true)),
     };
