@@ -292,7 +292,7 @@ fn a_judge_never_decides_on_a_change_that_is_longer_than_its_pane() {
  ❯ 1. Yes
    2. No
 
- Esc to cancel · Tab to amend";
+ Tab to amend · Esc to cancel";
         let mut all: Vec<String> = above.into_iter().chain([dashed.clone()]).collect();
         all.extend(change.chain([dashed]));
         all.extend(below.lines().map(str::to_owned));
