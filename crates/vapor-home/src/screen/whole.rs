@@ -1008,6 +1008,43 @@ fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
     assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
 }
 
+// [screen.fast]
+#[test]
+fn a_row_shows_nothing_that_the_screen_stopped_asking_about() {
+    let mut home = sample::busy();
+    let mut screen = opened(home.clone(), true, 80, 40);
+    screen.frame();
+    screen.settle(1_000);
+    // The sessions have closed by the time the feed starts again, and a search finds them.
+    let sessions = std::mem::take(&mut home.sessions);
+    home.version += 1;
+    screen.daemon(all(home), 2_000);
+    screen.frame();
+    screen.effects();
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    screen.input(Input::Key(find), 3_000);
+    screen.frame();
+    let asked = screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(number, HomeRequest::FindClosed { .. }) => Some(number),
+            _ => None,
+        });
+    let found = HomeReply::Found {
+        sessions,
+        chapters: Vec::new(),
+    };
+    screen.daemon(FromDaemon::Reply(asked.unwrap(), found), 3_000);
+    let words = "Compacting its conversation";
+    assert!(text(&mut screen).contains(words));
+    screen.settle(4_000);
+    assert!(!text(&mut screen).contains(words));
+}
+
 #[test]
 fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     let find = Key {
