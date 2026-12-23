@@ -423,6 +423,36 @@ fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
 }
 
 #[test]
+fn a_failed_look_is_retried_but_a_denied_look_stops() {
+    let (listener, at) = listener();
+    let daemon = link(at);
+    let (into, from) = channel();
+    daemon.listen(into.clone());
+    let (mut feed, ..) = accept(&listener);
+    answer(&mut feed, 200, &all());
+    assert!(is_all(next(&from)));
+
+    let look = HomeRequest::Look {
+        sessions: Vec::new(),
+    };
+    daemon.ask(7, look, into);
+    let server = std::thread::spawn(move || {
+        let (mut first, _, body) = accept(&listener);
+        answer(
+            &mut first,
+            200,
+            r#"{"result":"refused","why":"failed","say":"Try again"}"#,
+        );
+        drop(first);
+        let (mut retry, _, again) = accept(&listener);
+        assert_eq!(again, body);
+        answer(&mut retry, 403, "");
+    });
+    assert!(refusal(next(&from)).contains("403"));
+    server.join().unwrap();
+}
+
+#[test]
 fn an_earlier_daemon_gets_only_the_latest_look_after_a_failure() {
     let (listener, at) = listener();
     let daemon = link(at);

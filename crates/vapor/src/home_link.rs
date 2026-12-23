@@ -559,7 +559,7 @@ impl Daemon {
             .map_err(|_| UNSURE)?
     }
 
-    /// Once authenticated, a refusal is an answer.
+    /// Only a look can be repeated after the daemon reports a failure.
     async fn post(
         &self,
         target: &str,
@@ -583,7 +583,13 @@ impl Daemon {
             .read_to_end(&mut reply)
             .await
             .map_err(|_| Failed::Lost)?;
-        serde_json::from_slice(&reply).map_err(|_| Failed::Lost)
+        match serde_json::from_slice(&reply).map_err(|_| Failed::Lost)? {
+            HomeReply::Refused {
+                why: Refusal::Failed,
+                ..
+            } if look => Err(Failed::Lost),
+            reply => Ok(reply),
+        }
     }
 
     /// A restarting daemon can accept a connection before it replaces the local token.
