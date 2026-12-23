@@ -399,8 +399,13 @@ fn release(family: Family, home: &Home) -> String {
     release.unwrap_or_else(|| picker::full(family, home))
 }
 
-/// ` max with Ultra`, to stand behind a model.
-fn level_in_words(effort: Option<Effort>, ultra: bool) -> String {
+/// ` max with Ultra`, to stand behind a model. Codex counts Ultra among its levels, as the one
+/// above `max`.
+pub(crate) fn level_in_words(effort: Option<Effort>, ultra: bool) -> String {
+    let (effort, ultra) = match effort {
+        Some(Effort::Ultra) => (Some(Effort::Max), true),
+        effort => (effort, ultra),
+    };
     let effort = effort.map_or(String::new(), |effort| format!(" {}", effort.name()));
     let ultra = if ultra { " with Ultra" } else { "" };
     format!("{effort}{ultra}")

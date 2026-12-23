@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
 use vapor_core::choice;
-use vapor_proto::home::{Choice, Effort, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
+use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
 
 const HINT: &str = "Describe the work";
 const TOO_LONG: &str = "A prompt holds 1 MB. Save this as a file and name the file.";
@@ -275,9 +275,8 @@ fn runs(started: &Started, home: &Home) -> String {
     let mut words = match &session.launch {
         Some(ran) if ran.changed => {
             let family = choice::release(&ran.model).map(|(family, _)| family.name());
-            let level = ran.effort.map_or("", Effort::name);
-            let ran = format!("{} {level}", family.unwrap_or(&ran.model));
-            format!("{}, not {wished},", ran.trim_end())
+            let level = ends::level_in_words(ran.effort, false);
+            format!("{}{level}, not {wished},", family.unwrap_or(&ran.model))
         }
         _ => wished,
     };
@@ -829,9 +828,10 @@ impl Prompt {
             return false;
         }
         let (start, why) = self.unsent.remove(0);
-        self.field.restore(start.field.clone());
+        // Undo still leads to what was cleared before it.
+        self.field.bring(start.field.clone());
+        self.origins.redo.clear();
         self.history.edited();
-        self.origins = Origins::default();
         self.pick = Pick::of(&start.choice);
         self.from.clone_from(&start.from);
         self.again = Some(start);

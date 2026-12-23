@@ -51,7 +51,7 @@ pub enum Tone {
     Match,
     /// Something runs. Green, and a piece that is only `●` in this tone breathes.
     Working,
-    /// The microphone is open. This `●` is orange, and it breathes as well.
+    /// The microphone is open. This `●` is orange.
     Live,
     /// Something has stopped, and only the person can get it going again. This is red, and
     /// nothing else is: what goes on by itself, such as at the next reset, is dim.
