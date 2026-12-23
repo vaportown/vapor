@@ -144,8 +144,10 @@ def one_sign_in(home):
     home.start_daemon()
     me.misses("The daemon isn't running")
     home.check(press() == waits, "the second press brought another tab forward")
-    tabs = [name for _, _, tabs in home.app.tree() for _, name, _ in tabs if name.startswith("Sign in to")]
-    home.check(len(tabs) == 1, f"the sign-ins in Rex are {tabs}")
+
+    def open_now():
+        return [name for _, _, tabs in home.app.tree() for _, name, _ in tabs if name.startswith("Sign in to")]
+    home.check(len(open_now()) == 1, f"the sign-ins in Rex are {open_now()}")
     home.app.key("enter")
-    home.check(comes(lambda: home.app.front_tab() != waits, 15), "the finished sign-in stays open")
+    home.check(comes(lambda: not open_now(), 15), "the finished sign-in stays open")
     me.misses("signed out", within=60)
