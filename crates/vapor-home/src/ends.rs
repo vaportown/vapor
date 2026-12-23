@@ -342,7 +342,7 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
 }
 
 /// The keys while somebody speaks, and what Enter starts, which the heading doesn't say then.
-pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home, cx: &Cx) -> Foot {
+pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home) -> Foot {
     let choice = pick.choice(home);
     let words = match choice.target {
         Target::Mission => Token::new(Tone::Dim, "a mission").or(40, ""),

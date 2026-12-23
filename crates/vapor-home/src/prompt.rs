@@ -848,6 +848,9 @@ impl Prompt {
             let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
             if taken {
                 self.under = Under::Nothing;
+                if key.code == Code::F2 {
+                    self.said = None;
+                }
                 if changed && matches!(key.code, Code::Esc | Code::Char('c')) {
                     self.say(Tone::Dim, "Ctrl+Z brings your words back.", 0);
                 }
@@ -1176,7 +1179,7 @@ impl Part for Prompt {
             };
             let enter = ends::key(cx, "Enter", "↵");
             let keys = self.voice.keys(&now, enter, "start", taps);
-            return ends::foot_of_voice(keys, &self.pick, home, cx);
+            return ends::foot_of_voice(keys, &self.pick, home);
         }
         // The name that is being typed goes away, so it is no prompt yet.
         let text = self.field.text();

@@ -316,7 +316,8 @@ fn no_width_cuts_a_word_of_the_voice() {
                     let lines = t.lines();
                     for row in [&lines[0], lines.last().unwrap()] {
                         let text = row.text();
-                        assert!(text.width() <= width.into(), "{width}: {text}");
+                        let cells = picker::width(&row.left) + picker::width(&row.right);
+                        assert!(cells <= width.into(), "{width}: {text}");
                         for word in text.split_whitespace() {
                             let known = whole.contains(word)
                                 || word.starts_with("0:0")
