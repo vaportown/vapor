@@ -493,10 +493,6 @@ struct RuntimeNotes {
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
     auto_claim_reset: std::sync::atomic::AtomicBool,
-    /// `forum.wake_by_event`, read from `VAPOR_FORUM_WAKE_BY_EVENT` at start.
-    forum_wake_by_event: std::sync::atomic::AtomicBool,
-    /// An extra Mission turn requires an explicit host choice at startup.
-    mission_checkpoint_reminders: bool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
@@ -587,12 +583,6 @@ impl Default for RuntimeNotes {
                 std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
             )
             .into(),
-            forum_wake_by_event: crate::missions::forum_wake::enabled(
-                std::env::var("VAPOR_FORUM_WAKE_BY_EVENT").ok().as_deref(),
-            )
-            .into(),
-            mission_checkpoint_reminders: std::env::var_os("VAPOR_MISSION_CHECKPOINT_REMINDERS")
-                .is_some_and(|value| value == "1"),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
             browser_reset_lock: Mutex::default(),
@@ -901,7 +891,6 @@ impl DaemonState {
         if let Err(err) = db.enable_search_log() {
             eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
         }
-        self.follow_forum_switch(&db);
         crate::home::missions::move_old(self, &db);
         *slot = Some(db.clone());
         Ok(db)
@@ -5077,20 +5066,12 @@ impl DaemonState {
         &self.inner.runtime.hook_judge_standby
     }
 
-    pub(crate) fn mission_checkpoint_reminders(&self) -> bool {
-        self.inner.runtime.mission_checkpoint_reminders
-    }
-
     pub(crate) fn runtime_connections(&self) -> &crate::connections::ConnectionNotes {
         &self.inner.runtime.connections
     }
 
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
         &self.inner.runtime.auto_claim_reset
-    }
-
-    pub(crate) fn forum_wake_flag(&self) -> &std::sync::atomic::AtomicBool {
-        &self.inner.runtime.forum_wake_by_event
     }
 
     pub(crate) async fn account(&self, id: &AccountId) -> Option<AccountRecord> {

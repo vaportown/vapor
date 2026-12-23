@@ -1649,12 +1649,7 @@ mod tests {
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/selection",
             "/v1/routing/review",
-            "/v1/missions/commands",
-            "/v1/missions/runs/a/checkpoint",
-            "/v1/missions/runs/a/context",
-            "/v1/missions/runs/a/question",
-            "/v1/missions/runs/a/capacity",
-            "/v1/fuel-pools/commands",
+            "/v1/mission",
         ] {
             let request = Request::post(path)
                 .header("authorization", "Bearer person")

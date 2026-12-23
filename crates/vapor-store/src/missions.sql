@@ -1,4 +1,4 @@
--- A mission is a brief, a log, one chat, and some workers. See missions/record.rs.
+-- A mission is a brief, a log, one chat, and some workers. See missions.rs.
 CREATE TABLE IF NOT EXISTS missions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
