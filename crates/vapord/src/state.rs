@@ -3996,9 +3996,28 @@ impl DaemonState {
     /// `use_reserve` lets this one session use what is left for mission managers.
     pub(crate) async fn acquire_from(
         &self,
+        req: AcquireLeaseRequest,
+        local: bool,
+        use_reserve: bool,
+    ) -> io::Result<Option<Lease>> {
+        self.acquire_by(req, local, use_reserve, false).await
+    }
+
+    /// For a session that opens again while no login of its client has room.
+    pub(crate) async fn acquire_at_limit(
+        &self,
+        req: AcquireLeaseRequest,
+        local: bool,
+    ) -> io::Result<Option<Lease>> {
+        self.acquire_by(req, local, false, true).await
+    }
+
+    async fn acquire_by(
+        &self,
         mut req: AcquireLeaseRequest,
         local: bool,
         use_reserve: bool,
+        at_limit: bool,
     ) -> io::Result<Option<Lease>> {
         if local
             && req.allow_cross_provider
@@ -4044,17 +4063,17 @@ impl DaemonState {
             let slot = vapor_providers::antigravity::slot_admission(&ledger, &req, local, || {
                 Some(self.host_id().clone())
             });
-            let reserve = crate::home::usage::reserve(self, ledger.accounts(), now);
-            let reserve = reserve.filter(|_| !use_reserve);
-            let acquired = ledger.acquire_with_selection(
-                &req,
-                now,
-                &self.inner.policy,
-                vapor_core::lease::LeaseSelection {
+            let acquired = if at_limit {
+                ledger.acquire_at_limit(&req, now, &slot)
+            } else {
+                let reserve = crate::home::usage::reserve(self, ledger.accounts(), now);
+                let reserve = reserve.filter(|_| !use_reserve);
+                let selection = vapor_core::lease::LeaseSelection {
                     slot: &slot,
                     reserve: reserve.as_deref(),
-                },
-            );
+                };
+                ledger.acquire_with_selection(&req, now, &self.inner.policy, selection)
+            };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);
             }
