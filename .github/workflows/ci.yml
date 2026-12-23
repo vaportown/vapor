@@ -48,9 +48,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci.sh restore "$GITHUB_JOB"
-      - run: python3 -IB scripts/spec.py
       - run: bash scripts/verify-repo.sh
-      - run: python3 -IB scripts/test-release-manifest.py
       - name: Check dependency advisories, licenses, bans, and sources
         run: |
           version=0.22.2

@@ -107,6 +107,22 @@ jobs:
             "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" \
             "$prefix/$helper" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
 
+      - name: Time the screen and check SQLite allocation on static Linux
+        if: endsWith(matrix.target, '-musl')
+        run: bash scripts/check-static-perf.sh "$TARGET"
+
+      - name: Measure dispatch, approvals, event writes, and terminal parsing
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          perf=(cargo test --locked --release --target "$TARGET" -p vapor-sim --test perf_budgets)
+          "${perf[@]}" --no-run
+          # Flush build output before measuring durable writes.
+          sync
+          "${perf[@]}" -- --nocapture | python3 -IB scripts/check-metrics.py \
+            route_dispatch_us_p99 approval_menu_ms_p95 approval_fast_allow_ms_p95 \
+            event_append_us_p95 event_append_memory_us_p95 vt_parse_mb_per_sec
+
       - name: Smoke-test the packaged native binaries
         shell: bash
         run: |
@@ -114,10 +130,6 @@ jobs:
             *-musl) python3 scripts/test-release-archive.py "$TARGET" ;;
             *) python3 scripts/test-release-archive.py --package-only "$TARGET" ;;
           esac
-
-      - name: Check SQLite allocation and speed on static Linux
-        if: endsWith(matrix.target, '-musl')
-        run: bash scripts/check-static-perf.sh "$TARGET"
 
       # Measure the tag build without replacing the pull request's archive.
       - name: Check official build sizes before a release
