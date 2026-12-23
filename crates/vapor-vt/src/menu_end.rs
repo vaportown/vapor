@@ -21,6 +21,8 @@ const KEY_ROWS: usize = 4;
 /// The most rows between the key row and a choice: the description of that choice, or what
 /// the client says about the menu.
 const CHOICE_REACH: usize = 16;
+/// The most rows that a narrow terminal wraps Antigravity's footer into.
+const FOOTER_ROWS: usize = 3;
 
 /// Whether `lines`, the whole of a terminal `cols` wide, end in a menu or a form that waits
 /// for the person.
@@ -29,7 +31,7 @@ pub fn menu_waits(provider: ProviderKind, lines: &[String], cols: usize) -> bool
     match provider {
         ProviderKind::ClaudeCode => {
             claude_screen::composer(lines).is_none()
-                && (ends_in_keys(lines, cols, '❯') || ends_in_choices(lines, '❯'))
+                && (ends_in_keys(lines, cols, '❯') || ends_in_choices(lines, '❯', true))
         }
         // In Codex a draft of numbered lines looks like choices.
         ProviderKind::Codex => match codex_screen::split_side_panes(lines) {
@@ -44,15 +46,20 @@ pub fn menu_waits(provider: ProviderKind, lines: &[String], cols: usize) -> bool
             let is_footer = |row: &str| {
                 antigravity_screen::model_footer(row)
                     || antigravity_screen::only_model(row)
-                    || starts_with_ci(row.trim_start(), "esc to cancel")
+                    || ["esc to cancel", "? for shortcuts"]
+                        .iter()
+                        .any(|keys| starts_with_ci(row.trim_start(), keys))
             };
-            let end = lines
-                .iter()
-                .rposition(|row| !is_blank(row) && !is_decorative(row) && !is_footer(row))
-                .map_or(0, |last| last + 1);
-            let menu = &lines[..end];
-            antigravity_screen::composer_rows(lines).is_none()
-                && (ends_in_keys(menu, cols, '>') || ends_in_choices(menu, '>'))
+            let footer = (0..lines.len())
+                .rev()
+                .filter(|at| !is_blank(&lines[*at]))
+                .take_while(|at| !is_decorative(&lines[*at]))
+                .take(FOOTER_ROWS)
+                .filter(|at| is_footer(&lines[*at]))
+                .last();
+            let menu = &lines[..footer.unwrap_or(lines.len())];
+            !antigravity_screen::ends_in_editor(menu)
+                && (ends_in_keys(menu, cols, '>') || ends_in_choices(menu, '>', false))
         }
     }
 }
@@ -94,15 +101,19 @@ fn ends_in_keys(lines: &[String], cols: usize, pointer: char) -> bool {
 }
 
 /// Whether the last rows are numbered choices with one pointer, and at most a few rows that
-/// the client says about them. Claude Code draws some menus without a key row.
-fn ends_in_choices(lines: &[String], pointer: char) -> bool {
-    let rows: Vec<&str> = lines
+/// the client says about them. Claude Code draws some menus without a key row. In a client
+/// whose menus are `indented`, a pointer at the left edge marks what the person sent.
+fn ends_in_choices(lines: &[String], pointer: char, indented: bool) -> bool {
+    let (rows, bare): (Vec<&String>, Vec<&str>) = lines
         .iter()
-        .map(|row| strip_box_frame(row))
-        .filter(|row| !row.is_empty() && !is_decorative(row))
-        .collect();
-    numbered(&rows, rows.len(), pointer).is_some_and(|choices| {
-        choices.iter().filter(|choice| choice.pointed).count() == 1
+        .map(|row| (row, strip_box_frame(row)))
+        .filter(|(_, bare)| !bare.is_empty() && !is_decorative(bare))
+        .unzip();
+    numbered(&bare, bare.len(), pointer).is_some_and(|choices| {
+        let mut pointed = choices.iter().filter(|choice| choice.pointed);
+        let one = pointed.next().map(|choice| rows[choice.row]);
+        one.is_some_and(|row| !(indented && row.starts_with(pointer)))
+            && pointed.next().is_none()
             && choices[1..]
                 .last()
                 .is_some_and(|last| rows.len() <= last.row + 1 + KEY_ROWS)
@@ -295,13 +306,20 @@ mod tests {
                 ClaudeCode,
                 "❯ 1. Sort the parts.\n⏺ Done.\nShowing detailed transcript · ctrl+o to toggle",
             ),
+            // What the person sent stands at the left edge.
+            (
+                ClaudeCode,
+                "❯ 1. Sort the parts.\n  2. Count the parts.\nShowing detailed transcript · ctrl+o to toggle",
+            ),
             // One choice is a list, and two pointers are a conversation.
-            (ClaudeCode, "❯ 1. Sort the parts."),
-            (ClaudeCode, "❯ 1. Sort the parts.\n❯ 2. Count the parts."),
-            (ClaudeCode, "  1. Sort the parts.\n  2. Count the parts."),
+            (ClaudeCode, " ❯ 1. Sort the parts."),
+            (ClaudeCode, " ❯ 1. Sort the parts.\n ❯ 2. Count the parts."),
+            (ClaudeCode, "   1. Sort the parts.\n   2. Count the parts."),
             // A person reads this. Nothing waits for an answer.
             (ClaudeCode, "  Usage: 40 percent.\n\n  Esc to close"),
             (Codex, samples::CODEX_USAGE_LIMIT),
+            // Codex goes on with what the person types.
+            (Codex, samples::CODEX_RECAP_CARD),
             (
                 Codex,
                 "• Press enter to continue\n› Go on\n  GPT-6 high · ~/work\n  ← for agents",
@@ -326,6 +344,29 @@ mod tests {
             (Antigravity, ""),
         ] {
             assert!(!menu_waits(provider, &rows(screen), 80), "{screen}");
+        }
+    }
+
+    /// A narrow terminal wraps Antigravity's footer. The editor above it still has the
+    /// keyboard.
+    #[test]
+    fn a_wrapped_footer_is_no_key_row() {
+        let rule = "─".repeat(80);
+        let list = "> 1. Sort the parts.\n  2. Count the parts.";
+        for keys in ["esc to cancel", "? for shortcuts"] {
+            for draft in [">", "> Go on", list] {
+                let screen = format!(
+                    "{list}\n● Done.\n{rule}\n{draft}\n{rule}\n{keys}  auto · Gemini 4 Carbon · medium"
+                );
+                for cols in 20..=80 {
+                    let drawn = narrowed(&screen, cols);
+                    assert!(
+                        !menu_waits(Antigravity, &drawn, cols),
+                        "{cols} columns:\n{}",
+                        drawn.join("\n")
+                    );
+                }
+            }
         }
     }
 

@@ -680,6 +680,11 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
     read_composer_rows(lines, true)
 }
 
+/// Whether `lines`, a screen without the footer, end in the editor.
+pub(crate) fn ends_in_editor(lines: &[String]) -> bool {
+    read_composer_rows(lines, false).is_some()
+}
+
 fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<ComposerRows<'_>> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
     let start = end.saturating_sub(COMPOSER_TAIL_ROWS);

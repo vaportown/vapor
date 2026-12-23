@@ -12,6 +12,8 @@
 //! The layouts are the clients' own, reduced to the rows a reading depends on. They are not
 //! recordings.
 
+use crate::ProviderKind;
+
 /// Claude Code with an empty composer: `ClaudeCodeState::EmptyInputBox`.
 pub const CLAUDE_IDLE: &str = "\x1b[2J\x1b[H⏺ Done.\r\n\r\n────────────────────────────────────────\r\n❯ \r\n────────────────────────────────────────\r\n  ? for shortcuts";
 
@@ -127,6 +129,44 @@ pub const CLAUDE_ACCOUNT_COPY_QUESTION: &str = "\x1b[2J\x1b[H▔▔▔▔▔▔�
 /// [`crate::read_account_copy_question`]. Continuing takes Up, then Enter.
 pub const CLAUDE_ACCOUNT_COPY_CONFIRM: &str = "\x1b[2J\x1b[H▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\r\n  Copy this session to user@example.com?\r\n\r\n  Continuing this conversation in a new account shares\r\n  its history, including the files that Claude read,\r\n  with that account.\r\n\r\n    Continue\r\n  ❯ Go Back\r\n\r\n  Enter to confirm · Esc to cancel";
 
+/// `provider` asking to run a command of `lines` rows, from `rm -f build/part-01.o` on, with
+/// the pointer on the choice that allows it once. A terminal without room for all of it keeps
+/// the last rows, as the clients do.
+pub fn command_request(provider: ProviderKind, lines: usize) -> String {
+    let command = |first: &str, next: &str| {
+        let rows = (1..=lines).map(|n| {
+            let margin = if n == 1 { first } else { next };
+            format!("{margin}rm -f build/part-{n:02}.o\r\n")
+        });
+        rows.collect::<String>()
+    };
+    let rule = |c: &str| c.repeat(60) + "\r\n";
+    let dialog = match provider {
+        ProviderKind::ClaudeCode => {
+            rule("─")
+                + " Bash command\r\n Clean the parts\r\n\r\n"
+                + &rule("╌")
+                + &command(" ", " ")
+                + &rule("╌")
+                + "\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. Yes, and don't ask again for rm commands\r\n   3. No\r\n\r\n Tab to amend · Esc to cancel"
+        }
+        ProviderKind::Codex => {
+            String::from(
+                "  Would you like to run the following command?\r\n\r\n  Reason: Clean the parts\r\n\r\n",
+            ) + &command("  $ ", "  ")
+                + "\r\n› 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel"
+        }
+        ProviderKind::Antigravity => {
+            String::from("Command\r\n")
+                + &rule("─")
+                + "\r\nRequesting permission for:\r\n"
+                + &command("   ", "   ")
+                + "\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. Yes, and always allow for commands like 'rm'\r\n  3. No, cancel\r\n\r\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\r\nesc to cancel         auto · Gemini 4 Carbon · medium"
+        }
+    };
+    format!("\x1b[2J\x1b[H{dialog}")
+}
+
 /// The account the account-copy samples are signed in to.
 pub const LOGIN: &str = "user@example.com";
 
@@ -140,8 +180,8 @@ pub const FOLDER: &str = "/tmp/vapor-fixture/project";
 mod tests {
     use super::*;
     use crate::{
-        AntigravityState, ClaudeCodeState, CodexState, FolderStep, ProviderKind,
-        ScreenClassification, VtScreen, classify, read_folder_question,
+        AntigravityState, ClaudeCodeState, CodexState, FolderStep, ScreenClassification, VtScreen,
+        classify, read_folder_question,
     };
 
     fn shown(frame: &str) -> VtScreen {

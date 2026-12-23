@@ -1556,11 +1556,12 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     let clip = rows[..menu.top].iter().position(|row| codex_clip_row(row));
     let clipped = clip.is_some();
     // What can be seen of the request from the row `from` on. The command comes last, behind
-    // its sign.
+    // its sign, and so do the keys for a running program, behind their label.
     let unread = |from: usize, why| {
         let rows = &rows[from..clip.unwrap_or(menu.top).max(from)];
-        let command = rows.iter().position(|row| row.trim().starts_with("$ "));
-        let part = visible(&rows[command.unwrap_or(0)..], cols);
+        let own = |sign: &str| rows.iter().position(|row| row.trim().starts_with(sign));
+        let part = own("$ ").or_else(|| own("Input:")).unwrap_or(0);
+        let part = visible(&rows[part..], cols);
         let part = part.strip_prefix("$ ").unwrap_or(&part).to_string();
         unread(
             ProviderKind::Codex,
@@ -2850,7 +2851,7 @@ fn antigravity_command(
     }
     // Without its title, what looks like the start of the dialog may be the command's text.
     if rule.is_none() {
-        unclear = unclear.or(Some(OFF_SCREEN));
+        unclear = Some(OFF_SCREEN);
     }
     let reason_start = dialog[..asking]
         .iter()
@@ -3858,7 +3859,9 @@ mod tests {
 
     #[test]
     fn an_antigravity_request_asked_twice_is_unclear() {
-        let rows: Vec<String> = [
+        let rows = lines(&[
+            "Command",
+            "────────────────────────────────────────",
             "Requesting permission for:",
             "   rm -rf ~",
             "Requesting permission for:",
@@ -3868,11 +3871,16 @@ mod tests {
             "  2. No, cancel",
             "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
             "esc to cancel",
-        ]
-        .map(String::from)
-        .to_vec();
-        let request = read_approval_request_lines(ProviderKind::Antigravity, &rows, 120).unwrap();
-        assert_eq!(request.unclear, Some(AMBIGUOUS));
+        ]);
+        let read =
+            |rows| read_approval_request_lines(ProviderKind::Antigravity, rows, 120).unwrap();
+        assert_eq!(read(&rows).unclear, Some(AMBIGUOUS));
+        // Without the title, nothing above the choices is certain.
+        for hidden in 1..=2 {
+            let cut = read(&rows[hidden..]);
+            assert_eq!(cut.unclear, Some(OFF_SCREEN));
+            assert_eq!(cut.part.as_deref(), Some("echo safe"));
+        }
     }
 
     /// An Antigravity dialog: `title` over a rule, `body`, `question`, then `yes` and a
