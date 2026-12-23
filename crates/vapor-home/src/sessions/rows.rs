@@ -35,9 +35,10 @@ struct Extras {
 /// From this width on, a row has room for the model with its level beside a title of 35 cells.
 const ROOMY: u16 = 63;
 
-/// The one place that decides how much of the list a number of free rows shows.
-const fn extras(room: usize, titles: usize, rest: usize, names: usize) -> Extras {
-    let names = if titles + rest + names <= room {
+/// The one place that decides how much of the list a number of free rows shows. The names of
+/// the groups come before the second rows, or after this many of them.
+const fn extras(room: usize, titles: usize, rest: usize, names: usize, after: usize) -> Extras {
+    let names = if titles + rest + names + after <= room {
         names
     } else {
         0
@@ -97,9 +98,11 @@ impl Sessions {
             .into_iter()
             .partition(|section| section.head == OUTSIDE);
         let closed = self.can_fold() && home.recently_closed > 0;
-        // One group alone needs no name, and then nothing says that it is folded.
-        let named = groups.len() > 1;
-        let folded = |section: &Section| named && self.folded(&section.head);
+        // The name of one group alone can be missing, and then nothing would say that it is
+        // folded.
+        let several = groups.len() > 1;
+        let folded = |section: &Section| several && self.folded(&section.head);
+        let named = groups.iter().any(|group| !group.head.is_empty());
         let shown = groups.iter().filter(|group| !folded(group));
         let shown: Vec<_> = shown.flat_map(|group| &group.sessions).copied().collect();
 
@@ -125,14 +128,21 @@ impl Sessions {
         let wide: usize = wide.iter().map(|section| 1 + section.sessions.len()).sum();
         let after = shut.len() + usize::from(closed);
         let extras = if self.open {
-            extras(usize::MAX, 0, after, names)
+            extras(usize::MAX, 0, after, names, 0)
         } else {
             let room = usize::from(cx.room.unwrap_or_default());
             let titles = shown.len() + hidden + told + wide;
             if room == 0 {
                 return Vec::new();
             }
-            extras(room, titles, after, names - hidden.min(names))
+            // The name of one group alone says less than what goes on in its sessions.
+            let first = if several {
+                0
+            } else {
+                let second = shown.iter().filter(|s| self.told_rows(&draw, s) == 0);
+                second.count()
+            };
+            extras(room, titles, after, names - hidden.min(names), first)
         };
 
         let mut rows = if self.open {
@@ -145,7 +155,7 @@ impl Sessions {
         for group in &groups {
             let folded = folded(group);
             if named && (extras.names || folded) {
-                rows.push(self.name(group, cx));
+                rows.push(self.name(group, several, cx));
             }
             for session in group.sessions.iter().filter(|_| !folded) {
                 let line = titles.next().unwrap_or_default();
@@ -156,7 +166,7 @@ impl Sessions {
         for section in &rest {
             let folded = self.folded(&section.head);
             if !folded || extras.rest {
-                rows.push(self.name(section, cx));
+                rows.push(self.name(section, true, cx));
             }
             if !folded {
                 let mut titles = self.titles(&draw, &section.sessions).into_iter();
@@ -205,8 +215,9 @@ impl Sessions {
 
     /// The name of a group, as Rex has it. The highlight stops there only while the group is
     /// folded, because it has nothing else to stop at then.
-    fn name(&self, section: &Section, cx: &Cx) -> Row {
-        let folded = self.folded(&section.head);
+    fn name(&self, section: &Section, folds: bool, cx: &Cx) -> Row {
+        let folds = folds && self.can_fold();
+        let folded = folds && self.folded(&section.head);
         let count = section.sessions.len();
         let word = if count == 1 { "session" } else { "sessions" };
         let right = if folded {
@@ -218,7 +229,7 @@ impl Sessions {
         let right = Token::new(Tone::Dim, right).or(1, count.to_string());
         let key = format!("head {}", section.head);
         let line = Line {
-            tap: self.can_fold().then(|| Tap(key.clone())),
+            tap: folds.then(|| Tap(key.clone())),
             key,
             stick: if self.open { Stick::Heading } else { Stick::No },
             ..fit::line(vec![name], vec![right], cx.width)
@@ -249,7 +260,21 @@ impl Sessions {
         }
         let words = |session: &&Session| self.title(draw.home, draw.cx, session);
         let words: Vec<_> = sessions.iter().map(words).collect();
-        fit::table(&words, draw.cx.width)
+        let mut rows = fit::table(&words, draw.cx.width);
+        if !self.has_models(draw.cx) {
+            for (session, row) in sessions.iter().zip(&mut rows) {
+                if let Some(ultra) = tiles::ultra(session) {
+                    end_title(row, &ultra, draw.cx.width);
+                }
+            }
+        }
+        rows
+    }
+
+    /// The preview beside the list has the model in full, so a tight row leaves it out and has
+    /// a longer title.
+    fn has_models(&self, cx: &Cx) -> bool {
+        cx.beside.is_none() || self.is_roomy(cx)
     }
 
     fn title(&self, home: &Home, cx: &Cx, session: &Session) -> (Vec<Token>, Vec<Token>) {
@@ -270,13 +295,13 @@ impl Sessions {
             _ => age(cx.now, session.updated),
         };
         let when = Token::new(Tone::Dim, when).cells(4).ends();
-        // Beside a preview, which says it in full, a tight row names only Ultra.
-        let model = if cx.beside.is_none() || self.is_roomy(cx) {
+        let model = if self.has_models(cx) {
             tiles::model_word(session)
         } else {
-            tiles::ultra(session)
+            Token::none()
         };
-        let right = vec![group, tiles::login(session, home), model, when];
+        let [client, login] = tiles::login(session, home, cx);
+        let right = vec![group, client, login, model, when];
         (left, right)
     }
 
@@ -310,13 +335,12 @@ impl Sessions {
         let id = &*session.id;
         let tap = Some(Tap(format!("open {id}")));
         if self.searches()
-            && let Some(Piece::Text { text, tone, .. }) = line.left.last()
-            && *tone == Tone::Title
+            && let Some(at) = line.left.iter().position(is_title)
+            && let Piece::Text { text, .. } = line.left.remove(at)
         {
-            let title = self.searched(Marked::default(), session, text, Text::Title);
+            let title = self.searched(Marked::default(), session, &text, Text::Title);
             let title = title.pieces(Tone::Title, usize::MAX);
-            line.left.pop();
-            line.left.extend(title);
+            line.left.splice(at..at, title);
         }
         (line.key, line.tap) = (id.into(), tap.clone());
         rows.push((Some(Item::Session(id.into())), line));
@@ -433,6 +457,26 @@ impl Sessions {
                 (None, new(indent, text))
             }));
         }
+    }
+}
+
+fn is_title(piece: &Piece) -> bool {
+    matches!(piece, Piece::Text { tone, .. } if *tone == Tone::Title)
+}
+
+/// Puts a word that few rows have at the end of this row's title, which gives up the cells for
+/// it. In a column of its own, the word would take them from the titles of all rows.
+fn end_title(row: &mut Line, word: &str, width: u16) {
+    let cells = |pieces: &[Piece]| pieces.iter().map(Piece::width).sum::<usize>();
+    let room = usize::from(width).saturating_sub(cells(&row.right) + 2);
+    let Some(at) = row.left.iter().position(is_title) else {
+        return;
+    };
+    let room = room.saturating_sub(cells(&row.left[..at]) + word.width());
+    if let Piece::Text { text, .. } = &mut row.left[at] {
+        *text = cut(text, room.saturating_sub(2));
+        let gap = " ".repeat(room.saturating_sub(text.width()));
+        row.left.push(Piece::new(Tone::Dim, gap + word));
     }
 }
 

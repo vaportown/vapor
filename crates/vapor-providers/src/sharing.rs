@@ -285,7 +285,8 @@ impl<'a> Login<'a> {
                         "another program is changing this login",
                     ));
                 }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                // Each holder is done within a few milliseconds.
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
             }
         }
     }

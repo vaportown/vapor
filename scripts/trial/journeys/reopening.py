@@ -11,6 +11,11 @@ from journeys import journey
 CLOSED = "closed · all"  # The heading, while the list shows only the closed sessions.
 
 
+def opens(home, me, title):
+    """Waits until another tab than Vapor's own is in front. The preview in Vapor's has the title and the last words of the session, too."""
+    until(lambda: home.app.front_tab() != me.tab, f"the tap doesn't open {title}")
+
+
 @journey("sessions.reopen", "sessions.filter", limit=200)
 def closed(home):
     """The person ends a session of each client, and opens it again from the list."""
@@ -29,6 +34,7 @@ def closed(home):
         first = home.client(title)
         me.sees(title, "1 done")
         me.tap(title)
+        opens(home, me, title)
         home.front("Done.")
         home.app.type("/exit")
         home.app.key("enter")
@@ -41,6 +47,7 @@ def closed(home):
         me.tap(title)
         again = until(lambda: next((c for c in home.clients() if c["pid"] != first["pid"]), None), f"{client} doesn't come back")
         home.check(again["client"] == client and again["id"] == first["id"], f"{again['client']} has another conversation")
+        opens(home, me, title)
         home.front(title, "Done.", picture=f"again-{client}")
         opened = home.app.front_tab()
         # Vapor may name the release that the conversation ran with where it named the family before.

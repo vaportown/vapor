@@ -14,6 +14,7 @@ pub(super) fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,
@@ -219,7 +220,7 @@ fn reopening_the_last_session_closes_the_closed_list() {
             let rows = if cx.tiles {
                 let wall = part.tiles(&home, &cx);
                 assert_eq!(wall.groups[0].items, ["s0"]);
-                wall.head
+                wall.field
             } else {
                 part.lines(&home, &cx)
             };
@@ -559,17 +560,46 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
     ends("s0", 47, "Cld·clb Opus     2m");
     ends("s7", 42, "  clb max·u   1m");
     ends("s7", 41, "  clb   1m");
-    // The preview beside the list has the model, so a tight row names only Ultra.
+    // The preview beside the list has the model, so a tight row names only Ultra. No other
+    // title is shorter because of that.
     beside.set(Some((44, 37)));
-    ends("s7", 50, "Cld·clb max·u   1m");
-    ends("s0", 50, "Cld·clb         2m");
-    ends("s7", 42, "  Cld·clb   1m");
+    ends(
+        "s7",
+        50,
+        "● Split billing into its own…  max·u  Cld·clb   1m",
+    );
+    ends(
+        "s2",
+        50,
+        "! Add rate limits to the public API  Cld·clb   3m",
+    );
     // In a pane of 156 columns there is room for both.
     ends("s7", 65, "service  Cld·clb Fable max·u   1m");
     ends("s0", 65, "Cld·clb Opus high     2m");
     let Foot { left, right } = part.foot(&home, &cx(90));
     let foot = fit::line(left, right, 90).text();
     assert!(foot.contains(" · Fable max with Ultra · "), "{foot}");
+}
+
+// [screen.widths]
+#[test]
+fn the_mark_of_a_client_takes_the_place_of_its_letters() {
+    let home = busy();
+    let ends = |pictures, width, end: &str| {
+        let cx = Cx {
+            room: Some(40),
+            pictures,
+            ..cx(width)
+        };
+        let rows = Sessions::default().lines(&home, &cx);
+        let row = rows.iter().find(|line| line.key == "s7").unwrap().text();
+        assert!(row.ends_with(end), "{width}: {row}");
+    };
+    ends(true, 68, "  (Claude) clb Fable max  Ultra   1m");
+    // The mark takes two cells, so it stays in a row that has no room for the letters.
+    ends(true, 45, "  (Claude) clb max·u   1m");
+    ends(false, 45, "  clb max·u   1m");
+    ends(true, 42, "  clb max·u   1m");
 }
 
 // [sessions.reopen]

@@ -896,6 +896,10 @@ impl Part for Sessions {
         }
     }
 
+    fn preview_head(&self, key: &str, home: &Home, cx: &Cx) -> Option<Head> {
+        Some(tiles::heading(self.session_of(key, home)?, home, cx))
+    }
+
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         self.more(key, home, cx)
     }

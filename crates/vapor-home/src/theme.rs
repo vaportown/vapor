@@ -88,6 +88,9 @@ const VISIBLE: f32 = 3.0;
 /// Lines and the empty part of a bar, as a share of the way from the background to the text.
 /// Nobody has to read them.
 const CHROME: f32 = 0.18;
+/// Shades of what has the highlight, and of what the pointer is on or the preview shows.
+pub const MARKED: f32 = 0.09;
+pub const SHOWN: f32 = 0.045;
 
 /// The terminal's own colors for text and background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -203,6 +206,11 @@ impl Theme {
         self.colors.filter(|_| self.depth == Depth::Full)
     }
 
+    /// Pictures are drawn. They need the colors of the text around them.
+    pub fn draws(&self) -> bool {
+        self.pictures && self.shades().is_some()
+    }
+
     /// The terminal's own background.
     pub fn paper(&self) -> Paper {
         self.paper_of(|c| c.paper)
@@ -213,30 +221,15 @@ impl Theme {
         self.paper_of(|c| c.paper.toward(ACCENT, 0.06))
     }
 
-    /// The shade behind the item with the highlight.
-    pub fn marked(&self) -> Paper {
-        self.paper_of(|c| c.shade(0.09))
-    }
-
-    /// The lighter shade behind the item under the pointer, or another one that the preview
-    /// shows.
-    pub fn shown(&self) -> Paper {
-        self.paper_of(|c| c.shade(0.045))
-    }
-
-    /// What a row brings to stand on, if it brings something.
-    pub fn ground(&self, ground: Ground) -> Option<Paper> {
-        match ground {
-            Ground::None => None,
-            Ground::Soft => Some(self.paper_of(|c| c.shade(0.045))),
-            Ground::Alarm => Some(self.paper_of(|c| c.paper.toward(c.alarm(), 0.09))),
-        }
-    }
-
-    /// The red ground of an item that the preview is about. It gets stronger instead of gray,
-    /// because red always means that only the person can get something going again.
-    pub fn alarm_shown(&self) -> Paper {
-        self.paper_of(|c| c.paper.toward(c.alarm(), 0.16))
+    /// What a row stands on, and how much stronger that is: by [`SHOWN`] under the pointer,
+    /// and by [`MARKED`] under the highlight. Red stays red, because it always means that only
+    /// the person can get something going again.
+    pub fn ground(&self, ground: Ground, stronger: f32) -> Paper {
+        self.paper_of(|c| match ground {
+            Ground::None => c.shade(stronger),
+            Ground::Soft => c.shade(SHOWN + stronger),
+            Ground::Alarm => c.paper.toward(c.alarm(), MARKED + stronger),
+        })
     }
 
     fn paper_of(&self, shade: impl Fn(Colors) -> Rgb) -> Paper {
@@ -508,9 +501,11 @@ mod tests {
             prop_assert!(quiet >= READABLE || colors.quiet() == ink, "{quiet}");
             // The same on the terminal's own background and on each shade.
             let theme = Theme { colors: Some(colors), ..Theme::default() };
-            let grounds = [Ground::Soft, Ground::Alarm].map(|g| theme.ground(g).unwrap());
-            let papers = [theme.heading(), theme.marked(), theme.shown(), theme.alarm_shown()];
-            for on in [theme.paper()].into_iter().chain(grounds).chain(papers) {
+            let grounds = [Ground::None, Ground::Soft, Ground::Alarm].into_iter();
+            let grounds = grounds.flat_map(|ground| {
+                [0.0, SHOWN, MARKED].map(|stronger| theme.ground(ground, stronger))
+            });
+            for on in [theme.paper(), theme.heading()].into_iter().chain(grounds) {
                 let paper = on.inks.unwrap().colors.paper;
                 for tone in [Tone::Dim, Tone::Quiet] {
                     let Some(Paint::Rgb(words)) = on.look(tone).ink else { panic!() };

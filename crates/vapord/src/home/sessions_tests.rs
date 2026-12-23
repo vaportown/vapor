@@ -194,20 +194,20 @@ fn what_a_session_does_decides_where_it_counts() {
 fn a_session_says_only_what_its_mark_does_not() {
     let state = daemon();
     let mut task = task("a");
+    let switches = "Switching harness: Codex usage limit reached";
     for (headline, says) in [
-        ("Working", false),
-        ("Reading files", false),
-        ("Compacting the conversation", false),
-        ("Ready", false),
-        ("Running on claude:one", false),
-        ("Switching harness: Codex usage limit reached", true),
-        ("Allow Bash: cargo test", true),
-        ("", false),
+        ("Working", ""),
+        ("Reading files", ""),
+        ("Compacting the conversation", ""),
+        ("Ready", ""),
+        ("Running on claude:one", ""),
+        (switches, "Looking for a login with room"),
+        ("Allow Bash: cargo test", "Allow Bash: cargo test"),
+        ("", ""),
     ] {
         task.headline = headline.into();
         put(&state, &task);
-        let summary = &open(&state, None).1[0].summary;
-        assert_eq!(summary, if says { headline } else { "" });
+        assert_eq!(open(&state, None).1[0].summary, says);
     }
 }
 
