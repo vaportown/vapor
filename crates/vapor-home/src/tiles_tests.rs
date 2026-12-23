@@ -410,9 +410,12 @@ proptest! {
         prop_assert!(tile.len() <= usize::from(rows));
         let shown = preview(&session, Some(&recent), &[], &home, &cx);
         prop_assert!(shown.len() <= usize::from(rows));
-        // The newest step is always there once a preview has some height.
+        // The newest step is there as soon as two rows of it fit on their ground, whatever the
+        // title and the facts above it take. The ground needs three more: one before it, and
+        // its first and its last one.
+        let above = preview(&session, None, &[], &home, &cx).len();
         let happened = past(&session, Some(&recent));
-        if let Some(last) = happened.last().filter(|_| rows > 12) {
+        if let Some(last) = happened.last().filter(|_| usize::from(rows) >= above + 5) {
             let newest = &text(&told(last, usize::from(width).saturating_sub(4)))[0];
             prop_assert!(text(&shown).contains(newest), "{newest:?} {:?}", text(&shown));
         }
