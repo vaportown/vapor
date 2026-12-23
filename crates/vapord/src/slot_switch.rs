@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 
 use vapor_core::PoolLedger;
 use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_local_slot_switch, slot_on_hold};
@@ -27,6 +27,7 @@ use vapor_providers::agy_login::{
 use vapor_providers::browser::{BrowserTransport, HttpBrowserClient};
 use vapor_providers::claude_reset::{resolve_browser_token, resolve_browser_url};
 use vapor_providers::onboarding::{Addition, prepare_add};
+use vapor_store::locks::Mutex as StdMutex;
 use vapor_store::notifications::{Step, Write, fresh_id};
 
 use crate::agy_login::SignInStamp;
@@ -57,7 +58,7 @@ struct Unmatched {
     observed_at: u64,
 }
 
-fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &StdMutex<T>) -> vapor_store::locks::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1670,15 +1671,22 @@ mod tests {
         let agy = home.join("agy");
         vapor_test_support::write_executable(
             &agy,
-            r#"#!/usr/bin/env python3
-import json, shlex, subprocess, sys
-if sys.argv[1:] == ["usage", "--json"]:
-    print('{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.0}]}')
-else:
-    assert sys.argv[1] == "--settings"
-    command = json.loads(sys.argv[2])["statusLine"]["command"]
-    frame = dict(email=ADDRESS, plan_tier="Pro", quota={"week": {}})
-    subprocess.run(shlex.split(command), input=json.dumps(frame), text=True, check=True)
+            r#"#!/bin/sh
+if [ "$*" = "usage --json" ]; then
+  echo '{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.0}]}'
+  exit
+fi
+exec python3 -I -S -c '
+import json, os, shlex, sys
+assert sys.argv[1] == "--settings"
+command = shlex.split(json.loads(sys.argv[2])["statusLine"]["command"])
+frame = dict(email=ADDRESS, plan_tier="Pro", quota={"week": {}})
+read, write = os.pipe()
+os.write(write, json.dumps(frame).encode())
+os.close(write)
+os.dup2(read, 0)
+os.execv(command[0], command)
+' "$@"
 "#
             .replace("ADDRESS", &serde_json::to_string(email).unwrap()),
             0o700,

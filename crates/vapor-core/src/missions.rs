@@ -20,7 +20,7 @@
 
 mod limit;
 
-pub use limit::{FUEL, Full, Held, Week, grouped, weekday, whole};
+pub use limit::{FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
 
 use crate::messaging::max_inbox_text_chars;
 use crate::secrets::redact_secrets;
@@ -730,7 +730,7 @@ impl Manager {
         self.workers.iter().any(|w| w.uses_folder(sessions))
     }
 
-    /// The logins to use only when nothing else has room.
+    /// The logins to use only when nothing else has room. The one that failed last comes last.
     pub fn avoid(&self) -> &[AccountId] {
         &self.trouble.logins
     }
@@ -778,6 +778,8 @@ fn weaker(wish: &Started, quality: Quality, start: &Started, allowed: &[Family])
 
 /// Only a new worker may move to another model. Check all the clients before
 /// settling for less, and leave the original request waiting if all are full.
+/// Nobody chose a smaller model that the mission doesn't list, or less effort
+/// in another client. The worker waits instead.
 pub fn available_worker(
     wish: &Started,
     quality: Quality,
@@ -812,12 +814,22 @@ pub fn available_worker(
                 .or_else(|| strength::level(level, &model.efforts));
         }
         let less = weaker(wish, quality, &start, allowed);
+        if less && other && !allowed.contains(&family) {
+            return None;
+        }
         let elsewhere = family.client() != wanted.family.client();
         Some(((less, other, rank, elsewhere), start))
     });
-    candidates
-        .min_by_key(|(order, _)| *order)
-        .map_or_else(|| wanted.clone(), |(_, start)| start)
+    if let Some((_, start)) = candidates.min_by_key(|(order, _)| *order) {
+        return start;
+    }
+    // The list can be another one since the worker was asked for.
+    match allowed.first() {
+        Some(first) if !allowed.contains(&wanted.family) => {
+            worker_start(wish, quality, *first, wanted.effort)
+        }
+        _ => wanted.clone(),
+    }
 }
 
 /// Record what the worker should ask for before a particular login's limits
@@ -1182,6 +1194,7 @@ impl<'a> View<'a> {
             ..
         } = self;
         let may_open = mission.status == Status::Active && self.seen.rex;
+        let new_work = manager.limit.full.is_none() && !self.uncounted();
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
@@ -1223,11 +1236,7 @@ impl<'a> View<'a> {
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
                 }),
-                Stage::Open
-                    if mission.status == Status::Active
-                        && manager.limit.full.is_none()
-                        && worker.owes =>
-                {
+                Stage::Open if mission.status == Status::Active && new_work && worker.owes => {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
                         && self.folder_free(&manager.workers, i)
                         && !tell.claimed
@@ -1695,7 +1704,8 @@ impl<'a> Work<'a> {
     fn tell(&mut self, i: usize, session: &SeenSession) {
         let now = self.view.now;
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
-        let ready = self.active() && self.view.folder_free(&self.step.manager.workers, i);
+        let ready = self.active() && !self.view.uncounted();
+        let ready = ready && self.view.folder_free(&self.step.manager.workers, i);
         let manager = &mut self.step.manager;
         let ready = ready && manager.limit.full.is_none();
         let worker = &mut manager.workers[i];
@@ -1911,7 +1921,8 @@ impl<'a> Work<'a> {
 
     /// Opens a pane for every worker that waits, as long as there are places.
     fn start_workers(&mut self) {
-        if !self.view.seen.rex || self.step.manager.limit.full.is_some() {
+        let full = self.step.manager.limit.full.is_some() || self.view.uncounted();
+        if !self.view.seen.rex || full {
             return;
         }
         loop {
@@ -2148,9 +2159,8 @@ impl<'a> Work<'a> {
         trouble.failed += 1;
         // An edit that arrived during this attempt still needs its first try.
         trouble.read = turn.read;
-        if !trouble.logins.contains(&turn.login) {
-            trouble.logins.push(turn.login.clone());
-        }
+        trouble.logins.retain(|login| *login != turn.login);
+        trouble.logins.push(turn.login.clone());
         trouble.why = why;
         if trouble.failed >= FAILURES {
             let hours = (1u64 << (trouble.failed - FAILURES).min(3)).min(6);

@@ -12,8 +12,9 @@ use vapor_core::script;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::Secs;
 
-/// The most cells that the words take.
+/// The most cells that the words take, and a name with a count behind it.
 const CELLS: usize = 60;
+const NAME: usize = 30;
 /// The most calls that are kept open. No message has as many.
 const OPEN: usize = 100;
 const AGENT: &str = "Running an agent";
@@ -25,6 +26,18 @@ pub struct Doing {
     /// When it began and when it ended, by the times in the record.
     pub since: Secs,
     pub ended: Option<Secs>,
+}
+
+impl Doing {
+    /// Words from somewhere else, as far as anybody may see them.
+    #[must_use]
+    pub fn new(what: &str, since: Secs) -> Self {
+        Self {
+            what: short(what),
+            since,
+            ended: None,
+        }
+    }
 }
 
 /// The calls that say what a client does.
@@ -74,6 +87,15 @@ impl Calls {
         }
     }
 
+    /// Some clients write a call only when it is over, with the seconds that it took.
+    pub(super) fn did(&mut self, what: String, took: Secs, now: Secs) {
+        self.over = Some(Doing {
+            what,
+            since: now.saturating_sub(took),
+            ended: Some(now),
+        });
+    }
+
     /// The agent writes this message. It has the results of all calls in the one before, so a
     /// call without one ended with its client.
     pub(super) fn message(&mut self, id: &str) {
@@ -94,7 +116,8 @@ pub(super) fn agent() -> String {
 }
 
 /// The programs of a command, without what they were given.
-pub(super) fn command(script: &str) -> String {
+#[must_use]
+pub fn command(script: &str) -> String {
     let label = script::label(script);
     label.map_or_else(|| "Running a command".into(), |label| short(&label))
 }
@@ -118,16 +141,24 @@ pub(super) fn server(tool: &str) -> Option<String> {
     (!server.is_empty()).then(using)
 }
 
+pub(super) fn name(text: &str) -> String {
+    fit(text, NAME)
+}
+
+fn short(text: &str) -> String {
+    fit(text, CELLS)
+}
+
 /// Text that fits and that anybody may see, whatever is in it. Wide signs take two cells, and
 /// nothing here knows which ones are, so each one that could be counts as two.
-fn short(text: &str) -> String {
+fn fit(text: &str, cells: usize) -> String {
     let wide = |c: char| 1 + usize::from(c >= '\u{1100}');
     let text = redact_secrets(text);
     let text: String = text.chars().filter(|c| !acts(*c)).collect();
-    if text.chars().map(wide).sum::<usize>() <= CELLS {
+    if text.chars().map(wide).sum::<usize>() <= cells {
         return text;
     }
-    let mut room = CELLS - wide('…');
+    let mut room = cells - wide('…');
     let fits = |c: &char| {
         let fits = wide(*c) <= room;
         room = room.saturating_sub(wide(*c));

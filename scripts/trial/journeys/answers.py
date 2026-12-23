@@ -105,7 +105,7 @@ def two_screens(home):
     other.tap("Write an answer")
     other.type("Settings")
     other.key("enter")
-    other.misses("What should the settings page be called?")
+    other.misses("What should the settings page be called?", cols=54)
     me.sees("It no longer waits for an answer. Esc closes this.", "Preferences, bec")
     me.type("ause it is clearer")
     me.picture("answered-elsewhere")
@@ -128,6 +128,7 @@ def long_command(home):
     rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 9))
     home.plan(**{"Clean the parts": [["run", rows, "Remove every part"], ["say", "The parts are gone."]]})
     me = home.screen()
+    me.size(80, 30)  # From 92 columns on, the preview shows all of it at once.
     home.start_session("Clean the parts", "opus")
     me.sees("Show all")
     me.picture("cut")
@@ -140,14 +141,43 @@ def long_command(home):
     until(lambda: len(answers(home)) == 1, "the answer didn't arrive")
 
 
-@journey("queue.unsure", limit=90, classic=True)
+PARTS = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 81))
+
+
+@journey("queue.show-all", "queue.answer-once", limit=150, new=True)
+def longer_than_its_pane(home):
+    """A command that is longer than its pane. The person reads all of it on Vapor's screen, and one answer reaches the client."""
+    home.login("claude")
+    home.approvals("off")
+    home.begin()
+    home.plan(**{"Clean the parts": [["run", PARTS, "Remove every part"], ["say", "The parts are gone."]]})
+    me = home.screen()
+    home.start_session("Clean the parts", "opus")
+    me.sees("Show all")
+    me.picture("cut")
+    home.check("Allow once" not in me.text(), "it offers Allow once before the whole command was on the screen")
+    me.tap("Show all")
+    me.sees("rm -f build/part-01.o")
+    for _ in range(12):
+        if "Allow once" in me.text():
+            break
+        me.key("down")
+    me.sees("rm -f build/part-80.o", "Allow once")
+    me.picture("whole")
+    me.tap("Allow once")
+    until(lambda: any(r["step"] == "say" for r in home.calls("step")), "the client doesn't go on", 20)
+    home.check(len(answers(home)) == 1, f"the client got {answers(home)}")
+
+
+@journey("queue.unsure", limit=90)
 def cut_off(home):
-    """Commands that are longer than the pane: nobody can answer them before they were on a screen, only open them."""
+    """Commands that are longer than the pane, on screens that Vapor can't make larger: Claude Code's classic one, and Codex without a
+    screen of its own. Nobody can answer them before they were on a screen, only open them."""
+    home.set("title", "Plans for the week")
     home.login("claude")
     home.login("codex")
     home.begin()
-    rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 81))
-    home.plan(**{"Clean the parts": [["run", rows, "Remove every part"], ["say", "The parts are gone."]]})
+    home.plan(**{"Clean the parts": [["run", PARTS, "Remove every part"], ["say", "The parts are gone."]]})
     me = home.screen()
     home.start_session("Clean the parts", "opus")
     home.start_session("Clean the parts again", "sol")
@@ -159,10 +189,8 @@ def cut_off(home):
     home.front("part-80.o")
 
 
-@journey("approvals.judge", "approvals.person", limit=150, classic=True)
-def judged(home):
-    """With the settings that Vapor comes with, a judge allows the tests, and nobody asks it about a file with secrets."""
-    for client in ("claude", "codex"):
+def tests_judged(home, *clients):
+    for client in clients:
         home.login(client)
     home.begin()
     home.set("judge", [{"when": "make check", "decision": "approve", "rationale": "It runs the tests of this folder."}])
@@ -170,20 +198,34 @@ def judged(home):
     home.plan(**{"Run the tests": [["work", 2], ["run", "make check", "See whether they pass"], ["say", "All of them pass."]],
                  "Read the keys": [["run", "cat ~/.aws/credentials", "See which account it is"], ["say", "It is the account for tests."]]})
     me = home.screen()
-    for client in ("claude", "codex"):
+    for client in clients:
         home.start_session(f"Run the tests with {client}", MODELS[client])
         until(lambda: (client, "say") in [(r["client"], r["step"]) for r in home.calls("step")], f"nobody allows {client} to run the tests", 40)
-    home.check("make check" not in me.text(), "it asks the person about the tests")
-    me.sees("2 done")
+    # The preview says "Ran make check", which is right.
+    home.check("Allow once" not in me.text(), "it asks the person about the tests")
+    me.sees(f"{len(clients)} done")
     me.picture("tests-allowed")
-    for client in ("claude", "codex"):
+    for client in clients:
         home.start_session(f"Read the keys with {client}", MODELS[client])
         me.sees("cat ~/.aws/credentials", "Allow once", "Reject", within=30)
         me.picture(f"secrets-{client}")
         me.tap("Reject")
-        me.misses("cat ~/.aws/credentials")
+        me.misses("cat ~/.aws/credentials", cols=54)
     home.check(not any(".aws" in r["prompt"] for r in home.calls("manager turn")), "a judge was asked about a file with secrets")
-    home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == 2, f"the clients got {answers(home)}")
+    home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == len(clients), f"the clients got {answers(home)}")
+
+
+@journey("approvals.judge", "approvals.person", limit=150, classic=True)
+def judged(home):
+    """With the settings that Vapor comes with, a judge allows the tests, and nobody asks it about a file with secrets."""
+    tests_judged(home, "claude", "codex")
+
+
+# Not in the list until 0.8.2, because it fails and should: Vapor leaves this menu to the person, although its hook said yes.
+# @journey("approvals.judge", "approvals.person", limit=150, new=True)
+def judged_antigravity(home):
+    """The same in Antigravity, which shows its menu also after a yes of Vapor's hook. So Vapor presses the key, too."""
+    tests_judged(home, "agy")
 
 
 @journey("queue.first", "queue.answer-once", limit=120)
@@ -197,6 +239,6 @@ def choices(home):
     me.sees("What should the settings page be called?", "Settings", "Preferences", "Options", "Other…", "Later")
     me.picture("choices")
     me.tap("Preferences")
-    me.misses("What should the settings page be called?")
+    me.misses("What should the settings page be called?", cols=54)
     said = until(lambda: [r["text"] for r in home.calls("program ended")], "the session got no answer")
     home.check(len(said) == 1 and "Preferences" in said[0] and "Settings" not in said[0], f"the session got {said}")

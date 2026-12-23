@@ -8,8 +8,10 @@
 //! its own automatic mode only for a new conversation.
 
 use serde::{Deserialize, Serialize};
-use vapor_proto::ProviderKind;
+use std::path::Path;
+use vapor_proto::{AccountRecord, ProviderKind};
 use vapor_providers::mode::{self, Mode};
+use vapor_providers::{claude, folder_trust};
 
 /// The mode of a session, and what its running client was given.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +31,8 @@ pub(crate) struct Held {
     said: bool,
     /// and on its screen. The record of Claude Code has the mode of the last turn.
     seen: bool,
+    /// The session is in Vapor's automatic mode until the person picks another.
+    automatic: bool,
 }
 
 /// How the next client starts.
@@ -96,6 +100,18 @@ impl Held {
         self.chosen.or(self.found()).is_some_and(Mode::only_reads)
     }
 
+    /// Why only the person answers what this client asks.
+    pub(super) fn only_person(&self, kind: ProviderKind) -> Option<&'static str> {
+        if self.only_reads() {
+            return Some("This session only plans or reads. Choose an answer in the terminal.");
+        }
+        // Claude Code allows by itself what is routine there.
+        let auto = kind == ProviderKind::Claude && self.said && self.last == Some(Mode::Auto);
+        auto.then_some(
+            "Claude Code's auto mode left this request to you. Choose an answer in the terminal.",
+        )
+    }
+
     /// Settles the mode among the arguments of the next client, once they name its
     /// conversation. Answers with the options that were added.
     pub(super) fn settle(
@@ -106,8 +122,12 @@ impl Held {
         let kind = start.kind;
         let named = Mode::of(kind, args);
         let resumes = start.own && resumes(kind, args);
-        // Vapor's own default is decided anew at each start.
-        let found = self.found().filter(|mode| *mode != Mode::Auto);
+        // Vapor's own mode is decided anew at each start. Version 0.8.0 only said that it gave it.
+        self.automatic |= self.given == Some(Mode::Auto);
+        let found = self.found();
+        let automatic =
+            self.automatic || found == Some(Mode::Auto) && (start.own || start.reviewed);
+        let found = found.filter(|_| !automatic);
         let known = if resumes && kind != ProviderKind::Antigravity
             || start.own && !mode::left_open(kind, args)
         {
@@ -119,7 +139,8 @@ impl Held {
             return &[];
         }
         // A login that couldn't run what it was given left less in the record.
-        let fell_short = self.said && self.last < self.given;
+        let had = self.given.max(self.automatic.then_some(Mode::Auto));
+        let fell_short = self.said && self.last < had;
         let add = match known.filter(|mode| *mode != Mode::Free) {
             // Codex brings back more than options can say.
             Some(_) if resumes && kind == ProviderKind::Codex => &[],
@@ -128,9 +149,15 @@ impl Held {
                 self.chosen = known;
                 mode.args(kind)
             }
-            None if start.reviewed && (!resumes || fell_short) => Mode::Auto.args(kind),
+            None if start.reviewed && (!resumes || fell_short) => {
+                self.automatic = true;
+                Mode::Auto.args(kind)
+            }
             // The record is newer than an option from an earlier start.
             None if resumes && self.found().is_some_and(|found| Some(found) != named) => &[],
+            // The settings of the next login could allow more than this client did. Nothing
+            // answers for the person, so they do.
+            None if automatic && !start.own => Mode::Edit.args(kind),
             None => return &[],
         };
         if named.is_some() {
@@ -141,17 +168,78 @@ impl Held {
     }
 }
 
+/// The pane says this when a folder that the person named stays closed.
+pub(super) const LEFT_OUT: &str = "This login doesn't trust a folder from --add-dir, so it isn't \
+     open. Add it again with /add-dir.";
+
+/// Leaves out each folder of `--add-dir` that this login of Claude Code doesn't trust. The client
+/// asks about it at every start, also after a yes in the same conversation. Nobody sees that
+/// question after a move, and the session would stay at its limit. Says whether one is missing.
+pub(super) fn only_trusted(account: &AccountRecord, cwd: &str, args: &mut Vec<String>) -> bool {
+    let login = [claude::login_folder(account)];
+    let home = vapor_os::paths::local_client_home();
+    let own = Path::new(cwd).canonicalize().ok();
+    let trusts = |folder: &str| {
+        let Ok(folder) = Path::new(cwd).join(folder).canonicalize() else {
+            return false;
+        };
+        // A yes covers everything below the folder that it was given for.
+        let above = folder.ancestors().filter_map(Path::to_str);
+        let above: Vec<_> = above.map(str::to_owned).collect();
+        let home = home.as_deref();
+        own.as_ref().is_some_and(|own| folder.starts_with(own))
+            || folder_trust::trusted(ProviderKind::Claude, &login, home, &[], &above)
+                .is_some_and(|trusted| !trusted.is_empty())
+    };
+    let end = args.iter().position(|arg| arg == "--");
+    let prompt = args.split_off(end.unwrap_or(args.len()));
+    let named = args.len();
+    let mut lists = false;
+    args.retain(|arg| {
+        if arg.starts_with('-') {
+            lists = arg == "--add-dir";
+            let folder = arg.strip_prefix("--add-dir=");
+            return folder.is_none_or(trusts);
+        }
+        !lists || trusts(arg)
+    });
+    let missing = args.len() < named;
+    // Without a folder the option ends the client.
+    let empty = |args: &[String], at: usize| {
+        args[at] == "--add-dir" && args.get(at + 1).is_none_or(|next| next.starts_with('-'))
+    };
+    while let Some(at) = (0..args.len()).find(|at| empty(args, *at)) {
+        args.remove(at);
+    }
+    args.extend(prompt);
+    missing
+}
+
+/// Whether the client opens a conversation that it had before, to go on with it or to fork it.
+pub(super) fn opens(kind: ProviderKind, args: &[String]) -> bool {
+    has(
+        args,
+        match kind {
+            ProviderKind::Claude => &["--resume", "-r", "--continue", "-c"],
+            ProviderKind::Codex => &["resume", "fork"],
+            ProviderKind::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
+        },
+    )
+}
+
 /// Whether the client goes on with a conversation, which brings its mode back. A fork starts
 /// like a new one.
 fn resumes(kind: ProviderKind, args: &[String]) -> bool {
-    let flags: &[&str] = match kind {
-        ProviderKind::Claude => &["--resume", "-r", "--continue", "-c"],
-        ProviderKind::Codex => &["resume"],
-        ProviderKind::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
+    opens(kind, args) && !has(args, &["--fork-session", "fork"])
+}
+
+fn has(args: &[String], options: &[&str]) -> bool {
+    let name = |arg: &str| {
+        arg.split_once('=')
+            .map_or(arg.len(), |(name, _)| name.len())
     };
-    let own = || args.iter().take_while(|arg| *arg != "--");
-    own().any(|arg| flags.contains(&arg.split_once('=').map_or(arg.as_str(), |(name, _)| name)))
-        && !own().any(|arg| arg == "--fork-session")
+    let mut own = args.iter().take_while(|arg| *arg != "--");
+    own.any(|arg| options.contains(&&arg[..name(arg)]))
 }
 
 /// The mode that a client's screen names below its prompt. Without the prompt it says

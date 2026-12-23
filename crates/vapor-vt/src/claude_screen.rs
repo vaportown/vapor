@@ -690,11 +690,26 @@ fn status_notice(status: &[String]) -> Option<ClaudeLimitNotice> {
     }
 }
 
+/// Whether the client says it in its classic renderer: below the editor, at the right end of its
+/// row of modes and keys, or in a narrow terminal on a row of its own under that. A single column
+/// can lie between the two. Nothing of a conversation stands there.
+fn pays_below(lines: &[String], bottom: usize) -> bool {
+    let edge = lines[bottom].trim_end().chars().count();
+    lines[bottom + 1..].iter().any(|row| {
+        let row = row.trim_end();
+        row.chars().count() + 2 == edge
+            && PAYS.iter().any(|pays| {
+                strip_suffix_norm(row, pays).is_some_and(|before| before.ends_with(' '))
+            })
+    })
+}
+
 /// What the client says about itself around the editor, whatever its conversation says.
 fn live_notice(lines: &[String], top: usize, bottom: usize) -> Option<ClaudeLimitNotice> {
     status_notice(&lines[bottom + 1..]).or_else(|| {
-        let (notice, _) = above_editor(lines, top, bottom)?;
-        pays_above(notice).then_some(ClaudeLimitNotice::UsageCredits)
+        let above = above_editor(lines, top, bottom);
+        (above.is_some_and(|(notice, _)| pays_above(notice)) || pays_below(lines, bottom))
+            .then_some(ClaudeLimitNotice::UsageCredits)
     })
 }
 
@@ -954,7 +969,8 @@ pub fn claude_limit_in_history(lines: &[String]) -> bool {
 ///
 /// The notice is read on the first row under the composer, or as the client's `<synthetic>`
 /// `⎿` limit response directly above an idle composer's top rule. That the client goes on
-/// with credits is read above the composer too ([`pays_above`]).
+/// with credits is read above the composer too ([`pays_above`]), and at the right end of a row
+/// below it ([`pays_below`]).
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     composer_with_status(lines).map(|(editor, _)| editor)
 }

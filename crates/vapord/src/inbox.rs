@@ -37,7 +37,7 @@ use axum::{
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::Deserialize;
 use vapor_core::messaging::{
@@ -572,6 +572,7 @@ impl DaemonState {
             MessageDeliveryMode::BtwSideChat if !supports_btw => MessageDeliveryMode::MainTurn,
             mode => mode,
         };
+        let uncounted = crate::missions::uncounted(self, &db, wrapper_session);
         let claimed = db
             .inbox_claim_message(wrapper_session, Self::now_secs(), |waiting, landing| {
                 // A queue and its wrappers can both outlive an upgrade. Older
@@ -580,8 +581,11 @@ impl DaemonState {
                 let mut deliverable = Vec::with_capacity(waiting.len());
                 let mut refused = Vec::new();
                 for row in waiting {
-                    if can_deliver(row.delivery_mode, readiness, supports_btw)
-                        == DeliveryDecision::Defer
+                    // A mission that may be at its limit gives no more work.
+                    let held = uncounted && row.id.starts_with("mission/");
+                    if held
+                        || can_deliver(row.delivery_mode, readiness, supports_btw)
+                            == DeliveryDecision::Defer
                     {
                         continue;
                     }
@@ -623,8 +627,12 @@ impl DaemonState {
         if let Some(id) = record_id.as_deref() {
             crate::notifications_v2::reset_asks(self, &db, id).map_err(io::Error::other)?;
         }
-        db.inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
-            .map_err(io::Error::other)
+        let retired = db
+            .inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
+            .map_err(io::Error::other)?;
+        // The session's line leaves the pull requests of the conversation before.
+        self.landing_notes().bump_changed();
+        Ok(retired)
     }
 }
 
@@ -643,11 +651,13 @@ pub(crate) struct InboxClaimQuery {
     supports_leave: bool,
 }
 
-/// The inbox routes. Only the session itself and the person get past them.
+/// The inbox routes, and where a wrapper says what its session's terminal shows. Only the
+/// session itself and the person get past them.
 pub(crate) fn routes(state: DaemonState, guard: Arc<Guard>) -> Router<DaemonState> {
     Router::new()
         .route("/v1/sessions/{id}/inbox", get(claim).delete(reset))
         .route("/v1/sessions/{id}/inbox/{message}", post(settle))
+        .route("/v1/sessions/{id}/sight", put(crate::home::sight))
         .layer(middleware::from_fn_with_state((state, guard), owner))
 }
 

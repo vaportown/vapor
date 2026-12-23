@@ -325,6 +325,7 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
                     "provider": redraw.provider.as_str(),
                     "harness": redraw.account_id.0,
                     "why": snake(&redraw.why),
+                    "control": redraw.control,
                     "helped": redraw.helped,
                 }),
                 &redraw.session_id.0,
@@ -605,6 +606,7 @@ mod tests {
             account_id: vapor_proto::AccountId("claude:work".into()),
             provider: vapor_proto::ProviderKind::Claude,
             why: vapor_proto::ScreenDoubt::Dialog,
+            control: Some("CSI ?6h".into()),
             helped: true,
             at_secs: 1,
         }));
@@ -675,6 +677,9 @@ mod tests {
             .iter()
             .flat_map(|event| from_pool_event(event, Some("task-01")));
         for draft in drafts {
+            if draft.event_type == "session.screen.redrawn" {
+                assert_eq!(draft.data["control"], "CSI ?6h");
+            }
             let written = serde_json::to_string(&draft.data).unwrap()
                 + &serde_json::to_string(&draft.refs).unwrap()
                 + &draft.subject.to_string();

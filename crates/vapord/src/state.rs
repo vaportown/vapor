@@ -24,8 +24,8 @@ mod trail_lease_tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -41,9 +41,11 @@ use vapor_proto::{
     HostId, ImportAccountsResponse, Lease, LeaseToken, PoolEvent, PoolSnapshot, ProjectInfo,
     ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
+use vapor_store::locks::{Mutex as StdMutex, RwLock as StdRwLock};
 
 use crate::rex_client::{CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
+use vapor_providers::session_options::Choices;
 use vapor_store::VaporStore;
 use vapor_store::landings::{LandingReaders, LandingRow};
 
@@ -894,7 +896,7 @@ impl DaemonState {
     }
 
     /// The lock one wrapper report holds while it is checked and applied.
-    pub(crate) fn report_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn report_lock(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         self.inner
             .runtime
             .reports
@@ -1186,11 +1188,17 @@ impl DaemonState {
 
     /// Holds the session table's write lock, as a persist of it does. For tests.
     #[cfg(test)]
-    pub(crate) fn hold_tasks(&self) -> std::sync::RwLockWriteGuard<'_, TaskStore> {
+    pub(crate) fn hold_tasks(&self) -> vapor_store::locks::RwLockWriteGuard<'_, TaskStore> {
         self.inner.tasks.write().unwrap()
     }
 
-    fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
+    /// Whether somebody may read the session table now. Nobody may while a change waits for it.
+    #[cfg(test)]
+    pub(crate) fn tasks_can_be_read(&self) -> bool {
+        self.inner.tasks.try_read().is_ok()
+    }
+
+    fn publish_order(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         self.event_log()
             .order
             .lock()
@@ -1465,6 +1473,7 @@ impl DaemonState {
     }
 
     /// Reads the session table without copying it. `read` must not lock the table again.
+    #[track_caller]
     pub(crate) fn with_tasks<T>(&self, read: impl FnOnce(&TaskStore) -> T) -> Option<T> {
         self.inner.tasks.read().ok().map(|tasks| read(&tasks))
     }
@@ -1571,7 +1580,7 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
-        self.attach_launch(id, req, None, None).await
+        self.attach_launch(id, req, None, Choices::default()).await
     }
 
     pub(crate) async fn attach_launch(
@@ -1579,7 +1588,7 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
         launch: Option<vapor_proto::dispatch::Launched>,
-        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+        choices: Choices,
     ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
         let route = self
@@ -1628,7 +1637,7 @@ impl DaemonState {
                     now,
                     launch.as_ref(),
                 )
-                .map(|task| store.keep_options(task, options));
+                .map(|task| store.keep_options(task, choices));
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -1656,13 +1665,13 @@ impl DaemonState {
 
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
-        self.adopt_with_options(req, None).await
+        self.adopt_with_options(req, Choices::default()).await
     }
 
     pub(crate) async fn adopt_with_options(
         &self,
         req: AdoptSessionRequest,
-        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+        choices: Choices,
     ) -> io::Result<TaskRecord> {
         self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
             .await?;
@@ -1692,7 +1701,7 @@ impl DaemonState {
                 now,
                 title,
             );
-            let task = store.keep_options(task, options);
+            let task = store.keep_options(task, choices);
             let invalidated = self
                 .inner
                 .runtime
@@ -2924,6 +2933,7 @@ impl DaemonState {
 
     /// Keep the live task identity fixed through a session-control handoff or settings
     /// transaction. Reattachment uses the write side of this same lock.
+    #[track_caller]
     pub(crate) fn with_approval_task<T>(
         &self,
         id: &str,
@@ -4241,6 +4251,9 @@ impl DaemonState {
             self.probe_before_cross_provider(&req).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
+        let closed = crate::missions::closed_to(self, &req.session_id).await;
+        req.exclude_accounts.extend(closed);
+        let resting = self.resting();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
@@ -4285,7 +4298,7 @@ impl DaemonState {
                     slot: &slot,
                     reserve: reserve.as_deref(),
                 };
-                ledger.acquire_with_selection(&req, now, &self.inner.policy, selection)
+                self.lease_in_order(&mut ledger, &req, now, selection, &resting)
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);
@@ -4431,7 +4444,7 @@ impl DaemonState {
     /// A wrapper report, legacy exit, and dead-process sweep can arrive together.
     /// Take the order before changing history and keep it through the Trail queue,
     /// event log, and live send. Never hold the history or task table across I/O.
-    fn approval_order(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn approval_order(&self) -> vapor_store::locks::MutexGuard<'_, ()> {
         #[cfg(test)]
         self.event_log().note_wait("approval order");
         self.inner

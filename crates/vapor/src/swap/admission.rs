@@ -169,6 +169,9 @@ pub(super) fn wait_for_replacement_admission(
         }
 
         let now = Instant::now();
+        if rep.end_answered_question(now) {
+            view = ScreenView::read(rep);
+        }
         rep.observe_launch_choice(gate, &view, 0);
         if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
             continue;
@@ -197,10 +200,14 @@ pub(super) fn wait_for_replacement_admission(
         // The conversation goes on, however long it is.
         let question = vapor_vt::read_resume_question(&rep.screen);
         let quiet = now.duration_since(rep.last_output);
-        if let Some(key) = resumes.observe(now, question.as_ref(), quiet, false, &rep.modes)
-            && !matches!(rep.send_keys_if(key, || true), Ok(true))
-        {
-            resumes.key_withheld();
+        if let Some(key) = resumes.observe(now, question.as_ref(), quiet, false, &rep.modes) {
+            let mut unread = false;
+            match rep.send_keys_or_defer(key, || true, || unread = true) {
+                Ok(true) if key == b"\r" => rep.pressed_enter(),
+                Ok(true) => {}
+                _ if unread => resumes.key_deferred_for_output(),
+                _ => resumes.key_withheld(),
+            }
         }
         if question.is_some() && resumes.answering(now) {
             continue;

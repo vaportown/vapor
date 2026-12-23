@@ -6,6 +6,8 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
+from pathlib import Path
 
 from home import comes, until
 from journeys import journey
@@ -121,7 +123,7 @@ def recorded(home):
     return {row["vapor.native_session"]["id"] for row in rows if "vapor.native_session" in row}
 
 
-@journey("limit.switch", "limit.safe", limit=200, new=True, classic=True)
+@journey("limit.switch", "limit.safe", limit=200, classic=True)
 def four_panes(home):
     """Four sessions reach the week's limit of their login together, which showed 7% before. Two have helpers that are refused one after
     the other, and two a shell that runs on. Nobody touches a key, and each session goes on once, in a copy of its own conversation."""
@@ -164,7 +166,96 @@ def four_panes(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
 
 
-@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True, classic=True)
+@journey("limit.other-client", "limit.switch", "limit.safe", limit=300, new=True)
+def five_to_codex(home):
+    """Every login of Claude is used up, three of Codex have little room, a fourth has much but only a smaller model, and Antigravity has much
+    and the earliest reset. Five sessions reach the limit together. Nobody touches a key, and each goes on in Codex once, with what it did and
+    a model as strong, spread over the logins. Then one of these is used up, and its sessions go on with another. Antigravity gets them only
+    when none is left."""
+    home.login("codex", week=93, week_resets=60)
+    home.login("agy", five=4, week=6, week_resets=50)
+    claudes(home, "ben", "cem", week=95, week_resets=108, more={"week": 100, "week_resets": 107})
+    for name, more in (("dan", {"week": 88}), ("eva", {"week": 90}), ("gus", {"week": 10, "offers": ["gpt-6.2-sol", "gpt-6.2-terra"]})):
+        folder = home.login("codex", f"{name}@example.com", f".codex-{name}", week_resets=60, **more)
+        home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(folder), "--email", f"{name}@example.com")
+
+    def known():
+        """Vapor has read what each login has used and which models it offers, as it has after the first minute."""
+        file, rows = home.root / ".cache/vapor/models.json", json.loads(home.ask("/v1/snapshot"))["accounts"]
+        lists = json.loads(file.read_text()) if file.exists() else {}
+        return len(rows) == 8 and all((row.get("usage") or {}).get("observed_at_secs") and (row["provider"] != "codex" or lists.get(row["id"], {}).get("read")) for row in rows)
+    until(known, "Vapor doesn't read every login", 100)
+    names = ["Sort the photos", "Name the parts", "Test the door", "Fix the upload", "Draw the map"]
+    helps = {names[0]: [["helpers", [["Check part 1", 11], ["Check part 2", 14]], "sleep 600"]], names[1]: [["helpers", [], "sleep 600"]]}
+    home.plan(**{"handoff bundle": [["work", 900]], "ontinu": [["work", 900]],
+                 **{name: [["work", 1], ["say", f"{name}: the first half is done."], *helps.get(name, []), ["work", 900]] for name in names}})
+    me = home.screen()
+    for name in names:
+        home.start_session(name, "opus", "max")
+    until(lambda: len([r for r in home.calls("step") if r["step"] == "say"]) == 5, "not all five are at work")
+    time.sleep(3)
+    old = {c["session"]: c for c in home.clients()}
+    for name in names:
+        home.tell(name, "steps", steps=[["limit", "week", 108 * 3600]])
+
+    def all_in(client, *without):
+        """The five sessions, when each has this client, on a login with room, and it has heard what to do."""
+        since = time.time()
+
+        def there():
+            told, now = {r["pid"] for r in home.calls("prompt")}, home.clients()
+            ready = [c for c in now if c["client"] == client and c["login"] not in without and c["pid"] in told]
+            return {c["session"]: c for c in now} if len(now) == len(ready) == 5 else None
+        found = until(there, lambda: f"not all five go on in {client}: {[(c['client'], c['login'], c['state'], (c['first'] or '')[:20]) for c in home.clients()]}", 80)
+        home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in home.calls("prompt") if r["at"] > since), "with", *(c["login"] for c in found.values()))
+        home.check(found.keys() == old.keys(), "a session was lost, or a new one came")
+        return found
+
+    def with_their_work(clients):
+        for session, c in clients.items():
+            name = old[session]["first"]
+            prompt = next(r["prompt"] for r in home.calls("prompt") if r["pid"] == c["pid"])
+            given = Path(re.search(r"/[^\s\"']+/handoffs/[\w-]+\.json", prompt)[0]).read_text()
+            home.check(f"{name}: the first half is done." in given, f"“{name}” goes on in {c['client']} without its work")
+            home.check(not any(f"{other}: the" in given for other in names if other != name), f"“{name}” has the work of another session")
+    new = all_in("codex")
+    with_their_work(new)
+    spread = Counter(c["login"] for c in new.values())
+    home.check(sorted(spread.values()) == [1, 2, 2], f"three logins have little room, and the five sessions are on {dict(spread)}")
+    for c in new.values():
+        home.check("astra" in c["model"] and 'effort="max"' in " ".join(c["args"]), f"a session is weaker: {c['model']} {c['args'][-6:]}")
+    me.sees("5 working")
+    me.picture("in-codex")
+    me.tap(names[0])
+    home.front("Continued in Codex", picture="continued")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 10, 6), f"{len(home.calls('prompt')) - 5} texts for five sessions")
+
+    full = spread.most_common(1)[0][0]
+    gone = {session: c for session, c in new.items() if c["login"] == full}
+    for c in gone.values():
+        home.tell(c["pid"], "steps", steps=[["limit", "week", 60 * 3600]])
+    last = all_in("codex", full)
+    for session, c in new.items():
+        home.check(last[session]["id"] == c["id"], f"“{old[session]['first']}” goes on with another conversation")
+        home.check(session in gone or last[session]["pid"] == c["pid"], f"“{old[session]['first']}” moved, although its login has room")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 10 + len(gone), 6), f"{len(home.calls('prompt')) - 10} texts for {len(gone)} sessions")
+
+    since = time.time()
+    for c in last.values():
+        home.tell(c["pid"], "steps", steps=[["limit", "week", 60 * 3600]])
+    end = all_in("agy")
+    with_their_work(end)
+    for c in end.values():
+        home.tell(c["pid"], "steps", steps=[["say", "It is done."], ["wait"]])
+    me.sees("5 done", within=60)
+    me.picture("after")
+    # The last two are full in the same moment. A session may still try the other one, which nobody knew to be full.
+    tried = sum(r["at"] > since and r["client"] == "codex" for r in home.calls("prompt"))
+    home.check(tried <= 5, f"the five sessions tried full logins {tried} times")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 15 + len(gone) + tried, 6), f"{len(home.calls('prompt')) - 10 - len(gone)} texts for five sessions")
+
+
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, classic=True)
 def copied_twice(home):
     """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing. The closed session comes back
     with the newest copy, from the list and by the ID that the conversation began with. Two logins belong to an organization with a name."""
@@ -216,10 +307,10 @@ def copied_twice(home):
 
 
 def redrawn(home):
-    """Why Vapor had clients draw their screens again, and whether it could read them after that."""
+    """Why Vapor had clients draw their screens again, the control that it didn't know, and whether it could read them after that."""
     with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
         rows = db.execute("SELECT data FROM events WHERE type = 'session.screen.redrawn' ORDER BY seq").fetchall()
-    return [(row["why"], row["helped"]) for row in (json.loads(data) for data, in rows)]
+    return [(row["why"], row["control"], row["helped"]) for row in (json.loads(data) for data, in rows)]
 
 
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=240, new=True)
@@ -235,7 +326,7 @@ def lost_question(home):
     home.start_session("Fix the upload", "opus")
     second = moved(home, home.client("Fix the upload"), "claude")
     until(lambda: home.calls("prompt")[1:], "nobody tells it to go on")
-    until(lambda: redrawn(home) == [("dialog", True)], lambda: f"redraws at the limit: {redrawn(home)}")
+    until(lambda: redrawn(home) == [("dialog", "CSI k", True)], lambda: f"redraws at the limit: {redrawn(home)}")
     me.sees("1 done", within=40)
 
     # The person closes it, and its login is used up when they open it again. So it opens with another one, and the person answers.
@@ -258,7 +349,7 @@ def lost_question(home):
         home.app.key(key)
     home.front("Copy this session to", "Continue", "Go Back", picture="before")
     before = home.app.text()
-    until(lambda: redrawn(home) == [("dialog", True)] * 2, lambda: f"redraws in the pane: {redrawn(home)}")
+    until(lambda: redrawn(home) == [("dialog", "CSI k", True)] * 2, lambda: f"redraws in the pane: {redrawn(home)}")
     home.picture("after", home.app.text())
     home.check(home.app.text() == before, "the person sees another screen after the redraw")
     home.check([r["up"] for r in home.calls("moves rows")] == ["k", "k"], "a second question was drawn without the unknown control")
@@ -269,7 +360,7 @@ def lost_question(home):
     home.check(keys == ["down", "down", "enter", "up", "enter"], f"the client got {keys}")
 
 
-@journey("limit.switch", limit=200, new=True, classic=True)
+@journey("limit.switch", limit=200, classic=True)
 def worktree(home):
     """One session works in a worktree, and one in a folder inside another repository. The other login has never seen them, so Claude
     asks whether to trust each repository. The person has said yes on the first login, so nobody is asked again."""
@@ -354,7 +445,7 @@ def no_login(home):
     home.check("harness" not in shown, "the pane says “harness” where the screen says “login”")
 
 
-@journey("limit.wait", "usage.forecast", limit=270)
+@journey("limit.wait", "limit.claim", "usage.forecast", limit=270)
 def free_reset(home):
     """The week of the only login is used up, and Claude has a free reset for it. Vapor claims it once, and the session goes on by itself."""
     home.free_reset(home.login("claude", week=60, week_resets=60))
@@ -393,7 +484,8 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     home.meter(client, **claimed)
     home.act(do="login", id=login, act="read_again")
     if client == "agy":
-        me.sees("Antigravity (local) has room again. Take it off hold?")
+        me.size(90, 60)  # Beside a preview, the row of a request that waits its turn has no room for all of this.
+        me.sees("Antigravity (local)", "has room again. Take it off hold?")
         me.picture("room-again")
         me.tap("Take it off hold?")  # The item opens, with its first answer highlighted.
         me.key("enter")

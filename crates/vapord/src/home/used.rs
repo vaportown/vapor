@@ -13,9 +13,9 @@
 mod letters;
 
 use crate::state::DaemonState;
+use crate::tasks::EARLIER;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use vapor_core::missions::{FUEL, Week, whole};
 use vapor_proto::home::{Client, Gap, MissionFuel, Secs};
@@ -23,6 +23,7 @@ use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, 
 use vapor_providers::manager_turn::transcript;
 use vapor_providers::used::{self, Answer, Helpers, Reader, Writer};
 use vapor_store::VaporStore;
+use vapor_store::locks::Mutex;
 use vapor_store::used::{Counted, Tokens, UsedAnswer, UsedDay, UsedFile};
 
 const LOOK: Duration = Duration::from_secs(30);
@@ -204,6 +205,8 @@ struct Books {
     prices: HashMap<(&'static str, String), Price>,
     shown: HashMap<String, Shown>,
     today: Option<i64>,
+    /// Everything was read once since the daemon started.
+    counted: bool,
 }
 
 impl Books {
@@ -224,11 +227,12 @@ impl Books {
             now: DaemonState::now_secs(),
             offset: &offset,
         };
-        let more = self.look(&db, &at, &mut ask)?;
+        // What fails for one mission holds back no other one.
+        let more = self.look(&db, &at, &mut ask);
         if state.used().put(&self.shown) {
             super::touch(state);
         }
-        Ok(more)
+        more
     }
 
     /// Says whether there is more to read.
@@ -260,6 +264,7 @@ impl Books {
                 Err(e) => why = Some(e),
             }
         }
+        self.counted |= left > 0 || why.is_some();
         let mut answers = true;
         for mission in &missions {
             let old = self.shown.get(&mission.id);
@@ -271,7 +276,7 @@ impl Books {
             let days = db.used_days(&mission.id)?;
             let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
             let (fuel, week) = fuel(&days, at, &mut price);
-            let week = Some(week);
+            let week = self.counted.then_some(week);
             self.shown
                 .insert(mission.id.clone(), Shown { code, fuel, week });
         }
@@ -320,13 +325,19 @@ impl Books {
                 let when = task.updated_at_secs;
                 let name = format!("{}/{}", task.id, day(when, (at.offset)(when)));
                 gaps.push(unknown("opencode", &name, when));
-            } else if let Some((path, writer, id)) = self.conversation(&task, at) {
-                self.follow(
-                    &mission.id,
-                    path,
-                    Reader::new(writer, &id),
-                    task.created_at_secs,
-                );
+                continue;
+            }
+            let now = task.facets.get(NATIVE_SESSION_FACET);
+            let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
+            for its in now.into_iter().chain(earlier.into_iter().flatten()) {
+                if let Some((path, writer, id)) = self.conversation(&task, its, at) {
+                    self.follow(
+                        &mission.id,
+                        path,
+                        Reader::new(writer, &id),
+                        task.created_at_secs,
+                    );
+                }
             }
         }
         if gaps.is_empty() {
@@ -335,26 +346,30 @@ impl Books {
         db.count_used(&mission.id, None, &gaps)
     }
 
-    /// The file of a session's conversation, once for each login that has it.
+    /// The file of one of a session's conversations, once for each login that has it.
     fn conversation(
         &mut self,
         task: &TaskRecord,
+        its: &serde_json::Value,
         at: &At<'_>,
     ) -> Option<(PathBuf, Writer, String)> {
-        let id = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
-        let key = (id.to_owned(), task.conversation_account()?);
+        let id = its["id"].as_str()?;
+        let login = its["account_id"].as_str().map(|id| AccountId(id.into()));
+        let key = (id.to_owned(), login.or_else(|| task.account_id.clone())?);
         let changed = task.updated_at_secs;
         let silent = at.now > changed + SEARCH && self.missing.get(&key) == Some(&changed);
         if silent || self.found.contains(&key) {
             return None;
         }
         let login = at.logins.iter().find(|login| login.id == key.1);
-        let login = login.filter(|login| login.provider == task.provider);
+        // Older records don't name the client.
+        let client = its["provider"].as_str().unwrap_or(task.provider.as_str());
+        let login = login.filter(|login| login.provider.as_str() == client);
         let Some(path) = login.and_then(|login| transcript(login, at.home, &task.cwd, id)) else {
             self.missing.insert(key, changed);
             return None;
         };
-        let writer = match task.provider {
+        let writer = match login?.provider {
             ProviderKind::Claude => Writer::Claude,
             ProviderKind::Codex => Writer::Codex,
             ProviderKind::Antigravity => Writer::Antigravity,
@@ -474,6 +489,7 @@ impl Books {
                     usual: PROBE,
                     dearer: u64::MAX,
                     asked: Some(now),
+                    silent: false,
                 };
             }
         }
@@ -485,7 +501,10 @@ impl Books {
                 Err(()) => *answers = false,
             }
         }
-        price.clone()
+        Price {
+            silent: price.asked.is_none(),
+            ..price.clone()
+        }
     }
 }
 
@@ -540,6 +559,8 @@ struct Price {
     /// One that read this much has another, and Trail doesn't say which.
     dearer: u64,
     asked: Option<Secs>,
+    /// Trail hasn't said yet whether it knows a price.
+    silent: bool,
 }
 
 /// How Trail's price list names a model.
@@ -605,6 +626,7 @@ fn fuel(
     let mut week = Week {
         days: [0, 1, 2, 3, 4, 5, 6].map(|ago| (0, midnight(today - ago + 7))),
         at_least: false,
+        unsure: false,
         utc_offset,
     };
     let (mut all, mut all_at_least) = (0_u128, false);
@@ -626,6 +648,7 @@ fn fuel(
         if let Some((used, _)) = week.days.get_mut(ago) {
             *used += cost;
             week.at_least |= gap;
+            week.unsure |= price.silent;
         }
     }
     let fuel = MissionFuel {

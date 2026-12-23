@@ -27,6 +27,8 @@ pub(super) struct Doubts {
     open: Option<Doubt>,
     /// [`VtScreen::unread_moves`] when a state of the client was last read from the picture.
     moves: u64,
+    /// The same when the last redraw was reported, with the name of the control.
+    named: u64,
     /// When the record is read next, and the limit that it told of last.
     record: Option<(Instant, Option<u64>)>,
 }
@@ -116,6 +118,7 @@ impl LivePty {
         let due = self.redraw_restore.is_some_and(|at| Instant::now() >= at);
         if due {
             self.redraw_restore = None;
+            self.look_ends(Instant::now());
             self.resize(size);
         }
         due
@@ -137,17 +140,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || !client.screen.drawn_since_resize()
             || !client.output_current()
             || client.redraw_restore.is_some()
+            || client.looks.on()
         {
             return false;
         }
         let now = Instant::now();
         let doubt = client.doubt(view, limit, now);
         if let Some((why, helped)) = client.doubts.note(doubt, now) {
+            let moves = client.screen.unread_moves();
+            let known = std::mem::replace(&mut client.doubts.named, moves) == moves;
+            let control = client.screen.unread_control().filter(|_| !known);
             self.emit_event(PoolEvent::ScreenRedrawn(vapor_proto::ScreenRedrawn {
                 session_id: self.config.session_id.clone(),
                 account_id: client.account.id.clone(),
                 provider: client.provider,
                 why,
+                control: control.map(|control| control.to_string()),
                 helped,
                 at_secs: now_secs(),
             }));

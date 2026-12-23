@@ -17,13 +17,13 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use vapor_notify::menu::{Answer, MAX_TEXT, Menu, Reply, Report};
 use vapor_proto::TaskState;
 use vapor_proto::session_approval::valid_instance;
+use vapor_store::locks::{Mutex, MutexGuard};
 
 /// JSON writes a quote or a line break as two bytes.
 pub(crate) const MAX_BODY: usize = 2 * MAX_TEXT + 4096;
@@ -178,6 +178,13 @@ impl Menus {
                 changed = true;
             }
             confirmed = Some((asked, took.pressed));
+        }
+        // The wrapper says what came of an answer before it shows another menu. One that is
+        // still open then never reached it, and must not keep the next answer out.
+        if let Some(menu) = &report.menu
+            && let Some(lost) = known.asked.take_if(|asked| asked.answer.id < menu.id)
+        {
+            let _ = lost.done.send(false);
         }
         known.menu = report.menu;
         known.report = number;
@@ -520,6 +527,43 @@ mod tests {
                 seen: next,
             }
         );
+    }
+
+    // [queue.answer-once] [queue.changed]
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_an_earlier_request_never_blocks_one_to_the_request_there_now() {
+        for collected in [false, true] {
+            let menus = Menus::default();
+            let (number, _) = menus.take("t", 7, says(menu(1, "Run rm -rf build"), None));
+            let (began, seen) = (Instant::now(), shown_id(&menus));
+            let early = menus.press("t", &seen, true);
+            let late = async {
+                tokio::task::yield_now().await;
+                if collected {
+                    // It got lost on its way: the wrapper hung up when its menu changed.
+                    assert!(answer(menus.reply("t", number)).is_some());
+                }
+                let (number, _) = menus.take("t", 7, says(menu(2, "Run rm -rf /srv"), None));
+                assert_eq!(
+                    menus.reply("t", number),
+                    None,
+                    "that yes was for the other one"
+                );
+                let seen = shown_id(&menus);
+                let wrapper = async {
+                    tokio::task::yield_now().await;
+                    let sent = answer(menus.reply("t", number)).unwrap();
+                    assert_eq!((sent.id, sent.allow), (2, false));
+                    menus.take("t", 7, says(None, Some((2, true))));
+                };
+                let (delivered, ()) = tokio::join!(menus.press("t", &seen, false), wrapper);
+                assert_eq!(delivered, Delivery::Pressed, "collected: {collected}");
+            };
+            let (early, ()) = tokio::join!(early, late);
+            // The refusal comes at once, so that nobody takes it for one of the next answer.
+            assert_eq!(early, Delivery::NotPressed);
+            assert_eq!(began.elapsed(), Duration::ZERO);
+        }
     }
 
     // The person reads that nothing was pressed, so nothing may be pressed after that.

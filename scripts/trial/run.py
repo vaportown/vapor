@@ -27,6 +27,7 @@ def alone(name, root, programs, out):
         JOURNEYS[name](home)
         if not name.startswith("update"):  # The version before this one did that, and there its programs still run.
             home.none_killed()
+            home.none_panicked()
     except Skip as e:
         home.end()
         print(e, flush=True)
@@ -76,7 +77,10 @@ def together(names, programs, out):
             elif late or program.returncode:
                 failed += not JOURNEYS[name].new
                 line = f"FAIL {name}{' (new, so it does not count)' if JOURNEYS[name].new else ''}: " + (f"not over after {took:.0f} s, and the last step was: {last}" if late else last)
-                keep(root, out / name)
+                try:
+                    keep(root, out / name)
+                except Exception:  # The other journeys go on.
+                    traceback.print_exc()
             else:
                 line = f"PASS {name} [{' '.join(JOURNEYS[name].says)}] {took:.1f} s"
                 for step in (out / name / "steps.txt").read_text().splitlines():

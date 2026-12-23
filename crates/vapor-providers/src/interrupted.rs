@@ -71,14 +71,17 @@ pub enum FailureKind {
     SignInExpired,
     /// The provider stopped serving this account. Signing in again cannot fix it.
     AccountHeld,
+    /// The service can't read what the answers of another login left encrypted in this
+    /// conversation. Every request in it fails. In a new one this login works.
+    ConversationRefused,
     /// The client reported an error that only the person can assess.
     Unrecognized,
 }
 
 impl FailureKind {
-    /// Whether the wrapper can look for another login for this turn.
+    /// Whether the wrapper can carry on with this turn in another client.
     pub fn can_move(self) -> bool {
-        self == Self::UsageLimit || self.login_blocked()
+        matches!(self, Self::UsageLimit | Self::ConversationRefused) || self.login_blocked()
     }
 
     /// Neither a quota reset nor a different model can restore this login.
@@ -94,6 +97,8 @@ pub const ANTIGRAVITY_SIGN_IN_EXPIRED: &str = "Antigravity sign-in expired";
 
 /// Claude Code's notice, without the optional private reference number.
 pub const CLAUDE_ACCOUNT_HELD: &str = "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted";
+
+const CODEX_CONVERSATION_REFUSED: &str = "Codex can't read an encrypted part of this conversation";
 
 const CODEX_WORKSPACE_ACCESS: &str =
     "This account is not currently authorized to use Codex in this workspace.";
@@ -593,6 +598,15 @@ fn codex_http_status(info: &Value) -> Option<&Value> {
     .then(|| &detail["http_status_code"])
 }
 
+/// Why a turn failed. When Codex couldn't shorten a long conversation before the turn, it says
+/// that first.
+fn codex_words(error: &Value) -> &str {
+    let words = error["message"].as_str().unwrap_or_default().trim();
+    words
+        .strip_prefix("Error running remote compact task: ")
+        .unwrap_or(words)
+}
+
 /// Whether a Codex turn's error names a failure that asking again can get past: the
 /// connection or its stream was lost, the server failed or was overloaded, or Codex used up
 /// its own retries on such a failure.
@@ -604,9 +618,7 @@ fn codex_transient(error: &Value) -> bool {
             | "rate_limit_exceeded"
             | "policy_capacity_unavailable" => true,
             // Current Codex names a dropped stream only in its message.
-            "other" => error["message"].as_str().is_some_and(|message| {
-                message.starts_with("stream disconnected before completion")
-            }),
+            "other" => codex_words(error).starts_with("stream disconnected before completion"),
             _ => false,
         },
         info => codex_http_status(info).is_some_and(server_status),
@@ -633,6 +645,12 @@ fn codex_usage_limit(error: &Value) -> bool {
     }
 }
 
+/// Codex appends connection details after the JSON response body.
+fn response_body(message: &str) -> Option<Value> {
+    let mut values = serde_json::Deserializer::from_str(message).into_iter();
+    values.next()?.ok()
+}
+
 fn codex_hold(error: &Value) -> Option<String> {
     let info = &error["codex_error_info"];
     let code = info.as_str().filter(|code| CODEX_HOLD_CODES.contains(code));
@@ -644,7 +662,7 @@ fn codex_hold(error: &Value) -> Option<String> {
     {
         return None;
     }
-    let message = error["message"].as_str().unwrap_or_default().trim();
+    let message = codex_words(error);
     let message = message
         .strip_prefix("stream disconnected before completion: ")
         .unwrap_or(message);
@@ -652,12 +670,8 @@ fn codex_hold(error: &Value) -> Option<String> {
         .strip_prefix("unexpected status 401 Unauthorized: ")
         .or_else(|| message.strip_prefix("unexpected status 403 Forbidden: "))
         .unwrap_or(message);
-    // Codex appends connection details after the JSON response body.
     let response = if message.starts_with('{') {
-        serde_json::Deserializer::from_str(message)
-            .into_iter::<Value>()
-            .next()?
-            .ok()
+        response_body(message)
     } else {
         None
     };
@@ -704,6 +718,14 @@ fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
     if let Some(notice) = codex_hold(error) {
         return Some((FailureKind::AccountHeld, notice));
     }
+    // Codex passes on the answer of the service as it is.
+    let answer = response_body(codex_words(error));
+    if answer.is_some_and(|body| body["error"]["code"] == "invalid_encrypted_content") {
+        return Some((
+            FailureKind::ConversationRefused,
+            CODEX_CONVERSATION_REFUSED.to_owned(),
+        ));
+    }
     let expired = || (FailureKind::SignInExpired, CODEX_SIGN_IN_EXPIRED.to_owned());
     let info = &error["codex_error_info"];
     if info == "unauthorized" || codex_http_status(info).is_some_and(|status| status == 401) {
@@ -712,9 +734,7 @@ fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
     if !info.is_null() && info != "other" {
         return None;
     }
-    let rest = error["message"]
-        .as_str()?
-        .strip_prefix("Your access token could not be refreshed")?;
+    let rest = codex_words(error).strip_prefix("Your access token could not be refreshed")?;
     if rest
         == " because you have since logged out or signed in to another account. Please sign in again."
     {
@@ -1374,10 +1394,11 @@ pub fn handoff_progress(
             last = Unknown;
             continue;
         };
-        let at = match provider {
-            ProviderKind::Antigravity => record_ms(&row["created_at"]),
-            _ => record_ms(&row["timestamp"]),
-        };
+        // Antigravity writes whole seconds. That of the start holds what came right after it.
+        let at = record_latest_ms(match provider {
+            ProviderKind::Antigravity => &row["created_at"],
+            _ => &row["timestamp"],
+        });
         if at.is_some_and(|at| at < started_ms) {
             last = Unknown;
             continue;
@@ -1860,6 +1881,7 @@ impl ContinuationPolicy {
             FailureKind::AccountHeld => {
                 return LeaveToPerson("The provider put this account on hold.");
             }
+            FailureKind::ConversationRefused => return LeaveToPerson(CODEX_CONVERSATION_REFUSED),
             FailureKind::SignInExpired => return LeaveToPerson(SIGN_IN_EXPIRED),
             FailureKind::UsageLimit => return LeaveToPerson(USAGE_LIMIT),
             FailureKind::Transient => {}

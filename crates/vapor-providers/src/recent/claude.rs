@@ -12,6 +12,7 @@ use vapor_proto::home::{LineKind, MomentKind};
 const NOT_ASKED: [&str; 3] = ["<bash-input>", "<bash-stdout>", crate::stage::STOPPED];
 
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
+    shelf.told.row(row);
     if !main_record(row) {
         return;
     }

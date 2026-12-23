@@ -7,18 +7,18 @@
 //! read for it. The words stay in memory and go to that screen, so never log or store one. The
 //! start of a first request is the only exception: it names a session that a person started.
 
-use super::live::{Changes, Facts, Lines, Pulls};
+use super::live::{Changes, Facts, Lines, Pulls, Sights};
 use crate::http::Peer;
 use crate::state::DaemonState;
 use futures_util::future::BoxFuture;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 use vapor_proto::home::{Now, Recent, Secs, Session};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
+use vapor_store::locks::Mutex;
 
 /// A session's record is read no more often than this.
 const PACE: Duration = Duration::from_millis(500);
@@ -253,7 +253,8 @@ impl Eyes {
             let Some(entry) = seen.get(&id) else {
                 continue;
             };
-            // The client may have changed even during the very first read.
+            // The client may have changed even during the very first read. What its terminal
+            // shows is there before anybody knows its conversation.
             let place = entry.place.as_ref();
             let place = place.filter(|place| place.current(&self.state, &id));
             if place.is_none() {
@@ -499,10 +500,18 @@ impl Seen {
     }
 
     fn facts(&mut self, state: &DaemonState, session: &str) -> Facts {
+        let (beside, runs) = Sights::read(state, session);
+        // Each client says it in one of the two places.
+        let recorded = self.record.as_mut().map_or(0, Record::beside);
         Facts {
             change: self.changes.read(state, session),
             pull: self.pulls.read(state, session),
+            steps: self.record.as_mut().map_or_else(Vec::new, |record| {
+                record.steps(std::time::SystemTime::now())
+            }),
+            runs,
             doing: self.record.as_ref().and_then(Record::doing),
+            beside: beside.max(recorded),
         }
     }
 

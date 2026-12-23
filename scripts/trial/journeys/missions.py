@@ -8,7 +8,7 @@ from home import choice, comes, until
 from journeys import journey
 
 
-@journey("missions.list", "missions.next-check", "missions.any-client", "missions.stop", limit=330)
+@journey("missions.list", "missions.wait", "missions.any-client", "missions.stop", limit=330)
 def from_brief_to_archive(home):
     home.login("claude")
     home.login("codex")
@@ -35,7 +35,7 @@ def from_brief_to_archive(home):
     me.picture("worker")
     me.size(156, 60)
     me.sees("The screen test is fixed.", within=90)
-    home.check(comes(lambda: re.search(row + r"\d[ap]\b", me.text(54)), 20), "its row doesn't say when the next check is")
+    home.check(comes(lambda: re.search(row + r"\d[ap]\b", me.text(69)), 20), "its row doesn't say when the next check is")
     me.picture("after-its-worker")
     me.tap("1 active")
     me.key("right")

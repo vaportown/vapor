@@ -559,7 +559,7 @@ pub(crate) fn outcome(meta: &serde_json::Value) -> Option<Outcome> {
 // A hit can postpone a read, never authorize one. Recheck even after a quiet
 // period so a correction to the first turn cannot strand an eligible session.
 #[derive(Default)]
-struct EarlierSessions(std::sync::Mutex<Vec<Earlier>>);
+struct EarlierSessions(vapor_store::locks::Mutex<Vec<Earlier>>);
 
 struct Earlier {
     sid: String,
