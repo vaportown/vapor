@@ -9,7 +9,7 @@
 use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
-use crate::home::actions::{NewSession, Settled, ended, session_id};
+use crate::home::actions::{NewSession, Settled, conversation, ended, session_id};
 use crate::home::{No, usage};
 use crate::state::DaemonState;
 use std::collections::{BTreeMap, HashSet};
@@ -633,10 +633,19 @@ impl Desk {
         session: Option<&str>,
         copy: Option<git::Copy>,
     ) -> Result<String, No> {
-        let prompt = match (&worker.say, worker.ran) {
-            (Some(say), true) => say.clone(),
-            _ => super::keep::prompt(mission, worker, copy.as_ref()),
-        };
+        let mut prompt = super::keep::prompt(mission, worker, copy.as_ref());
+        if let Some(say) = worker.say.as_ref().filter(|_| worker.ran) {
+            let task = session.and_then(|id| self.state.get_task(id));
+            prompt = if task.is_some_and(|task| conversation(&task).is_some()) {
+                say.clone()
+            } else {
+                // OpenCode begins a new conversation in each pane.
+                format!(
+                    "{prompt}\n\nYou began this before, and Vapor can't bring that conversation \
+                     back. This came after it:\n\n{say}"
+                )
+            };
+        }
         if let Some(session) = session {
             return self.hands.reopen(session, &worker.key, Some(prompt));
         }

@@ -7964,6 +7964,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         check_rollout_limit(RolloutLimit::Resumed);
     }
 
+    // [limit.draft]
     fn real_pty_input_during_admission_stays_with_the_original() {
         check_rollout_limit(RolloutLimit::TypedDuringAdmission);
     }

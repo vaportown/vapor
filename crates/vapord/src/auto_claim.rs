@@ -7,7 +7,6 @@
 //! Reset credits are consumable, so every condition must hold on a native reading from
 //! this probe pass, and an attempt that may have spent a credit is never retried here.
 
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind};
 use vapor_providers::codex_rpc::ClaimRequester;
@@ -57,18 +56,10 @@ impl DaemonState {
     /// probe lock, so automatic claims never overlap.
     pub(crate) async fn auto_claim_resets(&self, observed: &[(AccountId, u64)], codex_bin: &str) {
         // Without persisted state there is no private journal to remember an attempt.
-        let Some(state_path) = self.state_path() else {
-            return;
-        };
-        if !self.auto_claim_flag().load(Ordering::Relaxed) {
+        if self.state_path().is_none() || !self.auto_claim_flag().load(Ordering::Relaxed) {
             return;
         }
-        let journal = state_path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| crate::state::default_home_dir().join(".config/vapor"))
-            .join("codex-resets.json");
+        let journal = self.state_dir().join("codex-resets.json");
         for (id, revision) in observed {
             let now = Self::now_secs();
             let Some(row) = self.account(id).await.filter(|row| exhausted(row, now)) else {
@@ -146,7 +137,8 @@ while IFS= read -r line; do
             printf '{"id":%s,"result":{"account":{"type":"chatgpt","accountId":"seat","email":"%s@example.test","planType":"pro","workspaceName":"%s"}}}\n' "$id" "$email" "$workspace"
             continue
         fi
-        reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"pro"}}' ;;
+        reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"pro"}}'
+        [ -f "$root/signed_out" ] && reply='"result":{"account":null,"requiresOpenaiAuth":true}' ;;
     *'"method":"account/rateLimits/read"'*)
         if [ -f "$root/reads" ]; then echo 1 >> "$root/reads"; fi
         if [ -f "$root/restored" ]; then used=0; else setting used 100; used=$value; fi
@@ -374,6 +366,31 @@ done
         fixture.set("used", "100");
         fixture.probe(&state).await;
         assert_eq!((fixture.consumed(), listed()), (1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/long-tests.sh)"]
+    async fn nothing_uses_a_codex_login_while_nobody_is_signed_in_to_it() {
+        use vapor_proto::home::LoginState;
+        for used in ["10", "100"] {
+            let fixture = Fixture::new();
+            fixture.set("used", used);
+            fixture.set("no_credit", "");
+            let state = fixture.state().await;
+            let login = || crate::home::usage::read(&state).logins.remove(0);
+            fixture.probe(&state).await;
+            let before = login();
+            fixture.set("signed_out", "");
+            fixture.probe(&state).await;
+            let out = login();
+            assert_eq!(out.state, LoginState::SignedOut, "{used}");
+            assert_eq!(out.windows, before.windows, "its last numbers stay");
+            let row = state.snapshot().await.accounts.remove(0);
+            assert_ne!(row.readiness, AccountReadiness::Ready);
+            fs::remove_file(fixture.home.join("signed_out")).unwrap();
+            fixture.probe(&state).await;
+            assert_eq!(login().state, before.state, "{used}");
+        }
     }
 
     // Each case has its own home, mock, and daemon state, so the cases run at once.

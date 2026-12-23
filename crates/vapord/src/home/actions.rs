@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use vapor_core::dispatch::check_direct_prompt;
 use vapor_core::naming::tidy_title;
+use vapor_proto::dispatch::DispatchRequestId;
 pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
@@ -144,11 +145,13 @@ pub(crate) async fn start(
     family: Family,
     mut choice: Choice,
 ) -> Reply {
+    // The key becomes the session's ID. Only the sessions of a mission have readable ones.
+    let key = DispatchRequestId::try_from(key).map_err(|why| No::new(Refusal::Failed, why))?;
     let folder = choice.folder.take();
     let folder = folder.unwrap_or_else(|| models::last_folder(state));
     choice.folder = Some(folder.clone());
     let new = NewSession {
-        key,
+        key: key.as_str().into(),
         prompt,
         title: None,
         family,
@@ -451,10 +454,10 @@ pub(crate) fn finish_starts(state: &DaemonState) {
     });
 }
 
-/// Calls the start of this pane failed when no wrapper has registered by then. A mission does
-/// that for its own sessions.
+/// Calls the start of this pane failed when no wrapper has registered by then. The manager of a
+/// mission does that for its workers.
 fn settle_later(state: &DaemonState, task: &TaskRecord, rest: Duration) {
-    if mission_of(task).is_some() {
+    if matches!(mission_of(task), Some((_, Role::Worker))) {
         return;
     }
     let (state, id) = (state.clone(), task.id.clone());
@@ -585,9 +588,15 @@ async fn leaves(state: &DaemonState, id: &str) -> Option<String> {
     Some(block)
 }
 
+/// The conversation that a session goes on with in a new pane, and the login that has it.
+pub(crate) fn conversation(task: &TaskRecord) -> Option<(&str, &str)> {
+    let known = task.facets.get(NATIVE_SESSION_FACET)?;
+    Some((known["id"].as_str()?, known["account_id"].as_str()?))
+}
+
 /// Opens a new pane that continues a session's conversation, and sends `prompt` first. A
-/// session without a conversation starts again with its own prompt. It changes nothing when the
-/// session's pane is open, or when the same `key` opened it before.
+/// session without a conversation starts again, with `prompt` or else with the one that it had.
+/// It changes nothing when the session's pane is open, or when the same `key` opened it before.
 pub(crate) async fn reopen(
     state: &DaemonState,
     session: &str,
@@ -750,17 +759,15 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Opt
         Some(run) => Some(json!(run.options)),
         None => last.and_then(|resume| resume.get("options")).cloned(),
     };
-    let conversation = task.facets.get(NATIVE_SESSION_FACET);
-    let resume = conversation.and_then(|known| {
-        let (id, account) = (known["id"].as_str()?, known["account_id"].as_str()?);
+    let resume = conversation(task).map(|(id, account)| {
         let mut resume = json!({"id": id, "account_id": account});
-        if let Some(prompt) = prompt {
-            resume["prompt"] = prompt.into();
+        if let Some(prompt) = &prompt {
+            resume["prompt"] = json!(prompt);
         }
         if let Some(options) = options {
             resume["options"] = options;
         }
-        Some(resume)
+        resume
     });
     for facet in [RESUME_FACET, ENDED, LOST_FACET, MISSION_KEY] {
         task.facets.remove(facet);
@@ -770,6 +777,8 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Opt
     }
     if let Some(resume) = resume {
         task.facets.insert(RESUME_FACET.into(), resume);
+    } else if let Some(prompt) = prompt {
+        task.prompt = prompt;
     }
     task.facets.insert(OPENING.into(), key.into());
     task.facets.insert(LABEL.into(), json!(given_labels(task)));

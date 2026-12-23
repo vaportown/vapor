@@ -250,6 +250,18 @@ exec """
         assert any(r["wrapper"] == pid and r["child"] == visit["pid"] for r in records())
         os.kill(pid, signal.SIGKILL)
 
+    def crash():
+        """Everything ends at once, as when the power fails. A wrapper that outlives the service
+        can't confirm the person's settings, and its record claims no work then."""
+        wrappers = [record["wrapper"] for record in records()]
+        for pid in wrappers:
+            os.kill(pid, signal.SIGSTOP)
+        stop(host, True)
+        terminal.kill()
+        for pid in wrappers:
+            os.kill(pid, signal.SIGKILL)
+        terminal.wait(timeout=10)
+
     host = terminal = None
     try:
         start_host(PREVIOUS or BIN)
@@ -343,8 +355,7 @@ exec """
         working = {"codex", "claude"}
         wait_for(lambda: recorded(current.values()) and "waiting" in cli("sessions"),
                  "missing activity or pending approval")
-        stop(host, True)
-        stop(terminal, True)
+        crash()
         start_rex()
         def restoring():
             return all((rex("block", "call", "-b", v["block"], "process", optional=True) or {})
@@ -380,10 +391,9 @@ exec """
         interrupt(lost)
         wait_for(lambda: openings() and all(r["session"] != lost["session"] for r in records()),
                  "the service did not write down the opening")
-        stop(host, True)
+        crash()
         os.kill(rex_link, signal.SIGKILL)
         assert len(visits()) == 10
-        stop(terminal, True)
         # Withhold the disposable server's layout, keeping its machine identity
         # and normal resume support. --restore=false would disable reporting.
         (root / "state/servers").rename(root / "lost-layout")

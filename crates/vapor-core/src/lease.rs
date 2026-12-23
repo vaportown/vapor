@@ -50,6 +50,14 @@ impl TemporaryReadiness {
         )
     }
 
+    /// The end of the limit that shows when no hold does. Nobody gets a signed-out login back by
+    /// waiting for that, so there the sign-out shows.
+    fn limit_at(&self, now_secs: u64) -> Option<u64> {
+        let signed_out = self.provider == AccountReadiness::SignedOut;
+        self.limit_until
+            .filter(|until| *until > now_secs && !signed_out)
+    }
+
     fn remember(&self, account: &mut AccountRecord) {
         account.facets.insert(
             TEMPORARY_READINESS.into(),
@@ -107,7 +115,7 @@ fn readiness_at(account: &mut AccountRecord, now_secs: u64) -> bool {
         return false;
     }
     let saved = TemporaryReadiness::current(account).expect("timed readiness has a deadline");
-    if let Some(until) = saved.limit_until.filter(|until| *until > now_secs) {
+    if let Some(until) = saved.limit_at(now_secs) {
         account.readiness = quota_readiness_for(until, saved.meter_derived);
         saved.remember(account);
     } else {
@@ -325,14 +333,18 @@ impl PoolLedger {
         Some(acc.clone())
     }
 
-    /// Records a provider observation while leaving any temporary restriction in effect.
+    /// Records a provider observation while leaving a hold or a limit in effect. Only a sign-out
+    /// takes the place of a limit.
     pub fn observe_account_readiness(
         &mut self,
         id: &AccountId,
         readiness: AccountReadiness,
     ) -> Option<AccountRecord> {
         let (revision, account) = self.accounts.get_mut(id)?;
-        if let Some(mut saved) = TemporaryReadiness::current(account) {
+        let signed_out = readiness == AccountReadiness::SignedOut;
+        if (timed_hold(&account.readiness) || !signed_out)
+            && let Some(mut saved) = TemporaryReadiness::current(account)
+        {
             self.last_account_edit += 1;
             *revision = self.last_account_edit;
             saved.provider = readiness;
@@ -394,10 +406,13 @@ impl PoolLedger {
         now_secs: u64,
     ) -> Option<AccountRecord> {
         let (revision, account) = self.accounts.get_mut(id)?;
-        if let Some(mut saved) = TemporaryReadiness::current(account)
-            && let Some(until) = saved.limit_until.filter(|at| *at > now_secs)
+        let saved = TemporaryReadiness::current(account).map(|saved| TemporaryReadiness {
+            provider: readiness.clone(),
+            ..saved
+        });
+        if let Some(saved) = saved
+            && let Some(until) = saved.limit_at(now_secs)
         {
-            saved.provider = readiness;
             account.readiness = quota_readiness_for(until, saved.meter_derived);
             saved.remember(account);
             self.last_account_edit += 1;
@@ -946,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn releasing_a_pause_preserves_the_session_deadline_and_latest_sign_in_state() {
+    fn releasing_a_pause_preserves_the_session_deadline() {
         let mut ledger = PoolLedger::default();
         let mut row = make_account("work", ProviderKind::Claude);
         let id = row.id.clone();
@@ -961,23 +976,49 @@ mod tests {
         ledger.upsert_account(edited);
         let before = ledger.account_revisions();
         let released = ledger
-            .release_account_hold(&id, AccountReadiness::SignedOut, 110)
+            .release_account_hold(&id, AccountReadiness::Ready, 110)
             .unwrap();
         assert!(ledger.account_revisions()[&id] > before[&id]);
         assert_eq!(released.readiness, quota_readiness(200));
-        assert_eq!(*provider_readiness(&released), AccountReadiness::SignedOut);
+        assert_eq!(*provider_readiness(&released), AccountReadiness::Ready);
         assert_eq!(account_quota_deadline(&released, 199), Some(200));
         assert_eq!(account_quota_deadline(&released, 200), None);
         let expired = ledger.expire_limits(200);
-        assert_eq!(expired[0].readiness, AccountReadiness::SignedOut);
-        assert_eq!(
-            *provider_readiness(&expired[0]),
-            AccountReadiness::SignedOut
-        );
-        let signed_in = ledger
-            .observe_account_readiness(&id, AccountReadiness::Ready)
-            .unwrap();
-        assert_eq!(signed_in.readiness, AccountReadiness::Ready);
+        assert_eq!(expired[0].readiness, AccountReadiness::Ready);
+    }
+
+    #[test]
+    fn a_sign_out_shows_instead_of_a_limit_and_stays_under_a_hold() {
+        use AccountReadiness::{Ready, SignedOut};
+        let limited = || {
+            let mut ledger = PoolLedger::new();
+            let row = make_account("work", ProviderKind::Claude);
+            let id = row.id.clone();
+            ledger.upsert_account(row);
+            ledger.note_account_limit(&id, 200, 100).unwrap();
+            (ledger, id)
+        };
+        let (mut ledger, id) = limited();
+        let out = ledger.observe_account_readiness(&id, SignedOut).unwrap();
+        assert_eq!(out.readiness, SignedOut);
+        let back = ledger.observe_account_readiness(&id, Ready).unwrap();
+        assert_eq!(back.readiness, Ready);
+
+        // Whoever paused the login hears of the sign-out when the pause ends, not at the limit's
+        // end.
+        for released in [false, true] {
+            let (mut ledger, id) = limited();
+            let pause = crate::ranking::hold_readiness("pause".into(), Some(150));
+            ledger.set_account_readiness(&id, pause.clone()).unwrap();
+            let out = ledger.observe_account_readiness(&id, SignedOut).unwrap();
+            assert_eq!(out.readiness, pause);
+            let out = if released {
+                ledger.release_account_hold(&id, SignedOut, 120).unwrap()
+            } else {
+                ledger.expire_limits(150).remove(0)
+            };
+            assert_eq!(out.readiness, SignedOut);
+        }
     }
 
     #[test]
@@ -1088,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn a_quota_report_during_a_hold_and_a_sign_out_expire_independently() {
+    fn a_quota_report_during_a_hold_expires_on_its_own() {
         let mut ledger = PoolLedger::new();
         let account = make_account("claude:a", ProviderKind::Claude);
         let id = account.id.clone();
@@ -1100,14 +1141,13 @@ mod tests {
         ledger.note_account_limit(&id, 150, 110).unwrap();
         assert!(timed_hold(&ledger.snapshot(119).accounts[0].readiness));
         assert_eq!(ledger.expire_limits(120)[0].readiness, quota_readiness(150));
-        ledger.observe_account_readiness(&id, AccountReadiness::SignedOut);
         assert_eq!(
             ledger.snapshot(149).accounts[0].readiness,
             quota_readiness(150)
         );
         assert_eq!(
             ledger.expire_limits(150)[0].readiness,
-            AccountReadiness::SignedOut
+            AccountReadiness::Ready
         );
     }
 

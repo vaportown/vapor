@@ -34,7 +34,7 @@ If you entered an OpenRouter API key in OpenCode with [Vapor 0.7.76](https://git
 
 ## Check a pending charge
 
-Vapor reserves an estimated cost before each paid request. The final charge can exceed that estimate. To set a weekly allowance of five US dollars on this computer, run `vapor opencode budget 5`. The week starts Monday at 00:00 UTC.
+Run `vapor opencode budget 5` to set a weekly allowance of five US dollars on this computer. The week starts Monday at 00:00 UTC.
 
 1. While connected, run `vapor opencode usage` to look for a receipt after an interruption.
 2. Check [OpenRouter activity](https://openrouter.ai/activity) if the charge remains pending or exceeds the estimate.
