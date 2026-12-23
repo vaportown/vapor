@@ -3,6 +3,8 @@
 
 //! What a mission's sessions do, as its rules want to know it.
 
+#![allow(dead_code)] // Nothing starts the loop so far.
+
 use super::git;
 use crate::home::actions::{Ended, ended};
 use std::collections::HashMap;

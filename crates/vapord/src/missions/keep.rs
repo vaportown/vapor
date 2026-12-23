@@ -5,7 +5,9 @@
 //!
 //! It moves to `crate::missions` when the old passes are gone from there.
 
-use super::desk::{Desk, News, Task};
+#![allow(dead_code)] // Nothing starts the loop so far.
+
+use super::desk::{Desk, News, Task, stored};
 use super::git::Copy;
 use super::hands::Real;
 use super::seen::Clock;
@@ -15,10 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
-use vapor_core::missions::{Folder, Manager, Room, Seen, Worker};
+use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
 use vapor_proto::home::Family;
 use vapor_proto::missions::{Act, Author, MissionRecord};
-use vapor_store::missions::Managed;
 
 /// The clock is compared this often, not counted down. So a computer that slept notices what
 /// it missed.
@@ -61,8 +62,35 @@ pub(crate) fn act(
     by: &Author,
     act: &Act,
 ) -> Result<Option<String>, String> {
-    let _ = (state, mission, by, act);
-    todo!("read the mission, `View::act`, store, wake")
+    let db = state.vapor_store().map_err(|e| e.to_string())?;
+    let now = DaemonState::now_secs();
+    // What the sessions do makes no difference here. The next look sees it.
+    let seen = Seen {
+        sessions: Default::default(),
+        turn: None,
+        room: Room::Empty { until: None },
+        rex: false,
+        folder: Folder::Own,
+        usual: Family::Opus,
+    };
+    for _ in 0..32 {
+        let found = db.managed_mission(mission)?;
+        let found = found.ok_or_else(|| format!("There is no mission {mission}."))?;
+        let view = View {
+            mission: &found.mission,
+            manager: &Manager::read(&found.manager, 100).0,
+            unread: &found.unread,
+            seen: &seen,
+            now,
+        };
+        let (step, name) = view.act(by, act)?;
+        if db.step_mission(&state.host_id().0, &stored(&found.mission, step), now)? {
+            crate::home::touch(state);
+            state.mission_wake().notify_one();
+            return Ok(name);
+        }
+    }
+    Err("The mission keeps changing. Try again.".into())
 }
 
 /// Ends every turn when the daemon stops.

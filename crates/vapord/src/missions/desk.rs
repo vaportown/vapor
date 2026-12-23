@@ -6,6 +6,8 @@
 //! Everything here blocks, and nothing here reads the clock. So a test can run a whole week in
 //! a moment. `super::keep` calls it from the daemon.
 
+#![allow(dead_code)] // Nothing starts the loop so far.
+
 use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
@@ -235,31 +237,9 @@ impl Desk {
     fn store(&self, known: &Known, mut step: Step, clock: Clock) -> Result<bool, String> {
         let mission = &known.managed.mission;
         step.lines.splice(0..0, known.lost.clone());
-        let line = |line: Line| NewEntry {
-            author: line.author,
-            kind: line.kind,
-            text: line.text,
-            session: line.session,
-            key: line.key,
-        };
         let turn = step.manager.turn.as_ref().map(|turn| turn.id);
-        let step = MissionStep {
-            id: mission.id.clone(),
-            revision: mission.revision,
-            manager: step.manager.json(),
-            busy: step.busy(),
-            status: step.status,
-            status_line: step.status_line,
-            done: step.done,
-            check_at: step.check_at,
-            run_at: step.run_at,
-            read_to: step.read_to,
-            lines: step.lines.into_iter().map(line).collect(),
-            messages: step.messages,
-            asks: step.asks.into_iter().map(new_question).collect(),
-            withdraw: step.withdraw,
-        };
         let host = &self.state.host_id().0;
+        let step = stored(mission, step);
         if !self.db()?.step_mission(host, &step, clock.now)? {
             return Ok(false);
         }
@@ -458,7 +438,7 @@ impl Desk {
         };
         let prompt = match (&worker.say, worker.ran) {
             (Some(say), true) => say.clone(),
-            _ => super::prompt(mission, worker, copy.as_ref()),
+            _ => super::keep::prompt(mission, worker, copy.as_ref()),
         };
         if let Some(session) = session {
             return self.hands.reopen(session, &worker.key, Some(prompt));
@@ -612,6 +592,33 @@ impl Desk {
         for running in lock(&self.turns).values() {
             running.stop.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// A step as the store takes it.
+pub(super) fn stored(mission: &MissionRecord, step: Step) -> MissionStep {
+    let line = |line: Line| NewEntry {
+        author: line.author,
+        kind: line.kind,
+        text: line.text,
+        session: line.session,
+        key: line.key,
+    };
+    MissionStep {
+        id: mission.id.clone(),
+        revision: mission.revision,
+        manager: step.manager.json(),
+        busy: step.busy(),
+        status: step.status,
+        status_line: step.status_line,
+        done: step.done,
+        check_at: step.check_at,
+        run_at: step.run_at,
+        read_to: step.read_to,
+        lines: step.lines.into_iter().map(line).collect(),
+        messages: step.messages,
+        asks: step.asks.into_iter().map(new_question).collect(),
+        withdraw: step.withdraw,
     }
 }
 

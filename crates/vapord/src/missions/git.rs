@@ -4,6 +4,8 @@
 //! Git for missions. Every worker gets a worktree and a branch of its own, so it never touches
 //! the person's files or another worker's.
 
+#![allow(dead_code)] // Nothing starts the loop so far.
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
