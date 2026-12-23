@@ -709,6 +709,13 @@ impl Approver {
         Some(answer.map_or(end, |until| end.min(until)))
     }
 
+    /// Whether the menu of the current request has been there long enough to take a key.
+    pub(crate) fn menu_takes_keys(&self, now: Instant) -> bool {
+        self.current.as_ref().is_some_and(|pending| {
+            now.saturating_duration_since(pending.first_seen) >= self.pace.menu_ready
+        })
+    }
+
     /// The caller wrote the keys of the last step to the client, whole. Only then does an
     /// Enter that answers the request count as pressed; keys that were withheld or failed
     /// leave the request waiting on Vapor, which reports it withdrawn if the client exits.

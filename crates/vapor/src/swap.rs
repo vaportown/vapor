@@ -5456,7 +5456,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 {
                     p.answered = true;
                 } else if pending_output.is_none()
-                    && now.duration_since(active.last_output) >= pace.output_quiet
+                    && now.duration_since(active.last_output)
+                        >= pace.output_quiet.max(pace.menu_ready)
                     // The client must have redrawn since the last key, so the pointer read
                     // next is where that key put it.
                     && p.last_key.is_none_or(|at| {
@@ -5690,8 +5691,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut step,
                     );
                 }
+                let ready = approver.menu_takes_keys(now);
                 if let Some(key) = step.keys {
-                    let mode = if active.settings.is_some() {
+                    let mode = if !ready {
+                        None
+                    } else if active.settings.is_some() {
                         settings_watch.approval_mode(&active, &mut pending_output)
                     } else {
                         Some(approver.mode())
@@ -5717,7 +5721,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     approver.person_key(continuous_millis, frame, untouched, &active.modes)
                 {
                     let written = active.send_keys_if(key, || {
-                        selection.current() && approver.person_key_current(continuous_millis)
+                        ready
+                            && selection.current()
+                            && approver.person_key_current(continuous_millis)
                     });
                     approver.person_key_written(written);
                 }
