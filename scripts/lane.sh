@@ -36,15 +36,32 @@ pack() {
 report() { # name, exit code, log
   if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; else
     echo "$1: FAILED" >> "$out"
-    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|left:|right:|Test failed: |minimal failing input|^[A-Za-z.]+(Error|Expired):' "$3" |
-      grep -v '^error: aborting' | awk '!seen[$0]++ {print substr($0, 1, /failing input|Test failed/ ? 4000 : 300)}' | head -160 >> "$out" || true
+    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|^assertion |left:|right:|Test failed: |minimal failing input|^[A-Za-z.]+(Error|Expired):' "$3" |
+      grep -v '^error: aborting' | awk '!seen[$0]++ {print substr($0, 1, /failing input|Test failed|^assertion / ? 4000 : 300)}' | head -160 >> "$out" || true
   fi
 }
 
 step() { # name, command...
-  local name=$1 code=0 log; shift
+  local name=$1 code=0 log pid size=0 now quiet=0; shift
   log="$RUNNER_TEMP/$name.log"
-  "$@" > "$log" 2>&1 || code=$?
+  : > "$log"
+  "$@" >> "$log" 2>&1 &
+  pid=$!
+  # A test that waits for ever would hold the check until GitHub ends it without a word.
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 2
+    now=$(wc -c < "$log")
+    if ((now == size)); then quiet=$((quiet + 2)); else quiet=0 size=$now; fi
+    if ((quiet >= ${QUIET:-360})); then
+      echo "error: $name said nothing for $((quiet / 60)) minutes and was stopped" >> "$log"
+      awk '/has been running for over 60 seconds/ { late[$2] } /^test .* \.\.\. / { delete late[$2] }
+        END { for (name in late) print "error: " name " never ended" }' "$log" > "$log.late"
+      cat "$log.late" >> "$log"
+      pkill -P "$pid" || true
+      kill "$pid" || true
+    fi
+  done
+  wait "$pid" || code=$?
   tail -n 400 "$log"
   report "$name" "$code" "$log"
   return "$code"
