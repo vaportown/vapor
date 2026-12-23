@@ -5243,25 +5243,39 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 last_policy = policy;
             }
-            if may_prewarm
-                && approver.activation.changed(
-                    policy,
-                    &active.account.id,
-                    oversight,
-                    active.review_route != ReviewRoute::Terminal,
-                )
-            {
-                if policy.enabled && active.review_route == ReviewRoute::Terminal {
-                    let transport = Arc::clone(&self.transport);
-                    let control = self.approval_control.clone();
-                    approver.standby.activate(
-                        self.config.approvals.judges.effective_for(oversight),
-                        active.account.id.clone(),
-                        move || control.current() == policy,
-                        move || transport.list_accounts().ok(),
-                    );
-                } else {
-                    approver.standby.disable();
+            if may_prewarm {
+                let terminal = active.review_route == ReviewRoute::Terminal;
+                if approver
+                    .activation
+                    .changed(policy, &active.account.id, oversight, !terminal)
+                {
+                    if policy.enabled && terminal {
+                        let control = self.approval_control.clone();
+                        approver.standby.enable(move || control.current() == policy);
+                    } else {
+                        approver.standby.disable();
+                    }
+                }
+                if policy.enabled && terminal {
+                    let activity = if active.native_status {
+                        Some(active.native_activity())
+                    } else {
+                        screen_status(view.classification).map(|status| status.activity)
+                    };
+                    if approver.standby.begin_turn(activity, now, |reap| {
+                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                            runtime.spawn_blocking(reap);
+                        } else {
+                            reap();
+                        }
+                    }) {
+                        let transport = Arc::clone(&self.transport);
+                        approver.standby.prewarm(
+                            self.config.approvals.judges.effective_for(oversight),
+                            active.account.id.clone(),
+                            move || transport.list_accounts().ok(),
+                        );
+                    }
                 }
             }
             active.observe_launch_choice(
