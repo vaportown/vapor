@@ -865,7 +865,7 @@ async fn review_hook(
         (None, Some(input)) => Some(input.to_owned()),
         (None, None) => None,
     };
-    let prompt = judge_prompt_with_branch(
+    let prompt = match judge_prompt_with_branch(
         &ApprovalContext {
             client: req.provider.as_str(),
             kind,
@@ -876,7 +876,10 @@ async fn review_hook(
             screen_tail: "",
         },
         effective_facts.branch,
-    );
+    ) {
+        Ok(prompt) => prompt,
+        Err(reason) => return Ok(ask_response(reason, None)),
+    };
     let accounts = state.accounts().await;
     let config = settings.judges.effective_for(oversight);
     let ticket = {
@@ -969,7 +972,7 @@ mod tests {
         };
         let (task, effective) = hook_branches(context.cwd, nested.to_str().unwrap());
         assert_eq!(task.as_deref(), Some("main"));
-        let prompt = judge_prompt_with_branch(&context, effective.as_deref());
+        let prompt = judge_prompt_with_branch(&context, effective.as_deref()).unwrap();
         let data: serde_json::Value =
             serde_json::from_str(prompt.split_once("DATA:\n").unwrap().1).unwrap();
         assert_eq!(data["checked_out_branch"], "topic");
