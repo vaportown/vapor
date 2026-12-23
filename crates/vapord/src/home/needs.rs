@@ -10,7 +10,7 @@
 pub(crate) mod lost;
 mod menus;
 
-pub(crate) use menus::{MAX_BODY as MENU_BODY, Menus, report};
+pub(crate) use menus::{MAX_BODY as MENU_BODY, report};
 
 use super::{No, Reply, actions, sessions, touch};
 use crate::notifications_v2::{self as records, now};
@@ -38,14 +38,47 @@ const CHANGED: &str = "It changed. Open the session.";
 const CLOSED: &str = "The session is closed.";
 const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the session.";
 
+/// The live menus and the last list this daemon could show. The list is
+/// only for display. Neither survives a daemon restart.
+#[derive(Default)]
+pub(crate) struct Menus {
+    live: menus::Menus,
+    last: std::sync::Mutex<Vec<Need>>,
+}
+
+impl std::fmt::Debug for Menus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A question or command may contain private text.
+        f.write_str("Menus")
+    }
+}
+
+impl std::ops::Deref for Menus {
+    type Target = menus::Menus;
+
+    fn deref(&self) -> &Self::Target {
+        &self.live
+    }
+}
+
 /// In the order to answer them: what stops an agent, then what waited longest. What the person
 /// put off comes last, in the order they put it off.
 pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     crate::settings::report(state);
+    // Order reads across feeds. An older read must not replace a newer one.
+    // Sending an empty list on failure would close every open question.
+    let mut last = state
+        .notifications()
+        .menus
+        .last
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(db) = state.vapor_store() else {
-        return Vec::new();
+        return last.clone();
     };
-    let mut rows = db.needs_you().unwrap_or_default();
+    let Ok(mut rows) = db.needs_you() else {
+        return last.clone();
+    };
     // While no login has room, sessions wait and go on by themselves. One item speaks for all of
     // them when that takes hours.
     let waits = |row: &NotificationRow| {
@@ -75,12 +108,17 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
             |row| super::usage::items::name(row, &logins),
         )
     };
-    rows.into_iter()
+    let needs: Vec<_> = rows
+        .into_iter()
         .filter_map(|row| {
             let login = row.content.refs.harness.as_deref().map(name);
             need(state, &db, &row, login)
         })
-        .collect()
+        .collect();
+    if *last != needs {
+        last.clone_from(&needs);
+    }
+    needs
 }
 
 /// An error stops one too. Work to look at can wait.
@@ -431,6 +469,55 @@ fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No 
         Reason::Superseded => "The question was replaced.",
     };
     No::new(Refusal::Gone, words)
+}
+
+// [queue.first] [queue.changed]
+#[cfg(test)]
+#[tokio::test]
+async fn an_unreadable_queue_keeps_the_question_until_a_good_read_says_it_is_gone() {
+    let dir = crate::TempDir::new("queue-read");
+    let pool = Some(dir.join("pool.json"));
+    let state = DaemonState::new(Default::default(), pool, None).with_home_dir(dir.to_path_buf());
+    let mut question = crate::resets::item(None, "New page".into(), "What name?".into(), None);
+    question.need = Asks::Question;
+    question.request = Some(
+        serde_json::from_value(json!({
+            "answer": {"kind": "text"}, "answer_path": "mailbox",
+            "actions": [{"id": "reply", "label": "Reply"}]
+        }))
+        .unwrap(),
+    );
+    crate::claude_login::tell(&state, "page", question);
+    let shown = read(&state);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].reply, wire::Reply::Text);
+
+    let db = state.vapor_store().unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    let interrupt = || {
+        raw.execute_batch("ALTER TABLE notifications RENAME TO unavailable")
+            .unwrap();
+        assert!(db.needs_you().is_err());
+    };
+    interrupt();
+    assert_eq!(read(&state.clone()), shown);
+    let restarted = state.restarted().with_home_dir(dir.to_path_buf());
+    assert!(read(&restarted).is_empty());
+    // The list is for display only. An answer must still reach the store.
+    let item = &shown[0];
+    let words = Given::Text("Pages".into());
+    assert_eq!(
+        answer(&state, item.id.clone(), item.seen.clone(), words).await,
+        Err(failed())
+    );
+
+    raw.execute_batch("ALTER TABLE unavailable RENAME TO notifications")
+        .unwrap();
+    assert_eq!(read(&state), shown);
+    crate::claude_login::settle(&state, "page");
+    assert!(read(&state).is_empty());
+    interrupt();
+    assert!(read(&state).is_empty());
 }
 
 #[cfg(test)]
