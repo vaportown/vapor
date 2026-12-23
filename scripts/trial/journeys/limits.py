@@ -207,7 +207,7 @@ def copied_twice(home):
     home.front("Step 3 is done.", picture="again")
     home.app.type("/exit")
     home.app.key("enter")
-    until(lambda: not home.clients(), "the session doesn't end")
+    until(lambda: all(task["state"] == "exited" for task in json.loads(home.ask("/v1/tasks"))), "the session doesn't end")
     home.app.open("by-id", ["vapor", "sessions", "resume", first["id"]], home.root / "work")
     by_id = until(lambda: next(iter(home.clients()), None), lambda: f"the first ID opens nothing: {home.app.text()[-300:]}", 30)
     home.check(by_id["id"] == last["id"], f"the first ID opens {by_id['id']}, and {last['id']} is the newest")
@@ -249,7 +249,7 @@ def lost_question(home):
     me.sees("closed · all", "Fix the upload")
     me.tap("Fix the upload")
     home.front("This session belongs to another account")
-    last = home.client("Fix the upload")
+    last = until(lambda: next(iter(home.clients()), None), "no client opens the session again")
     home.check(last["login"] != second["login"], "it opens with the login that is used up")
     home.say("it opens with", last["login"])
     for key in ("down", "down", "enter"):

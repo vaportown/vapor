@@ -1006,7 +1006,8 @@ class Client:
             note("moves rows", rows=n, up=up)
         for i, (line, was) in enumerate(zip(lines, old)):
             if line != was:
-                same = len(os.path.commonprefix([line, was]).rstrip(" ") and os.path.commonprefix([line, was]))
+                same = next((n for n, (new, had) in enumerate(zip(line, was)) if new != had), min(len(line), len(was)))
+                same = 0 if line[:same].isspace() else same
                 if same or i < y or y < 0:
                     body += f"\x1b[{i + 1};{same + 1}H" if same else f"\x1b[{i + 1}H"
                 elif i > y:
@@ -1402,10 +1403,10 @@ class Client:
             for left in [self.shell, *self.unheard]:
                 if left:
                     left.terminate()
-            os.unlink(door)
             if self.marked:
                 time.sleep(0.3)  # Right after its start it needs that long to end, and only then the mark is gone.
                 self.unmark(good=False)
+            os.unlink(door)
             termios.tcsetattr(0, termios.TCSANOW, old)
             os.write(1, b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l" * bool(self.whole) + b"\x1b[?1004l\x1b[?2031l\x1b[?2004l\r\n")
             note("ended", code=self.code)
