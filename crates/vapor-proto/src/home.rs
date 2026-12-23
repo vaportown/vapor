@@ -776,8 +776,8 @@ pub enum Outlook {
     OnPace {
         resets: Secs,
     },
-    /// This share of what is left expires unused, in percent.
     Spare {
+        /// The percentage of the full weekly allowance that expires unused.
         percent: u8,
         expires: Secs,
         several: bool,
