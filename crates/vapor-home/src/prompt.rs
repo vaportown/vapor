@@ -370,6 +370,7 @@ impl Prompt {
                     typed.end += 1;
                 }
                 self.field.replace(typed, "");
+                self.detach_empty_request();
             }
         }
         if *word == Word::Folders {
@@ -392,8 +393,15 @@ impl Prompt {
         };
     }
 
+    fn detach_empty_request(&mut self) {
+        if self.from.is_some() && self.field.text().trim().is_empty() {
+            self.from = None;
+        }
+    }
+
     /// The text changed. Letters close the board and keep the choice.
     fn typed(&mut self, home: &Home) {
+        self.detach_empty_request();
         self.under = Under::Nothing;
         let text = self.field.text();
         let name = |at: &usize| text.get(*at..).is_some_and(|t| t.starts_with('@'));
@@ -428,6 +436,7 @@ impl Prompt {
 
     /// Text came in one piece, with these names at its ends.
     fn pasted(&mut self, names: &[Word], fits: bool, home: &Home) -> Did {
+        self.detach_empty_request();
         self.under = Under::Nothing;
         for name in names {
             self.pick.take(name, home);
@@ -913,6 +922,7 @@ impl Part for Prompt {
         self.field.restore(saved["field"].clone());
         self.pick = read(&saved["pick"]);
         self.from = read(&saved["from"]);
+        self.detach_empty_request();
         self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
@@ -1497,6 +1507,34 @@ Claude A   1 session                    resets Mon 7pm   71%
         busy.reply(draft());
         assert_eq!(busy.text(), TEXT);
         assert!(busy.sent.is_empty());
+    }
+
+    /// Second look at start-fixes. What the old session was allowed belongs to its request, and not
+    /// to the next one in the same field.
+    #[test]
+    fn second_look_another_request_leaves_the_limits_of_the_closed_session_behind() {
+        let mut t = Try::empty();
+        let open = HomeRequest::Open {
+            session: "old".into(),
+            from: None,
+        };
+        let draft = HomeReply::Draft {
+            prompt: "Fix".into(),
+            choice: Choice {
+                target: Target::Model(Family::Sol),
+                effort: Some(Effort::High),
+                folder: Some("/work".into()),
+            },
+        };
+        t.prompt.reply_to(&open, draft, &t.home, &t.cx);
+        t.press("back back back");
+        assert_eq!(t.text(), "");
+        t.press("Look enter");
+        assert!(
+            matches!(t.sent.as_slice(), [HomeRequest::Start { from: None, .. }]),
+            "{:?}",
+            t.sent
+        );
     }
 
     // [prompt.default]
