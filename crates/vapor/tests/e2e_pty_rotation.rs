@@ -580,26 +580,124 @@ mod unix_e2e {
     // client, the client redrawn once, keys still reaching it, and the shell's terminal
     // restored when it ends. The test names the release, so it moves exactly once.
     fn real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client() {
-        release_handover(false);
+        release_handover(Release::Installed);
+    }
+
+    // The client runs on although the new release knows only what version 0.7 tells it: the
+    // folder and the login are gone, and it can't read the arguments.
+    fn real_pty_a_session_moves_with_only_what_it_was_handed() {
+        release_handover(Release::Bare {
+            login_returns: false,
+        });
+    }
+
+    // Once Vapor lists the login again, the session finds the client's records.
+    fn real_pty_a_moved_session_looks_for_its_login_again() {
+        release_handover(Release::Bare {
+            login_returns: true,
+        });
     }
 
     // A new release that fails after it takes the terminal and before it adopts the
     // client cannot keep the client, but it gives the shell back its terminal: cooked
-    // input and the client's modes turned off. Here the session's folder is gone.
+    // input and the client's modes turned off. Here the client is not its child.
     fn real_pty_a_release_that_fails_to_take_over_restores_the_terminal() {
-        release_handover(true);
+        release_handover(Release::Fails(r#"s/"child_pid":\d+/"child_pid":1/"#));
     }
 
-    fn release_handover(fail: bool) {
+    fn real_pty_a_release_that_cannot_read_the_session_restores_the_terminal() {
+        release_handover(Release::Fails("s/^/x/"));
+    }
+
+    // The session asks first, and stays where it is until the release can list the logins.
+    fn real_pty_a_release_takes_no_session_before_it_can_list_the_logins() {
+        use std::io::Read as _;
+
+        let home = unique_temp_dir("handover-check");
+        let pool = home.join(".config/vapor/pool.json");
+        LocalPoolStore::open(pool.clone())
+            .unwrap()
+            .upsert_account(make_claude_account("claude:work", "Work", &home))
+            .unwrap();
+        let accepts = |daemon: &str| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_vapor"))
+                .args(["__handover-check", "1"])
+                .env_clear()
+                .env("HOME", &*home)
+                .env("VAPOR_DAEMON_URL", daemon)
+                .status()
+                .unwrap()
+                .success()
+        };
+        let absent = format!("unix://{}/absent.sock", home.display());
+        assert!(accepts(&absent));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let failing = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        assert!(!accepts(&failing));
+
+        fs::write(pool, "{").unwrap();
+        assert!(!accepts(&absent));
+    }
+
+    /// The release that a session moves to.
+    enum Release {
+        Installed,
+        /// It gets the message of version 0.7, which doesn't name the login's folder.
+        Bare {
+            login_returns: bool,
+        },
+        /// This change to the message leaves it without the client.
+        Fails(&'static str),
+    }
+
+    fn release_handover(release: Release) {
         use portable_pty::{PtySize, native_pty_system};
         use std::os::unix::fs::OpenOptionsExt;
         use std::process::Command;
 
+        let vapor = env!("CARGO_BIN_EXE_vapor");
         let home = unique_temp_dir("release-handover");
         let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
         let mut account = make_claude_account("codex:work", "Work", &home);
         account.provider = ProviderKind::Codex;
-        store.upsert_account(account).unwrap();
+        store.upsert_account(account.clone()).unwrap();
+        // A release that agrees to take the session and starts with a changed message.
+        let stand_in = |change: &str, args: &str| {
+            let path = home.join("release");
+            let script = format!(
+                r#"#!/bin/sh
+[ "$1" = __handover-check ] && exit 0
+exec perl -e '
+  $^F = 255;
+  open my $in, "<&=$ENV{{VAPOR_HANDOVER_FD}}" or die $!;
+  my $message = do {{ local $/; <$in> }};
+  $message =~ {change} or die "unchanged";
+  pipe(my $out, my $to) or die $!;
+  print $to $message;
+  close $to;
+  $ENV{{VAPOR_HANDOVER_FD}} = fileno $out;
+  exec @ARGV;
+' '{vapor}' {args}
+"#
+            );
+            write_executable_script(&path, &script);
+            path
+        };
+        let program = match release {
+            Release::Installed => PathBuf::from(vapor),
+            Release::Bare { .. } => stand_in(
+                r#"s/"config_dir":"[^"]*",//"#,
+                "no-such-command --approvals",
+            ),
+            Release::Fails(change) => stand_in(change, r#""$@""#),
+        };
         let idle = frame_file(&home, "idle", samples::CODEX_IDLE);
         // A WINCH trap can interrupt /bin/sh's read on macOS and drop the
         // last character. Keep the bytes across redraws, including a short read.
@@ -613,7 +711,10 @@ exec perl -e '
   $| = 1;
   alarm 20;
   my $idle = do {{ local $/; <> }};
-  $SIG{{WINCH}} = sub {{ print "REDRAW\r\n$idle" }};
+  $SIG{{WINCH}} = sub {{
+    ioctl STDIN, $^O eq "darwin" ? 0x40087468 : 0x5413, my $size = "\0" x 256;
+    print "REDRAW ", unpack("S", $size), "\r\n$idle";
+  }};
   print "\e[?2004hpid=$$ ready\r\n$idle";
   my $input = IO::Select->new(\*STDIN);
   my $line = "";
@@ -643,7 +744,7 @@ exec perl -e '
         };
         let work = home.join("work");
         fs::create_dir_all(&work).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+        let mut cmd = Command::new(vapor);
         cmd.stdin(terminal()).stdout(terminal()).stderr(terminal());
         cmd.current_dir(&work);
         cmd.env_clear();
@@ -653,7 +754,7 @@ exec perl -e '
             "VAPOR_DAEMON_URL",
             format!("unix://{}/absent.sock", home.display()),
         );
-        cmd.env("VAPOR_HANDOVER_PROGRAM", env!("CARGO_BIN_EXE_vapor"));
+        cmd.env("VAPOR_HANDOVER_PROGRAM", program);
         cmd.args(["codex", "--no-primer", "--approvals", "off"]);
         let input_flags = || {
             pair.master.get_termios().unwrap().local_flags.bits()
@@ -673,14 +774,16 @@ exec perl -e '
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        let shown = || String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
-        let wait_for = |what: &str| {
+        let shown_since =
+            |start: usize| String::from_utf8_lossy(&seen.lock().unwrap()[start..]).into_owned();
+        let shown = || shown_since(0);
+        let wait_for = |what: &str, start: usize| {
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while !shown().contains(what) {
+            while !shown_since(start).contains(what) {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "no {what:?} in {:?}",
-                    shown()
+                    shown_since(start)
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -689,14 +792,13 @@ exec perl -e '
         drop(cmd);
         drop(pair.slave);
         let shell = terminal();
-        wait_for(" ready\r");
+        wait_for(" ready\r", 0);
         let pid = shown()
             .split_once("pid=")
             .and_then(|(_, rest)| rest.split_once(" ready\r"))
             .and_then(|(pid, _)| pid.parse::<u32>().ok())
             .expect("complete client PID");
-        if fail {
-            fs::remove_dir(&work).unwrap();
+        if let Release::Fails(_) = release {
             let status = wrapper.wait().unwrap();
             assert_ne!(status.code(), Some(0), "{}", shown());
             assert_eq!(input_flags(), original, "{:?}", shown());
@@ -705,11 +807,24 @@ exec perl -e '
             drop(shell);
             return;
         }
-        // The new copy makes the client draw everything once it holds the terminal.
-        wait_for("REDRAW");
+        if let Release::Bare { .. } = release {
+            fs::remove_dir(&work).unwrap();
+            store.remove_account(&account.id, false).unwrap();
+        }
+        // The new copy makes the client draw everything once it holds the terminal: one row
+        // smaller, then at the size of the terminal.
+        wait_for("REDRAW 24\r", 0);
         let mut keys = pair.master.take_writer().unwrap();
         keys.write_all(b"hello\r").unwrap();
-        wait_for(&format!("GOT:hello pid={pid}\r"));
+        wait_for(&format!("GOT:hello pid={pid}\r"), 0);
+        if let Release::Bare {
+            login_returns: true,
+        } = release
+        {
+            let start = seen.lock().unwrap().len();
+            store.upsert_account(account).unwrap();
+            wait_for("REDRAW 24\r", start);
+        }
         keys.write_all(b"quit\r").unwrap();
         let status = wrapper.wait().unwrap();
         assert_eq!(status.code(), Some(3), "{}", shown());
@@ -9702,6 +9817,12 @@ perl -0777 -e '
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
+        real_pty_a_session_moves_with_only_what_it_was_handed,
+        real_pty_a_moved_session_looks_for_its_login_again,
+        real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
+        real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
+        real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
         real_pty_a_model_limit_never_moves_to_a_harness_whose_meter_for_that_model_is_full,
         real_pty_an_all_model_limit_still_moves_to_a_harness_with_a_full_model_meter,
         real_pty_a_model_limit_moves_to_a_harness_with_room_on_that_model,
@@ -9733,8 +9854,6 @@ perl -0777 -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
-        real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
-        real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,

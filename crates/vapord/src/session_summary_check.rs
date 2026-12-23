@@ -67,10 +67,8 @@ impl Checks {
         if native["provider"] != task.provider.as_str() {
             return None;
         }
-        let conversation = vapor_app_core::presenter::trail_session_id(
-            task.provider.as_str(),
-            native["id"].as_str()?,
-        )?;
+        let conversation =
+            crate::trail::trail_session_id(task.provider.as_str(), native["id"].as_str()?)?;
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -185,7 +183,7 @@ async fn a_summary_check_belongs_to_one_wrapper_conversation_and_policy() {
         .unwrap()
         .unwrap();
     assert_eq!(work.record, task.id);
-    let conversation = vapor_app_core::presenter::trail_session_id("codex", NATIVE).unwrap();
+    let conversation = crate::trail::trail_session_id("codex", NATIVE).unwrap();
     let rev = policy.revision();
     let result = |task: &TaskRecord| checks.result(task, "test-session", rev);
     assert_eq!(result(&task), None);
