@@ -201,6 +201,7 @@ impl Ask {
                 key: start.key.clone(),
                 prompt: start.prompt.clone(),
                 choice: start.choice.clone(),
+                instead_of: None,
             },
             Self::Default(choice) => HomeRequest::SetDefault {
                 choice: choice.clone(),
