@@ -4320,13 +4320,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         active.provider != ProviderKind::Antigravity || pending_handoff.is_some()
                     })
                     .map(|path| read_limit_tail(active.provider, path));
-                // The client is writing, or a long file is read for the first time. A client
-                // that ended in the middle of a row never finishes it, so this has an end. A
-                // limit found in the file itself has none: finding it again needs a whole file.
+                // The client is writing, a long file is read for the first time, or the Mac had
+                // no file handle left for a moment. A client that ended in the middle of a row
+                // never finishes it, so this has an end, and a file that nobody can open has an
+                // early one. A limit found in the file itself has none: finding it again needs
+                // a whole file.
+                let looks = match &window {
+                    Some(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => 7,
+                    Some(Err(error)) if needs_another_look(error) => 7,
+                    Some(Err(_)) => 4,
+                    _ => 0,
+                };
                 if active.provider == ProviderKind::Claude
-                    && (misses < 7 || transcript_failure_id.is_some())
-                    && matches!(&window, Some(Err(error)) if needs_another_look(error)
-                        || error.kind() == std::io::ErrorKind::UnexpectedEof)
+                    && looks > 0
+                    && (misses < looks || transcript_failure_id.is_some())
                 {
                     writer_recheck = Some(WriterRecheck::incomplete(
                         misses,
@@ -4498,7 +4505,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let action = if asks_person {
                     stage::HandoffAction::Recap
                 } else if let Some(pending) = pending
-                    && let Some((action, source)) = pending.carry(&failures, codex_tail.or(turn))
+                    && let Some((action, source)) = pending.carry(
+                        &failures,
+                        active_conversation.is_some(),
+                        codex_tail.or(turn),
+                    )
                 {
                     prior = Some(pending.bundle.as_ref());
                     completed = source;
@@ -12533,7 +12544,7 @@ mod tests {
         };
         let carry = || {
             let window = read_limit_tail(reader.provider, &reader.active_path().unwrap()).unwrap();
-            pending.carry(&reader, window.for_automation())
+            pending.carry(&reader, true, window.for_automation())
         };
         // The client refused before it wrote the handoff down. The work still goes on.
         assert!(matches!(
@@ -12547,6 +12558,31 @@ mod tests {
             carry().is_none(),
             "do not replay the previous client's work"
         );
+        // Work that is longer than the part that was read is still work.
+        let row = |mut step: serde_json::Value| {
+            step["status"] = "DONE".into();
+            step["created_at"] = "2026-01-01T00:00:00Z".into();
+            format!("{step}\n")
+        };
+        let mut log = row(serde_json::json!({
+            "type": "USER_INPUT", "source": "USER_EXPLICIT",
+            "content": typed_input::join_lines(&pending.bundle.continuation_prompt),
+        }));
+        let step = row(serde_json::json!({
+            "type": "GENERIC", "source": "MODEL", "content": "made-up output ".repeat(400),
+        }));
+        log.push_str(&step.repeat(5 * 1024 * 1024 / step.len()));
+        log.push_str(&row(serde_json::json!({
+            "type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "quota exceeded",
+        })));
+        fs::write(&path, log).unwrap();
+        assert!(carry().is_none(), "do not start the long work again");
+        // Only a client without a file did nothing.
+        assert!(pending.carry(&reader, true, None).is_none());
+        assert!(matches!(
+            pending.carry(&reader, false, None),
+            Some((stage::HandoffAction::Resume, None))
+        ));
     }
 
     #[test]
