@@ -10903,7 +10903,7 @@ exit 8
         let events = events.lock().unwrap();
         let asked = events.iter().position(asks).unwrap();
         let later = &events[asked + 1..];
-        assert!(!later.iter().any(asks), "asked twice: {later:?}");
+        assert!(!later.iter().any(asks), "asked twice: {events:?}");
         assert!(
             later.iter().any(|event| matches!(
                 event,
