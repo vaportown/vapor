@@ -16511,6 +16511,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     account.usage.as_mut().unwrap().five_hour = Some(vapor_proto::QuotaWindow {
                         used: vapor_proto::BasisPoints::FULL,
                         resets_at_secs: Some(now_secs() + 5 * 3600),
+                        window_secs: None,
                     });
                 }
                 LocalPoolStore::open(self.dir.join("pool.json"))

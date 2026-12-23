@@ -214,6 +214,12 @@ where
         "forum" => Err(FORUM_GONE.into()),
         "field" => Err(FIELD_GONE.into()),
         "files" => Err(FILES_GONE.into()),
+        "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
+        gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
+        | "sync" | "backup" | "agent" | "facts" | "describe" | "cloud" | "plugin"
+        | "fuel" | "host" | "connection" | "index-media") => Err(format!(
+            "`vapor {gone}` left Vapor with 0.8. `vapor --help` shows what there is."
+        )),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -2813,6 +2819,16 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_name_that_left_with_0_8_does_not_read_like_a_typo() {
+        for name in ["links", "panel", "host"] {
+            let said = parse_args(vec_s(&[name])).unwrap_err();
+            assert!(said.contains("left Vapor with 0.8"), "{said}");
+        }
+        let said = parse_args(vec_s(&["login"])).unwrap_err();
+        assert!(said.contains("vapor harness login"), "{said}");
+    }
 
     #[test]
     fn arguments_that_name_another_session_are_found_in_any_spelling() {
