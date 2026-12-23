@@ -68,6 +68,18 @@ class Home:
         """One line of the journey's own log. The last one also tells where a journey got stuck."""
         print(f"{time.monotonic() - self.began:6.1f} s  ", *words, flush=True)
 
+    def check(self, true, wrong, finding=None):
+        """Fails with these words unless it is true. A finding that is still open only gets a line, and another line once it is fixed."""
+        if finding:
+            self.say(f"finding {finding} {'is fixed' if true else 'is still open: ' + wrong}")
+        elif not true:
+            raise Miss(wrong)
+
+    def picture(self, name, text):
+        """Keeps a text beside the pictures of the screen, such as a pane of a session."""
+        self.pictures += 1
+        (self.out / f"{self.pictures:02}-{name}.txt").write_text(text)
+
     # Clients and their logins
 
     def install(self, client):
@@ -196,7 +208,7 @@ class Home:
 
         def answers():
             with socket.socket(socket.AF_UNIX) as s:
-                return s.connect_ex(f"{self.x}/d.sock") == 0
+                return s.connect_ex(f"{self.x}/d.sock") == 0 and (self.root / ".local/share/vapor/local-token").exists()
         until(answers, lambda: "The daemon didn't start: " + self.log("vapord"))
 
     def begin(self, new=False):
@@ -209,7 +221,7 @@ class Home:
         self.start_daemon()
         if not new:
             self.vapor("harness", "import")
-            self.vapor("history", "auto-summaries", "off")
+            self.act(do="summaries", on=False)
 
     def act(self, **what):
         """Sends the daemon a request that a screen could send. Good for getting somewhere, not for showing that a screen can."""
@@ -240,13 +252,15 @@ class Home:
         file = self.x / f"logs/{name}.log"
         return " ".join(file.read_text(errors="replace").split())[-400:] if file.exists() else ""
 
-    def front(self, *words, within=20):
+    def front(self, *words, within=20, picture=None):
         """Waits until the pane in front of the person shows these words, and returns all of its text."""
         def shown():
             text = " ".join(self.app.text().split())
             return text if all(w in text for w in words) else None
         text = until(shown, lambda: f"no {' and '.join(words)} in the pane in front, but {' '.join(self.app.text().split())[:300]}", within)
         self.say("sees in front", *words)
+        if picture:
+            self.picture(picture, self.app.text())
         return text
 
     def end(self):
@@ -350,10 +364,10 @@ def signal_group(pid, what):
 
 
 def end_all(root):
-    """Ends what still runs in this home, however it was started. A program belongs to it when its folder or its own file lies there."""
+    """Ends what still runs in this home, however it was started. A program belongs to it when its folder lies there."""
     def mine():
         if MAC:
-            rows = subprocess.run(["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd,txt", "-Fpn"], capture_output=True, text=True, errors="replace").stdout
+            rows = subprocess.run(["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"], capture_output=True, text=True, errors="replace").stdout
             pid, found = 0, set()
             for row in rows.splitlines():
                 if row[0] == "p":
@@ -362,7 +376,7 @@ def end_all(root):
                     found.add(pid)
             return found
         found = set()
-        for link in [*Path("/proc").glob("[0-9]*/cwd"), *Path("/proc").glob("[0-9]*/exe")]:
+        for link in Path("/proc").glob("[0-9]*/cwd"):
             try:
                 if os.readlink(link).startswith(str(root)):
                     found.add(int(link.parent.name))

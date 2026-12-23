@@ -81,7 +81,13 @@ LEVELS = {"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", 
 
 
 def reset(key, other):
-    return int(LOGIN.get(key + "_resets") or BORN + other)
+    at = int(LOGIN.get(key + "_resets") or BORN + other)
+    return at if at > BORN else at + (18000 if key == "five" else 604800)
+
+
+def used(key):
+    """How much is used, in percent. Nothing is after a reset."""
+    return LOGIN.get(key, 20) if LOGIN.get(key + "_resets", BORN + 1) > BORN else 0
 
 
 def claude_words(at):
@@ -95,8 +101,8 @@ def claude_usage():
         out({"type": "result", "is_error": True, "num_turns": 0, "result": "Not logged in · Please run /login"})
         return 1
     week = claude_words(reset("week", 300000))
-    rows = [f"Current session: {LOGIN.get('five', 20)}% used · resets {claude_words(reset('five', 9000))} (UTC)",
-            f"Current week (all models): {LOGIN.get('week', 30)}% used · resets {week} (UTC)"]
+    rows = [f"Current session: {used('five')}% used · resets {claude_words(reset('five', 9000))} (UTC)",
+            f"Current week (all models): {used('week')}% used · resets {week} (UTC)"]
     if "fable" in LOGIN:
         rows.append(f"Current week (Fable): {LOGIN['fable']}% used · resets {week} (UTC)")
     out({"type": "result", "num_turns": 0, "total_cost_usd": 0, "duration_api_ms": 0, "modelUsage": {},
@@ -160,9 +166,9 @@ def codex_server():
         elif way == "account/rateLimits/read" and not LOGIN.get("signed_in"):
             a["error"] = {"code": -32600, "message": "codex account authentication required to read rate limits"}
         elif way == "account/rateLimits/read":
-            full = max(LOGIN.get("five", 20), LOGIN.get("week", 30)) >= 100
-            meter = {"limitId": "codex", "primary": {"usedPercent": LOGIN.get("five", 20), "resetsAt": reset("five", 9000), "windowDurationMins": 300},
-                     "secondary": {"usedPercent": LOGIN.get("week", 30), "resetsAt": reset("week", 300000), "windowDurationMins": 10080},
+            full = max(used("five"), used("week")) >= 100
+            meter = {"limitId": "codex", "primary": {"usedPercent": used("five"), "resetsAt": reset("five", 9000), "windowDurationMins": 300},
+                     "secondary": {"usedPercent": used("week"), "resetsAt": reset("week", 300000), "windowDurationMins": 10080},
                      "credits": {"hasCredits": False, "unlimited": False, "balance": "0"}, "planType": LOGIN.get("plan", "pro"),
                      "rateLimitReachedType": "rate_limit_reached" if full else None}
             a["result"] = {"rateLimits": meter, "rateLimitsByLimitId": {"codex": meter}, "ordinaryUsageAllowed": not full,
@@ -214,7 +220,7 @@ def agy_quiet():
         return 0
     if ARGS[:1] == ["usage"] or "/usage" in ARGS:
         def bucket(name, window, key, secs):
-            return {"id": f"{name}-{window}", "window": window, "remaining_fraction": 1 - LOGIN.get(key, 20) / 100,
+            return {"id": f"{name}-{window}", "window": window, "remaining_fraction": 1 - used(key) / 100,
                     "reset_time": stamp(reset(key, secs))}
         out({"conversation_id": "", "status": "SUCCESS", "command": {"name": "usage", "data": {"earned_reset_available": False, "groups": [
             {"name": n, "models": ms, "buckets": [bucket(b, "5h", "five", 9000), bucket(b, "weekly", "week", 300000)]}
@@ -905,6 +911,8 @@ class Client:
                 self.file = open(self.record(), "a")       # the real ones hold their file from the start
             if NAME == "agy":
                 self.hold()
+        # A real client needs a while. `slow.json` can make that longer.
+        time.sleep(read(f"{X}/slow.json", 0))
         if self.prompt:
             self.start(self.prompt)
         try:
