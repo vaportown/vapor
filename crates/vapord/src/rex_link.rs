@@ -28,8 +28,10 @@ use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
 mod screen;
 mod shell;
+mod typed;
 pub(crate) use screen::show;
 pub(crate) use shell::clear as clear_shell;
+pub(crate) use typed::run;
 
 const SCRIPT: &str = include_str!("rex_link.lua");
 
@@ -257,7 +259,12 @@ async fn bring(
     if !why.is_empty() {
         eprintln!("vapord: Rex didn't switch groups: {why}");
     }
-    let say = format!("Rex didn't switch groups. {place}");
+    let say = if from.is_none() && why.is_empty() {
+        // No app is open. The next one goes there.
+        place
+    } else {
+        format!("Rex didn't switch groups. {place}")
+    };
     Ok(Some(No::new(Refusal::Rex, say)))
 }
 
@@ -1156,6 +1163,7 @@ async fn a_full_group_keeps_its_tabs_and_reports_its_current_name() {
         effort: None,
         ultra: false,
         folder: "/".into(),
+        login: None,
         mission: None,
     };
     // Rex may not have reported the new group's label yet.

@@ -220,30 +220,6 @@ impl VaporStore {
         }
         Ok(stamp.earlier)
     }
-
-    /// The sessions that had this conversation before the one they have now.
-    pub fn sessions_past_chapter_source(
-        &self,
-        host: &str,
-        sid: &str,
-    ) -> Result<Vec<String>, String> {
-        let guard = self.inner.lock().map_err(|_| "chapter store unavailable")?;
-        let db = &guard.conn;
-        if !valid_trail_id(sid) || !has_table(db)? {
-            return Ok(vec![]);
-        }
-        let rows = db.query_cached(
-            "SELECT task FROM _vapor_chapter_sources WHERE host=?1 AND instr(receipt,?2)>0",
-            &[host.into(), sid.into()],
-        )?;
-        let mut past = Vec::new();
-        for task in rows.iter().map(|row| row.get_string(0)) {
-            if receipt(db, host, &task)?.is_some_and(|r| r.earlier.iter().any(|id| id == sid)) {
-                past.push(task);
-            }
-        }
-        Ok(past)
-    }
 }
 
 #[cfg(test)]

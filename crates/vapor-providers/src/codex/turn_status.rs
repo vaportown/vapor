@@ -792,9 +792,11 @@ pub struct TurnStatus {
 }
 
 impl TurnStatus {
+    /// Only the person can say how it goes on: a question is open, or two answers to the same
+    /// request contradict each other. Agents that still run don't keep their parent waiting.
     #[must_use]
     pub fn waiting(&self) -> bool {
-        self.has_pending_question || self.has_active_background || self.disputed_completion
+        self.has_pending_question || self.disputed_completion
     }
 }
 

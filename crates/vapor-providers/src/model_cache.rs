@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -93,19 +93,116 @@ pub fn offer(home: &Path, login: &AccountId, family: Family) -> Option<Offer> {
 
 /// OpenCode's models, once the person has set it up.
 pub fn opencode(home: &Path) -> Vec<Family> {
+    #[derive(Deserialize)]
+    struct Setup {
+        connection: Option<serde::de::IgnoredAny>,
+    }
     let own = home.join(".local/share/vapor-opencode");
-    let ledger = std::fs::read(own.join("allowance.json")).unwrap_or_default();
-    let ledger: Value = serde_json::from_slice(&ledger).unwrap_or_default();
+    // Use the wrapper's 8 KiB limit. Only the presence of a connection matters.
+    let setup = read_opencode::<Setup>(home, ".local/share/vapor-opencode/allowance.json", 8192);
     let mut families = Vec::new();
-    if !ledger["connection"].is_null() {
+    if setup.and_then(|s| s.connection).is_some() {
         families.extend([Family::Kimi, Family::DeepSeek, Family::Mistral]);
     }
     let set_up = !families.is_empty() || own.join("managed/ollama").is_dir();
-    let installed = std::fs::read_dir(home.join(".ollama/models/manifests"));
-    if set_up && installed.is_ok_and(|mut models| models.next().is_some()) {
+    if set_up
+        && std::fs::read_dir(home.join(".ollama/models/manifests"))
+            .is_ok_and(|mut models| models.next().is_some())
+    {
         families.push(Family::Local);
     }
     families
+}
+
+/// OpenCode stores its default and its last ten choices in separate files.
+/// Ignore provider settings and never expand file or environment references.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Preferences {
+    model: Value,
+    recent: Vec<Value>,
+}
+
+fn preferences(home: &Path, path: &str) -> Option<Preferences> {
+    read_opencode(home, path, 256 * 1024)
+}
+
+fn read_opencode<T: serde::de::DeserializeOwned>(home: &Path, path: &str, max: u64) -> Option<T> {
+    let file = private_file::open_regular_below(home, Path::new(path)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max {
+        return None;
+    }
+    if path.ends_with(".jsonc") {
+        remove_comments(&mut bytes)?;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Replace JSONC comments and trailing commas with spaces, preserving quoted strings.
+fn remove_comments(bytes: &mut [u8]) -> Option<()> {
+    let mut at = 0;
+    let mut comma = None;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                let end = bytes[at..].iter().position(|&c| matches!(c, b'\r' | b'\n'));
+                let end = end.map_or(bytes.len(), |n| at + n);
+                bytes[at..end].fill(b' ');
+                at = end;
+                continue;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                let end = at + 4 + bytes[at + 2..].windows(2).position(|s| s == b"*/")?;
+                bytes[at..end].fill(b' ');
+                at = end;
+                continue;
+            }
+            b'"' => {
+                comma = None;
+                at += 1;
+                while *bytes.get(at)? != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b',' => comma = Some(at),
+            b']' | b'}' => {
+                if let Some(index) = comma.take() {
+                    bytes[index] = b' ';
+                }
+            }
+            c if c.is_ascii_whitespace() => {}
+            _ => comma = None,
+        }
+        at += 1;
+    }
+    Some(())
+}
+
+/// Only a single installed tag has an unambiguous name before the in-pane choice.
+fn only_local(home: &Path) -> Option<String> {
+    use std::fs::FileType;
+    let mut path = home.join(".ollama/models/manifests");
+    let mut next = |expected: fn(&FileType) -> bool| {
+        let mut entries = std::fs::read_dir(&path).ok()?;
+        let entry = entries.next()?.ok()?;
+        if entries.next().is_some() || !expected(&entry.file_type().ok()?) {
+            return None;
+        }
+        path = entry.path();
+        entry.file_name().into_string().ok()
+    };
+    let registry = next(FileType::is_dir)?;
+    let namespace = next(FileType::is_dir)?;
+    let model = next(FileType::is_dir)?;
+    let tag = next(FileType::is_file)?;
+    let id = match (registry.as_str(), namespace.as_str()) {
+        ("registry.ollama.ai", "library") => format!("{model}:{tag}"),
+        ("registry.ollama.ai", _) => format!("{namespace}/{model}:{tag}"),
+        _ => format!("{registry}/{namespace}/{model}:{tag}"),
+    };
+    crate::opencode::local::valid(&id).then_some(id)
 }
 
 /// Without a newer reading, a refusal lasts as long as an undated full meter.
@@ -218,6 +315,52 @@ fn file(home: &Path) -> PathBuf {
 }
 
 impl Lists {
+    /// A preference can move an existing offer, never add one or change its release.
+    pub fn opencode_offers(&self, home: &Path, login: &AccountId) -> Vec<Offer> {
+        let mut offers: Vec<_> = opencode(home)
+            .into_iter()
+            .filter_map(|family| self.offer(login, family))
+            .collect();
+        if let Some(local) = offers.iter_mut().find(|o| o.family == Family::Local) {
+            local.release = only_local(home).unwrap_or_default();
+        }
+        if offers.len() < 2 {
+            return offers;
+        }
+        let config = ["opencode.jsonc", "opencode.json", "config.json"]
+            .into_iter()
+            .filter_map(|file| preferences(home, &format!(".config/opencode/{file}")))
+            .map(|config| config.model)
+            .find(|model| !model.is_null())
+            .unwrap_or_default();
+        let default = config
+            .as_str()
+            .and_then(|id| id.split_once('/'))
+            .or_else(|| Some((config["providerID"].as_str()?, config["model"].as_str()?)));
+        let state = preferences(home, ".local/state/opencode/model.json").unwrap_or_default();
+        let recent = state
+            .recent
+            .iter()
+            .take(10)
+            .filter_map(|m| Some((m["providerID"].as_str()?, m["modelID"].as_str()?)));
+        let order = default.into_iter().chain(recent);
+        offers.sort_by_key(|offer| {
+            order
+                .clone()
+                .position(|(provider, model)| match (provider, offer.family) {
+                    ("ollama", Family::Local) => {
+                        !model.is_empty()
+                            && (model == offer.release
+                                || offer.release.strip_suffix(":latest") == Some(model))
+                    }
+                    ("openrouter", family) if family != Family::Local => model == offer.release,
+                    _ => false,
+                })
+                .unwrap_or(usize::MAX)
+        });
+        offers
+    }
+
     /// The saved lists. A missing or damaged file is no answer from anyone.
     pub fn read(home: &Path) -> Self {
         let bytes = std::fs::read(file(home)).unwrap_or_default();
@@ -916,6 +1059,75 @@ mod tests {
         assert_eq!(place.asked("one"), 3);
     }
 
+    proptest::proptest! {
+        #[test]
+        fn jsonc_keeps_quoted_model_ids_intact(model in ".{0,160}") {
+            let quoted = serde_json::to_string(&model).unwrap();
+            let mut input = format!("/* model */ {{\"model\":{quoted}, // saved\n}}").into_bytes();
+            remove_comments(&mut input).unwrap();
+            let parsed: Preferences = serde_json::from_slice(&input).unwrap();
+            assert_eq!(parsed.model, model);
+        }
+    }
+
+    #[test]
+    fn opencode_preferences_order_only_models_the_wrapper_can_start() {
+        let place = Place::new();
+        let home = &place.0;
+        let write = |path: &str, text: &str| {
+            let path = home.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let rows = || Lists::default().opencode_offers(home, &id("opencode"));
+        let families = || rows().into_iter().map(|o| o.family).collect::<Vec<_>>();
+        let config = ".config/opencode/opencode.jsonc";
+        let state = ".local/state/opencode/model.json";
+        write(
+            config,
+            &format!(r#"{{"model":"openrouter/{}"}}"#, REVIEWED[2].id),
+        );
+        write(
+            state,
+            &json!({"recent":[
+                {"providerID":"other","modelID":REVIEWED[0].id},
+                {"providerID":"openrouter","modelID":"unknown/other"},
+                {"providerID":"openrouter","modelID":REVIEWED[1].id},
+                {"providerID":"openrouter","modelID":REVIEWED[1].id},
+                {"providerID":"openrouter","modelID":REVIEWED[2].id}
+            ]})
+            .to_string(),
+        );
+        assert!(rows().is_empty());
+        write(
+            ".local/share/vapor-opencode/allowance.json",
+            r#"{"connection":{}}"#,
+        );
+        use Family::{DeepSeek, Kimi, Local, Mistral};
+        assert_eq!(families(), [Mistral, DeepSeek, Kimi]);
+
+        let model = ".ollama/models/manifests/registry.ollama.ai/library/qwen3-coder";
+        write(&format!("{model}/latest"), "{}");
+        write(
+            config,
+            r#"{
+            // The URL is part of the string.
+            "other": "https://example.invalid/*",
+            "model": {"providerID":"ollama", "model":"qwen3-coder"}, /* default */
+        }"#,
+        );
+        assert_eq!(families(), [Local, DeepSeek, Mistral, Kimi]);
+        assert_eq!(rows()[0].release, "qwen3-coder:latest");
+
+        // With two tags, OpenCode asks which one in the pane.
+        write(&format!("{model}/30b"), "{}");
+        assert_eq!(families(), [DeepSeek, Mistral, Kimi, Local]);
+        assert!(rows()[3].release.is_empty());
+        write(config, r#"{"model":"unfinished"#);
+        write(state, "null");
+        assert_eq!(families(), [Kimi, DeepSeek, Mistral, Local]);
+    }
+
     #[test]
     fn opencode_shows_only_after_it_is_set_up() {
         let place = Place::new();
@@ -929,6 +1141,9 @@ mod tests {
         fs::create_dir_all(own.join("managed/ollama")).unwrap();
         assert_eq!(opencode(&place.0), [Family::Local]);
         fs::write(own.join("allowance.json"), r#"{"connection": null}"#).unwrap();
+        assert_eq!(opencode(&place.0), [Family::Local]);
+        let oversized = format!(r#"{{"connection":"{}"}}"#, "x".repeat(8192));
+        fs::write(own.join("allowance.json"), oversized).unwrap();
         assert_eq!(opencode(&place.0), [Family::Local]);
         fs::write(own.join("allowance.json"), r#"{"connection": "x"}"#).unwrap();
         assert_eq!(

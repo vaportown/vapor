@@ -337,12 +337,14 @@ pub use antigravity::{
 };
 pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
 pub use claude::claude_completed_turn;
-pub(crate) use claude::compact as compact_claude;
+pub(crate) use claude::{compact as compact_claude, has_turn as claude_has_turn};
 
 /// The end of a conversation. Claude's holds the whole exchange, however long it is. A long
 /// result in another client's file can push the request, open questions, and earlier work out
-/// of both windows. The refusal at the end then still says to switch, never to continue.
+/// of both windows. The refusal at the end still counts then. The handoff reads the whole file
+/// and names the request.
 pub struct TurnTail {
+    provider: ProviderKind,
     records: String,
     start_known: bool,
     clipped_codex: Option<crate::stage::TranscriptRevision>,
@@ -386,6 +388,19 @@ impl TurnTail {
             return None;
         }
         Some(self.for_automation().unwrap_or_else(|| self.records()))
+    }
+
+    /// Whether the agent can go on only after the person has said something: a question is open,
+    /// or Codex's file disputes its own last answer.
+    pub fn asks_person(&self) -> bool {
+        match self.provider {
+            ProviderKind::Claude => crate::claude::question_pending(&self.records),
+            // The question can lie far before these records.
+            ProviderKind::Codex => (self.clipped_codex.as_ref())
+                .and_then(|revision| self.local_check().waiting(revision))
+                .unwrap_or_else(|| crate::codex::turn_status(&self.records).waiting()),
+            ProviderKind::Antigravity => false,
+        }
     }
 
     /// The messages that the client still holds back from the agent, oldest first. Only Claude
@@ -436,6 +451,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
     use crate::interrupted::read_tail_window;
     if provider == ProviderKind::Claude {
         return Ok(TurnTail {
+            provider,
             records: follow::claude(path, false)?,
             start_known: true,
             clipped_codex: None,
@@ -459,6 +475,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
             ));
         }
         Ok(TurnTail {
+            provider,
             records,
             start_known,
             // Keep the same validation when the second read happened
@@ -1936,6 +1953,29 @@ mod tests {
         log.push_str(&"x".repeat(DEFAULT_TAIL_BYTES + 1));
         fs::write(&path, log).unwrap();
         assert!(read_completed_turn(ProviderKind::Codex, &path).is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn at_a_limit_an_open_question_waits_for_the_person_and_a_running_agent_does_not() {
+        let path = std::env::temp_dir().join(format!("vapor-asks-{}.jsonl", rand::random::<u64>()));
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"c","arguments":{"questions":[{"title":"Which target?"}]}}});
+        let agent = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"one":{"status":"running"}}}}});
+        for (event, waits) in [(ask, true), (agent, false)] {
+            // The second length puts the event before both windows.
+            for length in [10, EXPANDED_TAIL_BYTES + 1] {
+                let log = lines(&[
+                    json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+                    json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the build"}}),
+                    event.clone(),
+                    json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"build","output":"x".repeat(length)}}),
+                    json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}),
+                ]);
+                fs::write(&path, log).unwrap();
+                let window = read_limit_tail(ProviderKind::Codex, &path).unwrap();
+                assert_eq!(window.asks_person(), waits, "{length}");
+            }
+        }
         fs::remove_file(path).unwrap();
     }
 

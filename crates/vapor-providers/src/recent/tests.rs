@@ -63,8 +63,8 @@ impl Bench {
 
     /// What the record says after another look.
     fn read(&mut self) -> Vec<String> {
-        self.record.read().unwrap();
-        self.record.moments().map(|moment| shown(&moment)).collect()
+        self.record.read(true).unwrap();
+        self.record.moments().iter().map(shown).collect()
     }
 
     /// What it says after three looks, which go back as far as any does.
@@ -800,8 +800,8 @@ fn a_moment_has_the_time_of_its_row() {
     let mut bench = Bench::new(ProviderKind::Claude);
     bench.add(&lines(&[asks("Fix the parser")]));
     bench.read();
-    let at = bench.record.moments().map(|moment| moment.at);
-    assert_eq!(at.collect::<Vec<_>>(), [1_797_933_600]);
+    let at: Vec<_> = bench.record.moments().iter().map(|it| it.at).collect();
+    assert_eq!(at, [1_797_933_600]);
 }
 
 #[test]
@@ -839,7 +839,7 @@ fn a_large_append_continues_on_the_next_look_even_if_the_writer_stops() {
 
     assert_eq!(bench.read(), ["Asked One"]);
     assert_eq!(bench.read(), ["Asked One", "Asked Two", "Asked Three"]);
-    assert!(!bench.record.read().unwrap());
+    assert!(!bench.record.read(true).unwrap());
 }
 
 #[test]
@@ -853,7 +853,7 @@ fn the_first_looks_go_further_back_until_one_finds_enough() {
     assert!(bench.record.more());
     // The second look finds one more, and that is enough.
     assert_eq!(bench.read()[0], "Asked Two");
-    assert!(!bench.record.more() && !bench.record.read().unwrap());
+    assert!(!bench.record.more() && !bench.record.read(true).unwrap());
 }
 
 #[test]
@@ -861,8 +861,116 @@ fn a_look_further_back_is_told_even_when_it_finds_nothing() {
     let mut bench = Bench::new(ProviderKind::Claude);
     let long = with(Value::Null, "", json!("x".repeat(200 << 10)));
     bench.add(&lines(&[long, asks("One")]));
-    assert!(bench.record.read().unwrap() && bench.record.more());
-    assert!(bench.record.read().unwrap() && !bench.record.more());
+    assert!(bench.record.read(true).unwrap() && bench.record.more());
+    assert!(bench.record.read(true).unwrap() && !bench.record.more());
+}
+
+#[test]
+fn a_look_that_is_not_deep_reads_the_end_and_then_what_is_new() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let long = with(Value::Null, "", json!("x".repeat(200 << 10)));
+    bench.add(&lines(&[asks("One"), long, asks("Two")]));
+    let look = |bench: &mut Bench| {
+        let changed = bench.record.read(false).unwrap();
+        (changed, bench.record.moments().len())
+    };
+    assert_eq!(look(&mut bench), (true, 1));
+    assert_eq!(look(&mut bench), (false, 1));
+    bench.add(&lines(&[asks("Three")]));
+    assert_eq!(look(&mut bench), (true, 2));
+    // Somebody opens the preview.
+    assert!(bench.record.more());
+    assert_eq!(bench.read(), ["Asked One", "Asked Two", "Asked Three"]);
+}
+
+/// What the client does, and whether that is over.
+fn does(bench: &mut Bench) -> Option<(String, bool)> {
+    bench.read();
+    let doing = bench.record.doing()?;
+    Some((doing.what, doing.ended.is_some()))
+}
+
+#[test]
+fn what_claude_code_does_is_the_oldest_call_that_runs() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let is = |what: &str, over| Some((what.to_owned(), over));
+    bench.add(&lines(&[asks("Fix the parser")]));
+    assert_eq!(does(&mut bench), None);
+    let read = json!({"file_path": "/work/app/src/parse.rs"});
+    bench.add(&lines(&[
+        calls("1", "Read", read),
+        calls("2", "Bash", json!({"command": "cargo test -p hidden"})),
+    ]));
+    assert_eq!(does(&mut bench), is("Reading parse.rs", false));
+    bench.add(&lines(&[back("1", "", json!({}))]));
+    assert_eq!(does(&mut bench), is("cargo test", false));
+    // Nobody knows what this one does, so the line stays as it is.
+    bench.add(&lines(&[calls("3", "Unknown", json!({"query": "hidden"}))]));
+    assert_eq!(does(&mut bench), is("cargo test", false));
+    bench.add(&lines(&[back("2", "", json!({}))]));
+    assert_eq!(does(&mut bench), is("cargo test", true));
+}
+
+#[test]
+fn a_call_has_the_times_of_its_rows() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let at = |row, time: &str| with(row, "timestamp", json!(time));
+    let call = calls("1", "WebSearch", json!({"query": "hidden"}));
+    bench.add(&lines(&[
+        at(call, "2026-12-22T10:00:01.900Z"),
+        at(back("1", "", json!({})), "2026-12-22T10:00:07.100Z"),
+    ]));
+    bench.read();
+    let doing = Doing {
+        what: "Searching the web".into(),
+        since: 1_797_933_601,
+        ended: Some(1_797_933_607),
+    };
+    assert_eq!(bench.record.doing(), Some(doing));
+}
+
+#[test]
+fn agents_that_run_together_are_counted() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let agent = |id: &str| {
+        calls(
+            id,
+            "Agent",
+            json!({"description": "hidden", "prompt": "hidden"}),
+        )
+    };
+    bench.add(&lines(&[agent("1"), agent("2"), agent("3")]));
+    assert_eq!(does(&mut bench).unwrap().0, "Running 3 agents");
+    bench.add(&lines(&[
+        back("1", "", json!({})),
+        back("3", "", json!({})),
+    ]));
+    assert_eq!(does(&mut bench).unwrap().0, "Running an agent");
+}
+
+/// A client that dies or is stopped writes no result for what it had begun.
+#[test]
+fn a_call_without_a_result_ends_with_the_next_message_or_request() {
+    let message = |id: &str, mut row: Value| {
+        row["message"]["id"] = json!(id);
+        row
+    };
+    let call = calls("1", "Bash", json!({"command": "cargo test"}));
+    let also = calls("2", "Bash", json!({"command": "cargo fmt"}));
+    let text = json!({"type": "text", "text": "I begin again."});
+    for (next, runs) in [
+        (message("m1", also), true),
+        (message("m2", says(text)), false),
+        (asks("Go on"), false),
+        (asks("[Request interrupted by user for tool use]"), false),
+        (with(asks("hidden"), "isSidechain", json!(true)), true),
+    ] {
+        let mut bench = Bench::new(ProviderKind::Claude);
+        bench.add(&lines(&[message("m1", call.clone())]));
+        assert_eq!(does(&mut bench).unwrap().0, "cargo test");
+        bench.add(&lines(std::slice::from_ref(&next)));
+        assert_eq!(does(&mut bench).is_some(), runs, "{next}");
+    }
 }
 
 #[test]
@@ -871,11 +979,11 @@ fn a_half_written_line_waits_for_its_end() {
     let row = lines(&[asks("Fix the parser")]);
     let (half, rest) = row.split_at(row.len() / 2);
     bench.add(half);
-    assert!(!bench.record.read().unwrap());
+    assert!(!bench.record.read(true).unwrap());
     bench.add(rest);
-    assert!(bench.record.read().unwrap());
+    assert!(bench.record.read(true).unwrap());
     assert_eq!(bench.read(), ["Asked Fix the parser"]);
-    assert!(!bench.record.read().unwrap());
+    assert!(!bench.record.read(true).unwrap());
 }
 
 #[test]
@@ -923,8 +1031,8 @@ fn a_file_that_was_written_anew_starts_over() {
     assert_eq!(bench.read(), ["Asked Seven", "Asked Eight"]);
     // What was read stays when the file is gone.
     fs::remove_file(&bench.path).unwrap();
-    assert!(bench.record.read().is_err());
-    assert_eq!(bench.record.moments().count(), 2);
+    assert!(bench.record.read(true).is_err());
+    assert_eq!(bench.record.moments().len(), 2);
 }
 
 #[test]
@@ -940,6 +1048,34 @@ fn an_output_keeps_its_last_lines_and_an_edit_its_first() {
     assert_eq!(moment.lines.len(), CHANGED);
     assert_eq!(moment.lines[0].text, "line 1");
     assert_eq!((moment.added, moment.removed), (Some(101), Some(0)));
+}
+
+/// What the filter knows is tested in `vapor-core`. This is about the texts that go through it.
+#[test]
+fn a_screen_gets_no_passwords_and_no_keys() {
+    const KEY: &str = "sk-ant-api03-hidden0Hidden1hidden2Hidden3";
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let command = json!({"command": format!("API_KEY={KEY} cargo test")});
+    let asked = asks(&format!("Use {KEY} for the upload"));
+    bench.add(&lines(&[asked, calls("a", "Bash", command)]));
+    let asked = "Asked Use [redacted] for the upload";
+    let ran = "Ran API_KEY=[redacted] cargo test";
+    assert_eq!(bench.read(), [asked, &format!("Open {ran}")]);
+
+    // Each row of this key looks like a word when it stands alone.
+    let printed = "password=hidden\n-----BEGIN PRIVATE KEY-----\nhidden\nhidden\n\
+                   -----END PRIVATE KEY-----\nok";
+    let full = json!({"stdout": printed, "stderr": "", "interrupted": false});
+    bench.add(&lines(&[back("a", printed, full)]));
+    let ran = format!(
+        "{ran}\n password=[redacted]\n -----BEGIN PRIVATE KEY-----\n [redacted]\n [redacted]\n \
+         -----END PRIVATE KEY-----\n ok"
+    );
+    assert_eq!(bench.read(), [asked, &ran]);
+
+    // Of a key that the end of a line cuts, too little can be left to know it by.
+    let long = format!("{}{KEY}", "x ".repeat(WIDTH / 2 - 5));
+    assert!(clean(&long, WIDTH).ends_with("x [redacted]"));
 }
 
 #[test]

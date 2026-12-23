@@ -17,8 +17,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
-use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest, SessionState};
-use vapor_proto::{PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
+use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
+use vapor_proto::home::{Live, PullState, SessionState};
+use vapor_proto::{LANDING_FACET, PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
+use vapor_store::landings::NewLanding;
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
 const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
@@ -70,6 +72,18 @@ impl Bed {
         self.append(&format!(".claude/projects/-work-api/{talk}.jsonl"), &row);
     }
 
+    /// The agent called a tool a few seconds ago, and nothing came back yet.
+    fn calls(&self, talk: &str, tool: &str, input: Value) {
+        let row = json!({
+            "type": "assistant",
+            "timestamp": vapor_update::rfc3339(clock() - 5),
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "1", "name": tool, "input": input}
+            ]}
+        });
+        self.append(&format!(".claude/projects/-work-api/{talk}.jsonl"), &row);
+    }
+
     fn asks_codex(&self, talk: &str, text: &str) {
         let item = json!({"type": "UserMessage", "content": [{"type": "text", "text": text}]});
         let row = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": item}});
@@ -77,12 +91,14 @@ impl Bed {
         self.append(&format!(".codex/sessions/2026/12/22/{name}"), &row);
     }
 
-    pub(crate) fn look(&self, screen: Option<Peer>, sessions: &[&str]) {
-        let sessions = sessions.iter().map(|id| (*id).to_owned()).collect();
-        self.state
-            .home_signal()
-            .looks
-            .update(screen, sessions, None);
+    /// These sessions have a tile.
+    pub(crate) fn look(&self, screen: Option<Peer>, tiles: &[&str]) {
+        self.shows(screen, tiles, &[]);
+    }
+
+    fn shows(&self, screen: Option<Peer>, tiles: &[&str], rows: &[&str]) {
+        let looks = &self.state.home_signal().looks;
+        looks.update(screen, view(tiles, rows), None);
     }
 
     /// Every file under the home folder.
@@ -99,6 +115,15 @@ impl Bed {
             }
         }
         files
+    }
+}
+
+pub(in crate::home) fn view(tiles: &[&str], rows: &[&str]) -> View {
+    let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    View {
+        tiles: own(tiles),
+        rows: own(rows),
+        count: 0,
     }
 }
 
@@ -240,7 +265,12 @@ async fn a_session_is_read_at_most_twice_a_second() {
     let reads = async {
         let mut last = None;
         while screen.words("a").last() != Some(&"50") {
+            let before = screen.words("a").len();
             assert!(screen.next().await);
+            // Each look brings the live lines, too, whatever was read.
+            if screen.words("a").len() == before {
+                continue;
+            }
             let now = Instant::now();
             assert!(last.replace(now).is_none_or(|last| now - last >= PACE));
         }
@@ -272,7 +302,7 @@ async fn a_pause_follows_a_turn_that_took_long() {
     bed.look(None, &["a"]);
     eyes.due().await;
     tokio::time::advance(PACE * 3).await;
-    assert_eq!(eyes.news().await.len(), 1);
+    assert_eq!(eyes.news().await.recent.len(), 1);
     let read = Instant::now();
     eyes.due().await;
     assert!(read.elapsed() >= PACE);
@@ -359,6 +389,8 @@ async fn a_new_conversation_with_an_empty_file_clears_even_a_hidden_tile() {
     bed.look(None, &["a"]);
     assert!(screen.next().await);
     assert!(screen.home.recent("a").unwrap().moments.is_empty());
+    // Then comes the answer for the live line.
+    assert!(screen.next().await && screen.words("a").is_empty());
     assert!(!screen.next().await);
     bed.asks(OTHER, "New");
     assert!(screen.next().await);
@@ -457,7 +489,7 @@ async fn a_read_started_before_a_switch_cannot_restore_the_old_words() {
     let bed = Bed::new().await;
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a"]);
-    assert_eq!(eyes.news().await.len(), 1);
+    assert_eq!(eyes.news().await.recent.len(), 1);
     bed.asks(TALK, "Late");
     let release = eyes.hold_read().await;
     // A handoff can change the client before registration replaces the native ID.
@@ -465,8 +497,8 @@ async fn a_read_started_before_a_switch_cannot_restore_the_old_words() {
     next.provider = ProviderKind::Codex;
     bed.put(next);
     release.send(()).unwrap();
-    assert!(eyes.news().await[0].moments.is_empty());
-    assert!(eyes.news().await.is_empty());
+    assert!(eyes.news().await.recent[0].moments.is_empty());
+    assert!(eyes.news().await.recent.is_empty());
     assert!(eyes.all().iter().all(|recent| recent.moments.is_empty()));
 }
 
@@ -477,7 +509,7 @@ async fn a_full_refresh_uses_the_latest_look_even_during_a_read() {
     bed.asks(OTHER, "Still visible");
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a", "b"]);
-    assert_eq!(eyes.news().await.len(), 2);
+    assert_eq!(eyes.news().await.recent.len(), 2);
 
     bed.asks(TALK, "Two");
     let release = eyes.hold_read().await;
@@ -490,8 +522,8 @@ async fn a_full_refresh_uses_the_latest_look_even_during_a_read() {
     bed.look(None, &["a", "b"]);
     bed.asks(TALK, "Three");
     release.send(()).unwrap();
-    assert!(eyes.news().await.is_empty());
-    let fresh = eyes.news().await;
+    assert!(eyes.news().await.recent.is_empty());
+    let fresh = eyes.news().await.recent;
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh[0].session, "a");
     assert_eq!(fresh[0].moments.last().unwrap().text, "Three");
@@ -500,7 +532,7 @@ async fn a_full_refresh_uses_the_latest_look_even_during_a_read() {
     bed.look(None, &[]);
     assert!(eyes.all().is_empty());
     bed.look(None, &["a"]);
-    assert_eq!(eyes.news().await[0].moments, fresh[0].moments);
+    assert_eq!(eyes.news().await.recent[0].moments, fresh[0].moments);
 }
 
 #[tokio::test(start_paused = true)]
@@ -508,7 +540,7 @@ async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
     let bed = Bed::new().await;
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a"]);
-    let first = eyes.news().await;
+    let first = eyes.news().await.recent;
     assert_eq!(first.len(), 1);
 
     bed.asks(TALK, "Two");
@@ -516,10 +548,10 @@ async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
     assert_eq!(eyes.all(), first);
     eyes.forget(&["a".into()]);
     release.send(()).unwrap();
-    assert!(eyes.news().await.is_empty());
+    assert!(eyes.news().await.recent.is_empty());
     assert!(eyes.all().is_empty());
     // A closed session still in view gets a fresh look.
-    assert_eq!(eyes.news().await[0].moments.len(), 2);
+    assert_eq!(eyes.news().await.recent[0].moments.len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -568,28 +600,24 @@ async fn only_the_newest_look_for_this_feed_counts() {
     let other = Eyes::new(&bed.state, Some(Peer::Process(2)));
     let send = |feed: &str, number: u64, ids: &[&str]| {
         let header = format!("{feed}.{number}").parse().unwrap();
-        looks.update(
-            screen,
-            ids.iter().map(|id| (*id).into()).collect(),
-            Some(&header),
-        );
+        looks.update(screen, view(ids, &[]), Some(&header));
     };
     send(&first.feed, 1, &["a"]);
-    assert_eq!(first.news().await.len(), 1);
+    assert_eq!(first.news().await.recent.len(), 1);
     send(&first.feed, 3, &[]);
     send(&first.feed, 2, &["a"]);
     send(&first.feed, 3, &["a"]);
     send(&other.feed, 4, &["a"]);
     bed.look(screen, &["a"]);
-    assert!(first.look.borrow().is_empty());
-    assert!(other.look.borrow().is_empty());
+    assert!(first.look.borrow().tiles.is_empty());
+    assert!(other.look.borrow().tiles.is_empty());
 
     let again = Eyes::new(&bed.state, screen);
     send(&first.feed, 5, &["a"]);
-    assert!(again.look.borrow().is_empty());
+    assert!(again.look.borrow().tiles.is_empty());
     drop(first);
     send(&again.feed, 1, &["a"]);
-    assert_eq!(&*again.look.borrow(), &["a"]);
+    assert_eq!(again.look.borrow().tiles, ["a"]);
     drop(again);
     assert_eq!(looks.0.lock().unwrap().len(), 1);
     drop(other);
@@ -604,7 +632,7 @@ async fn replacing_a_feed_discards_its_outstanding_read() {
     let release = first.hold_read().await;
     let _next = Eyes::new(&bed.state, None);
     release.send(()).unwrap();
-    assert!(first.news().await.is_empty());
+    assert!(first.news().await.recent.is_empty());
     assert!(first.all().is_empty());
 }
 
@@ -628,6 +656,135 @@ async fn each_screen_gets_what_it_looks_at() {
     assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 1);
 }
 
+// ---- Live lines ----
+
+#[tokio::test(start_paused = true)]
+async fn a_row_has_a_live_line_and_its_words_come_with_a_tile() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "Bash", json!({"command": "cargo test -p acme"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let runs = [Live::Doing("cargo test".into())];
+    assert_eq!(screen.home.live("a"), runs);
+    assert!(screen.home.recent.is_empty());
+    assert!(!screen.next().await);
+
+    let start = Instant::now();
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert!(start.elapsed() < PACE);
+    assert_eq!(screen.words("a"), ["One", "cargo test -p acme"]);
+    assert_eq!(screen.home.live("a"), runs);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_line_ends_in_the_same_event_as_the_turn() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "WebSearch", json!({"query": "zebra"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let searches = [Live::Doing("Searching the web".into())];
+    assert_eq!(screen.home.live("a"), searches);
+
+    let mut rests = talks("a", "claude", TALK);
+    rests.state = TaskState::Idle;
+    bed.put(rests);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    let session = screen.home.session("a").unwrap();
+    assert_eq!(session.state, SessionState::Done);
+    assert!(screen.home.live.is_empty());
+    assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_screen_gets_the_live_lines_of_its_own_rows() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", OTHER));
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    bed.calls(OTHER, "Bash", json!({"command": "git push"}));
+    let screen = |id| Some(Peer::Process(id));
+    let mut one = Screen::open(&bed, screen(1)).await;
+    let mut two = Screen::open(&bed, screen(2)).await;
+    bed.shows(screen(1), &[], &["a"]);
+    bed.shows(screen(2), &[], &["b"]);
+    assert!(one.next().await && two.next().await);
+    let line = |id: &str, does: &str| Now {
+        id: id.into(),
+        live: vec![Live::Doing(does.into())],
+    };
+    assert_eq!(one.home.live, [line("a", "cargo test")]);
+    assert_eq!(two.home.live, [line("b", "git push")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_conversation_ends_the_live_line_of_the_old_one() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await && !screen.home.live.is_empty());
+    bed.put(talks("a", "claude", OTHER));
+    assert!(screen.next().await && screen.home.live.is_empty());
+    // The old client writes on for a moment.
+    bed.calls(TALK, "Bash", json!({"command": "git push"}));
+    assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_goes_on_after_the_turn() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "Bash", json!({"command": "vapor land"}));
+    let mut lands = talks("a", "claude", TALK);
+    lands.facets.insert(LANDING_FACET.into(), json!({}));
+    bed.put(lands.clone());
+    let landing = NewLanding {
+        id: "l1",
+        host: &bed.state.host_id().0,
+        repo: "o/r",
+        pr: 7,
+        url: "https://github.com/o/r/pull/7",
+        merge: false,
+        merge_method: "squash",
+        upgrade_merge: false,
+        preserve_merge: false,
+        phase: "checking",
+        state_json: r#"{"checks_passed":2,"checks_total":7}"#,
+        session: Some(("a", None)),
+    };
+    let store = bed.state.vapor_store().unwrap();
+    store.landing_register(&landing, clock()).unwrap();
+
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let pull = Live::Pull {
+        number: 7,
+        state: PullState::Checking,
+        passed: 2,
+        checks: 7,
+    };
+    let doing = Live::Doing("vapor land".into());
+    assert_eq!(screen.home.live("a"), [pull.clone(), doing]);
+    lands.state = TaskState::Idle;
+    bed.put(lands);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), [pull]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_without_a_record_gets_one_answer() {
+    let bed = Bed::new().await;
+    bed.put(task("b"));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["b", "unknown"]);
+    assert!(screen.next().await && screen.home.live.is_empty());
+    assert!(!screen.next().await);
+}
+
 #[tokio::test(start_paused = true)]
 async fn words_leave_the_memory_with_the_tile() {
     let bed = Bed::new().await;
@@ -635,7 +792,7 @@ async fn words_leave_the_memory_with_the_tile() {
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a", "b"]);
     eyes.due().await;
-    assert_eq!(eyes.news().await.len(), 2);
+    assert_eq!(eyes.news().await.recent.len(), 2);
     assert_eq!(eyes.all().len(), 2);
     bed.look(None, &["b"]);
     eyes.due().await;
@@ -646,10 +803,14 @@ async fn words_leave_the_memory_with_the_tile() {
 async fn words_are_in_no_file_but_the_clients_own() {
     let bed = Bed::new().await;
     bed.asks(TALK, "xylophone");
+    bed.calls(TALK, "Read", json!({"file_path": "/work/xylophone.rs"}));
     let mut screen = Screen::open(&bed, None).await;
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["One", "xylophone"]);
+    let words = ["One", "xylophone", "/work/xylophone.rs"];
+    assert_eq!(screen.words("a"), words);
+    let reads = [Live::Doing("Reading xylophone.rs".into())];
+    assert_eq!(screen.home.live("a"), reads);
     bed.state.persist_tasks().await.unwrap();
     let has = |path: &PathBuf| {
         let bytes = std::fs::read(path).unwrap();
@@ -855,8 +1016,7 @@ async fn only_the_person_can_look() {
         app.clone().oneshot(request.body(body).unwrap())
     };
     let look = |token| {
-        let sessions = vec!["a".to_owned()];
-        let rows = Vec::new();
+        let (sessions, rows) = (vec!["a".to_owned()], vec!["b".to_owned()]);
         let look = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
         ask(Request::post(ACT), token, Body::from(look))
     };
@@ -877,7 +1037,7 @@ async fn only_the_person_can_look() {
     assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
     let looks = || {
         let looks = bed.state.home_signal().looks.0.lock().unwrap();
-        looks[0].sessions.borrow().len()
+        looks[0].view.borrow().tiles.len()
     };
     assert_eq!(looks(), 0);
     // Earlier screens send no header.
@@ -887,6 +1047,10 @@ async fn only_the_person_can_look() {
         panic!("expected a change");
     };
     assert_eq!(change.recent[0].moments[0].text, "One");
+    {
+        let looks = bed.state.home_signal().looks.0.lock().unwrap();
+        assert_eq!(looks[0].view.borrow().rows, ["b"]);
+    }
 
     // A resize hid the tile before the earlier request arrived.
     numbered(2, Vec::new()).await;

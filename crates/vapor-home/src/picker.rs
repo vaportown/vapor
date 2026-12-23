@@ -77,6 +77,8 @@ pub(crate) struct Pick {
     /// Whether it may split large tasks among agents.
     ultra: Option<bool>,
     pub(crate) folder: Option<String>,
+    /// The ID of the login that this start has to use.
+    pub(crate) login: Option<String>,
 }
 
 /// The last different choices that can be made again, newest first. The default isn't one of
@@ -91,7 +93,8 @@ pub(crate) fn recent(home: &Home) -> Vec<Choice> {
         };
         let again = Pick::of(old).choice(home);
         let new = !choice::same(&again, &default) && !found.contains(&again);
-        if offered && new && found.len() < RECENT {
+        // Without its login it would be another choice.
+        if offered && new && again.login == old.login && found.len() < RECENT {
             found.push(again);
         }
     }
@@ -112,7 +115,18 @@ impl Pick {
             effort: choice.effort,
             ultra: Some(choice.ultra),
             folder: choice.folder.clone(),
+            login: choice.login.clone(),
         }
+    }
+
+    /// The login that the person chose, while Vapor has it and it runs the chosen model.
+    pub(crate) fn named<'a>(&self, home: &'a Home) -> Option<&'a Login> {
+        let id = self.login.as_ref()?;
+        let Target::Model(family) = self.target.unwrap_or(home.choices.default.target) else {
+            return None;
+        };
+        let logins = &mut home.usage.logins.iter();
+        logins.find(|login| login.id == *id && login.client == family.client())
     }
 
     /// What a start leaves for the next prompt: its folder. The daemon needs a moment to put
@@ -146,12 +160,18 @@ impl Pick {
             effort,
             ultra,
             folder: folder.cloned(),
+            login: self.named(home).map(|login| login.id.clone()),
         }
     }
 
     /// Whether Ctrl+S would change the default.
     pub(crate) fn differs(&self, home: &Home) -> bool {
-        !choice::same(&self.choice(home), &Self::default().choice(home))
+        // A login is chosen for one start, and it never becomes the default.
+        let choice = Choice {
+            login: None,
+            ..self.choice(home)
+        };
+        !choice::same(&choice, &Self::default().choice(home))
     }
 
     /// One level up, then the highest one with Ultra, and then the lowest again. A model that
@@ -181,6 +201,7 @@ impl Pick {
         self.target = next.map(|c| c.target);
         self.effort = next.and_then(|c| c.effort);
         self.ultra = next.map(|c| c.ultra);
+        self.login = next.and_then(|c| c.login.clone());
     }
 
     pub(crate) fn take(&mut self, word: &Word, home: &Home) {
@@ -189,6 +210,7 @@ impl Pick {
                 self.target = Some(choice.target);
                 self.effort = choice.effort;
                 self.ultra = Some(choice.ultra);
+                self.login = choice.login.clone();
             }
             Word::Client(client) => {
                 let usual = choice::first_model(&home.choices, *client);
@@ -335,10 +357,26 @@ fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
     }
 }
 
+/// Why the login that the person chose can't start this model, as far as the screen knows. The
+/// daemon looks again, also at a limit that only this model has.
+fn refuses(login: &Login, model: &str) -> Option<String> {
+    let who = &login.name;
+    Some(match login.state {
+        LoginState::Ready | LoginState::Unknown => return None,
+        LoginState::SignedOut => format!("{who} is signed out."),
+        LoginState::OnHold { .. } => format!("{who} is on hold."),
+        LoginState::Parked => format!("{who} isn't the active login."),
+        LoginState::Empty | LoginState::Kept => format!("{who} has no room for {model}."),
+    })
+}
+
 /// Why this choice can't start, if it can't. Vapor never picks another model by itself.
 pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     let target = pick.choice(home).target;
     let name = Word::Target(target).text();
+    if let Some(login) = pick.named(home) {
+        return refuses(login, &name);
+    }
     Some(match room(target, home) {
         Room::Ready => return None,
         Room::NoLogin => format!("No signed-in login offers {name}."),
@@ -1087,6 +1125,7 @@ pub(crate) mod tests {
             effort: Some(effort),
             ultra: false,
             folder: None,
+            login: None,
         }
     }
 
@@ -1105,6 +1144,7 @@ pub(crate) mod tests {
                 effort: None,
                 ultra: false,
                 folder: None,
+                login: None,
             },
             model(Family::Terra, Effort::Low),
         ];
@@ -1113,6 +1153,57 @@ pub(crate) mod tests {
         // Another default lets the old one in.
         choice::make_default(&mut home.choices, &model(Family::Sol, Effort::Max));
         assert_eq!(names(&home), ["Opus max", "Astra low", "Mission"]);
+    }
+
+    #[test]
+    fn a_chosen_login_counts_while_vapor_has_it_and_it_runs_the_model() {
+        let mut home = sample();
+        let id = |home: &Home, client: Client| {
+            let login = home.usage.logins.iter().find(|l| l.client == client);
+            login.unwrap().id.clone()
+        };
+        let (claude, codex) = (id(&home, Client::Claude), id(&home, Client::Codex));
+        let on = |login: &str| Pick {
+            login: Some(login.into()),
+            ..Pick::default()
+        };
+        let pick = on(&claude);
+        assert_eq!(pick.choice(&home).login, Some(claude.clone()));
+        assert!(!pick.differs(&home), "a login never becomes the default");
+        assert_eq!(Pick::after(&pick.choice(&home)).login, None);
+        assert_eq!(on(&codex).choice(&home).login, None, "it can't run Opus");
+        let mission = Pick {
+            target: Some(Target::Mission),
+            ..pick.clone()
+        };
+        assert_eq!(mission.choice(&home).login, None);
+
+        // Enter starts it only on this login. Another one with room doesn't help.
+        let mut full = home.clone();
+        let login = full.usage.logins.iter_mut().find(|l| l.id == claude);
+        login.unwrap().state = LoginState::Empty;
+        assert_eq!(refusal(&Pick::default(), &full, &CX), None);
+        assert_eq!(
+            refusal(&pick, &full, &CX).as_deref(),
+            Some("Claude A has no room for Opus.")
+        );
+
+        home.choices.recent = vec![pick.choice(&home)];
+        let again = recent(&home);
+        assert_eq!(
+            again.len(),
+            1,
+            "the default without the login is another one"
+        );
+        let mut tab = Pick::default();
+        tab.turn(&home);
+        assert_eq!(tab.choice(&home).login, Some(claude.clone()));
+        let mut taken = Pick::default();
+        taken.take(&Word::Again(again[0].clone()), &home);
+        assert_eq!(taken.choice(&home).login, Some(claude.clone()));
+        home.usage.logins.retain(|login| login.id != claude);
+        assert!(recent(&home).is_empty(), "the login is gone");
+        assert_eq!(pick.choice(&home).login, None);
     }
 
     #[test]

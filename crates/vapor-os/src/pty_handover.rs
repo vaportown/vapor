@@ -312,16 +312,30 @@ mod imp {
         }
     }
 
+    /// Sends `signal` to a child of this process that nobody has waited for.
+    fn send(signal: libc::c_int, pid: libc::pid_t) -> io::Result<()> {
+        // SAFETY: `kill` takes plain integers and touches no memory of this process.
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     impl ChildKiller for AdoptedChild {
+        /// Ends the child as portable-pty ends one that it started: a hangup, a moment, then
+        /// for good.
         fn kill(&mut self) -> io::Result<()> {
-            if self.status.is_some() {
+            if self.try_wait()?.is_some() {
                 return Ok(());
             }
-            // SAFETY: signals this process's own child.
-            if unsafe { libc::kill(self.pid, libc::SIGHUP) } != 0 {
-                return Err(io::Error::last_os_error());
+            send(libc::SIGHUP, self.pid)?;
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if self.try_wait()?.is_some() {
+                    return Ok(());
+                }
             }
-            Ok(())
+            send(libc::SIGKILL, self.pid)
         }
 
         fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -349,11 +363,7 @@ mod imp {
 
     impl ChildKiller for Killer {
         fn kill(&mut self) -> io::Result<()> {
-            // SAFETY: signals the child this killer was cloned from.
-            if unsafe { libc::kill(self.0, libc::SIGHUP) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            send(libc::SIGHUP, self.0)
         }
 
         fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -399,6 +409,28 @@ mod tests {
         let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
         let (_terminal, mut child) = adopt(master, ended).unwrap();
         assert_eq!(child.wait().unwrap().exit_code(), 5);
+    }
+
+    /// After an update of Vapor the client is an adopted one, and nothing else would end it.
+    #[cfg(unix)]
+    #[test]
+    fn an_adopted_child_that_ignores_the_hangup_is_stopped() {
+        use std::io::Read;
+        let pair = portable_pty::native_pty_system()
+            .openpty(Default::default())
+            .unwrap();
+        let mut command = portable_pty::CommandBuilder::new("sh");
+        command.args(["-c", "trap '' HUP; echo ready; exec sleep 30"]);
+        let running = pair.slave.spawn_command(command).unwrap();
+        let mut ready = [0; 5];
+        let mut output = pair.master.try_clone_reader().unwrap();
+        output.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready");
+        // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+        let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+        let (_terminal, mut child) = adopt(master, running.process_id().unwrap()).unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
     }
 
     #[test]
