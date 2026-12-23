@@ -67,7 +67,7 @@ mod tests {
         let a = ("a".to_owned(), 9, "3".to_owned());
         let b = ("b".to_owned(), 8, "2".to_owned());
         assert_eq!(running("1"), [a.clone(), b]);
-        assert_eq!(running("2"), [a.clone()]);
+        assert_eq!(running("2"), std::slice::from_ref(&a));
         assert_eq!(running(""), [a]);
     }
 }

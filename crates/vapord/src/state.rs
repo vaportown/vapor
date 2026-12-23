@@ -529,6 +529,14 @@ impl DaemonState {
         Ok(db)
     }
 
+    /// This daemon after a restart: the same database, and nothing in memory.
+    #[cfg(test)]
+    pub(crate) fn restarted(&self) -> Self {
+        let next = Self::new(RoutingPolicy::default(), None, None);
+        *next.inner.runtime.database.lock().unwrap() = Some(self.vapor_store().unwrap());
+        next
+    }
+
     /// Reads the session table from the database, as a daemon does when it starts.
     #[cfg(test)]
     pub(crate) fn reload_tasks(&self) {
