@@ -942,7 +942,7 @@ fn public_text(s: &str, user: bool) -> bool {
                 .any(|prefix| s.starts_with(prefix))))
 }
 
-fn extract_text_content(content: &Value, user: bool) -> Option<String> {
+pub(crate) fn extract_text_content(content: &Value, user: bool) -> Option<String> {
     let public = |s: &str| public_text(s, user);
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
@@ -953,8 +953,10 @@ fn extract_text_content(content: &Value, user: bool) -> Option<String> {
     let mut parts = Vec::new();
     for item in arr {
         let item_type = item.get("type").and_then(Value::as_str);
-        if matches!(item_type, Some("text" | "input_text" | "output_text"))
-            && let Some(text) = item.get("text").and_then(Value::as_str)
+        if matches!(
+            item_type,
+            Some("text" | "Text" | "input_text" | "output_text")
+        ) && let Some(text) = item.get("text").and_then(Value::as_str)
         {
             let trimmed = text.trim();
             if public(trimmed) {

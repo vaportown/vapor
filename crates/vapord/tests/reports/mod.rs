@@ -132,7 +132,7 @@ async fn adopt(state: &DaemonState, session: &str) {
         .adopt_session(AdoptSessionRequest {
             native_session_id: None,
             pid: std::process::id(),
-            host_id: None,
+            host_id: Some(state.host_id().clone()),
             session_id: SessionId(session.into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
@@ -200,6 +200,7 @@ async fn a_reported_session_ending_is_recorded_once_and_the_v1_copy_is_marked() 
 async fn each_token_is_refused_where_it_may_not_write() {
     let state = crate::refusing_state();
     let addr = serve(state.clone(), TOKEN).await;
+    adopt(&state, "s1").await;
     let (_, pair) = report(addr, TOKEN, "r1", &started("s1")).await;
     let wrapper = pair["wrapper_token"].as_str().unwrap().to_owned();
     let session = pair["session_token"].as_str().unwrap().to_owned();
@@ -394,6 +395,7 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
             .unwrap()
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let (addr, first_server) = serve_owned(first.clone(), TOKEN).await;
+    adopt(&first, "s1").await;
     let (_, pair) = report(addr, TOKEN, "r1", &started("s1")).await;
     let wrapper = pair["wrapper_token"].as_str().unwrap().to_owned();
     assert_eq!(report(addr, &wrapper, "r2", &ended("s1")).await.0, 200);
@@ -405,6 +407,7 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
             .unwrap()
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
+    second.recall_wrappers().unwrap();
     let mut rx = second.subscribe();
     let (addr, second_server) = serve_owned(second, "local-after-restart").await;
     assert_eq!(report(addr, &wrapper, "r2", &ended("s1")).await.0, 401);

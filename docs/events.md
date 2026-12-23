@@ -79,6 +79,8 @@ Run `vapor event types` to see the registry for your daemon. A reserved name can
 | `approval.requested`, `approval.decided` | A wrapper reports a request for approval or its outcome |
 | `approval.launch.observed` | The host records a phase of a launch choice. Inspect `phase` before concluding that the client acted |
 | `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, disappears, or reports usage |
+| `harness.added`, `harness.held`, `harness.released`, `harness.signed_in` | The person or a session adds a harness, holds it, ends the hold, or signs in again. `data.by` is `person` or `session`, and `refs.session` names the session |
+| `harness.reset.claimed` | The person claims a reset |
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hits a limit or has a reset to claim |
 | `harness.limit.reset` | A usage window of a harness starts over. `data` has the window, use before and after in basis points, the scheduled and observed times, and `early_by_secs` for an early reset. `vapor harness resets` reads the same resets for 400 days |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
@@ -168,7 +170,7 @@ A wrapper may report only for its own session. A session cannot submit lifecycle
 
 ## What the tokens protect
 
-The daemon keeps one token for you in `~/.local/share/vapor/local-token`. It also gives each session two tokens: the wrapper sends its reports with one, and the agent uses the other. Both count for that session only.
+The daemon keeps one token for you in `~/.local/share/vapor/local-token`. It also gives each session two tokens: the wrapper sends its reports with one, and the agent uses the other. Both count for that session only, and only when one of its own programs sends them.
 
 Some requests are yours alone, such as a change to a session's automatic approval. They need your token and a program that belongs to no session. A program belongs to a session when it runs under the wrapper, or when its terminal session began there. If the daemon can't find out where a program came from, it refuses the request and the session goes on.
 

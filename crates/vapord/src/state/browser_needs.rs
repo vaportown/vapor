@@ -11,12 +11,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{
-    collections::BTreeSet,
-    net::Ipv4Addr,
-    sync::RwLock,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, net::Ipv4Addr, sync::RwLock, time::Duration};
 use vapor_os::paths::Platform;
 use vapor_proto::{AttentionKind, HostId, PoolEvent, TaskAttention, TaskRecord, TaskState};
 
@@ -143,11 +138,9 @@ impl Target {
     }
 
     fn matches(&self, task: &TaskRecord, host: &HostId) -> bool {
-        Self::live(task, host) && task.pid == Some(self.pid) && self.same_session(task)
-    }
-
-    fn same_session(&self, task: &TaskRecord) -> bool {
-        task.id == self.id
+        Self::live(task, host)
+            && task.pid == Some(self.pid)
+            && task.id == self.id
             && task.created_at_secs == self.created
             && task
                 .session_id
@@ -164,23 +157,6 @@ struct Pending {
     count: usize,
     shared: bool,
     since_secs: u64,
-    switching_until: Option<Instant>,
-}
-
-impl Pending {
-    fn switching(&self) -> bool {
-        self.switching_until
-            .is_some_and(|until| Instant::now() < until)
-    }
-
-    fn can_notify(&self, task: &TaskRecord, host: &HostId) -> bool {
-        self.target.matches(task, host)
-            || (task.pid.is_none()
-                && task.host_id.as_ref() == Some(host)
-                && !matches!(task.state, TaskState::Exited | TaskState::Failed)
-                && self.target.same_session(task)
-                && self.switching())
-    }
 }
 
 #[derive(Default)]
@@ -203,58 +179,24 @@ impl BrowserNeeds {
             .cloned()
     }
 
-    // Called while the task table is locked. A handoff clears the watched
-    // PID until the same wrapper registers again. Keep only its previous
-    // notification through that gap, with a bound for an interrupted switch.
-    pub(super) fn switching(&self, task: &TaskRecord) {
-        if !local_requests_supported() {
-            return;
-        }
-        let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(need) = waiting
-            .iter_mut()
-            .find(|need| need.target.same_session(task))
-        {
-            need.switching_until = Some(Instant::now() + PERIOD * 2);
-        }
-    }
-
+    // Called while the task table is locked. Another wrapper does not
+    // inherit what the one before it was waiting for.
     pub(super) fn registration(&self, task: &TaskRecord, host: &HostId) -> bool {
         if !local_requests_supported() {
             return false;
         }
         let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
-        // An idle poll sampled during the gap may finish after registration.
-        // Let the next poll of this wrapper clear the handoff marker.
         let before = waiting.len();
         waiting.retain(|need| need.target.id != task.id || need.target.matches(task, host));
         waiting.len() != before
     }
 
-    fn replace(
-        &self,
-        mut next: Vec<Pending>,
-        retain: impl Fn(&Pending) -> bool,
-    ) -> BTreeSet<String> {
+    /// Returns the sessions for which something changed.
+    fn replace(&self, next: Vec<Pending>) -> BTreeSet<String> {
         let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
-        let mut changed = BTreeSet::new();
-        for need in waiting.iter_mut() {
-            if let Some(current) = next.iter().find(|p| p.target.id == need.target.id) {
-                need.switching_until = None;
-                if need == current {
-                    continue;
-                }
-            } else if need.switching() && retain(need) {
-                next.push(need.clone());
-                continue;
-            }
-            changed.insert(need.target.id.clone());
-        }
-        for need in &next {
-            if !waiting.iter().any(|p| p.target.id == need.target.id) {
-                changed.insert(need.target.id.clone());
-            }
-        }
+        let went = waiting.iter().filter(|need| !next.contains(need));
+        let came = next.iter().filter(|need| !waiting.contains(need));
+        let changed = went.chain(came).map(|p| p.target.id.clone()).collect();
         *waiting = next;
         changed
     }
@@ -296,8 +238,6 @@ impl Poll {
         now: u64,
     ) {
         let mut next = Vec::<Pending>::new();
-        // No query ran when all wrappers were between registrations.
-        let skipped_or_succeeded = active.is_empty() || snapshot.is_some();
         // Keep registration and replacement in the same lock order. A late
         // reply cannot reinsert a pause after a remote takeover.
         let tasks = state.inner.tasks.read().ok();
@@ -336,19 +276,11 @@ impl Poll {
                         count: 1,
                         shared: request.shared,
                         since_secs,
-                        switching_until: None,
                     });
                 }
             }
         }
-        let changed = state.inner.runtime.browser.replace(next, |p| {
-            skipped_or_succeeded
-                && self.bound.iter().any(|b| b.id == p.request_id)
-                && tasks
-                    .as_ref()
-                    .and_then(|store| store.get(&p.target.id))
-                    .is_some_and(|task| p.can_notify(&task, state.host_id()))
-        });
+        let changed = state.inner.runtime.browser.replace(next);
         drop(tasks);
         let retries = crate::notifications_v2::browser_retries(state);
         for id in changed.union(&retries) {
@@ -395,7 +327,8 @@ impl DaemonState {
         }
         let waiting = self.inner.runtime.browser.waiting.read().ok()?;
         let need = waiting.iter().find(|p| p.target.id == task.id)?;
-        need.can_notify(task, self.host_id())
+        need.target
+            .matches(task, self.host_id())
             .then(|| need.kind.message())
     }
 

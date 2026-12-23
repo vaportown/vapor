@@ -229,7 +229,8 @@ async fn handle(
 ) -> Result<Response, Error> {
     let op = uri.path().rsplit('/').next().ok_or(Error::NOT_FOUND)?;
     let peer = peer.map(|v| v.0.0);
-    let writer = guard.authenticated_writer(&headers).map_err(|e| e.0)?;
+    let writer = guard.authenticated_writer(&headers, peer);
+    let writer = writer.map_err(|e| e.0)?;
     if matches!(op, "receive" | "settle") {
         if !matches!(writer, Writer::Wrapper { .. }) {
             return Err(Error::FORBIDDEN);
@@ -309,7 +310,7 @@ async fn handle(
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Error::FORBIDDEN)?;
         let result = dispatch(&state, &db, &id, wrapper, action, caller, bearer)?;
-        if guard.authenticated_writer(&headers).ok() != Some(writer)
+        if guard.authenticated_writer(&headers, peer).ok() != Some(writer)
             || state.event_log().is_closing()
         {
             return Err(Error::FORBIDDEN);
