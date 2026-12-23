@@ -120,6 +120,7 @@ fn enter_starts_after_the_last_words() {
     assert!(t.head().starts_with("Claude"), "{}", t.head());
 }
 
+// [prompt.voice]
 #[test]
 fn a_word_that_nobody_said_starts_nothing() {
     let (mut t, voice) = listening("");
