@@ -5375,12 +5375,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 // The person can answer from Vapor's own screen, also while automatic
                 // approvals are off.
-                if let Some(key) = approver.person_key(
-                    continuous_millis,
-                    frame,
-                    approver.waiting_message().is_some() && selection.current(),
-                    &active.modes,
-                ) {
+                let untouched = approver.waiting_message().is_some() && selection.current();
+                if let Some(key) =
+                    approver.person_key(continuous_millis, frame, untouched, &active.modes)
+                {
                     let written = active.send_keys_if(key, || {
                         selection.current() && approver.person_key_current(continuous_millis)
                     });

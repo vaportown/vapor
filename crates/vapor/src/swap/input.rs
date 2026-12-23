@@ -98,6 +98,12 @@ impl InputProgress {
         input
     }
 
+    /// As if the last key had come long ago.
+    #[cfg(test)]
+    pub(super) fn typed_long_ago(&self) {
+        self.counts().last_ms = [0; 3];
+    }
+
     /// The rest of the sequence that came at `split` never arrived, so its start was a key,
     /// such as Escape. The client has got that already.
     fn give_up(&self, split: Instant) -> Option<HostInput> {

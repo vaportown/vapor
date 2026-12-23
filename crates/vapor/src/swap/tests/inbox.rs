@@ -138,7 +138,7 @@ expect(b"\x1b[I")
                 (1, SessionActivity::Idle) => client.send(b"mine\r"),
                 (2, SessionActivity::Working) => {
                     // End the typing grace period before the next idle frame.
-                    client.progress.last_typed_ms.store(0, Ordering::Relaxed);
+                    client.progress.typed_long_ago();
                     client.send(b"\x1b[I");
                 }
                 (3, SessionActivity::Idle) => {
