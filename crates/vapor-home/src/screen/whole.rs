@@ -532,7 +532,7 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     }
 }
 
-// [usage.first-run]
+// [settings.first-run]
 #[test]
 fn the_first_screen_says_its_name_and_what_enter_does() {
     for (cols, rows) in [(30, 24), (36, 24), (54, 30), (80, 12), (104, 39), (156, 82)] {
@@ -1048,7 +1048,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
     for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
@@ -1424,7 +1424,7 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     assert_eq!((screen.board, screen.focus), (false, Which::Queue));
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
     for (cols, rows) in [(104, 39), (156, 82), (315, 87)] {
@@ -1647,13 +1647,21 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     };
     assert!(text(&mut screen).contains("✓ All clear"));
     let (col, row) = session(&mut screen).unwrap();
+    let opens = |screen: &mut Screen, ms| {
+        screen.input(Input::Tap { col, row }, ms);
+        let mut effects = screen.effects().into_iter();
+        effects.find_map(|effect| match effect {
+            Effect::Ask(_, HomeRequest::Open { session, .. }) => Some(session),
+            _ => None,
+        })
+    };
     screen.clock(sample::NOW + 2, 0);
-    screen.input(Input::Tap { col, row }, 4_000);
-    let opened = screen.effects().into_iter().any(|effect| {
-        matches!(effect, Effect::Ask(_, HomeRequest::Open { session, .. }) if session == "s3")
-    });
-    assert!(opened);
+    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s3"));
     assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
+    // The second half of a double-click hits a row that nobody aimed at.
+    assert_eq!(opens(&mut screen, 4_150), None);
+    let other = opens(&mut screen, 5_000);
+    assert!(other.is_some_and(|other| other != "s3"));
 }
 
 // [screen.tap] [screen.letters]
