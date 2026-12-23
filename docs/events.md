@@ -79,6 +79,8 @@ Run `vapor event types` to see the registry for your daemon. A reserved name can
 | `approval.requested`, `approval.decided` | A wrapper reports a request for approval or its outcome |
 | `approval.launch.observed` | The host records a phase of a launch choice. Inspect `phase` before concluding that the client acted |
 | `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, disappears, or reports usage |
+| `harness.added`, `harness.held`, `harness.released`, `harness.signed_in` | The person or a session adds a harness, holds it, ends the hold, or signs in again. `data.by` is `person` or `session`, and `refs.session` names the session |
+| `harness.reset.claimed` | The person claims a reset |
 | `harness.limit.reached`, `harness.reset_eligible` | A harness hits a limit or has a reset to claim |
 | `harness.limit.reset` | A usage window of a harness starts over. `data` has the window, use before and after in basis points, the scheduled and observed times, and `early_by_secs` for an early reset. `vapor harness resets` reads the same resets for 400 days |
 | `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |

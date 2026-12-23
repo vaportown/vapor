@@ -77,6 +77,7 @@ impl Drop for TempDir {
 }
 
 mod local_auth;
+mod logins;
 #[cfg(test)]
 mod long_run;
 mod model_dispatch;
