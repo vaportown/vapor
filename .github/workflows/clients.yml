@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - run: python3 -IB scripts/measure-clients.py "$RUNNER_TEMP/measure" 2.1.351 newest
+      - run: python3 -IB scripts/measure-agy.py "$RUNNER_TEMP/agy"
 
   look:
     if: github.event_name != 'push' || contains(github.event.head_commit.message, '[clients]')
