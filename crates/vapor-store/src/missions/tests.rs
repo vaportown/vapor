@@ -1140,39 +1140,3 @@ fn a_question_outlives_the_session_that_asked_it() {
     db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
     assert!(open_questions(&db).is_empty());
 }
-
-// Temporary: it fails on purpose and prints which tests notice when a rule is off.
-#[test]
-fn every_rule_off() {
-    const RULES: &[&str] = &["", "only the person", "zero", "step", "same limit"];
-    let tests: &[(&str, fn())] = &[
-        (
-            "a_session_sets_a_limit_or_lowers_it_and_only_the_person_raises_it",
-            a_session_sets_a_limit_or_lowers_it_and_only_the_person_raises_it,
-        ),
-        (
-            "a_step_is_stored_whole_or_not_at_all",
-            a_step_is_stored_whole_or_not_at_all,
-        ),
-        (
-            "saving_the_same_settings_leaves_the_turn_alone",
-            saving_the_same_settings_leaves_the_turn_alone,
-        ),
-    ];
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let mut said = String::new();
-    for rule in RULES {
-        vapor_proto::home::OFF.with(|off| off.set(rule));
-        let failed = tests
-            .iter()
-            .filter(|(_, test)| std::panic::catch_unwind(test).is_err());
-        let failed: Vec<_> = failed
-            .map(|(name, _)| &name[..name.len().min(48)])
-            .collect();
-        said += &format!("rule {rule:?}: {} {}\n", failed.len(), failed.join(", "));
-    }
-    vapor_proto::home::OFF.with(|off| off.set(""));
-    std::panic::set_hook(hook);
-    panic!("no failure, only the table:\n{said}");
-}

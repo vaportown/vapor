@@ -196,7 +196,7 @@ impl Facts<'_> {
             _ => String::new(),
         };
         let limit = match (self.manager.limit.full, mission.limit.zip(self.seen.week)) {
-            (Some(full), _) if !vapor_proto::home::off("at its limit") => format!(
+            (Some(full), _) => format!(
                 "- This mission is at its limit of {} fuel in seven days. No worker starts or \
                  gets more work before {}, unless the person raises the limit. Vapor asks them. \
                  What you start or tell now waits until then. Say in `status` what is left to \
@@ -211,7 +211,7 @@ impl Facts<'_> {
                 grouped(limit),
                 week.used()
             ),
-            _ => String::new(),
+            (None, None) => String::new(),
         };
         let place = match self.seen.folder {
             Folder::Own => "Git gives every worker a worktree and a branch of its own.",
@@ -363,11 +363,7 @@ Your answer is one JSON object and nothing else:
         let session = worker.session.as_ref();
         let seen = session.and_then(|id| self.seen.sessions.get(id));
         let words = match &worker.stage {
-            Stage::Queued
-                if self.manager.limit.full.is_some() && !vapor_proto::home::off("waits") =>
-            {
-                "waits for the limit"
-            }
+            Stage::Queued if self.manager.limit.full.is_some() => "waits for the limit",
             Stage::Opening { asked: false, .. } if worker.no_usage => {
                 "can't start before a login has room for its model"
             }

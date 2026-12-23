@@ -44,29 +44,19 @@ impl Week {
     /// When a mission at this limit is below it again. Nothing if it is below it now.
     pub(super) fn until(&self, limit: u32) -> Option<Secs> {
         let mut days = (0..=self.days.len()).rev();
-        let mut below = days.find(|&n| self.newest(n) < limit)?;
-        if vapor_proto::home::off("first midnight") && below < 7 {
-            below = 0;
-        }
+        let below = days.find(|&n| self.newest(n) < limit)?;
         Some(self.days.get(below)?.1)
     }
 
     /// `512`, or `at least 512`.
     pub fn used(&self) -> String {
-        let least = if self.at_least && !vapor_proto::home::off("at least") {
-            "at least "
-        } else {
-            ""
-        };
+        let least = if self.at_least { "at least " } else { "" };
         format!("{least}{}", grouped(self.fuel()))
     }
 }
 
 /// So many parts in whole fuel. It is rounded up, so whatever was used is at least 1.
 pub fn whole(used: u128) -> u32 {
-    if vapor_proto::home::off("rounded up") {
-        return u32::try_from(used / FUEL).unwrap_or(u32::MAX);
-    }
     u32::try_from(used.div_ceil(FUEL)).unwrap_or(u32::MAX)
 }
 
@@ -159,9 +149,7 @@ pub(super) fn reply(entry: &Entry) -> Option<Reply> {
                 None => choice.strip_prefix(KEEP).map(|_| Reply::Keep)?,
             },
         }),
-        [Some(key), None, Some(typed)]
-            if key == LIMIT && !vapor_proto::home::off("typed number") =>
-        {
+        [Some(key), None, Some(typed)] if key == LIMIT => {
             let typed = typed.trim();
             number(typed.strip_suffix("fuel").unwrap_or(typed)).map(Reply::Set)
         }
@@ -201,7 +189,7 @@ impl View<'_> {
     /// A session asks for more than the person allows. Only the person can say yes.
     pub fn wish(self, limit: Limit) -> Result<Step, String> {
         let old = match self.mission.limit {
-            Some(old) if limit.raises(Some(old)) || vapor_proto::home::off("wish more") => old,
+            Some(old) if limit.raises(Some(old)) => old,
             _ => return Err("That is no higher limit.".into()),
         };
         if self.mission.status == Status::Archived {
@@ -215,7 +203,7 @@ impl View<'_> {
             format!(", and it used {} in the last seven days", week.used())
         });
         let mut work = Work::new(self);
-        work.step.manager.limit.asked = Some(old).filter(|_| !vapor_proto::home::off("wish asked"));
+        work.step.manager.limit.asked = Some(old);
         work.step.asks.push(Question {
             key: LIMIT.into(),
             question: format!(
@@ -238,22 +226,14 @@ impl Work<'_> {
         let limit = self.answers();
         let active = self.active();
         let held = &mut self.step.manager.limit;
-        if held.asked.is_some_and(|asked| limit != Some(asked))
-            && !vapor_proto::home::off("another limit")
-        {
+        if held.asked.is_some_and(|asked| limit != Some(asked)) {
             held.asked = None;
             self.step.withdraw.push(LIMIT.into());
         }
-        held.waits_at = held
-            .waits_at
-            .filter(|at| limit == Some(*at) || vapor_proto::home::off("waits at"));
-        let full = match (
-            limit.filter(|_| active || vapor_proto::home::off("active")),
-            self.view.seen.week,
-        ) {
+        held.waits_at = held.waits_at.filter(|at| limit == Some(*at));
+        let full = match (limit.filter(|_| active), self.view.seen.week) {
             // Vapor started a moment ago, and still counts.
-            (Some(_), None) if !vapor_proto::home::off("no week") => return,
-            (Some(_), None) => None,
+            (Some(_), None) => return,
             (Some(limit), Some(week)) => {
                 let until = week.until(limit);
                 until.map(|until| (Full { limit, until }, week))
@@ -267,9 +247,7 @@ impl Work<'_> {
             }
             return;
         };
-        if !vapor_proto::home::off("openings") {
-            self.hold_openings();
-        }
+        self.hold_openings();
         let text = format!(
             "This mission used {} of its {} fuel in the last seven days. No worker starts or gets \
              more work before {}.",
@@ -278,9 +256,7 @@ impl Work<'_> {
             weekday(full.until, self.view.now, week.utc_offset)
         );
         let held = &mut self.step.manager.limit;
-        if before
-            .is_none_or(|before| before.limit != full.limit && !vapor_proto::home::off("new limit"))
-        {
+        if before.is_none_or(|before| before.limit != full.limit) {
             held.asked = None;
             self.about_the_limit(text.clone());
         }
@@ -293,19 +269,13 @@ impl Work<'_> {
         let mut limit = old;
         for entry in self.view.unread {
             let Some(reply) = reply(entry) else { continue };
-            if entry.seq <= self.step.manager.limit.heard && !vapor_proto::home::off("heard") {
+            if entry.seq <= self.step.manager.limit.heard {
                 continue;
             }
             self.step.manager.limit.heard = entry.seq;
             match reply {
-                Reply::Raise(new) if new.raises(limit) || vapor_proto::home::off("raise only") => {
-                    limit = new.fuel()
-                }
-                Reply::Set(new)
-                    if limit.is_some() || vapor_proto::home::off("set needs a limit") =>
-                {
-                    limit = Some(new)
-                }
+                Reply::Raise(new) if new.raises(limit) => limit = new.fuel(),
+                Reply::Set(new) if limit.is_some() => limit = Some(new),
                 Reply::Wait => self.step.manager.limit.waits_at = limit,
                 Reply::Pause if self.active() => self.step.status = Status::Paused,
                 // Somebody changed the limit or paused the mission before the answer came.
@@ -319,10 +289,7 @@ impl Work<'_> {
     /// Asks the person once. A mission that is done has nothing to ask for.
     fn ask_for_more(&mut self, full: Full, week: &Week, text: &str) {
         let held = &mut self.step.manager.limit;
-        if (self.step.done && !vapor_proto::home::off("done"))
-            || (held.asked.is_some() && !vapor_proto::home::off("asked"))
-            || (held.waits_at.is_some() && !vapor_proto::home::off("chose to wait"))
-        {
+        if self.step.done || held.asked.is_some() || held.waits_at.is_some() {
             return;
         }
         held.asked = Some(full.limit);
@@ -338,10 +305,10 @@ impl Work<'_> {
 
     /// Enough of the seven days is over, or the limit is another one.
     fn below(&mut self, active: bool) {
-        if self.step.manager.limit.asked.take().is_some() && !vapor_proto::home::off("takes back") {
+        if self.step.manager.limit.asked.take().is_some() {
             self.step.withdraw.push(LIMIT.into());
         }
-        if active && !vapor_proto::home::off("says below") {
+        if active {
             let text = "The limit holds nothing back any more. What waited goes on.";
             self.about_the_limit(text.into());
         }
@@ -349,9 +316,7 @@ impl Work<'_> {
 
     /// Wakes the manager, so that it can say what is left to do, or go on with it.
     fn about_the_limit(&mut self, text: String) {
-        let kind = if (self.step.done && !vapor_proto::home::off("quiet"))
-            || vapor_proto::home::off("wakes")
-        {
+        let kind = if self.step.done {
             EntryKind::Note
         } else {
             EntryKind::Message
@@ -366,13 +331,9 @@ impl Work<'_> {
         for worker in &mut self.step.manager.workers {
             let session = worker.observed_session().and_then(|id| sessions.get(id));
             let runs = session.is_some_and(|s| !matches!(s.doing, Doing::Closed(_)));
-            if matches!(worker.stage, Stage::Opening { asked: false, .. })
-                && (!runs || vapor_proto::home::off("runs"))
-            {
+            if matches!(worker.stage, Stage::Opening { asked: false, .. }) && !runs {
                 worker.stage = Stage::Queued;
-                worker.panes = worker
-                    .panes
-                    .saturating_sub(u32::from(!vapor_proto::home::off("same key")) as _);
+                worker.panes = worker.panes.saturating_sub(1);
             }
         }
     }

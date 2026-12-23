@@ -130,11 +130,7 @@ fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager
     } else if mission.status == Status::Active {
         let mut workers = manager.workers.iter().filter(|w| w.holds_place());
         let weaker = workers.find_map(|w| w.weaker.clone());
-        let full = manager
-            .limit
-            .full
-            .filter(|_| !vapor_proto::home::off("words"));
-        let full = full.map(|full| {
+        let full = manager.limit.full.map(|full| {
             let now = DaemonState::now_secs();
             full.words(now, vapor_os::terminal::utc_offset(now).unwrap_or(0))
         });
@@ -191,7 +187,7 @@ fn on_the_screen(
         updated: mission.updated,
         code: String::new(),
         fuel: None,
-        limit: mission.limit.filter(|_| !vapor_proto::home::off("feed")),
+        limit: mission.limit,
         models: mission.models.clone(),
         every: mission.every_secs,
     }
@@ -221,9 +217,7 @@ fn waits(
     match worker.stage {
         Stage::Open | Stage::Ended { .. } => None,
         Stage::Queued if mission.status != Status::Active => Some("waits".into()),
-        Stage::Queued if manager.limit.full.is_some() && !vapor_proto::home::off("waits") => {
-            Some("waits for the limit".into())
-        }
+        Stage::Queued if manager.limit.full.is_some() => Some("waits for the limit".into()),
         // The log says why.
         Stage::Queued | Stage::Opening { asked: false, .. } if worker.silent => {
             Some("can't start yet".into())
@@ -725,7 +719,6 @@ async fn answer(
             if let Some(limit) = edit.limit
                 && limit.raises(mission.limit)
                 && *caller != Caller::Person
-                && !vapor_proto::home::off("chat asks")
             {
                 return Err(ask_for_more(state, id, limit).await);
             }

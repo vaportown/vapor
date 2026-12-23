@@ -942,7 +942,7 @@ impl VaporStore {
         if edit.max_workers.is_some_and(|n| !(1..=16).contains(&n)) {
             return Err("A mission has 1 to 16 workers.".into());
         }
-        if edit.limit == Some(Limit::Fuel(0)) && !vapor_proto::home::off("zero") {
+        if edit.limit == Some(Limit::Fuel(0)) {
             return Err("A limit is at least 1 fuel. To stop a mission, pause it.".into());
         }
         if let Some(Schedule::Every { secs, next }) = edit.schedule
@@ -959,10 +959,7 @@ impl VaporStore {
             let max_workers = edit.max_workers.unwrap_or(old.max_workers);
             let models = edit.models.as_ref().unwrap_or(&old.models);
             let limit = edit.limit.map_or(old.limit, Limit::fuel);
-            if by != Author::Person
-                && edit.limit.is_some_and(|new| new.raises(old.limit))
-                && !vapor_proto::home::off("only the person")
-            {
+            if by != Author::Person && edit.limit.is_some_and(|new| new.raises(old.limit)) {
                 return Err("Only the person can raise a mission's limit or take it away.".into());
             }
             let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
@@ -991,7 +988,7 @@ impl VaporStore {
                 changes.push("Changed the allowed models.");
             }
             let words;
-            if limit != old.limit || (vapor_proto::home::off("same limit") && limit.is_some()) {
+            if limit != old.limit {
                 words = limit.map(|fuel| format!("Set the limit to {fuel} fuel in seven days."));
                 changes.push(words.as_deref().unwrap_or("Took the limit away."));
                 set_limit(conn, id, limit)?;
@@ -1374,7 +1371,7 @@ impl VaporStore {
             for (to, text) in &step.messages {
                 send(conn, &step.id, to, text, now)?;
             }
-            if let Some(limit) = step.limit.filter(|_| !vapor_proto::home::off("step")) {
+            if let Some(limit) = step.limit {
                 set_limit(conn, &step.id, limit.fuel())?;
             }
             Ok(true)

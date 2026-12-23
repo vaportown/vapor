@@ -599,21 +599,11 @@ fn fuel(
     let midnight = |day: i64| {
         let begins = |offset: i32| day * 86_400 - i64::from(offset);
         let about = u64::try_from(begins(utc_offset)).unwrap_or(0);
-        if vapor_proto::home::off("clock change") {
-            return about;
-        }
         u64::try_from(begins((at.offset)(about))).unwrap_or(0)
     };
     // Today and the six days before it.
     let mut week = Week {
-        days: [0, 1, 2, 3, 4, 5, 6].map(|ago| {
-            let last = if vapor_proto::home::off("eighth day") {
-                8
-            } else {
-                7
-            };
-            (0, midnight(today - ago + last))
-        }),
+        days: [0, 1, 2, 3, 4, 5, 6].map(|ago| (0, midnight(today - ago + 7))),
         at_least: false,
         utc_offset,
     };
@@ -632,15 +622,10 @@ fn fuel(
         all += cost;
         all_at_least |= gap;
         // A clock that was set back has written days that are yet to come.
-        let least = if vapor_proto::home::off("set back") {
-            i64::MIN
-        } else {
-            0
-        };
-        let ago = usize::try_from((today - day.day).max(least)).unwrap_or(usize::MAX);
+        let ago = usize::try_from((today - day.day).max(0)).unwrap_or(usize::MAX);
         if let Some((used, _)) = week.days.get_mut(ago) {
             *used += cost;
-            week.at_least |= gap && !vapor_proto::home::off("gap");
+            week.at_least |= gap;
         }
     }
     let fuel = MissionFuel {
