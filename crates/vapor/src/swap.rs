@@ -1214,7 +1214,8 @@ struct LivePty {
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
     keeper: Option<Box<keeper::Keeper>>,
-    pastes_written: Cell<u64>,
+    /// Visible screen at the last text write, until the keeper takes it.
+    paste_screen: Option<Instant>,
     settings: Option<settings::Reader>,
     /// Re-enabling continuation must not revive a turn skipped during a limit wait.
     skip_handoff: bool,
@@ -1654,7 +1655,7 @@ impl LivePty {
             opening_history: None,
             blocked_handoff: None,
             keeper: None,
-            pastes_written: Cell::new(0),
+            paste_screen: None,
             skip_handoff: false,
             settings: None,
             heartbeat: None,
@@ -7251,7 +7252,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             Instant::now(),
                         );
                         keep.rest = prompts.collect();
-                        let pastes = active.pastes_written.get();
                         let enters = active.enters_written.get();
                         let delivery = active.deliver_prompt(
                             &prompt.text,
@@ -7261,11 +7261,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             || !router.handoff_current(evidence.input_at_detection, replies_before),
                         )?;
                         let entered = active.enters_written.get() != enters;
-                        keep.wrote(
-                            active.pastes_written.get() != pastes,
-                            entered,
-                            Instant::now(),
-                        );
+                        keep.wrote(active.paste_screen.take(), entered, Instant::now());
                         let paid =
                             active.screen.frame_complete() && offers_paid_usage(&active.screen);
                         let limited = matches!(
@@ -12688,7 +12684,7 @@ mod tests {
             opening_history: None,
             blocked_handoff: None,
             keeper: None,
-            pastes_written: Cell::new(0),
+            paste_screen: None,
             skip_handoff: false,
             settings: None,
             heartbeat: None,
