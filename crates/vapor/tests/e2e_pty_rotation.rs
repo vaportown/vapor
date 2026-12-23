@@ -15309,7 +15309,7 @@ exit(-e 'known' ? 0 : 57);
             fs::create_dir_all(profile).unwrap();
             let mut account = make_claude_account(id, id, profile);
             account.provider = provider;
-            if id == "codex:b" {
+            if provider == ProviderKind::Codex {
                 account.usage = Some(claude_reading(0, 5, 5));
             }
             store.upsert_account(account).unwrap();
