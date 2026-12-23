@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
-use vapor_proto::home::{Client, Login, Refusal, Rex};
+use vapor_proto::home::{Client, Login, Refusal, Rex, SessionState};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -1025,6 +1025,48 @@ fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
     };
     assert_eq!(asks(156, 82), ([false; 2], [true; 2]));
     assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
+}
+
+// [screen.fast]
+#[test]
+fn a_row_shows_nothing_that_the_screen_stopped_asking_about() {
+    let mut home = sample::busy();
+    let mut screen = opened(home.clone(), true, 80, 40);
+    screen.frame();
+    screen.settle(1_000);
+    // The sessions have closed by the time the feed starts again, and a search finds them.
+    let mut sessions = std::mem::take(&mut home.sessions);
+    for session in &mut sessions {
+        session.state = SessionState::Closed;
+    }
+    home.version += 1;
+    screen.daemon(all(home), 2_000);
+    screen.frame();
+    screen.effects();
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    screen.input(Input::Key(find), 3_000);
+    screen.frame();
+    let asked = screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(number, HomeRequest::FindClosed { .. }) => Some(number),
+            _ => None,
+        });
+    let found = HomeReply::Found {
+        sessions,
+        chapters: Vec::new(),
+    };
+    screen.daemon(FromDaemon::Reply(asked.unwrap(), found), 3_000);
+    let words = "PR #402 merged";
+    let before = text(&mut screen);
+    assert!(before.contains(words), "{before}");
+    screen.settle(4_000);
+    let after = text(&mut screen);
+    assert!(!after.contains(words), "{after}");
 }
 
 #[test]
