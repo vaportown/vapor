@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
 use vapor_os::private_file::{file_change_time, file_identity};
 use vapor_proto::settings::Saved;
+use vapor_providers::interrupted::CONTINUE_PROMPT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionSettings {
@@ -192,6 +193,11 @@ impl RunnerConfig {
         // Eligibility travels with the session. The first client's actual mode
         // can change before a replacement or a reopen.
         self.native_auto_review &= reader.limit == ApprovalMode::Auto;
+        // The daemon gives a session that it opens again this sentence, whatever is set here.
+        let goes_on = self.initial_prompt.as_deref() == Some(CONTINUE_PROMPT);
+        if goes_on && !initial.continue_turns {
+            self.initial_prompt = None;
+        }
         self.approvals = initial.approvals.clone();
         self.settings = Some((reader, initial));
     }
@@ -526,6 +532,25 @@ mod tests {
             r#"{"continue-turns":false}"#,
         );
         assert!(!now(&session).handoff);
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn a_session_opened_again_goes_on_by_itself_only_when_the_person_lets_it() {
+        let home = home();
+        for (file, text, typed) in [
+            ("{}", CONTINUE_PROMPT, true),
+            (r#"{"continue-turns":false}"#, CONTINUE_PROMPT, false),
+            (r#"{"continue-turns":false}"#, "Fix the tests", true),
+        ] {
+            replace(&home.path().join(Saved::FILE), file);
+            let session = reader(home.path());
+            let initial = now(&session);
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.initial_prompt = Some(text.into());
+            config.use_settings(session, initial);
+            assert_eq!(config.initial_prompt.is_some(), typed, "{file} {text}");
+        }
     }
 
     #[test]

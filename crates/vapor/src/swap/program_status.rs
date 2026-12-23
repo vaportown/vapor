@@ -99,6 +99,13 @@ impl ReportedStatuses {
             .all(|record| record.status.activity != SessionActivity::NeedsYou)
     }
 
+    /// Whether the client waits for the person's answer to the question with this ID.
+    pub(super) fn asks(&self, id: &str) -> bool {
+        self.records.iter().any(|record| {
+            record.id.as_deref() == Some(id) && record.status.activity == SessionActivity::NeedsYou
+        })
+    }
+
     pub(super) fn current(&self) -> Status {
         // Present an actionable record before active work, then idle. At equal priority use
         // a stable ID order so an identical replay cannot move attention between questions.

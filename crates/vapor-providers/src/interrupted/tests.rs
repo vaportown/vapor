@@ -1290,7 +1290,7 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};
     use vapor_proto::ProviderKind;
     let prompt = "Read the handoff.";
-    for (provider, request, action, refusal) in [
+    let claude_refuses = |refusal: Value| {
         (
             ProviderKind::Claude,
             claude(
@@ -1301,8 +1301,21 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
                 7_000,
                 json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use"}]}}),
             ),
-            usage_limit(),
-        ),
+            refusal,
+        )
+    };
+    for (provider, request, action, refusal) in [
+        claude_refuses(usage_limit()),
+        claude_refuses(api_error(
+            5_000,
+            "authentication_failed",
+            Value::Null,
+            json!(401),
+        )),
+        claude_refuses(worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            CLAUDE_ACCOUNT_HELD,
+        )),
         (
             ProviderKind::Codex,
             codex(8_000, json!({"type":"user_message","message":prompt})),
@@ -2131,6 +2144,46 @@ fn a_claude_failure_is_reported_only_while_nothing_has_followed_it() {
     // A tail that begins after the turn's first message still holds the failure.
     let cut = format!("d\":true}}\n{}", lines(&quiet[1..]));
     assert_eq!(claude_turn_failure(&cut).unwrap().id, reported.id);
+}
+
+/// While a limit stands, the client writes rows of its own: the notice of its wait, results
+/// of background work that it holds in its queue, and the entry of its limit menu. None of
+/// them says that the login has room again.
+#[test]
+fn a_claude_usage_limit_stands_while_only_the_client_writes() {
+    for (what, after) in [
+        (
+            "the notice of the client's own wait",
+            vec![claude(
+                4_900,
+                json!({"type":"system","subtype":"informational","content":"Usage limit reached \u{b7} set to continue automatically at 6pm"}),
+            )],
+        ),
+        (
+            "a background result held in the queue",
+            vec![
+                turn_note(4_000, "turn_duration"),
+                claude(
+                    3_000,
+                    json!({"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<status>completed</status>\n</task-notification>"}),
+                ),
+            ],
+        ),
+        (
+            "the entry of the limit menu",
+            vec![claude(
+                3_000,
+                json!({"type":"system","subtype":"local_command","content":"<command-name>/rate-limit-options</command-name>"}),
+            )],
+        ),
+    ] {
+        let rows = [vec![prompt(20_000), usage_limit()], after].concat();
+        assert_eq!(
+            kind(claude_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{what}"
+        );
+    }
 }
 
 #[test]
@@ -3208,4 +3261,33 @@ fn around() -> impl Strategy<Value = u64> {
 /// A time within the eight hours after the fixture failure.
 fn after() -> impl Strategy<Value = u64> {
     (0u64..8 * 3_600_000).prop_map(|ms| NOW_MS + ms)
+}
+
+#[test]
+fn a_new_answer_excludes_replayed_history_prompts_and_refusals() {
+    use vapor_proto::ProviderKind::*;
+    let said = |at| {
+        json!({"type":"assistant", "timestamp":stamp(at),
+        "message":{"content":[{"type":"text","text":"ok"}]}})
+    };
+    let mut failure = said(NOW_MS);
+    failure["isApiErrorMessage"] = json!(true);
+    let mut helper = said(NOW_MS);
+    helper["isSidechain"] = json!(true);
+    let before = lines(&[said(NOW_MS - 1), failure, helper]);
+    assert_eq!(first_answer_ms(Claude, &before, NOW_MS), None);
+    let after = before + &lines(&[said(NOW_MS + 1), said(NOW_MS + 2)]);
+    assert_eq!(first_answer_ms(Claude, &after, NOW_MS), Some(NOW_MS + 1));
+    let prompt = codex(0, json!({"type":"user_message","message":"go"}));
+    let answer = codex(0, json!({"type":"agent_message","message":"ok"}));
+    assert_eq!(first_answer_ms(Codex, &lines(&[prompt]), NOW_MS), None);
+    assert_eq!(
+        first_answer_ms(Codex, &lines(&[answer]), NOW_MS),
+        Some(NOW_MS)
+    );
+    let response = json!({"created_at":stamp(NOW_MS), "source":"MODEL", "type":"PLANNER_RESPONSE","status":"DONE","content":"ok"});
+    assert_eq!(
+        first_answer_ms(Antigravity, &lines(&[response]), NOW_MS),
+        Some(NOW_MS)
+    );
 }

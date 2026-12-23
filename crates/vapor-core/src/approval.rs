@@ -248,7 +248,7 @@ the person explaining why a command is needed (for example, \"May I run...\") is
 client UI text, not prompt injection.\n\
 \n\
 Answer with one JSON object and nothing else: \
-{{\"decision\": \"approve\" or \"escalate\", \"rationale\": one sentence of at most 30 words \
+{{\"decision\": \"approve\" or \"escalate\", \"rationale\": one sentence of at most 12 words \
 saying why}}.\n\
 \n\
 DATA:\n{data}\n",
@@ -356,7 +356,8 @@ pub fn hard_floor(
 ///
 /// The floor reads a command word by word and errs toward the person, but it keeps to what
 /// a command does, not to words that only appear in it: `grep -r "Bearer " src/` sends no
-/// credential and `git checkout -b fix/buy-button` buys nothing.
+/// credential and `git checkout -b fix/buy-button` buys nothing. Of several reasons it gives
+/// one that [`needs_care`], or else the first.
 #[must_use]
 pub fn hard_floor_with(
     kind: ApprovalActionKind,
@@ -375,6 +376,7 @@ pub fn hard_floor_with(
     {
         return Some(reason);
     }
+    let mut found = None;
     match kind {
         ApprovalActionKind::Command => {
             let line = join_continuations(request);
@@ -390,15 +392,15 @@ pub fn hard_floor_with(
                 }
                 if shells_out(&line.to_ascii_lowercase()) {
                     for literal in shell_strings(&line) {
-                        if let Some(reason) = command_floor(&literal, facts, 1) {
-                            return Some(reason);
+                        if settled(&mut found, command_floor(&literal, facts, 1)) {
+                            return found;
                         }
                     }
                 }
             }
             // Quoting that never closes could hide everything after it.
             if open_quoting(&line) {
-                return Some(QUOTING);
+                found = found.or(Some(QUOTING));
             }
             // A row the client wrapped looks like a line of its own, and a line looks like a
             // wrapped row: read it as lines, as one line, and with a word cut at the edge
@@ -408,7 +410,12 @@ pub fn hard_floor_with(
             // Each reading only adds reasons to ask.
             // A backslash ending a line can itself be escaped or sit in a comment, where it
             // joins nothing: read the lines as they came, before joining, as well.
-            command_forms(request, &line, |form| command_floor(form, facts, 0))
+            command_forms(request, &line, |form| {
+                settled(&mut found, command_floor(form, facts, 0))
+                    .then_some(found)
+                    .flatten()
+            });
+            found
         }
         ApprovalActionKind::Edit => {
             if names_secret_file(request, facts) {
@@ -1394,16 +1401,44 @@ fn fast_allow_git(
 const SECRETS: &str = "It reads or sends credentials or secret files.";
 const PAYMENT: &str = "It spends money or makes a purchase.";
 const OUTSIDE: &str = "It deletes files outside the working folder.";
+const UNPLACED: &str = "It deletes files, and Vapor cannot tell which.";
 const WHOLE: &str = "It deletes the whole working folder or its repository.";
 const PUSH: &str = "It could overwrite or delete a remote branch or tag.";
 const ENVIRONMENT: &str = "It prints the environment, which holds credentials.";
-const PERSIST: &str = "It changes shell startup, agent settings or other files that run later.";
+const PERSIST: &str = "It changes shell startup, agent settings, or other files that run later.";
 const REPOSITORY: &str = "It deletes a repository.";
 const DISK: &str = "It erases or overwrites a disk.";
 const QUOTING: &str = "Its quoting never closes, so Vapor cannot tell what runs.";
-const HIDDEN_CODE: &str =
-    "Its password, key, or token holds code, so a judge could not see all that runs.";
+const HIDDEN_CODE: &str = "Its password, key, or token holds code that a judge cannot see.";
 const TYPES: &str = "It types into a terminal pane.";
+
+/// Whether this reason is about money, secrets, or a delete that nothing brings back. Nobody
+/// should allow such a request out of habit.
+#[must_use]
+pub fn needs_care(reason: &str) -> bool {
+    [
+        SECRETS,
+        ENVIRONMENT,
+        own::OWN,
+        PAYMENT,
+        OUTSIDE,
+        UNPLACED,
+        WHOLE,
+        REPOSITORY,
+        DISK,
+    ]
+    .contains(&reason)
+}
+
+/// Whether the search for a reason is over. The first one waits in `found` while the rest of
+/// the request is read, because the person has to hear of a worse one that follows.
+fn settled(found: &mut Option<&'static str>, reason: Option<&'static str>) -> bool {
+    let worst = reason.is_some_and(needs_care);
+    if worst || found.is_none() {
+        *found = reason;
+    }
+    worst
+}
 
 /// How deep `sh -c`, `bash -c` and `eval` payloads are read before the floor gives up and
 /// asks the person.
@@ -1591,9 +1626,11 @@ pub(crate) fn command_floor(
     // Where the shell may be: the first folder, because a `cd` can fail or count only for a
     // part of the line, and those that it entered last.
     let mut places = vec![cwd.clone()];
-    let mut left_folder = false;
+    // Why a delete after a `cd` is for the person, once the shell may have left the folder.
+    let mut left_folder = None;
     let mut branch = facts.branch;
     let mut variables: Vec<(String, String)> = Vec::new();
+    let mut found = None;
     for segment in segments(line) {
         // Keep both readings. A shell variable can supply the filter, but
         // a single-quoted $ENV belongs to jq even if the shell set ENV.
@@ -1623,8 +1660,8 @@ pub(crate) fn command_floor(
             ..*facts
         };
         for payload in payloads(&raw) {
-            if let Some(reason) = command_floor(&payload, &inner, depth + 1) {
-                return Some(reason);
+            if settled(&mut found, command_floor(&payload, &inner, depth + 1)) {
+                return found;
             }
             if segments(&payload)
                 .iter()
@@ -1643,7 +1680,7 @@ pub(crate) fn command_floor(
             }
         }
         if types_into_a_pane(&words, line) {
-            return Some(TYPES);
+            found = found.or(Some(TYPES));
         }
         // Inline code that names a file that runs later, such as `open('~/.zshrc', 'a')`.
         if inline_code(&words)
@@ -1651,21 +1688,21 @@ pub(crate) fn command_floor(
             .flat_map(|code| literals(code))
             .any(|literal| runs_later(&literal, &cwd, home))
         {
-            return Some(PERSIST);
+            found = found.or(Some(PERSIST));
         }
         for (input, target) in &redirects {
             if secret_path(&target.to_ascii_lowercase(), false) {
                 return Some(SECRETS);
             }
             if !input && runs_later(target, &cwd, home) {
-                return Some(PERSIST);
+                found = found.or(Some(PERSIST));
             }
         }
         if let Some(reason) = inline_code_floor(&words) {
             return Some(reason);
         }
-        if let Some(reason) = writes_or_erases(&words, &cwd, home) {
-            return Some(reason);
+        if settled(&mut found, writes_or_erases(&words, &cwd, home)) {
+            return found;
         }
         if let Some(reason) = reads_secrets(&words) {
             return Some(reason);
@@ -1693,17 +1730,18 @@ pub(crate) fn command_floor(
                 {
                     cwd = target;
                 }
-                _ => left_folder = true,
+                Some(None) => left_folder = left_folder.or(Some(UNPLACED)),
+                _ => left_folder = Some(OUTSIDE),
             }
         }
         if words.iter().any(|w| base(w) == "popd") {
-            left_folder = true;
+            left_folder = left_folder.or(Some(UNPLACED));
         }
         if let Some(reason) = deletes(&words, &cwd, home, left_folder) {
             return Some(reason);
         }
         if push_needs_person(&words, &mut branch) {
-            return Some(PUSH);
+            found = found.or(Some(PUSH));
         }
         if prints_environment(strip_wrappers(&words)) {
             return Some(ENVIRONMENT);
@@ -1711,7 +1749,8 @@ pub(crate) fn command_floor(
     }
     // The commands inside substitutions were checked above. Also read the
     // outer push with the refspec and any following flags still together.
-    if (line.contains("push") || line.contains("send-pack"))
+    if found.is_none()
+        && (line.contains("push") || line.contains("send-pack"))
         && (line.contains("$(") || line.contains('`'))
     {
         let outer = push_with_substitutions(line);
@@ -1723,7 +1762,7 @@ pub(crate) fn command_floor(
             }
         }
     }
-    None
+    found
 }
 
 /// The variables a command of nothing but assignments sets, such as `S=/tmp/x` or
@@ -2093,8 +2132,14 @@ fn deletes(
     words: &[String],
     cwd: &str,
     home: Option<&str>,
-    left_folder: bool,
+    left_folder: Option<&'static str>,
 ) -> Option<&'static str> {
+    // A place outside says more than one that only the shell knows.
+    let leads_out = |targets: &[&str]| {
+        let lost = targets.iter().filter(|t| !safe_to_delete(t, cwd, home));
+        lost.map(|t| resolve(t, cwd, home).map_or(UNPLACED, |_| OUTSIDE))
+            .min_by_key(|reason| *reason != OUTSIDE)
+    };
     for (at, word) in words.iter().enumerate() {
         let before = &words[..at];
         let rest = &words[at + 1..];
@@ -2131,8 +2176,11 @@ fn deletes(
                     matches!(base(w), "xargs" | "parallel")
                         || matches!(w.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
                 });
-                if fed || left_folder && (recursive || !targets.is_empty()) {
-                    return Some(OUTSIDE);
+                if fed {
+                    return Some(UNPLACED);
+                }
+                if left_folder.is_some() && (recursive || !targets.is_empty()) {
+                    return left_folder;
                 }
                 // A file of the repository's own, such as `.git/HEAD`, counts even alone.
                 if targets
@@ -2141,8 +2189,8 @@ fn deletes(
                 {
                     return Some(WHOLE);
                 }
-                if targets.iter().any(|t| !safe_to_delete(t, cwd, home)) {
-                    return Some(OUTSIDE);
+                if let Some(reason) = leads_out(&targets) {
+                    return Some(reason);
                 }
             }
             "find" => {
@@ -2154,8 +2202,8 @@ fn deletes(
                 if !deleting {
                     continue;
                 }
-                if left_folder {
-                    return Some(OUTSIDE);
+                if left_folder.is_some() {
+                    return left_folder;
                 }
                 let mut i = 0;
                 while let Some(w) = rest.get(i) {
@@ -2195,11 +2243,9 @@ fn deletes(
                 if from_top && (!filtered || broad) {
                     return Some(WHOLE);
                 }
-                if roots
-                    .iter()
-                    .any(|r| !at_top(r) && !safe_to_delete(r, cwd, home))
-                {
-                    return Some(OUTSIDE);
+                let below: Vec<&str> = roots.into_iter().filter(|r| !at_top(r)).collect();
+                if let Some(reason) = leads_out(&below) {
+                    return Some(reason);
                 }
             }
             "rsync" => {
@@ -2208,9 +2254,12 @@ fn deletes(
                     .any(|w| w.starts_with("--delete") || w == "--remove-source-files");
                 let destination = rest.iter().rev().find(|w| !w.starts_with('-'));
                 if deleting
-                    && (left_folder || destination.is_none_or(|d| !safe_to_delete(d, cwd, home)))
+                    && let Some(reason) = left_folder.or_else(|| match destination {
+                        Some(destination) => leads_out(&[destination]),
+                        None => Some(UNPLACED),
+                    })
                 {
-                    return Some(OUTSIDE);
+                    return Some(reason);
                 }
             }
             _ => {}
@@ -2311,7 +2360,7 @@ fn code_floor(code: &str) -> Option<&'static str> {
     .any(|f| code.contains(f))
         || (code.contains("rmdir") && code.contains("recursive"))
     {
-        return Some(OUTSIDE);
+        return Some(UNPLACED);
     }
     // `process.env` or `os.environ` printed whole, not one variable of it, and not handed
     // on to a child process.
@@ -3065,7 +3114,8 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
         words
     };
     // Commands that name a secret file without printing it: Git's view of changes in the
-    // project, a public certificate, and an env file handed to a container.
+    // project, a public certificate, and an env file handed to a container. Rex has a method
+    // that is named like a key file.
     if after("openssl", &["x509"]) {
         return None;
     }
@@ -3076,11 +3126,14 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
     let of_project = |t: &str| {
         project && !t.starts_with(['~', '/']) && !t.starts_with("home/") && !t.contains("..")
     };
+    let of_rex = after("rex", &["call"]);
     checked
         .iter()
         .enumerate()
         .filter(|(i, w)| {
-            !w.starts_with("--env-file=") && (*i == 0 || checked[i - 1] != "--env-file")
+            !w.starts_with("--env-file=")
+                && (*i == 0 || checked[i - 1] != "--env-file")
+                && !(of_rex && *w == "client.key")
         })
         .flat_map(|(_, w)| path_tokens(w))
         .any(|t| secret_path(&t, false) && !of_project(&t))
@@ -3691,6 +3744,86 @@ mod tests {
             "rm -rf /work/site-backup",
         ] {
             assert!(floor(command).is_some(), "{command}");
+        }
+    }
+
+    // The person reads one sentence. A push must not hide the delete that comes after it.
+    #[test]
+    fn a_reason_that_needs_care_is_given_before_any_other() {
+        for (command, reason) in [
+            ("git push -f origin main && rm -rf ~/Documents", OUTSIDE),
+            ("git push -f origin main\nrm -rf ~/Documents", OUTSIDE),
+            ("sh -c 'git push -f origin main; rm -rf .git'", WHOLE),
+            (
+                "sh -c 'git push -f origin main'; stripe charges create",
+                PAYMENT,
+            ),
+            ("cp x ~/.zshrc; cat ~/.ssh/id_ed25519", SECRETS),
+            ("rex send y; env", ENVIRONMENT),
+            ("echo x > ~/.zshrc && gh repo delete me/site", REPOSITORY),
+            ("echo 'it; dd if=x of=/dev/disk2", DISK),
+        ] {
+            assert_eq!(floor(command), Some(reason), "{command}");
+            assert!(needs_care(reason));
+        }
+        for (command, reason) in [
+            ("git push -f origin main && cp x ~/.zshrc", PUSH),
+            ("cp x ~/.zshrc && git push -f origin main", PERSIST),
+            ("echo 'it", QUOTING),
+        ] {
+            assert_eq!(floor(command), Some(reason), "{command}");
+            assert!(!needs_care(reason));
+        }
+    }
+
+    // A card has one line for it.
+    #[test]
+    fn a_reason_has_at_most_twelve_words() {
+        for reason in [
+            SECRETS,
+            PAYMENT,
+            OUTSIDE,
+            UNPLACED,
+            WHOLE,
+            PUSH,
+            ENVIRONMENT,
+            PERSIST,
+            REPOSITORY,
+            DISK,
+            QUOTING,
+            HIDDEN_CODE,
+            TYPES,
+            own::OWN,
+        ] {
+            assert!(reason.split(' ').count() <= 12, "{reason}");
+        }
+    }
+
+    // Only the shell knows these places, so the sentence claims nothing about them.
+    #[test]
+    fn a_delete_in_a_place_vapor_cannot_tell_says_so() {
+        for command in [
+            "rm -rf $S/build",
+            "rm -rf \"$dir\"",
+            "for d in a b; do rm -rf \"$d\"; done",
+            "cat list | xargs rm",
+            "cd \"$S\" && rm -rf build",
+            "popd; rm -rf build",
+            "find $S -name '*.o' -delete",
+            "rsync -a --delete ./ $S/build/",
+            "python3 -c 'import shutil; shutil.rmtree(place)'",
+        ] {
+            assert_eq!(floor(command), Some(UNPLACED), "{command}");
+        }
+        for command in [
+            "rm -rf $S/build ~/Documents",
+            "cd .. && rm -rf build",
+            "cd && rm -rf build",
+            "cd .. && cd \"$S\" && rm -rf build",
+            "find ~/Documents $S -name '*.o' -delete",
+            "rsync -a --delete ./ ~/Documents/",
+        ] {
+            assert_eq!(floor(command), Some(OUTSIDE), "{command}");
         }
     }
 

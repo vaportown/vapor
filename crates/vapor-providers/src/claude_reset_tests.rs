@@ -261,6 +261,7 @@ fn the_list_says_until_when_a_reset_is_there() {
 // Exercise the actual reader on a local page with the Linux runner's Chrome.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "starts Chrome (scripts/long-tests.sh)"]
 fn the_reset_reader_keeps_the_screen_reader_text_for_the_parser() {
     let chrome = Path::new("/usr/bin/google-chrome");
     if !chrome.is_file() {
@@ -443,6 +444,45 @@ fn a_press_needs_a_profile_that_is_signed_in_to_the_logins_organization() {
         assert_eq!(claimed, Err(problem));
         assert!(browser.log().iter().all(|did| did.starts_with("account")));
     }
+}
+
+// Each member of an organization has limits and resets of their own.
+#[test]
+fn two_logins_of_one_organization_each_use_their_own_profile() {
+    let (scene, mut browser) = (Scene::new(), Fake::new(&[CARD, ROW]));
+    browser.profiles = vec![("claude:a", Some(ORG)), ("claude:b", Some(ORG))];
+    for login in ["claude:a", "claude:b"] {
+        let mut visit = scene.visit(&browser, now());
+        visit.login = login;
+        assert_eq!(visit.look(), Ok(vec![known(ends())]));
+        let own = [format!("account {login}"), format!("usage {login}")];
+        assert_eq!(browser.log(), own, "{login}");
+    }
+}
+
+#[test]
+fn a_slow_profile_never_spends_another_members_reset() {
+    let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
+    browser.profiles = vec![("claude:a", Some(ORG)), ("claude:b", Some(SLOW))];
+    assert_eq!(scene.visit(&browser, now()).look(), Ok(vec![known(ends())]));
+    assert_eq!(browser.log(), ["account claude:a", "usage claude:a"]);
+
+    let claim = |browser: &Fake| {
+        let mut visit = scene.visit(browser, now());
+        visit.login = "claude:b";
+        visit.claim(&scene.journal(), None, ClaimRequester::Unattended, None)
+    };
+    assert_eq!(claim(&browser), Err(NOT_LOADED));
+    assert_eq!(browser.log(), ["account claude:b"]);
+    assert!(!scene.journal().exists());
+
+    browser.profiles[1].1 = Some(ORG);
+    assert!(claim(&browser).unwrap().confirmed);
+    let press = format!("press {ROW}");
+    assert_eq!(
+        browser.log(),
+        ["account claude:b", "usage claude:b", &press]
+    );
 }
 
 #[test]

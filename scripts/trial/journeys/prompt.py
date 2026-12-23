@@ -77,10 +77,10 @@ def two_enters(home):
     me.type("Then write the notes")
     me.key("tab")
     me.tap("Sonnet")
-    me.sees("Sonnet")
+    me.sees("Claude Sonnet high")  # The board lists Sonnet before the tap has arrived, too.
     me.end()
     again = home.screen("again")
-    again.sees("Then write the notes", "Sonnet")
+    again.sees("Then write the notes", "Claude Sonnet high")
     again.picture("after-restart")
 
 

@@ -128,7 +128,7 @@ impl Setting {
             Self::SwitchLogins => "The conversation goes along to another of your logins.",
             Self::OtherClients => "When no login of the session's own client has room.",
             Self::RenewSignIns => {
-                "In Vapor Browser, in the last three days before a Claude sign-in ends."
+                "For Claude in Vapor Browser, at least a week before the latest end date."
             }
             Self::SummarizeSessions => SummaryReaders::Claude.notice(),
             Self::SummarizeWithClaudeCodexAntigravity => {

@@ -302,7 +302,7 @@ fn only_personal_input_or_a_new_question_can_take_the_editor() {
         }
         client.draw(frame.as_bytes());
         let router = InputRouter::new(Arc::clone(&client.writer));
-        let before = router.selection();
+        let before = router.typing();
         router.forward(b"\x1b[I\x1b[8;24;80t\x1b[3;2R\x1b]11;rgb:0000/0000/0000\x07");
         let mut config = RunnerConfig::new(provider, "/work");
         config.pace.enter_delay = Duration::ZERO;
@@ -333,7 +333,7 @@ fn only_personal_input_or_a_new_question_can_take_the_editor() {
         let config = RunnerConfig::new(client.provider, "/work");
         assert!(
             !client
-                .continue_the_turn(&mut io::sink(), router.selection(), &config)
+                .continue_the_turn(&mut io::sink(), router.typing(), &config)
                 .unwrap()
         );
         assert!(written.text().is_empty());
@@ -357,12 +357,12 @@ fn a_codex_model_offer_takes_only_escape_until_a_complete_editor_returns() {
         client.draw(frame.as_bytes());
         assert!(!client.can_continue(&ScreenView::read(&client)));
         assert!(!client.send_keys_if(b"\r", || true).unwrap());
-        assert!(client.queue_continuation(router.selection(), Duration::ZERO));
+        assert!(client.queue_continuation(router.typing(), Duration::ZERO));
         let start = Instant::now();
         let mut tick = |pty: &mut LivePty, second| {
             pty.keep_prompt(
                 &mut io::sink(),
-                router.selection(),
+                router.typing(),
                 &config,
                 &mut reader,
                 &ScreenView::read(pty),
@@ -426,14 +426,14 @@ fn repainting_the_same_refusal_after_a_reset_is_not_another_refusal() {
     let mut attempts = own_login::Attempts::default();
     let refusal = vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes();
     client.draw(refusal);
-    attempts.submitted(&client, router.selection().generation);
+    attempts.submitted(&client, router.typing().generation);
     for part in [&refusal[..30], &refusal[30..]] {
         client.draw(part);
         assert!(matches!(
             attempts.observe(
                 &client,
                 &ScreenView::read(&client),
-                router.selection(),
+                router.typing(),
                 &mut reader,
                 &mut tracker
             ),
@@ -456,13 +456,13 @@ fn a_fresh_refusal_counts_until_the_client_starts_work() {
     let mut tracker = StatusTracker::new(session.clone(), Instant::now(), pace);
     for n in 1..=3 {
         client.draw(CLAUDE_IDLE.as_bytes());
-        attempts.submitted(&client, router.selection().generation);
+        attempts.submitted(&client, router.typing().generation);
         client.draw(CLAUDE_LIMIT_WAIT.as_bytes());
         assert!(matches!(
             attempts.observe(
                 &client,
                 &ScreenView::read(&client),
-                router.selection(),
+                router.typing(),
                 &mut reader,
                 &mut tracker
             ),
@@ -480,13 +480,13 @@ fn a_fresh_refusal_counts_until_the_client_starts_work() {
             assert!(event.is_none());
         }
     }
-    attempts.submitted(&client, router.selection().generation);
+    attempts.submitted(&client, router.typing().generation);
     client.draw(CLAUDE_WORKING.as_bytes());
     assert!(matches!(
         attempts.observe(
             &client,
             &ScreenView::read(&client),
-            router.selection(),
+            router.typing(),
             &mut reader,
             &mut tracker
         ),

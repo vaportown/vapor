@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use std::sync::Arc;
-use vapor_core::missions::{Manager, Stage, Worker as Hired, for_a_model, shown};
+use vapor_core::missions::{Manager, Stage, Worker as Hired, for_a_model, model_for, shown};
 use vapor_core::naming::title_from_intent;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
@@ -164,6 +164,11 @@ fn on_the_screen(
         waiting: waiting.take(LINES).collect(),
         log: listed.log.iter().rev().take(lines).map(line).collect(),
         updated: mission.updated,
+        code: String::new(),
+        fuel: None,
+        limit: None,
+        models: mission.models.clone(),
+        every: mission.every_secs,
     }
 }
 
@@ -328,14 +333,40 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Rep
 async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
     let daemon = state.clone();
     db(state, move |db, now| {
+        if act == MissionAct::CheckNow {
+            return check_now(db, &id, now);
+        }
         let starts = matches!(act, MissionAct::Resume | MissionAct::Reopen);
         usage::change_activity(&daemon, db, starts, || {
             db.set_mission(&daemon.host_id().0, &id, act, now)
         })
+        .map(drop)
     })
     .await?;
     changed(state);
     Ok(())
+}
+
+/// Moves the next check to now, so asking twice before it is one check. It writes nothing into
+/// the log, because the manager would answer that with a turn of its own.
+fn check_now(db: &VaporStore, id: &str, now: Secs) -> Result<(), String> {
+    for _ in 0..32 {
+        let found = db.managed_mission(id)?.ok_or("This mission is gone.")?;
+        let manager = Manager::decode(&found.manager)?;
+        match found.mission.status {
+            Status::Active if manager.turn.is_none() => {}
+            Status::Active => return Err("A check is already running.".into()),
+            Status::Paused => return Err("This mission is paused.".into()),
+            Status::Archived => return Err("This mission is archived.".into()),
+        }
+        // The manager takes over a time that it didn't write itself.
+        let its = [manager.check_at, found.mission.run_at];
+        let at = (0..=now).rev().find(|at| !its.contains(&Some(*at)));
+        if db.check_mission(id, found.mission.revision, at.unwrap_or(now))? {
+            return Ok(());
+        }
+    }
+    Err("The mission keeps changing. Try again.".into())
 }
 
 /// The session to open for `id`, which names a session or a mission. A mission stands for its
@@ -403,21 +434,21 @@ pub(crate) async fn fresh_chat(
     actions::begin(state, new).await
 }
 
-fn usual_model(state: &DaemonState, allowed: &[Family]) -> Family {
+// The picker can show a different model when a login has no room. The
+// worker still has to meet the choice that the person actually saved.
+pub(crate) fn default_model(state: &DaemonState) -> Family {
+    if let Some(start) = models::saved_start(state) {
+        return start.family;
+    }
     let choices = models::choices(state);
-    let default = match choices.default.target {
-        Target::Model(family) => Some(family),
-        Target::Mission => choices.models.first().copied(),
-    };
-    model_for(allowed, default)
+    match choices.default.target {
+        Target::Model(family) => vapor_core::choice::first_model(&choices, family.client()),
+        Target::Mission => choices.models.first().copied().unwrap_or(Family::Opus),
+    }
 }
 
-/// The person's own model, when the mission may use it.
-fn model_for(allowed: &[Family], default: Option<Family>) -> Family {
-    default
-        .filter(|family| allowed.is_empty() || allowed.contains(family))
-        .or(allowed.first().copied())
-        .unwrap_or(Family::Opus)
+fn usual_model(state: &DaemonState, allowed: &[Family]) -> Family {
+    model_for(allowed, Some(default_model(state)))
 }
 
 const CHAT: &str = "\
@@ -662,6 +693,12 @@ async fn answer(
         Request::Set { mission, act } => {
             let id = find(state, caller, mission, NAME).await?.id;
             caller.may_change(&id)?;
+            if act == MissionAct::CheckNow && *caller != Caller::Person {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Only the person can ask for a check.",
+                ));
+            }
             set(state, id.clone(), act).await?;
             show(state, caller, id, 0).await
         }

@@ -148,6 +148,7 @@ fn shows(menu: Option<(u64, &str)>, took: Option<(u64, bool)>) -> Report {
             id,
             text: text.into(),
             detail: Some("The release needs it.".into()),
+            ..Menu::default()
         }),
         took: took.map(|(id, pressed)| Took { id, pressed }),
     }
@@ -223,6 +224,72 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     let late = answer(&state, need, "1".into(), Given::One(ALLOW.into())).await;
     let gone = No::new(Refusal::Gone, "Answered in the session.");
     assert_eq!(late, Err(gone));
+}
+
+// [approvals.judge]
+#[tokio::test]
+async fn a_request_says_why_vapor_left_it_to_the_person() {
+    let home = tempfile::tempdir().unwrap();
+    let state = state().with_home_dir(home.path().to_path_buf());
+    session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    let (stranger, _) = state.tokens().issue("s2", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("rm needs approval"));
+
+    let menu = |id, text: &'static str| {
+        let (state, token) = (state.clone(), token.clone());
+        let shown = shows(Some((id, text)), None);
+        tokio::spawn(async move { post(&state, wrapper(), &token, menu::PATH, &shown).await })
+    };
+    let hook = async |token: &str| {
+        let asked = vapor_proto::ApproveHookRequest {
+            provider: ProviderKind::Claude,
+            tool_name: "Bash".into(),
+            kind: "command".into(),
+            summary: "rm -rf ~/Documents".into(),
+            cwd: Some("/w".into()),
+            reason: None,
+            user_input: None,
+        };
+        let path = "/v1/sessions/s1/approve-hook";
+        post(&state, wrapper(), token, path, &asked).await.0
+    };
+    let why = |needs: &[Need]| (needs[0].held.clone(), needs[0].care);
+    let deletes = (
+        Some("It deletes files outside the working folder.".to_owned()),
+        true,
+    );
+    let shows_menu = |text: &'static str| move |needs: &[Need]| needs[0].text == text;
+
+    // The client can draw its menu before its hook has the answer.
+    let first = menu(1, "Run rm -rf ~/Documents");
+    let needs = until(&state, shows_menu("Run rm -rf ~/Documents")).await;
+    assert_eq!(why(&needs), (None, false));
+    let seen = needs[0].seen.clone();
+    assert_eq!(hook(&stranger).await, StatusCode::FORBIDDEN);
+    assert_eq!(why(&read(&state)), (None, false));
+    assert_eq!(hook(&token).await, StatusCode::OK);
+    let needs = until(&state, |needs| needs[0].held.is_some()).await;
+    assert_eq!(why(&needs), deletes);
+    assert_eq!(needs[0].seen, seen, "the person can answer what they saw");
+
+    // The words belong to that one request, also when it comes back.
+    let second = menu(2, "Run ls ~/Documents");
+    let needs = until(&state, shows_menu("Run ls ~/Documents")).await;
+    assert_eq!(why(&needs), (None, false));
+    let third = menu(3, "rm -rf\n  ~/Documents");
+    let needs = until(&state, shows_menu("rm -rf\n  ~/Documents")).await;
+    assert_eq!(why(&needs), deletes);
+
+    // Without a review there is nothing to say.
+    let settings = home.path().join(".config/vapor");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("approvals.json"), r#"{"mode": "off"}"#).unwrap();
+    assert_eq!(hook(&token).await, StatusCode::OK);
+    until(&state, |needs| why(needs) == (None, false)).await;
+    for report in [first, second, third] {
+        report.abort();
+    }
 }
 
 // [missions.turn]
@@ -578,6 +645,7 @@ async fn a_question_with_a_deadline_stays_answerable_after_its_session_ends() {
     let items = read(&state);
     assert_eq!(items.len(), 2);
     assert!(items.iter().all(|item| item.text.contains("session ended")));
+    assert!(items.iter().all(|item| item.until == Some(4_102_444_800)));
     assert_eq!(
         answer(&state, first, "1".into(), Given::Text("Yes".into())).await,
         Ok(HomeReply::Done)
@@ -607,6 +675,7 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
     assert_eq!(asked.kind, NeedKind::Question);
     assert_eq!(asked.client, Some(Client::Codex));
     assert_eq!(labels(&asked.reply), ["Redis", "Postgres", "Dismiss"]);
+    assert_eq!((asked.held, asked.until), (None, None));
     assert_eq!(asked.session, Some(one));
 
     for (seen, given) in [

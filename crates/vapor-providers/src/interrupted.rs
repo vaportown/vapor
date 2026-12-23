@@ -431,6 +431,12 @@ fn claude_sign_in_expired(row: &Value) -> bool {
         && (row["apiErrorStatus"].is_null() || row["apiErrorStatus"] == 401)
 }
 
+/// Whether this row says that the login itself can't go on. It shows no progress, so the
+/// work before it must still be told from a request that nobody began.
+pub(crate) fn claude_refused(row: &Value) -> bool {
+    claude_usage_limit(row) || claude_sign_in_expired(row) || claude_account_held(row)
+}
+
 fn claude_summary(row: &Value, kind: FailureKind) -> String {
     if kind == FailureKind::AccountHeld {
         return CLAUDE_ACCOUNT_HELD.to_owned();
@@ -464,10 +470,12 @@ fn claude_summary(row: &Value, kind: FailureKind) -> String {
 /// it is complete.
 ///
 /// The failure is the latest `assistant` row with `isApiErrorMessage`. Rows of helper agents
-/// (`isSidechain`, `agentId`), the client's own notes on the ended turn, and its bookkeeping
-/// may follow it. A message that waits in the client goes on after a server error, and leaves
-/// a usage limit as it is. Any other `user`, `assistant`, `attachment`, `system` or
-/// `queue-operation` row answers the failure, and nothing is reported.
+/// (`isSidechain`, `agentId`), the client's own notes on the ended turn, the commands it ran
+/// without the agent, and its bookkeeping may follow it. A message that waits in the client,
+/// or a result that it added without asking the model, leaves a usage limit as it is. After a
+/// server error the client goes on with it by itself. Any other `user`, `assistant`,
+/// `attachment`, `system` or `queue-operation` row answers the failure, and nothing is
+/// reported.
 ///
 /// Rows are not matched against a session id, so the caller must pass the transcript of the
 /// terminal's own conversation, and [`ContinuationPolicy::decide`] must be told when that
@@ -1241,6 +1249,57 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
     false
 }
 
+/// First timestamp of an actual reply in the active writer. Exclude copied
+/// history, the wrapper's own prompt, and synthetic refusals.
+pub fn first_answer_ms(
+    provider: vapor_proto::ProviderKind,
+    tail: &str,
+    since_ms: u64,
+) -> Option<u64> {
+    use vapor_proto::ProviderKind;
+    let words = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    tail.split_terminator('\n').find_map(|line| {
+        let row = serde_json::from_str::<Value>(line).ok()?;
+        let at = record_ms(match provider {
+            ProviderKind::Antigravity => &row["created_at"],
+            _ => &row["timestamp"],
+        })?;
+        if at < since_ms {
+            return None;
+        }
+        let message = &row["message"];
+        let item = &row["payload"];
+        let answered = match provider {
+            ProviderKind::Claude => {
+                row["type"] == "assistant"
+                    && row["isSidechain"] != true
+                    && !claude_failed(&row)
+                    && message["model"] != "<synthetic>"
+                    && message["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|p| p["type"] == "text" && words(&p["text"]))
+                    })
+            }
+            ProviderKind::Codex => match row["type"].as_str() {
+                Some("response_item") => {
+                    item["type"] == "message"
+                        && item["role"] == "assistant"
+                        && item["content"].as_array().is_some_and(|parts| {
+                            parts
+                                .iter()
+                                .any(|p| p["type"] == "output_text" && words(&p["text"]))
+                        })
+                }
+                Some("event_msg") => item["type"] == "agent_message" && words(&item["message"]),
+                _ => false,
+            },
+            ProviderKind::Antigravity => matches!(agy_handoff_step(&row), Some(AgyStep::Answer)),
+        };
+        answered.then_some(at)
+    })
+}
+
 /// What a replacement recorded after a handoff. A log header or a
 /// working indicator alone cannot establish that the request ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1332,20 +1391,13 @@ pub fn handoff_progress(
                 {
                     progress
                 }
-                Some("user") => crate::claude::extract_public_turns(line, 1)
-                    .first()
-                    .filter(|t| t.role == "user")
-                    .map_or(Unknown, |t| request(&t.text)),
-                Some("assistant")
-                    if claude_usage_limit(&row)
-                        || claude_sign_in_expired(&row)
-                        || claude_account_held(&row) =>
-                {
-                    continue;
-                }
+                Some("user" | "attachment") => crate::claude::request_text(&row)
+                    .as_deref()
+                    .map_or(Unknown, request),
+                Some("assistant") if claude_refused(&row) => continue,
                 Some("assistant") => progress,
                 Some("queue-operation") if row["operation"] == "enqueue" => continue,
-                Some("attachment" | "queue-operation") => Unknown,
+                Some("queue-operation") => Unknown,
                 _ => continue,
             },
             ProviderKind::Antigravity => match agy_handoff_step(&row) {
