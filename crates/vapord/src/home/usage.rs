@@ -578,6 +578,47 @@ mod tests {
         assert_eq!(room(&[login("soon", 200, 3_600)], &[]), free("soon"));
     }
 
+    // [missions.wait] The client has just refused a turn on this login, whatever its last
+    // reading says. The next turn goes to another one.
+    #[tokio::test]
+    async fn a_manager_leaves_the_login_that_refused_its_turn() {
+        let dir = crate::TempDir::new("vapord-manager-refused");
+        let state = start(&dir);
+        let now = DaemonState::now_secs();
+        for (id, resets_in) in [("claude:a", 90_000), ("claude:b", 400_000)] {
+            let mut row = login(id, 5_000, 0);
+            row.provider = ProviderKind::Claude;
+            let usage = row.usage.as_mut().unwrap();
+            usage.observed_at_secs = now - 60;
+            let week = usage.weekly.as_mut().unwrap();
+            week.resets_at_secs = Some(now + resets_in);
+            // Fable's own week has been full since yesterday, on both.
+            let full = QuotaWindow {
+                used: BasisPoints::FULL,
+                ..week.clone()
+            };
+            usage.groups.push(vapor_proto::QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: Some(full),
+            });
+            state.upsert_account(row).await.unwrap();
+        }
+        let room = async || manager_room(&state, &[ProviderKind::Claude], &[]).await;
+        let ManagerRoom::Free(refused) = room().await else {
+            panic!("both logins have room")
+        };
+        manager_limit(&state, &refused).await;
+        let ManagerRoom::Free(next) = room().await else {
+            panic!("the other login has room")
+        };
+        assert_ne!(
+            next, refused,
+            "the client refused a turn there a moment ago"
+        );
+    }
+
     #[test]
     fn a_manager_waits_for_the_first_reset_that_needs_no_person() {
         let empty = |until: Option<u64>| ManagerRoom::Empty { until };

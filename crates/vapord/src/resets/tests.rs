@@ -748,6 +748,69 @@ async fn a_claimed_week_that_keeps_its_end_counts() {
     }
 }
 
+/// A login whose client also shows a five-hour meter. A weekly reset leaves that one alone.
+fn with_five_hours(scene: &Scene, used: u16) {
+    let account = Arc::clone(&scene.account);
+    let resets = DaemonState::now_secs() + 3 * HOUR;
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || {
+        let mut report = reading(&lock(&account));
+        report.snapshot.five_hour = Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: 5 * HOUR,
+        });
+        (ORG.into(), report)
+    });
+}
+
+// [usage.login] Vapor presses "Weekly reset", so the week says whether that worked. The five
+// hours can be fuller than the week, and they stay as they are.
+#[tokio::test(start_paused = true)]
+async fn a_weekly_reset_is_judged_by_the_week() {
+    // Just before the limit, and at the last call for an offer that ends within the hour.
+    for (five_hours, week, last_call) in [(10_000, 9_900, false), (6_000, 4_000, true)] {
+        let scene = Scene::new(week).await;
+        if last_call {
+            let ends = (DaemonState::now_secs() + HOUR) / 60 * 60;
+            scene.change(|account| account.offers = vec![row(ends)]);
+        }
+        with_five_hours(&scene, five_hours);
+        scene.pass().await;
+        scene.rest().await;
+        assert_eq!(
+            (scene.presses(), scene.items(), scene.used().await),
+            (1, vec![], 0),
+            "five hours {five_hours}, week {week}"
+        );
+    }
+}
+
+// [usage.login] Five hours that ran out by themselves say nothing about a claim.
+#[tokio::test(start_paused = true)]
+async fn five_hours_that_ended_by_themselves_prove_no_claim() {
+    let scene = Scene::new(9_700).await;
+    let mut row = scene.state.account(&scene.id).await.unwrap();
+    row.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
+        used: BasisPoints(9_900),
+        resets_at_secs: Some(DaemonState::now_secs()),
+        window_secs: 5 * HOUR,
+    });
+    scene.state.upsert_account(row.clone()).await.unwrap();
+    let attempt = scene.attempt(&row, false).await;
+    // The press was lost. The week stays where it was, and five new hours have begun.
+    with_five_hours(&scene, 0);
+    scene.state.confirm(&row, &attempt, "").await;
+    let items = scene.items();
+    assert!(
+        items.iter().any(|(words, _)| words.contains("did nothing")),
+        "{items:?}"
+    );
+    assert_eq!(scene.used().await, 9_700);
+}
+
 /// What the daemon notes when a session of the login stops at a limit.
 fn a_session_stops(state: &DaemonState, id: &AccountId) {
     let now = DaemonState::now_secs();
