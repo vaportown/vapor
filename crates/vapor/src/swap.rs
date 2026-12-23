@@ -6516,7 +6516,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(id) = active.native_id.as_deref() {
                         self.follow(&active.account, id, u64::MAX);
                     }
-                    self.note_the_screen(&active);
+                    self.note_the_screen(active);
                     let req = AcquireLeaseRequest {
                         session_id: self.config.session_id.clone(),
                         host_id: self.config.host_id.clone(),
