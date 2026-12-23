@@ -5107,7 +5107,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         session_id: self.config.session_id.clone(),
                         account_id: active.account.id.clone(),
                         provider: active.provider,
-                        reason: reason.to_string(),
+                        reason: if active.provider == ProviderKind::Antigravity
+                            && active
+                                .screen
+                                .antigravity_limit()
+                                .is_some_and(|limit| limit.third_party_only())
+                        {
+                            "Antigravity third-party usage limit reached".into()
+                        } else {
+                            reason.to_string()
+                        },
                         resolved_by_reset: false,
                     });
                     let pool = Arc::clone(&self.transport);
