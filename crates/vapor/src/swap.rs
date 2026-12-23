@@ -4392,7 +4392,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let why = Status::needs_you(AttentionKind::Error, HOLDS_A_MESSAGE);
                 tracker.set_hold(Some(why));
             }
-            let transcript_failure = transcript_failure.filter(|_| !holds);
+            let waits =
+                now_for_limit.duration_since(active.last_change) < self.config.pace.person_left;
+            let transcript_failure = transcript_failure.filter(|_| !(holds && waits));
             let refused = |f: &TurnFailure| f.kind == FailureKind::ConversationRefused;
             let anew = transcript_failure.as_ref().is_some_and(refused) && !began_anew;
             let (transcript_limit, transcript_error) =

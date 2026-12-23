@@ -131,7 +131,7 @@ pub fn on_the_screen(files: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf
     }
     let mut open = Vec::new();
     for file in files {
-        open.push((last_asked(&file).ok()?, file));
+        open.push((last_asked(&file).unwrap_or_default(), file));
     }
     open.sort();
     let (asked, file) = open.pop()?;
@@ -162,7 +162,7 @@ fn last_row<T>(file: &Path, fits: impl Fn(&str) -> Option<T>) -> io::Result<Opti
     loop {
         let (end, whole) = read_tail_window(file, look)?;
         let found = end.lines().rev().find_map(&fits);
-        if whole || found.is_some() {
+        if whole || found.is_some() || look > 0 {
             return Ok(found);
         }
         look = look.saturating_mul(4);
@@ -349,7 +349,7 @@ fn open(file: &Path) -> io::Result<Option<File>> {
             (Ok(file), _) => return Ok(Some(file)),
             (Err(err), _) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             (Err(_), Some(wait)) => std::thread::sleep(Duration::from_millis(wait)),
-            (Err(err), None) => return Err(err),
+            (Err(_), None) => return Ok(None),
         }
     }
 }
