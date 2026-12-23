@@ -5,8 +5,9 @@
 
 use super::{No, Reply};
 use crate::state::DaemonState;
+use vapor_core::ranking::reserve_holders;
 use vapor_proto::home::{Client, LoginAct, Outlook, Usage};
-use vapor_proto::{AccountId, ProviderKind};
+use vapor_proto::{AccountId, AccountRecord};
 
 pub(crate) fn read(_state: &DaemonState) -> Usage {
     Usage {
@@ -24,28 +25,21 @@ pub(crate) async fn add(_state: &DaemonState, _client: Client) -> Reply {
     Err(No::not_built())
 }
 
-/// Where a manager's turn may run now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // The missions call this once they start managers.
-pub(crate) enum ManagerRoom {
-    /// This login has room above the reserve.
-    Free(AccountId),
-    /// Only the reserve is left, and this login has it.
-    Reserve(AccountId),
-    /// Every login is empty until this time.
-    Empty { until: Option<u64> },
+/// The logins that hold the managers' reserve on this host, or `None` while no mission is
+/// active and nothing is held back.
+pub(crate) fn reserve<'a>(
+    state: &DaemonState,
+    accounts: impl Iterator<Item = &'a AccountRecord>,
+    now: u64,
+) -> Option<Vec<AccountId>> {
+    if !mission_is_active(state) {
+        return None;
+    }
+    let here = accounts.filter(|row| crate::trail::local_enrollment(row, state.host_id()));
+    Some(reserve_holders(here, now))
 }
 
-/// Says that every login is empty, so that no manager starts before this is built.
-#[allow(dead_code)]
-pub(crate) async fn manager_room(
-    _state: &DaemonState,
-    _clients: &[ProviderKind],
-    _avoid: &[AccountId],
-) -> ManagerRoom {
-    ManagerRoom::Empty { until: None }
+// The lane that rebuilds missions answers this.
+fn mission_is_active(_state: &DaemonState) -> bool {
+    false
 }
-
-/// Keeps a login that stopped a manager's turn at its limit out of use until it resets.
-#[allow(dead_code)]
-pub(crate) async fn manager_limit(_state: &DaemonState, _login: &AccountId) {}

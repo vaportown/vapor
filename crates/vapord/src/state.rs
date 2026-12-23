@@ -116,7 +116,6 @@ fn started_after_task(age_secs: u64, task_updated_at_secs: u64, now_secs: u64) -
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
-const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long a `name_task` plugin may take. Naming never holds anything up, so this is
 /// generous enough for a plugin that asks a model. A timeout preserves an established name.
 const NAME_TASK_PLUGIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -146,7 +145,6 @@ pub struct RoutingStatus {
     pub rule_count: usize,
     pub bucket_count: usize,
     pub route_dispatch_plugin: Option<String>,
-    pub select_account_plugin: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -160,19 +158,6 @@ struct RouteDispatchPluginRequest<'a> {
     rex_sessions: &'a [RexSessionInfo],
     accounts: &'a [AccountRecord],
     default_plan: &'a RoutePlan,
-}
-
-#[derive(Serialize)]
-struct SelectAccountPluginRequest<'a> {
-    action: &'static str,
-    request: &'a AcquireLeaseRequest,
-    accounts: &'a [AccountRecord],
-}
-
-#[derive(Deserialize)]
-struct SelectAccountPluginResponse {
-    #[serde(default)]
-    account_id: Option<String>,
 }
 
 /// Loads declarative routing configuration from `<home>/.config/vapor/routing.toml`
@@ -4474,10 +4459,6 @@ impl DaemonState {
                 .inner
                 .plugins
                 .active_capability_plugin("route_dispatch"),
-            select_account_plugin: self
-                .inner
-                .plugins
-                .active_capability_plugin("select_account"),
         }
     }
 
@@ -6451,74 +6432,21 @@ impl DaemonState {
         {
             self.probe_before_cross_provider(&req).await;
         }
-        let preferred_account = if self
-            .inner
-            .plugins
-            .active_capability_plugin("select_account")
-            .is_some()
-        {
-            let accounts = self.snapshot().await.accounts;
-            let plugin_req = SelectAccountPluginRequest {
-                action: "select_account",
-                request: &req,
-                accounts: &accounts,
-            };
-            match self
-                .inner
-                .plugins
-                .invoke_json_action::<_, SelectAccountPluginResponse>(
-                    "select_account",
-                    &plugin_req,
-                    Some(SELECT_ACCOUNT_PLUGIN_TIMEOUT),
-                )
-                .await
-            {
-                Some(Ok((_, resp))) => resp
-                    .account_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(AccountId),
-                Some(Err(err)) => {
-                    eprintln!(
-                        "vapord: select_account plugin failed (failing open to default ranking): {err}"
-                    );
-                    None
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
-
         let now = Self::now_secs();
-        let horizon = self.pool_fuel_horizon(Some(req.provider)).await;
-        let strategy = self.drain_strategy();
-        let accounts_for_health: Vec<AccountRecord> = {
-            let ledger = self.inner.ledger.read().await;
-            ledger.accounts().cloned().collect()
-        };
-        let state_for_health = self.clone();
-        let health = crate::blocking::run(move || {
-            state_for_health.load_health_summaries(&accounts_for_health, now)
-        })
-        .await
-        .unwrap_or_default();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let lifted = ledger.expire_limits(now);
             let slot = vapor_providers::antigravity::slot_admission(&ledger, &req, local, || {
                 Some(self.host_id().clone())
             });
+            let reserve = crate::home::usage::reserve(self, ledger.accounts(), now);
             let acquired = ledger.acquire_with_selection(
                 &req,
                 now,
                 &self.inner.policy,
                 vapor_core::lease::LeaseSelection {
                     slot: &slot,
-                    preferred_account: preferred_account.as_ref(),
-                    health: &health,
-                    strategy,
-                    pressure: horizon.pressure,
+                    reserve: reserve.as_deref(),
                 },
             );
             if let Some(lease) = &acquired {

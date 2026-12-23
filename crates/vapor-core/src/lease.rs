@@ -11,10 +11,10 @@ use vapor_proto::{
     PoolSnapshot, UsageSnapshot,
 };
 
-use crate::contracts::RoutingPolicy;
+use crate::contracts::{Renewal, RoutingPolicy};
 use crate::ranking::{
-    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, can_use_frontier,
-    is_account_eligible, lifts_at, select_cross_provider_tier, timed_hold,
+    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, is_account_eligible,
+    leaves_reserve, lifts_at, rank_key, timed_hold,
 };
 
 const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
@@ -158,24 +158,20 @@ impl SlotAdmission {
     }
 }
 
-/// Optional inputs to the same selection passes used by the standalone pool.
+/// What the caller of a lease request knows and the ledger doesn't.
+#[derive(Clone, Copy)]
 pub struct LeaseSelection<'a> {
     pub slot: &'a SlotAdmission,
-    pub preferred_account: Option<&'a AccountId>,
-    pub health: &'a BTreeMap<AccountId, vapor_proto::HarnessHealthSummary>,
-    pub strategy: vapor_proto::DrainStrategy,
-    pub pressure: vapor_proto::FuelPressureBand,
+    /// While a mission is active, the accounts that hold its manager's reserve. `None` lets
+    /// the session use everything that is left.
+    pub reserve: Option<&'a [AccountId]>,
 }
 
 impl Default for LeaseSelection<'_> {
     fn default() -> Self {
-        static EMPTY: BTreeMap<AccountId, vapor_proto::HarnessHealthSummary> = BTreeMap::new();
         Self {
             slot: &SlotAdmission::ByPin,
-            preferred_account: None,
-            health: &EMPTY,
-            strategy: vapor_proto::DrainStrategy::Spread,
-            pressure: vapor_proto::FuelPressureBand::Abundant,
+            reserve: None,
         }
     }
 }
@@ -614,64 +610,19 @@ impl PoolLedger {
         self.leases.values()
     }
 
-    /// Acquires a lease for the best-ranked eligible account matching `req` and `policy`.
+    /// Acquires a lease for the first eligible account in pool order matching `req` and `policy`.
     pub fn acquire(
         &mut self,
         req: &AcquireLeaseRequest,
         now_secs: u64,
         policy: &RoutingPolicy,
     ) -> Option<Lease> {
-        self.acquire_with_preferred(req, now_secs, policy, None)
+        self.acquire_with_selection(req, now_secs, policy, LeaseSelection::default())
     }
 
-    /// Prioritizes a plugin suggestion within the existing provider/tier passes.
-    /// Eligibility, host pins, exclusions, image support and frontier limits still apply.
-    pub fn acquire_with_preferred(
-        &mut self,
-        req: &AcquireLeaseRequest,
-        now_secs: u64,
-        policy: &RoutingPolicy,
-        preferred_account: Option<&AccountId>,
-    ) -> Option<Lease> {
-        self.acquire_with_selection(
-            req,
-            now_secs,
-            policy,
-            LeaseSelection {
-                preferred_account,
-                ..Default::default()
-            },
-        )
-    }
-
-    /// Acquires a lease using health-aware ranking, drain strategy, and pool fuel pressure.
-    #[allow(clippy::too_many_arguments)]
-    pub fn acquire_with_governor(
-        &mut self,
-        req: &AcquireLeaseRequest,
-        now_secs: u64,
-        policy: &RoutingPolicy,
-        preferred_account: Option<&AccountId>,
-        health: &BTreeMap<AccountId, vapor_proto::HarnessHealthSummary>,
-        strategy: vapor_proto::DrainStrategy,
-        pressure: vapor_proto::FuelPressureBand,
-    ) -> Option<Lease> {
-        self.acquire_with_selection(
-            req,
-            now_secs,
-            policy,
-            LeaseSelection {
-                preferred_account,
-                health,
-                strategy,
-                pressure,
-                slot: &SlotAdmission::ByPin,
-            },
-        )
-    }
-
-    /// Apply the slot decision to each pass, including a plugin preference.
-    /// Keep the request and stored records unchanged for renewal and recovery.
+    /// Leases the account that resets soonest among those that can run the session. Another
+    /// provider's account is used only when the request allows it and this provider has none.
+    /// The lease keeps the tier that the session asked for.
     pub fn acquire_with_selection(
         &mut self,
         req: &AcquireLeaseRequest,
@@ -679,72 +630,18 @@ impl PoolLedger {
         policy: &RoutingPolicy,
         selection: LeaseSelection<'_>,
     ) -> Option<Lease> {
-        if self.accounts.is_empty() {
-            return None;
-        }
-        let LeaseSelection {
-            preferred_account,
-            health,
-            strategy,
-            pressure,
-            slot,
-        } = selection;
-        let allow_model_fallback = policy.allow_model_fallback && req.allow_model_fallback;
-        let allow_cross_provider = policy.allow_cross_provider && req.allow_cross_provider;
-
+        let other_providers = policy.allow_cross_provider && req.allow_cross_provider;
         self.expire_limits(now_secs);
-        let effective_tier = if allow_model_fallback {
-            crate::fuel_governor::modulate_model_tier(req.tier, pressure)
-        } else {
-            req.tier
-        };
-        // The first possible pass wins. A preference breaks ties within one
-        // pass. Use the same keys as the public rankers for the final tie.
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        enum Pass {
-            Requested,
-            LowerTier,
-            CrossProvider,
-        }
-        let candidates = self
+        let chosen = self
             .accounts()
-            .filter(|acc| slot.eligible(acc, req, now_secs))
-            .filter_map(|acc| {
-                let (pass, tier) = if acc.provider == req.provider {
-                    if effective_tier != ModelTier::Frontier || can_use_frontier(acc, policy) {
-                        (Pass::Requested, effective_tier)
-                    } else if allow_model_fallback {
-                        (Pass::LowerTier, ModelTier::Standard)
-                    } else {
-                        return None;
-                    }
-                } else if allow_cross_provider {
-                    let tier = select_cross_provider_tier(acc, effective_tier, policy);
-                    let tier = if allow_model_fallback {
-                        crate::fuel_governor::modulate_model_tier(tier, pressure)
-                    } else {
-                        tier
-                    };
-                    (Pass::CrossProvider, tier)
-                } else {
-                    return None;
-                };
-                Some(((pass, preferred_account != Some(&acc.id)), acc, tier))
-            });
-        let (_, chosen, tier) = if health.is_empty()
-            && strategy == vapor_proto::DrainStrategy::Spread
-        {
-            candidates.min_by_key(|(priority, acc, _)| {
-                (*priority, crate::ranking::rank_key(acc, now_secs))
+            .filter(|acc| acc.provider == req.provider || other_providers)
+            .filter(|acc| selection.slot.eligible(acc, req, now_secs))
+            .filter(|acc| {
+                selection
+                    .reserve
+                    .is_none_or(|holders| leaves_reserve(acc, holders, now_secs))
             })
-        } else {
-            candidates.min_by_key(|(priority, acc, _)| {
-                (
-                    *priority,
-                    crate::health::health_rank_key(acc, health.get(&acc.id), strategy, now_secs),
-                )
-            })
-        }?;
+            .min_by_key(|acc| (acc.provider != req.provider, rank_key(acc, now_secs)))?;
         let (account_id, provider) = (chosen.id.clone(), chosen.provider);
 
         let token = LeaseToken(self.next_token);
@@ -756,14 +653,14 @@ impl PoolLedger {
             host_id: req.host_id.clone(),
             account_id: account_id.clone(),
             provider,
-            tier,
+            tier: req.tier,
             acquired_at_secs: now_secs,
             expires_at_secs: now_secs.saturating_add(req.ttl_secs),
         };
 
         self.leases.insert(token, lease.clone());
         if let Some((_, acc)) = self.accounts.get_mut(&account_id) {
-            count_session(acc, tier);
+            count_session(acc, req.tier);
         }
 
         Some(lease)
@@ -781,6 +678,29 @@ impl PoolLedger {
         }
         lease.expires_at_secs = now_secs.saturating_add(ttl_secs);
         true
+    }
+
+    /// Renews a lease, and says when the session should finish its turn and leave the rest of
+    /// the account to a mission manager. `reserve` is the one in [`LeaseSelection`].
+    pub fn renew_or_leave(
+        &mut self,
+        token: LeaseToken,
+        now_secs: u64,
+        ttl_secs: u64,
+        reserve: Option<&[AccountId]>,
+    ) -> Renewal {
+        if !self.renew(token, now_secs, ttl_secs) {
+            return Renewal::Lost;
+        }
+        let account = self
+            .get_lease(token)
+            .and_then(|lease| self.get_account(&lease.account_id));
+        match (reserve, account) {
+            (Some(holders), Some(account)) if !leaves_reserve(account, holders, now_secs) => {
+                Renewal::Leave
+            }
+            _ => Renewal::Kept,
+        }
     }
 
     /// Releases a live lease by fencing token, decrementing the account's active counts.
@@ -1251,60 +1171,28 @@ mod tests {
     }
 
     #[test]
-    fn governor_keeps_exact_host_pins_when_reducing_the_tier() {
-        let mut ledger = PoolLedger::new();
-        let mut other = make_account("a", ProviderKind::Claude);
-        other.pinned_host = Some(HostId("elsewhere".into()));
-        ledger.upsert_account(other.clone());
-        ledger.upsert_account(make_account("b", ProviderKind::Claude));
-        let lease = ledger
-            .acquire_with_governor(
-                &make_req("s", ProviderKind::Claude, ModelTier::Frontier),
-                100,
-                &RoutingPolicy::default(),
-                Some(&other.id),
-                &BTreeMap::new(),
-                vapor_proto::DrainStrategy::SequentialDrain,
-                vapor_proto::FuelPressureBand::Conserving,
-            )
-            .unwrap();
-        assert_eq!(lease.tier, ModelTier::Standard);
-        assert_eq!(lease.account_id.0, "b");
-    }
-
-    #[test]
-    fn a_preference_and_a_tier_fallback_cannot_change_the_host_login() {
+    fn only_the_login_that_owns_the_slot_can_take_a_session() {
         use ProviderKind::Antigravity;
         let mut ledger = PoolLedger::new();
         let legacy = make_account("a", Antigravity);
         let mut owner = make_account("b", Antigravity);
         owner.pinned_host = Some(HostId("installation".into()));
-        ledger.upsert_account(legacy.clone());
+        ledger.upsert_account(legacy);
         ledger.upsert_account(owner.clone());
 
         let mut req = make_req("s", Antigravity, ModelTier::Frontier);
-        let policy = RoutingPolicy {
-            frontier_sessions_per_account: 0,
-            ..Default::default()
-        };
         let acquire = |ledger: &mut PoolLedger, req: &AcquireLeaseRequest, slot: &SlotAdmission| {
-            ledger.acquire_with_selection(
-                req,
-                100,
-                &policy,
-                LeaseSelection {
-                    slot,
-                    preferred_account: Some(&legacy.id),
-                    ..Default::default()
-                },
-            )
+            let selection = LeaseSelection {
+                slot,
+                ..Default::default()
+            };
+            ledger.acquire_with_selection(req, 100, &RoutingPolicy::default(), selection)
         };
         assert!(acquire(&mut ledger, &req, &SlotAdmission::Unavailable).is_none());
         let local = SlotAdmission::Owner(owner.id.clone());
         let lease = acquire(&mut ledger, &req, &local).unwrap();
         assert_eq!(lease.account_id, owner.id);
         assert_eq!(lease.host_id, req.host_id);
-        assert_eq!(lease.tier, ModelTier::Standard);
         req.exclude_accounts.push(owner.id);
         assert!(acquire(&mut ledger, &req, &local).is_none());
         assert!(ledger.verify_invariants().is_ok());
@@ -1410,59 +1298,146 @@ mod tests {
     }
 
     #[test]
-    fn acquire_enforces_frontier_cap_and_falls_back_to_standard_and_cross_provider() {
-        let mut ledger = PoolLedger::new();
-        ledger.upsert_account(make_account("c1", ProviderKind::Claude));
-        ledger.upsert_account(make_account("agy1", ProviderKind::Antigravity));
+    fn a_session_keeps_the_tier_it_asked_for_on_every_login() {
+        // A lease once went from Frontier to a lower tier at 80% of a week, at the third
+        // session of a login, and when little was left in all.
+        let tight = |id: &str, provider| {
+            let mut account = make_account(id, provider);
+            account.usage = Some(UsageSnapshot {
+                observed_at_secs: 100,
+                weekly: Some(weekly(9_700, Some(604_900))),
+                ..Default::default()
+            });
+            account
+        };
+        for provider in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            let mut ledger = PoolLedger::new();
+            ledger.upsert_account(tight("only", provider));
+            for tier in [
+                ModelTier::Frontier,
+                ModelTier::Standard,
+                ModelTier::Hydrogen,
+            ] {
+                for asked in [ProviderKind::Claude, provider] {
+                    for _ in 0..4 {
+                        let req = make_req("s", asked, tier);
+                        let lease = ledger
+                            .acquire(&req, 100, &RoutingPolicy::default())
+                            .unwrap();
+                        assert_eq!((lease.provider, lease.tier), (provider, tier));
+                    }
+                }
+            }
+            ledger.verify_invariants().unwrap();
+        }
+    }
 
-        let policy = RoutingPolicy {
-            allow_model_fallback: true,
-            allow_cross_provider: true,
-            frontier_sessions_per_account: 1,
-            preferred_host: None,
+    #[test]
+    fn another_provider_takes_a_session_only_when_allowed_and_when_its_own_has_no_room() {
+        let mut ledger = PoolLedger::new();
+        let mut own = make_account("z-own", ProviderKind::Claude);
+        own.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(5_000, Some(604_900))),
+            ..Default::default()
+        });
+        let mut other = make_account("a-other", ProviderKind::Codex);
+        other.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(5_000, Some(200))),
+            ..Default::default()
+        });
+        ledger.upsert_account(own);
+        ledger.upsert_account(other);
+        let policy = RoutingPolicy::default();
+        let mut req = make_req("s", ProviderKind::Claude, ModelTier::Frontier);
+        // The other login resets sooner, and still waits behind the session's own provider.
+        let first = ledger.acquire(&req, 100, &policy).unwrap();
+        assert_eq!(first.account_id.0, "z-own");
+        req.exclude_accounts.push(first.account_id);
+        let second = ledger.acquire(&req, 100, &policy).unwrap();
+        assert_eq!(second.account_id.0, "a-other");
+        assert_eq!(second.tier, ModelTier::Frontier);
+        // Without permission the session waits. It never gets another client silently.
+        req.allow_cross_provider = false;
+        assert!(ledger.acquire(&req, 100, &policy).is_none());
+        req.allow_cross_provider = true;
+        let stay = RoutingPolicy {
+            allow_cross_provider: false,
+            ..policy
+        };
+        assert!(ledger.acquire(&req, 100, &stay).is_none());
+    }
+
+    #[test]
+    fn work_leaves_the_reserve_at_the_start_and_at_a_renewal() {
+        let week = |id: &str, used, resets_at_secs| {
+            let mut account = make_account(id, ProviderKind::Claude);
+            account.usage = Some(UsageSnapshot {
+                observed_at_secs: 100,
+                weekly: Some(weekly(used, Some(resets_at_secs))),
+                ..Default::default()
+            });
+            account
+        };
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(week("a", 9_000, 300_000));
+        ledger.upsert_account(week("b", 9_000, 400_000));
+        let policy = RoutingPolicy::default();
+        let req = make_req("s", ProviderKind::Claude, ModelTier::Frontier);
+        let acquire = |ledger: &mut PoolLedger, now, work: bool| {
+            let holders = crate::ranking::reserve_holders(ledger.accounts(), now);
+            let selection = LeaseSelection {
+                reserve: work.then_some(&holders),
+                ..Default::default()
+            };
+            ledger.acquire_with_selection(&req, now, &policy, selection)
+        };
+        let renew = |ledger: &mut PoolLedger, token, now, work: bool| {
+            let holders = crate::ranking::reserve_holders(ledger.accounts(), now);
+            ledger.renew_or_leave(token, now, 600_000, work.then_some(&holders))
         };
 
-        // First frontier lease takes c1 at Frontier.
-        let l1 = ledger
-            .acquire(
-                &make_req("s1", ProviderKind::Claude, ModelTier::Frontier),
-                100,
-                &policy,
-            )
-            .unwrap();
-        assert_eq!(l1.account_id, AccountId("c1".into()));
-        assert_eq!(l1.tier, ModelTier::Frontier);
-
-        // Second frontier lease hits cap=1 on c1, falls back to Standard on c1.
-        let l2 = ledger
-            .acquire(
-                &make_req("s2", ProviderKind::Claude, ModelTier::Frontier),
-                100,
-                &policy,
-            )
-            .unwrap();
-        assert_eq!(l2.account_id, AccountId("c1".into()));
-        assert_eq!(l2.tier, ModelTier::Standard);
-
-        // Excluding c1 falls back cross-provider to agy1 at Frontier.
-        let mut req3 = make_req("s3", ProviderKind::Claude, ModelTier::Frontier);
-        req3.exclude_accounts = vec![AccountId("c1".into())];
-        let l3 = ledger.acquire(&req3, 100, &policy).unwrap();
-        assert_eq!(l3.account_id, AccountId("agy1".into()));
-        assert_eq!(l3.provider, ProviderKind::Antigravity);
-        assert_eq!(l3.tier, ModelTier::Frontier);
-
-        // Another cross-provider request when agy1 is at frontier cap falls back to Hydrogen.
-        let l4 = ledger.acquire(&req3, 100, &policy).unwrap();
-        assert_eq!(l4.account_id, AccountId("agy1".into()));
-        assert_eq!(l4.tier, ModelTier::Hydrogen);
-
+        // Both have a tenth left, so either one can hold the reserve for the other.
+        let lease = acquire(&mut ledger, 100, true).unwrap();
+        assert_eq!(lease.account_id.0, "a");
+        assert_eq!(renew(&mut ledger, lease.token, 110, true), Renewal::Kept);
+        // Each falls below a tenth. Work stops, and a person or a manager may go on.
+        ledger.upsert_account(week("a", 9_100, 300_000));
+        ledger.upsert_account(week("b", 9_100, 400_000));
+        assert_eq!(renew(&mut ledger, lease.token, 120, true), Renewal::Leave);
+        assert!(ledger.get_lease(lease.token).unwrap().expires_at_secs > 600_000);
+        assert_eq!(renew(&mut ledger, lease.token, 120, false), Renewal::Kept);
+        assert!(acquire(&mut ledger, 120, true).is_none());
+        assert_eq!(acquire(&mut ledger, 120, false).unwrap().account_id.0, "a");
+        // In its last hour the login gives up the reserve. The other one keeps its own.
+        assert_eq!(
+            renew(&mut ledger, lease.token, 296_399, true),
+            Renewal::Leave
+        );
+        assert_eq!(
+            renew(&mut ledger, lease.token, 296_400, true),
+            Renewal::Kept
+        );
+        assert_eq!(
+            acquire(&mut ledger, 296_400, true).unwrap().account_id.0,
+            "a"
+        );
+        ledger.release(lease.token);
+        assert_eq!(
+            renew(&mut ledger, lease.token, 296_400, true),
+            Renewal::Lost
+        );
         ledger.verify_invariants().unwrap();
     }
 
     #[test]
-    fn a_preference_cannot_activate_a_parked_or_switching_slot() {
-        use vapor_proto::{DrainStrategy, ExclusiveSlotMeta, ExclusiveSlotState, FuelPressureBand};
+    fn a_parked_or_switching_login_takes_no_session() {
+        use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
         for state in [
             ExclusiveSlotState::Active,
             ExclusiveSlotState::Parked,
@@ -1470,7 +1445,7 @@ mod tests {
         ] {
             let mut ledger = PoolLedger::new();
             let mut local = make_account("local", ProviderKind::Claude);
-            let preferred = local.id.clone();
+            let id = local.id.clone();
             ExclusiveSlotMeta {
                 state,
                 email: None,
@@ -1480,35 +1455,11 @@ mod tests {
             }
             .apply_to_record(&mut local);
             ledger.upsert_account(local);
-            ledger.upsert_account(make_account("other", ProviderKind::Codex));
             let mut req = make_req("s", ProviderKind::Claude, ModelTier::Frontier);
-            req.allow_model_fallback = false;
-            let mut acquire = |req: &AcquireLeaseRequest| {
-                ledger.acquire_with_governor(
-                    req,
-                    100,
-                    &RoutingPolicy::default(),
-                    Some(&preferred),
-                    &BTreeMap::new(),
-                    DrainStrategy::SequentialDrain,
-                    FuelPressureBand::ProtectedReserve,
-                )
-            };
-            if state != ExclusiveSlotState::Active {
-                req.allow_cross_provider = false;
-                assert!(acquire(&req).is_none());
-                req.allow_cross_provider = true;
-            }
-            let lease = acquire(&req).unwrap();
-            assert_eq!(
-                lease.account_id,
-                if state == ExclusiveSlotState::Active {
-                    preferred
-                } else {
-                    AccountId("other".into())
-                }
-            );
-            assert_eq!(lease.tier, ModelTier::Frontier);
+            req.allow_cross_provider = false;
+            let lease = ledger.acquire(&req, 100, &RoutingPolicy::default());
+            let expected = (state == ExclusiveSlotState::Active).then_some(id);
+            assert_eq!(lease.map(|l| l.account_id), expected);
             ledger.verify_invariants().unwrap();
         }
     }
@@ -1702,69 +1653,6 @@ mod tests {
     }
 
     #[test]
-    fn preferred_account_does_not_override_provider_tier_or_frontier_capacity() {
-        let mut ledger = PoolLedger::new();
-        ledger.upsert_account(make_account("a", ProviderKind::Claude));
-        ledger.upsert_account(make_account("b", ProviderKind::Claude));
-        ledger.upsert_account(make_account("other", ProviderKind::Codex));
-        let policy = RoutingPolicy {
-            frontier_sessions_per_account: 1,
-            ..RoutingPolicy::default()
-        };
-        let first = ledger
-            .acquire_with_preferred(
-                &make_req("one", ProviderKind::Claude, ModelTier::Frontier),
-                100,
-                &policy,
-                Some(&AccountId("b".into())),
-            )
-            .unwrap();
-        assert_eq!(first.account_id.0, "b");
-        let second = ledger
-            .acquire_with_preferred(
-                &make_req("two", ProviderKind::Claude, ModelTier::Frontier),
-                100,
-                &policy,
-                Some(&AccountId("b".into())),
-            )
-            .unwrap();
-        assert_eq!(second.account_id.0, "a");
-        assert_eq!(second.tier, ModelTier::Frontier);
-        let third = ledger
-            .acquire_with_preferred(
-                &make_req("three", ProviderKind::Claude, ModelTier::Standard),
-                100,
-                &policy,
-                Some(&AccountId("other".into())),
-            )
-            .unwrap();
-        assert_eq!(third.provider, ProviderKind::Claude);
-
-        // Both Claude logins are at the Frontier cap. A lower tier on Claude
-        // takes priority over the preferred login on another provider.
-        let other = AccountId("other".into());
-        let fourth = ledger
-            .acquire_with_preferred(
-                &make_req("four", ProviderKind::Claude, ModelTier::Frontier),
-                100,
-                &policy,
-                Some(&other),
-            )
-            .unwrap();
-        assert_eq!(fourth.provider, ProviderKind::Claude);
-        assert_eq!(fourth.tier, ModelTier::Standard);
-
-        let mut request = make_req("five", ProviderKind::Claude, ModelTier::Frontier);
-        request.allow_model_fallback = false;
-        let fifth = ledger
-            .acquire_with_preferred(&request, 100, &policy, Some(&other))
-            .unwrap();
-        assert_eq!(fifth.account_id, other);
-        assert_eq!(fifth.tier, ModelTier::Frontier);
-        ledger.verify_invariants().unwrap();
-    }
-
-    #[test]
     fn empty_pool_refuses_a_lease_without_consuming_a_token() {
         let mut ledger = PoolLedger::new();
         let request = make_req("one", ProviderKind::Claude, ModelTier::Standard);
@@ -1785,62 +1673,40 @@ mod tests {
     }
 
     #[test]
-    fn eligible_leases_follow_the_pool_order_with_and_without_health() {
-        use crate::health::{rank_accounts_with_health, summarize_harness_health};
-        use vapor_proto::DrainStrategy::{SequentialDrain, Spread};
-
-        let mut paused = make_account("paused", ProviderKind::Claude);
+    fn eligible_leases_follow_the_pool_order() {
+        let mut paused = make_account("a-paused", ProviderKind::Claude);
         paused.readiness = crate::ranking::hold_readiness("pause".into(), None);
-        let reserve = make_account("reserve", ProviderKind::Claude);
-        let mut used = make_account("used", ProviderKind::Claude);
-        used.usage = Some(UsageSnapshot {
-            observed_at_secs: 100,
-            weekly: Some(weekly(3_500, Some(604_900))),
-            ..Default::default()
-        });
-        let mut degraded = summarize_harness_health(&reserve, &[], 100);
-        degraded.degraded = true;
-        let health = BTreeMap::from([(reserve.id.clone(), degraded)]);
-        let empty = BTreeMap::new();
-        let accounts = [used, reserve];
-        for (strategy, scores, first) in [
-            (Spread, &empty, "reserve"),
-            (Spread, &health, "used"),
-            (SequentialDrain, &empty, "used"),
-        ] {
-            let mut ledger = PoolLedger::new();
-            ledger.upsert_account(paused.clone());
-            for row in &accounts {
-                ledger.upsert_account(row.clone());
-            }
-            let order = if strategy == Spread && scores.is_empty() {
-                crate::ranking::rank_accounts(&accounts, 100)
-            } else {
-                rank_accounts_with_health(&accounts, scores, strategy, 100)
-            };
-            assert_eq!(order[0].id.0, first);
-            let mut req = make_req("s", ProviderKind::Claude, ModelTier::Standard);
-            let mut acquire = |req: &AcquireLeaseRequest| {
-                ledger.acquire_with_selection(
-                    req,
-                    100,
-                    &RoutingPolicy::default(),
-                    LeaseSelection {
-                        preferred_account: Some(&paused.id),
-                        health: scores,
-                        strategy,
-                        ..Default::default()
-                    },
-                )
-            };
-            for expected in order {
-                let lease = acquire(&req).unwrap();
-                assert_eq!(lease.account_id, expected.id);
-                req.exclude_accounts.push(lease.account_id);
-            }
-            assert!(acquire(&req).is_none());
-            ledger.verify_invariants().unwrap();
+        let login = |id: &str, used, resets_at_secs| {
+            let mut account = make_account(id, ProviderKind::Claude);
+            account.usage = Some(UsageSnapshot {
+                observed_at_secs: 100,
+                weekly: Some(weekly(used, Some(resets_at_secs))),
+                ..Default::default()
+            });
+            account
+        };
+        let accounts = [
+            login("b", 0, 604_900),
+            make_account("c-unread", ProviderKind::Claude),
+            login("d", 9_900, 300_000),
+            login("e", 3_500, 400_000),
+        ];
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(paused);
+        for row in &accounts {
+            ledger.upsert_account(row.clone());
         }
+        let mut req = make_req("s", ProviderKind::Claude, ModelTier::Standard);
+        let mut taken = Vec::new();
+        while let Some(lease) = ledger.acquire(&req, 100, &RoutingPolicy::default()) {
+            taken.push(lease.account_id.0.clone());
+            req.exclude_accounts.push(lease.account_id);
+        }
+        let order = crate::ranking::rank_accounts(&accounts, 100);
+        let order: Vec<&str> = order.iter().map(|a| a.id.0.as_str()).collect();
+        assert_eq!(taken, order);
+        assert_eq!(taken, ["d", "e", "b", "c-unread"]);
+        ledger.verify_invariants().unwrap();
     }
 
     #[test]
@@ -2094,24 +1960,22 @@ mod tests {
         }
 
         #[test]
-        fn preferred_account_cannot_bypass_eligibility(
+        fn an_ineligible_login_never_takes_a_session(
             held in any::<bool>(), pinned_elsewhere in any::<bool>(),
             excluded in any::<bool>(), lacks_images in any::<bool>(),
         ) {
             let mut ledger = PoolLedger::new();
             ledger.upsert_account(make_account("fallback", ProviderKind::Claude));
-            let mut preferred = make_account("preferred", ProviderKind::Claude);
-            if held { preferred.readiness = AccountReadiness::Held { reason: "test".into() }; }
-            if pinned_elsewhere { preferred.pinned_host = Some(HostId("another-host".into())); }
-            preferred.supports_images = !lacks_images;
-            ledger.upsert_account(preferred);
+            let mut first = make_account("a-first", ProviderKind::Claude);
+            if held { first.readiness = AccountReadiness::Held { reason: "test".into() }; }
+            if pinned_elsewhere { first.pinned_host = Some(HostId("another-host".into())); }
+            first.supports_images = !lacks_images;
+            ledger.upsert_account(first);
             let mut req = make_req("session", ProviderKind::Claude, ModelTier::Standard);
             req.has_queued_images = true;
-            if excluded { req.exclude_accounts.push(AccountId("preferred".into())); }
-            let lease = ledger.acquire_with_preferred(
-                &req, 100, &RoutingPolicy::default(), Some(&AccountId("preferred".into())),
-            ).unwrap();
-            let expected = if held || pinned_elsewhere || excluded || lacks_images { "fallback" } else { "preferred" };
+            if excluded { req.exclude_accounts.push(AccountId("a-first".into())); }
+            let lease = ledger.acquire(&req, 100, &RoutingPolicy::default()).unwrap();
+            let expected = if held || pinned_elsewhere || excluded || lacks_images { "fallback" } else { "a-first" };
             prop_assert_eq!(lease.account_id.0, expected);
             prop_assert!(ledger.verify_invariants().is_ok());
         }

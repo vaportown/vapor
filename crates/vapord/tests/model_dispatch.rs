@@ -94,8 +94,10 @@ fi
 case "$1 $2" in
     "session ls") echo '[]' ;;
     "session new")
+        block=rex-b
+        [ -f "$HOME/pane-argv" ] || block=rex-a
         printf '%s\n' "$@" > "$HOME/pane-argv"
-        echo "{\"session_id\":\"rex-s\",\"initial_windows\":[{\"window_id\":\"rex-w\",\"block_ids\":[\"rex-b\"]}]}"
+        echo "{\"session_id\":\"rex-s\",\"initial_windows\":[{\"window_id\":\"rex-w\",\"block_ids\":[\"$block\"]}]}"
         ;;
 esac
 "#,
@@ -107,11 +109,7 @@ esac
     let profile = home.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&profile).unwrap();
     let host = vapor_proto::HostId("studio".into());
-    let policy = vapor_core::RoutingPolicy {
-        frontier_sessions_per_account: 0,
-        ..Default::default()
-    };
-    let state = DaemonState::new(policy, Some(home.join("state.json")), None)
+    let state = DaemonState::new(Default::default(), Some(home.join("state.json")), None)
         .with_home_dir(home.clone())
         .with_host_id(host.clone())
         .with_rex_client(Arc::new(vapord::rex_client::CliRexClient::with_binary(rex)));
@@ -175,12 +173,10 @@ esac
     );
     // A release can disappear and return without a CLI update.
     std::fs::write(home.join("withdrawn"), "").unwrap();
-    // A missing family, a confirmed offer at its limit, and a failed probe
-    // each need different advice. None may open a pane or switch providers.
+    // A missing family and a failed probe each need different advice.
+    // Neither may open a pane or switch providers.
     for (choice, unreadable, detail, action) in [
         ("hydrogen", false, "no matching model", "Choose"),
-        ("carbon", false, "Frontier", "Standard"),
-        ("frontier", false, "Frontier", "Standard"),
         ("carbon", true, "verify", "Harnesses"),
     ] {
         if unreadable {
@@ -199,6 +195,25 @@ esac
     assert!(!home.join("pane-argv").exists());
     assert!(state.list_tasks().is_empty());
     std::fs::remove_file(home.join("unreadable")).unwrap();
+    // However many sessions already use the best models of a login, the person's choice starts.
+    for i in 0..3 {
+        let held = vapor_proto::AcquireLeaseRequest {
+            session_id: vapor_proto::SessionId(format!("busy-{i}")),
+            host_id: host.clone(),
+            provider: ProviderKind::Antigravity,
+            tier: vapor_proto::ModelTier::Frontier,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 600,
+        };
+        assert!(state.acquire_lease(held).await.unwrap().is_some());
+    }
+    let (status, receipt) = start(&app, &host.0, "carbon", prompt).await;
+    assert_eq!(status, 200, "{receipt}");
+    let routing = &receipt["task"]["facets"]["vapor.routing"];
+    assert_eq!(routing["family_order"], json!(["carbon"]));
     std::fs::remove_file(home.join("withdrawn")).unwrap();
     // Vapor stores no files, so a start that names one opens without it.
     let mut attached = body(&host.0, "hydrogen", prompt);
@@ -220,5 +235,5 @@ esac
     assert_eq!(routing["choice"], "hydrogen");
     assert_eq!(routing["family_order"], json!(["hydrogen"]));
     assert!(task["facets"].get("vapor.initial_provider").is_none());
-    assert_eq!(state.list_tasks().len(), 1);
+    assert_eq!(state.list_tasks().len(), 2);
 }
