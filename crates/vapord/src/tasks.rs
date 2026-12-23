@@ -26,6 +26,33 @@ pub struct TaskStore {
     pub(crate) archiving_sessions: BTreeSet<String>,
 }
 
+/// Opening the pane again does not mean that the person has seen it.
+const CUT_OFF: &str = "vapor.cut_off";
+
+pub(crate) fn cut_off(task: &TaskRecord) -> bool {
+    task.facets.contains_key(CUT_OFF)
+        || task.rex_block.is_some()
+            && task
+                .facets
+                .get(LOST_FACET)
+                .is_some_and(|lost| lost["working"] == true || lost["waiting"] == true)
+}
+
+/// Keep this separate from the loss record. Recovery can act on "working", but
+/// neither an open request nor a mark on the list authorizes another turn.
+pub(crate) fn back_in_rex(task: &mut TaskRecord) {
+    if task.facets.contains_key(LOST_FACET) && cut_off(task) {
+        task.facets.insert(CUT_OFF.into(), true.into());
+    }
+    task.facets.remove(LOST_FACET);
+}
+
+pub(crate) fn seen(task: &mut TaskRecord, block: &str) {
+    if task.rex_block.as_deref() == Some(block) && !task.facets.contains_key(LOST_FACET) {
+        task.facets.remove(CUT_OFF);
+    }
+}
+
 /// Records which native conversation `task` runs now, or forgets it when the wrapper
 /// reported none (an account switch to another client, an older wrapper).
 pub(crate) fn note_conversation(
@@ -34,8 +61,7 @@ pub(crate) fn note_conversation(
     account: &AccountId,
     id: Option<&str>,
 ) {
-    // A wrapper that registers is running: whatever was lost has come back.
-    task.facets.remove(LOST_FACET);
+    back_in_rex(task);
     match id {
         Some(id) => {
             task.facets.insert(
@@ -473,6 +499,7 @@ impl TaskStore {
             .map(|t| t.id.clone())?;
         let task = self.tasks.get_mut(&id)?;
         let working = task.state == TaskState::Working && task.attention.is_none();
+        let waiting = task.state == TaskState::Waiting || task.attention.is_some();
         if let (Some(id), Some(account)) = (saved, task.account_id.clone()) {
             note_conversation(task, task.provider, &account, Some(id));
             // Its pane went away because its program had ended. The person closed nothing.
@@ -483,6 +510,9 @@ impl TaskStore {
         let mut lost = serde_json::json!({
             "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
         });
+        if waiting {
+            lost["waiting"] = true.into();
+        }
         // The recovery decides about the others, and compares their whole record.
         if saved.is_none() {
             lost[BEGAN] = session_id.began().into();
@@ -623,7 +653,16 @@ impl TaskStore {
                         _ => task.headline.clone(),
                     },
                 };
-                if task.state == state && task.attention == attention && task.headline == headline {
+                // Registration and SessionStarted also set Working. Only a report
+                // from the client means the session has actually worked again.
+                let resumed = state == TaskState::Working
+                    && detail.as_deref() != Some(vapor_proto::AWAITING_CLIENT)
+                    && task.facets.remove(CUT_OFF).is_some();
+                if !resumed
+                    && task.state == state
+                    && task.attention == attention
+                    && task.headline == headline
+                {
                     return None;
                 }
                 task.state = state;
