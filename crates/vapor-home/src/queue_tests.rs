@@ -175,9 +175,7 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
  Run ./scripts/rotate-keys.sh --env
      staging --dry-run
 
- [Allow once]       Reject
-
-  Later  | Open
+ [Allow once]   Reject    Later  | Open
 
  3 more need you";
     assert_eq!(draw(&queue, &home, PHONE), phone);
@@ -204,6 +202,28 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
     assert_eq!(press(&mut queue, &home, &[Code::Esc]), Did::Done);
     assert!(!queue.open());
     assert_eq!(draw(&Queue::default(), &Home::empty(), WIDE), "");
+}
+
+#[test]
+fn a_long_answer_has_rows_of_its_own_and_is_not_cut() {
+    let long = "Use the new parser, and delete the old one with its tests";
+    let reply = Reply::One {
+        answers: answers(&[("0", "Keep both"), ("1", long), ("2", "Neither")]),
+    };
+    let home = home([need("parser", "Move the parser", "Which one stays?", reply)]);
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Right]);
+    let phone = "\
+>Move the parser |4m
+ Which one stays?
+
+  Keep both
+
+ [Use the new parser, and delete the]
+ [old one with its tests]
+
+  Neither    Later  | Open";
+    assert_eq!(draw(&queue, &home, PHONE), phone);
 }
 
 #[test]
