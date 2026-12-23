@@ -819,7 +819,7 @@ fn end_if_person_changed(
     answerer: &mut FolderAnswerer,
     copier: &mut AccountCopier,
 ) {
-    if policy.changed_by_person(earlier) {
+    if earlier.enabled || policy.revision > earlier.revision.saturating_add(1) {
         continuation.client_replaced(now_ms);
         answerer.yield_current();
         copier.yield_current();
