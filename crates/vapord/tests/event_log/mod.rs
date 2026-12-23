@@ -140,10 +140,11 @@ async fn emit_v1(addr: SocketAddr, event: &PoolEvent) {
     assert_eq!(status, 204, "{reply}");
 }
 
-async fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
+async fn ws_connect(addr: SocketAddr, path: &str, token: &str) -> TcpStream {
     let mut ws = TcpStream::connect(addr).await.unwrap();
     let upgrade = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Authorization: Bearer {token}\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     ws.write_all(upgrade.as_bytes()).await.unwrap();
@@ -193,8 +194,10 @@ async fn ws_text(stream: &mut TcpStream) -> String {
 #[tokio::test]
 async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events() {
     let state = crate::refusing_state();
+    state.set_local_token("person".into());
     let (addr, server) = serve(state.clone()).await;
-    let mut v1 = ws_connect(addr, "/v1/events").await;
+    let mut v1 = ws_connect(addr, "/v1/events", "person").await;
+    let mut other = ws_connect(addr, "/v1/events", "").await;
     let first: PoolEvent = serde_json::from_str(&ws_text(&mut v1).await).unwrap();
     assert!(matches!(first, PoolEvent::Snapshot(_)));
 
@@ -227,6 +230,17 @@ async fn every_broadcast_is_recorded_and_v1_readers_receive_the_fixture_events()
                 assert_eq!(frame, fixtures["pool_events"][name], "v1 event {name}");
                 break;
             }
+        }
+    }
+
+    // A program without a token learns that a session changed, and not what the person asked for.
+    let mut fewer = fixtures["pool_events"]["task_updated"].clone();
+    fewer["prompt"] = "".into();
+    loop {
+        let frame: serde_json::Value = serde_json::from_str(&ws_text(&mut other).await).unwrap();
+        if frame["type"] == "task_updated" {
+            assert_eq!(frame, fewer);
+            break;
         }
     }
 
@@ -524,7 +538,7 @@ async fn the_stream_replays_then_follows_and_page_reads_can_wait() {
         .await
         .unwrap();
     let (addr, server) = serve(state.clone()).await;
-    let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
+    let mut ws = ws_connect(addr, "/v2/events/stream?after=0", "").await;
     let frame: StreamFrame = serde_json::from_str(&ws_text(&mut ws).await).unwrap();
     let StreamFrame::Hello { head, .. } = frame else {
         panic!("expected the hello frame first");
@@ -735,7 +749,7 @@ async fn shutdown_does_not_wait_on_an_open_page_wait_or_stream() {
         )
         .await
         .unwrap();
-    let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
+    let mut ws = ws_connect(addr, "/v2/events/stream?after=0", "").await;
     let hello: StreamFrame = serde_json::from_str(&ws_text(&mut ws).await).unwrap();
     assert!(matches!(hello, StreamFrame::Hello { .. }));
     // Both readers are following the log before the stop.
@@ -802,7 +816,7 @@ async fn a_reader_behind_retention_gets_a_gap_on_pages_and_the_stream() {
     );
     behind.check(1, 100).unwrap();
 
-    let mut ws = ws_connect(addr, "/v2/events/stream?after=0").await;
+    let mut ws = ws_connect(addr, "/v2/events/stream?after=0", "").await;
     let mut got = Vec::new();
     for _ in 0..4 {
         got.push(serde_json::from_str::<StreamFrame>(&ws_text(&mut ws).await).unwrap());
