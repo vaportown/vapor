@@ -129,7 +129,7 @@ impl Session {
             view = ScreenView::read(&self.pty);
         }
         let frame = self.pty.approval_frame(&view, at);
-        let step = self.approver.observe_before_input(
+        let mut step = self.approver.observe_before_input(
             at,
             1_000,
             frame,
@@ -140,6 +140,17 @@ impl Session {
             || self.pty.screen.tail_text(40),
             &self.pty.modes,
         );
+        if matches!(frame, ApprovalFrame::Visible(..)) {
+            self.approver.advance_checks(
+                at,
+                1_000,
+                &SessionFacts::default(),
+                || self.pty.screen.tail_text(40),
+                || {},
+                &mut step,
+            );
+            self.approver.finish_checks();
+        }
         let ready = self.approver.menu_takes_keys(at) && !view.remembered;
         if let Some(key) = step.keys {
             if ready {
@@ -271,7 +282,7 @@ fn a_request_that_is_longer_than_any_screen_stays_with_the_person() {
         let mut session = Session::new(recorded, ApprovalMode::Auto);
         session.waits(20);
         // The larger terminal shows no more of it.
-        session.redraws(recorded.small, LARGE);
+        session.redraws(&[&b"\x1b[2J"[..], recorded.small].concat(), LARGE);
         session.waits(200);
         session.redraws(recorded.small, SMALL);
         session.waits(3_000);

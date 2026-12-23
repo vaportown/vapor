@@ -1663,6 +1663,12 @@ impl Approver {
             .then_some(self.oversight)
     }
 
+    /// A test's made-up clock can't wait for the thread that reads the fixed rules.
+    #[cfg(test)]
+    pub(crate) fn finish_checks(&mut self) {
+        self.checks.finish();
+    }
+
     /// Call only on a current, complete frame after the input check. Each
     /// receiver belongs to one pending request and dies with that request.
     pub(crate) fn advance_checks(
