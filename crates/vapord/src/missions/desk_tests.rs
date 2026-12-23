@@ -40,6 +40,8 @@ struct World {
     stuck: bool,
     /// No login has room for a new session.
     used_up: bool,
+    /// The program of a new session is checked first, as the daemon does.
+    checks_program: bool,
     /// The logins, and when an empty one resets.
     logins: Vec<(&'static str, Option<Secs>)>,
     /// A change since the last choice of login.
@@ -171,6 +173,11 @@ impl Hands for Stand {
 
     fn begin(&self, new: NewSession) -> Result<String, No> {
         let id = new.key;
+        if self.world().checks_program {
+            let program = crate::rex_client::session_program(&self.state);
+            let program = self.tokio.block_on(program);
+            program.map_err(|why| No::new(Refusal::Failed, why))?;
+        }
         if self.world().used_up {
             return Err(No::new(Refusal::UsedUp, "No login has room for Opus."));
         }
@@ -590,6 +597,29 @@ fn a_worker_that_crashes_goes_on_with_its_conversation() {
     bed.wait(60);
     assert_eq!(bed.log(&id, EntryKind::Result), ["The test passes."]);
     assert_eq!(bed.mission(&id).0.status_line, "The upload test is fixed.");
+}
+
+/// Second look at start-fixes. While an update waits for the daemon's restart, the daemon
+/// refuses every start. That says nothing about the worker.
+#[test]
+fn second_look_a_worker_waits_for_the_daemons_restart_after_an_update() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let program = bed.home.path().join("vapor");
+    let install = |version: &str| {
+        let script = format!("#!/bin/sh\necho vapor {version}\n");
+        vapor_test_support::write_executable(&program, script, 0o755);
+    };
+    install("0.0.1");
+    bed.stand.world().checks_program = true;
+    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
+    // The daemon restarts, and the two fit again.
+    install(env!("CARGO_PKG_VERSION"));
+    bed.wait(60);
+    let problems = bed.log(&id, EntryKind::Problem);
+    assert_eq!(bed.worker(&id).stage, Stage::Open, "{problems:?}");
 }
 
 // [missions.recover] [missions.any-client]

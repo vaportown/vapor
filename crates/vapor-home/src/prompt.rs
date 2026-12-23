@@ -1463,6 +1463,34 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(busy.sent.is_empty());
     }
 
+    /// Second look at start-fixes. What the old session was allowed belongs to its request, and not
+    /// to the next one in the same field.
+    #[test]
+    fn second_look_another_request_leaves_the_limits_of_the_closed_session_behind() {
+        let mut t = Try::empty();
+        let open = HomeRequest::Open {
+            session: "old".into(),
+            from: None,
+        };
+        let draft = HomeReply::Draft {
+            prompt: "Fix".into(),
+            choice: Choice {
+                target: Target::Model(Family::Sol),
+                effort: Some(Effort::High),
+                folder: Some("/work".into()),
+            },
+        };
+        t.prompt.reply_to(&open, draft, &t.home, &t.cx);
+        t.press("back back back");
+        assert_eq!(t.text(), "");
+        t.press("Look enter");
+        assert!(
+            matches!(t.sent.as_slice(), [HomeRequest::Start { from: None, .. }]),
+            "{:?}",
+            t.sent
+        );
+    }
+
     // [prompt.default]
     #[test]
     fn enter_starts_local_when_it_is_the_only_choice() {
