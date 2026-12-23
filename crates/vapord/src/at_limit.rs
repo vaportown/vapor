@@ -258,4 +258,47 @@ mod tests {
         let row = state.snapshot().await.accounts.remove(0);
         assert_eq!(Notes::of(&row), Notes::default());
     }
+
+    // [limit.switch] A login that shows no limits can be billed per token.
+    #[tokio::test]
+    async fn a_start_costs_nothing_while_the_included_login_has_a_third_of_its_week_left() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let usage = serde_json::json!({
+            "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+            "weekly": {
+                "used": 6_600, "resets_at_secs": now + 96 * 3_600, "window_secs": 604_800,
+            },
+        });
+        for (id, usage) in [
+            ("claude:included", usage),
+            ("claude:paid", serde_json::Value::Null),
+        ] {
+            let login = serde_json::from_value(serde_json::json!({
+                "id": id, "provider": "claude", "label": id, "readiness": "ready",
+                "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+                "usage": usage,
+            }));
+            let login: AccountRecord = login.unwrap();
+            assert_eq!(vapor_core::ranking::per_token(&login), id == "claude:paid");
+            state.ledger().write().await.upsert_account(login);
+        }
+        let mut went = Vec::new();
+        for session in 0..12 {
+            let request = AcquireLeaseRequest {
+                session_id: SessionId(format!("session-{session}")),
+                host_id: state.host_id().clone(),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                exclude_accounts: Vec::new(),
+                allow_model_fallback: false,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 600,
+            };
+            let lease = state.acquire_lease(request).await.unwrap();
+            went.push(lease.unwrap().account_id.0);
+        }
+        assert_eq!(went, ["claude:included"; 12]);
+    }
 }
