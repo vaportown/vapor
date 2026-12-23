@@ -80,6 +80,8 @@ struct Said {
 
 /// Long enough to read a reply that comes between two keys.
 const READ: Secs = 2;
+/// The most rows of it. A provider's error may be a page long.
+const ROWS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Start {
@@ -187,9 +189,14 @@ impl Prompt {
     fn news(&self, cx: &Cx) -> Option<Vec<Line>> {
         let width = cx.width.into();
         if let Some(said) = &self.said {
-            let rows = wrap(&said.words, width, 0).into_iter();
+            let mut rows = wrap(&said.words, width, 0);
+            if rows.len() > ROWS {
+                rows.truncate(ROWS);
+                let last = &mut rows[ROWS - 1];
+                *last = cut(&format!("{last}…"), width);
+            }
             let line = |row: String| Line::new("said", vec![Piece::new(said.tone, row)]);
-            let mut lines: Vec<_> = rows.map(line).collect();
+            let mut lines: Vec<_> = rows.into_iter().map(line).collect();
             // The loop hides the choice line when another part is open, but never these
             // words. It takes the rows after the choice line for the board.
             if !matches!(self.under, Under::Nothing)
@@ -1237,6 +1244,19 @@ mod tests {
         assert_eq!(t.line(), "Rex isn't running.");
         t.reply(HomeReply::Started { id: "s1".into() });
         assert_eq!((t.text(), t.starts().len()), (TEXT, 2));
+    }
+
+    #[test]
+    fn a_long_refusal_leaves_the_rest_of_the_screen() {
+        let mut t = Try::new();
+        t.press("enter");
+        t.refuse(&"The provider answered with a page of text. ".repeat(40));
+        let lines = t.prompt.lines(&t.home, &t.cx);
+        let said = lines.iter().filter(|l| l.key == "said").map(Line::text);
+        let said: Vec<_> = said.collect();
+        assert_eq!(said.len(), ROWS);
+        assert!(said[ROWS - 1].ends_with('…'), "{said:?}");
+        assert_eq!(t.text(), TEXT, "the prompt is back");
     }
 
     #[test]
