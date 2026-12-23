@@ -436,14 +436,23 @@ impl TaskStore {
         mut task: TaskRecord,
         choices: vapor_providers::session_options::Choices,
     ) -> TaskRecord {
+        use vapor_proto::dispatch::Started;
         use vapor_providers::session_options::{FACET, LEFT_OUT};
-        if !choices.left_out.is_empty() {
-            task.facets.insert(LEFT_OUT.into(), choices.left_out.into());
+        let left_out = Some(choices.left_out).filter(|names| !names.is_empty());
+        let said = [
+            (LEFT_OUT, left_out.map(Into::into)),
+            (
+                Started::FACET,
+                choices.choice.map(|choice| choice.kept_up()),
+            ),
+            (FACET, choices.options.map(|all| serde_json::json!(all))),
+        ];
+        for (facet, value) in said {
+            if let Some(value) = value {
+                task.facets.insert(facet.into(), value);
+            }
         }
-        if let Some(options) = choices.options {
-            task.facets.insert(FACET.into(), serde_json::json!(options));
-            self.upsert(task.clone());
-        }
+        self.upsert(task.clone());
         task
     }
 

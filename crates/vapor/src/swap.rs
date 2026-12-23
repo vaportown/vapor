@@ -40,6 +40,7 @@ mod turn;
 mod wish;
 use program_status::ReportedStatuses;
 pub use settings::Permissions;
+pub(crate) use wish::Runs;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::cell::{Cell, RefCell};
@@ -413,7 +414,7 @@ type ClaudeAuthCheck = Arc<dyn Fn(&AccountRecord) -> Option<bool> + Send + Sync>
 pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId, Option<&str>) + Send + Sync>;
 
 type ActiveSpawnCallback =
-    Arc<dyn Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync>;
+    Arc<dyn Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>, Runs) + Send + Sync>;
 
 /// A conversation to resume on the first launch, last written under `account`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -539,6 +540,9 @@ pub struct RunnerConfig {
     pub native_auto_review: bool,
     /// The saved options that this release can't use, by name. The session's record lists them.
     pub(crate) left_out: Vec<String>,
+    /// `started` has every change that the person made since. What the last client ran, or was
+    /// started with, is only what its login made of that.
+    pub(crate) knows_the_choice: bool,
     /// How long a failed turn waits before it is retried, and how often.
     pub continue_policy: ContinuationPolicy,
     /// How long supervision waits at each step. Shorten only for mock clients.
@@ -612,6 +616,7 @@ impl RunnerConfig {
             settings: None,
             native_auto_review: false,
             left_out: Vec::new(),
+            knows_the_choice: false,
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
         }
@@ -2731,7 +2736,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     heartbeat_ticks: Cell<Option<mpsc::Receiver<u64>>>,
     inbox: Option<InboxLink>,
     on_spawn: Option<ActiveSpawnCallback>,
-    first_launch: Arc<std::sync::OnceLock<(AccountId, vapor_proto::dispatch::Launched)>>,
+    /// What the last registration said about them.
+    registered: RefCell<Runs>,
     session_token: Option<SessionTokenSource>,
     local_access: Option<crate::client::DaemonEndpoint>,
     approval_control: SessionApproval,
@@ -2817,7 +2823,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             heartbeat_ticks: Cell::new(None),
             inbox: None,
             on_spawn: None,
-            first_launch: Arc::default(),
+            registered: RefCell::default(),
             session_token: None,
             local_access: None,
             approval_control: SessionApproval::new(true),
@@ -3067,40 +3073,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// Like [`Self::with_spawn_callback`], including the provider of the
     /// active client. A replacement can use a different provider.
-    pub fn with_active_spawn_callback<F>(mut self, f: F) -> Self
+    pub fn with_active_spawn_callback<F>(self, f: F) -> Self
     where
         F: Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync + 'static,
     {
-        self.on_spawn = Some(Arc::new(f));
-        self
+        self.with_launch_callback(move |pid, session, account, provider, native, _| {
+            f(pid, session, account, provider, native)
+        })
     }
 
-    /// A registration can be retried or superseded by the conversation ID. Include the
-    /// launch in both, until the wrapper registers on another login.
-    pub(crate) fn with_launch_callback<F>(self, f: F) -> Self
+    /// Like [`Self::with_active_spawn_callback`], with what the client runs and what the person
+    /// chose. It is called again whenever one of these changes.
+    pub(crate) fn with_launch_callback<F>(mut self, f: F) -> Self
     where
-        F: Fn(
-                u32,
-                &SessionId,
-                &AccountId,
-                ProviderKind,
-                Option<&str>,
-                Option<vapor_proto::dispatch::Launched>,
-            ) + Send
+        F: Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>, Runs)
+            + Send
             + Sync
             + 'static,
     {
-        let first = Arc::clone(&self.first_launch);
-        let switched = AtomicBool::new(false);
-        self.with_active_spawn_callback(move |pid, session, login, provider, native| {
-            let launch = first.get().and_then(|(id, ran)| {
-                if id != login {
-                    switched.store(true, Ordering::Relaxed);
-                }
-                (!switched.load(Ordering::Relaxed)).then(|| ran.clone())
-            });
-            f(pid, session, login, provider, native, launch);
-        })
+        self.on_spawn = Some(Arc::new(f));
+        self
     }
 
     /// Where each client this session starts gets the session's token from. A client
@@ -3418,6 +3410,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && due
         {
             self.follow(&active.account, id, running::STEP);
+            if self.runs(&active.account) != *self.registered.borrow() {
+                self.registers(&active.account, Some(id));
+            }
         }
     }
 
@@ -3438,46 +3433,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self.opens().or_else(|| self.named.borrow().clone())
     }
 
+    /// Says at the start when the login has less than the person chose.
     fn report_first(&self, login: &AccountRecord, out: &mut impl Write) {
-        use vapor_proto::home::Effort;
-        let chosen = self.chosen.borrow();
-        let wanted = self.config.started.as_ref().map(|(_, choice)| choice);
-        if wanted.is_none()
-            && self.config.resume.is_none()
-            && self.restore.is_none()
-            && chosen.model().is_none()
-            && chosen.effort().is_none()
-        {
-            return;
-        }
-        let client = model_cache::client(login.provider);
-        let model = chosen.model().unwrap_or_default();
-        let effort = Effort::ALL.into_iter().find(|level| {
-            chosen.effort() == Some(level.name())
-                || (login.provider == ProviderKind::Antigravity
-                    && model.rsplit('-').next() == Some(level.name()))
-        });
-        let older = self
-            .kept
-            .borrow()
-            .get(&login.provider)
-            .and_then(running::Kept::fallback)
-            .is_some();
-        let changed = older
-            || wanted.is_some_and(|wanted| {
-                client != wanted.family.client()
-                    || wanted.word().is_some() && wanted.word() != effort
-                    || chosen
-                        .started(login.provider)
-                        .is_some_and(|ran| ran.family != wanted.family)
-            });
-        let launch = vapor_proto::dispatch::Launched {
-            client,
-            model: model.to_owned(),
-            effort,
-            changed,
-        };
-        if changed {
+        let launch = self.runs(login).launch;
+        if let Some(launch) = launch.filter(|launch| launch.changed) {
             let _ = write!(
                 out,
                 "{} on {}.\r\n",
@@ -3486,7 +3445,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             );
             let _ = out.flush();
         }
-        let _ = self.first_launch.set((login.id.clone(), launch));
     }
 
     fn continued_on(&self, previous: ProviderKind, login: &AccountRecord) -> String {
@@ -3556,27 +3514,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             });
         }
 
-        if handover.is_some() {
-            // Refresh the registration without repeating the launch notice in the pane.
-            self.report_first(&active.account, &mut io::sink());
-        } else {
+        if handover.is_none() {
             self.report_first(&active.account, &mut host_out);
         }
-        // Report the wrapper's own pid: it lives for the whole session, while the provider
-        // child is replaced on every account switch.
-        if let Some(cb) = &self.on_spawn {
-            // Codex and Antigravity show later which conversation they opened. The daemon has
-            // to know from the start which login goes on with it.
-            let opened = self.opens().filter(|_| handover.is_none());
-            let opened = opened.as_ref().map(|resume| resume.id.as_str());
-            cb(
-                std::process::id(),
-                &self.config.session_id,
-                &active.account.id,
-                active.account.provider,
-                active.native_id.as_deref().or(opened),
-            );
-        }
+        // Codex and Antigravity show later which conversation they opened. The daemon has to know
+        // from the start which login goes on with it.
+        let opened = self.opens().filter(|_| handover.is_none());
+        let opened = opened.as_ref().map(|resume| resume.id.as_str());
+        self.registers(&active.account, active.native_id.as_deref().or(opened));
 
         let started_instant = Instant::now();
 
@@ -5583,15 +5528,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                 }
                 failures.set_native_id(active.native_id.as_deref());
-                if let Some(cb) = &self.on_spawn {
-                    cb(
-                        std::process::id(),
-                        &self.config.session_id,
-                        &active.account.id,
-                        active.account.provider,
-                        active.native_id.as_deref(),
-                    );
-                }
+                self.registers(&active.account, active.native_id.as_deref());
             }
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
@@ -6193,15 +6130,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 );
                             }
                         }
-                        if let Some(cb) = &self.on_spawn {
-                            cb(
-                                std::process::id(),
-                                &self.config.session_id,
-                                &active.account.id,
-                                active.provider,
-                                Some(&id),
-                            );
-                        }
+                        self.registers(&active.account, Some(&id));
                     }
                 }
                 let screen_settled = active.screen.drawn_since_resize()
@@ -7417,15 +7346,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                     // After the handoff, never before: the daemon hears of the switch, and
                     // then which conversation the next client runs.
-                    if let Some(cb) = &self.on_spawn {
-                        cb(
-                            std::process::id(),
-                            &self.config.session_id,
-                            &active.account.id,
-                            active.account.provider,
-                            active.native_id.as_deref(),
-                        );
-                    }
+                    self.registers(&active.account, active.native_id.as_deref());
                     if let Some(cb) = &self.on_handoff {
                         cb(&receipt);
                     }
@@ -7718,7 +7639,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
 
         // The logins of a picked Claude model were chosen by its own meters.
-        if self.config.provider == ProviderKind::Claude && self.config.started.is_some() {
+        if self.config.provider == ProviderKind::Claude && self.picked().is_some() {
             return acquire(req);
         }
 
@@ -17926,8 +17847,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             vapor_proto::dispatch::Started::new(Family::Sol, Some(Effort::Ultra));
         let (send, receive) = std::sync::mpsc::channel();
         let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
-            .with_launch_callback(move |_, _, id, _, _, launch| {
-                send.send((id.clone(), launch)).unwrap();
+            .with_launch_callback(move |_, _, id, _, _, runs| {
+                send.send((id.clone(), runs)).unwrap();
             });
         let argv = runner.build_spawn_spec(&login, true).unwrap().argv;
         runner
@@ -17935,17 +17856,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             .replace(running::Kept::of(login.provider, &argv));
         let mut tab = Vec::new();
         runner.report_first(&login, &mut tab);
-        let callback = runner.on_spawn.as_ref().unwrap();
-        callback(
-            1,
-            &runner.config.session_id,
-            &login.id,
-            login.provider,
-            None,
-        );
-        let (id, ran) = receive.try_recv().unwrap();
+        runner.registers(&login, None);
+        let (id, runs) = receive.try_recv().unwrap();
         assert_eq!(id, login.id);
-        let ran = ran.unwrap();
+        let ran = runs.launch.unwrap();
         assert_eq!(ran.client, Client::Codex);
         assert_eq!(ran.model, "gpt-6.2-sol");
         assert_eq!(ran.effort, Some(Effort::High));

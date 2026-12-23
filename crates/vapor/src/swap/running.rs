@@ -277,6 +277,19 @@ impl Kept {
         }
     }
 
+    pub(super) fn named(model: &str) -> Self {
+        Self {
+            model: Some(model.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// The level that this client shows while it runs.
+    pub(super) fn level(&self, kind: ProviderKind) -> Option<Effort> {
+        let end = || without_level(kind, self.model()?).1;
+        self.effort().map_or_else(end, level)
+    }
+
     /// The person told Codex to keep its turn open.
     pub(super) fn stays_open(&self) -> bool {
         self.effort.as_deref() == Some(Effort::Persistent.name())

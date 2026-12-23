@@ -6,16 +6,18 @@
 //! so the way back leads to the same model at the same level. Only the person changes it.
 
 use super::running::Kept;
-use super::{PtySessionRunner, mode};
+use super::{PtySessionRunner, RunnerConfig, mode};
 use portable_pty::CommandBuilder;
+use std::path::PathBuf;
 use vapor_core::contracts::{PoolTransport, SpawnSpec};
 use vapor_core::strength;
-use vapor_proto::dispatch::Started;
+use vapor_proto::dispatch::{Launched, Started};
 use vapor_proto::home::Client;
 use vapor_proto::settings::Quality;
-use vapor_proto::{AccountId, AccountRecord, ProviderKind};
+use vapor_proto::{AccountId, AccountRecord, ProviderKind, TaskRecord};
 use vapor_providers::claude_running::Running;
 use vapor_providers::model_cache::{self, Lists};
+use vapor_providers::rex_recovery::Options;
 use vapor_providers::{claude, claude_payer, codex};
 
 /// The login pays for a session, and its options name the level. Claude Code would prefer what
@@ -54,6 +56,41 @@ pub(super) fn nothing_else_decides(
     // A program can read what such a command prints.
     let prints = ["-p", "--print", "-h", "--help", "-v", "--version"];
     (!options.iter().any(|arg| prints.contains(arg))).then_some(claude_payer::NOTICE)
+}
+
+/// What a registration tells the daemon about a session beside its login. Nothing while nobody
+/// said what it should run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Runs {
+    pub(crate) launch: Option<Launched>,
+    pub(crate) choice: Option<Started>,
+}
+
+impl RunnerConfig {
+    /// Goes on with what the person chose for this session, as its record has it.
+    pub(crate) fn take_choice(
+        &mut self,
+        home: PathBuf,
+        task: &TaskRecord,
+        saved: Option<&mut Options>,
+    ) {
+        let Some(chosen) = Started::of(task) else {
+            return;
+        };
+        self.knows_the_choice = Started::is_kept_up(task);
+        if self.knows_the_choice {
+            if let Some(saved) = saved {
+                (saved.model, saved.effort) = (None, None);
+            }
+        } else {
+            // Up to 0.8.0 the choice didn't go along into another client.
+            let runs = model_cache::client(task.provider);
+            if ![runs, Client::OpenCode].contains(&chosen.family.client()) {
+                return;
+            }
+        }
+        self.started = Some((home, chosen));
+    }
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
@@ -117,7 +154,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// What the session runs in the client that it was opened with, for the choice of a login.
-    /// Nothing for a session that was started by hand.
+    /// Nothing for a session that was started by hand, or for a model whose limits nobody knows.
     pub(super) fn picked(&self) -> Option<Started> {
         let (_, start) = self.config.started.as_ref()?;
         let client = model_cache::client(self.config.provider);
@@ -126,7 +163,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let wish = self.at_home()?;
         if wish.family.client() == client {
-            return Some(wish);
+            let kind = self.config.provider;
+            let known = |model: &str| Kept::named(model).started(kind).is_some();
+            let known = wish.release.as_deref().is_none_or(known);
+            return known.then_some(wish);
         }
         let lists = self.lists();
         let offered = |family| {
@@ -161,6 +201,51 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
+    /// What the client of this login runs, and what the person chose.
+    pub(super) fn runs(&self, login: &AccountRecord) -> Runs {
+        let Some(wish) = self.at_home() else {
+            return Runs::default();
+        };
+        let kind = login.provider;
+        let client = model_cache::client(kind);
+        let used = self.used(kind);
+        let model = used.model().unwrap_or_default().to_owned();
+        let effort = used.level(kind);
+        let less = self.kept.borrow().get(&kind).and_then(Kept::fallback);
+        let own = Kept::named(&model).started(kind).map(|own| own.family);
+        let changed = client != wish.family.client()
+            || less.is_some()
+            || wish.word().is_some() && wish.word() != effort
+            || own.is_some_and(|own| own != wish.family);
+        let launch = Launched {
+            client,
+            model,
+            effort,
+            changed,
+        };
+        Runs {
+            launch: Some(launch),
+            choice: Some(wish),
+        }
+    }
+
+    /// Tells the daemon which client the session has now. The process is the wrapper's own: it
+    /// lives for the whole session, while each switch replaces the client.
+    pub(super) fn registers(&self, login: &AccountRecord, conversation: Option<&str>) {
+        let runs = self.runs(login);
+        self.registered.replace(runs.clone());
+        if let Some(tell) = &self.on_spawn {
+            tell(
+                std::process::id(),
+                &self.config.session_id,
+                &login.id,
+                login.provider,
+                conversation,
+                runs,
+            );
+        }
+    }
+
     /// A client starts with these arguments.
     pub(super) fn launched(&self, kind: ProviderKind, argv: &[String]) {
         self.chosen.replace(Kept::of(kind, argv));
@@ -174,7 +259,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // A conversation that is new since the launch has no past.
         if self.anew.replace(false) {
             self.says(login, old);
-        } else {
+        } else if !self.config.knows_the_choice {
             let mut kept = self.kept.borrow_mut();
             kept.entry(login.provider).or_default().fill(old);
         }

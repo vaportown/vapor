@@ -6,6 +6,7 @@
 use crate::rex_recovery::Options;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vapor_proto::dispatch::Started;
 
 pub const FACET: &str = "vapor.session_options";
 
@@ -29,6 +30,9 @@ pub struct Choices {
     /// The saved options that this release of the wrapper can't use, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
+    /// What the person wants the session to run, with every change since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<Started>,
 }
 
 /// Options as another release saved them. One that this release doesn't know, or can't read,

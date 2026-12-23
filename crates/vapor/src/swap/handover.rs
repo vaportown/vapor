@@ -202,6 +202,8 @@ pub(crate) struct Opening {
     pub task_id: Option<String>,
     pub receipt_fd: Option<i32>,
     pub started: Option<vapor_proto::dispatch::Started>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub knows_the_choice: bool,
     pub resume: Option<super::ResumeConversation>,
     pub allow_cross_provider: bool,
     pub options: Option<vapor_providers::session_options::Saved>,
@@ -521,6 +523,7 @@ mod tests {
                 task_id: Some("task-1".into()),
                 receipt_fd: Some(10),
                 started: None,
+                knows_the_choice: true,
                 resume: Some(super::super::ResumeConversation {
                     id: "abc".into(),
                     account: AccountId("codex:a".into()),

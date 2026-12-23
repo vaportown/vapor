@@ -2130,6 +2130,7 @@ async fn run_provider(
         recoverable = opening.recoverable;
         kept = opening.options;
         config.started = vapor_os::paths::local_client_home().zip(opening.started);
+        config.knows_the_choice = opening.knows_the_choice;
         config.native_auto_review = opening.native_review;
         config.auto_followup = mission.is_none();
         config.allow_cross_provider = opening.allow_cross_provider;
@@ -2158,10 +2159,8 @@ async fn run_provider(
         let task = own_record(&client, tid).await?;
         recoverable = !task.facets.contains_key("vapor.trigger");
         mission = follow_record(&mut config, &task);
-        if let Some(started) = picked_for(&task) {
-            config.started = Some((home, started));
-        }
         kept = crate::rex::recovery::kept_options(&task);
+        config.take_choice(home, &task, kept.as_mut().map(|kept| &mut kept.options));
         if reopens && !task.resumes_native_conversation() {
             return Err("This task does not name a native Claude resume.".into());
         }
@@ -2179,6 +2178,17 @@ async fn run_provider(
             }
             None => config.initial_prompt = Some(task.prompt),
         }
+    }
+    // The checkpoint has only what the last login made of the person's choice.
+    if let Some(item) = &restore
+        && let Some(home) = vapor_os::paths::local_client_home()
+        && let Ok(tasks) = client.list_tasks().await
+        && let Some(task) = tasks
+            .iter()
+            .find(|task| task.session_id.as_ref() == Some(&item.session))
+        && vapor_proto::dispatch::Started::is_kept_up(task)
+    {
+        config.take_choice(home, task, kept.as_mut().map(|kept| &mut kept.options));
     }
     // A session opened to resume a native session resumes that one: arguments that name
     // or start another would leave it unclear which, so they are refused.
@@ -2467,59 +2477,59 @@ async fn run_provider(
     let outcome = tokio::task::spawn_blocking(move || {
         use vapor_providers::session_options::{Choices, WithOptions};
         let register_id = attach_task_id.clone();
-        let register =
-            move |pid,
-                  session_id: &vapor_proto::SessionId,
-                  account_id: &AccountId,
-                  provider: ProviderKind,
-                  native: Option<&str>,
-                  launch: Option<vapor_proto::dispatch::Launched>| {
-                let options = crate::rex::recovery::launched_options(
-                    &saved,
-                    original,
-                    provider,
-                    launch.as_ref(),
-                );
-                let choices = Choices {
-                    options: Some(Box::new(options)),
-                    left_out: left_out.clone(),
-                };
-                let registration = if let Some(tid) = &register_id {
-                    Registration::Attach(
-                        tid.clone(),
-                        WithOptions {
-                            choices,
-                            request: vapor_proto::dispatch::Attachment {
-                                launch,
-                                request: AttachTaskRequest {
-                                    pid,
-                                    host_id: host_id.clone(),
-                                    session_id: session_id.clone(),
-                                    account_id: account_id.clone(),
-                                    rex_block: rex_env.block.clone(),
-                                    native_session_id: native.map(str::to_owned),
-                                },
+        let register = move |pid,
+                             session_id: &vapor_proto::SessionId,
+                             account_id: &AccountId,
+                             provider: ProviderKind,
+                             native: Option<&str>,
+                             runs: crate::swap::Runs| {
+            let options = crate::rex::recovery::launched_options(
+                &saved,
+                original,
+                provider,
+                runs.launch.as_ref(),
+            );
+            let choices = Choices {
+                options: Some(Box::new(options)),
+                left_out: left_out.clone(),
+                choice: runs.choice,
+            };
+            let registration = if let Some(tid) = &register_id {
+                Registration::Attach(
+                    tid.clone(),
+                    WithOptions {
+                        choices,
+                        request: vapor_proto::dispatch::Attachment {
+                            launch: runs.launch,
+                            request: AttachTaskRequest {
+                                pid,
+                                host_id: host_id.clone(),
+                                session_id: session_id.clone(),
+                                account_id: account_id.clone(),
+                                rex_block: rex_env.block.clone(),
+                                native_session_id: native.map(str::to_owned),
                             },
                         },
-                    )
-                } else {
-                    Registration::Adopt(WithOptions {
-                        choices,
-                        request: AdoptSessionRequest {
-                            native_session_id: native.map(str::to_owned),
-                            pid,
-                            host_id: host_id.clone(),
-                            session_id: session_id.clone(),
-                            account_id: account_id.clone(),
-                            provider,
-                            cwd: cwd.clone(),
-                            rex_session: rex_env.session.clone(),
-                            rex_block: rex_env.block.clone(),
-                        },
-                    })
-                };
-                let _ = register_tx.send(ToDaemon::Register(registration));
+                    },
+                )
+            } else {
+                Registration::Adopt(WithOptions {
+                    choices,
+                    request: AdoptSessionRequest {
+                        native_session_id: native.map(str::to_owned),
+                        pid,
+                        host_id: host_id.clone(),
+                        session_id: session_id.clone(),
+                        account_id: account_id.clone(),
+                        provider,
+                        cwd: cwd.clone(),
+                        rex_session: rex_env.session.clone(),
+                        rex_block: rex_env.block.clone(),
+                    },
+                })
             };
+            let _ = register_tx.send(ToDaemon::Register(registration));
+        };
         let first = register.clone();
         let reopening = restore.as_ref().map(|item| item.conversation.clone());
         let moves = follows_releases(mission, env::var_os(crate::swap::SESSION_ID_ENV).is_some());
@@ -2528,6 +2538,7 @@ async fn run_provider(
             task_id: attach_task_id,
             receipt_fd,
             started: config.started.as_ref().map(|(_, choice)| choice.clone()),
+            knows_the_choice: config.knows_the_choice,
             resume: config.resume.clone(),
             allow_cross_provider: config.allow_cross_provider,
             options: kept,
@@ -2564,7 +2575,7 @@ async fn run_provider(
                         account_id,
                         *provider,
                         reopening.as_deref(),
-                        None,
+                        crate::swap::Runs::default(),
                     );
                 }
                 let wait = match event {
@@ -2629,12 +2640,13 @@ async fn run_provider(
             }));
         }
         runner = runner.with_launch_callback(
-            move |pid, session_id, account_id, provider, native, launch| {
+            move |pid, session_id, account_id, provider, native, runs| {
                 // The first registration names the wrapper. A successful Claude
                 // launch also supplies a conversation ID, and every client after
                 // the first runs with another login.
-                if spawned.swap(true, Ordering::Relaxed) || native.is_some() || launch.is_some() {
-                    register(pid, session_id, account_id, provider, native, launch);
+                let first = !spawned.swap(true, Ordering::Relaxed);
+                if !first || native.is_some() || runs.launch.is_some() {
+                    register(pid, session_id, account_id, provider, native, runs);
                 }
             },
         );
@@ -2669,15 +2681,6 @@ async fn run_provider(
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
     to_daemon::finish(event_sender).await;
     Ok(outcome?.exit_code)
-}
-
-/// The picked model, while the session still runs the client it was picked for. After
-/// a move to another client no login there offers it, and none could be leased.
-fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::Started> {
-    use vapor_proto::home::Client;
-    let runs = vapor_providers::model_cache::client(task.provider);
-    vapor_proto::dispatch::Started::of(task)
-        .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
 }
 
 /// A mission's chat stays open for the person. Workers and nested commands end on their own.
@@ -3038,21 +3041,6 @@ mod tests {
         ] {
             assert_eq!(names_a_session(&line), None, "{line:?}");
         }
-    }
-
-    #[test]
-    fn a_session_that_moved_to_another_client_is_not_held_to_its_picked_model() {
-        let task = |provider: &str| -> vapor_proto::TaskRecord {
-            serde_json::from_value(serde_json::json!({
-                "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": provider,
-                "project": "w", "rex_session": "w", "headline": "",
-                "state": "exited", "created_at_secs": 1, "updated_at_secs": 1,
-                "facets": { "vapor.choice": { "family": "opus" } },
-            }))
-            .unwrap()
-        };
-        assert!(picked_for(&task("claude")).is_some());
-        assert!(picked_for(&task("codex")).is_none());
     }
 
     #[test]

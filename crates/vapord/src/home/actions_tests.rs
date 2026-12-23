@@ -518,19 +518,26 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
         rex_session: None,
         native_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
     };
+    let choice = Started {
+        ultra: Some(false),
+        ..Started::new(Family::Opus, Some(Effort::Xhigh))
+    };
+    let choices = Choices {
+        options: Some(Box::new(options.clone())),
+        left_out: vec!["colour".into()],
+        choice: Some(choice.clone()),
+    };
     let mut task = state
-        .adopt_with_options(
-            request,
-            Choices {
-                options: Some(Box::new(options.clone())),
-                left_out: vec!["colour".into()],
-            },
-        )
+        .adopt_with_options(request.clone(), choices)
         .await
         .unwrap();
-    let kept = state.get_task(&task.id).unwrap().facets;
-    assert_eq!(kept[FACET], json!(options));
-    assert_eq!(kept[LEFT_OUT], json!(["colour"]));
+    // A wrapper that says less takes nothing back.
+    state.adopt_session(request).await.unwrap();
+    let kept = state.get_task(&task.id).unwrap();
+    assert_eq!(kept.facets[FACET], json!(options));
+    assert_eq!(kept.facets[LEFT_OUT], json!(["colour"]));
+    assert_eq!(Started::of(&kept).as_ref(), Some(&choice));
+    assert!(Started::is_kept_up(&kept));
     let picked = super::super::sessions::started(&task).unwrap();
     assert_eq!(
         (picked.family, picked.effort),
@@ -545,6 +552,8 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
         task.state = TaskState::Exited;
         open_again(&mut task, key, None);
         assert_eq!(task.facets[RESUME_FACET]["options"], json!(options));
+        assert_eq!(Started::of(&task).as_ref(), Some(&choice));
+        assert!(Started::is_kept_up(&task));
         task.session_id = Some(vapor_proto::SessionId(key.into()));
     }
 }

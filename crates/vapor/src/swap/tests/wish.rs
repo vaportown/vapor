@@ -4,6 +4,7 @@
 //! What the person chose for a session outlives every client that runs it.
 
 use super::*;
+use vapor_proto::dispatch::Started;
 use vapor_providers::mode::Mode;
 
 const CONVERSATION: &str = "01a29d9f-6a00-7222-8333-444455556666";
@@ -522,7 +523,7 @@ fn a_session_is_the_same_in_another_client_and_back_home() {
 #[test]
 fn a_weaker_login_in_another_client_changes_nothing_for_the_next_one() {
     use ProviderKind::{Claude, Codex};
-    use vapor_proto::{dispatch::Started, home::Effort, home::Family};
+    use vapor_proto::home::{Effort, Family};
     let dir = tempfile::tempdir().unwrap();
     let all = &["low", "high", "max", "ultra"];
     offers(
@@ -752,19 +753,41 @@ fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
 struct Walk {
     dir: tempfile::TempDir,
     runner: PtySessionRunner<LocalPoolStore>,
+    client: LivePty,
     /// Where each client wrote last.
-    records: std::cell::RefCell<BTreeMap<ProviderKind, PathBuf>>,
+    records: BTreeMap<ProviderKind, PathBuf>,
+    /// What the daemon was told, the newest last.
+    said: Arc<Mutex<Vec<Runs>>>,
 }
 
 /// One stop: the login, what its client is started with, and what happens in there. `runs` is a
 /// turn, `picks` is Codex's own menu, and `/model opus = Opus 5.6` is a command of Claude Code
-/// with the name that it answers.
-type Stop = (&'static str, &'static str, &'static str);
+/// with the name that it answers. `again claude:one` means that the person closed the session
+/// there and opens it again.
+type Stop<'a> = (&'a str, &'a str, &'a str);
+
+fn stop(name: &str) -> (ProviderKind, &str) {
+    let (client, own) = name.split_once(':').unwrap();
+    let kind = match client {
+        "claude" => ProviderKind::Claude,
+        "codex" => ProviderKind::Codex,
+        _ => ProviderKind::Antigravity,
+    };
+    (kind, own)
+}
 
 impl Walk {
     /// Every login of a client has the same models here, but for `old`, which has only an older
     /// release, and `new`, which never answered.
-    fn starts(kind: ProviderKind, start: vapor_proto::dispatch::Started) -> Self {
+    fn starts(kind: ProviderKind, start: Started) -> Self {
+        Self::new(kind, Some(start), Vec::new())
+    }
+
+    fn by_hand(kind: ProviderKind, options: &str) -> Self {
+        Self::new(kind, None, words(options))
+    }
+
+    fn new(kind: ProviderKind, start: Option<Started>, options: Vec<String>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let steps = ["low", "medium", "high", "xhigh", "max"];
         let with_ultra = [&steps[..], &["ultra"]].concat();
@@ -798,31 +821,81 @@ impl Walk {
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("models.json"), lists.to_string()).unwrap();
         let mut config = RunnerConfig::new(kind, dir.path().to_string_lossy());
-        config.primer = false;
-        config.started = Some((dir.path().to_owned(), start));
+        config.started = start.map(|start| (dir.path().to_owned(), start));
+        config.extra_args = options;
+        let said = Arc::default();
         Self {
-            runner: PtySessionRunner::new(config, LocalPoolStore::in_memory()),
-            records: Default::default(),
+            runner: Self::runner(config, &said),
+            client: idle_handoff_client().0,
+            records: BTreeMap::new(),
+            said,
             dir,
         }
     }
 
-    fn goes(&self, stops: &[Stop]) {
+    fn runner(
+        mut config: RunnerConfig,
+        said: &Arc<Mutex<Vec<Runs>>>,
+    ) -> PtySessionRunner<LocalPoolStore> {
+        config.primer = false;
+        let store = LocalPoolStore::in_memory();
+        for name in [
+            "claude:one",
+            "claude:two",
+            "claude:old",
+            "codex:one",
+            "codex:two",
+        ] {
+            let (kind, own) = stop(name);
+            let login = login(Path::new(&config.cwd), kind, own);
+            store.upsert_account(login).unwrap();
+        }
+        let said = Arc::clone(said);
+        PtySessionRunner::new(config, store)
+            .with_launch_callback(move |_, _, _, _, _, runs| said.lock().unwrap().push(runs))
+    }
+
+    /// The wrapper ends, and only what the daemon was told is left of it.
+    fn opens_again(&mut self, login: &AccountRecord) {
+        use crate::rex::recovery;
+        let runs = self.said.lock().unwrap().pop().unwrap();
+        let old = &self.runner.config;
+        let task = serde_json::from_value(serde_json::json!({
+            "id": "one", "prompt": "", "title": "", "provider": login.provider, "cwd": old.cwd,
+            "project": "", "rex_session": "", "state": "launching", "headline": "",
+            "created_at_secs": 1, "updated_at_secs": 1,
+            "facets": {Started::FACET: runs.choice.unwrap().kept_up()},
+        }));
+        let saved = recovery::for_registration(old);
+        let launch = runs.launch.as_ref();
+        let mut saved = recovery::launched_options(&saved, old.provider, login.provider, launch);
+        let mut config = RunnerConfig::new(login.provider, old.cwd.as_str());
+        config.resume = Some(ResumeConversation {
+            id: CONVERSATION.into(),
+            account: login.id.clone(),
+        });
+        config.take_choice(self.dir.path().to_owned(), &task.unwrap(), Some(&mut saved));
+        recovery::apply(&mut config, &saved);
+        self.runner = Self::runner(config, &self.said);
+        self.runner.remember_what_it_resumes();
+    }
+
+    fn goes(&mut self, stops: &[Stop]) {
         for (at, (name, expected, happens)) in stops.iter().enumerate() {
-            let (client, own) = name.split_once(':').unwrap();
-            let kind = match client {
-                "claude" => ProviderKind::Claude,
-                "codex" => ProviderKind::Codex,
-                _ => ProviderKind::Antigravity,
-            };
+            let again = name.strip_prefix("again ");
+            let (kind, own) = stop(again.unwrap_or(name));
             let login = login(self.dir.path(), kind, own);
-            let mut argv = self.runner.build_spawn_spec(&login, false).unwrap().argv;
+            if again.is_some() {
+                self.opens_again(&login);
+            }
+            let spec = self.runner.build_spawn_spec(&login, again.is_some());
+            let mut argv = spec.unwrap().argv;
             assert_eq!(given(kind, &argv), *expected, "stop {at}: {name}");
             let profile = PathBuf::from(login.config_dir.as_deref().unwrap());
+            let cwd = self.runner.config.cwd.clone();
             let record = match kind {
                 ProviderKind::Claude => {
-                    let cwd = &self.runner.config.cwd;
-                    vapor_providers::claude::conversation_path(&profile, cwd, CONVERSATION)
+                    vapor_providers::claude::conversation_path(&profile, &cwd, CONVERSATION)
                 }
                 _ => profile.join(format!(
                     "sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl"
@@ -830,7 +903,7 @@ impl Walk {
             };
             fs::create_dir_all(record.parent().unwrap()).unwrap();
             // The conversation goes along to the next login of the same client.
-            let before = self.records.borrow_mut().insert(kind, record.clone());
+            let before = self.records.insert(kind, record.clone());
             if let Some(before) = before.filter(|before| before.exists()) {
                 if before != record {
                     fs::write(&record, fs::read(before).unwrap()).unwrap();
@@ -843,18 +916,38 @@ impl Walk {
                 argv.extend([open.to_owned(), CONVERSATION.to_owned()]);
             }
             self.runner.launched(kind, &argv);
+            self.runner.registers(&login, Some(CONVERSATION));
+            self.client.account = login.clone();
+            self.client.provider = kind;
+            self.client.native_id = Some(CONVERSATION.into());
+            let follow = || {
+                let later = Instant::now() + Duration::from_secs(1);
+                self.runner.follow_running(&self.client, later);
+            };
             for line in happens.split("; ").filter(|line| !line.is_empty()) {
-                self.runner.follow(&login, CONVERSATION, u64::MAX);
+                follow();
                 let mut file = fs::File::options()
                     .create(true)
                     .append(true)
                     .open(&record)
                     .unwrap();
+                if kind == ProviderKind::Codex && file.metadata().unwrap().len() == 0 {
+                    let first = serde_json::json!({"timestamp": "2026-12-22T12:00:00.000Z",
+                        "type": "session_meta", "payload": {"id": CONVERSATION, "cwd": cwd,
+                            "source": "cli", "model_provider": "openai"}});
+                    writeln!(file, "{first}").unwrap();
+                }
                 for row in rows(kind, line) {
                     writeln!(file, "{row}").unwrap();
                 }
             }
-            self.runner.follow(&login, CONVERSATION, u64::MAX);
+            follow();
+            // The daemon knows everything, and hears it once.
+            let count = self.said.lock().unwrap().len();
+            follow();
+            let said = self.said.lock().unwrap();
+            assert_eq!(said.len(), count, "stop {at}: {name}");
+            assert_eq!(*said.last().unwrap(), self.runner.runs(&login));
         }
     }
 }
@@ -906,10 +999,10 @@ fn start(
     family: vapor_proto::home::Family,
     effort: vapor_proto::home::Effort,
     ultra: bool,
-) -> vapor_proto::dispatch::Started {
-    vapor_proto::dispatch::Started {
+) -> Started {
+    Started {
         ultra: Some(ultra),
-        ..vapor_proto::dispatch::Started::new(family, Some(effort))
+        ..Started::new(family, Some(effort))
     }
 }
 
@@ -1010,7 +1103,7 @@ fn ultra_picked_in_another_client_keeps_the_level() {
         ("/effort ultracode", "gpt-6.3-astra ultra"),
         ("/effort high", "gpt-6.3-astra high"),
     ] {
-        let walk = Walk::starts(ProviderKind::Codex, astra());
+        let mut walk = Walk::starts(ProviderKind::Codex, astra());
         walk.goes(&[
             ("codex:one", "gpt-6.3-astra max", "runs gpt-6.3-astra max"),
             (
@@ -1108,7 +1201,7 @@ fn a_model_by_name_goes_up_and_an_exact_release_stays() {
             newest,
         ],
     ] {
-        let walk = Walk::starts(
+        let mut walk = Walk::starts(
             ProviderKind::Claude,
             start(Family::Opus, Effort::Max, false),
         );
@@ -1174,4 +1267,192 @@ fn a_session_that_opens_away_from_home_still_has_its_home() {
         ),
         ("claude:one", "claude-opus-5-6 high without", ""),
     ]);
+}
+
+/// The person closes a session anywhere and opens it again, perhaps a week later. It runs what
+/// they chose last, whatever the last login made of that.
+#[test]
+fn a_session_that_opens_again_runs_what_the_person_chose_last() {
+    use vapor_proto::home::{Effort, Family};
+    let opus = |ultra| start(Family::Opus, Effort::Max, ultra);
+    Walk::starts(ProviderKind::Claude, opus(true)).goes(&[
+        (
+            "claude:one",
+            "claude-opus-5-6 max with ultracode",
+            "runs claude-opus-5-6 max",
+        ),
+        (
+            "codex:one",
+            "gpt-6.3-astra ultra",
+            "runs gpt-6.3-astra ultra; picks gpt-6.3-astra high; runs gpt-6.3-astra high",
+        ),
+        (
+            "again codex:one",
+            "gpt-6.3-astra high",
+            "runs gpt-6.3-astra high",
+        ),
+        (
+            "claude:two",
+            "claude-opus-5-6 high without",
+            "runs claude-opus-5-6 high; /effort ultracode",
+        ),
+        (
+            "again claude:two",
+            "claude-opus-5-6 high with ultracode",
+            "",
+        ),
+        ("codex:two", "gpt-6.3-astra ultra", ""),
+    ]);
+    // Each login has less than the person chose.
+    Walk::starts(ProviderKind::Claude, opus(false)).goes(&[
+        (
+            "claude:old",
+            "claude-opus-5-5 max without",
+            "runs claude-opus-5-5 max",
+        ),
+        (
+            "again claude:old",
+            "claude-opus-5-5 max without",
+            "runs claude-opus-5-5 max",
+        ),
+        (
+            "claude:new",
+            "claude-opus-5-6 max without",
+            "runs claude-opus-5-6 high",
+        ),
+        (
+            "again claude:new",
+            "claude-opus-5-6 max without",
+            "runs claude-opus-5-6 high",
+        ),
+        ("claude:one", "claude-opus-5-6 max without", ""),
+    ]);
+    // The very release that they typed, also one that Vapor has never heard of.
+    for exact in ["claude-opus-5-5", "claude-haiku-5-5"] {
+        let picks = format!("/model {exact} = Older; runs {exact} max");
+        let runs = format!("{exact} max without");
+        Walk::starts(ProviderKind::Claude, opus(false)).goes(&[
+            ("claude:one", "claude-opus-5-6 max without", &picks),
+            ("again claude:one", &runs, ""),
+            ("codex:one", "gpt-6.3-astra max", "runs gpt-6.3-astra max"),
+            ("again codex:one", "gpt-6.3-astra max", ""),
+            ("claude:two", &runs, ""),
+        ]);
+    }
+}
+
+/// Nobody picked anything on Vapor's screen, so the options and the client's record say it.
+#[test]
+fn a_session_started_by_hand_opens_again_as_it_ran() {
+    Walk::by_hand(ProviderKind::Claude, "--model opus --effort max").goes(&[
+        ("claude:old", "opus max", "runs claude-opus-5-5 max"),
+        (
+            "codex:one",
+            "astra max",
+            "runs gpt-6.3-astra max; picks gpt-6.3-astra xhigh",
+        ),
+        ("again codex:one", "gpt-6.3-astra xhigh", ""),
+        ("claude:one", "claude-opus-5-6 xhigh", ""),
+    ]);
+    Walk::by_hand(ProviderKind::Codex, "").goes(&[
+        ("codex:one", "? ?", "runs gpt-6.2-sol medium"),
+        ("again codex:one", "gpt-6.2-sol medium", ""),
+    ]);
+}
+
+/// Whichever way a session goes, it runs what the person said last, in the words of the client
+/// that has it. The rules stand here a second time, as plainly as they go.
+#[test]
+fn every_way_leads_to_what_the_person_said_last() {
+    use vapor_proto::home::{Effort, Family};
+    let levels = ["medium", "high", "xhigh", "max"];
+    let logins = [
+        "claude:one",
+        "claude:two",
+        "codex:one",
+        "codex:two",
+        "agy:one",
+    ];
+    for seed in 0..60_u64 {
+        let mut dice = seed;
+        let mut roll = |sides: usize| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005);
+            dice = dice.wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 33) as usize % sides
+        };
+        let opus = start(Family::Opus, Effort::Max, false);
+        let mut walk = Walk::starts(ProviderKind::Claude, opus);
+        let (mut model, mut level, mut ultra) = ("claude-opus-5-6", "max", false);
+        let mut last = "agy:one";
+        for _ in 0..8 {
+            let again = last != "agy:one" && roll(3) == 0;
+            last = if again { last } else { logins[roll(5)] };
+            let own = |client: &str, other| {
+                if model.starts_with(client) {
+                    model
+                } else {
+                    other
+                }
+            };
+            let (given, happens) = match last.split_once(':').unwrap().0 {
+                "claude" => {
+                    let runs = own("claude", "claude-opus-5-6");
+                    let switch = if ultra { "with ultracode" } else { "without" };
+                    let given = format!("{runs} {level} {switch}");
+                    let mut happens = format!("runs {runs} {level}");
+                    match roll(6) {
+                        0 => {
+                            level = levels[roll(4)];
+                            happens += &format!("; /effort {level}");
+                        }
+                        1 => {
+                            ultra = true;
+                            happens += "; /effort ultracode";
+                        }
+                        2 => {
+                            let (name, picked) =
+                                [("opus", "claude-opus-5-6"), ("sonnet", "claude-sonnet-5-6")]
+                                    [roll(2)];
+                            // The one that stands in for another client's is no change.
+                            model = if picked == runs { model } else { picked };
+                            happens += &format!("; /model {name} = Its name");
+                        }
+                        _ => {}
+                    }
+                    (given, happens)
+                }
+                "codex" => {
+                    let runs = own("gpt", "gpt-6.3-astra");
+                    let word = if ultra { "ultra" } else { level };
+                    let given = format!("{runs} {word}");
+                    let (mut picked, mut to) = (runs, word);
+                    match roll(6) {
+                        0 => to = levels[roll(4)],
+                        1 => to = "ultra",
+                        2 => picked = ["gpt-6.3-astra", "gpt-6.2-sol"][roll(2)],
+                        _ => {}
+                    }
+                    let happens = format!("runs {given}; picks {picked} {to}");
+                    model = if picked == runs { model } else { picked };
+                    if to != word {
+                        ultra = to == "ultra";
+                        level = if ultra { level } else { to };
+                    }
+                    (given, happens)
+                }
+                _ => {
+                    let level = if level == "max" { "xhigh" } else { level };
+                    (format!("gemini-4-neon-{level} {level}"), String::new())
+                }
+            };
+            let name = if again {
+                format!("again {last}")
+            } else {
+                last.into()
+            };
+            // A failure shows the way.
+            eprintln!("{seed}: {name}: {given}: {happens}");
+            walk.goes(&[(&name, &given, &happens)]);
+        }
+    }
 }
