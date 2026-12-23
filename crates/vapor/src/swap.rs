@@ -3688,11 +3688,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn picked(&self) -> Option<vapor_proto::dispatch::Started> {
         let (_, started) = self.config.started.as_ref()?;
         let provider = self.config.provider;
-        let kept = self.kept.borrow().get(&provider).and_then(|kept| {
-            let found = kept.started(provider)?;
-            self.lists().newest(found.family).map(|_| found)
-        });
+        let kept = self
+            .kept
+            .borrow()
+            .get(&provider)
+            .and_then(|kept| kept.started(provider));
         Some(kept.unwrap_or_else(|| started.clone()))
+    }
+
+    fn continued_on(&self, login: &AccountRecord) -> String {
+        let mut banner = login_banner("Continued on", login);
+        if let Some(less) = self
+            .kept
+            .borrow()
+            .get(&login.provider)
+            .and_then(running::Kept::fallback)
+        {
+            banner.push_str(&format!("Using {} on this login.\r\n", label(&less)));
+        }
+        banner
     }
 
     /// What each login offers, as the daemon last heard it.
@@ -6929,7 +6943,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The banner goes onto the primary screen so it lands in host scrollback;
                     // restoring Child B's modes afterward re-enters alternate screen (if Child
                     // B uses it) before painting Child B's frame.
-                    let banner_line = login_banner("Continued on", &active.account);
+                    let banner_line = self.continued_on(&active.account);
                     host_out
                         .write_all(banner_line.as_bytes())
                         .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
@@ -7197,8 +7211,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
-            let Some(lease) =
-                self.acquire_provider_default(req.clone(), &before.accounts, use_reserve)?
+            let Some(lease) = self.acquire_provider_default(
+                req.clone(),
+                &before.accounts,
+                use_reserve,
+                &current,
+            )?
             else {
                 return Ok(None);
             };
@@ -7253,31 +7271,58 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
-    /// Leases a login for the session. One that lacks its model's newest release, or the
-    /// level, comes after every other login with room, and before another client.
+    /// Try the chosen release and level first, then the logins that offer less.
     fn acquire_provider_default(
         &self,
         req: AcquireLeaseRequest,
         accounts: &[AccountRecord],
         use_reserve: bool,
+        current: &impl Fn() -> bool,
     ) -> Result<Option<vapor_proto::Lease>, String> {
-        let Some(started) = self.picked() else {
-            return self.acquire_with_room(req, accounts, use_reserve);
+        let acquire = |request| {
+            if !current() {
+                Ok(None)
+            } else if use_reserve {
+                self.transport.acquire_reserve(request)
+            } else {
+                self.transport.acquire_lease(request)
+            }
+        };
+        let own = req.provider == self.config.provider;
+        let Some(started) = self.picked().filter(|_| own || req.allow_cross_provider) else {
+            return self.acquire_with_room(req, accounts, acquire);
         };
         // Use the same family meters as the picker. A limit on another family
         // leaves this model available. A different client picks its own model.
-        let own = |a: &&AccountRecord| a.provider == self.config.provider;
-        let logins = accounts.iter().filter(own);
-        let mut groups = self.lists().takes(logins.clone(), &started, now_secs());
-        groups.push(Vec::new());
+        let logins = accounts.iter().filter(|a| {
+            a.provider == self.config.provider && !req.exclude_accounts.contains(&a.id)
+        });
+        let lists = self.lists();
+        let mut groups = lists.takes(logins.clone(), &started, now_secs());
+        if let Some(kept) = self.kept.borrow().get(&self.config.provider) {
+            groups.sort_by_key(|group| !kept.fits(&group[0], &lists, &started));
+        }
+        // While away from the original client the pool already tries other clients
+        // with each group. An extra request would repeat the same exclusions.
+        if req.allow_cross_provider && (groups.is_empty() || own) {
+            groups.push(Vec::new());
+        }
         for group in groups {
             let mut only = req.clone();
-            if !group.is_empty() && req.provider == self.config.provider {
+            if !group.is_empty() && own {
                 only.allow_cross_provider = false;
             }
             let others = logins.clone().filter(|a| !group.contains(&a.id));
             only.exclude_accounts.extend(others.map(|a| a.id.clone()));
-            if let Some(lease) = self.acquire_with_room(only, accounts, use_reserve)? {
+            if let Some(lease) = self.acquire_with_room(only, accounts, acquire)? {
+                // A stale pool can offer a login we have already left.
+                if req.exclude_accounts.contains(&lease.account_id)
+                    || (lease.provider == self.config.provider
+                        && !group.contains(&lease.account_id))
+                {
+                    self.transport.release_lease(lease.token)?;
+                    return Ok(None);
+                }
                 return Ok(Some(lease));
             }
         }
@@ -7288,16 +7333,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         &self,
         mut req: AcquireLeaseRequest,
         accounts: &[AccountRecord],
-        use_reserve: bool,
+        acquire: impl Fn(AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String>,
     ) -> Result<Option<vapor_proto::Lease>, String> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
-        let acquire = |request| {
-            if use_reserve {
-                self.transport.acquire_reserve(request)
-            } else {
-                self.transport.acquire_lease(request)
-            }
-        };
 
         // The logins of a picked Claude model were chosen by its own meters.
         if self.config.provider == ProviderKind::Claude && self.config.started.is_some() {
@@ -7768,7 +7806,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             false => kept,
         });
         if !foreign && let Some(started) = &self.picked() {
-            // The lease can name a login that joined after the wrapper read the meters.
+            // The meters and offers can change after the lease.
             if model_cache::room(account, started.family, now_secs()) != Room::Ready {
                 return Err(format!(
                     "This login has no room for {}. Try another login.",
@@ -7779,6 +7817,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .offer(&account.id, started.family)
                 .ok_or("This harness doesn't offer the session's model.")?;
             extra.splice(0..0, offer.args(started.effort));
+            if kept.is_none()
+                && let Some(first) = running::Kept::first_fallback(started, account, &lists)
+            {
+                self.kept.borrow_mut().insert(account.provider, first);
+            }
         }
         if let Some(kept) = &kept {
             kept.apply(account.provider, &mut extra);
@@ -16104,6 +16147,80 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     }
 
     #[test]
+    fn a_move_returns_a_lease_for_a_login_it_already_left() {
+        let home = tempfile::tempdir().unwrap();
+        let config = picked_codex(home.path(), vapor_proto::home::Family::Sol);
+        let mut request = asks(&config);
+        let pool = StickyTransport {
+            account: codex_account("codex:a", "A", home.path(), false),
+            tier: ModelTier::Standard,
+            requests: Mutex::default(),
+            released: Mutex::default(),
+        };
+        request.exclude_accounts.push(pool.account.id.clone());
+        let runner = PtySessionRunner::new(config, pool);
+        let lease = runner
+            .acquire(request, Some((&mut Default::default(), false)))
+            .unwrap();
+        assert!(lease.is_none());
+        assert_eq!(runner.transport.requests.lock().unwrap().len(), 1);
+        assert_eq!(*runner.transport.released.lock().unwrap(), [LeaseToken(7)]);
+    }
+
+    #[test]
+    fn a_move_skips_excluded_groups_and_stops_asking_when_interrupted() {
+        struct Busy {
+            accounts: Vec<AccountRecord>,
+            requests: Mutex<Vec<AcquireLeaseRequest>>,
+        }
+        impl PoolTransport for Busy {
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                Ok(self.accounts.clone())
+            }
+            fn acquire_lease(
+                &self,
+                req: AcquireLeaseRequest,
+            ) -> Result<Option<vapor_proto::Lease>, String> {
+                self.requests.lock().unwrap().push(req);
+                Ok(None)
+            }
+            fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        offers(
+            home.path(),
+            &[
+                ("codex:a", "sol", "gpt-6.3-sol", &[]),
+                ("codex:b", "sol", "gpt-6.2-sol", &[]),
+                ("codex:c", "sol", "gpt-6.1-sol", &[]),
+            ],
+        );
+        let pool = Busy {
+            accounts: ["codex:a", "codex:b", "codex:c"]
+                .into_iter()
+                .map(|id| codex_account(id, id, home.path(), false))
+                .collect(),
+            requests: Mutex::default(),
+        };
+        let config = picked_codex(home.path(), vapor_proto::home::Family::Sol);
+        let mut request = asks(&config);
+        request.exclude_accounts.push(pool.accounts[0].id.clone());
+        let runner = PtySessionRunner::new(config, pool);
+        let pool = &runner.transport;
+        let current = || pool.requests.lock().unwrap().is_empty();
+        let result = runner.acquire_while(request, Some((&mut Default::default(), false)), current);
+        assert!(result.unwrap().is_none());
+        let sent = pool.requests.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(!sent[0].exclude_accounts.contains(&pool.accounts[1].id));
+    }
+
+    #[test]
     fn a_move_looks_for_room_for_the_model_that_the_person_switched_to() {
         use vapor_proto::home::Family;
         let home = tempfile::tempdir().unwrap();
@@ -16112,11 +16229,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             home.path(),
             &[
                 ("codex:a", "sol", "gpt-6.2-sol", &[]),
-                ("codex:b", "terra", "gpt-6.1-terra", &[]),
+                ("codex:b", "terra", "gpt-6.1-terra", &["high", "ultra"]),
+                // The newer release would lower the effort on the chosen model.
+                ("codex:c", "terra", "gpt-6.2-terra", &["high"]),
             ],
         );
         let store = LocalPoolStore::in_memory();
-        for id in ["codex:a", "codex:b"] {
+        for id in ["codex:a", "codex:b", "codex:c"] {
             store
                 .upsert_account(codex_account(id, id, home.path(), false))
                 .unwrap();
@@ -16124,7 +16243,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let config = picked_codex(home.path(), Family::Sol);
         let request = asks(&config);
         let runner = PtySessionRunner::new(config, store);
-        let switched = ["--model", "gpt-6.1-terra"].map(String::from);
+        let switched = [
+            "--model",
+            "gpt-6.1-terra",
+            "-c",
+            "model_reasoning_effort=ultra",
+        ]
+        .map(String::from);
         runner.kept.borrow_mut().insert(
             ProviderKind::Codex,
             running::Kept::of(ProviderKind::Codex, &switched),
@@ -16136,7 +16261,12 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             .ask_at_limit(&mut Vec::new(), false, &router, 0, select)
             .unwrap()
             .unwrap();
-        assert_eq!(found.result.unwrap().unwrap().account.id.0, "codex:b");
+        let offer = found.result.unwrap().unwrap();
+        assert_eq!(offer.account.id.0, "codex:b");
+        assert_eq!(offer.lease.tier, ModelTier::Hydrogen);
+        // A lost cache must not send the next request back to Sol.
+        offers(home.path(), &[]);
+        assert_eq!(runner.picked().unwrap().family, Family::Terra);
     }
 
     // [prompt.newest]
@@ -16172,8 +16302,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 effort: None,
             },
         ));
-        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-        let replied = |(login, record): &(AccountRecord, PathBuf), model: &str, effort: &str| {
+        let replied = |runner: &PtySessionRunner<LocalPoolStore>,
+                       (login, record): &(AccountRecord, PathBuf),
+                       model: &str,
+                       effort: &str| {
             runner.follow(login, id, u64::MAX);
             let mut file = fs::OpenOptions::new().append(true).open(record).unwrap();
             let row = serde_json::json!({
@@ -16182,16 +16314,34 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             writeln!(file, "{row}").unwrap();
             runner.follow(login, id, u64::MAX);
         };
+        let (a, b) = (login("a"), login("b"));
+        // Even the first launch can land on the older release.
+        let mut start = config.clone();
+        start.started.as_mut().unwrap().1.effort = Some(vapor_proto::home::Effort::Max);
+        let first = PtySessionRunner::new(start, LocalPoolStore::in_memory());
+        first.build_spawn_spec(&a.0, true).unwrap();
+        replied(&first, &a, "claude-opus-5-5", "high");
+        let argv = first.build_spawn_spec(&b.0, false).unwrap().argv;
+        let restored = running::Kept::of(b.0.provider, &argv);
+        assert_eq!(restored.model(), Some("claude-opus-5-6"));
+        assert_eq!(restored.effort(), Some("max"));
+
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
         let launch = |(login, _): &(AccountRecord, PathBuf)| {
             let argv = runner.build_spawn_spec(login, false).unwrap().argv;
             let runs = running::Kept::of(login.provider, &argv);
             [runs.model(), runs.effort()].map(|word| word.unwrap_or_default().to_owned())
         };
-        let (a, b) = (login("a"), login("b"));
-        replied(&b, "claude-opus-5-6", "max");
+        replied(&runner, &b, "claude-opus-5-6", "max");
         assert_eq!(launch(&a), ["claude-opus-5-5", "high"]);
-        replied(&a, "claude-opus-5-5", "high");
+        let notice = runner.continued_on(&a.0);
+        assert!(notice.contains("claude-opus-5-5") && notice.contains("high"));
+        replied(&runner, &a, "claude-opus-5-5", "high");
         assert_eq!(launch(&b), ["claude-opus-5-6", "max"]);
+        assert_eq!(
+            runner.continued_on(&b.0),
+            login_banner("Continued on", &b.0)
+        );
     }
 
     #[test]

@@ -259,6 +259,48 @@ impl Kept {
         Some(Started { family, effort })
     }
 
+    /// An exact release from the conversation takes precedence over a newer release
+    /// that would lower the effort.
+    pub(super) fn fits(&self, login: &AccountId, lists: &Lists, wanted: &Started) -> bool {
+        self.model.as_deref().is_some_and(|model| {
+            vapor_core::choice::release(model).is_some()
+                && !lists.lacks(login, model)
+                && wanted.effort.is_none_or(|level| {
+                    lists
+                        .offer(login, wanted.family)
+                        .is_some_and(|o| o.efforts.contains(&level))
+                })
+        })
+    }
+
+    /// Remember a shortfall even before the first reply, which will name only what ran.
+    pub(super) fn first_fallback(
+        wanted: &Started,
+        login: &AccountRecord,
+        lists: &Lists,
+    ) -> Option<Self> {
+        // Antigravity encodes effort in the model ID and has no record to follow.
+        if login.provider == ProviderKind::Antigravity {
+            return None;
+        }
+        let mut first = Self {
+            model: Some(lists.newest(wanted.family)?.release.clone()),
+            effort: wanted.effort.map(|level| level.name().to_owned()),
+            ..Self::default()
+        };
+        first.fit(login.provider, &login.id, lists);
+        (first.older.is_some() || first.lower.is_some()).then_some(first)
+    }
+
+    pub(super) fn fallback(&self) -> Option<String> {
+        match (self.older.as_deref(), self.lower.as_deref()) {
+            (Some(model), Some(level)) => Some(format!("{model} at {level} effort")),
+            (Some(model), None) => Some(model.to_owned()),
+            (None, Some(level)) => Some(format!("{level} effort")),
+            (None, None) => None,
+        }
+    }
+
     /// Looks up what this login has in place of a release or a level that it lacks.
     pub(super) fn fit(&mut self, kind: ProviderKind, login: &AccountId, lists: &Lists) {
         (self.older, self.lower) = (None, None);
@@ -275,7 +317,7 @@ impl Kept {
             self.older = has.model;
         }
         if own.effort.is_some() && has.effort != self.effort {
-            self.lower = has.effort;
+            self.lower = Some(has.effort.unwrap_or_else(|| AUTO.into()));
         }
     }
 
@@ -297,7 +339,7 @@ impl Kept {
             ProviderKind::Claude => {
                 [AUTO, "low", "medium", "high", "xhigh", "max", "ultracode"].contains(word)
             }
-            _ => Effort::ALL.iter().any(|level| level.name() == *word),
+            _ => *word == AUTO || Effort::ALL.iter().any(|level| level.name() == *word),
         });
         for (start, words, is_model) in settings(kind, args).into_iter().rev() {
             let kept = if is_model {
@@ -471,6 +513,7 @@ mod tests {
         };
         let lists: Lists = serde_json::from_value(serde_json::json!({
             "claude:less": answer("claude-opus-5-5", &["low", "high"]),
+            "claude:fixed": answer("claude-opus-5-6", &[]),
             "claude:all": answer("claude-opus-5-6", &["low", "high", "max"]),
         }))
         .unwrap();
@@ -490,6 +533,8 @@ mod tests {
             "--model claude-opus-5-5 --effort high",
         );
         let mut own = kept("claude-opus-5-6", "max");
+        assert_eq!(launch(&mut own, "claude:fixed"), "--model claude-opus-5-6");
+        assert_eq!(launch(&mut own, "claude:all"), all);
         for _ in 0..2 {
             assert_eq!(launch(&mut own, "claude:less"), less);
             own.take_in(&says("claude-opus-5-5", "high"));
