@@ -341,13 +341,13 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Command::Release { id, json } => {
-            let token = crate::notification_cli::token(&client)?;
+            let token = crate::shared::token(&client).await?;
             let answer = release(&client, &token, &id).await?.ok_or(NO_ROUTE)?;
             print(&answer, line(&answer), json)?;
             Ok(0)
         }
         Command::Take { ask, timeout, json } => {
-            let token = crate::notification_cli::token(&client)?;
+            let token = crate::shared::token(&client).await?;
             let mut told = false;
             let answer = take(&client, &token, ask, timeout, |waiting| {
                 if !json && !told {
