@@ -50,8 +50,7 @@ class Home:
         self.x, self.bin = self.root / ".trial", self.root / ".local/bin"
         for folder in (self.x / "logs", self.x / "c", self.root / "tmp", self.root / "run", self.root / "work", self.bin, self.out):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for program in Path(programs).iterdir():
-            os.link(program, self.bin / program.name)  # macOS checks each new program for a second, but not a link to an old one
+        self.programs(programs)
         with socket.create_server(("127.0.0.1", 0)) as s:
             self.port = s.getsockname()[1]
         self.env = {
@@ -79,6 +78,12 @@ class Home:
         """Keeps a text beside the pictures of the screen, such as a pane of a session."""
         self.pictures += 1
         (self.out / f"{self.pictures:02}-{name}.txt").write_text(text)
+
+    def programs(self, folder):
+        """Puts these programs on the PATH, in place of older ones with the same names. The folder must lie under /tmp, too."""
+        for program in Path(folder).iterdir():
+            (self.bin / program.name).unlink(missing_ok=True)
+            os.link(program, self.bin / program.name)  # macOS checks each new program for a second, but not a link to an old one
 
     # Clients and their logins
 
@@ -225,13 +230,15 @@ class Home:
 
     def act(self, **what):
         """Sends the daemon a request that a screen could send. Good for getting somewhere, not for showing that a screen can."""
-        line = http.client.HTTPConnection("vapor", timeout=20)
+        line = http.client.HTTPConnection("localhost", timeout=20)
         line.sock = socket.socket(socket.AF_UNIX)
         line.sock.connect(f"{self.x}/d.sock")
         token = (self.root / ".local/share/vapor/local-token").read_text().strip()
         line.request("POST", "/v1/home/act", json.dumps(what), {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
         answer = json.loads(line.getresponse().read())
         line.close()
+        if "error" in answer:
+            raise Miss(f"the daemon says {answer} to {what}")
         return answer
 
     def start_session(self, prompt, model, effort="high", folder="work"):
