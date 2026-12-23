@@ -25,7 +25,7 @@ const REDACTED: &str = "•••";
 /// Programs whose first argument is a subcommand ("git push", "cargo test"). Every other
 /// program shows its name alone, because its first argument can be a host, a database,
 /// a file, or text.
-pub(crate) const SUBCOMMAND_PROGRAMS: &[&str] = &[
+const SUBCOMMAND_PROGRAMS: &[&str] = &[
     "brew",
     "bun",
     "bundle",
@@ -360,7 +360,7 @@ pub(crate) fn shell_script(args: &[String]) -> Option<&String> {
 
 /// A first argument that reads as a subcommand: lowercase letters, digits, and `-`, not
 /// a flag, at most 24 characters and three digits.
-pub(crate) fn is_subcommand_word(word: &str) -> bool {
+fn is_subcommand_word(word: &str) -> bool {
     !word.is_empty()
         && !word.starts_with('-')
         && word.len() <= 24

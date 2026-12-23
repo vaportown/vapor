@@ -43,6 +43,21 @@ fn a_tool_of_a_server_shows_the_server() {
 }
 
 #[test]
+fn a_name_with_a_key_in_it_shows_no_key() {
+    let key = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let labels = [
+        file("Reading", Some(&format!("/work/{key}"))),
+        file("Reading", Some(&format!("/work/{key}.txt"))),
+        command(&format!("{key} --all")),
+        command(&format!("git {key}")),
+        server(&format!("mcp__{key}__find")).unwrap(),
+    ];
+    for label in labels {
+        assert!(!label.contains("0123"), "{label}");
+    }
+}
+
+#[test]
 fn a_long_name_is_cut_where_the_line_ends() {
     let wide = file(
         "Reading",

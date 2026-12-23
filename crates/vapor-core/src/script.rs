@@ -3,14 +3,14 @@
 
 //! What a shell script runs, in a few words: `cargo test`, or `git add, commit, push`.
 //!
-//! A row shows this while a session's command runs. It has programs and the subcommands of
-//! those that take one, and never an argument. What stands in quotes, in a here-document, or in
-//! a comment is somebody's words, so [`label`] reads a script the way a shell does and can't
-//! take them for programs.
+//! A row shows this while a session's command runs. It has programs and the subcommands that
+//! they are known for, and never an argument. What stands in quotes, in a here-document, or in a
+//! comment is somebody's words, so [`label`] reads a script the way a shell does and can't take
+//! them for programs.
 
 use crate::activity::{
-    SHELL_KEYWORDS, SHELL_SETUP, SUBCOMMAND_PROGRAMS, WrapperFlags, file_name, is_subcommand_word,
-    redact, shell_script, skip_flags, strip_wrappers,
+    SHELL_KEYWORDS, SHELL_SETUP, WrapperFlags, file_name, redact, shell_script, skip_flags,
+    strip_wrappers,
 };
 
 /// Agents write whole programs and commit messages into a script. Nobody reads more than this.
@@ -39,11 +39,193 @@ const MORE_SETUP: &[&str] = &[
 const RUNNERS: &[&str] = &[
     "builtin", "bunx", "command", "exec", "nohup", "npx", "pnpx", "setsid", "uvx",
 ];
-/// These take a subcommand, too, beside those that `activity` knows.
-const MORE_PROGRAMS: &[&str] = &[
-    "bazel", "cumulus", "fly", "gradle", "jj", "just", "make", "mise", "nix", "rex", "ruff",
-    "turbo", "vercel", "vlint", "wrangler", "zig",
+/// Programs, and the subcommands that a label may have of them. Any other word after a program
+/// could be a host, a file, or a key, so the program then stands alone.
+const SUBCOMMANDS: &[(&str, &str)] = &[
+    (
+        "bazel",
+        "build clean coverage fetch info query run sync test",
+    ),
+    (
+        "brew",
+        "audit bundle cleanup create deps doctor fetch info install link list livecheck outdated \
+         pin reinstall search services style tap test uninstall unlink untap update upgrade uses",
+    ),
+    (
+        "bun",
+        "add audit create init install link outdated pm publish remove run test update upgrade why \
+         x",
+    ),
+    (
+        "bundle",
+        "add check config exec install lock outdated update",
+    ),
+    (
+        "cargo",
+        "add audit bench build check clean clippy deny doc expand fetch fix fmt fuzz init install \
+         kani llvm-cov machete metadata miri new nextest package publish remove run rustc search \
+         test tree uninstall update vendor watch xtask yank",
+    ),
+    (
+        "cumulus",
+        "affected candidates check chunks coverage explain probe record spec test",
+    ),
+    (
+        "deno",
+        "add bench bundle cache check compile coverage doc eval fmt info init install lint publish \
+         remove run serve task test types uninstall upgrade",
+    ),
+    (
+        "docker podman",
+        "attach build builder buildx commit compose container context cp create diff events exec \
+         export history image images import info inspect kill load login logout logs network pause \
+         port ps pull push rename restart rm rmi run save search start stats stop swarm system tag \
+         top unpause update version volume wait",
+    ),
+    (
+        "dotnet",
+        "add build clean format list new nuget pack publish remove restore run sln test tool watch \
+         workload",
+    ),
+    (
+        "flutter",
+        "analyze attach build clean config create devices doctor drive install pub run test \
+         upgrade",
+    ),
+    (
+        "fly flyctl",
+        "apps certs checks config console deploy doctor image info ips launch logs machine \
+         machines postgres proxy releases scale secrets services ssh status storage version \
+         volumes",
+    ),
+    (
+        "gh",
+        "alias api attestation auth browse cache codespace config extension gist issue label org \
+         pr project release repo ruleset run search secret ssh-key status variable workflow",
+    ),
+    (
+        "git",
+        "add am apply archive bisect blame branch bundle cat-file check-ignore checkout cherry \
+         cherry-pick clean clone commit commit-tree config describe diff diff-tree fetch \
+         for-each-ref format-patch fsck gc grep hash-object init lfs log ls-files ls-remote \
+         ls-tree maintenance merge merge-base merge-file merge-tree mv notes pull push range-diff \
+         read-tree rebase reflog remote repack replace rerere reset restore rev-list rev-parse \
+         revert rm shortlog show show-ref sparse-checkout stash status submodule switch \
+         symbolic-ref tag update-index update-ref worktree write-tree",
+    ),
+    (
+        "go",
+        "build clean doc env fix fmt generate get install list mod run telemetry test tool version \
+         vet work",
+    ),
+    (
+        "gradle gradlew",
+        "assemble bundle dependencies projects publish tasks wrapper",
+    ),
+    (
+        "helm",
+        "create dependency diff get history install lint list package plugin pull push registry \
+         repo rollback search show status template test uninstall upgrade verify",
+    ),
+    (
+        "jj",
+        "abandon absorb bookmark commit config describe diff duplicate edit evolog fix git log new \
+         next op prev rebase resolve restore revert show sparse split squash status tag undo \
+         workspace",
+    ),
+    (
+        "kubectl",
+        "annotate api-resources apply attach auth autoscale cluster-info config cordon cp create \
+         debug delete describe diff drain edit events exec explain expose get kustomize label logs \
+         patch port-forward proxy replace rollout run scale set taint top uncordon version wait",
+    ),
+    (
+        "mise",
+        "cache config current doctor env exec install latest link list ls outdated prune registry \
+         run search set settings tasks trust uninstall unset upgrade use where which",
+    ),
+    (
+        "mix",
+        "archive compile credo deps.compile deps.get deps.update dialyzer ecto.create \
+         ecto.gen.migration ecto.migrate ecto.reset ecto.rollback hex.publish new phx.gen.context \
+         phx.gen.schema phx.new phx.routes phx.server release run",
+    ),
+    (
+        "nix",
+        "build bundle copy develop eval flake fmt hash log profile registry repl run search shell \
+         store why-depends",
+    ),
+    (
+        "npm pnpm yarn",
+        "access add audit cache ci config create dedupe dlx exec explain init install link list \
+         login logout ls outdated pack patch pkg prune publish rebuild remove run search store \
+         uninstall unlink up update upgrade version view whoami why workspace workspaces",
+    ),
+    (
+        "pip pip3",
+        "cache check config download freeze index inspect install list search show uninstall wheel",
+    ),
+    (
+        "poetry",
+        "add build check config env export init install list lock new publish remove run search \
+         show sync update version",
+    ),
+    ("rex", "agent pane session status tab workspace worktree"),
+    ("ruff", "analyze check clean format rule server"),
+    (
+        "rustup",
+        "check component default doc override run show target toolchain uninstall update which",
+    ),
+    ("swift", "build format package run sdk test"),
+    (
+        "terraform tofu",
+        "apply console destroy fmt get graph import init login logout modules output plan \
+         providers refresh show state taint test untaint validate workspace",
+    ),
+    (
+        "turbo",
+        "daemon generate info link login ls prune query run unlink watch",
+    ),
+    (
+        "uv",
+        "add build cache export format init lock pip publish python remove run sync tool tree venv \
+         version",
+    ),
+    (
+        "vapor",
+        "agy ask claude codex completions daemon dispatch doctor event guide harness history land \
+         mission msg notification opencode prs rex search sessions settings telemetry trail update",
+    ),
+    (
+        "vercel",
+        "alias api build certs curl deploy dev dns domains env git init inspect install \
+         integration link list login logout logs ls project promote pull redeploy remove rollback \
+         switch target teams whoami",
+    ),
+    ("vlint", "map walk"),
+    (
+        "wrangler",
+        "build d1 delete deploy deployments dev hyperdrive init kv login logout pages queues r2 \
+         rollback secret tail triggers types versions whoami workflows",
+    ),
+    (
+        "xcodebuild",
+        "analyze archive build build-for-testing clean docbuild install test test-without-building",
+    ),
+    (
+        "zig",
+        "ast-check build build-exe build-lib build-obj cc env fetch fmt init run std targets test \
+         version",
+    ),
 ];
+/// These run what a project names itself. [`TASKS`] are names that many projects use.
+const TASK_RUNNERS: &[&str] = &[
+    "bun", "deno", "gradle", "gradlew", "just", "make", "mise", "mix", "npm", "pnpm", "turbo",
+    "yarn",
+];
+const TASKS: &str = "all bench build check ci clean coverage deploy dev docs e2e fmt format generate \
+                     install lint preview release run serve setup start test tests typecheck verify \
+                     watch";
 /// These look at something or prepare it. A label names one only when nothing else runs.
 const SMALL: &[&str] = &[
     "awk",
@@ -150,7 +332,8 @@ const GIT: WrapperFlags = WrapperFlags {
 pub fn label(script: &str) -> Option<String> {
     let mut names = Vec::new();
     collect(script, 0, &mut names);
-    // One call can stand without its subcommand because of an option nobody here knows.
+    // One call can stand without its subcommand, because nobody here knows it or an option
+    // before it.
     let vague = |at: usize| {
         let (program, sub): &Name = &names[at];
         let same = |(other, clear): &Name| other == program && clear.is_some();
@@ -269,17 +452,29 @@ fn name(words: &[String], own: &[String]) -> Option<Name> {
     {
         return Some((file, None));
     }
-    let known = [SUBCOMMAND_PROGRAMS, MORE_PROGRAMS];
-    let known = known.iter().any(|list| list.contains(&program.as_str()));
-    let at = match program.as_str() {
-        "git" => skip_flags(words, 1, &GIT, false),
-        // `cargo +nightly test`
-        "cargo" if words.get(1).is_some_and(|word| word.starts_with('+')) => Some(2),
-        _ => Some(1),
-    };
-    let sub = at.filter(|_| known).and_then(|at| words.get(at));
-    let sub = sub.filter(|word| is_subcommand_word(word)).cloned();
+    let sub = subcommand(&program, words);
     Some((program, sub))
+}
+
+/// What a program is told to do, if that is one of the words it is known for.
+fn subcommand(program: &str, words: &[String]) -> Option<String> {
+    let has = |list: &str, word: &str| list.split_whitespace().any(|known| known == word);
+    let at = match program {
+        "git" => skip_flags(words, 1, &GIT, false)?,
+        // `cargo +nightly test`
+        "cargo" if words.get(1).is_some_and(|word| word.starts_with('+')) => 2,
+        _ => 1,
+    };
+    let word = words.get(at)?;
+    let task = |word: &String| TASK_RUNNERS.contains(&program) && has(TASKS, word);
+    // `npm run build`
+    if matches!(word.as_str(), "run" | "task")
+        && let Some(name) = words.get(at + 1).filter(|name| task(name))
+    {
+        return Some(format!("{word} {name}"));
+    }
+    let known = |(programs, known): &(&str, &str)| has(programs, program) && has(known, word);
+    (task(word) || SUBCOMMANDS.iter().any(known)).then(|| word.clone())
 }
 
 /// The file or the Python module that an interpreter runs.

@@ -22,6 +22,21 @@ fn a_label_has_programs_and_subcommands_and_no_argument() {
 }
 
 #[test]
+fn a_word_that_nobody_knows_never_shows() {
+    shows("git zebra", "git");
+    shows("make zebra", "make");
+    shows("npm run zebra", "npm run");
+    shows("npm run build", "npm run build");
+    shows("pnpm build", "pnpm build");
+    shows("gh zebra && gh pr view", "gh pr");
+    // A key, a host, and a file can all look like a subcommand.
+    shows("vercel 0a1b2c", "vercel");
+    shows("docker localhost", "docker");
+    shows("just notes", "just");
+    shows("cargo --config zebra test", "cargo");
+}
+
+#[test]
 fn a_label_names_what_runs_in_its_order() {
     shows("git fetch && cargo test", "git fetch, cargo test");
     shows(
@@ -181,7 +196,27 @@ fn escaped(text: &str, these: &str) -> String {
     out
 }
 
+/// Every program with subcommands, apart from those that also run a file by its name.
+fn programs() -> impl Strategy<Value = &'static str> {
+    let names = SUBCOMMANDS.iter().flat_map(|(names, _)| names.split(' '));
+    let names = names.chain(TASK_RUNNERS.iter().copied());
+    let names: Vec<_> = names.filter(|name| !INTERPRETERS.contains(name)).collect();
+    proptest::sample::select(names)
+}
+
 proptest! {
+    #[test]
+    fn a_program_with_an_unknown_word_stands_alone(
+        program in programs(),
+        word in "zz[a-z0-9.:/@_-]{0,20}",
+    ) {
+        for script in [format!("{program} {word}"), format!("{program} {word} test")] {
+            prop_assert_eq!(super::label(&script).as_deref(), Some(program), "{}", script);
+        }
+        let label = super::label(&format!("{program} run {word}")).unwrap();
+        prop_assert!(!label.contains("zz"), "{}", label);
+    }
+
     #[test]
     fn no_word_of_a_text_ever_shows(text in prose()) {
         let single = text.replace('\'', "");

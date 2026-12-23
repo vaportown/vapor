@@ -9,6 +9,7 @@
 use super::acts;
 use vapor_core::activity::file_name;
 use vapor_core::script;
+use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::Secs;
 
 /// The most cells that the words take.
@@ -110,15 +111,18 @@ pub(super) fn server(tool: &str) -> Option<String> {
     let server = ["claude_ai_", "plugin_"]
         .iter()
         .find_map(|from| server.strip_prefix(from))
-        .unwrap_or(server);
-    let server = server.replace('_', " ");
-    (!server.trim().is_empty()).then(|| short(&format!("Using {}", server.trim())))
+        .unwrap_or(server)
+        .trim_matches('_');
+    // A key is known by its `_`, so that goes last.
+    let using = || short(&format!("Using {server}")).replace('_', " ");
+    (!server.is_empty()).then(using)
 }
 
-/// Text that fits, whatever is in it. Wide signs take two cells, and nothing here knows which
-/// ones are, so each one that could be counts as two.
+/// Text that fits and that anybody may see, whatever is in it. Wide signs take two cells, and
+/// nothing here knows which ones are, so each one that could be counts as two.
 fn short(text: &str) -> String {
     let wide = |c: char| 1 + usize::from(c >= '\u{1100}');
+    let text = redact_secrets(text);
     let text: String = text.chars().filter(|c| !acts(*c)).collect();
     if text.chars().map(wide).sum::<usize>() <= CELLS {
         return text;
