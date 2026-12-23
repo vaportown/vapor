@@ -537,6 +537,7 @@ fn matches_inline_limit_words(first: &str, cont: &[String]) -> bool {
         "You've hit your limit",
         "You've hit your usage limit",
         "You've hit your session limit",
+        "You've hit your org's monthly spend limit · contact your admin to increase it",
         "You've hit your channel's monthly spend limit.",
         "You're out of usage credits · /usage-credits to buy more",
         "You're out of usage credits. Switch to another model",
@@ -586,7 +587,19 @@ fn follows_answer_or_tool_call(before: &[String]) -> bool {
     false
 }
 
-fn inline_limit_ending_at(above: &[String], end: usize) -> Option<&[String]> {
+/// The editor leaves only a few rows below the refusal. A menu can leave a
+/// whole pane of blank rows. In either case only one helper status can follow.
+fn last_inline_limit(above: &[String], tail_rows: usize) -> Option<&[String]> {
+    let mut rows = above
+        .iter()
+        .enumerate()
+        .rev()
+        .take(tail_rows)
+        .filter(|(_, row)| !is_blank(row));
+    let (mut end, row) = rows.next()?;
+    if waiting_for_helpers(row) {
+        end = rows.next()?.0;
+    }
     let earliest = end.saturating_sub(INLINE_LIMIT_ROWS - 1);
     for start in (earliest..=end).rev() {
         if let Some((lead, body)) = inline_gutter_body(&above[start]) {
@@ -612,28 +625,37 @@ fn inline_limit_ending_at(above: &[String], end: usize) -> Option<&[String]> {
     None
 }
 
-/// Claude Code's `<synthetic>` usage-limit response drawn inline under `⎿` right above an
-/// idle composer's top rule (`You've hit your weekly limit · resets ...`).
-fn inline_limit_notice(above: &[String]) -> bool {
-    let Some(end) = (above.len().saturating_sub(4)..above.len())
-        .rev()
-        .find(|&r| !is_blank(&above[r]))
+/// The main turn can stop while Claude waits for background work to finish.
+/// This status starts at the left margin, unlike a quoted line in a reply.
+fn waiting_for_helpers(row: &str) -> bool {
+    let Some((count, what)) = row
+        .trim_end()
+        .strip_prefix("✻ Waiting for ")
+        .and_then(|rest| rest.split_once(' '))
     else {
         return false;
     };
-    if inline_limit_ending_at(above, end).is_some() {
-        return true;
+    match count.parse::<u32>() {
+        Ok(1) => matches!(
+            what,
+            "background agent to finish" | "dynamic workflow to finish"
+        ),
+        Ok(2..) => matches!(
+            what,
+            "background agents to finish" | "dynamic workflows to finish"
+        ),
+        _ => false,
     }
-    if end + 1 == above.len() && is_composer_top_banner(&above[end]) {
-        let before = &above[..end];
-        if let Some(prev_end) = (before.len().saturating_sub(4)..before.len())
-            .rev()
-            .find(|&r| !is_blank(&before[r]))
-        {
-            return inline_limit_ending_at(before, prev_end).is_some();
-        }
-    }
-    false
+}
+
+/// Claude Code's inline `⎿` refusal above an idle editor. Only the client's
+/// own banner and background status can stand between them.
+fn inline_limit_notice(above: &[String]) -> bool {
+    let above = match above.split_last() {
+        Some((banner, rest)) if is_composer_top_banner(banner) => rest,
+        _ => above,
+    };
+    last_inline_limit(above, 4).is_some()
 }
 
 /// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
@@ -871,8 +893,7 @@ pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
         if !is_frame_rule(rule, '▔') && !is_frame_rule(rule, '─') {
             return None;
         }
-        let end = above.iter().rposition(|row| !is_blank(row))?;
-        inline_limit_ending_at(above, end)?
+        last_inline_limit(above, above.len())?
     } else {
         let heading = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
         heading
@@ -2140,6 +2161,17 @@ mod tests {
             named("Sonnet")
         );
         assert_eq!(menu(&[notice, RULE, question]), named("Sonnet"));
+        assert_eq!(
+            menu(&[
+                notice,
+                "",
+                "✻ Waiting for 2 background agents to finish",
+                "",
+                RULE,
+                question
+            ]),
+            named("Sonnet")
+        );
         // A real wait menu can follow a tool that printed a different model's limit.
         for quote in ["⏺ Bash(cat notice.txt)", "⏺ The previous error was"] {
             assert_eq!(menu(&[quote, notice, "", RULE, question]), None);
@@ -2275,6 +2307,89 @@ mod tests {
         ] {
             assert!(!asked(rows), "{rows:?}");
         }
+    }
+
+    /// Claude Code 2.1.357 can show background work under a refusal.
+    /// These rows come from separate frames in the helper recordings.
+    #[test]
+    fn a_refusal_above_a_row_about_background_agents_stops_the_session() {
+        use crate::ClaudeCodeState::{ClientResetWait, EmptyInputBox, Unknown, Working};
+        let mut rows = screen(&[
+            "❯ Now do the long task.",
+            "  ⎿  You've hit your weekly limit · resets Dec 26 at 2:02pm (UTC)",
+            "",
+            "✻ Waiting for 1 background agent to finish",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+        ]);
+        assert_eq!(crate::classify_claude_code_lines(&rows), ClientResetWait);
+        for status in [
+            "✻ Waiting for 2 background agents to finish",
+            "✻ Waiting for 1 dynamic workflow to finish",
+        ] {
+            rows[3] = status.into();
+            assert_eq!(crate::classify_claude_code_lines(&rows), ClientResetWait);
+        }
+        for other in [
+            "⏺ Waiting for 1 background agent to finish",
+            "  ✻ Waiting for 1 background agent to finish",
+            "✻ Waiting for 0 background agents to finish",
+            "✻ Waiting for 1 background agent to finish later",
+        ] {
+            rows[3] = other.into();
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                EmptyInputBox,
+                "{other}"
+            );
+        }
+        rows[3] = "✻ Waiting for 1 background agent to finish".into();
+        rows[6] = "❯ draft".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), Unknown);
+        rows[6] = "❯ ".into();
+        rows[8] = "  esc to interrupt".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), Working);
+        rows[8] = "  ? for shortcuts".into();
+        rows[0] = "⏺ Bash(cat notice.txt)".into();
+        assert_eq!(crate::classify_claude_code_lines(&rows), EmptyInputBox);
+    }
+
+    /// These refusals use Claude Code 2.1.357's strings in synthetic frames.
+    #[test]
+    fn refusals_without_a_reset_time_stop_the_session() {
+        for words in [
+            "You've hit your org's monthly spend limit · contact your admin to increase it",
+            "You've hit your channel's monthly spend limit.",
+            "You're out of usage credits. /model to switch models.",
+        ] {
+            let refusal = format!("  ⎿  {words}");
+            let rows = screen(&[
+                "❯ ship the patch",
+                &refusal,
+                "",
+                RULE,
+                "❯ ",
+                RULE,
+                "  ? for shortcuts",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                crate::ClaudeCodeState::ClientResetWait,
+                "{words}"
+            );
+        }
+        let first = "  ⎿  You’ve hit your org’s monthly spend limit ·";
+        assert!(inline_limit_notice(&screen(&[
+            first,
+            "     contact your admin to increase it"
+        ])));
+        assert!(!inline_limit_notice(&screen(&[
+            first,
+            "     contact your admin"
+        ])));
     }
 
     #[test]
