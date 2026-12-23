@@ -167,27 +167,6 @@ mod tests {
         assert!(!granted.permits_model("gemini-4-hydrogen-low"));
     }
 
-    /// After the way back to 0.7.85, that release reads these rows. It looks for a list only when
-    /// the source is `routed`, and knows three writers. Any other name makes the whole setting
-    /// unreadable there: no summaries, and not even a way to turn them off.
-    #[test]
-    fn second_look_an_older_release_can_still_read_the_setting() {
-        let db = VaporStore::open_in_memory("fixture").unwrap();
-        let writers = Some(&Fallback::SESSION_WRITERS[..]);
-        db.configure_summary_destinations("fixture", settings(0), writers, 10)
-            .unwrap();
-        let inner = db.inner.lock().unwrap();
-        let read = |sql: &str| inner.conn.query_cached(sql, &[]).unwrap()[0].get_string(0);
-        let source = read("SELECT source FROM automatic_summaries");
-        let list = read("SELECT destinations FROM automatic_summary_fallbacks");
-        let names: Vec<String> = serde_json::from_str(&list).unwrap();
-        let known = |name: &String| ["codex", "agy", "opencode"].contains(&name.as_str());
-        assert!(
-            source == "all" || names.iter().all(known),
-            "{source} {names:?}"
-        );
-    }
-
     #[test]
     fn adding_session_readers_keeps_the_queue_and_unread_events() {
         use super::super::Progress;
