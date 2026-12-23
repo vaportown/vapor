@@ -27,18 +27,15 @@ pub struct Margins {
 }
 
 impl Margins {
-    /// A pane with a single column.
+    /// A pane with a single column. One cell stays empty at the right.
     pub fn of(cols: u16) -> Self {
+        // A wider pane never has less room than a narrower one.
+        let left = if cols <= 51 { 2 } else { 3 };
         Self {
             from: 0,
             cols,
-            left: if cols <= 51 { 2 } else { 3 },
-            // A wider pane never has less room than a narrower one.
-            width: if cols <= 50 {
-                cols.saturating_sub(3)
-            } else {
-                (cols - 5).clamp(48, WIDEST)
-            },
+            left,
+            width: cols.saturating_sub(left + 1).min(WIDEST),
         }
     }
 
@@ -46,7 +43,7 @@ impl Margins {
     pub const fn around(from: u16, width: u16) -> Self {
         Self {
             from,
-            cols: width + 5,
+            cols: width + 4,
             left: from + 3,
             width,
         }
@@ -73,7 +70,7 @@ impl Margins {
 
     /// The cells of a line that runs through the column, and of the shade behind a heading.
     pub fn across(&self) -> Range<u16> {
-        self.from..self.end().min(self.left + self.width + 2)
+        self.from..self.end().min(self.left + self.width + 1)
     }
 
     fn holds(&self, col: u16) -> bool {
@@ -915,7 +912,7 @@ mod tests {
         );
         assert_eq!(
             drawn(choice(), 60),
-            "|   Claude  Opus  high                                  api  |"
+            "|   Claude  Opus  high                                   api |"
         );
         let press = |text| Piece::tap(Tone::Text, text, "it");
         let answers = Line::new("", vec![press(" Allow once ")]).right(vec![press(" Open ")]);
@@ -971,11 +968,16 @@ mod tests {
         for cols in 1..200 {
             let (a, b) = (Margins::of(cols), Margins::of(cols + 1));
             assert!(a.width <= b.width, "{cols}");
-            assert!(a.width == 0 || a.left + a.width < cols + 1, "{cols}");
+            assert!(a.width == 0 || a.left + a.width < cols, "{cols}");
         }
-        assert_eq!(Margins::of(50).width, 47);
-        assert_eq!(Margins::of(80).width, 75);
+        assert_eq!(Margins::of(40).width, 37);
+        assert_eq!(Margins::of(54).width, 50);
         assert_eq!(Margins::of(200).width, 100);
+        // A line runs through all of a pane, and in a very wide one as far as the words go.
+        assert_eq!(Margins::of(40).across(), 0..40);
+        assert_eq!(Margins::of(54).across(), 0..54);
+        assert_eq!(Margins::of(200).across(), 0..104);
+        assert_eq!(Margins::around(60, 40).across(), 60..104);
     }
 
     fn lines(key: &str, texts: &[&str]) -> Vec<Line> {
@@ -1213,7 +1215,7 @@ mod tests {
         assert_eq!(frame.at(70, 0), None, "the first row is blank");
         assert_eq!(frame.at(70, 11), None, "and so is the last one");
         // Each has its line: 6 rows of 22 from the start, and 10 of 20 from the fourth on.
-        assert_eq!(frame.thumbs, [(69, 6..7), (119, 2..7)]);
+        assert_eq!(frame.thumbs, [(69, 6..7), (118, 2..7)]);
     }
 
     // [screen.rows]
@@ -1294,10 +1296,7 @@ mod tests {
             ..Group::default()
         };
         let wall = Wall::new(vec![group], 2, 6, Height::Three);
-        let first = Margins {
-            cols: 14,
-            ..Margins::around(60, 10)
-        };
+        let first = Margins::around(60, 10);
         let tile = |key: &str, rows| {
             let row = |n| Line {
                 tap: (n == 0).then(|| Tap(format!("open {key}"))),

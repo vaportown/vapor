@@ -5,7 +5,7 @@
 
 use crate::bar;
 use crate::grid::{Grid, Safe};
-use crate::layout::{Frame, Region, Row, Spot, What, is_pill};
+use crate::layout::{Frame, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
 use crate::theme::{ACCENT, Look, Paint, Paper, Rgb, Theme};
@@ -558,14 +558,13 @@ mod tests {
             let frame = stack.place(30, 6, &mut Scroll::default());
             let canvas = Canvas::new(&frame, 6, &theme());
             let runs = canvas.grid.runs().into_iter();
-            let signs = runs.filter(|run| run.x == 0 && !run.text.trim().is_empty());
-            let signs: Vec<_> = signs
-                .map(|run| (run.y, run.text.trim().to_owned(), run.look.ink == orange))
-                .collect();
+            let signs = runs.filter(|run| run.text.contains(FIELD));
             signs
+                .map(|run| (run.y, run.look.ink == orange))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(signs(Some(2)), [(1, "❯".to_owned(), true)]);
-        assert_eq!(signs(None), [(1, "❯".to_owned(), false)]);
+        assert_eq!(signs(Some(2)), [(1, true)]);
+        assert_eq!(signs(None), [(1, false)]);
     }
 
     #[test]

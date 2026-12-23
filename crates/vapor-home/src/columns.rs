@@ -23,8 +23,12 @@ pub const HIGH: u16 = 60;
 const FIRST: u16 = 61;
 /// Cells for the words of one tile, at least and at most.
 const TILE: (u16, u16) = (47, 60);
-/// Empty cells between two tiles.
-const GAP: u16 = 4;
+/// Cells for the words of the small screen beside other columns, as many as in a pane of 54.
+const MAIN: u16 = 50;
+/// Empty cells between two columns, about as wide as an empty row is high.
+const APART: u16 = 2;
+/// Cells around the words of a column.
+const AROUND: u16 = 4;
 /// Cells for the words of the preview: at least beside several tiles, and at most.
 const PREVIEW: (u16, u16) = (50, 81);
 
@@ -67,34 +71,31 @@ impl Columns {
         if cols < TWO {
             return Self::one(cols);
         }
-        let main = Margins::around(0, if cols < MANY { 48 } else { 56 });
-        // What is left for words, without the margins of the preview.
-        let rest = cols - main.end() - 5;
+        let main = Margins::around(0, MAIN);
+        // What is left for words.
+        let rest = cols - main.end() - APART - AROUND;
         if cols < THREE {
-            let side = Margins::around(main.end(), rest.min(PREVIEW.1));
+            let side = Margins::around(main.end() + APART, rest.min(PREVIEW.1));
             return Self {
                 main,
                 side: Some(side),
                 tiles: None,
             };
         }
-        let rest = rest - 5;
+        let rest = rest - APART - AROUND;
         let across = match cols {
             ..MANY => 1,
-            _ => ((rest + GAP - PREVIEW.0) / (TILE.0 + GAP)).max(1),
+            _ => ((rest + AROUND - PREVIEW.0) / (TILE.0 + AROUND)).max(1),
         };
-        let gaps = GAP * (across - 1);
+        let gaps = AROUND * (across - 1);
         let side = match across {
             1 => rest - rest.div_ceil(2).min(TILE.1),
             // The preview gets most of what the tiles don't need, because it is for reading.
             _ => PREVIEW.0 + (rest - TILE.0 * across - gaps - PREVIEW.0) * 4 / 5,
         };
-        let side = Margins::around(main.end(), side.min(PREVIEW.1));
+        let side = Margins::around(main.end() + APART, side.min(PREVIEW.1));
         let tile = ((rest - side.width - gaps) / across).min(TILE.1);
-        let first = Margins {
-            cols: tile + GAP,
-            ..Margins::around(side.end(), tile)
-        };
+        let first = Margins::around(side.end() + APART, tile);
         Self {
             main,
             side: Some(side),
@@ -447,16 +448,18 @@ mod tests {
     // [screen.wide]
     #[test]
     fn a_wider_pane_adds_columns_at_the_right() {
-        assert_eq!(cells(99), [(3, 94)]);
-        assert_eq!(cells(104), [(3, 48), (56, 46)]);
-        assert_eq!(cells(149), [(3, 48), (56, 81)]);
-        assert_eq!(cells(156), [(3, 48), (56, 46), (107, 47)]);
-        assert_eq!(cells(199), [(3, 48), (56, 76), (137, 60)]);
-        assert_eq!(cells(219), [(3, 56), (64, 50), (119, 47), (170, 47)]);
-        let tiles = [(150, 51), (205, 51), (260, 51)];
-        assert_eq!(cells(315), [&[(3, 56), (64, 81)][..], &tiles].concat());
-        let tiles = [(150, 49), (203, 49), (256, 49), (309, 49)];
-        assert_eq!(cells(360), [&[(3, 56), (64, 81)][..], &tiles].concat());
+        assert_eq!(cells(99), [(3, 95)]);
+        assert_eq!(cells(104), [(3, 50), (59, 44)]);
+        assert_eq!(cells(149), [(3, 50), (59, 81)]);
+        assert_eq!(cells(156), [(3, 50), (59, 45), (110, 45)]);
+        assert_eq!(cells(199), [(3, 50), (59, 73), (138, 60)]);
+        assert_eq!(cells(219), [(3, 50), (59, 54), (119, 47), (170, 47)]);
+        let tiles = [(146, 53), (203, 53), (260, 53)];
+        assert_eq!(cells(315), [&[(3, 50), (59, 81)][..], &tiles].concat());
+        let tiles = [(146, 50), (200, 50), (254, 50), (308, 50)];
+        assert_eq!(cells(360), [&[(3, 50), (59, 81)][..], &tiles].concat());
+        // The first one is the pane that the drawings show.
+        assert_eq!(Columns::of(104).main, Margins::of(54));
     }
 
     fn name(key: &str) -> Option<Line> {
@@ -648,13 +651,13 @@ mod tests {
         fn columns_fit_and_never_touch(cols in 0_u16..1_200) {
             let all = cells(cols);
             for pair in all.windows(2) {
-                prop_assert!(pair[0].0 + pair[0].1 + GAP <= pair[1].0, "{all:?}");
+                prop_assert!(pair[0].0 + pair[0].1 + AROUND <= pair[1].0, "{all:?}");
             }
             if let Some((left, width)) = all.last().filter(|_| all.len() > 1) {
                 prop_assert!(left + width + 2 <= cols, "{all:?}");
             }
             for (left, width) in all.iter().skip(1) {
-                prop_assert!((42..=PREVIEW.1).contains(width), "{left} {all:?}");
+                prop_assert!((40..=PREVIEW.1).contains(width), "{left} {all:?}");
             }
         }
 

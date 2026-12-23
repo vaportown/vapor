@@ -260,7 +260,7 @@ struct Stage {
 }
 
 /// Where the preview begins in a pane with two columns.
-const BESIDE: usize = 53;
+const BESIDE: usize = 56;
 const PROMPT: usize = 0;
 const QUEUE: usize = 1;
 const SESSIONS: usize = 2;
@@ -1220,10 +1220,10 @@ fn the_wheel_moves_the_column_that_it_is_over() {
     };
     stage.point(Which::Sessions, "alpha", 1_000);
     let before = lists(&mut stage);
-    stage.screen.input(Input::Wheel { by: 3, col: 53 }, 1_000);
+    stage.screen.input(Input::Wheel { by: 3, col: 56 }, 1_000);
     assert_eq!(stage.beside(), "alpha more 3");
     assert_eq!(lists(&mut stage), before);
-    stage.screen.input(Input::Wheel { by: 3, col: 52 }, 1_000);
+    stage.screen.input(Input::Wheel { by: 3, col: 55 }, 1_000);
     assert_eq!(stage.beside(), "alpha more 3");
     // Another item starts at its top.
     stage.point(Which::Sessions, "beta", 1_100);
