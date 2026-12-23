@@ -20,9 +20,8 @@ use crate::theme::{Colors, Depth, Rgb, Theme};
 use crate::view::Which;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
@@ -54,6 +53,8 @@ pub struct Options {
     pub setup: Option<Arc<dyn Computer>>,
     /// The folder where the person typed `vapor`, for the next prompt.
     pub folder: Option<String>,
+    /// Shared with the socket reader so a stopped terminal also stops the feed.
+    pub feed: Option<FeedLimit>,
 }
 
 impl Default for Options {
@@ -67,6 +68,7 @@ impl Default for Options {
             motion: true,
             setup: None,
             folder: None,
+            feed: None,
         }
     }
 }
@@ -95,6 +97,7 @@ impl Options {
             terminal: format!("{program} {term}"),
             setup: None,
             folder: None,
+            feed: None,
         }
     }
 }
@@ -247,13 +250,10 @@ fn drive_loop<'a>(
         host.write(pictures::ASK.as_bytes())?;
     }
     host.listen(into.clone());
-    let mut feed = Feed {
-        opened: Arc::default(),
-        into: into.clone(),
-    };
+    let mut feed = Feed::new(into.clone(), options.feed.clone().unwrap_or_default());
     feed.open(link);
     let (replies, answered) = channel();
-    forward(answered, into, 0, None);
+    forward(answered, into, None);
     let keeper = options.saved.clone().map(|path| {
         let (into, saves) = channel();
         let replies = replies.clone();
@@ -293,7 +293,7 @@ fn drive_loop<'a>(
                     // In Rex this may be another device that took over, with other colors.
                     host.write(ASK_COLORS.as_bytes())?;
                 }
-                Event::Daemon(opened, _) if opened != 0 && opened != feed.newest() => {}
+                Event::Daemon(opened, _) if !feed.accept(opened) => {}
                 Event::Daemon(_, from) => {
                     if matches!(&from, FromDaemon::Reply(number, _) if starting == Some(*number)) {
                         starting = None;
@@ -393,6 +393,7 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
+        feed.drawn(link, &screen);
     };
     let _ = host.write(painter.close().as_bytes());
     if let Some(into) = keeper {
@@ -492,39 +493,119 @@ impl Clock for Real {
     }
 }
 
-/// The daemon's feed. When a change went missing it is opened again, and what the earlier
-/// one still sends doesn't count.
+/// At twenty updates per second this also covers the pause after a key.
+const BACKLOG: u64 = 12;
+
+#[derive(Debug, Default)]
+struct Progress {
+    opened: u64,
+    drawn: u64,
+    full: bool,
+}
+
+/// The socket and the forwarding thread count the same messages. Neither can get
+/// more than one backlog ahead of the last frame, even if the other thread stops.
+#[derive(Clone, Debug, Default)]
+pub struct FeedLimit(Arc<Mutex<Progress>>);
+
+impl FeedLimit {
+    pub fn reader(&self) -> FeedReader {
+        FeedReader {
+            limit: self.clone(),
+            opened: self.0.lock().unwrap().opened,
+            sent: 0,
+        }
+    }
+}
+
+pub struct FeedReader {
+    limit: FeedLimit,
+    opened: u64,
+    sent: u64,
+}
+
+impl FeedReader {
+    /// Stop reading on overflow. The screen will ask for a new snapshot when it catches up.
+    pub fn admit(&mut self) -> bool {
+        let mut progress = self.limit.0.lock().unwrap();
+        if progress.opened != self.opened {
+            return false;
+        }
+        if self.sent >= progress.drawn + BACKLOG {
+            progress.full = true;
+            return false;
+        }
+        self.sent += 1;
+        true
+    }
+}
+
 struct Feed {
-    opened: Arc<AtomicU64>,
+    limit: FeedLimit,
+    opened: u64,
+    seen: u64,
     into: Sender<Event>,
 }
 
 impl Feed {
-    fn newest(&self) -> u64 {
-        self.opened.load(SeqCst)
+    fn new(into: Sender<Event>, limit: FeedLimit) -> Self {
+        Self {
+            into,
+            limit,
+            opened: 0,
+            seen: 0,
+        }
     }
 
     fn open(&mut self, link: &dyn Link) {
-        let number = self.opened.fetch_add(1, SeqCst) + 1;
+        self.opened += 1;
+        self.seen = 0;
+        *self.limit.0.lock().unwrap() = Progress {
+            opened: self.opened,
+            ..Progress::default()
+        };
         let (into, from) = channel();
         link.listen(into);
-        forward(from, self.into.clone(), number, Some(self.opened.clone()));
+        forward(from, self.into.clone(), Some(self.limit.reader()));
+    }
+
+    fn accept(&mut self, opened: u64) -> bool {
+        if opened == 0 {
+            return true; // Replies are independent of the feed.
+        }
+        if opened != self.opened {
+            return false;
+        }
+        self.seen += 1;
+        true
+    }
+
+    fn drawn(&mut self, link: &dyn Link, screen: &Screen) {
+        // Changes deferred while the person types still count against the limit.
+        if screen.wake_at().is_some() {
+            return;
+        }
+        let mut progress = self.limit.0.lock().unwrap();
+        if !progress.full {
+            progress.drawn = self.seen;
+        } else if self.seen == progress.drawn + BACKLOG {
+            // Drain this opening before another one can fill the queue.
+            drop(progress);
+            self.open(link);
+        }
     }
 }
 
 /// Passes the daemon's messages into the loop's one channel. It ends with the loop, or when
 /// a newer feed took its place.
-fn forward(
-    from: Receiver<FromDaemon>,
-    into: Sender<Event>,
-    number: u64,
-    newest: Option<Arc<AtomicU64>>,
-) {
+fn forward(from: Receiver<FromDaemon>, into: Sender<Event>, mut reader: Option<FeedReader>) {
     thread::spawn(move || {
         raise_priority();
+        let number = reader.as_ref().map_or(0, |r| r.opened);
         for message in from {
-            let old = newest.as_ref().is_some_and(|n| n.load(SeqCst) != number);
-            if old || into.send(Event::Daemon(number, message)).is_err() {
+            if reader.as_mut().is_some_and(|r| !r.admit())
+                || into.send(Event::Daemon(number, message)).is_err()
+            {
                 return;
             }
         }
@@ -538,7 +619,6 @@ mod tests {
     use crate::sample;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
-    use std::sync::Mutex;
     use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeReply, HomeRequest};
     use vapor_vt::VtScreen;
 
@@ -653,6 +733,124 @@ mod tests {
             version,
             ..HomeChange::default()
         })))
+    }
+
+    #[test]
+    fn a_full_feed_keeps_replies_and_reopens_once_the_screen_can_draw() {
+        let (into, events) = channel();
+        let (opened, feeds) = channel();
+        let link = Feeds::new(opened);
+        let mut feed = Feed::new(into.clone(), FeedLimit::default());
+        feed.open(&link);
+        let first = feeds.try_recv().unwrap();
+        let mut reader = feed.limit.reader();
+        let mut screen = Screen::new(screen::parts(), None, None);
+        screen.input(Input::Paste("typing".into()), 100);
+        for version in 1..=BACKLOG {
+            assert!(reader.admit());
+            first.send(change(version)).unwrap();
+        }
+        assert!(!reader.admit());
+        drop(first);
+        let (answers, from) = channel();
+        forward(from, into, None);
+        answers.send(FromDaemon::Reply(7, HomeReply::Done)).unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(20)).unwrap();
+        let mut replied = false;
+        for _ in 0..=BACKLOG {
+            match next() {
+                Event::Daemon(0, FromDaemon::Reply(7, HomeReply::Done)) => replied = feed.accept(0),
+                Event::Daemon(1, event @ FromDaemon::Event(_)) if feed.accept(1) => {
+                    screen.daemon(event, 101)
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(replied);
+        assert_eq!(feed.seen, BACKLOG);
+        feed.drawn(&link, &screen);
+        assert!(feeds.try_recv().is_err(), "changes still wait behind a key");
+        screen.settle(1_000);
+        feed.drawn(&link, &screen);
+        let new = feeds.try_recv().unwrap();
+        assert!(!reader.admit(), "the previous feed is closed");
+        assert!(!feed.accept(1));
+        // A terminal that keeps up can read past the limit without another opening.
+        let mut reader = feed.limit.reader();
+        for version in 1..=2 * BACKLOG {
+            assert!(reader.admit());
+            new.send(change(version)).unwrap();
+            let Event::Daemon(opened, _) = next() else {
+                panic!("expected a feed event")
+            };
+            assert!(feed.accept(opened));
+            feed.drawn(&link, &screen);
+        }
+        assert!(feeds.try_recv().is_err());
+    }
+
+    // One simulated minute at the daemon's 50 ms pace. Every session changes every time.
+    const UPDATES: u64 = 60 * 20;
+
+    fn unread_minute(limited: bool) -> Receiver<FromDaemon> {
+        let (into, unread) = channel();
+        let mut reader = FeedLimit::default().reader();
+        let mut session = sample::busy().sessions.remove(0);
+        session.state = vapor_proto::home::SessionState::Working;
+        session.summary = "x".repeat(1024);
+        let mut change = HomeChange {
+            sessions: (0..40)
+                .map(|i| {
+                    session.id = format!("session-{i}");
+                    session.clone()
+                })
+                .collect(),
+            ..HomeChange::default()
+        };
+        for version in 1..=UPDATES {
+            change.version = version;
+            for session in &mut change.sessions {
+                session.updated = version;
+            }
+            if !limited || reader.admit() {
+                let event = HomeEvent::Change(Box::new(change.clone()));
+                into.send(FromDaemon::Event(event)).unwrap();
+            }
+        }
+        unread
+    }
+
+    #[test]
+    fn forty_busy_sessions_cannot_fill_a_minute_of_unread_updates() {
+        let mut bytes = 0;
+        for message in unread_minute(true) {
+            let FromDaemon::Event(HomeEvent::Change(change)) = message else {
+                panic!("expected a change");
+            };
+            bytes += change
+                .sessions
+                .iter()
+                .map(|s| s.summary.len())
+                .sum::<usize>();
+        }
+        assert_eq!(bytes, 12 * 40 * 1024);
+    }
+
+    #[test]
+    #[ignore = "Measures process memory in the lane's release build"]
+    fn memory_for_a_minute_of_unread_updates() {
+        let memory = || vapor_os::process::footprint_bytes(std::process::id()).unwrap();
+        for (name, limited, expected) in [("bounded", true, BACKLOG), ("original", false, UPDATES)]
+        {
+            let before = memory();
+            let unread = unread_minute(limited);
+            let after = memory();
+            assert_eq!(unread.into_iter().count() as u64, expected);
+            println!(
+                "PERF_METRIC home_unread_{name}_bytes={}",
+                after.saturating_sub(before)
+            );
+        }
     }
 
     #[test]
