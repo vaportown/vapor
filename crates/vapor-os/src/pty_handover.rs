@@ -53,8 +53,8 @@ pub fn close_on_exec(fd: i32) -> io::Result<()> {
 }
 
 /// A pipe holding `bytes`, closed for writing, whose read end stays open across `exec`.
-/// Returns the read end. `bytes` must fit in the pipe's buffer, which holds at least
-/// 4096 bytes everywhere and 16 KiB or more on macOS and Linux.
+/// Returns the read end. More than the pipe's buffer takes is an error: nobody reads it before
+/// the `exec`. macOS and Linux take 64 KiB.
 pub fn payload_pipe(bytes: &[u8]) -> io::Result<i32> {
     #[cfg(unix)]
     {
@@ -128,25 +128,7 @@ mod imp {
     }
 
     pub(super) fn payload_pipe(bytes: &[u8]) -> io::Result<RawFd> {
-        const FITS: usize = 4096;
-        if bytes.len() > FITS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the message does not fit in a pipe",
-            ));
-        }
-        let mut fds = [0; 2];
-        // SAFETY: pipe writes two descriptors into the array on success.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors were just returned by pipe and are owned here.
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
-        set_cloexec(read.as_raw_fd(), true)?;
-        set_cloexec(write.as_raw_fd(), true)?;
-        let mut write = write;
-        write.write_all(bytes)?;
-        drop(write);
+        let read = crate::command_output::filled_pipe(bytes)?;
         set_cloexec(read.as_raw_fd(), false)?;
         Ok(std::os::fd::IntoRawFd::into_raw_fd(read))
     }
@@ -386,7 +368,11 @@ mod tests {
         assert_eq!(read_payload(fd, 16).unwrap(), b"hello");
         let fd = payload_pipe(&[b'x'; 32]).unwrap();
         assert!(read_payload(fd, 16).is_err());
-        assert!(payload_pipe(&[0; 8192]).is_err());
+        // Nobody reads while it is written, so what doesn't fit is an error and no wait.
+        let long = vec![b'x'; 64 * 1024];
+        let fd = payload_pipe(&long).unwrap();
+        assert_eq!(read_payload(fd, long.len()).unwrap(), long);
+        assert!(payload_pipe(&[0; 1024 * 1024]).is_err());
     }
 
     /// The client can end while the next program starts. Its session then ends as usual.

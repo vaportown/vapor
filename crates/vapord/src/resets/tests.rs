@@ -333,6 +333,14 @@ fn a_reset_is_for_the_moment_before_the_limit_or_before_it_ends() {
     assert!(!due(3_300, 1, far, soon), "too little comes back");
     assert!(!due(3_400, 1, HOUR, soon));
     assert!(!due(3_400, 1, far, Some(3 * HOUR)), "there is time left");
+    // The offer ends within the hour.
+    let last_hour = Some(HOUR - 600);
+    assert!(due(1_000, 1, far, last_hour), "it would be lost");
+    assert!(!due(0, 1, far, last_hour), "nothing comes back");
+    assert!(
+        !due(1_000, 1, far, Some(HOUR + 600)),
+        "a session can need it"
+    );
 
     let last = |hours| (last_call(now + hours * HOUR, |_| 0) - now) / HOUR;
     assert_eq!(last(8), 6, "11pm: 9pm");
@@ -613,6 +621,25 @@ fn the_last_call_can_come_before_the_next_retry() {
     assert_eq!(retry_at(last, Some(end), TRY_AGAIN), last + TRY_AGAIN);
 }
 
+// [limit.claim] [usage.actions]
+/// A reset that nobody uses is lost, so in its last hour a small share is enough.
+#[tokio::test(start_paused = true)]
+async fn a_free_reset_is_used_before_it_is_lost() {
+    for (used, minutes, presses) in [(1_000, 50, 1), (1_000, 70, 0), (0, 50, 0)] {
+        let scene = Scene::new(used).await;
+        let ends = (DaemonState::now_secs() + minutes * 60) / 60 * 60;
+        scene.change(|account| account.offers = vec![row(ends)]);
+        scene.pass().await;
+        scene.rest().await;
+        let seen = (scene.presses(), scene.items());
+        assert_eq!(
+            seen,
+            (presses, vec![]),
+            "{used} used, {minutes} minutes left"
+        );
+    }
+}
+
 // [limit.claim] [usage.actions] The button can be disabled from the first time Vapor sees it.
 #[tokio::test(start_paused = true)]
 async fn a_disabled_reset_gets_one_reminder_at_the_last_call() {
@@ -670,7 +697,7 @@ async fn a_blocked_offer_needs_attention_only_from_last_call_until_expiry() {
 #[tokio::test(start_paused = true)]
 async fn a_button_disabled_during_a_claim_keeps_the_offers_deadline() {
     let scene = Scene::new(2_000).await;
-    let ends = (DaemonState::now_secs() + HOUR) / 60 * 60;
+    let ends = (DaemonState::now_secs() + 2 * HOUR) / 60 * 60;
     scene.change(|account| account.offers = vec![row(ends)]);
     scene.pass().await;
     assert!(scene.items().is_empty());
