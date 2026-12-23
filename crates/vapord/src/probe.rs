@@ -40,7 +40,7 @@ use vapor_providers::claude_usage::{
     ClaudeUsageReport, SummaryWindows, holiday_reset_season, is_weekly_reset_candidate,
     probe_claude_usage_sync,
 };
-use vapor_providers::codex_rpc::probe_codex_usage_sync;
+use vapor_providers::codex_rpc::{no_reading, probe_codex_usage_sync};
 
 /// A client usually answers in one to three seconds, and in over ten on a Mac that builds and
 /// tests in other windows.
@@ -284,12 +284,13 @@ pub(crate) async fn probe_observations(
         // A harness enrolled with no directory answers for the client's default profile.
         let default_claude = vapor_providers::claude_auth::enrolled_default(&account, home_dir);
         // The settings are inside every folder except the client's default one.
-        let default_files = default_claude.then(|| {
-            vapor_providers::claude_auth::inherited_profile().map_or_else(
-                || (home_dir.join(".claude.json"), home_dir.join(".claude")),
-                |dir| (dir.join(".claude.json"), dir),
-            )
-        });
+        let settings = account
+            .config_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(vapor_providers::claude_auth::inherited_profile)
+            .unwrap_or_else(|| home_dir.to_owned())
+            .join(".claude.json");
         let logins = Arc::clone(&logins);
         let trouble = Arc::clone(&trouble);
         let id = account.id.clone();
@@ -316,15 +317,18 @@ pub(crate) async fn probe_observations(
                     let scope = profile.filter(|p| {
                         local_claude || (unique_profile && p.is_absolute() && p.is_dir())
                     });
-                    let before = match scope {
-                        Some(path) => {
-                            crate::trail::claude_status_within(&bin, path, STATUS_TIMEOUT).await
+                    let sign_in = || async {
+                        match scope {
+                            Some(path) => {
+                                crate::trail::claude_status_within(&bin, path, STATUS_TIMEOUT).await
+                            }
+                            None if default_claude => {
+                                crate::trail::claude_default_status(&bin, STATUS_TIMEOUT).await
+                            }
+                            None => None,
                         }
-                        None if default_claude => {
-                            crate::trail::claude_default_status(&bin, STATUS_TIMEOUT).await
-                        }
-                        None => None,
                     };
+                    let before = sign_in().await;
                     // The pool records the sign-in of these profiles.
                     let owns_login = local_claude || default_claude;
                     // Only a profile one harness owns can say whose sign-in expires.
@@ -348,25 +352,12 @@ pub(crate) async fn probe_observations(
                         return None;
                     }
                     if !discard && profile.is_none_or(Path::is_dir) {
-                        let reading = read_claude(
-                            &bin,
-                            profile
-                                .map(|dir| (dir.join(".claude.json"), dir.to_owned()))
-                                .or(default_files),
-                            &account,
-                            before.as_ref(),
-                            now_secs,
-                        )
-                        .await;
-                        if let Some(path) = scope
-                            && let Ok(ClaudeReading { report, confirmed }) = &reading
+                        let reading =
+                            read_claude(&bin, &settings, &account, before.as_ref(), now_secs).await;
+                        if let Ok(report) = &reading
                             && before.is_some()
                         {
-                            let after = if *confirmed {
-                                before.clone()
-                            } else {
-                                crate::trail::claude_status_within(&bin, path, STATUS_TIMEOUT).await
-                            };
+                            let after = sign_in().await;
                             observed = claude_auth::readiness(after.as_ref());
                             let (Some(a), Some(b)) = (before.as_ref(), after.as_ref()) else {
                                 // An interrupted bracket cannot establish the payer of this meter.
@@ -377,12 +368,19 @@ pub(crate) async fn probe_observations(
                                 || ["accountId", "orgId", "email", "authMethod", "apiProvider"]
                                     .iter()
                                     .any(|key| a[key] != b[key]);
-                            if !discard && unique_profile {
+                            if let Some(path) = scope
+                                && !discard
+                                && unique_profile
+                            {
                                 reset_payer = claude_reset_payer(a, path).filter(|initial| {
                                     claude_reset_payer(b, path).as_ref() == Some(initial)
                                 });
                             }
-                            if !discard && collect_identity && unique_profile {
+                            if let Some(path) = scope
+                                && !discard
+                                && collect_identity
+                                && unique_profile
+                            {
                                 identity = crate::trail::claude_identity(a, path).filter(|first| {
                                     Some(first) == crate::trail::claude_identity(b, path).as_ref()
                                 });
@@ -408,7 +406,7 @@ pub(crate) async fn probe_observations(
                             }
                         }
                         match reading {
-                            Ok(reading) => usage = Some(reading.report.snapshot),
+                            Ok(report) => usage = Some(report.snapshot),
                             Err(why) => failed(&why),
                         }
                     }
@@ -540,58 +538,45 @@ pub(crate) async fn probe_observations(
 }
 
 const NOT_SAID: &str = "Claude Code didn't say who is signed in";
+/// A panic can repeat what the client printed, so that stays out too.
+const UNREADABLE: &str = "Vapor couldn't read the answer";
 
-struct ClaudeReading {
-    report: ClaudeUsageReport,
-    /// The reading itself names the account that is signed in.
-    confirmed: bool,
-}
-
-/// The limits of the login with these settings and this folder: what Claude Code wrote down
-/// by itself while that is recent, or else its answer. `status` says who is signed in.
+/// The limits of a login: what Claude Code wrote into its `settings` while that is recent, or
+/// else its answer. `status` says who is signed in.
 async fn read_claude(
     bin: &str,
-    files: Option<(PathBuf, PathBuf)>,
+    settings: &Path,
     account: &AccountRecord,
     status: Option<&Value>,
     now_secs: u64,
-) -> Result<ClaudeReading, String> {
-    let known = account.usage.as_ref().map_or(0, |u| u.observed_at_secs);
-    if let Some(reading) = claude_wrote(files.as_ref(), status, known, now_secs).await {
-        return Ok(reading);
+) -> Result<ClaudeUsageReport, String> {
+    let wrote = || claude_wrote(settings, account, status, now_secs);
+    if let Some(report) = wrote().await {
+        return Ok(report);
     }
     match ask_claude(bin, account.config_dir.as_deref(), now_secs).await {
-        Ok(report) => Ok(ClaudeReading {
-            report,
-            confirmed: false,
-        }),
+        Ok(report) => Ok(report),
         // The client writes its answer down before it searches the conversations, so a new
         // one can be there although it ran out of time.
-        Err(why) => claude_wrote(files.as_ref(), status, now_secs, now_secs)
-            .await
-            .ok_or(why),
+        Err(why) => wrote().await.ok_or(why),
     }
 }
 
-/// What Claude Code wrote down at `since` or later for the account in `status`.
+/// What Claude Code wrote down, if that is for the account in `status` and at least as new as
+/// what Vapor knows.
 async fn claude_wrote(
-    files: Option<&(PathBuf, PathBuf)>,
+    settings: &Path,
+    account: &AccountRecord,
     status: Option<&Value>,
-    since: u64,
     now_secs: u64,
-) -> Option<ClaudeReading> {
-    let (settings, folder) = files?.clone();
-    let written = crate::blocking::run(move || {
-        vapor_providers::claude_usage::written(&settings, &folder, now_secs)
-    })
-    .await
-    .ok()??;
-    (written.report.snapshot.observed_at_secs >= since
-        && status.is_none_or(|status| written.is_for(status)))
-    .then_some(ClaudeReading {
-        report: written.report,
-        confirmed: true,
-    })
+) -> Option<ClaudeUsageReport> {
+    let status = status?;
+    let known = account.usage.as_ref().map_or(0, |u| u.observed_at_secs);
+    let settings = settings.to_owned();
+    let read = move || vapor_providers::claude_usage::written(&settings, now_secs);
+    let written = crate::blocking::run(read).await.ok()??;
+    (written.is_for(status) && written.report.snapshot.observed_at_secs >= known)
+        .then_some(written.report)
 }
 
 pub(crate) fn resolve_agy_bin() -> String {
@@ -690,15 +675,17 @@ pub(crate) fn claude_model_only_session_limit(
     let Some(meter) = &fresh.usage else {
         return false;
     };
-    if noted_at.is_some_and(|noted| meter.observed_at_secs <= noted) {
+    // Without the time of the limit, only a reading of this pass is surely newer.
+    if noted_at.map_or(meter.observed_at_secs < now_secs, |noted| {
+        meter.observed_at_secs <= noted
+    }) {
         return false;
     }
     vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
         || matches!(summary_windows, Some(SummaryWindows::WeeklyOnly(reset)) if
-            // This path has no session meter. Require a reading from after the limit
-            // and a cooldown that ends at this exact named model reset.
-            (noted_at.is_some() || meter.observed_at_secs == now_secs)
-                && vapor_providers::claude_usage::model_limit(fresh, Some("fable"), now_secs)
+            // This path has no session meter. Require a cooldown that ends at this exact
+            // named model reset.
+            vapor_providers::claude_usage::model_limit(fresh, Some("fable"), now_secs)
                 && !vapor_core::ranking::account_limit(current, now_secs)
                 && vapor_core::lease::account_quota_deadline(current, now_secs) == Some(reset)
         )
@@ -858,7 +845,7 @@ async fn ask_claude(
         probe_claude_usage_sync(&bin, cfg.as_deref(), now_secs, NATIVE_PROBE_TIMEOUT)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|_| UNREADABLE.to_owned())?
 }
 
 /// Each request owns one slot. Invalidation or replacement prevents a late result
@@ -985,9 +972,10 @@ async fn probe_codex_usage_native(
     let cfg = config_dir.map(PathBuf::from);
     crate::blocking::run(move || {
         probe_codex_usage_sync(&bin, cfg.as_deref(), now_secs, NATIVE_PROBE_TIMEOUT)
+            .map_err(|why| no_reading(&why).to_owned())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|_| UNREADABLE.to_owned())?
 }
 
 async fn probe_antigravity_usage(
@@ -1014,7 +1002,8 @@ async fn probe_antigravity_usage(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let usage = parse_agy_usage_json(stdout.trim(), now_secs)?;
+    let usage = parse_agy_usage_json(stdout.trim(), now_secs)
+        .map_err(|_| "Antigravity showed no limits")?;
     Ok((usage, crate::trail::agy_identity(&stdout)))
 }
 
@@ -1894,6 +1883,7 @@ dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 if [ "$*" = 'auth status --json' ]; then
     mkdir -p "$dir"
     if [ -f "$dir/status" ]; then cat "$dir/status"; else echo '{"loggedIn":false}'; fi
+    if [ -f "$dir/after" ]; then mv "$dir/after" "$dir/status"; fi
 elif grep -q '"loggedIn":true' "$dir/status" 2>/dev/null; then
     printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)"}'
 else
@@ -1962,6 +1952,39 @@ fi
             let remote = row(&snap, &elsewhere.id);
             assert_eq!(remote.readiness, AccountReadiness::Ready, "{body}");
             assert_eq!(remote.usage, elsewhere.usage, "{body}");
+        }
+
+        // What the client wrote down counts unless another account signs in meanwhile.
+        let settings = serde_json::json!({
+            "oauthAccount": {
+                "accountUuid": "account",
+                "organizationUuid": "first",
+                "emailAddress": "you@example.com",
+            },
+            "cachedUsageUtilization": {
+                "fetchedAtMs": DaemonState::now_secs() * 1_000,
+                "accountUuid": "account",
+                "utilization": {
+                    "five_hour": null,
+                    "seven_day": {"utilization_precise": 0.0, "resets_at": null},
+                    "limits": [],
+                },
+            },
+        });
+        fs::write(home.join(".claude.json"), settings.to_string()).unwrap();
+        let status = |organization: &str| {
+            serde_json::json!({"loggedIn": true, "orgId": organization, "email": "you@example.com"})
+                .to_string()
+        };
+        for (after, week) in [("first", Some(BasisPoints(0))), ("second", None)] {
+            fs::write(profile.join("status"), status("first")).unwrap();
+            fs::write(profile.join("after"), status(after)).unwrap();
+            let usage = row(&probe().await, &bare.id).usage;
+            assert_eq!(
+                usage.map(|usage| usage.weekly.unwrap().used),
+                week,
+                "{after}"
+            );
         }
     }
 
@@ -2861,14 +2884,17 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         // The client can write its reading down after the limit and before this pass. Without
         // the time of the limit, only a reading of this pass is surely newer.
         let mut written = fresh.clone();
-        let usage = written.usage.as_mut().unwrap();
-        (usage.five_hour, usage.observed_at_secs) = (None, now - 5);
+        written.usage.as_mut().unwrap().observed_at_secs = now - 5;
+        let mut weekly = written.clone();
+        weekly.usage.as_mut().unwrap().five_hour = None;
         let week_end = Some(SummaryWindows::WeeklyOnly(now + 4 * 86_400));
-        for (row, lifts) in [(&current, true), (&legacy, false)] {
-            assert_eq!(
-                claude_model_only_session_limit(row, &written, now, week_end),
-                lifts
-            );
+        for (reading, windows) in [(&written, None), (&weekly, week_end)] {
+            for (row, lifts) in [(&current, true), (&legacy, false)] {
+                assert_eq!(
+                    claude_model_only_session_limit(row, reading, now, windows),
+                    lifts
+                );
+            }
         }
 
         // An operator hold, a timed hold without a session limit, a sign-out, or a
@@ -3412,10 +3438,14 @@ done
             &bin,
             r#"#!/bin/sh
 cd "$CLAUDE_CONFIG_DIR" || exit 2
-if [ "$*" = 'auth status --json' ]; then exec cat status.json; fi
+if [ "$*" = 'auth status --json' ]; then
+    cat status.json
+    [ ! -f after.json ] || mv after.json status.json
+    exit 0
+fi
 : > asked
 [ ! -f next.json ] || cp next.json .claude.json
-echo offline >&2
+echo 'you@example.com is offline' >&2
 exit 3
 "#,
             0o700,
@@ -3439,31 +3469,43 @@ exit 3
             })
             .to_string()
         };
+        let status = |organization: &str| {
+            serde_json::json!({
+                "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                "orgId": organization, "email": "you@example.com",
+                "subscriptionType": "max", "planTier": "max_20x",
+            })
+            .to_string()
+        };
+        // A session wrote this one after every other reading. It names no account.
+        let gauge = serde_json::json!({"v": 1, "at": NOW - 5, "windows": {
+            "seven_day": {"used": 20, "resets_at": 1_800_518_400},
+        }});
+        let (us, them) = (|| status("organization"), || status("another"));
         // The login, when the client wrote its reading, when it writes the next one, when
-        // Vapor's own reading is from, and who is signed in.
+        // Vapor's own reading is from, and who is signed in before and after that.
         let logins = [
-            ("recent", NOW - 60, None, NOW - 200, "organization"),
-            ("held", NOW - 60, None, NOW - 7 * 3_600, "organization"),
-            ("late", NOW - 400, None, NOW - 400, "organization"),
-            ("slow", NOW - 400, Some(NOW + 2), NOW - 400, "organization"),
-            ("behind", NOW - 60, None, NOW - 30, "organization"),
-            ("another", NOW - 60, None, NOW - 200, "another"),
+            ("recent", NOW - 60, None, NOW - 200, [us(), us()]),
+            ("held", NOW - 60, None, NOW - 7 * 3_600, [us(), us()]),
+            ("late", NOW - 400, None, NOW - 400, [us(), us()]),
+            ("slow", NOW - 400, Some(NOW + 2), NOW - 400, [us(), us()]),
+            ("behind", NOW - 60, None, NOW - 30, [us(), us()]),
+            ("another", NOW - 60, None, NOW - 200, [them(), them()]),
+            ("silent", NOW - 60, None, NOW - 200, [String::new(), us()]),
+            ("switched", NOW - 60, None, NOW - 200, [us(), them()]),
         ];
         let accounts: Vec<_> = logins
             .iter()
-            .map(|(name, last, next, known, org)| {
+            .map(|(name, last, next, known, [before, after])| {
                 let folder = dir.path().join(name);
                 fs::create_dir(&folder).unwrap();
                 fs::write(folder.join(".claude.json"), wrote(*last)).unwrap();
                 if let Some(next) = next {
                     fs::write(folder.join("next.json"), wrote(*next)).unwrap();
                 }
-                let status = serde_json::json!({
-                    "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
-                    "orgId": org, "email": "you@example.com",
-                    "subscriptionType": "max", "planTier": "max_20x",
-                });
-                fs::write(folder.join("status.json"), status.to_string()).unwrap();
+                fs::write(folder.join("usage-gauge.json"), gauge.to_string()).unwrap();
+                fs::write(folder.join("status.json"), before).unwrap();
+                fs::write(folder.join("after.json"), after).unwrap();
                 let mut row = sample_account(name, name, ProviderKind::Claude);
                 row.config_dir = Some(folder.to_str().unwrap().into());
                 row.usage = Some(UsageSnapshot {
@@ -3512,7 +3554,7 @@ exit 3
                 )
             })
             .collect();
-        let offline = Some("Claude Code stopped with exit status: 3: offline");
+        let offline = Some("Claude Code stopped with exit status: 3");
         assert_eq!(
             found,
             [
@@ -3522,6 +3564,8 @@ exit 3
                 ("slow", true, Some(0), None),
                 ("behind", true, None, offline),
                 ("another", true, None, offline),
+                ("silent", true, None, offline),
+                ("switched", false, None, None),
             ]
         );
     }
