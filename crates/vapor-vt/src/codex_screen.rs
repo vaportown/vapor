@@ -468,8 +468,8 @@ const PLACEHOLDERS: [&str; 3] = [
 
 /// One of the client's placeholders for an empty editor.
 ///
-/// A placeholder in other words reads as a draft: nothing but its dim ink, which the grid
-/// does not keep, tells the two apart.
+/// A placeholder in other words reads as a draft: nothing but its dim ink, which this reader
+/// doesn't look at, tells the two apart.
 fn empty_prompt(prompt: &str) -> bool {
     let Some(rest) = prompt.strip_prefix(PROMPTS) else {
         return false;

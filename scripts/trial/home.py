@@ -468,9 +468,15 @@ class Screen:
     def tap(self, words, row=0, cols=None):
         # It says so for a second after the last request, and then everything below moves up.
         until(lambda: "All clear" not in self.text(), f"“All clear” stays on the {self.name}", 5)
-        self.place(words, row, cols)
+
+        def still():
+            """Nobody hits a row that moved a few milliseconds ago."""
+            at = self.place(words, row, cols)
+            time.sleep(0.2)
+            return self.place(words, row, cols) == at and at
+        at = until(still, f"“{words}” doesn't stand still on the {self.name}")
         self.act(f"taps {words}")
-        self.home.app.click(*self.place(words, row, cols))
+        self.home.app.click(*at)
 
     def size(self, cols, rows, theme=None):
         self.home.app.resize(cols, rows, theme)

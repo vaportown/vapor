@@ -27,6 +27,10 @@ CFG = {"claude": os.environ.get("CLAUDE_CONFIG_DIR") or f"{HOME}/.claude",
        "agy": f"{HOME}/.gemini/antigravity-cli"}[NAME]
 VERSION = {"claude": "2.1.357 (Claude Code)", "codex": "codex-cli 0.179.0", "agy": "1.14.2"}[NAME]
 PROFILE = f"{CFG}/.claude.json" if os.environ.get("CLAUDE_CONFIG_DIR") else f"{HOME}/.claude.json"
+# After an answer Claude Code writes into the empty editor what the person could ask next, in dim ink. The real one begins after the
+# second or third answer. A letter in dim ink has a number far behind its own here, so that a row keeps its width.
+SUGGESTS = NAME == "claude" and os.environ.get("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION") != "false"
+DIM = 0xE0000
 BORN = time.time()
 CWD = os.getcwd()          # the folder may be deleted while it runs, as a worktree is after its merge
 
@@ -986,7 +990,12 @@ class Client:
         """The draft. A long one goes on in the next line, as in the real clients: Vapor compares what the box shows with its message."""
         first, *more = sum((textwrap.wrap(t, max(10, w - 3), break_on_hyphens=False, drop_whitespace=False) or [""] for t in self.draft().split("\n")), [])
         mark = {"claude": "❯ ", "codex": "› ", "agy": ("> " if first else ">")}[NAME]
+        if self.suggests():
+            first = "".join(chr(DIM + ord(c)) for c in "Run the tests again."[:w - 3])
         return [mark + (first or ("Ask Codex to do anything" if NAME == "codex" else ""))] + ["  " + t for t in more]
+
+    def suggests(self):
+        return SUGGESTS and self.state == "idle" and not self.limited and not self.typed and self.said[-1:] and self.said[-1][0] == "agent"
 
     def choices(self):
         what = self.menu["command"].split()[0]
@@ -1063,17 +1072,18 @@ class Client:
         return panel if len(panel) <= room else [*body[len(body) - keep:], f" ↑ {len(body) - keep} more lines", *panel[-foot:]]
 
     def put(self, text):
+        text = re.sub(f"[{chr(DIM)}-{chr(DIM + 0xffff)}]+", lambda dim: "\x1b[2m" + "".join(chr(ord(c) - DIM) for c in dim[0]) + "\x1b[m", text)
         data, self.wrote = text.encode(), time.time()
         while data:
             data = data[os.write(1, data):]
 
     def cursor(self, lines, w):
-        """The row and the column where Claude leaves it: at the pointer of a question, or behind the draft."""
+        """The row and the column where Claude leaves it: at the pointer of a question, behind the draft, or before its own words."""
         row = max((i for i, line in enumerate(lines) if line.lstrip().startswith("❯")), default=len(lines) - 1)
         if self.question or self.menu or self.limited and self.pointer >= 0:
             return row, lines[row].find("❯") + 1 or 1
         box = self.box(w)
-        return row + len(box) - 1, min(w, len(box[-1]) + 1)
+        return row + len(box) - 1, 3 if self.suggests() else min(w, len(box[-1]) + 1)
 
     def fill(self, lines, panel, w, h):
         """The screen that takes the whole terminal: the conversation at the top, the panel down to the last row. A frame is one unit, and
@@ -1452,7 +1462,7 @@ class Client:
                 "thread_settings": {"model": self.model, "reasoning_effort": self.effort, "collaboration_mode": {"mode": "default"}}}}])
         return {"id": self.id, "pid": os.getpid(), "client": NAME, "state": self.state, "session": os.environ.get("VAPOR_SESSION_ID"),
                 "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "login": LOGIN.get("email"), "menu": self.menu, "pointer": self.pointer, "first": self.first, "said": self.said[-2:],
-                "typed": self.typed, "model": release(self.model), "may": self.may, "args": ARGS}
+                "typed": self.typed, "model": release(self.model), "may": self.may, "args": ARGS, "suggests": SUGGESTS}
 
     def run(self):
         door = f"{X}/c/{os.getpid()}"

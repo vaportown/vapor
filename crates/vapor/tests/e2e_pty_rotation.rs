@@ -7200,6 +7200,38 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         );
     }
 
+    /// After a turn Claude Code writes into the empty editor what the person could ask next.
+    fn real_pty_inbox_types_a_message_in_place_of_the_clients_suggestion() {
+        let dir = unique_temp_dir("inbox-suggestion");
+        let suggested = frame_file(
+            &dir,
+            "suggested",
+            &format!(
+                "{}\x1b[?2026h\x1b[4;3H\x1b[2mRun the tests again.\x1b[m\x1b[3G\x1b[?2026l",
+                samples::CLAUDE_IDLE
+            ),
+        );
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{suggested}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{INBOX_E2E_TYPED}' ] || exit 2\n\
+             printf '\\033[?2026h\\033[4;3H%s\\033[K\\033[?2026l' \"$text\"\n\
+             {READ_ENTER}\n\
+             cat '{working}'\n\
+             sleep 0.1\n",
+            working = inbox_frames(&dir).working,
+        );
+        let (_, settled) = run_inbox(&dir, &script);
+        let id = INBOX_E2E_ID.to_string();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
+    }
+
     /// The client draws the typed message and, in the same write, a dialog over it that
     /// the screen reader does not know. Enter would answer the dialog. The composer is
     /// never seen to hold the message, so no key goes in, and the message is reported
@@ -17102,6 +17134,7 @@ exit 8
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
+        real_pty_inbox_types_a_message_in_place_of_the_clients_suggestion,
         real_pty_rotation_sends_a_handoff_that_the_replacement_folds,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_claude_startup_redraw_waits_for_the_pasted_handoff,

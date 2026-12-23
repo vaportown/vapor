@@ -528,6 +528,8 @@ pub struct RunnerConfig {
     pub first_login: Option<AccountId>,
     /// A worker of a mission. It leaves a login that is billed per token to the person.
     pub worker: bool,
+    /// The chat or a worker of a mission. Its reports and messages say what comes next.
+    pub mission: bool,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -618,6 +620,7 @@ impl RunnerConfig {
             pin_initial_provider: false,
             first_login: None,
             worker: false,
+            mission: false,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
@@ -8801,6 +8804,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             whole_paths(&mut extra, typed_in, &folder);
         }
         let mut spec = adapter.build_spawn_spec(account, &folder, model, &extra)?;
+        if self.config.mission && account.provider == ProviderKind::Claude {
+            // After a turn Claude Code asks its model what the person could type next. In a mission
+            // that only costs. The person's own setting stays as it is.
+            let off = ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false");
+            spec.env.push((off.0.into(), off.1.into()));
+        }
         self.folder.replace(folder);
         // Every client of the session gets it, the first and each one after a switch.
         let home = spec
@@ -9242,7 +9251,7 @@ impl ScreenView {
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
             return unknown();
         }
-        let lines = pty.screen.visible_lines();
+        let lines = vapor_vt::client_rows(provider, &pty.screen);
         let cols = pty.screen.cols();
         let cursor = Some(pty.screen.cursor());
         let classification = if pty.opening_history.is_some() {
@@ -17496,6 +17505,32 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
             .unwrap()
             .argv;
         assert!(argv.iter().any(|a| a.contains("astra")), "{argv:?}");
+    }
+
+    #[test]
+    fn claude_suggests_no_next_prompt_in_a_mission() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = codex_account("codex:a", "A", dir.path(), false);
+        let mut claude = codex_account("claude:b", "B", dir.path(), false);
+        claude.provider = ProviderKind::Claude;
+        for (login, mission, off) in [
+            (&claude, true, true),
+            (&claude, false, false),
+            (&codex, true, false),
+        ] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/fixture");
+            config.mission = mission;
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            // A mission's session that moves to another login stays one.
+            for initial in [true, false] {
+                let env = runner.build_spawn_spec(login, initial).unwrap().env;
+                let switch = (
+                    "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION".into(),
+                    "false".into(),
+                );
+                assert_eq!(env.contains(&switch), off, "{env:?}");
+            }
+        }
     }
 
     // [sessions.reopen]
