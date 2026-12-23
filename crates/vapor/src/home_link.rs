@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use vapor_home::link::{FromDaemon, Link};
-use vapor_home::run::{Exit, FeedLimit, FeedReader, Options};
+use vapor_home::run::{FeedLimit, FeedReader, Options};
 use vapor_home::saved::Saved;
 use vapor_proto::HealthResponse;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
@@ -70,13 +70,12 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         block,
         ..Options::from_env()
     };
-    match vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())? {
-        Exit::Quit => Ok(()),
-        Exit::Restart => {
-            drop(release);
-            Err(start_again())
-        }
+    let exit = vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())?;
+    if let Some(marker) = exit.restart_marker() {
+        drop(release);
+        return Err(start_again(&marker));
     }
+    Ok(())
 }
 
 /// `vapor rex open`, for a key in Rex: makes sure that the screen is open in Rex, and prints
@@ -203,7 +202,7 @@ impl Daemon {
 }
 
 /// Replaces this process with the installed release. Returns only when that fails.
-fn start_again() -> String {
+fn start_again(marker: &str) -> String {
     let newer = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
         .ok()
         .and_then(|ctx| {
@@ -215,7 +214,7 @@ fn start_again() -> String {
             let mut command = std::process::Command::new(program);
             command
                 .args(std::env::args_os().skip(1))
-                .env(RESTARTED, Saved::restart_name());
+                .env(RESTARTED, marker);
             vapor_os::update::exec(&mut command)
         }
         Err(error) => error,

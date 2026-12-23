@@ -1101,13 +1101,11 @@ impl DaemonState {
         drop(approval_order);
 
         if let Some(task) = updated_task {
-            // A session someone started in their own terminal leaves no history: once it
-            // ends its row is gone, instead of piling up under "Done".
             let ended = matches!(task.state, TaskState::Exited | TaskState::Failed);
             // The session's need is a record before any reader hears of the change.
             crate::notifications_v2::session_changed(self, &task);
             self.before_session_publish(&task.id);
-            if ended && task.origin == TaskOrigin::Terminal {
+            if ended && crate::tasks::leaves_nothing(&task) {
                 if let Ok(mut store) = self.inner.tasks.write() {
                     store.remove(&task.id);
                 }
@@ -2014,13 +2012,22 @@ impl DaemonState {
     /// Dismisses (removes) a tracked task from `TaskStore`, persists `vapor.db`,
     /// and broadcasts `PoolEvent::TaskRemoved`.
     pub async fn dismiss_task(&self, id: &str) -> io::Result<bool> {
+        self.dismiss_if(id, |_| true).await
+    }
+
+    /// [`Self::dismiss_task`], unless the session has changed and `same` says no.
+    pub(crate) async fn dismiss_if(
+        &self,
+        id: &str,
+        same: impl FnOnce(&TaskRecord) -> bool,
+    ) -> io::Result<bool> {
         let removed = {
             let mut store = self
                 .inner
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            store.remove(id)
+            store.by_id(id).is_some_and(same) && store.remove(id)
         };
 
         if removed {
@@ -4349,7 +4356,7 @@ impl DaemonState {
                         store.close(&t.id, CLOSED_IN_REX, now)?
                     } else if let Some(code) = code {
                         let task = store.session_ended(&t.id, code, now)?;
-                        if task.origin == TaskOrigin::Terminal {
+                        if crate::tasks::leaves_nothing(&task) {
                             store.remove(&t.id);
                         }
                         task
