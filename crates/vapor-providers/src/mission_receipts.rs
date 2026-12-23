@@ -14,6 +14,14 @@ use vapor_os::private_file::{self, Create};
 
 /// What the file of a stopped opening holds. A claimed one holds its wrapper's process ID.
 const VOID: &str = "void";
+/// Before the key of the only opening that may still be claimed.
+const NEXT: &str = "next ";
+
+/// The variable in a pane that holds the key of its opening.
+pub const OPENING: &str = "VAPOR_OPENING";
+
+/// More than a mark ever takes.
+const LONGEST: u64 = 256;
 
 const STARTS: &str = ".local/state/vapor/starts";
 
@@ -51,11 +59,17 @@ pub fn prepare(home: &Path, session: &str) -> io::Result<()> {
 /// Whether this wrapper may start the client of `session`. Call it once, before the
 /// client starts. Report an error to the daemon so it can retry a failed launch.
 ///
+/// The key of the opening that this program's pane belongs to. The first opening of a session
+/// has the session's ID.
+pub fn opening(session: &str) -> String {
+    std::env::var(OPENING).unwrap_or_else(|_| session.to_owned())
+}
+
 /// One wrapper gets a yes for each opening. A second pane gets a no, also after the first
 /// client ended, because its work would start again from the beginning. An opening that
 /// [`fence`] stopped gets a no too. The next yes comes after [`allow`].
-pub fn try_claim(home: &Path, session: &str, pid: u32) -> io::Result<bool> {
-    let Some(lock) = hold(home, session, pid)? else {
+pub fn try_claim(home: &Path, session: &str, opening: &str, pid: u32) -> io::Result<bool> {
+    let Some(lock) = hold(home, session, opening, pid)? else {
         return Ok(false);
     };
     // The lock has to last as long as this process.
@@ -63,9 +77,10 @@ pub fn try_claim(home: &Path, session: &str, pid: u32) -> io::Result<bool> {
     Ok(true)
 }
 
-/// For callers that cannot report a launch failure, any error refuses the start.
+/// Claims the first opening of a session, which has the session's ID as its key. Any error
+/// refuses the start.
 pub fn claim(home: &Path, session: &str, pid: u32) -> bool {
-    try_claim(home, session, pid).unwrap_or(false)
+    try_claim(home, session, session, pid).unwrap_or(false)
 }
 
 /// Stops an opening that no wrapper has claimed. After a yes its pane may still appear, but
@@ -76,22 +91,24 @@ pub fn fence(home: &Path, session: &str) -> bool {
         let Some((mut file, mark)) = locked(home, session)? else {
             return Ok(false);
         };
-        if mark.is_empty() {
+        let free = mark.is_empty() || mark.starts_with(NEXT);
+        if free {
             write_mark(&mut file, VOID)?;
         }
         release(&file)?;
-        io::Result::Ok(mark.is_empty() || mark == VOID)
+        io::Result::Ok(free || mark == VOID)
     };
     stop().unwrap_or(false)
 }
 
 /// Lets a session be opened again, after [`fence`] stopped its last opening or its wrapper
-/// ended. No means that its wrapper is still running.
-pub fn allow(home: &Path, session: &str) -> io::Result<bool> {
+/// ended. Rex may still open the pane of an earlier request, so only this `opening` can claim
+/// the session. No means that its wrapper is still running.
+pub fn allow(home: &Path, session: &str, opening: &str) -> io::Result<bool> {
     let Some((mut file, _)) = locked(home, session)? else {
         return Ok(false);
     };
-    write_mark(&mut file, "")?;
+    write_mark(&mut file, &format!("{NEXT}{opening}"))?;
     release(&file)?;
     Ok(true)
 }
@@ -109,7 +126,7 @@ pub fn runs(home: &Path, session: &str) -> bool {
 fn read_mark(home: &Path, session: &str) -> io::Result<String> {
     let mut mark = String::new();
     let file = private_file::open_regular(&path(home, session)?)?;
-    file.take(32).read_to_string(&mut mark)?;
+    file.take(LONGEST).read_to_string(&mut mark)?;
     Ok(mark)
 }
 
@@ -161,11 +178,11 @@ fn path(home: &Path, session: &str) -> io::Result<PathBuf> {
     Ok(starts(home).join(session))
 }
 
-fn hold(home: &Path, session: &str, pid: u32) -> io::Result<Option<File>> {
+fn hold(home: &Path, session: &str, opening: &str, pid: u32) -> io::Result<Option<File>> {
     let Some((mut file, mark)) = locked(home, session)? else {
         return Ok(None);
     };
-    if !mark.is_empty() {
+    if !mark.is_empty() && mark.strip_prefix(NEXT) != Some(opening) {
         release(&file)?;
         return Ok(None);
     }
@@ -194,7 +211,7 @@ fn locked(home: &Path, session: &str) -> io::Result<Option<(File, String)>> {
         Err(TryLockError::Error(error)) => return Err(error),
     }
     let mut mark = String::new();
-    (&mut file).take(32).read_to_string(&mut mark)?;
+    (&mut file).take(LONGEST).read_to_string(&mut mark)?;
     Ok(Some((file, mark)))
 }
 
@@ -238,25 +255,25 @@ mod tests {
         fs::create_dir_all(&receipt).unwrap();
         assert!(!claim(home, session, 11));
         assert!(!claim(home, session, 12));
-        assert!(try_claim(home, session, 13).is_err());
+        assert!(try_claim(home, session, session, 13).is_err());
         fs::remove_dir(receipt).unwrap();
-        assert!(try_claim(home, session, 14).unwrap());
+        assert!(try_claim(home, session, session, 14).unwrap());
         prepare(home, session).unwrap();
         assert!(holds(home, session, 14));
-        assert!(!try_claim(home, session, 15).unwrap());
+        assert!(!try_claim(home, session, session, 15).unwrap());
     }
 
     #[test]
     fn one_opening_runs_one_client() {
         let home = temporary("starts");
         let (session, other) = ("docs-w1", "docs-w2");
-        let first = hold(&home, session, 11).unwrap();
+        let first = hold(&home, session, session, 11).unwrap();
         assert!(first.is_some());
         // A second pane, the daemon, and a new opening all find it taken.
-        assert!(hold(&home, session, 12).unwrap().is_none());
+        assert!(hold(&home, session, session, 12).unwrap().is_none());
         assert!(!claim(&home, session, 12));
         assert!(!fence(&home, session));
-        assert!(!allow(&home, session).unwrap());
+        assert!(!allow(&home, session, "again").unwrap());
         assert!(runs(&home, session));
         assert!(holds(&home, session, 11));
         assert!(!holds(&home, session, 12));
@@ -269,8 +286,8 @@ mod tests {
         // can't be called one that never started.
         assert!(!claim(&home, session, 12));
         assert!(!fence(&home, session));
-        assert!(allow(&home, session).unwrap());
-        assert!(claim(&home, session, 13));
+        assert!(allow(&home, session, "again").unwrap());
+        assert!(try_claim(&home, session, "again", 13).unwrap());
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -284,10 +301,12 @@ mod tests {
         prepare(&home, session).unwrap();
         assert!(!claim(&home, session, 11));
         assert!(!claim(&home, session, 12), "it stays stopped");
-        // The next opening works, and then only one of the two panes gets it.
-        assert!(allow(&home, session).unwrap());
+        // The next opening works, also when the pane of the first one comes before it.
+        assert!(allow(&home, session, "again").unwrap());
         assert!(!fenced(&home, session));
-        assert!(claim(&home, session, 12));
+        assert!(!claim(&home, session, 11));
+        assert!(!try_claim(&home, session, "agai", 11).unwrap());
+        assert!(try_claim(&home, session, "again", 12).unwrap());
         assert!(!claim(&home, session, 11));
         fs::remove_dir_all(home).unwrap();
     }
@@ -296,11 +315,12 @@ mod tests {
     fn a_reopened_session_can_be_stopped_before_it_starts() {
         let home = temporary("again");
         let session = "docs-w1";
-        hold(&home, session, 11).unwrap().unwrap().unlock().unwrap();
+        let first = hold(&home, session, session, 11).unwrap().unwrap();
+        first.unlock().unwrap();
         assert!(!fence(&home, session));
-        assert!(allow(&home, session).unwrap());
+        assert!(allow(&home, session, "again").unwrap());
         assert!(fence(&home, session));
-        assert!(!claim(&home, session, 12));
+        assert!(!try_claim(&home, session, "again", 12).unwrap());
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -317,8 +337,9 @@ mod tests {
     #[test]
     fn old_starts_are_removed_unless_their_wrapper_runs() {
         let home = temporary("sweep");
-        let running = hold(&home, "running", 11).unwrap();
-        hold(&home, "ended", 12).unwrap().unwrap().unlock().unwrap();
+        let running = hold(&home, "running", "running", 11).unwrap();
+        let ended = hold(&home, "ended", "ended", 12).unwrap().unwrap();
+        ended.unlock().unwrap();
         sweep(&home, Duration::from_secs(3600)).unwrap();
         assert!(starts(&home).join("ended").exists());
         sweep(&home, Duration::ZERO).unwrap();

@@ -187,7 +187,8 @@ impl Hands for Stand {
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No> {
         let task = self.state.get_task(session).unwrap();
         if ended(&task).is_some() {
-            if !mission_receipts::allow(&self.state.effective_home_dir(), session).unwrap() {
+            let home = self.state.effective_home_dir();
+            if !mission_receipts::allow(&home, session, key).unwrap() {
                 return Err(No::new(Refusal::Failed, "This session is still closing."));
             }
             self.change(session, |task| {
@@ -1107,7 +1108,7 @@ async fn reopening_waits_for_a_writable_receipt_before_asking_rex() {
     let home = state.effective_home_dir();
     let receipt = folder_of(&state).join("starts/docs");
     std::fs::create_dir_all(&receipt).unwrap();
-    let error = mission_receipts::allow(&home, "docs").unwrap_err();
+    let error = mission_receipts::allow(&home, "docs", "again").unwrap_err();
     let no = reopen(&state, "docs", "again", None).await.unwrap_err();
     assert_eq!(no.1, mission_receipts::start_error(&error));
     assert!(ended(&state.get_task("docs").unwrap()).is_some());

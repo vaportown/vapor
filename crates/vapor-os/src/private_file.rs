@@ -241,6 +241,26 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
     }
 }
 
+/// Opens a named pipe to write to it. Neither this nor a write waits for a reader: a full pipe
+/// answers [`io::ErrorKind::WouldBlock`].
+pub fn open_pipe(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Without a reader of its own, the open would fail until another one is there.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(crate::unsupported("opening a named pipe"))
+    }
+}
+
 /// Check a credential file on its open descriptor before writing or consuming a secret.
 pub fn owned_private_regular(file: &File) -> io::Result<bool> {
     #[cfg(unix)]

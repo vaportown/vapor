@@ -31,9 +31,9 @@ pub trait RexClient: Send + Sync {
     }
 
     /// What a pane runs for the session `id`: `vapor <client> --task <id>`. The prompt stays in
-    /// the session's record, so that no process list shows it.
-    fn session_command(&self, id: &str, client: &str) -> Vec<String> {
-        wrapper(id, client, None)
+    /// the session's record, so that no process list shows it. Each `opening` has its own key.
+    fn session_command(&self, id: &str, opening: &str, client: &str) -> Vec<String> {
+        wrapper(id, opening, client, None)
     }
 
     /// What a pane runs to start `vapor` with these arguments, on this daemon. It gets no
@@ -367,8 +367,8 @@ impl RexClient for CliRexClient {
         self.resolve_binary().ok()
     }
 
-    fn session_command(&self, id: &str, client: &str) -> Vec<String> {
-        wrapper(id, client, self.daemon_url.as_deref())
+    fn session_command(&self, id: &str, opening: &str, client: &str) -> Vec<String> {
+        wrapper(id, opening, client, self.daemon_url.as_deref())
     }
 
     fn vapor_command(&self, args: &[&str]) -> Vec<String> {
@@ -517,16 +517,22 @@ fn resolve_vapor_binary() -> String {
     "vapor".to_string()
 }
 
-fn wrapper(id: &str, client: &str, daemon_url: Option<&str>) -> Vec<String> {
+fn wrapper(id: &str, opening: &str, client: &str, daemon_url: Option<&str>) -> Vec<String> {
     // OpenCode spends the person's money, so it refuses to start inside a session.
     let task = (client != "opencode").then(|| format!("VAPOR_TASK_ID={id}"));
-    vapor(task, daemon_url, &[client, "--task", id])
+    let opening = format!("{}={opening}", vapor_providers::mission_receipts::OPENING);
+    let environment = task.into_iter().chain([opening]);
+    vapor(environment, daemon_url, &[client, "--task", id])
 }
 
 /// The environment travels inside the command, because a pane gets a login shell's.
-fn vapor(task: Option<String>, daemon_url: Option<&str>, args: &[&str]) -> Vec<String> {
+fn vapor(
+    environment: impl IntoIterator<Item = String>,
+    daemon_url: Option<&str>,
+    args: &[&str],
+) -> Vec<String> {
     let mut command = vec!["/usr/bin/env".to_owned()];
-    command.extend(task);
+    command.extend(environment);
     command.extend(daemon_url.map(|url| format!("VAPOR_DAEMON_URL={url}")));
     command.push(resolve_vapor_binary());
     command.extend(args.iter().map(|arg| (*arg).to_owned()));

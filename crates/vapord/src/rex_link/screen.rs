@@ -6,8 +6,8 @@
 
 use super::shell::{Inside, look};
 use super::{
-    Asked, Layout, Made, Marks, NewPane, No, Old, Opened, OurGroup, appears, bring, layout,
-    marks_file, random, ready, silent,
+    Asked, Layout, Made, Marks, NewPane, No, Opened, OurGroup, appears, bring, layout, marks_file,
+    random, ready, silent,
 };
 use crate::home::Reply;
 use crate::state::DaemonState;
@@ -128,10 +128,7 @@ async fn find(state: &DaemonState) -> Result<Option<String>, No> {
             opened(state, &block);
             Ok(Some(block))
         }
-        Inside::Unused(shell) => {
-            let shell = Some(shell);
-            open(state, Some(Old { block, shell })).await.map(Some)
-        }
+        Inside::Room => open(state, Some(block)).await.map(Some),
         Inside::Other => {
             // From here on the pane is the person's.
             link.mark(&marks_file(&home), |marks| marks.pane = Made::default());
@@ -142,7 +139,7 @@ async fn find(state: &DaemonState) -> Result<Option<String>, No> {
 }
 
 /// Opens the screen in the background, in the place of this pane if there is one. Hold the turn.
-async fn open(state: &DaemonState, instead: Option<Old>) -> Result<String, No> {
+async fn open(state: &DaemonState, instead: Option<String>) -> Result<String, No> {
     let link = state.rex_link();
     let home = state.effective_home_dir();
     let file = marks_file(&home);
@@ -269,10 +266,14 @@ mod tests {
         let prompt = "Last login: today\nme@mac ~ % ";
         let used = format!("{prompt}ls\nsrc\n{prompt}");
         let shell = |text: &str| json!({"shell": u32::MAX, "text": text, "ready": true});
-        for (inside, instead) in [
-            (json!({"vapor": true}), None),
-            (shell(prompt), Some(json!([u32::MAX, prompt]))),
-            (shell(&used), Some(json!([null, null]))),
+        for (inside, instead, expected) in [
+            (json!({"vapor": true}), None, &["look", "focus"][..]),
+            (
+                shell(prompt),
+                Some("b-new"),
+                &["look", "look", "leave", "look", "open", "focus"],
+            ),
+            (shell(&used), None, &["look", "look", "open", "focus"]),
         ] {
             let fake = FakeRex::new();
             let state = fake.daemon();
@@ -282,11 +283,15 @@ mod tests {
             assert!(focus(&state, "b-3", None).await.is_err());
             until(&state, Rex::Connecting).await;
 
-            let look = json!({ "done": inside });
+            let mut look = json!({ "done": inside });
             let rex = fake.serve(with_screen(&["b-new"]), move |ask| {
                 let mut reply = willing(ask)?;
                 if ask["run"] == "look" {
                     return Some(look.clone());
+                }
+                if ask["run"] == "leave" {
+                    // The pane closes with its shell.
+                    look = json!({"no": "code=not_found"});
                 }
                 if ask["run"] == "open" {
                     reply["done"]["block"] = "b-next".into();
@@ -297,17 +302,12 @@ mod tests {
             until(&state, Rex::Connected).await;
             assert_eq!(show(&state, None).await, shown(None));
             let asked = list(&rex);
-            let expected: &[_] = match instead {
-                None => &["look", "focus"],
-                Some(_) => &["look", "look", "open", "focus"],
-            };
             assert_eq!(runs(&asked), expected, "{inside}");
-            let block = if instead.is_some() { "b-next" } else { "b-new" };
+            let open = asked.iter().find(|ask| ask["run"] == "open");
+            let block = if open.is_some() { "b-next" } else { "b-new" };
             assert_eq!(noted(&state), format!("made-Vapor {block}\n"));
-            if let Some(shell) = instead {
-                let old = &asked[2]["instead"];
-                assert_eq!(json!([old["shell"], old["text"]]), shell, "{inside}");
-            }
+            let old = open.map(|ask| ask["instead"]["block"].clone());
+            assert_eq!(old.unwrap_or_default(), json!(instead), "{inside}");
         }
     }
 

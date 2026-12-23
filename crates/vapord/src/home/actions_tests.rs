@@ -343,6 +343,59 @@ async fn a_session_whose_program_still_runs_isnt_opened_twice() {
     assert!(rex.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_closed_session_comes_back_while_rex_still_keeps_its_program() {
+    use std::os::unix::process::ExitStatusExt;
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    let mut program = std::process::Command::new("sleep");
+    let program = vapor_os::process::own_group(program.arg("60")).spawn();
+    let mut program = program.unwrap();
+    let (pid, wrapper) = (program.id(), task.session_id.clone().unwrap());
+    let host = Some(state.host_id());
+    state.register_wrapper(&wrapper, host, pid).await.unwrap();
+    let runs = move || vapor_os::process::is_alive(pid) != Some(false);
+    let rex = fake.serve(json!([groups()[1]]), move |ask| {
+        assert!(ask["run"] != "open" || !runs(), "two clients at once");
+        willing(ask)
+    });
+    until(&state, Rex::Connected).await;
+    // Nobody closed it, so nothing happens to it.
+    reopen(&state, "one", "key-2", None).await.unwrap();
+    assert!(program.try_wait().unwrap().is_none());
+
+    task.facets.insert(ENDED.into(), json!(Ended::Closed));
+    state.hold_tasks().upsert(task);
+    let end = std::thread::spawn(move || program.wait().unwrap());
+    reopen(&state, "one", "key-2", None).await.unwrap();
+    let hangup = vapor_os::process::terminal_hangup_signal();
+    assert_eq!(end.join().unwrap().signal(), hangup);
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+#[tokio::test]
+async fn a_session_that_the_person_started_isnt_opened_twice() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    // Its client says goodbye, and its wrapper stays. It never claimed a start.
+    task.state = TaskState::Exited;
+    let (pid, wrapper) = (std::process::id(), task.session_id.clone().unwrap());
+    let host = Some(state.host_id());
+    state.register_wrapper(&wrapper, host, pid).await.unwrap();
+    state.hold_tasks().upsert(task);
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    // Nothing waits for real when the clock stands still.
+    tokio::time::pause();
+    let no = reopen(&state, "one", "key-2", None).await.unwrap_err();
+    assert!(no.1.starts_with("This session is still closing."), "{no:?}");
+    assert_eq!(state.get_task("one").unwrap().session_id, Some(wrapper));
+    assert!(rex.lock().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_that_just_closed_waits_for_its_program_to_end() {
     let home = tempfile::tempdir().unwrap();
@@ -354,9 +407,7 @@ async fn a_session_that_just_closed_waits_for_its_program_to_end() {
     assert_eq!(leaves(&state, "one").await, None);
     task.facets.insert(ENDED.into(), json!(Ended::Closed));
     state.hold_tasks().upsert(task);
-    let (block, shell) = ("b-2".into(), None);
-    let pane = Some(Old { block, shell });
-    assert_eq!(leaves(&state, "one").await, pane);
+    assert_eq!(leaves(&state, "one").await.as_deref(), Some("b-2"));
     assert_eq!(since.elapsed(), Duration::ZERO);
 
     let file = home.path().join(".local/state/vapor/starts/one");
@@ -375,8 +426,8 @@ async fn a_session_that_just_closed_waits_for_its_program_to_end() {
 }
 
 #[tokio::test]
-async fn a_session_takes_its_pane_back_from_an_empty_shell() {
-    for (ours, folder, makes_room) in [
+async fn a_session_asks_only_an_unused_shell_to_leave_its_pane() {
+    for (ours, folder, asks) in [
         (true, "/", true),
         (true, "/tmp", false),
         (false, "/", false),
@@ -400,13 +451,35 @@ async fn a_session_takes_its_pane_back_from_an_empty_shell() {
         until(&state, Rex::Connected).await;
         reopen(&state, "one", "key-2", None).await.unwrap();
         let asked = rex.lock().unwrap().clone();
-        let mut old = json!({"group": "s-1", "block": "b-2"});
-        if makes_room {
-            old["shell"] = u32::MAX.into();
-            old["text"] = "$ ".into();
-        }
+        // Rex puts the new pane there only if the shell has left.
+        let old = json!({"group": "s-1", "block": "b-2"});
         assert_eq!(opens(&asked)[0]["instead"], old);
+        let leaves = asked.iter().filter(|ask| ask["run"] == "leave");
+        assert_eq!(leaves.count(), usize::from(asks), "{ours}, {folder}");
     }
+}
+
+#[tokio::test]
+async fn a_pane_that_the_person_uses_stays_when_its_session_closes() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    working(&state);
+    let rex = fake.serve(groups(), |ask| {
+        // Rex restarted, and somebody ran something in the shell there.
+        Some(json!({"done": match ask["run"].as_str() {
+            Some("close") => json!({"stays": true}),
+            _ => json!({"shell": u32::MAX, "folder": "/", "text": "$ ls\nsrc\n$ ", "ready": true}),
+        }}))
+    });
+    until(&state, Rex::Connected).await;
+    close(&state, "one").await.unwrap();
+    assert_eq!(ended(&state.get_task("one").unwrap()), Some(Ended::Closed));
+    let asked = rex.lock().unwrap().clone();
+    let runs: Vec<_> = asked
+        .iter()
+        .map(|ask| ask["run"].as_str().unwrap())
+        .collect();
+    assert_eq!(runs, ["close", "look", "look", "close"]);
 }
 
 #[tokio::test]
@@ -463,10 +536,16 @@ async fn an_uncertain_start_is_settled_before_the_next_one() {
         .await
         .unwrap();
     let asked = rex.lock().unwrap().clone();
-    assert_ne!(opens(&asked)[0]["key"], "key");
+    let opening = opens(&asked)[0]["key"].as_str().unwrap();
+    assert_ne!(opening, "key");
     let task = state.get_task("key").unwrap();
     assert_eq!(task.rex_block.as_deref(), Some("b-new"));
-    assert!(mission_receipts::claim(&home, "key", 1));
+    // The pane of the first request comes before the second one, and may not take its place.
+    let command = opens(&asked)[0]["command"].to_string();
+    assert!(command.contains(&format!("\"VAPOR_OPENING={opening}\"")));
+    let claim = |opening| mission_receipts::try_claim(&home, "key", opening, 1).unwrap();
+    assert!(!claim("key"));
+    assert!(claim(opening));
 }
 
 #[tokio::test]
