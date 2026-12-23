@@ -548,31 +548,38 @@ mod tests {
 
     // [missions.wait]
     #[test]
-    fn a_waiting_worker_does_not_wake_for_a_login_billed_per_token() {
+    fn no_waiting_session_wakes_for_a_login_billed_per_token() {
         let now = 1_800_000_000;
+        let read = |used| {
+            Some(UsageSnapshot {
+                observed_at_secs: now,
+                weekly: Some(QuotaWindow {
+                    used,
+                    resets_at_secs: Some(now + 300_000),
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            })
+        };
         let mut full = account("codex:full");
-        full.usage = Some(UsageSnapshot {
-            observed_at_secs: now,
-            weekly: Some(QuotaWindow {
-                used: BasisPoints::FULL,
-                resets_at_secs: Some(now + 300_000),
-                window_secs: 604_800,
-            }),
-            ..Default::default()
-        });
-        let sample = Snapshot {
-            accounts: vec![full.clone(), account("codex:paid")],
-            at: now,
-            ..Default::default()
-        };
+        full.usage = read(BasisPoints::FULL);
         let mut runner = runner();
-        let goes = |runner: &PtySessionRunner<LocalPoolStore>| {
-            let watch = Watch::new(runner, &full, false, &sample);
-            matches!(watch.answer.step, Step::Move(_))
-        };
-        assert!(goes(&runner));
-        runner.config.worker = true;
-        assert!(!goes(&runner));
+        for worker in [false, true] {
+            runner.config.worker = worker;
+            // The other login has shown a limit, or none.
+            for usage in [read(BasisPoints(0)), None] {
+                let mut other = account("codex:other");
+                other.usage = usage;
+                let goes = other.usage.is_some();
+                let sample = Snapshot {
+                    accounts: vec![full.clone(), other],
+                    at: now,
+                    ..Default::default()
+                };
+                let watch = Watch::new(&runner, &full, false, &sample);
+                assert_eq!(matches!(watch.answer.step, Step::Move(_)), goes);
+            }
+        }
     }
 
     // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.
@@ -1162,6 +1169,18 @@ mod tests {
 
     #[test]
     fn only_a_usable_alternative_can_wake_a_parked_session() {
+        let account = |id: &str| {
+            let mut login = account(id);
+            login.usage = Some(UsageSnapshot {
+                weekly: Some(QuotaWindow {
+                    used: BasisPoints(0),
+                    resets_at_secs: None,
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            });
+            login
+        };
         let mut runner = runner();
         let current = account("a");
         let mut other = account("b");

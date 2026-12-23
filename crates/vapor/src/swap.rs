@@ -17999,7 +17999,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let mut signed_out =
             codex_account("claude:stale", "stale", Path::new("/fixture/claude"), false);
         signed_out.provider = ProviderKind::Claude;
-        let codex = codex_account("codex:backup", "backup", Path::new("/fixture/codex"), false);
+        let mut codex = codex_account("codex:backup", "backup", Path::new("/fixture/codex"), false);
+        codex.usage.as_mut().unwrap().weekly = Some(window(0, None));
         store.upsert_account(signed_out).unwrap();
         store.upsert_account(codex).unwrap();
 
@@ -18885,7 +18886,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             (Family::Terra, ModelTier::Hydrogen),
         ] {
             let store = LocalPoolStore::in_memory();
-            let codex = codex_account("codex:a", "A", home.path(), false);
+            let mut codex = codex_account("codex:a", "A", home.path(), false);
+            codex.usage.as_mut().unwrap().weekly = Some(window(0, None));
             let claude = claude_account("claude:b", home.path(), AccountReadiness::Ready);
             store.upsert_account(codex.clone()).unwrap();
             store.upsert_account(claude.clone()).unwrap();
@@ -20323,9 +20325,9 @@ esac
         store
             .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
             .unwrap();
-        store
-            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
-            .unwrap();
+        let mut next = codex_account("codex:b", "Codex B", &cfg_b, false);
+        next.usage.as_mut().unwrap().weekly = Some(window(0, None));
+        store.upsert_account(next).unwrap();
         store
             .upsert_account(claude_account("claude:c", &cfg_c, AccountReadiness::Ready))
             .unwrap();

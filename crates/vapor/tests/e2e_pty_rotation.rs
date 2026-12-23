@@ -1783,6 +1783,9 @@ esac
             fs::create_dir_all(&profile).unwrap();
             let mut account = make_claude_account(&format!("{name}:a"), name, &profile);
             account.provider = provider;
+            if provider == ProviderKind::Codex {
+                account.usage = Some(claude_reading(0, 5, 5));
+            }
             store.upsert_account(account).unwrap();
         }
 
@@ -2424,6 +2427,7 @@ perl -MTime::HiRes=sleep -e '
         store.upsert_account(agy).unwrap();
         let mut codex = make_claude_account("codex:a", "codex", &dir);
         codex.provider = ProviderKind::Codex;
+        codex.usage = Some(claude_reading(0, 5, 5));
         store.upsert_account(codex).unwrap();
         let expected = format!("/model claude-opus-5-5-high {CONTINUE_PROMPT}");
         let first = dir.join("agy");
@@ -14311,9 +14315,9 @@ exit 8
         a.usage = Some(claude_reading(0, 50, 50));
         store.upsert_account(a.clone()).unwrap();
         a.readiness = readiness;
-        store
-            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
-            .unwrap();
+        let mut b = make_claude_account("claude:b", "Account B", &cfg_b);
+        b.usage = Some(claude_reading(0, 5, 5));
+        store.upsert_account(b).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.pace = fast_pace();
         config.primer = false;
@@ -15289,6 +15293,9 @@ exit(-e 'known' ? 0 : 57);
             fs::create_dir_all(profile).unwrap();
             let mut account = make_claude_account(id, id, profile);
             account.provider = provider;
+            if id == "codex:b" {
+                account.usage = Some(claude_reading(0, 5, 5));
+            }
             store.upsert_account(account).unwrap();
         }
         let (folder, file, rows, refusal) = if provider == ProviderKind::Codex {
