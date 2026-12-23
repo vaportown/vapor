@@ -239,6 +239,20 @@ mod tests {
     }
 
     #[test]
+    fn a_read_that_failed_once_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        let text = [request("Build it."), answer("Built.")].concat();
+        fs::write(&path, &text).unwrap();
+        claude(&path, false).unwrap();
+        // As after a read on the thread that found no free file handle.
+        followed(&path).state.lock().unwrap().failed = Some(ErrorKind::Other);
+        assert_eq!(claude(&path, false).unwrap_err().kind(), ErrorKind::Other);
+        // The client waits at its limit, so the file stays as it is.
+        assert_eq!(claude(&path, false).unwrap(), compact(&text).unwrap());
+    }
+
+    #[test]
     fn an_unfinished_row_is_no_answer_until_the_client_ends_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("conversation.jsonl");
