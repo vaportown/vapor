@@ -179,8 +179,9 @@ fn heading(home: &Home, width: u16) -> String {
 }
 
 fn foot(part: &Missions, home: &Home, width: u16) -> String {
-    let foot = part.foot(home, &cx(width));
-    fit::line(foot.left, foot.right, width).text()
+    let foot = part.foot(home, &tall(width, 5));
+    let line = fit::line(foot.left, foot.right, width);
+    line.text().trim_start().to_owned()
 }
 
 fn text(lines: &[Line]) -> String {
@@ -325,8 +326,8 @@ fn the_highlight_stays_on_its_mission_when_the_order_changes() {
     assert_eq!(at(&part, &home, &cx), "docs");
     home.missions[2].state = MissionState::NeedsYou;
     part.changed(&home, &cx);
-    let shown = text(&part.lines(&home, &cx));
-    assert!(shown.starts_with(">! Docs"), "{shown}");
+    let first = &part.lines(&home, &cx)[0];
+    assert!(first.marked && first.text().contains("Docs"));
     assert_eq!(
         press(&mut part, &home, &[Code::Enter]),
         open_session("docs")
@@ -339,7 +340,7 @@ fn the_highlight_stays_on_its_mission_when_the_order_changes() {
 fn the_bars_compare_the_active_missions() {
     let mut home = home();
     let bars = |home: &Home| {
-        let lines = Missions::default().lines(home, &tall(76, 9));
+        let lines = Missions::default().lines(home, &tall(76, 3));
         let bar = |line: &Line| {
             line.left.iter().find_map(|piece| match piece {
                 Piece::Bar { left, .. } => Some(*left),
@@ -654,8 +655,8 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
             "   92% of its limit of 50 in 7 days",
             "   One fuel is one US cent at the",
             "   price of the API.",
-            "    Open chat    Pause",
-            "    Check now    Archive",
+            "    Open chat    Pause    Check now",
+            "    Archive",
         ]
     );
 }

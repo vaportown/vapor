@@ -325,9 +325,10 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
 fn table(missions: &[&Mission], most: Option<u32>, cx: &Cx) -> Vec<Line> {
     let longest = missions.iter().map(|m| one_line(&m.title).width()).max();
     let width = usize::from(cx.width);
-    // The cells that a title needs before the rest may have any. They grow slower than the
-    // pane, so nothing gets shorter in a wider one.
-    let least = (width / 3).max(width.saturating_sub(48)).min(32);
+    // The cells that a title needs before the rest may have any. In a narrow row the code and
+    // the bar stay beside a third of them, and in a wider one the title is whole before the bar
+    // gets long. They grow no faster than the pane, so nothing gets shorter in a wider one.
+    let least = (width / 3).max(width.saturating_sub(32)).min(32);
     let least = least.min(longest.unwrap_or(0));
     let row = |mission: &&Mission| {
         let week = week(mission);
@@ -344,9 +345,11 @@ fn table(missions: &[&Mission], most: Option<u32>, cx: &Cx) -> Vec<Line> {
         });
         let fuel = week.map(|week| {
             let tone = close(mission).map_or(Tone::Dim, |_| CAUTION);
-            let week = few(week);
-            let words = Token::new(tone, format!("{week} fuel"));
-            words.or(10, format!("{week}f")).or(40, "").ends()
+            let short = format!("{}f", few(week));
+            // Without a bar before it, it stands two cells from the title.
+            let alone = short.width() + usize::from(most.is_some());
+            let words = Token::new(tone, format!("{} fuel", few(week))).or(10, &*short);
+            words.or(35, short).cells(alone).or(40, "").ends()
         });
         let left = vec![
             Token::of(mark(mission.state)),
@@ -815,12 +818,12 @@ impl Part for Missions {
         left.extend(
             every
                 .or(next)
-                .map(|words| Token::new(Tone::Dim, words).or(20, "")),
+                .map(|words| Token::new(Tone::Dim, words).or(30, "")),
         );
         left.push(Token::new(Tone::Dim, models(mission)).or(10, ""));
         left.extend(used(mission, cx).map(|(week, all)| {
             let words = Token::new(Tone::Dim, format!("{week}, {all}"));
-            words.or(30, week).or(40, "")
+            words.or(20, week).or(40, "")
         }));
         let does = match (&self.at, self.action) {
             (Row::Worker(..), _) => does("open session"),

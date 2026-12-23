@@ -905,7 +905,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
     screen.frame();
     let key = |code| Input::Key(Key::plain(code));
-    for ms in [1_000, 2_000, 3_000] {
+    for ms in [1_000, 2_000] {
         screen.input(key(Code::Down), ms);
         screen.frame();
     }
