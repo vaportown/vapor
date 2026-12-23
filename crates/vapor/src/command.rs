@@ -625,7 +625,6 @@ where
                 listen: DEFAULT_LISTEN_ADDR.to_string(),
                 state: None,
                 force: false,
-                relay_content: None,
             };
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
@@ -641,14 +640,6 @@ where
                     }
                     "--force" => {
                         opts.force = true;
-                    }
-                    "--relay-content" | "--no-relay-content" => {
-                        if opts.relay_content.is_some() {
-                            return Err(
-                                "choose `--relay-content` or `--no-relay-content` once".to_string()
-                            );
-                        }
-                        opts.relay_content = Some(flag == "--relay-content");
                     }
                     "-h" | "--help" => return Ok(Command::Help),
                     other => {
@@ -1598,7 +1589,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let snap = client.snapshot().await?;
             if snap.accounts.is_empty() {
                 println!(
-                    "No harnesses in the pool. Run `vapor harness add` or `vapor harness import`."
+                    "Vapor has no login. Run `vapor harness login <claude|codex|antigravity>`."
                 );
                 return Ok(0);
             }
@@ -1802,7 +1793,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 && resp.inventory.is_empty()
             {
                 println!(
-                    "No local sign-ins found. Sign in with Claude Code, Codex, or Antigravity on this machine, then run `vapor harness import` again."
+                    "No client is signed in here. Run `vapor harness login <claude|codex|antigravity>`."
                 );
                 return Ok(0);
             }
@@ -3648,33 +3639,10 @@ mod tests {
                 listen: "127.0.0.1:7846".to_string(),
                 state: Some("~/.config/vapor/custom.json".to_string()),
                 force: true,
-                relay_content: None,
             })
         );
-        // The relay mode is asked for by name. No flag keeps the installed choice.
-        let relay = |flags: &[&str]| {
-            let mut args = vec!["daemon", "install"];
-            args.extend_from_slice(flags);
-            match parse_args(vec_s(&args)) {
-                Ok(Command::DaemonInstall(opts)) => Ok(opts.relay_content),
-                Ok(other) => panic!("unexpected {other:?}"),
-                Err(error) => Err(error),
-            }
-        };
-        assert_eq!(relay(&[]), Ok(None));
-        assert_eq!(relay(&["--relay-content"]), Ok(Some(true)));
-        assert_eq!(relay(&["--force", "--relay-content"]), Ok(Some(true)));
-        assert_eq!(relay(&["--no-relay-content"]), Ok(Some(false)));
-        for both in [
-            &["--relay-content", "--no-relay-content"][..],
-            &["--no-relay-content", "--relay-content"],
-            &["--relay-content", "--relay-content"],
-        ] {
-            assert!(relay(both).is_err(), "{both:?}");
-        }
-        assert!(relay(&["--relay"]).is_err());
         // A forgotten path must not turn the next flag into the state file.
-        assert!(relay(&["--state", "--relay-content"]).is_err());
+        assert!(parse_args(vec_s(&["daemon", "install", "--state", "--force"])).is_err());
         assert_eq!(
             parse_args(vec_s(&["daemon", "start"])).unwrap(),
             Command::DaemonStart

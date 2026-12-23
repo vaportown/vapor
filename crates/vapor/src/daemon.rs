@@ -16,118 +16,11 @@ use vapor_os::service::{
 };
 
 use crate::client::VaporClient;
-use vapor_providers::host_identity::RelayGrant;
 
 pub use vapor_os::service::{LAUNCH_AGENT_LABEL, LaunchctlStatus, parse_launchctl_print_output};
 
 /// Default TCP listen address for the installed LaunchAgent.
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:7845";
-
-/// What the installed service shares through Vapor Cloud Relay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelayMode {
-    /// The host is not linked, so the service starts without the relay.
-    Off,
-    /// `--relay`: IDs, status, and usage. Remote dispatch, Forum answers, and Mission
-    /// steering are refused.
-    StatusOnly,
-    /// The relay can read live prompts and paths for this account and host.
-    Content(RelayGrant),
-}
-
-impl RelayMode {
-    pub fn args(self) -> Vec<String> {
-        match self {
-            Self::Off => vec![],
-            Self::StatusOnly => vec!["--relay".into()],
-            Self::Content(grant) => vec!["--relay".into(), grant.argument()],
-        }
-    }
-}
-
-/// A reinstall can keep permission only for the same account, host, and relay.
-pub fn relay_mode(
-    linked: bool,
-    requested: Option<bool>,
-    current: Option<RelayGrant>,
-    installed: Option<RelayGrant>,
-) -> Result<RelayMode, String> {
-    if !linked {
-        if requested == Some(true) {
-            return Err(
-                "`--relay-content` needs a linked host. Run `vapor login`, then `vapor daemon install --relay-content`."
-                    .into(),
-            );
-        }
-        return Ok(RelayMode::Off);
-    }
-    Ok(match (requested, current) {
-        (Some(true), None) => return Err(
-            "Vapor could not identify the linked account. Run `vapor login`, then `vapor daemon install --relay-content`.".into()
-        ),
-        (Some(true), Some(grant)) => RelayMode::Content(grant),
-        (None, Some(grant)) if Some(grant) == installed => RelayMode::Content(grant),
-        _ => RelayMode::StatusOnly,
-    })
-}
-
-/// The `Relay:` line of the install report.
-pub fn relay_summary(mode: RelayMode) -> String {
-    match mode {
-        RelayMode::Off => "off. Run `vapor login` to link this host.",
-        RelayMode::StatusOnly => {
-            "status only (--relay). `vapor daemon install --relay-content` allows remote dispatch, Forum answers, and Mission steering, and lets the relay read live prompts and paths."
-        }
-        RelayMode::Content(_) => {
-            "status and content (--relay --relay-content) for this account. The relay can read live prompts and paths. Run `vapor daemon install --no-relay-content` to share status only."
-        }
-    }
-    .into()
-}
-
-/// The account choice in this LaunchAgent's program arguments.
-pub fn plist_relay_content(xml: &str) -> Option<RelayGrant> {
-    let (_, after) = xml.split_once("<key>ProgramArguments</key>")?;
-    let (arguments, _) = after.split_once("</array>")?;
-    content_flag(
-        arguments
-            .lines()
-            .filter_map(|line| {
-                line.trim()
-                    .strip_prefix("<string>")?
-                    .strip_suffix("</string>")
-            })
-            .skip(1),
-    )
-}
-
-/// Skip flag values. A path that looks like a choice cannot grant permission.
-pub fn content_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<RelayGrant> {
-    let mut args = args.into_iter();
-    let mut grant = None;
-    while let Some(arg) = args.next() {
-        match arg {
-            "--listen"
-            | "--socket"
-            | "--state"
-            | "--reset-hook"
-            | "--plugins-dir"
-            | "--probe-interval-secs"
-            | "--auth-token"
-            | "--relay-url"
-            | "--relay-token" => drop(args.next()),
-            "--relay-content" => return None,
-            value if value.starts_with("--relay-content=") => {
-                if grant.is_some() {
-                    return None;
-                }
-                grant = Some(RelayGrant::parse(value)?);
-            }
-            _ => {}
-        }
-    }
-    grant
-}
 
 /// Configuration rendered into `~/Library/LaunchAgents/town.vapor.vapord.plist`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,7 +29,6 @@ pub struct LaunchAgentConfig {
     pub vapord_bin: PathBuf,
     pub log_path: PathBuf,
     pub listen: String,
-    pub relay: RelayMode,
     pub label: String,
     pub path_env: String,
 }
@@ -147,8 +39,6 @@ pub struct InstallOptions {
     pub listen: String,
     pub state: Option<String>,
     pub force: bool,
-    /// `--relay-content` or `--no-relay-content`. `None` keeps the installed choice.
-    pub relay_content: Option<bool>,
 }
 
 impl Default for InstallOptions {
@@ -157,7 +47,6 @@ impl Default for InstallOptions {
             listen: DEFAULT_LISTEN_ADDR.to_string(),
             state: None,
             force: false,
-            relay_content: None,
         }
     }
 }
@@ -285,13 +174,6 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
     let log = xml_escape(&cfg.log_path.to_string_lossy());
     let path_env = xml_escape(&cfg.path_env);
 
-    let relay_arg: String = cfg
-        .relay
-        .args()
-        .iter()
-        .map(|arg| format!("\n    <string>{arg}</string>"))
-        .collect();
-
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -305,7 +187,7 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
     <string>--listen</string>
     <string>{listen}</string>
     <string>--state</string>
-    <string>{state}</string>{relay_arg}
+    <string>{state}</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -565,22 +447,6 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
     let log_path = default_log_path(&home);
     let plist_path = default_plist_path(&home);
 
-    let installed_content = if crate::systemd::applies() {
-        std::fs::read_to_string(crate::systemd::unit_path(&home))
-            .ok()
-            .and_then(|unit| crate::systemd::unit_relay_content(&unit))
-    } else {
-        std::fs::read_to_string(&plist_path)
-            .ok()
-            .and_then(|xml| plist_relay_content(&xml))
-    };
-    let current = RelayGrant::saved(&home);
-    let relay = relay_mode(
-        crate::cloud::cloud_config_path(&home).is_file(),
-        opts.relay_content,
-        current,
-        installed_content,
-    )?;
     let cfg = LaunchAgentConfig {
         label: LAUNCH_AGENT_LABEL.to_string(),
         vapord_bin: vapord_bin.clone(),
@@ -588,7 +454,6 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
         state_path: state_path.clone(),
         log_path: log_path.clone(),
         path_env: default_launch_agent_path(&home),
-        relay,
     };
     let plist_xml = render_launch_agent_plist(&cfg);
     let plist_xml = add_environment(&plist_xml, &telemetry_opt_out_env()).unwrap_or(plist_xml);
@@ -600,7 +465,6 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
             listen: opts.listen.clone(),
             state_path: state_path.clone(),
             path_env: cfg.path_env.clone(),
-            relay,
         });
         if let Some(parent) = state_path.parent()
             && !parent.as_os_str().is_empty()
@@ -618,7 +482,6 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
         println!("  Listen:  {}", opts.listen);
         println!("  State:   {}", state_path.display());
         println!("  Log:     journalctl --user -u {}", crate::systemd::UNIT);
-        println!("  Relay:   {}", relay_summary(relay));
         println!(
             "A user service stops when you log out; run `loginctl enable-linger $USER` to keep vapord running."
         );
@@ -682,7 +545,6 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
         println!("  Listen:  {}", opts.listen);
         println!("  State:   {}", state_path.display());
         println!("  Log:     {}", log_path.display());
-        println!("  Relay:   {}", relay_summary(relay));
         Ok(())
     }
 }
@@ -999,9 +861,7 @@ mod tests {
         let folder = temp_dir("gone");
         let vapord_bin = folder.join("R&D's \"old\" copy");
         let file = folder.join("service");
-        let relay = RelayMode::Off;
         let unit = crate::systemd::render_unit(&crate::systemd::UnitConfig {
-            relay,
             path_env: String::new(),
             listen: DEFAULT_LISTEN_ADDR.into(),
             vapord_bin: vapord_bin.clone(),
@@ -1014,9 +874,20 @@ mod tests {
             state_path: folder.join("pool.json"),
             log_path: folder.join("log"),
             path_env: String::new(),
-            relay,
         });
-        for service in [unit, plist] {
+        // 0.7.84 added these for a computer that was linked to the cloud.
+        let relay = [
+            "--relay".into(),
+            format!("--relay-content={}", "0a".repeat(32)),
+        ];
+        let linked_unit = unit.replace(
+            "pool.json\"\n",
+            &format!("pool.json\" {}\n", relay.join(" ")),
+        );
+        let rows = relay.map(|option| format!("    <string>{option}</string>\n"));
+        let linked_plist = plist.replace("  </array>\n", &format!("{}  </array>\n", rows.concat()));
+        assert!(linked_unit != unit && linked_plist != plist);
+        for service in [unit, plist, linked_unit, linked_plist] {
             fs::write(&file, &service).unwrap();
             assert_eq!(
                 missing_program(&file).as_ref(),
@@ -1045,7 +916,6 @@ mod tests {
             state_path: default_state_path(home),
             log_path: default_log_path(home),
             path_env: default_launch_agent_path(home),
-            relay: RelayMode::Off,
         };
         let xml = render_launch_agent_plist(&cfg);
 
@@ -1053,16 +923,8 @@ mod tests {
         assert!(xml.contains("<string>/opt/homebrew/bin/vapord</string>"));
         assert!(xml.contains("<string>--listen</string>\n    <string>127.0.0.1:7845</string>"));
         assert!(xml.contains(
-            "<string>--state</string>\n    <string>/Users/alice/.config/vapor/pool.json</string>"
+            "<string>--state</string>\n    <string>/Users/alice/.config/vapor/pool.json</string>\n  </array>"
         ));
-        assert!(!xml.contains("<string>--relay</string>"));
-
-        let relay_cfg = LaunchAgentConfig {
-            relay: RelayMode::StatusOnly,
-            ..cfg
-        };
-        let relay_xml = render_launch_agent_plist(&relay_cfg);
-        assert!(relay_xml.contains("<string>--relay</string>"));
         assert!(xml.contains("<key>RunAtLoad</key>\n  <true/>"));
         assert!(xml.contains(
             "<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>"
@@ -1084,147 +946,6 @@ mod tests {
             state_path: default_state_path(home),
             log_path: default_log_path(home),
             path_env: default_launch_agent_path(home),
-            relay: RelayMode::StatusOnly,
-        }
-    }
-
-    const RELAY_ARGS: &str =
-        "<string>/Users/alice/.config/vapor/pool.json</string>\n    <string>--relay</string>";
-
-    fn approval() -> RelayGrant {
-        RelayGrant::for_account("https://relay.invalid", "host", "alice").unwrap()
-    }
-
-    #[test]
-    fn plist_starts_vapord_in_the_chosen_relay_mode() {
-        let render = |relay| {
-            render_launch_agent_plist(&LaunchAgentConfig {
-                relay,
-                ..sample_config()
-            })
-        };
-        let off = render(RelayMode::Off);
-        assert!(!off.contains("--relay"));
-        assert_eq!(plist_relay_content(&off), None);
-        let status = render(RelayMode::StatusOnly);
-        assert!(status.contains(&format!("{RELAY_ARGS}\n  </array>")));
-        assert!(!status.contains("--relay-content"));
-        assert_eq!(plist_relay_content(&status), None);
-        let content = render(RelayMode::Content(approval()));
-        assert!(content.contains(&format!(
-            "{RELAY_ARGS}\n    <string>{}</string>\n  </array>",
-            approval().argument()
-        )));
-        assert_eq!(plist_relay_content(&content), Some(approval()));
-        assert!(!content.contains("relay.invalid"));
-    }
-
-    #[test]
-    fn reads_the_relay_mode_from_the_program_arguments_alone() {
-        let arg = approval().argument();
-        let named = render_launch_agent_plist(&LaunchAgentConfig {
-            state_path: PathBuf::from(&arg),
-            log_path: PathBuf::from(format!("/tmp/<string>{arg}</string>")),
-            path_env: arg.clone(),
-            ..sample_config()
-        });
-        assert_eq!(plist_relay_content(&named), None);
-        let outside = render_launch_agent_plist(&sample_config()).replace(
-            "  <key>ProcessType</key>",
-            &format!("  <key>Note</key>\n  <string>{arg}</string>\n  <key>ProcessType</key>"),
-        );
-        assert_eq!(plist_relay_content(&outside), None);
-        assert_eq!(plist_relay_content(""), None);
-        assert_eq!(
-            plist_relay_content(&format!("<string>{arg}</string>")),
-            None
-        );
-        let by_hand = |value: &str| {
-            render_launch_agent_plist(&sample_config()).replace(
-                "    <string>--listen</string>",
-                &format!("    <string>{value}</string>\n    <string>--listen</string>"),
-            )
-        };
-        assert_eq!(plist_relay_content(&by_hand(&arg)), Some(approval()));
-        assert_eq!(plist_relay_content(&by_hand("--relay-content")), None);
-        assert_eq!(content_flag([arg.as_str(), arg.as_str()]), None);
-        for flag in [
-            "--listen",
-            "--state",
-            "--socket",
-            "--reset-hook",
-            "--plugins-dir",
-            "--probe-interval-secs",
-            "--auth-token",
-            "--relay-url",
-            "--relay-token",
-        ] {
-            assert_eq!(content_flag([flag, &arg, "--relay"]), None, "{flag}");
-            assert_eq!(
-                content_flag([flag, "value", &arg]),
-                Some(approval()),
-                "{flag}"
-            );
-        }
-        assert_eq!(content_flag(["--state", "--state", &arg]), Some(approval()));
-    }
-
-    #[test]
-    fn a_reinstall_keeps_an_approval_only_for_the_same_sign_in() {
-        let granted = RelayMode::Content(approval());
-        let current = Some(approval());
-        let other = RelayGrant::for_account("https://relay.invalid", "host", "bob");
-        let kept = plist_relay_content(&render_launch_agent_plist(&LaunchAgentConfig {
-            relay: granted,
-            ..sample_config()
-        }));
-        assert_eq!(relay_mode(true, None, current, kept), Ok(granted));
-        for (user, installed) in [(current, None), (None, kept), (other, kept)] {
-            assert_eq!(
-                relay_mode(true, None, user, installed),
-                Ok(RelayMode::StatusOnly)
-            );
-        }
-        assert_eq!(relay_mode(true, Some(true), current, None), Ok(granted));
-        assert_eq!(
-            relay_mode(true, Some(false), current, kept),
-            Ok(RelayMode::StatusOnly)
-        );
-        assert_eq!(relay_mode(false, None, None, kept), Ok(RelayMode::Off));
-        assert_eq!(
-            relay_mode(false, Some(false), None, kept),
-            Ok(RelayMode::Off)
-        );
-        for linked in [true, false] {
-            let err = relay_mode(linked, Some(true), None, kept).unwrap_err();
-            assert!(err.contains("vapor login"), "{err}");
-        }
-    }
-
-    #[test]
-    fn the_install_report_states_the_relay_mode_in_one_line() {
-        let status = relay_summary(RelayMode::StatusOnly);
-        assert!(status.starts_with("status only (--relay)"), "{status}");
-        assert!(
-            status.contains("`vapor daemon install --relay-content`"),
-            "{status}"
-        );
-        let content = relay_summary(RelayMode::Content(approval()));
-        assert!(
-            content.starts_with("status and content (--relay --relay-content)"),
-            "{content}"
-        );
-        assert!(
-            content.contains("`vapor daemon install --no-relay-content`"),
-            "{content}"
-        );
-        let off = relay_summary(RelayMode::Off);
-        assert!(
-            off.starts_with("off") && off.contains("`vapor login`"),
-            "{off}"
-        );
-        for line in [status, content, off] {
-            assert!(!line.contains('\n'));
         }
     }
 
@@ -1282,7 +1003,6 @@ mod tests {
             state_path: default_state_path(home),
             log_path: default_log_path(home),
             path_env: default_launch_agent_path(home),
-            relay: RelayMode::Off,
         };
         let xml = render_launch_agent_plist(&cfg);
 
@@ -1313,7 +1033,6 @@ mod tests {
             state_path: PathBuf::from("/Users/a&b/<pool>.json"),
             log_path: PathBuf::from("/Users/a&b/vapord.log"),
             path_env: default_launch_agent_path(home),
-            relay: RelayMode::Off,
         };
         let xml = render_launch_agent_plist(&cfg);
         assert!(xml.contains("/Users/a&amp;b/bin/vapord"));
