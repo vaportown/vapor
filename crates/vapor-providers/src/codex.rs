@@ -3,7 +3,9 @@
 
 //! OpenAI Codex CLI provider adapter (`codex` CLI + `CODEX_HOME` isolation).
 
+mod rollout;
 mod turn_status;
+pub use rollout::{place_conversation, saved_rollout};
 pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
 

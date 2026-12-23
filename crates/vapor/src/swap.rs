@@ -10620,37 +10620,6 @@ fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
     }
 }
 
-/// Codex receives only the id. If two rollouts have it, we cannot tell which
-/// one Codex will open. Check the contents of the single candidate in recovery.
-fn saved_rollout(profile: &Path, id: &str) -> Option<PathBuf> {
-    let suffix = format!("-{id}.jsonl");
-    let mut found = None;
-    let mut dirs = vec![PathBuf::from("sessions")];
-    while let Some(dir) = dirs.pop() {
-        let path = profile.join(&dir);
-        if !path.symlink_metadata().ok()?.is_dir() {
-            return None;
-        }
-        for entry in path.read_dir().ok()? {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            if entry.file_type().ok()?.is_dir() {
-                // sessions/<year>/<month>/<day>
-                if dir.components().count() < 4 {
-                    dirs.push(dir.join(name));
-                }
-            } else if name
-                .to_str()
-                .is_some_and(|s| s.starts_with("rollout-") && s.ends_with(&suffix))
-                && found.replace(dir.join(name)).is_some()
-            {
-                return None;
-            }
-        }
-    }
-    found
-}
-
 fn verified_conversation(
     config: &RunnerConfig,
     account: &AccountRecord,
@@ -10670,7 +10639,7 @@ fn verified_conversation(
     let profile_key = vapor_providers::trail::profile_key(&profile)?;
     let relative_file = match account.provider {
         ProviderKind::Antigravity => Path::new("conversations").join(format!("{}.db", resume.id)),
-        ProviderKind::Codex => saved_rollout(&profile, &resume.id)?,
+        ProviderKind::Codex => vapor_providers::codex::saved_rollout(&profile, &resume.id)?,
         ProviderKind::Claude => return None,
     };
     // Recovery takes a checkpoint to verify the login, profile, and file together.
