@@ -199,6 +199,10 @@ fn default_browser_client() -> Box<dyn BrowserTransport> {
 }
 
 impl DaemonState {
+    pub(crate) fn switching_antigravity(&self) -> bool {
+        lock(&self.slot_switches().switching).contains(&ProviderKind::Antigravity)
+    }
+
     /// Loads summarized health metrics for every harness in `accounts` from `vapor-store`.
     pub(crate) fn load_health_summaries(
         &self,

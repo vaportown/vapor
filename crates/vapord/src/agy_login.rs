@@ -4,16 +4,20 @@
 //! The native status line identifies the Google account behind this host's shared login.
 
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Stdio};
+use std::{collections::BTreeMap, path::Path, process::Stdio};
 use tokio::process::Command;
-use vapor_proto::{AccountRecord, HostId, ProviderKind};
+use vapor_core::PoolLedger;
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
+    ProviderKind,
+};
 
 const MAX_AGE_SECS: u64 = 900;
 // Leave time for a normal three-minute probe tick and for that native read to finish.
 const REFRESH_AFTER_SECS: u64 = 11 * 60;
 use vapor_proto::NATIVE_LOGIN as FACET;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct NativeLogin {
     email: String,
     plan: Option<String>,
@@ -38,6 +42,7 @@ impl LoginCache {
         self.reading = None;
     }
 }
+#[derive(Clone)]
 pub(crate) struct CachedLogin {
     account_id: vapor_proto::AccountId,
     login: Option<NativeLogin>,
@@ -59,12 +64,21 @@ impl CachedLogin {
         }
     }
 
-    fn recent_for(&self, row: &AccountRecord, seconds: u64) -> bool {
+    fn matches(&self, row: &AccountRecord) -> bool {
         row.provider == ProviderKind::Antigravity
             && row.id == self.account_id
+            && registered(row).is_none_or(|address| {
+                self.login
+                    .as_ref()
+                    .is_some_and(|login| address.eq_ignore_ascii_case(login.email().trim()))
+            })
             && row.config_dir == self.directory
             && row.host_id == self.host
             && row.pinned_host == self.pin
+    }
+
+    fn recent_for(&self, row: &AccountRecord, seconds: u64) -> bool {
+        self.matches(row)
             && crate::DaemonState::now_secs().saturating_sub(self.observed_at) < seconds
     }
 
@@ -94,24 +108,166 @@ impl CachedLogin {
     }
 }
 
+/// A display facet can be the very reading we need to correct.
+pub(crate) fn registered(row: &AccountRecord) -> Option<String> {
+    ExclusiveSlotMeta::from_record(row)?
+        .email
+        .map(|email| email.trim().to_owned())
+        .filter(|email| !email.is_empty())
+}
+
 pub(crate) fn native_index(rows: &[AccountRecord], host: &HostId) -> Option<usize> {
-    let local: Vec<(usize, &AccountRecord)> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            row.provider == ProviderKind::Antigravity && crate::trail::local_enrollment(row, host)
-        })
-        .collect();
-    if let Some((index, _)) = local.iter().find(|(_, row)| {
-        vapor_proto::ExclusiveSlotMeta::from_record(row)
-            .is_some_and(|meta| meta.state == vapor_proto::ExclusiveSlotState::Active)
-    }) {
-        return Some(*index);
-    }
-    let [(index, row)] = local.as_slice() else {
-        return None;
+    let owner = vapor_providers::antigravity::local_owner(
+        rows.iter(),
+        Some(host),
+        &crate::state::local_hostname(),
+    )?;
+    crate::probe::antigravity_meter_owner(std::iter::once(owner))?;
+    rows.iter().position(|row| row.id == owner.id)
+}
+
+fn matching_login<'a>(
+    rows: impl Iterator<Item = &'a AccountRecord>,
+    host: &HostId,
+    active: &'a AccountRecord,
+    login: Option<&NativeLogin>,
+) -> Option<&'a AccountRecord> {
+    // Older imports have no registered address to compare.
+    let Some(address) = registered(active) else {
+        return Some(active);
     };
-    vapor_providers::import::is_local_antigravity_id(&row.id.0).then_some(*index)
+    let email = login?.email().trim();
+    if address.eq_ignore_ascii_case(email) {
+        return Some(active);
+    }
+    let mut matches = rows.filter(|row| {
+        row.provider == ProviderKind::Antigravity
+            && crate::trail::local_enrollment(row, host)
+            && registered(row).is_some_and(|other| other.eq_ignore_ascii_case(email))
+    });
+    let only = matches.next()?;
+    matches.next().is_none().then_some(only)
+}
+
+/// The status line and the meter can finish in either order. Neither can
+/// commit until we check both enrollments against the live ledger.
+pub(crate) struct Check {
+    pub generation: u64,
+    pub previous: AccountId,
+    pub owner: AccountId,
+    pub reading: CachedLogin,
+}
+
+impl Check {
+    pub fn new(
+        rows: &[AccountRecord],
+        host: &HostId,
+        active: &AccountRecord,
+        generation: u64,
+        mut reading: CachedLogin,
+    ) -> Option<Self> {
+        let owner = matching_login(rows.iter(), host, active, reading.login.as_ref())?;
+        reading.account_id.clone_from(&owner.id);
+        reading.pin.clone_from(&owner.pinned_host);
+        reading.host.clone_from(&owner.host_id);
+        Some(Self {
+            generation,
+            previous: active.id.clone(),
+            owner: owner.id.clone(),
+            reading,
+        })
+    }
+
+    pub fn moved(&self) -> bool {
+        self.previous != self.owner
+    }
+
+    pub fn current(
+        &self,
+        ledger: &PoolLedger,
+        host: &HostId,
+        revisions: &BTreeMap<AccountId, u64>,
+        cache: &LoginCache,
+    ) -> bool {
+        self.generation == cache.generation
+            && [&self.previous, &self.owner]
+                .into_iter()
+                .all(|id| revisions.get(id).copied() == ledger.account_revision(id))
+            && vapor_providers::antigravity::local_owner(
+                ledger.accounts(),
+                Some(host),
+                &crate::state::local_hostname(),
+            )
+            .filter(|active| active.id == self.previous)
+            .and_then(|active| {
+                matching_login(ledger.accounts(), host, active, self.reading.login.as_ref())
+            })
+            .is_some_and(|row| row.id == self.owner)
+    }
+
+    pub fn move_slot(&self, ledger: &mut PoolLedger, cache: &LoginCache, now: u64) {
+        let mut owner = ledger.get_account(&self.owner).unwrap().clone();
+        debug_assert!(self.moved());
+        let old = ledger.get_account(&self.previous).unwrap();
+        let confirmed = cache
+            .reading
+            .as_ref()
+            .filter(|c| c.login.is_some() && c.matches(old))
+            .map(|c| c.observed_at);
+        let discard_usage = old
+            .usage
+            .as_ref()
+            .is_some_and(|u| confirmed.is_none_or(|at| at < u.observed_at_secs));
+        if let Some(noted) = vapor_core::lease::session_limit_noted_at(old, now)
+            && !matches!((noted, confirmed), (Some(start), Some(at)) if start <= at)
+        {
+            ledger.confirm_account_quota_reset(&self.previous);
+        }
+        if discard_usage {
+            ledger.clear_account_usage(&self.previous);
+        }
+        ledger.sync_meter_readiness(&self.previous, now);
+        let mut previous = ledger.get_account(&self.previous).unwrap().clone();
+        owner.config_dir = previous.config_dir.take();
+        let mut parked = ExclusiveSlotMeta::from_record(&previous).unwrap();
+        parked.state = ExclusiveSlotState::Parked;
+        parked.apply_to_record(&mut previous);
+        ledger.upsert_account(previous);
+
+        let mut active = ExclusiveSlotMeta::from_record(&owner).unwrap();
+        active.state = ExclusiveSlotState::Active;
+        active.last_active_at_secs = Some(now);
+        active.last_switch_error = None;
+        active.apply_to_record(&mut owner);
+        ledger.upsert_account(owner.clone());
+        if !matches!(owner.readiness, AccountReadiness::Held { .. }) {
+            ledger.observe_account_readiness(&owner.id, AccountReadiness::Ready);
+        }
+    }
+}
+
+/// A native reading describes the shared slot. A fallback file describes
+/// the old row and cannot confirm whose usage it recorded.
+pub(crate) fn assign_meter(
+    check: Option<&Check>,
+    ledger: &PoolLedger,
+    readings: &mut Vec<crate::probe::Observation>,
+) {
+    readings.retain_mut(|reading| {
+        if reading.account.provider != ProviderKind::Antigravity {
+            return true;
+        }
+        let Some(check) = check else { return false };
+        if !reading.native {
+            return registered(&reading.account).is_none();
+        }
+        if check.moved() {
+            let usage = reading.account.usage.take();
+            reading.account = ledger.get_account(&check.owner).unwrap().clone();
+            reading.account.usage = usage;
+        }
+        true
+    });
 }
 
 pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
@@ -153,6 +309,44 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: false,
         }
+    }
+
+    #[test]
+    fn only_one_local_registration_can_replace_the_active_login() {
+        let host = HostId("installation".into());
+        let mut first = native();
+        first.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active","email":"alex@example.com"}),
+        );
+        first
+            .facets
+            .insert(FACET.into(), serde_json::json!({"email":"sam@example.com"}));
+        let mut second = native();
+        second.id = AccountId("agy:second".into());
+        second.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"parked","email":" Sam@example.com "}),
+        );
+        let mut duplicate = second.clone();
+        duplicate.id = AccountId("agy:third".into());
+        let pick = |rows: &[AccountRecord], email: &str| {
+            let login = NativeLogin {
+                email: email.into(),
+                plan: None,
+            };
+            matching_login(rows.iter(), &host, &first, Some(&login)).map(|row| row.id.clone())
+        };
+        assert_eq!(
+            pick(&[second.clone(), duplicate.clone()], "sam@example.com"),
+            None
+        );
+        duplicate.host_id = Some(HostId("elsewhere".into()));
+        let rows = [duplicate, second];
+        assert_eq!(pick(&rows, "SAM@example.com"), Some(rows[1].id.clone()));
+        assert_eq!(pick(&rows, "s.am@example.com"), None);
+        assert_eq!(pick(&rows, "alex@example.com"), Some(first.id.clone()));
+        assert!(matching_login(rows.iter(), &host, &first, None).is_none());
     }
 
     #[test]

@@ -2628,28 +2628,26 @@ impl DaemonState {
         self.inner.runtime.native_login.write().await.clear();
     }
 
-    async fn refresh_native_login(&self, accounts: &[AccountRecord], bin: &str, home: &Path) {
-        let Some(index) = crate::agy_login::native_index(accounts, self.host_id()) else {
-            self.invalidate_native_login().await;
-            return;
-        };
-        let row = &accounts[index];
-        let generation = {
-            let cache = self.inner.runtime.native_login.read().await;
-            if cache
-                .reading
-                .as_ref()
-                .is_some_and(|c| c.fresh_for_probe(row))
-            {
-                return;
-            }
-            cache.generation
-        };
-        let login = crate::agy_login::observe(bin, home).await;
-        let mut cache = self.inner.runtime.native_login.write().await;
-        if cache.generation == generation {
-            cache.reading = Some(crate::agy_login::CachedLogin::new(row, login));
+    async fn refresh_native_login(
+        &self,
+        accounts: &[AccountRecord],
+        active: Option<&AccountRecord>,
+        bin: &str,
+        home: &Path,
+    ) -> Option<crate::agy_login::Check> {
+        use crate::agy_login::{CachedLogin, Check, observe, registered};
+        let row = active?;
+        let cache = self.inner.runtime.native_login.read().await;
+        let generation = cache.generation;
+        // A display name can wait. A named login needs an address for this meter.
+        if registered(row).is_none()
+            && let Some(reading) = cache.reading.as_ref().filter(|c| c.fresh_for_probe(row))
+        {
+            return Check::new(accounts, self.host_id(), row, generation, reading.clone());
         }
+        drop(cache);
+        let reading = CachedLogin::new(row, observe(bin, home).await);
+        Check::new(accounts, self.host_id(), row, generation, reading)
     }
 
     /// Keep the live task identity fixed through a session-control handoff or settings
@@ -2901,7 +2899,7 @@ impl DaemonState {
     ) -> io::Result<PoolSnapshot> {
         self.expire_limits().await?;
         let now = Self::now_secs();
-        let (accounts, revisions) = {
+        let (mut accounts, mut revisions) = {
             let ledger = self.inner.ledger.read().await;
             (ledger.snapshot(now).accounts, ledger.account_revisions())
         };
@@ -2917,23 +2915,15 @@ impl DaemonState {
         let rotation = eligible.as_ref();
 
         // Profile probes run on this machine. Remote pins cannot identify a local login.
-        let hostname = local_hostname();
-        let owner = vapor_providers::antigravity::local_owner(
-            accounts.iter(),
-            Some(self.host_id()),
-            &hostname,
-        )
-        .map(|a| a.id.clone());
-        let accounts: Vec<_> = accounts
-            .into_iter()
-            .filter(|account| {
-                if account.provider == ProviderKind::Antigravity {
-                    owner.as_ref() == Some(&account.id)
-                } else {
-                    crate::trail::local_enrollment(account, self.host_id())
-                }
-            })
-            .collect();
+        let owner = crate::agy_login::native_index(&accounts, self.host_id())
+            .map(|i| accounts[i].id.clone())
+            .filter(|id| rotation.is_none_or(|ids| ids.contains(id)))
+            .filter(|_| !self.switching_antigravity());
+        accounts.retain(|row| {
+            (row.provider != ProviderKind::Antigravity || owner.is_some())
+                && crate::trail::local_enrollment(row, self.host_id())
+        });
+        let active = accounts.iter().find(|row| Some(&row.id) == owner.as_ref());
         let trail = crate::trail::executable();
         let meters = crate::probe::probe_observations(
             &accounts,
@@ -2948,29 +2938,60 @@ impl DaemonState {
                 payers: Some(self.usage_payers()),
             },
         );
-        let pass = if rotation.is_some() {
-            meters.await
-        } else {
-            tokio::join!(
-                meters,
-                self.refresh_native_login(&accounts, agy_bin, home_dir),
-                self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now),
-            )
-            .0
-        };
+        let (mut pass, check, ()) = tokio::join!(
+            meters,
+            self.refresh_native_login(&accounts, active, agy_bin, home_dir),
+            async {
+                if rotation.is_none() {
+                    self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now)
+                        .await;
+                }
+            },
+        );
+        if let Some(active) = active
+            && let Some(why) = pass.trouble.remove(&active.id)
+            && let Some(check) = &check
+        {
+            pass.trouble.insert(check.owner.clone(), why);
+        }
         self.usage_trouble().note(pass.trouble, rotation);
-        crate::home::touch(self);
-        let (updated, logins) = (pass.observations, pass.logins);
+        let (mut updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
         let mut local_logins = BTreeMap::new();
         let mut needs_seat_comparison = false;
         let mut quota_marks = Vec::new();
-        if !updated.is_empty() {
+        let moving = check.as_ref().is_some_and(crate::agy_login::Check::moved);
+        if !updated.is_empty() || check.is_some() {
+            let mut saved = false;
+            let mut may_switch = false;
             let stored_accounts = {
-                let mut ledger = self.inner.ledger.write().await;
+                // Stage both rows and the meter, as for an enrollment. Take the
+                // file lock first so a failed rename leaves the live pool alone.
+                let writing = match self.inner.state_path.clone() {
+                    Some(path) if moving => {
+                        Some((path, self.inner.persist_lock.clone().lock_owned().await))
+                    }
+                    _ => None,
+                };
+                let mut live = self.inner.ledger.clone().write_owned().await;
+                let mut cache = self.inner.runtime.native_login.write().await;
+                let check = check.filter(|c| {
+                    !self.switching_antigravity()
+                        && c.current(&live, self.host_id(), &revisions, &cache)
+                });
+                let writing = writing.filter(|_| check.is_some());
+                let mut next = writing.as_ref().map(|_| live.clone());
+                let ledger = next.as_mut().unwrap_or(&mut live);
                 let mut stored = Vec::with_capacity(updated.len());
+                if let Some(c) = &check
+                    && c.moved()
+                {
+                    c.move_slot(ledger, &cache, now);
+                    revisions.insert(c.owner.clone(), ledger.account_revision(&c.owner).unwrap());
+                }
+                crate::agy_login::assign_meter(check.as_ref(), ledger, &mut updated);
                 for crate::probe::Observation {
                     account,
                     identity,
@@ -2988,17 +3009,6 @@ impl DaemonState {
                     let native_agy = native && account.provider == ProviderKind::Antigravity;
                     let native = native && account.provider == ProviderKind::Codex;
                     if revisions.get(&account.id).copied() != ledger.account_revision(&account.id) {
-                        continue;
-                    }
-                    if native_agy
-                        && vapor_providers::antigravity::local_owner(
-                            ledger.accounts(),
-                            Some(self.host_id()),
-                            &hostname,
-                        )
-                        .map(|row| &row.id)
-                            != Some(&account.id)
-                    {
                         continue;
                     }
                     let Some(current) = ledger.get_account(&account.id) else {
@@ -3125,7 +3135,7 @@ impl DaemonState {
                     }
                     let synced = ledger.sync_meter_readiness(&account.id, now);
                     let recheck = vapor_providers::onboarding::defer_early_recovery(
-                        &mut ledger,
+                        ledger,
                         &account.id,
                         previous_limit,
                         now,
@@ -3145,13 +3155,44 @@ impl DaemonState {
                         stored.push((row, identity, fresh, version, summary_windows));
                     }
                 }
+                if let Some(c) = check {
+                    if c.moved() {
+                        for id in [&c.previous, &c.owner] {
+                            if !stored.iter().any(|(row, ..)| &row.id == id) {
+                                let row = ledger.get_account(id).unwrap().clone();
+                                let version = ledger.account_revision(id).unwrap();
+                                stored.push((row, None, false, version, None));
+                            }
+                        }
+                    }
+                    may_switch = stored.iter().any(|(row, _, fresh, ..)| {
+                        *fresh
+                            && row.id == c.owner
+                            && !vapor_core::ranking::operator_hold(&row.readiness)
+                    });
+                    if let (Some((path, writer)), Some(next)) = (writing, next) {
+                        let file = self.pool_file(&next)?;
+                        crate::blocking::run(move || {
+                            let _writer = writer;
+                            save_snapshot_atomic(&path, &file)?;
+                            *live = next;
+                            Ok::<_, io::Error>(())
+                        })
+                        .await
+                        .map_err(io::Error::other)??;
+                        saved = true;
+                    }
+                    cache.reading = Some(c.reading);
+                }
                 stored
             };
 
             // The history lives in the store, apart from `pool.json`: keep it even
             // when the snapshot write below fails.
             self.record_quota_marks(&quota_marks);
-            self.persist().await?;
+            if !saved && !stored_accounts.is_empty() {
+                self.persist().await?;
+            }
             for (stored, identity, fresh, revision, summary_windows) in stored_accounts {
                 if rotation.is_some() {
                     changed.insert(stored.id.clone());
@@ -3175,10 +3216,11 @@ impl DaemonState {
                 self.publish_meter(&stored, revision, source, |event| self.emit_event(event))
                     .await;
             }
-            if rotation.is_none() {
+            if rotation.is_none() && may_switch {
                 self.maybe_auto_switch_exclusive_slot(now).await;
             }
         }
+        crate::home::touch(self);
 
         crate::signins::replace(
             &mut *self.inner.runtime.local_logins.write().await,
