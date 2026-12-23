@@ -550,6 +550,7 @@ mod tests {
         assert_eq!(saved[0].get_u64(15), 1);
     }
 
+    // [usage.history]
     #[test]
     fn only_unassisted_answers_count_and_exceptions_are_newest_first() {
         let store = VaporStore::open_in_memory("test").unwrap();

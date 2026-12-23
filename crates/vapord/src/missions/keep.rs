@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
+use vapor_core::missions::{Folder, Manager, Room, Seen, Step, View, Worker};
 use vapor_proto::home::Secs;
-use vapor_proto::missions::{Act, Author, MissionRecord};
+use vapor_proto::missions::{Act, Author, Limit, MissionRecord};
 use vapor_store::VaporStore;
 use vapor_store::missions::{Delivery, Managed};
 
@@ -144,6 +144,19 @@ pub(crate) fn act(
     by: &Author,
     act: &Act,
 ) -> Result<Option<String>, String> {
+    change(state, mission, |view| view.act(by, act))
+}
+
+/// Asks the person whether a mission gets the higher limit that its chat wants. It blocks.
+pub(crate) fn wish(state: &DaemonState, mission: &str, limit: Limit) -> Result<(), String> {
+    change(state, mission, |view| Ok((view.wish(limit)?, ())))
+}
+
+fn change<T>(
+    state: &DaemonState,
+    mission: &str,
+    what: impl Fn(View<'_>) -> Result<(Step, T), String>,
+) -> Result<T, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let now = DaemonState::now_secs();
     for _ in 0..32 {
@@ -156,6 +169,7 @@ pub(crate) fn act(
             rex: false,
             folder: Folder::Own,
             usual: crate::home::missions::mission_choice(state, &found.mission).family,
+            week: state.used().of(mission).week,
         };
         let view = View {
             mission: &found.mission,
@@ -164,11 +178,11 @@ pub(crate) fn act(
             seen: &seen,
             now,
         };
-        let (step, name) = view.act(by, act)?;
+        let (step, what) = what(view)?;
         if db.step_mission(&state.host_id().0, &stored(&found.mission, step), now)? {
             crate::home::touch(state);
             state.mission_wake().notify_one();
-            return Ok(name);
+            return Ok(what);
         }
     }
     Err("The mission keeps changing. Try again.".into())
@@ -334,6 +348,7 @@ fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
             rex: true,
             folder: Folder::Own,
             usual: Family::Opus,
+            week: None,
         };
         let view = View {
             mission: &found.mission,

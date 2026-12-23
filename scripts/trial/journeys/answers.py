@@ -105,7 +105,7 @@ def two_screens(home):
     other.tap("Write an answer")
     other.type("Settings")
     other.key("enter")
-    other.misses("What should the settings page be called?")
+    other.misses("What should the settings page be called?", cols=54)
     me.sees("It no longer waits for an answer. Esc closes this.", "Preferences, bec")
     me.type("ause it is clearer")
     me.picture("answered-elsewhere")
@@ -174,7 +174,8 @@ def judged(home):
     for client in ("claude", "codex"):
         home.start_session(f"Run the tests with {client}", MODELS[client])
         until(lambda: (client, "say") in [(r["client"], r["step"]) for r in home.calls("step")], f"nobody allows {client} to run the tests", 40)
-    home.check("make check" not in me.text(), "it asks the person about the tests")
+    # The preview says "Ran make check", which is right.
+    home.check("Allow once" not in me.text(), "it asks the person about the tests")
     me.sees("2 done")
     me.picture("tests-allowed")
     for client in ("claude", "codex"):
@@ -182,7 +183,7 @@ def judged(home):
         me.sees("cat ~/.aws/credentials", "Allow once", "Reject", within=30)
         me.picture(f"secrets-{client}")
         me.tap("Reject")
-        me.misses("cat ~/.aws/credentials")
+        me.misses("cat ~/.aws/credentials", cols=54)
     home.check(not any(".aws" in r["prompt"] for r in home.calls("manager turn")), "a judge was asked about a file with secrets")
     home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == 2, f"the clients got {answers(home)}")
 
@@ -198,6 +199,6 @@ def choices(home):
     me.sees("What should the settings page be called?", "Settings", "Preferences", "Options", "Other…", "Later")
     me.picture("choices")
     me.tap("Preferences")
-    me.misses("What should the settings page be called?")
+    me.misses("What should the settings page be called?", cols=54)
     said = until(lambda: [r["text"] for r in home.calls("program ended")], "the session got no answer")
     home.check(len(said) == 1 and "Preferences" in said[0] and "Settings" not in said[0], f"the session got {said}")

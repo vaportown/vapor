@@ -179,18 +179,20 @@ def copied_twice(home):
     second = home.client(second["pid"])  # Its new ID comes with the copy.
     home.plan(ontinu=[["work", 2], ["say", "Step 3 is done."]])
     last = moved(home, second, "claude")
-    me.sees("1 done", within=40)
+    until(lambda: home.calls("prompt")[2:], "nobody tells the third one to go on")
     last = home.client(last["pid"])
-    home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
-    home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
-    home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
-    home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
-    drawn_as_recorded(home)
 
     def words():
         """What the newest copy has of the work, in its order."""
         text = next(home.root.glob(f".claude*/projects/*/{last['id']}.jsonl")).read_text()
         return re.findall(r'"text": "(Step \d is done\.)"', text)
+    until(lambda: words()[2:], lambda: f"the newest copy has {words()}", 40)  # The list says "1 done" for a moment in every switch.
+    me.sees("1 done")
+    home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
+    home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
+    home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
+    home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
+    drawn_as_recorded(home)
     home.check(words() == [f"Step {n} is done." for n in (1, 2, 3)], f"the newest copy has {words()}")
     until(lambda: recorded(home) == {last["id"]}, "Vapor has an older conversation on record", 20)
     home.check("(Branch)" not in me.text(), "the list shows Claude's name for the copy")
@@ -249,7 +251,7 @@ def codex_waits(home):
     nobody_has_room(home, "codex", "sol")
 
 
-@journey("limit.draft", limit=150)
+@journey("limit.safe", limit=150)
 def draft(home):
     """The person types while the replacement starts, so the session stays where the draft is. Only Codex has a prompt at its limit."""
     home.login("codex")
