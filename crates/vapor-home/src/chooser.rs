@@ -80,6 +80,13 @@ impl Chooser {
         list
     }
 
+    /// The highlight starts on the levels, when the chosen model has some.
+    pub(crate) fn go_to_levels(&mut self, pick: &Pick, home: &Home) {
+        if !levels(pick.choice(home).target, home).0.is_empty() {
+            self.at = At::Level;
+        }
+    }
+
     /// Keeps to the column of a choice that didn't come from an arrow.
     pub(crate) fn follow(&mut self, pick: &Pick, home: &Home) {
         let target = pick.choice(home).target;
