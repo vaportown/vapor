@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A session stays in the permission mode that the person gave it, on every login and in
-//! every client. One that only plans or reads never comes back as one that writes.
+//! every client. One that only plans or reads never comes back as one that writes. The folders
+//! that the person added go along.
 //!
 //! A client that goes on with a conversation brings its mode back by itself, so Vapor names
 //! its own automatic mode only for a new conversation.
 
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use vapor_proto::ProviderKind;
-use vapor_providers::mode::{self, Mode};
+use vapor_providers::mode::{self, ADD_FOLDER, Mode};
 
 /// The mode of a session, and what its running client was given.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +33,8 @@ pub(crate) struct Held {
     seen: bool,
     /// The session is in Vapor's automatic mode until the person picks another.
     automatic: bool,
+    /// Folders beside its own that the person let the session work in.
+    folders: Vec<String>,
 }
 
 /// How the next client starts.
@@ -63,6 +67,29 @@ impl Held {
                 self.is(mode);
             }
         }
+    }
+
+    /// The person added these folders inside a client.
+    pub(super) fn adds(&mut self, folders: impl IntoIterator<Item = String>) {
+        for folder in folders {
+            if !self.folders.contains(&folder) {
+                self.folders.push(folder);
+            }
+        }
+    }
+
+    /// Lets the next client work in the folders that the person added in an earlier one. Codex
+    /// brings those of a conversation back by itself, and doesn't fork one with this option.
+    pub(super) fn open_folders(&self, kind: ProviderKind, args: &mut Vec<String>) {
+        if kind == ProviderKind::Codex && opens(kind, args) {
+            return;
+        }
+        let new = self.folders.iter().filter(|folder| {
+            let path = Path::new(folder);
+            path.is_absolute() && path.is_dir() && !args.contains(folder)
+        });
+        let new: Vec<_> = new.map(|folder| format!("{ADD_FOLDER}{folder}")).collect();
+        args.splice(0..0, new);
     }
 
     /// The client's screen says this.

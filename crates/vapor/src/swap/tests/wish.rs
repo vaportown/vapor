@@ -811,6 +811,8 @@ struct Walk {
     client: LivePty,
     /// Where each client wrote last.
     records: BTreeMap<ProviderKind, PathBuf>,
+    /// What the last client was started with.
+    argv: Vec<String>,
     /// What the daemon was told, the newest last.
     said: Arc<Mutex<Vec<Runs>>>,
 }
@@ -883,6 +885,7 @@ impl Walk {
             runner: Self::runner(config, &said),
             client: idle_handoff_client().0,
             records: BTreeMap::new(),
+            argv: Vec::new(),
             said,
             dir,
         }
@@ -946,6 +949,7 @@ impl Walk {
             let spec = self.runner.build_spawn_spec(&login, again.is_some());
             let mut argv = spec.unwrap().argv;
             assert_eq!(given(kind, &argv), *expected, "stop {at}: {name}");
+            self.argv.clone_from(&argv);
             let profile = PathBuf::from(login.config_dir.as_deref().unwrap());
             let cwd = self.runner.config.cwd.clone();
             let record = match kind {
@@ -1007,6 +1011,54 @@ impl Walk {
     }
 }
 
+/// Claude Code forgets a folder that the person added when it ends. Seen in 2.1.357.
+#[test]
+fn a_folder_that_the_person_adds_stays_open() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let start = start(
+        vapor_proto::home::Family::Opus,
+        vapor_proto::home::Effort::High,
+        false,
+    );
+    let mut walk = Walk::starts(Claude, start);
+    let library = walk.dir.path().join("the library");
+    fs::create_dir(&library).unwrap();
+    let library = library.to_string_lossy().into_owned();
+    let option = format!("--add-dir={library}");
+    let opus = "claude-opus-5-6 high without";
+    let adds = format!("runs claude-opus-5-6 high; /add-dir {library}; /add-dir /not/there");
+    walk.goes(&[("claude:one", opus, &adds)]);
+    for (stop, runs) in [
+        ("claude:two", opus),
+        ("again claude:two", opus),
+        ("codex:one", "gpt-6.3-astra high"),
+        ("claude:one", opus),
+    ] {
+        walk.goes(&[(stop, runs, "")]);
+        let folders = walk.argv.iter().filter(|arg| arg.starts_with("--add-dir"));
+        assert_eq!(folders.collect::<Vec<_>>(), [&option], "{stop}");
+    }
+
+    let mut held = super::mode::Held::default();
+    held.adds([library.clone(), library, "docs".into()]);
+    let with = |kind, line: &str| {
+        let mut args = words(line);
+        held.open_folders(kind, &mut args);
+        args.join(" ")
+    };
+    for (kind, line) in [
+        (Claude, "--resume x"),
+        (Antigravity, "--conversation x"),
+        (Codex, "--model x"),
+    ] {
+        assert_eq!(with(kind, line), format!("{option} {line}"));
+    }
+    // It brings the folders of a conversation back, and refuses to fork one beside the option.
+    for line in ["resume x", "fork x"] {
+        assert_eq!(with(Codex, line), line);
+    }
+}
+
 /// What a client writes down for one thing that happens.
 fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
     use serde_json::json;
@@ -1041,6 +1093,13 @@ fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
             level,
             format!("Set effort level to {level} (this session only): Longer thinking."),
         ),
+        (ProviderKind::Claude, ["/add-dir", ..]) => {
+            let folder = &line["/add-dir ".len()..];
+            let says = format!(
+                "Added \u{1b}[1m{folder}\u{1b}[22m as a working directory for this session"
+            );
+            command("add-dir", folder, says)
+        }
         (ProviderKind::Claude, ["/model", ..]) => {
             let (typed, name) = line["/model".len()..].split_once("= ").unwrap();
             let says = format!("Set model to `{name}` and saved as your default for new sessions");
