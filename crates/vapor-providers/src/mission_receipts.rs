@@ -11,6 +11,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use vapor_os::private_file::{self, Create};
+use vapor_proto::SessionId;
 
 /// What the file of a stopped opening holds. A claimed one holds its wrapper's process ID.
 const VOID: &str = "void";
@@ -140,6 +141,32 @@ pub fn holds(home: &Path, session: &str, pid: u32) -> bool {
     read_mark(home, session).is_ok_and(|mark| mark == pid.to_string()) && runs(home, session)
 }
 
+// The opening can be reused. Tie an exit to the exact wrapper instead,
+// and let the same sweep retire receipts the daemon no longer needs.
+fn exit_key(session: &SessionId, pid: u32) -> String {
+    format!("exit-{pid}-{}", crate::rex_recovery::reference(session))
+}
+
+/// Leave only the exit code when the daemon couldn't confirm the final report.
+/// No lock or flush is needed: the daemon reads it after this process exits.
+pub fn record_exit(home: &Path, session: &SessionId, pid: u32, code: i32) -> io::Result<()> {
+    let receipt = path(home, &exit_key(session, pid))?;
+    private_file::create_dir(&starts(home), true)?;
+    private_file::open(&receipt, Create::New)?.write_all(format!("exit {code}\n").as_bytes())
+}
+
+/// A partial write must never turn a failed exit into a successful one.
+pub fn exit_code(home: &Path, session: &SessionId, pid: u32) -> Option<i32> {
+    let receipt = path(home, &exit_key(session, pid)).ok()?;
+    let file = private_file::open_regular(&receipt).ok()?;
+    if !private_file::owned_private_regular(&file).ok()? {
+        return None;
+    }
+    let mut mark = String::new();
+    file.take(LONGEST).read_to_string(&mut mark).ok()?;
+    mark.strip_prefix("exit ")?.strip_suffix('\n')?.parse().ok()
+}
+
 /// Closing the file would release it too, but not at once: a program that the daemon starts
 /// at this moment has a copy of it.
 fn release(file: &File) -> io::Result<()> {
@@ -227,6 +254,22 @@ mod tests {
 
     fn temporary(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vapor-{name}-{:032x}", rand::random::<u128>()))
+    }
+
+    #[test]
+    fn an_exit_belongs_to_one_wrapper_and_an_incomplete_write_is_not_a_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let session = SessionId::new(12, 100);
+        record_exit(home, &session, 12, 130).unwrap();
+        assert_eq!(exit_code(home, &session, 12), Some(130));
+        assert_eq!(exit_code(home, &session, 13), None);
+        assert_eq!(exit_code(home, &SessionId::new(12, 200), 12), None);
+        let receipt = path(home, &exit_key(&session, 12)).unwrap();
+        fs::write(&receipt, "exit 0").unwrap();
+        assert_eq!(exit_code(home, &session, 12), None);
+        sweep(home, Duration::ZERO).unwrap();
+        assert!(!receipt.exists());
     }
 
     #[test]

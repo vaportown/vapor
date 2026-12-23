@@ -3716,7 +3716,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Some(own) if own.follows(&login.id, id) => own,
             other => other.insert(running::Follower::new(&login.id, id)),
         };
-        if let Some((old, new)) = follower.read(login, &home, &self.config.cwd, budget) {
+        let mut read = || follower.read(login, &home, &self.config.cwd, budget);
+        let settings = match login.provider {
+            ProviderKind::Codex => vapor_providers::codex_running::with_thread(id, read),
+            _ => read(),
+        };
+        if let Some((old, new)) = settings {
             let mut kept = self.kept.borrow_mut();
             let kept = kept.entry(login.provider).or_default();
             kept.fill(&old);
@@ -4186,7 +4191,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         park = None;
                         parked_transcript_failure = None;
                         limit = LimitLatch::default();
-                        if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                        if matches!(
+                            tracker.hold_kind(),
+                            Some(AttentionKind::Limit | AttentionKind::Auth)
+                        ) {
                             tracker.set_hold(None);
                         }
                     }
@@ -4236,7 +4244,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             park = None;
                             parked_transcript_failure = None;
                             suppressed_limit_epoch = None;
-                            if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                            if matches!(
+                                tracker.hold_kind(),
+                                Some(AttentionKind::Limit | AttentionKind::Auth)
+                            ) {
                                 tracker.set_hold(None);
                             }
                         }
@@ -4342,7 +4353,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     park = None;
                                     parked_transcript_failure = None;
                                     suppressed_limit_epoch = None;
-                                    if tracker.hold_kind() == Some(AttentionKind::Limit) {
+                                    if matches!(
+                                        tracker.hold_kind(),
+                                        Some(AttentionKind::Limit | AttentionKind::Auth)
+                                    ) {
                                         tracker.set_hold(None);
                                     }
                                 }
@@ -4627,6 +4641,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
+            let sign_in_expired = transcript_limit
+                .as_ref()
+                .is_some_and(|failure| failure.kind == FailureKind::SignInExpired);
             let detected_limit: Option<(String, Option<String>)> = match screen_limit {
                 Some(reason)
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
@@ -5001,6 +5018,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     None => reset_tried_epoch != Some(screen_epoch),
                 };
                 if active.provider == ProviderKind::Codex
+                    && !sign_in_expired
                     && !advisory_only
                     && !limit.reported
                     && attempts.refusals == 0
@@ -5104,13 +5122,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && (action == stage::HandoffAction::Resume
                             || unknown_start && pending.is_none())
                     {
-                        self.own_wait.replace(Some(own_login::OwnWait::new(
+                        let mut wait = own_login::OwnWait::new(
                             &active.account,
                             refused_at,
                             screen_limit
                                 .and_then(|_| own_login::reset_time(&active.screen, refused_at)),
                             attempts.refusals,
-                        )));
+                        );
+                        if sign_in_expired {
+                            wait.require_sign_in();
+                        }
+                        self.own_wait.replace(Some(wait));
                     } else {
                         self.own_wait.take();
                     }
@@ -5413,7 +5435,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
                             .map_err(|e| format!("failed to write wait notice: {e}"))?;
-                        if attempts.refusals < 3 {
+                        if sign_in_expired {
+                            tracker.set_hold(Some(Status::needs_you(AttentionKind::Auth, reason)));
+                        } else if attempts.refusals < 3 {
                             tracker.set_hold(Some(Status::needs_you(
                                 AttentionKind::Limit,
                                 rotation_failed_headline(
@@ -9596,7 +9620,7 @@ impl FailureReader {
         }
     }
 
-    /// Reads an unresolved [`FailureKind::UsageLimit`] produced during this launch, excluding
+    /// Reads an unresolved login or usage refusal produced during this launch, excluding
     /// any failure already present in a resumed or copied conversation before this launch.
     fn read_fresh_usage_limit(&mut self, last_output: Instant) -> Option<TurnFailure> {
         let (failure, len) = self.read_with_len(last_output)?;
@@ -9604,7 +9628,7 @@ impl FailureReader {
     }
 
     fn fresh_limit(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {
-        if failure.kind != FailureKind::UsageLimit {
+        if failure.kind == FailureKind::Transient {
             return None;
         }
         // File modification time can change when a conversation is copied.
@@ -17575,12 +17599,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(reopened(ProviderKind::Claude, &[OPUS], &rows), kept);
     }
 
+    // [sessions.options]
     /// Codex records what the person picks with /model at once, in a row of its own. The next
     /// `turn_context` comes with the next prompt. A plain `codex resume` takes that row.
     #[test]
     fn second_look_a_reopened_codex_session_keeps_what_was_picked_while_idle() {
         let sol = ("sol", "gpt-6.2-sol");
-        let rows = [
+        let mut rows = vec![
             serde_json::json!({
                 "type": "turn_context", "payload": {"model": sol.1, "effort": "high"},
             }),
@@ -17594,8 +17619,35 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             reopened(ProviderKind::Codex, &[sol], &rows),
             (Some(sol.1.into()), Some("max".into()), false)
         );
+        // A copy can include settings from the original conversation.
+        rows.push(serde_json::json!({"type": "event_msg", "payload": {
+            "type": "thread_settings_applied",
+            "thread_id": "0198f0aa-1111-7222-8333-444455557777",
+            "thread_settings": {"model": sol.1, "reasoning_effort": "high"},
+        }}));
+        assert_eq!(
+            reopened(ProviderKind::Codex, &[sol], &rows).1.as_deref(),
+            Some("max")
+        );
+        // Without a level Codex chooses its own, even when Vapor saved "high".
+        let terra = ("terra", "gpt-6.1-terra");
+        rows.push(serde_json::json!({"type": "event_msg", "payload": {
+            "type": "thread_settings_applied", "thread_settings": {"model": terra.1},
+        }}));
+        assert_eq!(
+            reopened(ProviderKind::Codex, &[sol, terra], &rows),
+            (Some(terra.1.into()), None, false)
+        );
+        rows.push(serde_json::json!({
+            "type": "turn_context", "payload": {"model": sol.1, "effort": "xhigh"},
+        }));
+        assert_eq!(
+            reopened(ProviderKind::Codex, &[sol, terra], &rows),
+            (Some(sol.1.into()), Some("xhigh".into()), false)
+        );
     }
 
+    // [sessions.options]
     /// The same in Claude Code, whose answer to /model names the model as the person reads it.
     #[test]
     fn second_look_a_reopened_claude_session_keeps_the_model_picked_while_idle() {

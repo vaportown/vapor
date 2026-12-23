@@ -84,7 +84,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
             .then(|| native.clone()),
     };
     let (says, messages) = mpsc::unbounded_channel();
-    let mut sender = spawn_session_task(
+    let sender = spawn_session_task(
         &tokio::runtime::Handle::current(),
         to_daemon::tell(client, session.0.clone(), messages, Default::default()),
     );
@@ -108,13 +108,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
         duration_secs: began.elapsed().as_secs(),
     });
     drop(reports);
-    // Allow the final report to reach a local daemon, but never wait for a retry.
-    if timeout(Duration::from_millis(250), &mut sender)
-        .await
-        .is_err()
-    {
-        sender.abort();
-    }
+    to_daemon::finish(sender).await;
     result
 }
 
@@ -176,7 +170,7 @@ impl Reports<'_> {
     }
 
     fn event(&self, event: PoolEvent) {
-        let _ = self.says.send(ToDaemon::Event(Box::new(event), None));
+        let _ = self.says.send(ToDaemon::event(event));
     }
 }
 
