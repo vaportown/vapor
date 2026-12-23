@@ -328,6 +328,28 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
     }
 }
 
+// [limit.other-client] The daemon reads the full logins of a client once more before a session
+// leaves it.
+#[test]
+fn a_login_that_got_room_again_comes_before_another_client() {
+    let back = Mutex::new(Some(login("codex:b", Some(0))));
+    let pool = Joins(LocalPoolStore::in_memory(), back);
+    let mut other = login("claude:c", Some(0));
+    other.provider = ProviderKind::Claude;
+    let full = ["codex:a", "codex:b"].map(|id| login(id, Some(10_000)));
+    for login in full.into_iter().chain([other]) {
+        pool.0.upsert_account(login).unwrap();
+    }
+    let config = RunnerConfig::new(ProviderKind::Codex, "/work");
+    let runner = PtySessionRunner::new(config, pool);
+    let mut request = asks(&runner.config);
+    let own = AccountId("codex:a".into());
+    request.exclude_accounts.push(own.clone());
+    let before = &mut Default::default();
+    let lease = runner.acquire(request, Some((&own, before, false)));
+    assert_eq!(lease.unwrap().unwrap().account_id.0, "codex:b");
+}
+
 /// A pool in which another session comes to the second login between the list and the first
 /// lease. It can also refuse that login whatever the session saw.
 struct Crowd(LocalPoolStore, Mutex<u32>, bool);

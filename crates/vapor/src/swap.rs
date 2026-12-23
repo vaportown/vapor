@@ -7621,6 +7621,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // How many sessions worked on the login that a move goes to when it looked, and the
         // login that the pool refused last.
         let (mut at_work, mut refused) = (0, None);
+        // Before a session leaves its client, the daemon reads the full logins of that client
+        // once more. One of them can have got room early.
+        let mut reads_again = !initial;
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
@@ -7680,9 +7683,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // The lease has to be for this login.
             if let Some(own) = &own {
-                let others = before.accounts.iter().map(|login| &login.id);
-                let others = others.filter(|id| *id != own && !req.exclude_accounts.contains(id));
-                request.exclude_accounts.extend(others.cloned());
+                let reads = request.allow_cross_provider && std::mem::take(&mut reads_again);
+                let host = &self.config.host_id;
+                let others = before.accounts.iter().filter(|login| {
+                    let full = !ranking::is_account_eligible(login, host, &[], false, before.at);
+                    login.id != *own && !(reads && full && login.provider == req.provider)
+                });
+                let others = others.map(|login| login.id.clone());
+                let others = others.filter(|id| !req.exclude_accounts.contains(id));
+                request.exclude_accounts.extend(others);
             }
             let excluded = request.exclude_accounts.clone();
             let lease = if at_limit {
