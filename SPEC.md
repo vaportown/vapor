@@ -14,7 +14,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Letters and pasted text go to the text cursor, which starts in the prompt. `[screen.letters]`
 - A click or a tap can do everything that a key can do on a row. Pointing at a row only shades it and changes the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
-- The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 100 columns on, a preview stands beside them, and from 150 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
+- The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
 - An unchanged screen writes nothing, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - Only you can act through this screen. Vapor refuses an agent that tries to answer a request, change a setting, or open a session in Rex. `[screen.person-only]`
@@ -32,6 +32,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - One Enter starts one session in the background, even if the reply is lost. The next prompt keeps the folder and restores the default model and effort, and Up on an empty prompt brings earlier ones back. `[prompt.start]`
 - Tab opens a list of every client, model, and effort level, with what the login for each client has left. Ultra is a switch of its own that goes with xhigh and max. Enter on a model that is used up starts nothing and says when it returns. `[prompt.models]`
 - A known name after `@` selects a client, model, effort, or folder, and a file stays in the prompt as its path. With `@mission`, your text becomes the brief of a new mission. A command after `/` at the start does what its key does. Any other word is sent as you typed it. `[prompt.names]`
+- On a Mac with macOS 26 or later, F2 writes what you say into the prompt or into an answer. A recognizer on the Mac does the work, and Vapor neither stores nor sends the sound. Enter starts nothing from words that the recognizer never confirmed. `[prompt.voice]`
 - A model's name means its newest release. Vapor tries logins with that release and the chosen effort first, and tells you if it starts with an older release or lower effort. `[prompt.newest]`
 - Until you save a default, a new session runs the strongest model of your first client. That is Opus on Claude Code, else Astra on Codex, else Neon on Antigravity. Model quality starts at Best, which means the highest effort, and Balanced means medium. Ultra stays off, and Fable comes last, until you choose them. `[prompt.default]`
 
@@ -65,7 +66,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Missions
 
 - The heading counts active and paused missions and leads to the archived ones. The list shows what needs you first, then what works, the soonest next check, and what is paused. Enter opens a mission's chat, and → shows its brief, sessions, and log in place. `[missions.list]`
-- A bar compares what the active missions used in the last seven days. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
+- A bar compares what the active missions used in the last seven days. Vapor counts each answer of a mission's chat, its manager, and its workers once, including the agents that they start, on every login and client. The details say “at least” where a price or a number is missing. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
 - You can pause, resume, check, archive, or reopen a mission from the list, and edit its brief in the chat or with `vapor mission edit`. `[missions.chat]`
 - An active mission always has a time for its next check. `[missions.next-check]`
 - When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`

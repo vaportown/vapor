@@ -38,7 +38,7 @@ def away_and_back(home):
     home.check(not again and {c["pid"] for c in home.clients()} == pids, f"a client was started again: {again}")
     me.tap("Allow once")
     until(lambda: any(r["client"] == "codex" and r["step"] == "say" for r in home.calls("step")), "the answer doesn't arrive after the daemon came back", 20)
-    me.misses("rm -rf build")
+    me.misses("rm -rf build", cols=54)
     home.check(len(home.calls("answered")) + sum(bool(r["allow"]) for r in home.calls("hook")) == 1, "the request got more than one answer")
     me.key("enter")
     home.client("Write the notes")
