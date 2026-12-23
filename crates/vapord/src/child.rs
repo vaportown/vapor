@@ -1,8 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Running a child process within a deadline and an output limit, for landing. It is
-//! named after the plugins that it first ran.
+//! Runs a child process within a deadline and an output limit, for landing.
 
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -73,19 +72,16 @@ pub(crate) struct ProcessOutput {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
-    /// Bytes past [`Keep::Truncate`]'s limit, read and dropped.
-    pub(crate) stdout_dropped: u64,
-    pub(crate) stderr_dropped: u64,
 }
 
 /// What a process's output beyond its limit does.
 #[derive(Clone, Copy)]
 pub(crate) enum Keep {
-    /// Each stream keeps its first this many bytes and counts the rest, which it
-    /// reads and drops so the process never blocks on a full pipe.
+    /// Each stream keeps its first this many bytes. It reads and drops the rest, so the
+    /// process never blocks on a full pipe.
     Truncate(u64),
-    /// Each stream keeps its last this many bytes and counts the rest, for output
-    /// whose end says what went wrong.
+    /// Each stream keeps its last this many bytes, for output whose end says what went
+    /// wrong.
     Tail(u64),
 }
 
@@ -95,33 +91,27 @@ pub(crate) enum Stopped {
     Failed(String),
 }
 
-/// Reads one stream within `keep`: the bytes kept and how many were dropped.
+/// Reads one stream to its end and returns the bytes to keep.
 pub(crate) async fn read_stream(
     stream: Option<impl tokio::io::AsyncRead + Unpin>,
     keep: Keep,
     what: &str,
-) -> Result<(Vec<u8>, u64), String> {
+) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     let Some(stream) = stream else {
-        return Ok((buf, 0));
+        return Ok(buf);
     };
     let limit = match keep {
         Keep::Truncate(n) => n,
         Keep::Tail(n) => return read_tail(stream, n as usize, what).await,
     };
-    let mut taken = stream.take(limit + 1);
-    taken
-        .read_to_end(&mut buf)
+    let failed = |err: std::io::Error| format!("failed reading {what}: {err}");
+    let mut taken = stream.take(limit);
+    taken.read_to_end(&mut buf).await.map_err(failed)?;
+    tokio::io::copy(&mut taken.into_inner(), &mut tokio::io::sink())
         .await
-        .map_err(|err| format!("failed reading {what}: {err}"))?;
-    if buf.len() as u64 <= limit {
-        return Ok((buf, 0));
-    }
-    buf.truncate(limit as usize);
-    let rest = tokio::io::copy(&mut taken.into_inner(), &mut tokio::io::sink())
-        .await
-        .map_err(|err| format!("failed reading {what}: {err}"))?;
-    Ok((buf, rest + 1))
+        .map_err(failed)?;
+    Ok(buf)
 }
 
 /// Reads a stream to its end and keeps its last `keep` bytes, holding at most
@@ -130,9 +120,8 @@ async fn read_tail(
     mut stream: impl tokio::io::AsyncRead + Unpin,
     keep: usize,
     what: &str,
-) -> Result<(Vec<u8>, u64), String> {
+) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    let mut dropped = 0u64;
     let mut chunk = [0u8; 8192];
     loop {
         let read = stream
@@ -144,17 +133,11 @@ async fn read_tail(
         }
         buf.extend_from_slice(&chunk[..read]);
         if buf.len() > keep.saturating_mul(2).max(chunk.len()) {
-            let excess = buf.len() - keep;
-            buf.drain(..excess);
-            dropped += excess as u64;
+            buf.drain(..buf.len() - keep);
         }
     }
-    if buf.len() > keep {
-        let excess = buf.len() - keep;
-        buf.drain(..excess);
-        dropped += excess as u64;
-    }
-    Ok((buf, dropped))
+    buf.drain(..buf.len().saturating_sub(keep));
+    Ok(buf)
 }
 
 pub(crate) async fn collect_output(
@@ -191,7 +174,7 @@ pub(crate) async fn collect_output(
             Ok::<(), String>(())
         };
 
-        let ((), (stdout_bytes, stdout_dropped), (stderr_bytes, stderr_dropped)) = tokio::try_join!(
+        let ((), stdout, stderr) = tokio::try_join!(
             write_stdin,
             read_stream(child_stdout, keep, "stdout"),
             read_stream(child_stderr, keep, "stderr"),
@@ -208,10 +191,8 @@ pub(crate) async fn collect_output(
 
         Ok::<ProcessOutput, String>(ProcessOutput {
             status,
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-            stdout_dropped,
-            stderr_dropped,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     };
 
@@ -252,46 +233,13 @@ pub(crate) async fn collect_output(
 mod tests {
     use super::*;
     #[cfg(unix)]
+    use crate::TempDir;
+    #[cfg(unix)]
     use std::path::{Path, PathBuf};
     #[cfg(unix)]
     use std::process::Stdio;
     #[cfg(unix)]
-    use std::sync::atomic::{AtomicU64, Ordering};
-    #[cfg(unix)]
     use tokio::process::Command;
-
-    #[cfg(unix)]
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    #[cfg(unix)]
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    #[cfg(unix)]
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "vapord-plugins-{prefix}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -332,8 +280,8 @@ mod tests {
         tmp: &TempDir,
         ignore_termination: bool,
     ) -> (Child, tokio::net::UnixStream, PathBuf) {
-        let socket_path = tmp.path().join("s");
-        let marker = tmp.path().join("survived");
+        let socket_path = tmp.join("s");
+        let marker = tmp.join("survived");
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let child = Command::new("python3")
             .args([
@@ -429,7 +377,7 @@ with socket.socket(socket.AF_UNIX) as connection:
     #[ignore = "after the timed run: starts Python and waits on its descendant (scripts/long-tests.sh)"]
     async fn routing_timeout_stops_descendant_after_its_parent_exits() {
         for ignore_termination in [false, true] {
-            let tmp = TempDir::new("d");
+            let tmp = TempDir::new("vapor-child");
             let (mut child, mut connection, marker) =
                 spawn_descendant_fixture(&tmp, ignore_termination).await;
             let result = collect_output(
@@ -475,7 +423,7 @@ with socket.socket(socket.AF_UNIX) as connection:
         use std::future::Future;
         use std::task::Poll;
 
-        let tmp = TempDir::new("d");
+        let tmp = TempDir::new("vapor-child");
         let (mut child, mut connection, marker) = spawn_descendant_fixture(&tmp, true).await;
         let mut operation = Box::pin(collect_output(
             &mut child,

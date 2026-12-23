@@ -6,16 +6,20 @@
 mod command;
 pub use command::run_from_env;
 
+// A test never asks the person's password store or browser. See the dev-dependencies.
+#[cfg(test)]
+const _: () = assert!(vapor_os::secrets::TEST_BUILD);
+
 mod agy_login;
 mod approvals;
 mod attention;
 mod auto_claim;
 mod awake;
 mod blocking;
+mod child;
 mod claude_login;
 mod connections;
 pub mod events_v2;
-mod files;
 mod forge_client;
 mod home;
 pub mod http;
@@ -81,9 +85,7 @@ mod local_auth;
 mod long_run;
 mod model_dispatch;
 mod notifications_v2;
-pub mod plugins;
 pub mod probe;
-pub mod relay;
 mod reports_v2;
 pub mod rex_client;
 mod rex_link;
