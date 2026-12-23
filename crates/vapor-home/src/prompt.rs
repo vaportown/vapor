@@ -710,6 +710,14 @@ impl Part for Prompt {
         self.bring_back(cx.now + READ);
     }
 
+    /// All rows of the board are about one choice, so they share what stands beside them.
+    fn preview(&self, _key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        match self.under {
+            Under::Board(_) => picker::preview(&self.shown(home), home, cx),
+            _ => Vec::new(),
+        }
+    }
+
     fn reply(&mut self, reply: HomeReply, _home: &Home, cx: &Cx) -> Did {
         let until = cx.now + READ;
         match (self.asks.pop_front(), reply) {
@@ -784,7 +792,7 @@ mod tests {
     use crate::sample::{NOW, first_run};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, HashSet};
-    use vapor_proto::home::{Client, Family, Refusal, Room};
+    use vapor_proto::home::{Client, Family, Refusal, Room, Window};
 
     const TEXT: &str = "Fix the flaky upload test ";
 
@@ -971,6 +979,18 @@ mod tests {
             }
             out
         }
+
+        /// The column beside the prompt, this many cells wide.
+        fn beside(&self, width: u16) -> String {
+            let cx = Cx { width, ..self.cx };
+            let row = |line: Line| {
+                let [left, right] = [line.left, line.right].map(|p| Line::new("", p).text());
+                let free = usize::from(width) - left.width();
+                format!("{left}{right:>free$}").trim_end().to_owned() + "\n"
+            };
+            let lines = self.prompt.preview("prompt", &self.home, &cx);
+            lines.into_iter().map(row).collect()
+        }
     }
 
     // ---- The drawings ----
@@ -1089,6 +1109,53 @@ mod tests {
                 assert_eq!(shown, rows, "{keys} at {cols}\n{drawn}");
             }
         }
+    }
+
+    // [prompt.board]
+    #[test]
+    fn beside_the_board_stands_what_the_chosen_model_has_left() {
+        let mut t = Try::new();
+        t.home.usage.logins = crate::sample::busy().usage.logins;
+        let mut logins = t.home.usage.logins.iter_mut();
+        let claude_b = logins.find(|login| login.name == "Claude B").unwrap();
+        claude_b.windows.push(Window {
+            name: "5 hours".into(),
+            left: 62,
+            // It is 3:20pm.
+            resets: Some(NOW + 6_000),
+            only: None,
+        });
+        assert_eq!(t.beside(60), "", "the board is closed");
+        t.press("tab");
+        let want = "Opus high                                    claude-opus-5-6
+Uses Claude B first, then Claude A.
+
+Claude B   5 sessions                   resets Mon 1pm   43%
+5 hours                                     resets 5pm   62%
+
+Claude A   1 session                    resets Mon 7pm   71%
+";
+        assert_eq!(t.beside(60), want);
+        let narrow = t.beside(40);
+        assert!(!narrow.contains("sessions"), "{narrow}");
+
+        // Claude B has nothing left for Fable, whatever it has for the others.
+        t.press("left");
+        let fable = t.beside(60);
+        assert!(fable.contains("\nUses Claude A.\n"), "{fable}");
+        assert!(!fable.contains("Claude B"), "{fable}");
+
+        // The only login of Antigravity waits for another one.
+        t.home.models[2].models[0].room = Room::NoLogin;
+        t.press("down down");
+        let carbon = "Carbon high\nNo signed-in login offers Carbon.\n";
+        assert_eq!(t.beside(60), carbon);
+        t.press("down");
+        let kimi = "Kimi\nYou pay for each use, so it has no limit.\n";
+        assert_eq!(t.beside(60), kimi);
+        t.press("down");
+        let mission = "Mission\nA manager picks the models and keeps the work going.\n";
+        assert_eq!(t.beside(60), mission);
     }
 
     #[test]
