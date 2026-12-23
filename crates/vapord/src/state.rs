@@ -3573,6 +3573,39 @@ impl DaemonState {
         }
     }
 
+    /// A session can hit the limit while Claude processes the press.
+    /// A new session pause on that same login must not discard the answer.
+    fn reset_current(ledger: &PoolLedger, account: &AccountRecord, revision: u64) -> bool {
+        if ledger.account_revision(&account.id) == Some(revision) {
+            return true;
+        }
+        let Some(current) = ledger.get_account(&account.id) else {
+            return false;
+        };
+        let now = Self::now_secs();
+        account.provider == ProviderKind::Claude
+            && current.provider == account.provider
+            && current.config_dir == account.config_dir
+            && current.label == account.label
+            && current.host_id == account.host_id
+            && current.pinned_host == account.pinned_host
+            && current.supports_images == account.supports_images
+            && current.usage == account.usage
+            && vapor_proto::ExclusiveSlotMeta::from_record(current)
+                == vapor_proto::ExclusiveSlotMeta::from_record(account)
+            && vapor_core::lease::provider_readiness(current)
+                == vapor_core::lease::provider_readiness(account)
+            && vapor_core::lease::session_limit_noted_at(account, now).is_none()
+            && vapor_core::lease::session_limit_noted_at(current, now)
+                .flatten()
+                .is_some()
+    }
+
+    pub(crate) async fn claim_current(&self, account: &AccountRecord, revision: u64) -> bool {
+        let ledger = self.inner.ledger.read().await;
+        Self::reset_current(&ledger, account, revision)
+    }
+
     /// Records a reset that the provider has confirmed, with the reading that shows it. Returns
     /// `false` when the login has changed since `revision`, so that another one never gets it.
     pub(crate) async fn finish_reset(
@@ -3583,7 +3616,7 @@ impl DaemonState {
     ) -> io::Result<bool> {
         let (committed, recheck, claimed) = {
             let mut ledger = self.inner.ledger.write().await;
-            if ledger.account_revision(&account.id) != Some(revision) {
+            if !Self::reset_current(&ledger, account, revision) {
                 return Ok(false);
             }
             let mut updated = ledger

@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::home::needs;
+use serde_json::Value;
 use std::time::Instant;
 use vapor_core::RoutingPolicy;
 use vapor_proto::QuotaWindow;
@@ -12,6 +13,13 @@ use vapor_proto::home::{Given, Reply};
 use vapor_providers::browser::BrowserTransport;
 
 const ORG: &str = "11111111-2222-4333-8444-555555555555";
+
+pub(super) fn login(org: String) -> Login {
+    Login {
+        org,
+        payer: "work".into(),
+    }
+}
 
 /// Takes the place of Vapor Browser and of Claude Code.
 pub(super) struct StandIn {
@@ -61,7 +69,6 @@ impl BrowserTransport for Browser {
             account.presses += 1;
             if !account.ignores {
                 account.used = BasisPoints::ZERO;
-                account.resets += DAY;
                 account.offers.remove(0);
             }
             return Ok(Value::Bool(true));
@@ -76,7 +83,7 @@ impl BrowserTransport for Browser {
             "text": format!("Settings Organization ID {ORG} {none}"),
             "rows": if usage { account.offers.clone() } else { Vec::new() },
             "dialogs": if account.confirms && account.presses > 0 {
-                vec!["Limits reset. Your weekly limits start fresh."]
+                vec!["Limits reset. Your weekly limits start fresh. Your week still resets Dec 28 at 7:00 PM."]
             } else {
                 vec![]
             },
@@ -191,8 +198,9 @@ impl Scene {
                 .await
                 .account_revision(&self.id)
                 .unwrap(),
-            org: ORG.into(),
-            before: week(row.usage.as_ref(), DaemonState::now_secs()),
+            login: login(ORG.into()),
+            before: row.usage.clone(),
+            pressed_at: DaemonState::now_secs(),
             confirmed_at: confirmed.then(DaemonState::now_secs),
         }
     }
@@ -502,13 +510,11 @@ async fn only_a_verified_current_week_can_clear_the_limit() {
     expired.snapshot.weekly.as_mut().unwrap().resets_at_secs = Some(0);
     report.snapshot.weekly.as_mut().unwrap().used = BasisPoints::ZERO;
     report.reset_meter_verified = false;
-    let mut same_week = report.clone();
-    same_week.reset_meter_verified = true;
-    let mut undated = same_week.clone();
-    undated.snapshot.weekly.as_mut().unwrap().used = BasisPoints(100);
-    undated.snapshot.weekly.as_mut().unwrap().resets_at_secs = None;
+    let mut stale = report.clone();
+    stale.reset_meter_verified = true;
+    stale.snapshot.observed_at_secs -= 60;
     let attempt = scene.attempt(&row, false).await;
-    for reply in [missing, expired, report, same_week, undated] {
+    for reply in [missing, expired, report, stale] {
         lock(&scene.state.resets().stand_in)
             .as_mut()
             .unwrap()
@@ -586,29 +592,62 @@ async fn a_rested_login_at_its_limit_gets_its_reset_without_the_person() {
     );
 }
 
-// [limit.wait] A new week can already be in use or have no reset time yet.
+// [limit.wait] A changed date alone proves nothing. The week may still end on Monday.
 #[tokio::test(start_paused = true)]
-async fn even_a_small_drop_in_a_new_week_releases_the_login() {
-    for used in [0, 9_900] {
+async fn a_claim_counts_when_the_meter_that_ran_out_falls_to_half_or_less() {
+    for (used, moved, proved) in [
+        (0, None, true),
+        (4_999, None, true),
+        (5_000, Some(0), true),
+        (5_000, Some(DAY), true),
+        (5_001, Some(DAY), false),
+        (9_900, Some(0), false),
+        (9_900, Some(DAY), false),
+    ] {
         let scene = rested_scene().await;
         let row = scene.state.account(&scene.id).await.unwrap();
-        let attempt = scene.attempt(&row, false).await;
+        let attempt = scene.attempt(&row, true).await;
         let mut after = reading(&lock(&scene.account));
         let week = after.snapshot.weekly.as_mut().unwrap();
         week.used = BasisPoints(used);
-        week.resets_at_secs = (used > 0).then_some(scene.ends + 3 * DAY);
+        week.resets_at_secs = moved.map(|by| scene.ends + 2 * DAY + by);
         lock(&scene.state.resets().stand_in)
             .as_mut()
             .unwrap()
             .reading = Arc::new(move || (ORG.into(), after.clone()));
         scene.state.confirm(&row, &attempt, "").await;
-        assert_eq!(scene.used().await, used);
-        assert_eq!(
-            scene.state.account(&scene.id).await.unwrap().readiness,
-            AccountReadiness::Ready
-        );
-        assert!(scene.items().is_empty());
+        let current = scene.state.account(&scene.id).await.unwrap();
+        assert_eq!(current.readiness == AccountReadiness::Ready, proved);
+        assert_eq!(scene.used().await, if proved { used } else { 10_000 });
+        assert_eq!(scene.items().is_empty(), proved);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_can_restore_only_the_five_hours() {
+    let scene = Scene::new(1_200).await;
+    let mut row = scene.state.account(&scene.id).await.unwrap();
+    row.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
+        window_secs: 5 * HOUR,
+        used: BasisPoints::FULL,
+        resets_at_secs: Some(scene.ends - DAY),
+    });
+    scene.state.upsert_account(row).await.unwrap();
+    scene.state.note_login_limit(&scene.id).await;
+    let row = scene.state.account(&scene.id).await.unwrap();
+    let attempt = scene.attempt(&row, false).await;
+    let mut after = reading(&lock(&scene.account));
+    after.snapshot.five_hour = row.usage.as_ref().unwrap().five_hour.clone();
+    after.snapshot.five_hour.as_mut().unwrap().used = BasisPoints(5_000);
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || (ORG.into(), after.clone()));
+    scene.state.confirm(&row, &attempt, "").await;
+    let current = scene.state.account(&scene.id).await.unwrap();
+    assert_eq!(current.readiness, AccountReadiness::Ready);
+    assert_eq!(scene.used().await, 1_200);
+    assert!(scene.items().is_empty());
 }
 
 // [limit.wait] A page that explicitly confirmed the reset releases waiters without a probe pass.
@@ -665,13 +704,20 @@ async fn a_confirmation_cannot_release_another_login_or_organization() {
         account.used = BasisPoints::ZERO;
         account.resets += DAY;
     });
-    attempt.org = "other".into();
+    attempt.login.org = "other".into();
     scene.state.confirm(&row, &attempt, "").await;
     assert_eq!(
         scene.state.account(&scene.id).await.unwrap().readiness,
         row.readiness
     );
-    attempt.org = ORG.into();
+    attempt.login.org = ORG.into();
+    attempt.login.payer = "somebody else".into();
+    scene.state.confirm(&row, &attempt, "").await;
+    assert_eq!(
+        scene.state.account(&scene.id).await.unwrap().readiness,
+        row.readiness
+    );
+    attempt.login = login(ORG.into());
     scene.state.upsert_account(row.clone()).await.unwrap();
     scene.state.confirm(&row, &attempt, "").await;
     assert_eq!(
@@ -679,6 +725,102 @@ async fn a_confirmation_cannot_release_another_login_or_organization() {
         row.readiness
     );
     assert!(scene.items().is_empty());
+}
+
+// [usage.login] The reset worked and the login has its whole week again. Nobody has to look at
+// a page, and the new numbers are there at once.
+#[tokio::test(start_paused = true)]
+async fn a_claimed_week_that_keeps_its_end_counts() {
+    for confirms in [false, true] {
+        let scene = Scene::new(10_000).await;
+        scene.state.note_login_limit(&scene.id).await;
+        scene.change(|account| account.confirms = confirms);
+        scene.pass().await;
+        scene.rest().await;
+        let row = scene.state.account(&scene.id).await.unwrap();
+        assert_eq!(scene.presses(), 1);
+        assert_eq!(scene.items(), vec![], "the page answered: {confirms}");
+        assert_eq!(row.readiness, AccountReadiness::Ready);
+        let week = row.usage.unwrap().weekly.unwrap();
+        assert_eq!(week.used, BasisPoints::ZERO);
+        assert_eq!(week.resets_at_secs, Some(scene.ends + 2 * DAY));
+    }
+}
+
+/// What the daemon notes when a session of the login stops at a limit.
+fn a_session_stops(state: &DaemonState, id: &AccountId) {
+    let now = DaemonState::now_secs();
+    let mut ledger = state.ledger().try_write().unwrap();
+    ledger.note_account_limit(id, now + HOUR, now).unwrap();
+}
+
+// [usage.login] Vapor claims just before the limit, and the sessions go on meanwhile. One that
+// stops during the claim gets the new week like the others.
+#[tokio::test(start_paused = true)]
+async fn a_limit_reached_during_the_claim_ends_with_it() {
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.change(|account| account.used = BasisPoints(9_900));
+    let (state, id) = (scene.state.clone(), scene.id.clone());
+    let account = Arc::clone(&scene.account);
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || {
+        // The claim reads the login once more before it opens the page.
+        if !stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            a_session_stops(&state, &id);
+        }
+        (ORG.into(), reading(&lock(&account)))
+    });
+    let claim = scene
+        .state
+        .claim_reset(&scene.id, ClaimRequester::Unattended)
+        .await
+        .unwrap();
+    assert_eq!(claim.status, ClaimResetStatus::Submitted);
+    scene.rest().await;
+    *lock(&scene.state.resets().stand_in) = None;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+    let row = scene.state.account(&scene.id).await.unwrap();
+    assert_eq!(row.readiness, AccountReadiness::Ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_limit_with_a_different_reading_keeps_its_pause() {
+    let scene = Scene::new(9_900).await;
+    let row = scene.state.account(&scene.id).await.unwrap();
+    let attempt = scene.attempt(&row, true).await;
+    a_session_stops(&scene.state, &scene.id);
+    scene.change(|account| account.used = BasisPoints::FULL);
+    let newer = reading(&lock(&scene.account)).snapshot;
+    let limited = scene
+        .state
+        .ledger()
+        .write()
+        .await
+        .update_account_usage(&scene.id, newer)
+        .unwrap();
+    scene.change(|account| account.used = BasisPoints::ZERO);
+    scene.state.confirm(&row, &attempt, "").await;
+    assert_eq!(scene.state.account(&scene.id).await.unwrap(), limited);
+    assert!(scene.items().is_empty());
+}
+
+// [usage.login] The person hears of a press that did nothing, whatever a session did meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_did_nothing_is_said_after_a_limit_too() {
+    let scene = Scene::new(9_900).await;
+    let row = scene.state.account(&scene.id).await.unwrap();
+    let attempt = scene.attempt(&row, false).await;
+    a_session_stops(&scene.state, &scene.id);
+    scene.state.confirm(&row, &attempt, "").await;
+    let items = scene.items();
+    assert!(
+        items.iter().any(|(words, _)| words.contains("did nothing")),
+        "{items:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

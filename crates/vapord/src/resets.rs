@@ -16,12 +16,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
-use serde_json::Value;
 use vapor_core::usage_outlook::{day, day_and_time};
 use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
-    PoolEvent, ProviderKind, UsageSnapshot,
+    PoolEvent, ProviderKind, QuotaWindow, UsageSnapshot,
 };
 use vapor_providers::claude_auth;
 use vapor_providers::claude_reset::{Offer, Problem, Seats, USAGE_PAGE, Visit, tried};
@@ -151,19 +150,53 @@ fn week(usage: Option<&UsageSnapshot>, now: u64) -> (BasisPoints, Option<u64>) {
 /// Keep the comparison tied to the enrollment and organization that pressed the button.
 struct Attempt {
     revision: u64,
-    org: String,
-    before: (BasisPoints, Option<u64>),
+    login: Login,
+    before: Option<UsageSnapshot>,
+    pressed_at: u64,
     confirmed_at: Option<u64>,
 }
 
-/// Claude can verify a page that shows only the five-hour meter.
-fn verified_week(report: &ClaudeUsageReport, now: u64) -> Option<&vapor_proto::QuotaWindow> {
-    report.snapshot.weekly.as_ref().filter(|week| {
-        report.reset_meter_verified
-            && week
-                .resets_at_secs
-                .map_or(week.used == BasisPoints::ZERO, |at| at > now)
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    Reset,
+    SmallDrop,
+    NoDrop,
+}
+
+/// Claude can keep the same end after a reset. An idle meter that stays idle
+/// proves nothing, even when its end changes with every reading.
+pub(crate) fn meter_change(before: &QuotaWindow, after: &QuotaWindow) -> Change {
+    if after.used >= before.used {
+        Change::NoDrop
+    } else if after.used.0 <= before.used.0 / 2 {
+        Change::Reset
+    } else {
+        Change::SmallDrop
+    }
+}
+
+/// Compare the same meter on both sides of the claim. The five-hour meter
+/// can be the one that ran out while there was still plenty of week left.
+pub(crate) fn reset_evidence(
+    before: &UsageSnapshot,
+    after: &UsageSnapshot,
+    now: u64,
+) -> Option<Change> {
+    let (old, new) = [
+        (before.five_hour.as_ref(), after.five_hour.as_ref()),
+        (before.weekly.as_ref(), after.weekly.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(old, new)| Some((old?, new)))
+    .max_by_key(|(old, _)| old.used)?;
+    let new = new?;
+    if old.used == BasisPoints::ZERO
+        || old.window_secs != new.window_secs
+        || new.resets_at_secs.is_some_and(|at| at <= now)
+    {
+        return None;
+    }
+    Some(meter_change(old, new))
 }
 
 /// Several sessions use a few percent between two readings.
@@ -197,9 +230,10 @@ fn last_call(ends: u64, utc_offset: fn(u64) -> i32) -> u64 {
     }
 }
 
-fn organization(status: &Value) -> Option<String> {
-    let org = status["orgId"].as_str().filter(|org| !org.is_empty())?;
-    (status["loggedIn"] == true).then(|| org.to_owned())
+#[derive(PartialEq, Eq)]
+struct Login {
+    org: String,
+    payer: String,
 }
 
 fn key(item: &str, id: &AccountId) -> String {
@@ -422,9 +456,9 @@ impl DaemonState {
 
     /// The offers on claude.ai for the account of this login.
     async fn look(&self, row: &AccountRecord, bin: &str) -> Result<Vec<Offer>, Stop> {
-        let org = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
+        let login = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
         let look = |visit: &Visit<'_>| visit.look();
-        let offers = self.visit(&row.id, org, VISIT_WITHIN, look).await;
+        let offers = self.visit(&row.id, login.org, VISIT_WITHIN, look).await;
         offers.map_err(Stop::Page)
     }
 
@@ -502,7 +536,7 @@ impl DaemonState {
     async fn claim(&self, row: &AccountRecord, by: ClaimRequester, bin: &str) -> Result<(), Stop> {
         self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
         let (id, now) = (&row.id, Self::now_secs());
-        let revision = {
+        let (revision, enrolled) = {
             let ledger = self.ledger().read().await;
             let current = ledger.get_account(id).ok_or(Stop::NoAnswer)?;
             if current.provider != row.provider
@@ -511,20 +545,31 @@ impl DaemonState {
             {
                 return Err(Stop::NoAnswer);
             }
-            ledger.account_revision(id).ok_or(Stop::NoAnswer)?
+            (
+                ledger.account_revision(id).ok_or(Stop::NoAnswer)?,
+                current.clone(),
+            )
         };
+        let row = &enrolled;
         let ends = self.usage_notes().offer(id, now).map(|(ends, _)| ends);
-        let (org, before, within) = if by == ClaimRequester::Person {
-            let org = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
-            let before = week(row.usage.as_ref(), now);
-            (org, before, PERSON_WITHIN)
+        let (login, before, within) = if by == ClaimRequester::Person {
+            let login = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
+            let before = row.usage.clone();
+            (login, before, PERSON_WITHIN)
         } else {
             self.may_claim(row)?;
             let ends = ends.ok_or(Stop::Page(Problem::NoOffer))?;
             // The pool's numbers can be minutes old, and a reset can't be taken back.
-            let (org, report) = self.read_login(row, bin).await.ok_or(Stop::NoAnswer)?;
+            let (login, report) = self.read_login(row, bin).await.ok_or(Stop::NoAnswer)?;
             let now = Self::now_secs();
-            let week = verified_week(&report, now).ok_or(Stop::NoAnswer)?;
+            let week = report
+                .snapshot
+                .weekly
+                .as_ref()
+                .filter(|week| {
+                    report.reset_meter_verified && week.resets_at_secs.is_none_or(|at| at > now)
+                })
+                .ok_or(Stop::NoAnswer)?;
             if !due(
                 (week.used, week.resets_at_secs),
                 row.active_sessions,
@@ -536,13 +581,14 @@ impl DaemonState {
             }
             // The person may have turned claims off during the usage check.
             self.may_claim(row)?;
-            (org, (week.used, week.resets_at_secs), VISIT_WITHIN)
+            (login, Some(report.snapshot), VISIT_WITHIN)
         };
         let journal = self.reset_journal();
         let press = move |visit: &Visit<'_>| visit.claim(&journal, ends, by);
-        let pressed = self.visit(id, org.clone(), within, press).await;
+        let pressed = self.visit(id, login.org.clone(), within, press).await;
+        let pressed_at = Self::now_secs();
         let confirmed_at = match pressed {
-            Ok(claim) => claim.confirmed.then(Self::now_secs),
+            Ok(claim) => claim.confirmed.then_some(pressed_at),
             Err(problem) => {
                 if problem == Problem::NoOffer {
                     self.show_offers(id, Vec::new()).await;
@@ -560,64 +606,73 @@ impl DaemonState {
         self.resets().note(id, |seen| seen.look = 0);
         settle(self, &key(ASK, id));
         crate::home::touch(self);
-        let (state, row, bin) = (self.clone(), row.clone(), bin.to_owned());
+        let (state, bin) = (self.clone(), bin.to_owned());
         let attempt = Attempt {
             revision,
-            org,
+            login,
             before,
+            pressed_at,
             confirmed_at,
         };
-        crate::spawn_background(async move { state.confirm(&row, &attempt, &bin).await });
+        crate::spawn_background(async move { state.confirm(&enrolled, &attempt, &bin).await });
         Ok(())
     }
 
     /// Claude Code can still show the old week for a while after a successful press.
     async fn confirm(&self, row: &AccountRecord, attempt: &Attempt, bin: &str) {
         let result = key(RESULT, &row.id);
-        let (used, reset) = attempt.before;
-        let mut old_week = false;
+        let mut evidence = None;
         let mut reading = None;
         for wait in READ_AFTER {
-            // A receipt is enough to release waiters when the first read fails.
-            // Retry if Claude Code still shows the old week or the page never answered.
-            if wait > 0 && attempt.confirmed_at.is_some() && !old_week {
+            // A receipt releases waiters when no reading is available. A
+            // readable meter can still lag the press, so give it time.
+            if wait > 0 && attempt.confirmed_at.is_some() && evidence.is_none() {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(wait)).await;
-            if self.ledger().read().await.account_revision(&row.id) != Some(attempt.revision) {
+            if !self.claim_current(row, attempt.revision).await {
                 return;
             }
-            let Some((payer, report)) = self.read_login(row, bin).await else {
+            let Some((login, report)) = self.read_login(row, bin).await else {
                 continue;
             };
-            if payer != attempt.org {
+            if login != attempt.login {
                 return;
             }
-            let Some(week) = verified_week(&report, Self::now_secs()) else {
-                continue;
-            };
-            old_week = reset.is_some() && week.resets_at_secs == reset && week.used >= used;
-            if reset.is_none() || week.used >= used || week.resets_at_secs == reset {
+            let after = report.snapshot;
+            if !report.reset_meter_verified || after.observed_at_secs < attempt.pressed_at {
                 continue;
             }
-            reading = Some(report.snapshot);
-            break;
+            let Some(change) = attempt
+                .before
+                .as_ref()
+                .and_then(|before| reset_evidence(before, &after, Self::now_secs()))
+            else {
+                continue;
+            };
+            evidence = Some(change);
+            if change == Change::Reset {
+                reading = Some(after);
+                break;
+            }
         }
-
+        if !self.claim_current(row, attempt.revision).await {
+            return;
+        }
         let mut usage = if let Some(reading) = reading {
             reading
-        } else if old_week {
+        } else if evidence == Some(Change::NoDrop) {
             let title = format!("The free reset of {} did nothing", name(row));
             let body = format!(
                 "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
                  Look at {USAGE_PAGE}."
             );
             return tell(self, &result, item(Some(&row.id), title, body, None));
-        } else if let Some(observed_at_secs) = attempt.confirmed_at {
+        } else if let Some(observed_at_secs) = attempt.confirmed_at.filter(|_| evidence.is_none()) {
             if self
                 .signed_in(row, bin)
                 .await
-                .is_some_and(|payer| payer != attempt.org)
+                .is_some_and(|login| login != attempt.login)
             {
                 return;
             }
@@ -632,7 +687,7 @@ impl DaemonState {
             let body = format!("Check {USAGE_PAGE}.");
             return tell(self, &result, item(Some(&row.id), title, body, None));
         };
-        let missing = usage.weekly.is_none();
+        let missing = evidence.is_none();
         usage.earned_reset_available = self
             .usage_notes()
             .offer(&row.id, Self::now_secs())
@@ -680,14 +735,18 @@ impl DaemonState {
         done.await.unwrap_or(Err(stopped))
     }
 
-    /// The organization that Claude Code is signed in to in this login's folder.
-    async fn signed_in(&self, row: &AccountRecord, bin: &str) -> Option<String> {
+    /// An organization can have more than one login.
+    async fn signed_in(&self, row: &AccountRecord, bin: &str) -> Option<Login> {
         #[cfg(test)]
         if let Some(stand_in) = &*lock(&self.resets().stand_in) {
-            return Some((stand_in.reading)().0);
+            return Some(tests::login((stand_in.reading)().0));
         }
         let folder = local_profile(self, row).await?;
-        organization(&crate::trail::claude_status(bin, &folder).await?)
+        let status = crate::trail::claude_status(bin, &folder).await?;
+        Some(Login {
+            org: status["orgId"].as_str()?.to_owned(),
+            payer: crate::probe::payer(&status)?,
+        })
     }
 
     /// The same with what Claude Code says about the limits. Nothing when someone signed in to
@@ -696,16 +755,17 @@ impl DaemonState {
         &self,
         row: &AccountRecord,
         bin: &str,
-    ) -> Option<(String, ClaudeUsageReport)> {
+    ) -> Option<(Login, ClaudeUsageReport)> {
         #[cfg(test)]
         if let Some(stand_in) = &*lock(&self.resets().stand_in) {
-            return Some((stand_in.reading)());
+            let (org, report) = (stand_in.reading)();
+            return Some((tests::login(org), report));
         }
-        let org = self.signed_in(row, bin).await?;
+        let login = self.signed_in(row, bin).await?;
         let folder = row.config_dir.as_deref();
         let read = crate::probe::probe_claude_usage_native(bin, folder, Self::now_secs());
         let report = read.await.ok()?;
-        (self.signed_in(row, bin).await? == org).then_some((org, report))
+        (self.signed_in(row, bin).await? == login).then_some((login, report))
     }
 
     fn has_tried(&self, id: &AccountId, ends: Option<u64>, now: u64) -> bool {
