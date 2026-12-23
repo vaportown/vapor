@@ -20,8 +20,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::mem::ManuallyDrop;
 use std::net::Shutdown;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
@@ -39,23 +40,31 @@ const LONGEST: u32 = 1 << 20;
 /// Shows the screen in every block that Rex asks for, until Rex ends it. `Restart` means that
 /// Vapor was updated, and that Rex should start the new program.
 pub fn run(link: Arc<dyn Link>, options: Options) -> io::Result<Exit> {
-    let (from, to) = pipes()?;
+    let (from, to) = pipes(&std::env::var("REX_PLUGIN_PIPES").unwrap_or_default())?;
     serve(from, to, link, options)
 }
 
 /// The two pipes that Rex names. The programs that this one starts don't get them, or Rex
 /// would wait for those too.
-fn pipes() -> io::Result<(File, File)> {
-    let named = std::env::var("REX_PLUGIN_PIPES").unwrap_or_default();
-    let mut numbers = named.split(',').map(str::parse);
+fn pipes(named: &str) -> io::Result<(File, File)> {
+    let none = || {
+        let words = "Rex starts this command itself, as a plugin.";
+        io::Error::new(io::ErrorKind::NotConnected, words)
+    };
+    let mut numbers = named.split(',').map(str::parse::<u16>);
     let (Some(Ok(from)), Some(Ok(to)), None) = (numbers.next(), numbers.next(), numbers.next())
     else {
-        let words = "Rex starts this command itself, as a plugin.";
-        return Err(io::Error::new(io::ErrorKind::NotConnected, words));
+        return Err(none());
     };
-    // SAFETY: Rex opened both for this program, and nothing else here uses their numbers.
-    let own = |number| unsafe { OwnedFd::from_raw_fd(number) };
-    Ok((own(from).try_clone()?.into(), own(to).try_clone()?.into()))
+    let own = |number: u16| {
+        // SAFETY: Rex opened both for this program, and nothing else here uses their numbers.
+        // One that isn't open has no copy, and then nothing closes it either.
+        let pipe = ManuallyDrop::new(unsafe { File::from_raw_fd(number.into()) });
+        let copy = pipe.try_clone().map_err(|_| none())?;
+        drop(ManuallyDrop::into_inner(pipe));
+        Ok::<_, io::Error>(copy)
+    };
+    Ok((own(from)?, own(to)?))
 }
 
 /// What Rex says. Most messages have only a few of these.
@@ -567,6 +576,17 @@ mod tests {
             one.ends();
             two.ends();
             assert_eq!(rex.ended.join().unwrap().unwrap(), exit);
+        }
+    }
+
+    #[test]
+    fn without_rexs_pipes_it_says_so() {
+        for named in ["", "3", "3,x", "-1,-1", "3,4,5", "65535,65535"] {
+            let error = pipes(named).unwrap_err().to_string();
+            assert!(
+                error.starts_with("Rex starts this command"),
+                "{named}: {error}"
+            );
         }
     }
 
