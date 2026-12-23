@@ -162,23 +162,6 @@ struct RawFollowupVerdict {
     prompt: String,
 }
 
-/// Clips `text` while preserving both the opening (`head_chars`) and closing (`tail_chars`)
-/// when it exceeds their sum, so long responses never lose their ending list of remaining tasks.
-#[must_use]
-pub fn clip_head_tail(text: &str, head_chars: usize, tail_chars: usize) -> String {
-    let total = text.chars().count();
-    let limit = head_chars.saturating_add(tail_chars);
-    if total <= limit {
-        return text.to_owned();
-    }
-    let head: String = text.chars().take(head_chars).collect();
-    let tail: String = text
-        .chars()
-        .skip(total.saturating_sub(tail_chars))
-        .collect();
-    format!("{head}\n[... middle truncated ...]\n{tail}")
-}
-
 fn clip_tail(text: &str, max_chars: usize) -> String {
     let total = text.chars().count();
     if total <= max_chars {
@@ -935,19 +918,6 @@ mod tests {
         assert!(!prompt.contains(&history));
         context.user_prompt = Some("a");
         assert!(followup_prompt(&context).is_none());
-    }
-
-    #[test]
-    fn clip_head_tail_preserves_opening_and_closing_of_long_response() {
-        let head = "OPENING_MARKER ".to_owned() + &"a".repeat(3_000);
-        let middle = "b".repeat(10_000);
-        let tail = "c".repeat(3_000) + " CLOSING_QUESTION: Shall I finish step 3?";
-        let full = format!("{head}{middle}{tail}");
-        let clipped = clip_head_tail(&full, 2_000, 6_000);
-        assert!(clipped.contains("OPENING_MARKER"));
-        assert!(clipped.contains("CLOSING_QUESTION: Shall I finish step 3?"));
-        assert!(clipped.contains("[... middle truncated ...]"));
-        assert!(clipped.chars().count() < 8_200);
     }
 
     #[test]

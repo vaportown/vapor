@@ -408,7 +408,7 @@ fn shared_dispatch_is_bound_to_one_fresh_tool_free_call() {
 }
 
 fn check_dispatch(home: &Path) {
-    use crate::digest::{eligible, run};
+    use crate::digest::{eligible, run_authorized};
     let profile = home.join(".gemini/antigravity-cli");
     fs::create_dir_all(&profile).unwrap();
     let program = fake_agy(home);
@@ -448,7 +448,7 @@ fn check_dispatch(home: &Path) {
         mode("valid");
         assert!(eligible(&a, &route, 100));
         mode(kind);
-        assert!(run(&a, &route, 100, &INPUT).is_err());
+        assert!(run_authorized(&a, &route, 100, "", &INPUT, || true).is_err());
         assert!(!sent.exists());
     }
     exercise_replies(home, &a, &route);
@@ -490,7 +490,7 @@ fn exercise_replies(home: &Path, a: &AccountRecord, route: &ModelRoute) {
         }
         fs::write(home.join("reply"), encode(&answer)).unwrap();
         assert!(crate::digest::eligible(a, route, 100));
-        let attempt = crate::digest::run(a, route, 100, &INPUT);
+        let attempt = crate::digest::run_authorized(a, route, 100, "", &INPUT, || true);
         if matches!(kind, "valid" | "invalid") {
             let attempt = attempt.unwrap();
             assert_eq!(attempt.digest.is_some(), kind == "valid");

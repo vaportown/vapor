@@ -5,7 +5,7 @@ use super::*;
 use crate::sample::{NOW, busy, rough};
 use crate::view::{Part, Then};
 use proptest::prelude::*;
-use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState};
+use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState, Summaries};
 
 const FIND: Key = Key {
     ctrl: true,
@@ -119,7 +119,7 @@ fn a_search_shows_where_it_found_each_session() {
 
     let mut part = searching(&home, "lock");
     let wall = part.tiles(&home, &cx(0));
-    assert_eq!(text(&wall.head), ["2 of 12  Rex order", "lock"]);
+    assert_eq!(text(&wall.head), ["2 open / 1 closed", "lock"]);
     assert_eq!((wall.at.as_deref(), wall.low), (Some("s0"), true));
     let found: Vec<_> = wall.groups.iter().flat_map(|group| &group.items).collect();
     assert_eq!(found, ["s0", "s5", "s13"]);
@@ -127,7 +127,7 @@ fn a_search_shows_where_it_found_each_session() {
     assert_eq!(
         text(&first),
         [
-            "● Fix the flaky upload test  2m",
+            "● Fix the flaky upload test  Vapor   2m",
             "  Chapter 4 of 4, Fix the race. The retry starts",
             "  before the lock is released.",
         ]
@@ -268,7 +268,9 @@ fn the_closed_ones_are_asked_for_once_and_again_after_a_change() {
 
     // A session that closes moves to the closed ones, also while a search is open.
     let mut part = searching(&home, "flaky");
+    assert_eq!(part.wants(&home, &cx(0)), Some(closed("flaky")));
     let mut gone = home.sessions.remove(0);
+    home.closed = 7;
     part.changed(&home, &cx(0));
     assert_eq!(part.wants(&home, &cx(0)), Some(closed("flaky")));
     (gone.state, gone.place) = (SessionState::Closed, Place::Nowhere);
@@ -277,7 +279,7 @@ fn the_closed_ones_are_asked_for_once_and_again_after_a_change() {
     part.reply_to(&closed("flaky"), reply, &home, &cx(0));
     assert_eq!(part.wants(&home, &cx(0)), None);
     let wall = part.tiles(&home, &cx(0));
-    assert_eq!(text(wall.groups[0].name.as_slice()), ["Closed"]);
+    assert_eq!(text(&wall.head)[0], "1 closed");
     assert_eq!(wall.groups[0].items, ["s0"]);
 }
 
@@ -351,6 +353,21 @@ fn a_yes_to_summaries_waits_until_its_meaning_was_in_view() {
     assert_eq!(part.tiles(&home, &cx(0)).at.as_deref(), Some("offer"));
     assert_eq!(part.tap(tap, &home, &cx(0)), on);
     assert_eq!(press(&mut part, &home, Code::Enter), on);
+
+    // Under a search the highlight comes to the offer by itself. The first Enter only opens
+    // the preview, and from then on the loop waits until all of that was in view.
+    home.summaries = Summaries::Off;
+    let mut part = searching(&home, "zebra");
+    let (sessions, chapters) = (Vec::new(), Vec::new());
+    let reply = HomeReply::Found { sessions, chapters };
+    part.reply_to(&closed("zebra"), reply, &home, &cx(0));
+    assert_eq!(part.tiles(&home, &cx(0)).groups[0].items, ["offer"]);
+    part.go_to("offer", &home, &cx(0));
+    let waits = |part: &Sessions| part.tile("offer", &home, &cx(7))[0].more;
+    assert!(!waits(&part) && part.preview("offer", &home, &beside()).is_empty());
+    assert_eq!(press(&mut part, &home, Code::Enter), Did::Done);
+    assert!(waits(&part) && part.searches());
+    assert_eq!(part.preview("offer", &home, &beside()), rows);
 }
 
 proptest! {

@@ -93,7 +93,7 @@ fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() 
     fs::write(dir.path().join("mode"), "empty-balance").unwrap();
     assert!(crate::digest::eligible(&a, &r, 2_000_000));
     assert!(!calls.exists());
-    let result = crate::digest::run_bound(&a, &r, 2_000_000, &payer, &INPUT).unwrap();
+    let result = crate::digest::run_authorized(&a, &r, 2_000_000, &payer, &INPUT, || true).unwrap();
     assert!(result.digest.is_some());
     let u = result.usage.unwrap();
     assert_eq!(

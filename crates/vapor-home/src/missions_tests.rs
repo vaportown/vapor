@@ -35,15 +35,10 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         effort: Some(Effort::High),
         folder: "/src/vapor".into(),
         state: SessionState::Working,
-        place: match role {
-            Role::Chat => Place::Rex {
-                group: "missions".into(),
-                tab: id.into(),
-                order,
-            },
-            Role::Worker => Place::Detached {
-                group: "missions".into(),
-            },
+        place: Place::Rex {
+            group: "missions".into(),
+            tab: id.into(),
+            order,
         },
         started: NOW - 900,
         updated: NOW - 120,

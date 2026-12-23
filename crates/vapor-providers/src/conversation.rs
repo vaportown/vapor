@@ -43,7 +43,7 @@ pub fn session_conversation(
     };
     let mut candidate = None;
     let mut ambiguous = false;
-    visit_changed(&dir, depth, since, &mut |path, _| {
+    visit_changed(&dir, depth, since, &mut |path| {
         if !ambiguous
             && (provider != ProviderKind::Codex || is_root_codex_rollout_for_cwd(&path, cwd))
         {
@@ -54,12 +54,7 @@ pub fn session_conversation(
 }
 
 /// Regular, non-hidden `.jsonl` files under `dir` modified at or after `since`.
-fn visit_changed(
-    dir: &Path,
-    remaining: usize,
-    since: SystemTime,
-    visit: &mut impl FnMut(PathBuf, SystemTime),
-) {
+fn visit_changed(dir: &Path, remaining: usize, since: SystemTime, visit: &mut impl FnMut(PathBuf)) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -90,18 +85,9 @@ fn visit_changed(
         if let Ok(modified) = meta.modified()
             && modified >= since
         {
-            visit(path, modified);
+            visit(path);
         }
     }
-}
-
-pub(crate) fn visit_codex_rollouts(home: &Path, mut visit: impl FnMut(PathBuf, SystemTime)) {
-    visit_changed(
-        &home.join("sessions"),
-        MAX_WALK_DEPTH,
-        SystemTime::UNIX_EPOCH,
-        &mut visit,
-    );
 }
 
 /// A writable rollout can belong to a side chat or a worker even when the
@@ -164,15 +150,6 @@ pub fn codex_rollout_matches_primary_cwd(path: &Path, cwd: &str) -> Option<bool>
         return None;
     }
     Some(primary_cwd(&record).is_some_and(|dir| same_folder(dir, cwd)))
-}
-
-/// Whether the session header identifies a worker or side conversation.
-#[must_use]
-pub fn is_secondary_codex_rollout(path: &Path) -> bool {
-    read_first_json_record(path).is_some_and(|record| {
-        record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
-            && primary_meta(&record).is_none()
-    })
 }
 
 fn read_first_json_record(path: &Path) -> Option<serde_json::Value> {
@@ -348,9 +325,6 @@ mod tests {
             codex_rollout_matches_primary_cwd(&main, "/work/other"),
             Some(false)
         );
-        assert!(is_secondary_codex_rollout(&side));
-        assert!(!is_secondary_codex_rollout(&main));
-        assert!(!is_secondary_codex_rollout(&other));
         assert!(root(&main));
         assert!(
             !root(&side),
