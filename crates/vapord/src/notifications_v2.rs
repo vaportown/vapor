@@ -34,7 +34,8 @@ use serde_json::{Value, json};
 use vapor_events::{Timestamp, Trust};
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
-    AnswerPath, Content, Given, How, Kind, Need, Origin, Reason, Refs, Refusal, Request, Urgency,
+    AnswerPath, Content, Given, How, Need, Origin, REPORT_GONE, Reason, Refs, Refusal, Request,
+    Urgency,
 };
 use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
@@ -131,8 +132,7 @@ fn body_text(message: &str) -> Option<String> {
 /// prompt it saw on a terminal.
 fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
     Content {
-        kind: Kind::NeedsYou,
-        need: Some(need),
+        need,
         origin: Origin {
             how: How::Detected,
             signal: if need == Need::Handoff {
@@ -674,7 +674,8 @@ fn session_record(state: &DaemonState, named: &str) -> Option<String> {
 struct OpenBody {
     request_id: String,
     key: Option<String>,
-    kind: Option<Kind>,
+    /// Only `needs_you` is left. The `vapor report` of 0.7.84 names another one.
+    kind: Option<String>,
     need: Option<Need>,
     urgency: Option<Urgency>,
     #[serde(default)]
@@ -687,11 +688,11 @@ struct OpenBody {
     session: Option<String>,
 }
 
-/// `POST /v2/notifications`: an agent or the person declares a need, a report, or a
-/// problem. A session token's record names its own session, whatever the body
-/// says, and its key sits under that session. A write with the local token that
-/// names a session is that session's, recorded as declared with the session as its
-/// source, never as the person's. From inside a session, it can name only that one.
+/// `POST /v2/notifications`: an agent or the person declares a need. A session token's
+/// record names its own session, whatever the body says, and its key sits under that
+/// session. A write with the local token that names a session is that session's,
+/// recorded as declared with the session as its source, never as the person's. From
+/// inside a session, it can name only that one.
 async fn open(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
@@ -713,7 +714,7 @@ async fn open(
                 if !own && let Err(denied) = not_from_a_session(state, peer) {
                     return Err(refuse(
                         denied.into_response().status(),
-                        "a session asks and reports only in its own name",
+                        "a session asks only in its own name",
                     ));
                 }
                 named
@@ -731,22 +732,21 @@ async fn open(
                     .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such session on this host"))
             })
             .transpose()?;
-        let kind = b.kind.unwrap_or(Kind::NeedsYou);
-        let need = b.need.or((kind == Kind::NeedsYou).then_some(Need::Question));
+        if b.kind.is_some_and(|kind| kind != "needs_you") {
+            // The command ends the sentence itself.
+            return Err(bad_request(REPORT_GONE.trim_end_matches('.')));
+        }
+        let need = b.need.unwrap_or(Need::Question);
         let urgency = match b.urgency {
             // Time-sensitive is a Mission's choice, not an agent's.
             Some(Urgency::TimeSensitive) if session.is_some() => {
                 return Err(bad_request("a session cannot mark a notification time_sensitive"));
             }
             Some(urgency) => urgency,
-            None if kind == Kind::Report || need == Some(Need::Followup) => Urgency::Passive,
+            None if need == Need::Followup => Urgency::Passive,
             None => Urgency::Active,
         };
-        let request = match b.request {
-            Some(request) => Some(request),
-            None if kind == Kind::NeedsYou => serde_json::from_str(TEXT_REQUEST).ok(),
-            None => None,
-        };
+        let request = b.request.or_else(|| serde_json::from_str(TEXT_REQUEST).ok());
         if request
             .as_ref()
             .is_some_and(|r| !matches!(r.answer_path, AnswerPath::Mailbox | AnswerPath::None))
@@ -768,7 +768,6 @@ async fn open(
             None => (format!("ask/{suffix}"), PERSON.to_owned(), "person"),
         };
         let content = Content {
-            kind,
             need,
             origin: Origin {
                 how: How::Declared,
@@ -1006,6 +1005,46 @@ mod tests {
             .unwrap()
     }
 
+    // [queue.next] A full page of newer questions used to hide the oldest one.
+    #[tokio::test]
+    async fn the_queue_keeps_every_question_in_order_past_a_thousand() {
+        let (state, id) = adopted("s1").await;
+        let task = state.get_task(&id).unwrap();
+        let db = state.vapor_store().unwrap();
+        let question = detected(&task, Need::Question, "Continue?");
+        let question_id = |n: usize| format!("ntf_{}_{n:04}", n % 2);
+        for n in (0..1002).rev() {
+            let id = question_id(n);
+            // Two at the same instant, inserted in reverse ID order.
+            let w = Write {
+                now: Timestamp::from_millis(n as u64 / 2),
+                ..write(&state, None, PERSON, Trust::Internal)
+            };
+            db.open_notification(w, &id, &id, question.clone())
+                .unwrap()
+                .unwrap();
+        }
+        for first in 0..=2 {
+            if first > 0 {
+                let w = write(&state, None, PERSON, Trust::Internal);
+                db.notification_step(
+                    w,
+                    &question_id(first - 1),
+                    &Step::Resolve(Reason::Withdrawn),
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            }
+            let queue = needs::read(&state);
+            assert_eq!(queue.len(), 1002 - first);
+            assert_eq!(queue.len() as u64, db.needs_you_count().unwrap());
+            for (n, need) in queue.iter().enumerate() {
+                assert_eq!(need.id, question_id(first + n));
+            }
+        }
+    }
+
     // The wrapper reports a permission prompt: the record is there when the report
     // call returns, before any later report, and the session's v1 attention is as it
     // always was. The person answers in the terminal: the record resolves as cleared.
@@ -1065,8 +1104,7 @@ mod tests {
 
     fn declared(db: &VaporStore, state: &DaemonState, key: &str, urgency: Urgency) -> String {
         let content = Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Question),
+            need: Need::Question,
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),

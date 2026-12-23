@@ -9,7 +9,7 @@
 
 use crate::first_run::{Computer, FirstRun};
 use crate::guard::Tty;
-use crate::keys::{ASK_STATUS, Input, Parser};
+use crate::keys::{Input, Parser};
 use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
 use crate::pictures;
@@ -106,7 +106,7 @@ impl Options {
 #[derive(Debug)]
 pub enum Event {
     /// What the person typed, and what the terminal answered.
-    Bytes(Vec<u8>),
+    Bytes(Instant, Vec<u8>),
     Resized,
     /// The terminal is gone, or this signal asks the program to end.
     End(Option<i32>),
@@ -114,6 +114,13 @@ pub enum Event {
     Daemon(u64, FromDaemon),
     /// Setup found out something about this computer.
     Learned,
+}
+
+impl Event {
+    /// Stamp the read before copying it into the loop's channel.
+    pub fn bytes(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Bytes(Instant::now(), bytes.into())
+    }
 }
 
 /// What shows the screen: a terminal, a Rex block, or a test.
@@ -157,9 +164,9 @@ pub enum Ended {
 
 /// The terminal's text color and background, in case the person changes them.
 const ASK_COLORS: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
-/// When to check whether a lone Esc was the Esc key.
+/// A lone Esc after this long is the Esc key.
 const ESC: u64 = 30;
-/// When to check whether the end of pasted text got lost.
+/// Recover the text if the end of a paste hasn't arrived after this much silence.
 const PASTE: u64 = 10_000;
 /// Input that arrives together is drawn together, but never later than this.
 const TOGETHER: u64 = 8;
@@ -244,16 +251,18 @@ fn drive_loop<'a>(
     let mut screen = Screen::new(parts, saved, options.block.clone());
     let mut rows = resize(host, &mut screen, &mut painter)?;
     tell_time(&mut screen);
+    // Input can arrive while even the first write waits for the terminal.
+    host.listen(into.clone());
     // The first frame comes from the last run, before anything can answer.
-    if let Err(e) = host.write(painter.draw(screen.frame(), rows, 0).as_bytes()) {
+    if let Err(e) = host.write(painter.draw(screen.prepare(), rows, 0).as_bytes()) {
         return gone(e);
     }
+    screen.shown(clock.ms());
 
     host.write(ASK_COLORS.as_bytes())?;
     if options.pictures {
         host.write(pictures::ASK.as_bytes())?;
     }
-    host.listen(into.clone());
     let mut feed = Feed::new(into.clone(), options.feed.clone().unwrap_or_default());
     feed.open(link);
     let (replies, answered) = channel();
@@ -268,6 +277,7 @@ fn drive_loop<'a>(
 
     let mut parser = Parser::default();
     let mut parser_due = None;
+    let mut arrived = 0;
     let mut keep_due: Option<u64> = None;
     let ended = 'ended: loop {
         let changes = clock.ms() + screen.changes_in() * 1_000;
@@ -281,9 +291,11 @@ fn drive_loop<'a>(
         let mut inputs = Vec::new();
         while let Some(heard) = event {
             let ms = clock.ms();
+            let mut first = None;
             match heard {
-                Event::Bytes(bytes) => {
-                    parser.feed(&bytes, &mut inputs);
+                Event::Bytes(at, bytes) => {
+                    arrived = clock.arrived(at);
+                    first = Some(parser.feed_at(&bytes, &mut inputs, arrived));
                     parser_due = parser.waiting().then(|| {
                         ms + if parser.wait_for_paste(&bytes) {
                             PASTE
@@ -312,6 +324,7 @@ fn drive_loop<'a>(
                 }
             }
             for input in inputs.drain(..) {
+                let arrived = first.take().unwrap_or(arrived);
                 match input {
                     Input::Ink(color) => own.ink = Some(color),
                     Input::Paper(color) => own.paper = Some(color),
@@ -322,7 +335,7 @@ fn drive_loop<'a>(
                         if !matches!(input, Input::Point { .. } | Input::Focus(_)) {
                             keep_due = keep_due.or(Some(ms + KEEP));
                         }
-                        screen.input(input, ms);
+                        screen.input_at(input, ms, arrived);
                     }
                 }
             }
@@ -337,19 +350,17 @@ fn drive_loop<'a>(
         let ms = clock.ms();
         if parser_due.is_some_and(|due| ms >= due) {
             parser_due = None;
-            if parser.idle(&mut inputs) {
-                host.write(ASK_STATUS)?;
-            }
+            parser.settle(&mut inputs);
             for input in inputs {
                 keep_due = keep_due.or(Some(ms + KEEP));
-                screen.input(input, ms);
+                screen.input_at(input, ms, arrived);
             }
         }
         screen.settle(ms);
         let mut started = false;
         loop {
             // What is on screen can call for something, too.
-            screen.frame();
+            screen.prepare();
             let effects = screen.effects();
             if effects.is_empty() {
                 break;
@@ -374,7 +385,6 @@ fn drive_loop<'a>(
                     Effect::Edit(part, text) => {
                         let text = host.edit(&text);
                         tell_time(&mut screen);
-                        painter.forget();
                         rows = resize(host, &mut screen, &mut painter)?;
                         screen.edited(part, text);
                     }
@@ -392,7 +402,7 @@ fn drive_loop<'a>(
                 });
             }
         }
-        let mut bytes = painter.draw(screen.frame(), rows, ms);
+        let mut bytes = painter.draw(screen.prepare(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);
         }
@@ -401,9 +411,16 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
+        screen.shown(clock.ms());
         feed.drawn(link, &screen);
     };
-    let _ = host.write(painter.close().as_bytes());
+    let mut last = painter.close();
+    if ended == Ended::Exit(Exit::Restart) {
+        // A terminal without an alternate screen would leave the old setup buttons
+        // under the new program's question about restarting the service.
+        last.push_str("\x1b[2J\x1b[H");
+    }
+    let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
         let _ = into.send(Save {
             screen: screen.save(own.look(options)),
@@ -471,6 +488,8 @@ impl Own {
 trait Clock {
     /// Milliseconds since the start.
     fn ms(&self) -> u64;
+    /// When the listener read the input, on the same clock.
+    fn arrived(&self, at: Instant) -> u64;
     /// The time on the wall, and what to add to it for the hour here.
     fn wall(&self) -> (Secs, i32);
     /// Sleeps until an event comes, or until this time.
@@ -481,7 +500,11 @@ struct Real(Instant);
 
 impl Clock for Real {
     fn ms(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        self.arrived(Instant::now())
+    }
+
+    fn arrived(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.0).as_millis()).unwrap_or(u64::MAX)
     }
 
     fn wall(&self) -> (Secs, i32) {
@@ -631,13 +654,14 @@ mod tests {
     use vapor_vt::VtScreen;
 
     /// Shows the screen to a test.
-    struct Paper {
+    struct Paper<'a> {
         listening: Sender<Sender<Event>>,
         written: Sender<String>,
         gone: bool,
+        blocked: Option<(&'a Cell<u64>, &'a [u64])>,
     }
 
-    impl Host for Paper {
+    impl Host for Paper<'_> {
         fn listen(&mut self, into: Sender<Event>) {
             self.listening.send(into).unwrap();
         }
@@ -654,6 +678,11 @@ mod tests {
         fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
             if self.gone {
                 return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if let Some((ms, starts)) = self.blocked
+                && starts.contains(&ms.get())
+            {
+                ms.set(ms.get() + 500);
             }
             let _ = self
                 .written
@@ -717,6 +746,7 @@ mod tests {
                 listening,
                 written,
                 gone: false,
+                blocked: None,
             };
             drive(&mut paper, &Feeds::new(feed), &options)
         });
@@ -862,6 +892,24 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_clears_the_old_screen_before_the_next_program_prints() {
+        let show = show(Options::default());
+        let mut terminal = VtScreen::new(24, 80, 0);
+        terminal.feed(show.written.recv().unwrap().as_bytes());
+        assert!(!terminal.visible_lines().concat().trim().is_empty());
+
+        let (ended, last) = show.end(Event::Daemon(1, FromDaemon::Restart));
+        assert_eq!(ended, Ended::Exit(Exit::Restart));
+        terminal.feed(last.as_bytes());
+        assert!(terminal.visible_lines().concat().trim().is_empty());
+        terminal.feed(b"Waiting for the service");
+        assert_eq!(
+            terminal.visible_lines().join("\n").trim_end(),
+            "Waiting for the service"
+        );
+    }
+
+    #[test]
     fn a_missed_change_opens_another_feed_and_the_old_one_stops_counting() {
         let folder = tempfile::tempdir().unwrap();
         let saved = folder.path().join("screen.json");
@@ -908,7 +956,7 @@ mod tests {
         let home = Event::Daemon(1, FromDaemon::Event(home));
         first.input.send(home).unwrap();
         let answers = "\x1b]10;rgb:11/22/33\x1b\\\x1b]11;rgb:f/f/f\x07\x1b_Gi=1;OK\x1b\\";
-        first.input.send(Event::Bytes(answers.into())).unwrap();
+        first.input.send(Event::bytes(answers)).unwrap();
         assert_eq!(first.end(Event::End(Some(15))).0, Ended::Signal(15));
 
         let look = |options: &Options| {
@@ -934,6 +982,7 @@ mod tests {
     /// Time that passes from one event of a test to the next, and stops at its end.
     struct Script {
         ms: Cell<u64>,
+        arrived: Cell<u64>,
         wakes: Cell<u32>,
         events: RefCell<VecDeque<(u64, Event)>>,
         end: u64,
@@ -942,6 +991,10 @@ mod tests {
     impl Clock for Script {
         fn ms(&self) -> u64 {
             self.ms.get()
+        }
+
+        fn arrived(&self, _: Instant) -> u64 {
+            self.arrived.get()
         }
 
         fn wall(&self) -> (Secs, i32) {
@@ -957,6 +1010,7 @@ mod tests {
             }
             self.wakes.update(|wakes| wakes + 1);
             assert!(self.wakes.get() < 1_000, "the loop never sleeps");
+            self.arrived.set(at);
             self.ms.set(at.max(self.ms.get()));
             Ok(next.map(|(_, event)| event))
         }
@@ -975,18 +1029,29 @@ mod tests {
     }
 
     fn play_with(options: &Options, events: Vec<(u64, Event)>, end: u64) -> Played {
+        play_blocked(options, events, end, &[])
+    }
+
+    fn play_blocked(
+        options: &Options,
+        events: Vec<(u64, Event)>,
+        end: u64,
+        starts: &[u64],
+    ) -> Played {
         let ((listening, _input), (written, read), (feed, _feeds)) =
             (channel(), channel(), channel());
+        let clock = Script {
+            ms: Cell::default(),
+            arrived: Cell::default(),
+            wakes: Cell::default(),
+            events: RefCell::new(events.into()),
+            end,
+        };
         let mut paper = Paper {
             listening,
             written,
             gone: false,
-        };
-        let clock = Script {
-            ms: Cell::default(),
-            wakes: Cell::default(),
-            events: RefCell::new(events.into()),
-            end,
+            blocked: Some((&clock.ms, starts)),
         };
         let mut feeds = Feeds::new(feed);
         feeds.saved = options.saved.clone();
@@ -1018,10 +1083,10 @@ mod tests {
         let home = HomeEvent::All(Box::new(sample::quiet()));
         let draft = vec![
             (100, Event::Daemon(1, FromDaemon::Event(home))),
-            (500, Event::Bytes(b"finish this".into())),
+            (500, Event::bytes(b"finish this")),
         ];
         assert!(play_with(&options, draft, 501).requests.is_empty());
-        let first = play_with(&options, vec![(500, Event::Bytes(b"\r".into()))], 501);
+        let first = play_with(&options, vec![(500, Event::bytes(b"\r"))], 501);
         assert!(
             matches!(first.requests.as_slice(), [HomeRequest::Start { prompt, .. }] if prompt == "finish this")
         );
@@ -1035,7 +1100,7 @@ mod tests {
         let saved = Saved::read(&path).unwrap();
         assert!(!saved.parts["prompt"].to_string().contains("finish this"));
         assert!(
-            play_with(&options, vec![(500, Event::Bytes(b"\r".into()))], 501)
+            play_with(&options, vec![(500, Event::bytes(b"\r"))], 501)
                 .requests
                 .is_empty()
         );
@@ -1076,17 +1141,22 @@ mod tests {
 
     // [screen.letters]
     #[test]
-    fn no_pause_in_a_paste_can_press_enter() {
+    fn no_pause_in_a_paste_marker_can_press_enter() {
         let paste = b"\x1b[200~hello\rworld\x1b[201~";
         for cut in 1..paste.len() {
-            for pause in [0, ESC - 1, ESC, ESC + 1, 50, PASTE - 1, PASTE, PASTE + 1] {
+            // Silence ends the body, but a split marker may still finish afterwards.
+            let marker = cut < b"\x1b[200~".len() || cut > paste.len() - b"\x1b[201~".len();
+            for pause in [0, ESC - 1, ESC, ESC + 1, 50, PASTE - 1, PASTE]
+                .into_iter()
+                .chain(marker.then_some(PASTE + 1))
+            {
                 let home = HomeEvent::All(Box::new(sample::quiet()));
                 let at = 500 + pause;
                 let events = vec![
                     (100, Event::Daemon(1, FromDaemon::Event(home))),
-                    (500, Event::Bytes(paste[..cut].into())),
-                    (at, Event::Bytes(paste[cut..].into())),
-                    (at + 500, Event::Bytes(b"!\r".into())),
+                    (500, Event::bytes(&paste[..cut])),
+                    (at, Event::bytes(&paste[cut..])),
+                    (at + 500, Event::bytes(b"!\r")),
                 ];
                 let played = play(events, at + 501);
                 assert!(
@@ -1105,16 +1175,16 @@ mod tests {
         let home = HomeEvent::All(Box::new(sample::quiet()));
         let mut events = vec![
             (100, Event::Daemon(1, FromDaemon::Event(home))),
-            (500, Event::Bytes(b"\x1b[20".into())),
-            (4_500, Event::Bytes(b"0~one\x1b".into())),
-            (14_499, Event::Bytes(b"[31m".into())),
+            (500, Event::bytes(b"\x1b[20")),
+            (4_500, Event::bytes(b"0~one\x1b")),
+            (14_499, Event::bytes(b"[31m")),
         ];
         let mut at = 14_499;
         for byte in "\r\ntwo\r鍵\x1b[201~".bytes() {
             at += 4_000;
-            events.push((at, Event::Bytes(vec![byte])));
+            events.push((at, Event::bytes(vec![byte])));
         }
-        events.push((at + 500, Event::Bytes(b"\r".into())));
+        events.push((at + 500, Event::bytes(b"\r")));
         let played = play(events, at + 501);
         assert!(matches!(
             played.requests.as_slice(),
@@ -1124,16 +1194,20 @@ mod tests {
 
     #[test]
     fn silence_or_escape_recovers_an_unfinished_paste_without_sending_it() {
-        for (end, wait) in [("", 10_001), ("\x1b", 50), ("\x1b[27u", 50)] {
+        for (end, wait) in [
+            ("", PASTE + 1),
+            ("\x1b[20", PASTE + 1),
+            ("\x1b", 50),
+            ("\x1b[27u", 50),
+        ] {
             let home = HomeEvent::All(Box::new(sample::quiet()));
             let events = vec![
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
-                (500, Event::Bytes(b"\x1b[200~violet\rindigo".into())),
-                (600, Event::Bytes(end.into())),
-                (600 + wait, Event::Bytes(b"\x1b[0n\x7f".into())),
+                (500, Event::bytes(b"\x1b[200~violet\rindigo")),
+                (600, Event::bytes(end)),
+                (600 + wait, Event::bytes(b"\x7f")),
             ];
             let played = play(events, 700 + wait);
-            assert!(played.written.iter().any(|s| s.as_bytes() == ASK_STATUS));
             assert!(played.requests.is_empty());
             let shown = played.shown;
             assert!(
@@ -1149,7 +1223,7 @@ mod tests {
         let day = |last: &[(u64, &str)]| {
             let home = HomeEvent::All(Box::new(sample::busy()));
             // Shift+Tab raises the effort, and Ctrl+S makes the choice the default.
-            let keys = |(at, keys): (u64, &str)| (at, Event::Bytes(keys.into()));
+            let keys = |(at, keys): (u64, &str)| (at, Event::bytes(keys));
             let mut events = vec![
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
                 keys((10_000, "\x1b[Z")),
@@ -1185,14 +1259,71 @@ mod tests {
         assert!(last.contains("/src/api"), "{last}");
     }
 
+    // [screen.guard]
+    #[test]
+    fn an_answer_counts_from_the_end_of_the_write_to_the_arrival_of_the_input() {
+        let start = || {
+            let mut home = sample::busy();
+            home.needs.truncate(1);
+            let all = |home| Event::Daemon(1, FromDaemon::Event(HomeEvent::All(Box::new(home))));
+            let first = all(home.clone());
+            home.needs[0].seen = "replacement".into();
+            home.needs[0].text = "Run the other command".into();
+            vec![
+                (100, first),
+                (1_000, Event::bytes(b"\x1b[B")),
+                (2_000, all(home)),
+                (2_600, Event::Resized),
+            ]
+        };
+        let shown = play(start(), 1_500).shown;
+        let (row, col) = shown
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let before = &line[..line.find("Allow once")?];
+                Some((row + 1, before.chars().count() + 1))
+            })
+            .unwrap();
+        let tap = format!("\x1b[<0;{col};{row}M");
+        for input in ["\r", &tap] {
+            // The replacement finishes at 2,500. A second write holds the loop until 3,100.
+            for (times, accepts) in [
+                (&[2_100][..], false),
+                (&[2_899], false),
+                (&[2_900], true),
+                // These reach the loop 590 ms apart, but the person pressed twice in 390 ms.
+                (&[2_510, 2_900], false),
+            ] {
+                let mut events = start();
+                events.extend(times.iter().map(|&at| (at, Event::bytes(input))));
+                events.sort_by_key(|(ms, _)| *ms);
+                let played = play_blocked(&Options::default(), events, 3_500, &[2_000, 2_600]);
+                let answers = played
+                    .requests
+                    .iter()
+                    .filter_map(|request| match request {
+                        HomeRequest::Answer { seen, .. } => Some(seen.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    answers,
+                    ["replacement"][..usize::from(accepts)],
+                    "{input:?} at {times:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_request_whose_answer_got_lost_is_back_after_ten_seconds() {
         let shown = |until| {
             let home = HomeEvent::All(Box::new(sample::busy()));
             let events = vec![
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
-                (5_000, Event::Bytes(b"\x1b[B".into())),
-                (6_000, Event::Bytes(b"\r".into())),
+                (5_000, Event::bytes(b"\x1b[B")),
+                (6_000, Event::bytes(b"\r")),
             ];
             play(events, until).shown.contains("3 more need you")
         };
@@ -1201,6 +1332,32 @@ mod tests {
             [5_999, 6_001, 15_999, 16_001].map(shown),
             [true, false, false, true]
         );
+    }
+
+    #[test]
+    fn a_resize_back_to_the_same_width_restores_the_missing_text() {
+        let draft = format!("{}right edge", "x".repeat(45));
+        let played = play(
+            vec![
+                (100, Event::bytes(draft.into_bytes())),
+                (500, Event::Resized),
+            ],
+            1_000,
+        );
+        // The terminal shrank and grew again before the loop could ask for its size.
+        // The color query marks where the loop heard about the resize.
+        let bytes = played.written.concat();
+        let (before, after) = bytes.rsplit_once(ASK_COLORS).unwrap();
+        let mut terminal = VtScreen::new(24, 80, 0);
+        terminal.feed(before.as_bytes());
+        let original = terminal.visible_lines();
+        assert!(original.join("\n").contains("right edge"));
+        terminal.resize(24, 40);
+        terminal.resize(24, 80);
+        assert_ne!(terminal.visible_lines(), original);
+        terminal.feed(after.as_bytes());
+        assert_eq!(terminal.visible_lines(), original);
+        assert_eq!(after.matches("\x1b[2J").count(), 1);
     }
 
     // [screen.fast]
@@ -1217,7 +1374,7 @@ mod tests {
     fn a_pointer_that_moves_over_one_column_writes_nothing() {
         let moves = (0..100).map(|n| {
             let bytes = format!("\x1b[<35;{};{}M", n % 70 + 1, n % 20 + 1);
-            (1_000 + 10 * n, Event::Bytes(bytes.into()))
+            (1_000 + 10 * n, Event::bytes(bytes))
         });
         let (rests, moved) = (play(Vec::new(), 50_000), play(moves.collect(), 50_000));
         assert_eq!(moved.written, rests.written);
@@ -1232,6 +1389,7 @@ mod tests {
             listening,
             written,
             gone: true,
+            blocked: None,
         };
         let ended = drive(&mut paper, &Feeds::new(feed), &Options::default());
         assert_eq!(ended.unwrap(), Ended::HungUp);

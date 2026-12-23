@@ -7,7 +7,6 @@ pub(crate) mod archive;
 mod browser_needs;
 #[cfg(test)]
 mod codex_reset_tests;
-mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
 mod reset_checks;
@@ -222,7 +221,6 @@ struct RuntimeNotes {
     home: crate::home::Signal,
     home_kept: crate::home::sessions::Kept,
     usage: crate::home::usage::Notes,
-    health: health::Health,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     summary_checks: crate::prompt_history::automatic::check::Checks,
     account_import_lock: Mutex<()>,
@@ -290,7 +288,6 @@ impl Default for RuntimeNotes {
             home: crate::home::Signal::default(),
             home_kept: crate::home::sessions::Kept::default(),
             usage: crate::home::usage::Notes::default(),
-            health: health::Health::default(),
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
@@ -1251,6 +1248,18 @@ impl DaemonState {
 
     /// Gives a session a new title, unless its title changed after `old` was read.
     pub(crate) async fn retitle(&self, id: &str, old: &str, title: String) -> bool {
+        self.retitle_from(id, old, title, None).await
+    }
+
+    const CHAPTER_TITLE: &str = "vapor.chapter_title";
+
+    pub(crate) async fn retitle_from(
+        &self,
+        id: &str,
+        old: &str,
+        title: String,
+        source: Option<&str>,
+    ) -> bool {
         let task = {
             let Ok(mut tasks) = self.inner.tasks.write() else {
                 return false;
@@ -1258,6 +1267,19 @@ impl DaemonState {
             let Some(mut task) = tasks.get(id).filter(|task| task.title == old) else {
                 return false;
             };
+            if let Some(source) = source {
+                // A later turn can revise the same chapter many times. Save the
+                // name before the first revision, never another generated title.
+                let previous = match task.facets.get(Self::CHAPTER_TITLE) {
+                    Some(saved) if saved["generated"] != old => return false,
+                    Some(saved) => saved["previous"].as_str().unwrap_or(old),
+                    None => old,
+                };
+                let saved = serde_json::json!({
+                    "source": source, "previous": previous, "generated": title,
+                });
+                task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
+            }
             task.title = title;
             tasks.upsert(task.clone());
             task
@@ -1268,6 +1290,47 @@ impl DaemonState {
             eprintln!("vapord: could not save a session's new title: {err}");
         }
         true
+    }
+
+    pub(crate) async fn restore_titles(&self, source: &str) -> io::Result<()> {
+        let changed = {
+            let mut tasks = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store poisoned"))?;
+            let mut changed = Vec::new();
+            for task in tasks.records() {
+                let Some(saved) = task.facets.get(Self::CHAPTER_TITLE) else {
+                    continue;
+                };
+                if saved["source"] != source
+                    || task.host_id.as_ref().is_some_and(|id| id != self.host_id())
+                {
+                    continue;
+                }
+                let mut task = task.clone();
+                task.facets.remove(Self::CHAPTER_TITLE);
+                if saved["generated"] == task.title
+                    && let Some(previous) = saved["previous"].as_str()
+                {
+                    task.title = previous.to_owned();
+                }
+                changed.push(task);
+            }
+            for task in &changed {
+                tasks.upsert(task.clone());
+            }
+            changed
+        };
+        if !changed.is_empty() {
+            self.wake_titles();
+            for task in changed {
+                self.publish_if_present(task);
+            }
+        }
+        // A retry may have nothing left to change in memory after a failed flush.
+        self.persist_tasks().await
     }
 
     /// Lists known local git repositories under `~/src`, those where a session runs first.
@@ -3153,6 +3216,26 @@ impl DaemonState {
         use_capacity(capacity)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn summary_meter_for_test(
+        &self,
+        account: &AccountRecord,
+    ) -> crate::trail::Capacity {
+        let mut ledger = self.inner.ledger.write().await;
+        ledger.upsert_account(account.clone());
+        let revision = ledger.account_revision(&account.id).unwrap();
+        let binding =
+            crate::trail::Binding::from_meter(account, "fixture".into(), revision).unwrap();
+        let meter = binding.capacity();
+        self.inner
+            .runtime
+            .trail_bindings
+            .write()
+            .await
+            .insert(account.id.clone(), binding);
+        meter
+    }
+
     pub(crate) async fn prepare_automatic_summary<T: Send + 'static, C: Send + 'static>(
         &self,
         id: &AccountId,
@@ -3179,9 +3262,19 @@ impl DaemonState {
                 if latest != meter {
                     return None;
                 }
-                state
-                    .approval_controls()
-                    .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
+                state.approval_controls().while_idle(&latest.idle, || {
+                    // The meter can stay the same while a mission resumes
+                    // or another login runs out of room.
+                    let now = Self::now_secs();
+                    let login = ledger.get_account(&id)?;
+                    let holders = crate::home::usage::reserve(&state, ledger.accounts(), now);
+                    if let Some(holders) = holders
+                        && !vapor_core::ranking::leaves_reserve(login, &holders, now)
+                    {
+                        return None;
+                    }
+                    Some(reserve(confirmed, now))
+                })?
             })
         };
         Ok(Box::new(move || {

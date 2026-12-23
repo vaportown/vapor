@@ -6,7 +6,7 @@
 //!
 //! Only Enter and a tap answer, and only what this screen shows. A request that is too long to
 //! stand above its answers stands beside them. Where that isn't possible, it is read by itself,
-//! page by page, with the answers after the last row.
+//! page by page, with the answers after the last row. They count once every row was in view.
 
 use crate::cursor::{Field, Typed};
 use crate::tiles;
@@ -15,7 +15,7 @@ use crate::view::{
 };
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 use vapor_proto::home::{
@@ -32,6 +32,9 @@ const START: usize = 2;
 const WHY: usize = 6;
 /// In a wide pane, a title has a mark before it. What belongs to it begins where its words do.
 const INDENT: u16 = 2;
+/// Cells for the wait at the right end of a title. They are the same for a long and a short one,
+/// so that no row changes while the person reads.
+const WAIT: usize = 8;
 /// What an empty field for an answer says.
 const HINT: &str = "Write an answer";
 /// Rows of a written answer that show at once.
@@ -53,9 +56,12 @@ pub struct Queue {
     on: Option<usize>,
     /// The ticked answers of each version of an item.
     ticked: HashMap<(String, String), Vec<usize>>,
-    /// The person reads the item by itself. This is the first row of the page, or the number
+    /// The person reads the item by itself. This is the row with the highlight, or the number
     /// of rows for the answers, and the width that gave these rows.
     page: Option<(usize, u16)>,
+    /// The rows of a request that were in view while the person read it by itself. Another
+    /// version of it has other words, and another width has other rows.
+    read: HashMap<String, HashSet<usize>>,
     /// What is typed goes to the answer.
     writing: bool,
     written: HashMap<String, Field>,
@@ -114,6 +120,11 @@ impl Shown<'_> {
 /// Names the rows of an item, here and in the preview. A request that changed has new ones.
 pub fn key(need: &Need) -> String {
     format!("{} {}", need.id, need.seen)
+}
+
+/// Names the rows of a request at this width.
+fn rows(need: &Need, cx: &Cx) -> String {
+    format!("{} {}", key(need), cx.width)
 }
 
 /// Whether the rows with this name belong to the item. Each page of a long request has a name
@@ -358,8 +369,8 @@ fn brief<'a>(needs: impl IntoIterator<Item = &'a Need>, cx: &Cx) -> bool {
     thumbs(cx) || cx.room.is_some() && needs.into_iter().any(over)
 }
 
-fn title(need: &Need, brief: bool, cx: &Cx) -> Line {
-    let mut left = vec![Piece::new(Tone::Title, &need.from)];
+fn title(need: &Need, name: &str, brief: bool, cx: &Cx) -> Line {
+    let mut left = vec![Piece::new(Tone::Title, name)];
     if cx.room.is_some() {
         let mark = Piece::state(SessionState::NeedsYou);
         left.splice(0..0, [mark, Piece::new(Tone::Text, " ")]);
@@ -385,10 +396,13 @@ fn row(need: &Need, text: Piece, cx: &Cx) -> Line {
 /// whether the answers fit under all of it.
 fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Moment]>, bool) {
     let width = usize::from(cx.width);
-    let mut lines = vec![Line {
-        stick: Stick::Top,
-        ..title(need, true, cx)
-    }];
+    // The queue cuts a long title, so here is the place to read it.
+    let mut name = tiles::start(&need.from, width.saturating_sub(WAIT), 3).into_iter();
+    let first = title(need, &name.next().unwrap_or_default(), true, cx);
+    let others = name.map(|name| row(need, Piece::new(Tone::Title, name), cx));
+    let stick = Stick::Top;
+    let title = std::iter::once(first).chain(others);
+    let mut lines: Vec<_> = title.map(|line| Line { stick, ..line }).collect();
     let mut past: &[Moment] = &[];
     let session = need.session.as_ref().and_then(|id| home.session(id));
     if let Some(session) = session {
@@ -574,7 +588,19 @@ impl Queue {
             .is_none_or(|row| row == shown.text.len())
     }
 
-    fn send(&mut self, need: &Need, given: Given, home: &Home, cx: &Cx) -> Did {
+    /// The first row that was never in view, while the person reads a request by itself.
+    fn unread(&self, shown: &Shown<'_>, cx: &Cx) -> Option<usize> {
+        self.page?;
+        let read = self.read.get(&rows(shown.need, cx));
+        (0..shown.text.len()).find(|row| read.is_none_or(|read| !read.contains(row)))
+    }
+
+    fn send(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
+        if let Some(row) = self.unread(shown, cx) {
+            self.page = Some((row, cx.width));
+            return Did::And(Then::Say("Read these rows first.".into()));
+        }
+        let need = shown.need;
         self.sent.push(Sent {
             id: need.id.clone(),
             seen: need.seen.clone(),
@@ -607,7 +633,7 @@ impl Queue {
             }
             Choice::Answer(n) => {
                 if let Reply::One { answers } | Reply::Several { answers } = &need.reply {
-                    return self.send(need, Given::One(answers[n].id.clone()), home, cx);
+                    return self.send(shown, Given::One(answers[n].id.clone()), home, cx);
                 }
             }
             Choice::Write if !self.writing => self.writing = true,
@@ -626,7 +652,7 @@ impl Queue {
                 } else {
                     Given::Several(ticked.iter().map(usize::to_string).collect())
                 };
-                return self.send(need, given, home, cx);
+                return self.send(shown, given, home, cx);
             }
             Choice::Later => {
                 self.later.retain(|(id, _)| *id != need.id);
@@ -694,7 +720,7 @@ impl Queue {
         let need = shown.need;
         let mut lines = vec![Line {
             marked: here,
-            ..title(need, brief, cx)
+            ..title(need, &need.from, brief, cx)
         }];
         let all = shown.text.len();
         let shows = if shown.cut { all.min(START) } else { all };
@@ -722,23 +748,25 @@ impl Queue {
     }
 
     /// An item by itself, with all of its request. The loop shows rows with the same key
-    /// together, so each page has a key of its own, and the last row of the request belongs to
-    /// the answers.
+    /// together, so each page has a key of its own, which ends with the number of its first row.
+    /// The last row of the request belongs to the answers.
     fn alone(&self, need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
         let shown = self.shown(need, home, cx);
         let at = self.reads(&shown, cx).unwrap_or(0);
         let mut lines = vec![Line {
             stick: Stick::Top,
-            ..title(need, brief([need], cx), cx)
+            ..title(need, &need.from, brief([need], cx), cx)
         }];
-        let end = format!("{} answers", key(need));
+        let name = rows(need, cx);
+        let last = shown.text.len().saturating_sub(1);
+        let end = format!("{name}/{last}");
         for (n, text) in shown.text.iter().enumerate() {
-            let name = match n + 1 == shown.text.len() {
+            let key = match n == last {
                 true => end.clone(),
-                false => format!("{} {}", key(need), n / page(cx)),
+                false => format!("{name}/{}", n / page(cx) * page(cx)),
             };
             lines.push(Line {
-                key: name,
+                key,
                 marked: cx.focused && n == at,
                 tap: None,
                 ..row(need, text.clone(), cx)
@@ -809,7 +837,7 @@ impl Part for Queue {
             if need.reply == Reply::Pane && session(need).is_some() {
                 text.right.push(pill(Choice::Open, need, "Open", false));
             }
-            lines.extend([title(need, brief, cx), text]);
+            lines.extend([title(need, &need.from, brief, cx), text]);
         }
         lines
     }
@@ -912,7 +940,8 @@ impl Part for Queue {
         let last = shown.choices.len() - 1;
         let to = |on| (Some(on), false);
         match (key.code, self.reads(&shown, cx)) {
-            (Code::Enter, _) if chooses => return self.act(&shown, home, cx),
+            // The loop holds back Enter alone while an item is new, so no other key may do this.
+            (Code::Enter, _) if chooses && !key.shift => return self.act(&shown, home, cx),
             (Code::Tab, _) if chooses && key.shift => {
                 (self.on, self.writing) = to(shown.on.saturating_sub(1));
             }
@@ -1043,12 +1072,27 @@ impl Part for Queue {
         self.open || self.page.is_some()
     }
 
+    fn was_in_view(&mut self, key: &str, nth: usize) {
+        if let Some((rows, first)) = key.rsplit_once('/')
+            && let Ok(first) = first.parse::<usize>()
+        {
+            let read = self.read.entry(rows.to_owned()).or_default();
+            read.insert(first + nth);
+        }
+    }
+
     fn changed(&mut self, home: &Home, cx: &Cx) {
         let needs = &home.needs;
         self.sent
             .retain(|s| needs.iter().any(|n| n.id == s.id && n.seen == s.seen));
         self.later.retain(|v| needs.iter().any(|n| is(n, v)));
         self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        let is_of = |need: &Need, rows: &str| {
+            let width = rows.strip_prefix(&key(need));
+            width.is_some_and(|width| width.starts_with(' '))
+        };
+        self.read
+            .retain(|rows, _| needs.iter().any(|n| is_of(n, rows)));
         self.written
             .retain(|id, _| needs.iter().any(|n| n.id == *id));
         let cx = &under(cx);

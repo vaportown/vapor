@@ -3,7 +3,7 @@
 
 //! What the program does outside the store. Tests have hands of their own.
 
-use crate::home::actions::{self, NewSession, Settled};
+use crate::home::actions::{self, Ended, NewSession, Settled, ended};
 use crate::home::usage::{ManagerRoom, manager_limit, manager_room};
 use crate::home::{No, missions, models};
 use crate::rex_link::{self, NewPane, Opened};
@@ -15,9 +15,8 @@ use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::manager_turn::{Call, Job, installed};
 use vapor_store::sqlite_ffi::SqliteConn;
 
-/// Rex can wait for a connection or create a group before it sends the open
-/// request. Serialize each send with mission writes, releasing SQLite whenever
-/// Rex needs time to answer. The caller holds the session lock.
+/// Sends while no mission can change, if this opening is still wanted. The
+/// caller holds the session lock.
 pub(super) fn dispatch<T>(
     db: &SqliteConn,
     mission: &str,
@@ -54,20 +53,19 @@ impl DaemonState {
         let result = crate::blocking::run(move || {
             let path = state.database_path().ok_or("Missing mission database")?;
             let db = SqliteConn::open_file(&path)?;
-            let mut open = std::pin::pin!(rex_link::open(&state, pane));
-            Handle::current().block_on(std::future::poll_fn(|cx| {
-                match dispatch(&db, &mission, &key, || open.as_mut().poll(cx)) {
-                    Ok(Some(poll)) => poll.map(Ok),
-                    Ok(None) => {
-                        // The request may have gone out before the pause. Stop
-                        // its wrapper before it can take a turn.
-                        let home = state.effective_home_dir();
-                        vapor_providers::mission_receipts::fence(&home, &session);
-                        std::task::Poll::Ready(Ok(Ok(Opened::Unsure)))
-                    }
-                    Err(why) => std::task::Poll::Ready(Err(why)),
-                }
-            }))
+            // Rex can wait for a connection or make a group before it gets the
+            // request, and SQLite is free while Rex takes its time to answer.
+            let wanted = |send: &mut dyn FnMut()| dispatch(&db, &mission, &key, send);
+            let open = rex_link::open_if(&state, pane, |send| drop(wanted(send)));
+            let opened = Handle::current().block_on(open);
+            if matches!(wanted(&mut || ()), Ok(None)) {
+                // The request may have gone out before a pause. Stop its
+                // wrapper before it can take a turn. The record gets the pane,
+                // so whoever settles this opening closes it.
+                let home = state.effective_home_dir();
+                vapor_providers::mission_receipts::fence(&home, &session);
+            }
+            Ok::<_, String>(opened)
         })
         .await;
         match result {
@@ -95,6 +93,10 @@ pub(super) trait Hands: Send + Sync {
     /// A session has the key of its first opening as its ID.
     fn settle(&self, session: &str) -> Settled;
     fn close(&self, session: &str) -> Result<(), No>;
+    /// The pane of a session that was lost with Rex, once Rex shows it again. It holds a shell.
+    fn left(&self, session: &str) -> Option<String>;
+    /// Closes the pane of a session that has ended, unless the person uses a shell in it.
+    fn clear(&self, session: &str);
     /// Types into an idle session. The same key is typed once.
     fn say(&self, session: &str, key: &str, text: &str) -> Result<(), String>;
     fn client(&self, job: &Job<'_>) -> Result<Call, String>;
@@ -179,6 +181,18 @@ impl Hands for Real {
 
     fn close(&self, session: &str) -> Result<(), No> {
         self.1.block_on(actions::close(&self.0, session))
+    }
+
+    fn left(&self, session: &str) -> Option<String> {
+        let task = self.0.get_task(session)?;
+        let lost = ended(&task) == Some(Ended::Lost);
+        let pane = task.rex_block.filter(|_| lost)?;
+        let shown = rex_link::layout(&self.0)?.pane(&pane).is_some();
+        shown.then_some(pane)
+    }
+
+    fn clear(&self, session: &str) {
+        self.1.block_on(actions::clear(&self.0, session));
     }
 
     fn say(&self, session: &str, key: &str, text: &str) -> Result<(), String> {

@@ -269,6 +269,9 @@ fn right_shows_the_brief_workers_the_log_and_what_can_be_done() {
             " ○ Docs",
         ]
     );
+    let phone = draw(&part, &home, 38);
+    let line = "\n   4m   Started w1 for the screen tests.\n";
+    assert!(phone.contains(line), "{phone}");
     // Down goes through the workers, and moving on closes what was shown.
     let Did::And(Then::Ask(ask)) = press(&mut part, &home, &[Code::Down, Code::Enter]) else {
         panic!("Enter opens the worker");
@@ -569,10 +572,17 @@ fn a_phone_shows_the_state_or_the_next_check() {
     let shown = draw(&part, &home, 38);
     assert!(shown.contains("Ship 0.8  1 worker\n"), "{shown}");
     assert!(shown.contains("Docs  check Thu 10am\n"), "{shown}");
-    let until = Some(NOW + 40 * 3_600);
-    home.missions[2].state = MissionState::WaitingForUsage { until };
-    let shown = draw(&part, &home, 38);
-    assert!(shown.contains("◇ Docs  until Thu 10am\n"), "{shown}");
+    let mut waits = |minutes: Secs| {
+        let until = Some(NOW + minutes * 60);
+        home.missions[2].state = MissionState::WaitingForUsage { until };
+        [draw(&part, &home, 38), draw(&part, &home, 76)]
+    };
+    let [phone, roomy] = waits(40 * 60);
+    assert!(phone.contains("◇ Docs  until Thu 10am\n"), "{phone}");
+    assert!(roomy.contains("no usage until Thu 10am\n"), "{roomy}");
+    let [phone, roomy] = waits(44);
+    assert!(phone.contains("◇ Docs  for 44m\n"), "{phone}");
+    assert!(roomy.contains("no usage for 44m\n"), "{roomy}");
 }
 
 // [missions.chat]
