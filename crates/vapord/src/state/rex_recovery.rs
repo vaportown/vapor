@@ -438,7 +438,12 @@ impl DaemonState {
             return;
         };
         let Some(run) = self.saved_run(&task).await else {
-            self.offer_lost(&task, "Recovery is off.").await;
+            let files = Recovery::new(&self.effective_home_dir());
+            let reason = match crate::blocking::run(move || files.settings()).await {
+                Ok(None) => "Recovery is off.",
+                _ => "Vapor couldn't restore the saved session.",
+            };
+            self.offer_lost(&task, reason).await;
             return;
         };
         let (state, lost, item) = (self.clone(), task.clone(), run.clone());
@@ -1069,6 +1074,15 @@ mod tests {
     // [sessions.reopen] The person turns the recovery off while a session waits for it.
     #[tokio::test]
     async fn a_session_that_waits_for_the_recovery_is_offered_once_that_is_off() {
+        check_recovery_offer(false, "Recovery is off.").await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_checkpoint_does_not_mean_recovery_is_off() {
+        check_recovery_offer(true, "Vapor couldn't restore the saved session.").await;
+    }
+
+    async fn check_recovery_offer(enabled: bool, reason: &str) {
         let fake = FakeRex::new();
         let linked = fake.daemon();
         // Rex has a minute to bring the pane back by itself.
@@ -1088,7 +1102,11 @@ mod tests {
         lost::look(&state).await;
         assert!(crate::home::needs::read(&state).is_empty());
 
-        files.configure(None).unwrap();
+        if enabled {
+            files.consume(&run).unwrap();
+        } else {
+            files.configure(None).unwrap();
+        }
         if let Some(job) = state.recover_lost_sessions() {
             job.await.unwrap();
         }
@@ -1096,7 +1114,7 @@ mod tests {
         let needs = crate::home::needs::read(&state);
         assert_eq!(needs.len(), 1, "it stays closed, and nobody hears of it");
         assert!(needs[0].text.starts_with("1 session ended with Rex"));
-        assert!(needs[0].text.contains("Recovery is off."));
+        assert!(needs[0].text.contains(reason));
         assert!(state.recover_lost_sessions().is_none());
     }
 

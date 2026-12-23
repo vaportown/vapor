@@ -1382,6 +1382,51 @@ fn transient_failure_does_not_answer_an_open_claude_form() {
 }
 
 #[test]
+fn a_lost_claude_sign_in_belongs_only_to_the_failed_turn() {
+    let lost = api_error(5_000, "authentication_failed", Value::Null, json!(401));
+    for row in [
+        worded(lost.clone(), "Login expired · Please run /login"),
+        worded(lost.clone(), "limit reached · resets 6pm"),
+        with(lost.clone(), "apiErrorStatus", Value::Null),
+    ] {
+        let text = lines(&[prompt(20_000), row]);
+        let failure = claude_session_failure(&text, SESSION).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::SignInExpired);
+        assert_eq!(failure.summary, CLAUDE_SIGN_IN_EXPIRED);
+        let limit = api_error(
+            5_000,
+            "rate_limit",
+            json!("usage_limit_reached"),
+            json!(429),
+        );
+        assert_ne!(
+            failure.id,
+            claude_session_failure(&lines(&[limit]), SESSION)
+                .unwrap()
+                .id
+        );
+        assert_eq!(claude_session_failure(&text, "other"), None);
+        assert_eq!(claude_session_failure(text.trim_end(), SESSION), None);
+        assert_eq!(
+            ContinuationPolicy::default().decide(&failure, 0, &[], None, NOW_MS),
+            LeaveToPerson(SIGN_IN_EXPIRED)
+        );
+    }
+    for rows in [
+        vec![lost.clone(), prompt(1_000)],
+        vec![with(lost.clone(), "isSidechain", json!(true))],
+        vec![with(lost, "isApiErrorMessage", json!(false))],
+        vec![worded(
+            api_error(5_000, "unknown", Value::Null, json!(401)),
+            "Login expired · Please run /login",
+        )],
+    ] {
+        assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+    }
+}
+
+#[test]
 fn claude_failures_that_asking_again_can_get_past() {
     for (error, kind, status) in [
         ("server_error", Value::Null, Value::Null),
@@ -1421,8 +1466,7 @@ fn claude_failures_that_asking_again_can_get_past() {
             json!("model_requires_usage_credits"),
             json!(429),
         ),
-        ("authentication_failed", Value::Null, json!(401)),
-        ("authentication_failed", Value::Null, Value::Null),
+        ("authentication_failed", Value::Null, json!(403)),
         ("invalid_request", Value::Null, json!(400)),
         ("invalid_request", Value::Null, json!(413)),
         ("invalid_request", json!("network_edge_blocked"), json!(403)),
@@ -1558,15 +1602,6 @@ fn a_claude_limit_or_a_coded_failure_is_never_transient() {
                 ),
                 "apiErrorCode",
                 json!("internal_policy_refused"),
-            ),
-            None,
-        ),
-        // Limit words on a failure of another kind do not make it a usage limit.
-        (
-            "limit words on a sign-in failure",
-            worded(
-                api_error(5_000, "authentication_failed", Value::Null, json!(401)),
-                "limit reached \u{b7} resets 6pm",
             ),
             None,
         ),
@@ -1711,7 +1746,7 @@ fn a_claude_failure_is_reported_only_while_nothing_has_followed_it() {
         json!({"type":"user","sessionId":"6e2f3f43-1f8e-4e47-8f3c-4b6f9df29b11",
                "timestamp":stamp(NOW_MS - 2_000)}),
         // A later failure that asking again can't get past.
-        api_error(1_000, "authentication_failed", Value::Null, json!(401)),
+        api_error(1_000, "invalid_request", Value::Null, json!(400)),
     ] {
         let rows = [prompt(20_000), failure.clone(), next.clone()];
         assert_eq!(claude_turn_failure(&lines(&rows)), None, "{next}");
@@ -2578,7 +2613,7 @@ fn check(failure: Option<TurnFailure>, now_ms: u64) {
     };
     well_formed(&failure);
     let decision = ContinuationPolicy::default().decide(&failure, 0, &[], None, now_ms);
-    if failure.kind == FailureKind::UsageLimit {
+    if failure.kind != FailureKind::Transient {
         assert!(matches!(decision, LeaveToPerson(_)));
     }
 }

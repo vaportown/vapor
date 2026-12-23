@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! What a Codex conversation runs with. Codex writes the settings at the start of each
-//! turn, and a later turn replaces an earlier one.
+//! turn. A turn on the reserve model says nothing about the person's settings.
 
 use crate::claude_running::Running;
 use serde_json::Value;
@@ -15,7 +15,7 @@ pub fn note(running: &mut Running, line: &str) {
     let Ok(row) = serde_json::from_str::<Value>(line) else {
         return;
     };
-    if row["type"] != "turn_context" {
+    if row["type"] != "turn_context" || row["payload"]["model"] == "gpt-reserve" {
         return;
     }
     // Both end up on a command line.
@@ -57,12 +57,15 @@ mod tests {
     #[test]
     fn a_turn_on_the_reserve_model_is_nobodys_choice() {
         let mut running = Running::default();
-        for line in [
+        let reserve =
+            r#"{"type":"turn_context","payload":{"model":"gpt-reserve","effort":"medium"}}"#;
+        note(&mut running, reserve);
+        assert!(running.model.is_none() && running.effort.is_none());
+        note(
+            &mut running,
             r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"ultra"}}"#,
-            r#"{"type":"turn_context","payload":{"model":"gpt-reserve","effort":"medium"}}"#,
-        ] {
-            note(&mut running, line);
-        }
+        );
+        note(&mut running, reserve);
         assert_eq!(running.model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(running.effort.as_deref(), Some("ultra"));
     }

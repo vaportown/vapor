@@ -11743,8 +11743,7 @@ exit 8
 
     /// A sign-in can run out in the middle of a turn, or end because the person signed in
     /// somewhere else. Claude Code then ends the turn with a row of its own and stands at its
-    /// empty prompt. Another login has room: the session goes on there, or it asks for the
-    /// sign-in. It never stands there as if its work were done.
+    /// empty prompt. Another login has room, so it must receive the unfinished request.
     fn real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone() {
         const LOST: &str = "Login expired · Please run /login";
         let dir = unique_temp_dir("lost-sign-in");
@@ -11827,10 +11826,18 @@ exit 8
         let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
         let goes_on = outcome.active_account_id.0 == "claude:b"
             && received.contains("Resume only the interrupted request");
-        let asks = needs_you_kinds(&events.lock().unwrap()).contains(&AttentionKind::Auth);
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            PoolEvent::LimitHit { account_id, reason, resolved_by_reset: false, .. }
+                if account_id.0 == "claude:a" && reason == vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED
+        )));
         assert!(
-            goes_on || asks,
-            "the turn ended unfinished, and nobody hears of it; login {}, typed there: {received:?}\n{}",
+            !dir.join("typed-first").exists()
+                || fs::read(dir.join("typed-first")).unwrap().is_empty()
+        );
+        assert!(
+            goes_on,
+            "the request did not resume on the second login, active {}, received {received:?}\n{}",
             outcome.active_account_id.0,
             screen.as_string()
         );
@@ -11863,12 +11870,12 @@ exit 8
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
+        real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
-        real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
