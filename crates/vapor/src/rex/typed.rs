@@ -260,6 +260,7 @@ mod tests {
         line.iter().map(|word| (*word).to_owned()).collect()
     }
 
+    // [sessions.by-hand]
     #[test]
     fn a_typed_command_opens_in_rex_unless_it_belongs_here() {
         let place = |typed, in_rex, in_a_session, over_ssh, stays| {
@@ -283,6 +284,7 @@ mod tests {
         }
     }
 
+    // [sessions.by-hand]
     #[test]
     fn only_a_command_with_a_screen_opens_in_rex() {
         for (client, line) in [

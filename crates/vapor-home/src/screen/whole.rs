@@ -537,7 +537,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
     }
 }
 
-// [usage.first-run]
+// [settings.first-run]
 #[test]
 fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let here = Here {
@@ -572,7 +572,7 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     }
 }
 
-// [usage.first-run]
+// [settings.first-run]
 #[test]
 fn the_first_screen_says_its_name_and_what_enter_does() {
     for (cols, rows) in [(30, 24), (36, 24), (54, 30), (80, 12), (104, 39), (156, 82)] {
@@ -1089,7 +1089,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
     for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
@@ -1341,7 +1341,7 @@ fn a_mission_has_a_row_where_headings_just_got_tall() {
     }
 }
 
-// [screen.wide]
+// [screen.fast]
 #[test]
 fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
     let asks = |cols, rows| {
@@ -1497,7 +1497,7 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     assert_eq!((screen.board, screen.focus), (false, Which::Queue));
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
     for (cols, rows) in [(104, 39), (156, 82), (315, 87)] {
@@ -1715,7 +1715,7 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     press(&mut screen, Code::Enter, 2_000);
     let session = |screen: &mut Screen| {
         let rows = screen.frame().rows.iter();
-        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s3");
+        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s0");
         rows.next().map(|row| (row.margins.left + 4, row.y))
     };
     assert!(text(&mut screen).contains("✓ All clear"));
@@ -1729,12 +1729,12 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
         })
     };
     screen.clock(sample::NOW + 2, 0);
-    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s3"));
+    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s0"));
     assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
     // The second half of a double-click hits a row that nobody aimed at.
     assert_eq!(opens(&mut screen, 4_150), None);
     let other = opens(&mut screen, 5_000);
-    assert!(other.is_some_and(|other| other != "s3"));
+    assert!(other.is_some_and(|other| other != "s0"));
 }
 
 // [screen.tap] [screen.letters]
