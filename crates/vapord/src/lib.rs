@@ -7,6 +7,7 @@ mod command;
 pub use command::run_from_env;
 
 mod agy_login;
+mod agy_update;
 mod approvals;
 mod attention;
 mod auto_claim;
