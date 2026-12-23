@@ -755,12 +755,12 @@ async fn an_unreachable_browser_stops_before_claude_code_starts() {
         assert_eq!(item.kind, NeedKind::SignIn);
         assert_eq!(item.id, first.id);
         assert_eq!(records(&f.state, false)[0].life.count, first.life.count);
-        assert!(item.text.contains("Sign in again…"));
-        assert!(item.text.contains("vapor harness login claude:work"));
+        assert!(item.text.ends_with(reason), "{}", item.text);
         let Reply::One { answers } = &item.reply else {
             panic!("missing renewal action")
         };
-        assert!(answers.iter().any(|a| a.label == "Renew sign-in"));
+        let answers: Vec<_> = answers.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(answers, ["Renew sign-in", "Sign in again…", "Dismiss"]);
         read(Expiry::from(now + 28 * DAY)).await;
         assert!(crate::home::needs::read(&f.state).is_empty());
     }
