@@ -9,6 +9,23 @@ vapor mission show "Tutorial" --log 5
 
 Replace `Tutorial` with the title or ID from the list. Add `--json` to either command to inspect the result from a script. Use `vapor mission list --all` to include archived missions.
 
+## Compare your missions
+
+The Vapor screen lists every mission in one row. First comes what needs you, then what works, then the rest in the order of their next check, and paused missions at the end.
+
+```text
+❖ MISSIONS · 3 active                        8 archived
+  ● Tutorial             gde  ━━━━━━ 118f     working
+  ○ New issues each day  api  ━━     46f       Thu 9a
+  ○ Package updates      api  ━━━━   92f   92% limit
+```
+
+The three letters name the repository. The bar compares what your active missions used in the last seven days, and the one that used the most fills it. A single active mission has nothing to compare with, so its row shows the number alone.
+
+`118f` stands for 118 fuel. One fuel is one US cent at the price of the API. A mission has no number until Vapor has counted its sessions. From 80% of its limit on, the row shows how much of the limit the mission has used.
+
+Press ↓ until the row has the highlight. The line at the bottom shows the mission’s folder, its schedule, its models, and its fuel. Press Enter to open the chat. Press → to see the brief, the workers, and the newest lines of the log, with **Pause**, **Check now**, and **Archive** below them. Press ← to go back to the row.
+
 ## Change the brief or stop work
 
 Open the mission’s chat to change the brief or direct its workers. You can also use `vapor mission edit` from your own terminal. Workers can report results and problems, but only you and the chat can edit the brief.
@@ -21,7 +38,7 @@ vapor mission resume "Tutorial"
 
 Pausing stops new starts. Check the log for work already in progress. Archive a mission with `vapor mission archive "Tutorial"` and bring it back with `vapor mission reopen "Tutorial"`.
 
-After you archive the last mission, the mission count stays on the screen in dim text for seven days. Select the count to see the list. Choose **Open** to read a chat while the mission stays paused, or **Resume** to start work again.
+The heading of the list counts the archived missions. Select that number to see them. After you archive the last mission, the heading stays on the screen for seven days. Press Enter on an archived mission to read its chat while the mission stays paused, or press → and choose **Resume** to start work again.
 
 ## What happens without you
 
