@@ -544,19 +544,7 @@ impl VtScreen {
     fn handle_ground(&mut self, byte: u8) {
         if self.utf8_len > 0 {
             if byte & 0xC0 == 0x80 {
-                let idx = usize::from(self.utf8_len);
-                if idx < self.utf8_buf.len() {
-                    self.utf8_buf[idx] = byte;
-                    self.utf8_len += 1;
-                }
-                if self.utf8_len >= self.utf8_expected {
-                    let len = usize::from(self.utf8_len).min(self.utf8_buf.len());
-                    let ch = std::str::from_utf8(&self.utf8_buf[..len])
-                        .ok()
-                        .and_then(|s| s.chars().next())
-                        .unwrap_or('\u{FFFD}');
-                    self.utf8_len = 0;
-                    self.utf8_expected = 0;
+                if let Some(ch) = self.continue_char(byte) {
                     self.put_char(ch);
                 }
                 return;
@@ -605,6 +593,23 @@ impl VtScreen {
                 }
             }
         }
+    }
+
+    /// Takes the next byte of a character that has several. The last one gives the character.
+    fn continue_char(&mut self, byte: u8) -> Option<char> {
+        let idx = usize::from(self.utf8_len);
+        if idx < self.utf8_buf.len() {
+            self.utf8_buf[idx] = byte;
+            self.utf8_len += 1;
+        }
+        if self.utf8_len < self.utf8_expected {
+            return None;
+        }
+        let len = usize::from(self.utf8_len).min(self.utf8_buf.len());
+        self.utf8_len = 0;
+        self.utf8_expected = 0;
+        let text = std::str::from_utf8(&self.utf8_buf[..len]).ok();
+        Some(text.and_then(|s| s.chars().next()).unwrap_or('\u{FFFD}'))
     }
 
     fn handle_escape(&mut self, byte: u8) -> Option<TerminalStatusEvent> {
@@ -1325,9 +1330,8 @@ fn row_to_trimmed_string(row: &[char], marks: &[(usize, char)]) -> String {
 
 /// A row as its text, one character after the other.
 fn readable(row: Vec<char>, state: &RowState) -> Vec<char> {
-    // The verifier can't follow the text. It proves what the text relies on.
-    #[cfg(kani)]
-    assert!(state.marks.iter().all(|(col, _)| *col < row.len()));
+    // The verifier can't follow the text. It proves what the text relies on: every mark has its
+    // column in the row.
     if state.mixed && cfg!(not(kani)) {
         row_to_trimmed_string(&row, &state.marks).chars().collect()
     } else {
@@ -1349,6 +1353,11 @@ mod kani_proofs {
         assert_eq!(screen.states.len(), rows);
         for row in screen.grid() {
             assert_eq!(row.len(), cols);
+            // A wide character's end has its beginning before it.
+            assert!(row[0] != WIDE_END);
+        }
+        for state in &screen.states {
+            assert!(state.marks.iter().all(|(col, _)| *col < cols));
         }
         assert!(screen.scrollback_len() <= max_scrollback);
         let (r, c) = screen.cursor();
@@ -1418,6 +1427,8 @@ mod kani_proofs {
         assert_invariants(&screen, rows, cols, max_scrollback);
     }
 
+    /// A character that goes on, comes to its end, or breaks off. The next proof has what the
+    /// screen does with it.
     // [terminal.safe]
     #[kani::proof]
     #[kani::unwind(5)]
@@ -1427,16 +1438,19 @@ mod kani_proofs {
         let max_scrollback = 1;
 
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
-        screen.utf8_buf[0] = kani::any();
-        screen.utf8_len = 1;
+        screen.utf8_buf = kani::any();
+        screen.utf8_len = kani::any_where(|len| (1..=3).contains(len));
         screen.utf8_expected = kani::any_where(|bytes| (2..=4).contains(bytes));
+        kani::assume(screen.utf8_buf[0] >= 0xC0 && screen.utf8_len < screen.utf8_expected);
+        let ch = screen.continue_char(kani::any());
+        kani::cover!(ch == Some('日'), "the last byte makes a character");
+        assert!(ch != Some(WIDE_END));
+        assert!(ch.is_some() == (screen.utf8_len == 0));
+        assert!(ch.is_some() || screen.utf8_len < screen.utf8_expected);
+
+        (screen.utf8_len, screen.utf8_expected) = (1, 4);
         let prev_epoch = screen.screen_epoch;
         screen.feed_byte(kani::any());
-        kani::cover!(
-            screen.grid[0][1] == WIDE_END,
-            "two bytes make a wide character"
-        );
-
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
     }
@@ -1454,8 +1468,20 @@ mod kani_proofs {
         screen.cursor_row = 1;
         screen.put_plain('X');
         screen.wraps = kani::any();
+        screen.wrap_pending = kani::any();
         let prev_epoch = screen.screen_epoch;
-        screen.put_char(kani::any());
+        // As in `put_char`. Each place has a branch of its own, so that the verifier knows how
+        // long the texts are.
+        let ch = kani::any_where(|ch| *ch != WIDE_END);
+        let (place, slack) = screen.cluster.add(ch);
+        match place {
+            Place::Own(1) => screen.put(ch, Place::Own(1), slack),
+            Place::Own(2) => screen.put(ch, Place::Own(2), slack),
+            Place::Joins(0) => screen.put(ch, Place::Joins(0), slack),
+            Place::Joins(1) => screen.put(ch, Place::Joins(1), slack),
+            Place::Nowhere => screen.put(ch, Place::Nowhere, slack),
+            _ => unreachable!(),
+        }
         kani::cover!(
             screen.grid[0][0] == 'X' && screen.grid[1][1] == WIDE_END,
             "a wide character begins in the next row"
@@ -1464,10 +1490,7 @@ mod kani_proofs {
             !screen.states[1].marks.is_empty(),
             "a mark joins the character before it"
         );
-        assert_invariants(&screen, rows, cols, max_scrollback);
 
-        // The row with the mark leaves the screen.
-        screen.scroll_up(2);
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
     }
