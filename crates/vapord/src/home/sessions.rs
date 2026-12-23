@@ -935,6 +935,24 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
 /// so already. Then there is room for more of a long title.
 fn said(task: &TaskRecord) -> &str {
     use vapor_proto::LiveActivity::*;
+    if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+        if task.headline == "Cut off"
+            || task
+                .headline
+                .starts_with("Interrupted: resume with `vapor sessions resume ")
+        {
+            return if crate::tasks::cut_off(task) {
+                ""
+            } else {
+                "Cut off"
+            };
+        }
+        if let Some(code) = crate::tasks::exit_code(task)
+            && !crate::tasks::is_closed(task)
+        {
+            return vapor_proto::dispatch::exit_message(code);
+        }
+    }
     let marks = [
         Working,
         Thinking,

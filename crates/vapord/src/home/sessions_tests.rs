@@ -606,6 +606,50 @@ fn withdrawn_text_is_gone_at_the_next_read() {
 
 // ---- Closed sessions ----
 
+// [sessions.reopen]
+#[test]
+fn closed_shortens_old_headlines_and_shows_an_interruption_only_once() {
+    let book = Book::new();
+    let mut old = task("old");
+    let summary = || matching(&book.state, "", false).0.remove(0).summary;
+    for (state, headline, expected) in [
+        (TaskState::Exited, "Exited with status 0", ""),
+        (
+            TaskState::Failed,
+            "Exited with status 130",
+            "Ended with an error",
+        ),
+        (
+            TaskState::Failed,
+            "Exited with status unknown",
+            "Exited with status unknown",
+        ),
+        (
+            TaskState::Failed,
+            "Interrupted: resume with `vapor sessions resume old`",
+            "Cut off",
+        ),
+    ] {
+        old.state = state;
+        old.headline = headline.into();
+        put(&book.state, &old);
+        assert_eq!(summary(), expected);
+    }
+    old.rex_block = Some("block".into());
+    old.facets
+        .insert(vapor_proto::LOST_FACET.into(), json!({"working": true}));
+    for headline in [old.headline.clone(), "Cut off".into()] {
+        old.headline = headline;
+        put(&book.state, &old);
+        let (rows, _) = matching(&book.state, "", false);
+        assert!(rows[0].cut_off);
+        assert!(rows[0].summary.is_empty());
+    }
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Find the race", None);
+    assert_eq!(summary(), "Turn 1 ended.");
+}
+
 #[test]
 fn the_chapters_of_a_closed_session_can_be_read() {
     let book = Book::new();

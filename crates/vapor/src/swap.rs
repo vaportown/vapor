@@ -6677,7 +6677,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let _ = emit_osc_force(
             &mut host_out,
             final_status,
-            &format!("Exited with status {exit_code}"),
+            vapor_proto::dispatch::exit_message(exit_code),
             &mut last_osc_status,
         );
 
@@ -11833,6 +11833,10 @@ mod tests {
             true,
         );
         assert_eq!(outcome.exit_code, 7);
+        assert!(shown.contains(&encode_osc_7501(
+            ProgramStatus::Error,
+            "Ended with an error"
+        )));
         assert!(shown.contains("last line"), "{shown}");
         assert!(!shown.contains("may be missing"), "{shown}");
         assert_eq!(titles, ["Last topic"]);
@@ -15649,6 +15653,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             .unwrap();
         let config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         let (printed, told) = run_printing_claude(&dir, store, config);
+        assert!(printed.contains(&encode_osc_7501(ProgramStatus::Done, "")));
         let id = told.expect("the wrapper knows the conversation it started");
         assert!(vapor_providers::claude::is_conversation_id(&id));
         assert!(
