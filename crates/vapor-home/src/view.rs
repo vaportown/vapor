@@ -51,7 +51,8 @@ pub enum Tone {
     Match,
     /// Something runs. Green, and a piece that is only `●` in this tone moves.
     Working,
-    /// The microphone is open. This `●` is orange.
+    /// The microphone is open. This `●` is orange, and it stands still, because the level of the
+    /// voice moves beside it.
     Live,
     /// The sign of a request with a high risk, or of something that failed. This is red. Any
     /// other request has an amber sign or one in the color of text, and what goes on by itself,
@@ -705,6 +706,11 @@ pub trait Part {
     /// Something that the part has to ask for by itself, once, such as what only a wide pane
     /// shows. The loop calls this with every new frame.
     fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
+        None
+    }
+
+    /// A word that has just changed by a key, once. A short light stands behind it.
+    fn flashes(&mut self) -> Option<Tap> {
         None
     }
 
