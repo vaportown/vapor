@@ -1610,6 +1610,10 @@ esac
         antigravity_quota_to_codex(AgyTurn::FullWriter, b"");
     }
 
+    fn real_pty_antigravity_quota_looks_again_at_a_file_it_cannot_read() {
+        antigravity_quota_to_codex(AgyTurn::Unreadable, b"");
+    }
+
     fn real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing() {
         antigravity_quota_to_codex(AgyTurn::LatePreview, b"");
     }
@@ -1717,6 +1721,7 @@ esac
         LongWork,
         RecapOnly,
         Completed,
+        Unreadable,
         ShortAnswer,
         QuotaAfterShortAnswer,
         FullAnswerFirst,
@@ -1807,6 +1812,7 @@ esac
             || matches!(
                 turn,
                 AgyTurn::Completed
+                    | AgyTurn::Unreadable
                     | AgyTurn::LongWork
                     | AgyTurn::SignInExpired
                     | AgyTurn::AccountHeld
@@ -1840,7 +1846,11 @@ esac
         } else {
             r#""private answer""#
         };
-        let quota = if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
+        let unreadable = matches!(turn, AgyTurn::Unreadable);
+        let transcript = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs/transcript.jsonl");
+        let quota = if unreadable {
+            format!("\nchmod 000 '{}'", transcript.display())
+        } else if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
             format!(
                 "\nprintf '{{\"step_index\":2,\"created_at\":\"%s\",\"type\":\"ERROR_MESSAGE\",\"source\":\"SYSTEM\",\"status\":\"DONE\",\"error\":\"quota exceeded\"}}\\n' \"$({STAMP})\" >&3"
             )
@@ -2056,16 +2066,30 @@ perl -MTime::HiRes=sleep -e '
             host: output.clone(),
             cues: [(cue, keys)].into(),
             tx,
-            signal: wait_for_preview.then(|| {
+            signal: (wait_for_preview || unreadable).then(|| {
+                let what = if unreadable {
+                    "conversation file"
+                } else {
+                    "preview"
+                };
                 (
                     vapor_vt::encode_osc_7501(
                         vapor_vt::ProgramStatus::Blocked,
-                        "Waiting for the Antigravity preview before switching",
+                        &format!("Waiting for the Antigravity {what} before switching"),
                     ),
                     signal_fifo(&dir.join("observed.fifo")),
                 )
             }),
         };
+        if unreadable {
+            // The file can be read again once Vapor has said what it waits for.
+            let said = fs::File::open(dir.join("observed.fifo")).unwrap();
+            std::thread::spawn(move || {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = io::BufRead::read_line(&mut io::BufReader::new(said), &mut String::new());
+                let _ = fs::set_permissions(transcript, fs::Permissions::from_mode(0o600));
+            });
+        }
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
@@ -2122,6 +2146,7 @@ perl -MTime::HiRes=sleep -e '
             AgyTurn::Interrupted
             | AgyTurn::RecapOnly
             | AgyTurn::Completed
+            | AgyTurn::Unreadable
             | AgyTurn::ShortAnswer
             | AgyTurn::QuotaAfterShortAnswer
             | AgyTurn::LateHistory => &[],
@@ -15368,6 +15393,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
         real_pty_antigravity_quota_sees_a_full_answer_before_the_preview,
         real_pty_antigravity_quota_finds_an_answer_with_only_the_full_writer_open,
+        real_pty_antigravity_quota_looks_again_at_a_file_it_cannot_read,
         real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing,
         real_pty_antigravity_quota_remembers_the_full_writer_until_the_preview_arrives,
         real_pty_antigravity_quota_progress_during_a_preview_wait_keeps_the_original,

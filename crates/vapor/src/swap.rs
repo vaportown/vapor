@@ -3701,6 +3701,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .effective_for(oversight)
             .review_deadline();
         let mut last_policy = self.approval_control.current();
+        let mut late_word: Option<SessionPolicy> = None;
         let may_prewarm = self.judge.is_none() && self.spawn_customizer.is_none();
         // Dropped when the session is over, however this function is left.
         let mut approver = self.guard_approver(
@@ -4376,6 +4377,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     failures.refresh_for_screen(active.last_change);
                 }
                 let misses = writer_recheck.take().map_or(0, |retry| retry.misses);
+                let look_again = || {
+                    let quiet = self.config.pace.output_quiet;
+                    let (typed, screen) = (selection.generation, view.classification);
+                    Some(WriterRecheck::incomplete(misses, quiet, typed, screen))
+                };
+                // Says why a limit of Antigravity waits, once the quick looks are over.
+                let mut waits_for = |what: &str, tracker: &mut StatusTracker| {
+                    if misses == 3 {
+                        let what = format!("Waiting for the Antigravity {what} before switching");
+                        let blocked = ProgramStatus::Blocked;
+                        emit_osc_force(&mut host_out, blocked, &what, &mut last_osc_status)?;
+                    }
+                    if misses >= 6 && tracker.hold_kind().is_none() {
+                        let what = format!(
+                            "Vapor can’t switch without the Antigravity {what}. It tries again every 30 seconds."
+                        );
+                        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, what)));
+                    }
+                    Ok::<_, String>(())
+                };
                 let active_conversation = match active.provider {
                     ProviderKind::Claude => failures.resolve_path(active.last_change),
                     ProviderKind::Codex => failures.active_path(),
@@ -4383,32 +4404,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Ok(path) if path.is_some() || !agy_limit.writer_seen => path,
                         Err(AntigravityWriterError::WaitingForPreview) => {
                             agy_limit.writer_seen = true;
-                            if misses == 3 {
-                                emit_osc_force(
-                                    &mut host_out,
-                                    ProgramStatus::Blocked,
-                                    "Waiting for the Antigravity preview before switching",
-                                    &mut last_osc_status,
-                                )?;
-                            }
-                            writer_recheck = Some(WriterRecheck::incomplete(
-                                misses,
-                                self.config.pace.output_quiet,
-                                selection.generation,
-                                view.classification,
-                            ));
+                            waits_for("preview", &mut tracker)?;
+                            writer_recheck = look_again();
                             continue;
                         }
+                        // A busy computer can take too long to name the files, and a file can
+                        // be out of reach for a moment. The client draws nothing for that.
                         _ => {
-                            writer_recheck = WriterRecheck::after_miss(
-                                misses,
-                                self.config.pace.output_quiet,
-                                selection.generation,
-                                view.classification,
-                            );
-                            if writer_recheck.is_none() {
-                                suppressed_limit_epoch = Some(screen_epoch);
-                            }
+                            waits_for("conversation file", &mut tracker)?;
+                            writer_recheck = look_again();
                             continue;
                         }
                     },
@@ -4442,7 +4446,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 {
                     // A session with no log can switch from the screen. Once
                     // a log is known, losing its snapshot cannot prove idle.
-                    suppressed_limit_epoch = Some(screen_epoch);
+                    waits_for("conversation file", &mut tracker)?;
+                    writer_recheck = look_again();
                     continue;
                 }
                 if let Some(fid) = &transcript_failure_id
@@ -4484,12 +4489,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && looks > 0
                     && (misses < looks || transcript_failure_id.is_some())
                 {
-                    writer_recheck = Some(WriterRecheck::incomplete(
-                        misses,
-                        self.config.pace.output_quiet,
-                        selection.generation,
-                        view.classification,
-                    ));
+                    writer_recheck = look_again();
                     continue;
                 }
                 let window = window.and_then(Result::ok);
@@ -4522,20 +4522,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             // When a partial preview catches up, agreement on a
                             // newer edit is evidence the original resumed work.
                             agy_limit.writer_seen = true;
-                            if misses == 3 {
-                                emit_osc_force(
-                                    &mut host_out,
-                                    ProgramStatus::Blocked,
-                                    "Waiting for the Antigravity logs to agree before switching",
-                                    &mut last_osc_status,
-                                )?;
-                            }
-                            writer_recheck = Some(WriterRecheck::incomplete(
-                                misses,
-                                self.config.pace.output_quiet,
-                                selection.generation,
-                                view.classification,
-                            ));
+                            waits_for("logs", &mut tracker)?;
+                            writer_recheck = look_again();
                             continue;
                         };
                         Some(snapshot)
@@ -4545,17 +4533,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if active.provider == ProviderKind::Antigravity
                     && !login_blocked
                     && agy_limit.writer_seen
-                    && !active_conversation
-                        .as_deref()
-                        .and_then(|path| read_tail(path, DEFAULT_TAIL_BYTES).ok())
-                        .is_some_and(|tail| {
-                            antigravity_limit_still_current(&tail, agy_limit.seen_ms)
-                        })
                 {
-                    // After a late writer or a missing preview, a step that is newer
-                    // than the refusal shows that the original went on by itself.
-                    agy_limit.generation = None;
-                    continue;
+                    let tail = (active_conversation.as_deref())
+                        .map(|path| read_tail(path, DEFAULT_TAIL_BYTES));
+                    if matches!(tail, Some(Err(_))) {
+                        waits_for("conversation file", &mut tracker)?;
+                        writer_recheck = look_again();
+                        continue;
+                    }
+                    let tail = tail.and_then(Result::ok);
+                    let current = tail.is_some_and(|tail| {
+                        antigravity_limit_still_current(&tail, agy_limit.seen_ms)
+                    });
+                    if !current {
+                        // After a late writer or a missing preview, a step that is newer
+                        // than the refusal shows that the original went on by itself.
+                        agy_limit.generation = None;
+                        continue;
+                    }
                 }
                 let agy_answer = agy_snapshot
                     .as_ref()
@@ -4601,12 +4596,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && (source_watermark.is_none()
                             || codex_tail.is_none_or(|s| !s.is_empty() && !s.ends_with('\n')))
                     {
-                        writer_recheck = Some(WriterRecheck::incomplete(
-                            misses,
-                            self.config.pace.output_quiet,
-                            selection.generation,
-                            view.classification,
-                        ));
+                        writer_recheck = look_again();
                         if misses >= 6 && tracker.hold_kind().is_none() {
                             tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit,
                                 "Vapor is waiting for the conversation log to finish. Check the terminal or wait for the next retry.")));
@@ -5766,6 +5756,35 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             let answering = policy.enabled
                 && (answerer.answering(now) || approver.engaged() || active.copier.answering(now));
+
+            // The daemon can confirm an interrupted turn after its client opened. The turn goes
+            // on all the same, unless somebody typed or the session moved meanwhile.
+            if let Some(ready) = &self.continuation
+                && let Ok(policy) = ready.try_recv()
+            {
+                late_word = Some(policy);
+            }
+            if let Some(policy) = late_word
+                && park.is_none()
+            {
+                let typed = router.typing();
+                let entered = router.enters() + active.enters_written.get();
+                let untouched = typed.generation == 0 && entered == 0;
+                let here = handoff_receipts.is_empty() && active.keeper.is_none();
+                let allowed = if self.config.auto_continue && untouched && here {
+                    active.allows(&mut pending_output, |s| s.continue_turns)
+                } else {
+                    Allowed::No
+                };
+                if allowed != Allowed::Unknown {
+                    late_word = None;
+                }
+                if allowed == Allowed::Yes {
+                    let quiet = self.config.pace.output_quiet;
+                    self.approval_control
+                        .if_current(policy, || active.queue_continuation(typed, quiet));
+                }
+            }
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if active.keeper.is_some() && park.is_none() {
@@ -7928,7 +7947,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // can confirm the person's setting after enrollment. Missing or
             // stale permission leaves the conversation at its prompt.
             if let Some(ready) = &self.continuation
-                && let Ok(policy) = ready.recv_timeout(Duration::from_secs(3))
+                && let Ok(policy) = ready.recv_timeout(self.config.pace.launch_word)
                 && self.config.auto_continue
                 // Still on the launch worker, before the first terminal exists.
                 && self.config.settings.as_ref().is_none_or(|(reader, _)| {
