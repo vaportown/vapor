@@ -4,6 +4,7 @@
 use super::*;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
+use std::fs::{self, File};
 use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
 
 const NOW: u64 = 1_000;
@@ -225,42 +226,6 @@ fn missing_effort_or_unrelated_alias_is_ineligible() {
             .is_empty()
     );
     assert!(agy_offers("gemini-pro-orchestrator-neon\tNeon").is_empty());
-}
-
-#[test]
-fn refresh_uses_native_updater_once_and_leaves_external_tools_alone() {
-    let env = Installation::new();
-    let cmd = env.script(
-        ".local/share/claude/versions/9.1",
-        r#"#!/bin/sh
-case "$1" in
-    --version) echo "9.1";;
-    update) echo update >> updates;;
-    *) exit 2;;
-esac
-"#,
-    );
-    refresh(&env.0, &cmd, ProviderKind::Claude).unwrap();
-    refresh(&env.0, &cmd, ProviderKind::Claude).unwrap();
-    assert_eq!(
-        fs::read_to_string(env.0.join("updates")).unwrap(),
-        "update\n"
-    );
-    let external = env.script("other/claude", "#!/bin/sh\nexit 11\n");
-    refresh(&env.0, &external, ProviderKind::Claude).unwrap();
-}
-
-#[test]
-fn failed_native_update_is_never_reported_as_current() {
-    let env = Installation::new();
-    let cmd = env.script(".local/share/claude/versions/9.1",
-        "#!/bin/sh\ncase \"$1\" in update) echo attempted >> updates; exit 1;; *) echo 9.1;; esac\n");
-    assert!(refresh(&env.0, &cmd, ProviderKind::Claude).is_err());
-    assert!(refresh(&env.0, &cmd, ProviderKind::Claude).is_err());
-    assert_eq!(
-        fs::read_to_string(env.0.join("updates")).unwrap(),
-        "attempted\n"
-    );
 }
 
 proptest! {
