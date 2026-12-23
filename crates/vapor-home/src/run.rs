@@ -252,8 +252,8 @@ fn drive_by(
                     Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
                     Input::Pictures => own.pictures = options.pictures,
                     input => {
-                        // Where the pointer is doesn't matter for the next start.
-                        if !matches!(input, Input::Point { .. }) {
+                        // Where the pointer or the person is doesn't matter for the next start.
+                        if !matches!(input, Input::Point { .. } | Input::Focus(_)) {
                             keep_due = keep_due.or(Some(ms + KEEP));
                         }
                         screen.input(input, ms);
