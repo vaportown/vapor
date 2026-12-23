@@ -17119,6 +17119,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
         let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("codex-reset-sess".to_string());
+        config.pace.enter_delay = Duration::from_millis(10);
         config.handoff_dir = dir.join("handoffs");
 
         let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -17710,8 +17711,9 @@ while read -r -n 1; do :; done
 
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("own-login-sess".to_string());
-        // The waiting session reads its login again within a few seconds.
         config.pace = Pace::default().faster(5);
+        // Use the shortest login poll without speeding up the client's other deadlines.
+        config.pace.idle_recheck = Duration::from_secs(1);
         config.handoff_dir = dir.join("handoffs");
         config.primer = false;
         let script = script.to_string_lossy().into_owned();
@@ -17747,11 +17749,13 @@ while read -r -n 1; do :; done
     }
 
     #[test]
+    #[ignore = "waits for the next login poll in a real PTY (scripts/long-tests.sh)"]
     fn a_waiting_codex_session_goes_on_when_its_own_login_has_room_again() {
         assert_the_session_goes_on_when_its_own_login_returns(ProviderKind::Codex);
     }
 
     #[test]
+    #[ignore = "waits for the next login poll in a real PTY (scripts/long-tests.sh)"]
     fn a_waiting_claude_session_goes_on_when_its_own_login_has_room_again() {
         assert_the_session_goes_on_when_its_own_login_returns(ProviderKind::Claude);
     }

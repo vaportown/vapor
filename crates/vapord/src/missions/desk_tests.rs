@@ -1933,6 +1933,7 @@ fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
 }
 
 #[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
 fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
     let mut bed = Bed::new();
     let app = repository(&bed);
@@ -1971,6 +1972,7 @@ fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
 }
 
 #[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
 fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
     let bed = Bed::new();
     let app = repository(&bed);
@@ -2022,6 +2024,7 @@ fn narrowing_the_mission_does_not_give_the_manager_the_workers_old_root() {
 }
 
 #[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
 fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where() {
     let bed = Bed::new();
     let app = repository(&bed);

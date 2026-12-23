@@ -414,9 +414,8 @@ fn walk(cases: u32) {
             let shown = Canvas::new(frame, rows, &theme).grid.text();
             if cols >= 20 && rows >= 8 && !wheel {
                 let main = frame.main().map(|i| frame.rows[i].which);
-                // One line, because the check prints no more than that.
-                let last = format!("{cols}x{rows}, last first: {so_far:?}");
-                prop_assert_eq!(main, Some(focus), "the highlight is in view, {}\n{}", last, shown);
+                prop_assert_eq!(main, Some(focus),
+                    "the highlight is in view, {}x{}, last first: {:?}\n{}", cols, rows, so_far, shown);
             }
             let bytes = painter.draw(frame, rows, ms);
             let control = only_ours(&bytes, pictures).chars().find(|c| c.is_control());

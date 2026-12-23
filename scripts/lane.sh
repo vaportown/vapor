@@ -5,48 +5,6 @@ out="${RUNNER_TEMP:?}/result.txt" part=${1:-}
 # These crates take longest to compile, so their tests get a job of their own.
 daemon=(vapord vapor-store)
 
-# One profiling push. Cargo calls the runner only to execute a test binary.
-if [[ "$part" == timed ]]; then
-  shift
-  if [[ ${1##*/} =~ ^(vapor|vapord|vapor_home)-[0-9a-f]+$ ]]; then
-    echo "Timing ${BASH_REMATCH[1]}"
-    exec env RUSTC_BOOTSTRAP=1 "$@" -Zunstable-options --report-time
-  fi
-  exec "$@"
-fi
-
-workspace_tests() {
-  local name=$1 code=0; shift
-  if [[ ${GITHUB_REF:-} != refs/heads/rex/ci-green ]]; then
-    step "$name" cargo test "$@" --no-fail-fast
-    return
-  fi
-  local runner="target.x86_64-unknown-linux-gnu.runner=['bash', '$PWD/scripts/lane.sh', 'timed']"
-  step "$name" cargo test "$@" --no-fail-fast --config "$runner" || code=$?
-  # Keep timings even when the tests pass. Report each suite's slowest tests separately.
-  mkdir -p "$RUNNER_TEMP/logs"
-  python3 -I - "$RUNNER_TEMP/$name.log" "$RUNNER_TEMP/logs" >> "$out" <<'PY' || return 1
-import re, sys
-from pathlib import Path
-
-log, directory = map(Path, sys.argv[1:])
-for section in ("\n" + log.read_text(errors="replace")).split("\nTiming ")[1:]:
-    crate, _, body = section.partition("\n")
-    suite, _, summary = body.partition("test result:")
-    if crate not in {"vapor", "vapord", "vapor_home"} or "running 0 tests" in suite:
-        continue
-    raw = [line for line in suite.splitlines() if line.startswith("test ") and " ... " in line]
-    (directory / f"{crate}-times.log").write_text("\n".join(raw) + "\n")
-    rows = re.findall(r"^test (\S+) \.\.\. \S+\s+<([\d.]+)s>", suite, re.M)
-    times = sorted(((float(t), test) for test, t in rows), reverse=True)
-    lines = [f"{t:.3f}s {crate} {test}" for t, test in times]
-    print(crate, len(times), "timings")
-    print(*lines[:20], sep="\n")
-    print(crate, summary.partition("\n")[0].strip())
-PY
-  return "$code"
-}
-
 restore() { # part
   # The check itself starts a new file. This line stays only when the job never gets there.
   echo "$1: NO RESULT. A step before the check failed, and the job's log says why." > "$out"
@@ -154,6 +112,12 @@ step() { # name, command...
   wait "$pid" || code=$?
   tail -n 400 "$log"
   report "$name" "$code" "$log"
+  # Keep Cargo's ordinary suite times for comparison with the full workspace run.
+  if [[ ${GITHUB_REF:-} == refs/heads/rex/ci-green && $name == tests-* ]]; then
+    mkdir -p "$RUNNER_TEMP/logs"
+    awk '/^ +Running / { suite=$NF } /^ +Doc-tests / { exit } /^test result:/ { print suite, $0 }' \
+      "$log" > "$RUNNER_TEMP/logs/$name-times.log"
+  fi
   return "$code"
 }
 
@@ -197,7 +161,7 @@ case "$1" in
     : > "$out"; which=("${daemon[@]/#/--package=}"); failed=0
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
     complete
-    workspace_tests tests-daemon "${which[@]}" || failed=1
+    step tests-daemon cargo test "${which[@]}" --no-fail-fast || failed=1
     # Those that are skipped need Rex or a real login.
     long tests-long-daemon cargo test "${which[@]}" --no-fail-fast --lib --test daemon_api -- \
       --ignored --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
@@ -207,8 +171,9 @@ case "$1" in
     : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}"); failed=0
     step build-client cargo test "${which[@]}" --no-run --message-format=short
     complete
-    workspace_tests tests-client "${which[@]}" || failed=1
+    step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
     long tests-long-client cargo test "${which[@]}" --no-fail-fast --test e2e_pty_rotation --test first_session -- --ignored || failed=1
+    long tests-long-wrapper bash scripts/long-tests.sh wrapper || failed=1
     long tests-long-providers bash scripts/long-tests.sh providers || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
