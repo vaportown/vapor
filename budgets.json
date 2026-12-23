@@ -42,7 +42,7 @@
       "max": 6000,
       "unit": "ms",
       "runner": "linux-static",
-      "note": "Wall time of the x86-64 musl performance test, excluding compilation."
+      "note": "Wall time of the x86-64 musl performance test, excluding compilation. The better of two attempts counts since 2026-12-23. The same code took 2978 ms on one runner and 7189 ms on another, with the same 95th percentile for each write."
     },
     "static_perf_mmap_calls": {
       "max": 75000,

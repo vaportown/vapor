@@ -328,6 +328,9 @@ pub struct Session {
     pub launch: Option<crate::dispatch::Launched>,
     pub folder: String,
     pub state: SessionState,
+    /// Rex ended during work or a request, and nobody has visited or resumed work since.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut_off: bool,
     pub place: Place,
     pub started: Secs,
     pub updated: Secs,
@@ -394,6 +397,9 @@ pub struct Recent {
 pub struct Moment {
     pub at: Secs,
     pub kind: MomentKind,
+    /// The client has announced a command or edit and has yet to report its result.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open: bool,
     /// The words, the command, or the file. For any other tool, its name and what it was given.
     /// A line break is its only control character.
     pub text: String,
@@ -415,11 +421,11 @@ pub enum MomentKind {
     Asked,
     /// The agent wrote something.
     Said,
-    /// It ran a command.
+    /// A command, still pending or running when open.
     Ran,
     /// It read a file.
     Read,
-    /// It changed a file.
+    /// A file edit, still pending or in progress when open.
     Edited,
     /// It used any other tool.
     Used,
@@ -1190,6 +1196,7 @@ mod tests {
             role: None,
             login: None,
             launch: None,
+            cut_off: false,
             branch: None,
         }
     }
@@ -1312,6 +1319,12 @@ mod tests {
         };
         home.apply(*change).unwrap();
         let first = home.recent("s0").unwrap();
+        let mut step = first.moments.last().unwrap().clone();
+        assert!(!step.open);
+        step.open = true;
+        let marked = serde_json::to_value(&step).unwrap();
+        assert_eq!(marked["open"], true);
+        assert_eq!(serde_json::from_value::<Moment>(marked).unwrap(), step);
         for kind in [
             MomentKind::Asked,
             MomentKind::Said,

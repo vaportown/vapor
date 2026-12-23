@@ -1112,10 +1112,6 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
     LiveActivity::Working
 }
 
-/// A request closed without a new report from the client. The session
-/// remains active, but this does not establish work or a successful switch.
-pub(crate) const AWAITING_CLIENT: &str = "Waiting for client status";
-
 /// A menu read off the screen. An answer is never an authorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
@@ -1322,7 +1318,7 @@ impl StatusTracker {
                 session_id: self.session_id.clone(),
                 activity: SessionActivity::Working,
                 attention: None,
-                detail: Some(AWAITING_CLIENT.into()),
+                detail: Some(vapor_proto::AWAITING_CLIENT.into()),
             });
         };
         if self.sent.as_ref() == Some(desired) {

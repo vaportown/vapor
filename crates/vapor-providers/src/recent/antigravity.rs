@@ -3,7 +3,7 @@
 
 //! Antigravity writes a row for each step, and the results of a step's calls right after it.
 
-use super::{Shelf, came_back, edited, printed, stopped, unsuccessful, whole};
+use super::{Shelf, came_back, edited, failed_tool, printed, stopped, unsuccessful, whole};
 use crate::completed_turn::agy_step_text;
 use serde_json::Value;
 use vapor_proto::home::{LineKind, Moment, MomentKind};
@@ -87,21 +87,37 @@ fn replaced(edit: &Value) -> Vec<(LineKind, &str)> {
     old.chain(new).collect()
 }
 
+fn reason(line: &str) -> &str {
+    let line = line.trim();
+    let line = line.strip_prefix("Error: ").unwrap_or(line);
+    line.strip_prefix("Encountered error in step execution:")
+        .unwrap_or(line)
+        .trim_start()
+}
+
+fn denied(message: &str) -> bool {
+    message.starts_with("permission check failed")
+        || message.starts_with("User denied permission")
+        || message.starts_with("user denied permission")
+        || message.starts_with("The user declined this action")
+}
+
 fn result(moment: &mut Moment, row: &Value, text: &str) {
     let text = unframed(text);
     if matches!(moment.kind, MomentKind::Ran | MomentKind::Edited) {
         if matches!(row["status"].as_str(), Some("CANCELED" | "CANCELLED")) {
             return stopped(moment);
         }
-        let message = text.trim_start();
-        let message = message.strip_prefix("Error: ").unwrap_or(message);
-        let message = message
-            .strip_prefix("Encountered error in step execution: ")
-            .unwrap_or(message);
-        let refused = message.starts_with("permission check failed")
-            || message.starts_with("User denied permission")
-            || message.starts_with("user denied permission")
-            || message.starts_with("The user declined this action");
+        // A denial can end with instructions for the model. Check before taking the last line.
+        if row["status"] == "ERROR" {
+            let mut messages = text.lines().map(reason);
+            if messages.clone().any(denied) {
+                return unsuccessful(moment, true);
+            }
+            let last = messages.next_back().filter(|line| !line.is_empty());
+            return failed_tool(moment, last.unwrap_or("failed"));
+        }
+        let refused = denied(reason(text));
         if refused || row["status"] != "DONE" {
             return unsuccessful(moment, refused);
         }
