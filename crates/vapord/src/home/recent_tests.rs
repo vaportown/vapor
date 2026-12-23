@@ -1,0 +1,328 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Every conversation here is made up.
+
+use super::*;
+use crate::home::sessions::tests::task;
+use crate::home::{feed::Feed, touch};
+use axum::{
+    body::Body,
+    http::{Request, StatusCode, header},
+};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::PathBuf;
+use tower::ServiceExt;
+use vapor_core::RoutingPolicy;
+use vapor_proto::TaskState;
+use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
+
+const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
+const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
+
+/// A daemon with files of its own, and a login for each of two clients.
+pub(crate) struct Bed {
+    home: tempfile::TempDir,
+    pub(crate) state: DaemonState,
+}
+
+impl Bed {
+    /// The session "a" has a conversation in Claude Code, and "One" was asked there.
+    pub(crate) async fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let pool = Some(home.path().join("pool.json"));
+        let state = DaemonState::load_or_new(RoutingPolicy::default(), pool, None).unwrap();
+        let state = state.with_home_dir(home.path().to_owned());
+        for client in ["claude", "codex"] {
+            let login = json!({
+                "id": format!("{client}:1"), "label": "sam@example.com", "provider": client,
+                "pinned_host": null, "config_dir": null, "readiness": "ready", "usage": null,
+                "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true
+            });
+            let login = serde_json::from_value(login).unwrap();
+            state.upsert_account(login).await.unwrap();
+        }
+        let bed = Self { home, state };
+        bed.put(talks("a", "claude", TALK));
+        bed.asks(TALK, "One");
+        bed
+    }
+
+    fn put(&self, task: TaskRecord) {
+        self.state.hold_tasks().upsert(task);
+    }
+
+    fn append(&self, path: &str, row: &Value) {
+        let path = self.home.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(path);
+        writeln!(file.unwrap(), "{row}").unwrap();
+    }
+
+    fn asks(&self, talk: &str, text: &str) {
+        let row = json!({"type": "user", "message": {"role": "user", "content": text}});
+        self.append(&format!(".claude/projects/-work-api/{talk}.jsonl"), &row);
+    }
+
+    fn asks_codex(&self, talk: &str, text: &str) {
+        let item = json!({"type": "UserMessage", "content": [{"type": "text", "text": text}]});
+        let row = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": item}});
+        let name = format!("rollout-2026-12-22T10-00-00-{talk}.jsonl");
+        self.append(&format!(".codex/sessions/2026/12/22/{name}"), &row);
+    }
+
+    pub(crate) fn look(&self, screen: Option<Peer>, sessions: &[&str]) {
+        let sessions = sessions.iter().map(|id| (*id).to_owned()).collect();
+        self.state.home_signal().looks.set(screen, sessions);
+    }
+
+    /// Every file under the home folder.
+    fn files(&self) -> Vec<PathBuf> {
+        let (mut folders, mut files) = (vec![self.home.path().to_owned()], Vec::new());
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+}
+
+/// A session whose wrapper has named its conversation.
+fn talks(session: &str, client: &str, talk: &str) -> TaskRecord {
+    let mut task = task(session);
+    let native = json!({"provider": client, "id": talk, "account_id": format!("{client}:1")});
+    task.facets.insert(NATIVE_SESSION_FACET.into(), native);
+    task
+}
+
+/// A screen and what it shows.
+struct Screen {
+    feed: Feed,
+    home: Home,
+}
+
+impl Screen {
+    async fn open(bed: &Bed, process: Option<Peer>) -> Self {
+        let mut feed = Feed::new(bed.state.clone(), process);
+        match feed.next().await {
+            Some(HomeEvent::All(home)) => Self { feed, home: *home },
+            other => panic!("expected the whole state, got {other:?}"),
+        }
+    }
+
+    /// Takes the next change. Says no when none comes for a while.
+    async fn next(&mut self) -> bool {
+        // It ends between two turns, so it never cuts one off.
+        let quiet = Duration::from_millis(9_750);
+        match tokio::time::timeout(quiet, self.feed.next()).await {
+            Ok(Some(HomeEvent::Change(change))) => {
+                self.home.apply(*change).unwrap();
+                true
+            }
+            Ok(other) => panic!("expected a change, got {other:?}"),
+            Err(_) => false,
+        }
+    }
+
+    fn words(&self, session: &str) -> Vec<&str> {
+        let recent = self.home.recent.iter().filter(|it| it.session == session);
+        let moments = recent.flat_map(|it| &it.moments);
+        moments.map(|moment| moment.text.as_str()).collect()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_brings_the_words_at_once_and_then_what_is_new() {
+    let bed = Bed::new().await;
+    let mut screen = Screen::open(&bed, None).await;
+    // Nothing is read for a screen that has nothing in view.
+    assert!(!screen.next().await);
+
+    let start = Instant::now();
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert!(start.elapsed() < PACE);
+    assert_eq!(screen.words("a"), ["One"]);
+
+    let before = screen.home.recent[0].seq;
+    bed.asks(TALK, "Two");
+    assert!(screen.next().await);
+    assert!(start.elapsed() <= PACE * 2);
+    assert_eq!(screen.words("a"), ["One", "Two"]);
+    assert!(screen.home.recent[0].seq > before);
+    assert!(!screen.next().await);
+
+    bed.look(None, &[]);
+    bed.asks(TALK, "Three");
+    assert!(!screen.next().await);
+    bed.look(None, &["a", "unknown"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", "Two", "Three"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_is_read_at_most_twice_a_second() {
+    let bed = Bed::new().await;
+    let mut screen = Screen::open(&bed, None).await;
+    let writes = async {
+        for n in 1..=50 {
+            // The person scrolls meanwhile, so another session comes and goes.
+            bed.look(None, &["a", "b"][..1 + n % 2]);
+            bed.asks(TALK, &n.to_string());
+            tokio::time::sleep(PACE / 5).await;
+        }
+    };
+    let reads = async {
+        let mut last = None;
+        while screen.words("a").last() != Some(&"50") {
+            assert!(screen.next().await);
+            let now = Instant::now();
+            assert!(last.replace(now).is_none_or(|last| now - last >= PACE));
+        }
+    };
+    tokio::join!(writes, reads);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_moves_goes_on_with_its_new_record() {
+    let bed = Bed::new().await;
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    // Its old words stay until the new record has some.
+    bed.put(task("a"));
+    assert!(!screen.next().await);
+    bed.put(talks("a", "codex", OTHER));
+    assert!(!screen.next().await);
+    assert_eq!(screen.words("a"), ["One"]);
+    bed.asks_codex(OTHER, "Two");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["Two"]);
+    bed.asks_codex(OTHER, "Three");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["Two", "Three"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_closes_keeps_its_words_while_it_is_in_view() {
+    let bed = Bed::new().await;
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    let mut closed = talks("a", "claude", TALK);
+    closed.state = TaskState::Exited;
+    bed.put(closed);
+    touch(&bed.state);
+    // It leaves the list with everything that the screen has of it.
+    assert!(screen.next().await);
+    assert!(screen.home.sessions.is_empty() && screen.words("a").is_empty());
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_screen_gets_what_it_looks_at() {
+    let bed = Bed::new().await;
+    let screen = |id| Some(Peer::Process(id));
+    let mut one = Screen::open(&bed, screen(1)).await;
+    let mut two = Screen::open(&bed, screen(2)).await;
+    bed.look(screen(1), &["a"]);
+    bed.look(screen(3), &["a"]);
+    assert!(one.next().await);
+    assert_eq!(one.words("a"), ["One"]);
+    assert!(!two.next().await);
+    // After another connection, a screen says again what it has in view.
+    let mut again = Screen::open(&bed, screen(1)).await;
+    bed.asks(TALK, "Two");
+    assert!(!one.next().await && !again.next().await);
+    // A closed screen leaves nothing behind.
+    drop((one, two));
+    Screen::open(&bed, screen(4)).await;
+    assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_leave_the_memory_with_the_tile() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", TALK));
+    let mut eyes = Eyes::new(&bed.state, None);
+    bed.look(None, &["a", "b"]);
+    eyes.due().await;
+    let mut news = eyes.news().await;
+    while news.len() < 2 {
+        eyes.due().await;
+        news.extend(eyes.news().await);
+    }
+    assert_eq!(eyes.all().len(), 2);
+    bed.look(None, &["b"]);
+    eyes.due().await;
+    assert_eq!(eyes.all().len(), 1);
+}
+
+#[tokio::test]
+async fn words_are_in_no_file_but_the_clients_own() {
+    let bed = Bed::new().await;
+    bed.asks(TALK, "xylophone");
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", "xylophone"]);
+    bed.state.persist_tasks().await.unwrap();
+    let has = |path: &PathBuf| {
+        let bytes = std::fs::read(path).unwrap();
+        bytes.windows(9).any(|part| part == b"xylophone")
+    };
+    let files = bed.files();
+    assert!(
+        files.len() > 2,
+        "the daemon has files of its own: {files:?}"
+    );
+    let found: Vec<_> = files.iter().filter(|path| has(path)).collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[tokio::test]
+async fn only_the_person_can_look() {
+    let bed = Bed::new().await;
+    let app = crate::http::router_with_auth(bed.state.clone(), Some("fixture".into()));
+    let ask = |request: axum::http::request::Builder, token: &str, body: Body| {
+        let request = request
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        app.clone().oneshot(request.body(body).unwrap())
+    };
+    let look = |token| {
+        let sessions = vec!["a".to_owned()];
+        let look = serde_json::to_vec(&HomeRequest::Look { sessions }).unwrap();
+        ask(Request::post(ACT), token, Body::from(look))
+    };
+    let feed = Request::get(format!("{FEED}?format={FORMAT}"));
+    let feed = ask(feed, "fixture", Body::empty()).await.unwrap();
+    let mut lines = feed.into_body().into_data_stream();
+    lines.next().await.unwrap().unwrap();
+
+    let stranger = look("wrong").await.unwrap();
+    assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
+    let looks = || {
+        let looks = bed.state.home_signal().looks.0.lock().unwrap();
+        looks[0].1.borrow().len()
+    };
+    assert_eq!(looks(), 0);
+    assert_eq!(look("fixture").await.unwrap().status(), StatusCode::OK);
+    let line = lines.next().await.unwrap().unwrap();
+    let Ok(HomeEvent::Change(change)) = serde_json::from_slice(&line) else {
+        panic!("expected a change");
+    };
+    assert_eq!(change.recent[0].moments[0].text, "One");
+}

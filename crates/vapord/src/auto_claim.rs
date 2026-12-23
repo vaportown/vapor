@@ -362,6 +362,20 @@ done
         assert_eq!(fixture.consumed(), 1);
     }
 
+    #[tokio::test]
+    async fn a_banked_reset_is_listed_until_a_claim_spends_it() {
+        let fixture = Fixture::new();
+        fixture.set("used", "99");
+        let state = fixture.state().await;
+        let listed = || crate::home::usage::read(&state).logins[0].to_claim;
+        assert_eq!(listed(), 0);
+        fixture.probe(&state).await;
+        assert_eq!((fixture.consumed(), listed()), (0, 1));
+        fixture.set("used", "100");
+        fixture.probe(&state).await;
+        assert_eq!((fixture.consumed(), listed()), (1, 0));
+    }
+
     // Each case has its own home, mock, and daemon state, so the cases run at once.
     #[tokio::test]
     #[ignore = "after the timed run: starts the mock app-server script for each probe (scripts/long-tests.sh)"]

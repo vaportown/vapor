@@ -173,10 +173,15 @@ pub(crate) async fn ready(state: &DaemonState) -> Result<(), No> {
 
 /// Brings a session's pane forward. `from` is the block that shows Vapor's screen.
 pub(crate) async fn focus(state: &DaemonState, block: &str, from: Option<&str>) -> Result<(), No> {
-    match bring(state, block, from, true, "The session").await? {
-        None => Ok(()),
-        Some(no) => Err(no),
-    }
+    let elsewhere = bring(state, block, from, true, "The session").await?;
+    elsewhere.map_or(Ok(()), Err)
+}
+
+/// Brings the pane of a sign-in forward, in the app that shows Vapor's screen.
+pub(crate) async fn focus_sign_in(state: &DaemonState, block: &str) -> Result<(), No> {
+    let from = state.rex_link().now().screen.clone();
+    let elsewhere = bring(state, block, from.as_deref(), true, "The sign-in").await?;
+    elsewhere.map_or(Ok(()), Err)
 }
 
 /// Makes a pane the active one of its group. With `follow`, the app that shows the block `from`
@@ -190,7 +195,7 @@ async fn bring(
 ) -> Result<Option<No>, No> {
     ready(state).await?;
     let link = state.rex_link();
-    let gone = || No::new(Refusal::Gone, "That session's pane is closed.");
+    let gone = || No::new(Refusal::Gone, format!("{who}'s pane is closed."));
     let layout = layout(state).unwrap_or_default();
     let pane = layout.pane(block).ok_or_else(gone)?;
     // Within a group, Rex's app follows by itself.

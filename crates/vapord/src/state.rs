@@ -564,12 +564,7 @@ impl DaemonState {
                     local_leases.restore(&snapshot, &host_id);
                     usage_payers.restore(&snapshot);
                     if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
-                        let watermark = raw.parse::<u64>().map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid lease token watermark",
-                            )
-                        })?;
+                        let watermark = raw.parse::<u64>().map_err(|_| invalid_pool(path))?;
                         ledger.restore_token_watermark(watermark);
                     }
                     let now = Self::now_secs();
@@ -846,6 +841,10 @@ impl DaemonState {
 
     pub(crate) fn usage_notes(&self) -> &crate::home::usage::Notes {
         &self.inner.runtime.usage
+    }
+
+    pub(crate) fn usage_trouble(&self) -> &crate::probe::Trouble {
+        &self.inner.runtime.trouble
     }
 
     /// Broadcasts `event` on the live event channel, updates any linked task record,
@@ -2011,14 +2010,9 @@ impl DaemonState {
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
-        let (mut stored, revision, promoted) = {
-            let mut ledger = self.inner.ledger.write().await;
+        let edit = |ledger: &mut PoolLedger| {
             let promoted = if allocate {
-                vapor_providers::onboarding::prepare_add(
-                    &mut ledger,
-                    &mut account,
-                    Some(self.host_id()),
-                )
+                vapor_providers::onboarding::prepare_add(ledger, &mut account, Some(self.host_id()))
             } else {
                 None
             };
@@ -2046,7 +2040,27 @@ impl DaemonState {
             (stored, revision, promoted)
         };
 
-        self.persist().await?;
+        let (mut stored, revision, promoted) = if let Some(path) = self.inner.state_path.clone() {
+            // A snapshot after a lost reply must only confirm a saved login. Stage the
+            // whole edit because adding a login can also change the previous slot owner.
+            let writer = self.inner.persist_lock.clone().lock_owned().await;
+            let mut live = self.inner.ledger.clone().write_owned().await;
+            let mut next = live.clone();
+            let result = edit(&mut next);
+            let file = self.pool_file(&next)?;
+            // The write and the swap finish together even if the caller disconnects.
+            crate::blocking::run(move || {
+                let _writer = writer;
+                save_snapshot_atomic(&path, &file)?;
+                *live = next;
+                Ok::<_, io::Error>(result)
+            })
+            .await
+            .map_err(io::Error::other)??
+        } else {
+            let mut ledger = self.inner.ledger.write().await;
+            edit(&mut ledger)
+        };
         if let Some(mut owner) = promoted {
             only_slot(&mut owner);
             self.emit_event(PoolEvent::AccountUpdated(owner));
@@ -2600,6 +2614,10 @@ impl DaemonState {
                 provider: stored.provider,
                 usage: usage.clone(),
             });
+            if source == MeterUpdate::Reset {
+                self.usage_notes().spend(&stored.id);
+            }
+            crate::home::usage::keep_reading(self, &stored.id, &usage).await;
         }
         if matches!(source, MeterUpdate::Probe | MeterUpdate::Enrollment)
             && usage.earned_reset_available
@@ -2704,7 +2722,8 @@ impl DaemonState {
             )
             .0
         };
-        self.inner.runtime.trouble.note(pass.trouble, rotation);
+        self.usage_trouble().note(pass.trouble, rotation);
+        crate::home::touch(self);
         let (updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
@@ -2723,6 +2742,7 @@ impl DaemonState {
                     login,
                     summary_windows,
                     payer,
+                    banked,
                 } in updated
                 {
                     // Only a reading from the provider's own client is fresh at `now`.
@@ -2816,6 +2836,9 @@ impl DaemonState {
                         {
                             needs_seat_comparison = true;
                         }
+                    }
+                    if let Some(banked) = banked {
+                        self.usage_notes().bank(&account.id, banked);
                     }
                     let fresh = account.usage.is_some();
                     if let Some(usage) = account.usage {
@@ -4162,23 +4185,27 @@ impl DaemonState {
         let Some(path) = self.inner.state_path.clone() else {
             return Ok(());
         };
-        let _guard = self.inner.persist_lock.lock().await;
-        // The ledger carries readiness saved under timed restrictions. Plugin facets
-        // are saved by their own store and only applied to presentation snapshots.
-        let snapshot = {
+        let writer = self.inner.persist_lock.clone().lock_owned().await;
+        let file = {
             let ledger = self.inner.ledger.read().await;
-            let mut snapshot = ledger.snapshot(Self::now_secs());
-            self.local_leases().save(&mut snapshot, self.host_id())?;
-            self.inner.runtime.usage_payers.save(&mut snapshot);
-            self.as_saved(&mut snapshot.accounts);
-            snapshot
+            self.pool_file(&ledger)?
         };
+        crate::blocking::run(move || {
+            let _writer = writer;
+            save_snapshot_atomic(&path, &file)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    fn pool_file(&self, ledger: &PoolLedger) -> io::Result<PoolFile> {
+        let mut snapshot = ledger.snapshot(Self::now_secs());
+        self.local_leases().save(&mut snapshot, self.host_id())?;
+        self.inner.runtime.usage_payers.save(&mut snapshot);
+        self.as_saved(&mut snapshot.accounts);
         let mut policy = self.inner.policy.clone();
         policy.allow_cross_provider &= !self.usage_notes().same_client();
-        let file = PoolFile { snapshot, policy };
-        crate::blocking::run(move || save_snapshot_atomic(&path, &file))
-            .await
-            .map_err(io::Error::other)?
+        Ok(PoolFile { snapshot, policy })
     }
 }
 
@@ -4198,10 +4225,35 @@ fn saved_same_client(path: &Path) -> bool {
     file.is_some_and(|file| file["policy"]["allow_cross_provider"] == false)
 }
 
-/// Loads a `PoolSnapshot` from a JSON file on disk.
+fn invalid_pool(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "Vapor can't read the login data in `{}`. Restore the file from a backup or move it aside and add your logins again.",
+            path.display()
+        ),
+    )
+}
+
+/// Older offline clients saved accounts, policy, and handoffs without the daemon's fields.
 pub fn load_snapshot(path: &Path) -> io::Result<PoolSnapshot> {
-    let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    let bytes = std::fs::read(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Can't read `{}` ({err}). Check the file permissions.",
+                path.display()
+            ),
+        )
+    })?;
+    let mut file: serde_json::Map<_, _> =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_pool(path))?;
+    file.entry("generated_at_secs").or_insert(0.into());
+    file.entry("leases")
+        .or_insert_with(|| serde_json::json!([]));
+    file.entry("metadata")
+        .or_insert_with(|| serde_json::json!({}));
+    serde_json::from_value(file.into()).map_err(|_| invalid_pool(path))
 }
 
 /// Writes `snapshot` as pretty JSON to a temporary file in the same directory and atomically renames it.
@@ -4918,6 +4970,129 @@ mod tests {
             ledger.snapshot(until).accounts[0].readiness,
             AccountReadiness::SignedOut
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_login_save_keeps_the_previous_pool_and_reuses_the_id() {
+        use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let open = || {
+            DaemonState::load_for_host(
+                RoutingPolicy::default(),
+                Some(path.clone()),
+                None,
+                HostId("local".into()),
+            )
+            .unwrap()
+        };
+        let state = open();
+        let owner: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"agy:local", "provider":"antigravity", "label":"Original", "readiness":"ready",
+            "active_sessions":0, "active_frontier_sessions":0, "supports_images":false
+        }))
+        .unwrap();
+        state.upsert_account(owner.clone()).await.unwrap();
+        let mut next = owner.clone();
+        next.id = AccountId("agy:next".into());
+        next.label = "Next".into();
+        ExclusiveSlotMeta {
+            state: ExclusiveSlotState::Active,
+            email: None,
+            browser_profile: None,
+            last_active_at_secs: None,
+            last_switch_error: None,
+        }
+        .apply_to_record(&mut next);
+
+        let before = state.ledger().read().await.account_revisions();
+        {
+            // The caller goes away while another write is ahead of it.
+            let _writer = state.inner.persist_lock.lock().await;
+            let interrupted = state.save_account(next.clone(), true);
+            tokio::pin!(interrupted);
+            assert!(futures_util::poll!(&mut interrupted).is_pending());
+        }
+        assert_eq!(state.ledger().read().await.account_revisions(), before);
+
+        // Fail the rename after writing the temporary file, even as root.
+        let backup = dir.path().join("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut events = state.subscribe();
+        assert!(state.save_account(next.clone(), true).await.is_err());
+        assert_eq!(state.snapshot().await.accounts, [owner]);
+        assert_eq!(state.ledger().read().await.account_revisions(), before);
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        let saved = state.save_account(next.clone(), true).await.unwrap();
+        assert_eq!(saved.id, next.id);
+        assert_eq!(
+            ExclusiveSlotMeta::from_record(&saved).unwrap().state,
+            ExclusiveSlotState::Parked
+        );
+        let accounts = state.snapshot().await.accounts;
+        assert_eq!(accounts.len(), 2);
+        drop(state);
+        assert_eq!(open().snapshot().await.accounts, accounts);
+    }
+
+    #[tokio::test]
+    async fn daemon_reopens_an_older_offline_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let legacy = serde_json::json!({
+            "accounts":[{
+                "id":"claude:test", "provider":"claude", "label":"Test", "readiness":"ready",
+                "active_sessions":0, "active_frontier_sessions":0, "supports_images":true
+            }],
+            "policy": RoutingPolicy::default(), "handoffs":[]
+        });
+        save_snapshot_atomic(&path, &legacy).unwrap();
+        let state = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(path.clone()),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap();
+        assert_eq!(state.snapshot().await.accounts[0].id.0, "claude:test");
+        state.persist().await.unwrap();
+        let saved: PoolSnapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.accounts[0].id.0, "claude:test");
+        assert!(saved.leases.is_empty());
+    }
+
+    #[test]
+    fn broken_pool_names_the_file_and_how_to_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        for broken in [
+            "",
+            "{",
+            "{}",
+            r#"{"accounts":[],"leases":null}"#,
+            r#"{"accounts":[],"metadata":{"lease_token_watermark":"bad"}}"#,
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            let error = DaemonState::load_for_host(
+                RoutingPolicy::default(),
+                Some(path.clone()),
+                None,
+                HostId("local".into()),
+            )
+            .err()
+            .expect("must not discard the broken pool");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert!(error.to_string().contains("backup"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
     }
 
     #[cfg(unix)]
