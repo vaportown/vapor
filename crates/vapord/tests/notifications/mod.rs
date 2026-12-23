@@ -363,6 +363,28 @@ async fn a_followup_is_listed_and_never_counted() {
     assert_eq!(answered["notification"]["resolution"]["text"], "main");
 }
 
+// 0.7.85 waits by id without comparing the version of the question.
+#[tokio::test]
+async fn waiting_by_id_returns_replaced_even_after_the_new_answer() {
+    let state = crate::refusing_state();
+    let addr = serve(state.clone()).await;
+    let agent = Agent::start(&state, "s1").await;
+    let mut paths = Vec::new();
+    for (id, title) in [("a", "Deploy staging?"), ("b", "Deploy production?")] {
+        let ask = json!({"request_id":id, "key":"deploy", "title":title});
+        let (status, opened) = agent.post("/v2/notifications", ask).await;
+        assert_eq!(status, 200, "{opened}");
+        let id = opened["notification"]["id"].as_str().unwrap();
+        paths.push(format!("/v2/notifications/{id}/answer"));
+    }
+    let reply = json!({"request_id":"answer", "action":"reply", "text":"Yes"});
+    assert_eq!(post_as(addr, TOKEN, &paths[1], reply).await.0, 200);
+    let old = get(addr, &format!("{}?wait=0", paths[0])).await;
+    assert_eq!(old["state"], "resolved");
+    assert_eq!(old["resolution"]["reason"], "superseded");
+    assert!(old["resolution"]["text"].is_null());
+}
+
 // A request id belongs to its writer, and the key alone decides which question is
 // still open: two sessions asking with the same key each get their own record and
 // their own answer; another session's repeat of a request id opens and learns

@@ -446,6 +446,73 @@ async fn the_persons_token_is_the_persons_only_outside_every_session() {
 
 // [queue.changed]
 #[tokio::test]
+async fn later_and_an_answer_for_a_replaced_question_leave_its_successor_alone() {
+    let state = state();
+    let first = ask(&state, "Deploy?", None, 1, TEXT);
+    let mut next = content("Deploy?", None, TEXT);
+    next.body = Some("Production".into());
+    let second = open(&state, next, 2);
+    assert!(later(&state, first.clone()).await.is_err());
+    assert!(
+        answer(&state, first, "1".into(), Given::Text("Yes".into()))
+            .await
+            .is_err()
+    );
+    let row = state
+        .vapor_store()
+        .unwrap()
+        .notification(&second)
+        .unwrap()
+        .unwrap();
+    assert!(row.life.snoozed_until.is_none() && row.life.resolution.is_none());
+    assert_eq!(read(&state)[0].id, second);
+}
+
+#[tokio::test]
+async fn a_question_with_a_deadline_stays_answerable_after_its_session_ends() {
+    let state = state();
+    let record = session(&state, "s1").await;
+    let expires = Timestamp::from_secs(4_102_444_800);
+    let mut timed = content("Deploy?", Some(&record), TEXT);
+    timed.request.as_mut().unwrap().expires = Some(expires);
+    let first = open(&state, timed.clone(), 1);
+    timed.title = "Publish?".into();
+    let second = open(&state, timed, 2);
+    ask(&state, "Untimed?", Some(&record), 3, TEXT);
+    state.emit_event(PoolEvent::SessionEnded {
+        session_id: SessionId("s1".into()),
+        account_id: AccountId("codex:work".into()),
+        provider: ProviderKind::Codex,
+        cwd: "/w".into(),
+        exit_code: 0,
+        transcript_path: None,
+        duration_secs: 1,
+    });
+    records::reconcile_at_start(&state).unwrap();
+    let items = read(&state);
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item.text.contains("session ended")));
+    assert_eq!(
+        answer(&state, first, "1".into(), Given::Text("Yes".into())).await,
+        Ok(HomeReply::Done)
+    );
+    let db = state.vapor_store().unwrap();
+    records::tick(&state, expires).unwrap();
+    assert_eq!(
+        db.notification(&second)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .unwrap()
+            .reason,
+        Reason::Expired
+    );
+    assert!(read(&state).is_empty());
+}
+
+// [queue.changed]
+#[tokio::test]
 async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
     let state = state();
     let one = session(&state, "s1").await;

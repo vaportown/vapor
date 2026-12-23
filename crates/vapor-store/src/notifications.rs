@@ -70,6 +70,14 @@ pub struct RecordView<'a> {
 }
 
 impl NotificationRow {
+    /// An explicit deadline keeps a mailbox question independent of the
+    /// asking process. The notification clock still enforces the deadline.
+    pub fn has_question_deadline(&self) -> bool {
+        self.content.request.as_ref().is_some_and(|request| {
+            request.answer_path == vapor_notify::AnswerPath::Mailbox && request.expires.is_some()
+        })
+    }
+
     /// The record as the routes show it.
     pub fn view(&self) -> RecordView<'_> {
         let c = &self.content;
@@ -486,18 +494,31 @@ pub(crate) fn open_in(
     }
     if let Some(old) = unresolved(conn, key)? {
         let (merged, changed) = machine::merge(&old.content, content);
-        let command = Command::Report { changed };
-        let (life, effect) = machine::step(&old.life, &merged, &command, w.now)
-            .map_err(|_| "an unresolved record refused a report".to_owned())?;
-        let row = NotificationRow {
-            id: old.id,
-            key: old.key,
-            content: merged,
-            life,
+        // An old waiter and the Later action know only the id. Close the
+        // old question before inserting its replacement in this transaction.
+        let mailbox = |c: &Content| {
+            c.request
+                .as_ref()
+                .is_some_and(|request| request.answer_path == vapor_notify::AnswerPath::Mailbox)
         };
-        write(conn, &row, false, w.now)?;
-        record(conn, &row, effect.events(), w)?;
-        return Ok((row, false));
+        if changed && (mailbox(&old.content) || mailbox(&merged)) {
+            step_in(conn, w, old, &Step::Resolve(Reason::Superseded))?
+                .map_err(|_| "an open question refused replacement".to_owned())?;
+            content = merged;
+        } else {
+            let command = Command::Report { changed };
+            let (life, effect) = machine::step(&old.life, &merged, &command, w.now)
+                .map_err(|_| "an unresolved record refused a report".to_owned())?;
+            let row = NotificationRow {
+                id: old.id,
+                key: old.key,
+                content: merged,
+                life,
+            };
+            write(conn, &row, false, w.now)?;
+            record(conn, &row, effect.events(), w)?;
+            return Ok((row, false));
+        }
     }
     let life = machine::open(w.now);
     let row = NotificationRow {
@@ -553,9 +574,9 @@ fn step_in(
 }
 
 impl VaporStore {
-    /// Opens a record with `key`, or, while one is unresolved, updates it and raises
-    /// its count. `new_id` names a record this call opens. A repeat of `request_id`
-    /// answers as the first did. The answer is `{"notification": .., "opened": ..}`.
+    /// Repeated reports update the open record and raise its count.
+    /// Changing a mailbox question replaces it with a new record named by
+    /// `new_id`. A repeat of `request_id` returns the original response.
     pub fn open_notification(
         &self,
         w: Write<'_>,
@@ -714,7 +735,11 @@ impl VaporStore {
     /// The newest record with `key`, resolved or not.
     pub fn newest_notification(&self, key: &str) -> Result<Option<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        by(&guard.conn, "key = ?1 ORDER BY opened DESC LIMIT 1", key)
+        by(
+            &guard.conn,
+            "key = ?1 ORDER BY opened DESC, rowid DESC LIMIT 1",
+            key,
+        )
     }
 
     /// One record.
@@ -833,7 +858,7 @@ impl VaporStore {
     /// transaction: the record for `current`, the need it reports now, opens or
     /// updates, and every other record Vapor opened from its reports resolves, as
     /// `cleared` while the session runs and `withdrawn` once it ended. Records an
-    /// agent declared are left alone while the session runs and withdrawn when it ends.
+    /// agent declared can outlive the session if they have a deadline or belong to a mission.
     /// Returns how many records it opened or resolved.
     pub fn sync_session_needs(
         &self,
@@ -860,6 +885,9 @@ impl VaporStore {
             for row in open {
                 let from_reports = row.key.starts_with(&prefix);
                 let keep = current.as_ref().is_some_and(|(key, _)| *key == row.key);
+                if ended && row.has_question_deadline() {
+                    continue;
+                }
                 // A mission's question outlives the session that asked it, until the mission
                 // is archived.
                 if ended
@@ -1021,10 +1049,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(repeat, first);
-        let mut changed = asked("s1");
-        changed.title = "Which database, again?".into();
         let second = db
-            .open_notification(w(t(2), Some("r2")), "ntf_2", "k/1", changed)
+            .open_notification(w(t(2), Some("r2")), "ntf_2", "k/1", asked("s1"))
             .unwrap()
             .unwrap();
         assert_eq!(second["opened"], false);
@@ -1057,6 +1083,69 @@ mod tests {
         .unwrap();
         row.id = "ntf_4".into();
         assert!(write(&guard.conn, &row, true, t(5)).is_err());
+    }
+
+    // [queue.answer-once] The 0.7.85 caller knows only the ID.
+    #[test]
+    fn an_old_waiter_sees_replacement_even_after_the_new_question_is_answered() {
+        let db = store();
+        db.open_notification(w(t(1), None), "ntf_a", "ask/key", asked("s1"))
+            .unwrap()
+            .unwrap();
+        let mut changed = asked("s1");
+        changed.body = Some("Production or local".into());
+        // A failed insert must roll back the resolution too.
+        assert!(
+            db.open_notification(w(t(1), None), "ntf_a", "ask/key", changed.clone())
+                .is_err()
+        );
+        assert!(
+            db.notification("ntf_a")
+                .unwrap()
+                .unwrap()
+                .life
+                .resolution
+                .is_none()
+        );
+        let next = db
+            .open_notification(w(t(1), None), "ntf_b", "ask/key", changed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next["notification"]["id"], "ntf_b");
+        assert_eq!(
+            db.newest_notification("ask/key").unwrap().unwrap().id,
+            "ntf_b"
+        );
+        assert_eq!(next["opened"], true);
+        assert!(matches!(
+            db.notification_step(w(t(2), None), "ntf_a", &reply("local"))
+                .unwrap(),
+            Err(Refusal::Resolved(_))
+        ));
+        db.notification_step(w(t(3), None), "ntf_b", &reply("local"))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let old = db
+            .notification("ntf_a")
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .unwrap();
+        assert_eq!(old.reason, Reason::Superseded);
+        assert!(old.text.is_none() && old.value.is_none());
+        assert_eq!(
+            db.notification("ntf_b")
+                .unwrap()
+                .unwrap()
+                .life
+                .resolution
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("local")
+        );
     }
 
     #[test]
@@ -1221,11 +1310,11 @@ mod tests {
             .unwrap();
         let mut edited = asked("s1");
         edited.request.as_mut().unwrap().answer_path = AnswerPath::Client;
-        db.open_notification(w(t(11), None), "ntf_unused", "k/1", edited)
+        db.open_notification(w(t(11), None), "ntf_2", "k/1", edited)
             .unwrap()
             .unwrap();
         assert!(matches!(
-            db.notification_step(w(t(12), Some("a")), "ntf_1", &reply("staging"))
+            db.notification_step(w(t(12), Some("a")), "ntf_2", &reply("staging"))
                 .unwrap(),
             Err(Refusal::Invalid(_))
         ));
