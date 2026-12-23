@@ -201,10 +201,12 @@ pub(super) fn wait_for_replacement_admission(
         let question = vapor_vt::read_resume_question(&rep.screen);
         let quiet = now.duration_since(rep.last_output);
         if let Some(key) = resumes.observe(now, question.as_ref(), quiet, false, &rep.modes) {
-            if !matches!(rep.send_keys_if(key, || true), Ok(true)) {
-                resumes.key_withheld();
-            } else if key == b"\r" {
-                rep.pressed_enter();
+            let mut unread = false;
+            match rep.send_keys_or_defer(key, || true, || unread = true) {
+                Ok(true) if key == b"\r" => rep.pressed_enter(),
+                Ok(true) => {}
+                _ if unread => resumes.key_deferred_for_output(),
+                _ => resumes.key_withheld(),
             }
         }
         if question.is_some() && resumes.answering(now) {

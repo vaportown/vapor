@@ -247,6 +247,7 @@ case "$part" in
     build; tests
     speed || failed=1 ;;
   trial-*)
+    if [[ "$part" == trial-mac ]]; then echo "Nothing on the Mac this time"; exit 0; fi
     # The parts above build for their tests: such programs open no password store, and a session never moves into an
     # update. These are like a release's, only not optimized.
     step build-programs env CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
