@@ -3,7 +3,7 @@
 
 //! What the program does outside the store. Tests have hands of their own.
 
-use crate::home::actions::{self, Ended, NewSession, Settled, ended};
+use crate::home::actions::{self, NewSession, Settled};
 use crate::home::usage::{ManagerRoom, manager_limit, manager_room};
 use crate::home::{No, missions, models};
 use crate::rex_link::{self, NewPane, Opened};
@@ -185,10 +185,8 @@ impl Hands for Real {
 
     fn left(&self, session: &str) -> Option<String> {
         let task = self.0.get_task(session)?;
-        let lost = ended(&task) == Some(Ended::Lost);
-        let pane = task.rex_block.filter(|_| lost)?;
-        let shown = rex_link::layout(&self.0)?.pane(&pane).is_some();
-        shown.then_some(pane)
+        let layout = rex_link::layout(&self.0)?;
+        Some(layout.pane(actions::lost_pane(&task)?)?.block.clone())
     }
 
     fn clear(&self, session: &str) {

@@ -5,7 +5,7 @@
 //! daemon's records, and the programs that the clients are, are real. The clock moves by hand.
 
 use super::*;
-use crate::home::actions::Ended;
+use crate::home::actions::lost_pane;
 use crate::missions::bench::task;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -238,7 +238,7 @@ impl Hands for Stand {
 
     fn left(&self, session: &str) -> Option<String> {
         let task = self.state.get_task(session)?;
-        (ended(&task) == Some(Ended::Lost)).then(|| format!("the pane of {session}"))
+        lost_pane(&task).map(str::to_owned)
     }
 
     fn clear(&self, session: &str) {
@@ -540,10 +540,12 @@ impl Bed {
         std::fs::write(at, rows.map(|row| format!("{row}\n")).collect::<String>()).unwrap();
     }
 
-    /// Rex goes away with a session. After that it shows a shell in the session's pane.
+    /// Rex goes away with a session that ran. After that it shows a shell in the session's pane.
     fn lose(&self, session: &str) {
         self.stand.world().running.remove(session);
         self.stand.change(session, |task| {
+            task.session_id = Some(SessionId(session.into()));
+            task.rex_block = Some(format!("the pane of {session}"));
             task.state = TaskState::Failed;
             task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
         });

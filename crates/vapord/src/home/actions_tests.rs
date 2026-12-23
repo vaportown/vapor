@@ -529,6 +529,19 @@ async fn a_session_that_rex_brought_back_in_a_shell_closes_before_its_shell() {
 }
 
 #[tokio::test]
+async fn the_pane_of_a_client_that_never_started_isnt_lost() {
+    let mut task = working(&DaemonState::new(Default::default(), None, None));
+    assert_eq!(lost_pane(&task), None, "it works");
+    task.state = TaskState::Failed;
+    assert_eq!(lost_pane(&task), None, "it crashed");
+    // A failed resume keeps this mark too.
+    task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+    assert_eq!(lost_pane(&task), Some("b-2"));
+    task.session_id = None;
+    assert_eq!(lost_pane(&task), None);
+}
+
+#[tokio::test]
 async fn clearing_closes_the_pane_of_a_session_that_ended_by_itself() {
     let shell = |text: &str| json!({"shell": u32::MAX, "folder": "/", "text": text, "ready": true});
     let unused = &["look", "look", "leave", "look", "close"][..];
