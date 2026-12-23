@@ -830,7 +830,7 @@ exec perl -e '
         assert_eq!(status.code(), Some(3), "{}", shown());
         assert_eq!(input_flags(), original);
         // Bracketed paste was the client's; the new copy turned it off on exit.
-        assert!(shown().contains("\x1b[?2004l"), "{:?}", shown());
+        wait_for("\x1b[?2004l", 0);
         // The new copy printed nothing of its own startup.
         assert_eq!(
             shown().matches("\nvapor: ").count() + usize::from(shown().starts_with("vapor: ")),
@@ -6874,6 +6874,61 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert_eq!(outcome.active_account_id.0, "claude:b");
     }
 
+    /// A prompt on the command line keeps Vapor from naming the conversation, and `/clear`
+    /// starts another one. The client writes down which one it has open.
+    fn real_pty_a_session_follows_the_conversation_that_claude_names() {
+        let dir = unique_temp_dir("claude-names");
+        let cwd = dir.to_string_lossy().into_owned();
+        let login = make_claude_account("claude:a", "A", &dir.join("a"));
+        fs::create_dir_all(dir.join("a/sessions")).unwrap();
+        let ids = ["1", "2"].map(|n| format!("0f8e6c1a-aaaa-4bbb-8ccc-00000000000{n}"));
+        let opens = ids.each_ref().map(|id| {
+            format!(
+                "printf '{{\"pid\":%s,\"cwd\":\"{cwd}\",\"sessionId\":\"{id}\",\"status\":\"idle\"}}' $$ \
+                 > \"$CLAUDE_CONFIG_DIR/sessions/$$.json\"\ncat '{}'\nIFS= read -r line\n",
+                frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+            )
+        });
+        let client = dir.join("client.sh");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\ncase \" $* \" in *--session-id*) exit 6;; esac\nstty -echo\n\
+                 {}[ \"$line\" = /clear ] || exit 4\n{}[ \"$line\" = bye ] || exit 5\n",
+                opens[0], opens[1]
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.extra_args = vec!["Fix the pricing table on phones".into()];
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let (tx, typed) = mpsc::channel();
+        let (tell, told) = mpsc::channel::<Option<String>>();
+        // The person goes on when the session has said which conversation it is in.
+        let person = std::thread::spawn(move || {
+            ["/clear\r", "bye\r"].map(|line| {
+                let id = told.iter().flatten().next().expect("no conversation");
+                tx.send(line.as_bytes().to_vec()).unwrap();
+                id
+            })
+        });
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, native| {
+                let _ = tell.send(native.map(str::to_owned));
+            })
+            .run_with_writer(screen.clone(), Some(typed))
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
+        assert_eq!(person.join().unwrap(), ids);
+    }
+
     // [limit.wait]
     /// With every harness at its limit, the session answers Claude's menu with its choice
     /// to wait here (never the paid one), waits, and walks the pool again when a limit it
@@ -7172,6 +7227,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 fs::write(start, b"go\n").unwrap();
             }
             wait("ENTER_PROMPT");
+            if dismiss {
+                // Until the session has read the editor, Escape and the next key are one Alt key.
+                wait("\x1b]7501;state=idle");
+            }
             tx.send(format!("{request}\r").into_bytes()).unwrap();
             if approve {
                 wait("what to do differently (esc)");
@@ -10014,6 +10073,7 @@ perl -0777 -e '
         real_pty_claude_menu_allows_a_fresh_submission_after_dismissal,
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
         real_pty_a_digit_that_answers_claude_does_not_hold_the_session_at_a_limit,
+        real_pty_a_session_follows_the_conversation_that_claude_names,
         real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
         real_pty_a_missing_folder_keeps_the_original_client_in_charge,
