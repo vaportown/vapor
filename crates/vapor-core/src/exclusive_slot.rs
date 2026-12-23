@@ -35,7 +35,7 @@ pub enum SlotSwitchPlan {
         email: Option<String>,
         browser_profile: String,
     },
-    /// No alternate parked harness has headroom right now; wait for the earliest reset.
+    /// Wait for room or for the person to lift a hold.
     WaitForReset { earliest_reset_secs: Option<u64> },
 }
 
@@ -104,6 +104,13 @@ pub fn plan_slot_switch(
 
     let active = active_slot_account(&local, provider, host_id);
     if let Some(current) = active
+        && slot_on_hold(current, now_secs)
+    {
+        return SlotSwitchPlan::WaitForReset {
+            earliest_reset_secs: crate::ranking::lifts_at(&current.readiness),
+        };
+    }
+    if let Some(current) = active
         && can_keep_active(current, now_secs)
         && !excluded.contains(&current.id)
     {
@@ -153,6 +160,14 @@ pub fn plan_slot_switch(
         email: ExclusiveSlotMeta::email_for(target),
         browser_profile: ExclusiveSlotMeta::browser_profile_for(target),
     }
+}
+
+/// A person can sign in to a held login outside Vapor. Leave it signed
+/// in without making it available for new sessions.
+#[must_use]
+pub fn slot_on_hold(account: &AccountRecord, now_secs: u64) -> bool {
+    crate::ranking::operator_hold(&account.readiness)
+        && crate::ranking::lifts_at(&account.readiness).is_none_or(|at| at > now_secs)
 }
 
 fn is_local_slot_member(acc: &AccountRecord, provider: ProviderKind, host_id: &HostId) -> bool {
@@ -351,8 +366,11 @@ mod tests {
         // An earned reset can clear a quota limit, never an operator's hold.
         accounts[0].usage.as_mut().unwrap().earned_reset_available = true;
         accounts[0].readiness = crate::ranking::hold_readiness("pause".into(), Some(1_600));
-        assert!(
-            matches!(plan(&accounts, Antigravity, 1_599), SwitchTo { to, .. } if to == accounts[1].id)
+        assert_eq!(
+            plan(&accounts, Antigravity, 1_599),
+            WaitForReset {
+                earliest_reset_secs: Some(1_600)
+            }
         );
         assert!(
             matches!(plan(&accounts, Antigravity, 1_600), KeepActive { account_id } if account_id == accounts[0].id)

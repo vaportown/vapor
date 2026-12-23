@@ -109,11 +109,15 @@ impl CachedLogin {
 }
 
 /// A display facet can be the very reading we need to correct.
+fn registration(row: &AccountRecord) -> Option<ExclusiveSlotMeta> {
+    let slot = ExclusiveSlotMeta::from_record(row)?;
+    (!slot.email.as_deref()?.trim().is_empty()).then_some(slot)
+}
+
 pub(crate) fn registered(row: &AccountRecord) -> Option<String> {
-    ExclusiveSlotMeta::from_record(row)?
+    registration(row)?
         .email
         .map(|email| email.trim().to_owned())
-        .filter(|email| !email.is_empty())
 }
 
 pub(crate) fn native_index(rows: &[AccountRecord], host: &HostId) -> Option<usize> {
@@ -205,15 +209,42 @@ impl Check {
             .is_some_and(|row| row.id == self.owner)
     }
 
-    pub fn move_slot(&self, ledger: &mut PoolLedger, cache: &LoginCache, now: u64) {
-        let mut owner = ledger.get_account(&self.owner).unwrap().clone();
-        debug_assert!(self.moved());
+    pub fn apply(&self, ledger: &mut PoolLedger, cache: &LoginCache, now: u64) {
+        let owner = ledger.get_account(&self.owner).unwrap();
+        let Some(mut active) = registration(owner) else {
+            return;
+        };
+        let mut owner = owner.clone();
+        // Remember confirmation with the meter so it survives a restart.
+        // A later session limit still needs its own confirmation.
+        active.last_active_at_secs = Some(self.reading.observed_at);
+        active.state = ExclusiveSlotState::Active;
+        if self.moved() {
+            active.last_switch_error = None;
+            owner.config_dir = self.park_previous(ledger, cache, now);
+        }
+        active.apply_to_record(&mut owner);
+        let signed_in = self.moved() && !matches!(owner.readiness, AccountReadiness::Held { .. });
+        ledger.upsert_account(owner);
+        if signed_in {
+            ledger.observe_account_readiness(&self.owner, AccountReadiness::Ready);
+        }
+    }
+
+    fn park_previous(
+        &self,
+        ledger: &mut PoolLedger,
+        cache: &LoginCache,
+        now: u64,
+    ) -> Option<String> {
         let old = ledger.get_account(&self.previous).unwrap();
+        let mut parked = ExclusiveSlotMeta::from_record(old).unwrap();
         let confirmed = cache
             .reading
             .as_ref()
             .filter(|c| c.login.is_some() && c.matches(old))
-            .map(|c| c.observed_at);
+            .map(|c| c.observed_at)
+            .or(parked.last_active_at_secs.filter(|at| *at <= now));
         let discard_usage = old
             .usage
             .as_ref()
@@ -228,21 +259,11 @@ impl Check {
         }
         ledger.sync_meter_readiness(&self.previous, now);
         let mut previous = ledger.get_account(&self.previous).unwrap().clone();
-        owner.config_dir = previous.config_dir.take();
-        let mut parked = ExclusiveSlotMeta::from_record(&previous).unwrap();
+        let directory = previous.config_dir.take();
         parked.state = ExclusiveSlotState::Parked;
         parked.apply_to_record(&mut previous);
         ledger.upsert_account(previous);
-
-        let mut active = ExclusiveSlotMeta::from_record(&owner).unwrap();
-        active.state = ExclusiveSlotState::Active;
-        active.last_active_at_secs = Some(now);
-        active.last_switch_error = None;
-        active.apply_to_record(&mut owner);
-        ledger.upsert_account(owner.clone());
-        if !matches!(owner.readiness, AccountReadiness::Held { .. }) {
-            ledger.observe_account_readiness(&owner.id, AccountReadiness::Ready);
-        }
+        directory
     }
 }
 
@@ -347,6 +368,74 @@ mod tests {
         assert_eq!(pick(&rows, "s.am@example.com"), None);
         assert_eq!(pick(&rows, "alex@example.com"), Some(first.id.clone()));
         assert!(matching_login(rows.iter(), &host, &first, None).is_none());
+    }
+
+    #[test]
+    fn parking_checks_the_meter_and_the_session_limit_separately() {
+        use vapor_core::lease::session_limit_noted_at;
+        use vapor_core::ranking::hold_readiness;
+        use vapor_proto::UsageSnapshot;
+
+        let host = HostId("local".into());
+        let mut first = native();
+        first.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active","email":"alex@example.com"}),
+        );
+        let mut second = native();
+        second.id = AccountId("agy:second".into());
+        second.config_dir = None;
+        second.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"parked","email":"sam@example.com"}),
+        );
+        let rows = [first, second];
+        let observed = |email: &str, at| {
+            let login = NativeLogin {
+                email: email.into(),
+                plan: None,
+            };
+            let mut reading = CachedLogin::new(&rows[0], Some(login));
+            reading.observed_at = at;
+            Check::new(&rows, &host, &rows[0], 0, reading).unwrap()
+        };
+        let id = &rows[0].id;
+        let hold = hold_readiness("pause".into(), Some(200));
+        for meter in [99, 100, 101] {
+            for refusal in [99, 100, 101] {
+                let mut ledger = PoolLedger::new();
+                for row in &rows {
+                    ledger.upsert_account(row.clone());
+                }
+                ledger.update_account_usage(
+                    id,
+                    UsageSnapshot {
+                        observed_at_secs: meter,
+                        ..Default::default()
+                    },
+                );
+                ledger.note_account_limit(id, 300, refusal).unwrap();
+                ledger.set_account_readiness(id, hold.clone()).unwrap();
+                let mut cache = LoginCache::default();
+                let same = observed("alex@example.com", 100);
+                same.apply(&mut ledger, &cache, 100);
+                cache.reading = Some(same.reading);
+                for restart in [false, true] {
+                    let mut changed = ledger.clone();
+                    if restart {
+                        cache.clear();
+                    }
+                    observed("sam@example.com", 120).apply(&mut changed, &cache, 120);
+                    let old = changed.get_account(id).unwrap();
+                    assert_eq!(old.readiness, hold);
+                    assert_eq!(old.usage.is_some(), meter <= 100);
+                    assert_eq!(session_limit_noted_at(old, 120).is_some(), refusal <= 100);
+                    assert_eq!(changed.expire_limits(200).len(), 1);
+                    let released = changed.get_account(id).unwrap();
+                    assert_eq!(released.readiness == AccountReadiness::Ready, refusal > 100);
+                }
+            }
+        }
     }
 
     #[test]

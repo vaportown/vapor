@@ -9,7 +9,7 @@ use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use vapor_core::PoolLedger;
-use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_slot_switch};
+use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_slot_switch, slot_on_hold};
 use vapor_core::health::{LONG_HEALTH_WINDOW_SECS, summarize_harness_health};
 use vapor_core::ranking::operator_hold;
 use vapor_events::Trust;
@@ -467,6 +467,20 @@ impl DaemonState {
             };
             let previous = vapor_providers::antigravity::native_owner(local())
                 .filter(|prev| prev.id != target.id);
+            // The hold can arrive after the planner queued this switch.
+            if !interactive
+                && let Some(owner) = previous
+                && slot_on_hold(owner, now)
+            {
+                return Ok(SwitchSlotResponse {
+                    account_id: target.id,
+                    provider: target.provider,
+                    switched: false,
+                    previous_account_id: Some(owner.id.clone()),
+                    email: Some(expected_email),
+                    reason: Some("The active Antigravity login is on hold.".into()),
+                });
+            }
             // A local observation cannot register a return address for a legacy login.
             if let Some(owner) = previous
                 && vapor_providers::import::is_local_antigravity_id(&owner.id.0)
@@ -889,18 +903,7 @@ mod tests {
         Box::pin(async { Some("two@example.com".into()) })
     }
 
-    #[tokio::test]
-    async fn a_sign_in_outside_vapor_moves_the_active_login() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let (state, first, second) = switch_fixture(home).await;
-        let state = state.with_home_dir(home.to_owned());
-        let folder = home.join(".gemini/antigravity-cli");
-        std::fs::create_dir_all(&folder).unwrap();
-        let mut original = state.account(&first).await.unwrap();
-        original.config_dir = Some(folder.to_string_lossy().into_owned());
-        state.ledger().write().await.upsert_account(original);
-
+    fn signed_in_to_second(home: &std::path::Path) -> std::path::PathBuf {
         // Only the status line names the login. The meter reports an empty week.
         let agy = home.join("agy");
         vapor_test_support::write_executable(
@@ -917,6 +920,107 @@ else:
 "#,
             0o700,
         );
+        agy
+    }
+
+    #[tokio::test]
+    async fn a_hold_stays_where_it_was_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, first, second) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let agy = signed_in_to_second(home);
+        state
+            .hold_account(&second, "pause".into())
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap();
+        let pool = crate::state::load_snapshot(&home.join("pool.json")).unwrap();
+        let active = pool.accounts.iter().find(|row| row.id == second).unwrap();
+        assert_eq!(slot_meta(active).state, ExclusiveSlotState::Active);
+        assert_eq!(
+            active.readiness,
+            AccountReadiness::Held {
+                reason: "pause".into()
+            }
+        );
+        assert_eq!(
+            state.account(&first).await.unwrap().readiness,
+            AccountReadiness::Ready
+        );
+        assert_eq!(
+            plan_slot_switch(
+                &pool.accounts,
+                &[],
+                ProviderKind::Antigravity,
+                state.host_id(),
+                pool.generated_at_secs,
+                &[]
+            ),
+            SlotSwitchPlan::WaitForReset {
+                earliest_reset_secs: None
+            }
+        );
+
+        // A switch may already have been queued before the sign-in.
+        let driver = Arc::new(FakeDriver::default());
+        let result = state
+            .switch_exclusive_slot_with(
+                &first,
+                false,
+                driver.clone(),
+                || Box::new(DummyBrowser::Online),
+                Arc::new(confirmed),
+            )
+            .await
+            .unwrap();
+        assert!(!result.switched);
+        assert!(result.reason.unwrap().contains("on hold"));
+        assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 0);
+        assert_eq!(state.snapshot().await.accounts, pool.accounts);
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_leaves_both_logins_and_the_meter_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, _, _) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let agy = signed_in_to_second(home);
+        let before = state.snapshot().await;
+        let revisions = state.ledger().read().await.account_revisions();
+        let mut events = state.subscribe();
+        // A directory at the destination makes the final rename fail even as root.
+        std::fs::create_dir(home.join("pool.json")).unwrap();
+        state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap_err();
+        assert_eq!(state.local_snapshot().await.accounts, before.accounts);
+        assert_eq!(state.ledger().read().await.account_revisions(), revisions);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_outside_vapor_moves_the_active_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, first, second) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let folder = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut original = state.account(&first).await.unwrap();
+        original.config_dir = Some(folder.to_string_lossy().into_owned());
+        state.ledger().write().await.upsert_account(original);
+
+        let agy = signed_in_to_second(home);
         let mut events = state.subscribe();
         let pool = state
             .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")

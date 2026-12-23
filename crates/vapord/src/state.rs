@@ -2986,9 +2986,9 @@ impl DaemonState {
                 let ledger = next.as_mut().unwrap_or(&mut live);
                 let mut stored = Vec::with_capacity(updated.len());
                 if let Some(c) = &check
-                    && c.moved()
+                    && (c.moved() || updated.iter().any(|r| r.native && r.account.id == c.owner))
                 {
-                    c.move_slot(ledger, &cache, now);
+                    c.apply(ledger, &cache, now);
                     revisions.insert(c.owner.clone(), ledger.account_revision(&c.owner).unwrap());
                 }
                 crate::agy_login::assign_meter(check.as_ref(), ledger, &mut updated);
