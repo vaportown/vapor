@@ -155,12 +155,21 @@ impl Writer {
         let text = std::str::from_utf8(line).unwrap_or_default();
         let may = |words: &[&str]| words.iter().any(|word| text.contains(word));
         let answers = match self {
-            Self::Claude if may(&["\"assistant\"", "compact_boundary"]) => claude(text),
+            Self::Claude
+                if may(&["\"assistant\"", "compact_boundary"])
+                    && (!vapor_proto::home::off("a line without usage") || may(&["\"usage\""])) =>
+            {
+                claude(text)
+            }
             Self::ClaudeCalls => claude_call(text, memory),
             Self::Codex if may(&["token_usage_record", "last_token_usage", "session_meta"]) => {
                 codex(text, own, memory).map(|answer| vec![answer])
             }
-            Self::Antigravity if may(&["_tokens\"", "PLANNER_RESPONSE"]) => {
+            Self::Antigravity
+                if may(&["_tokens\"", "PLANNER_RESPONSE"])
+                    && (!vapor_proto::home::off("a step without a word of tokens")
+                        || may(&["_tokens\""])) =>
+            {
                 antigravity(text, own).map(|answer| vec![answer])
             }
             _ => None,
@@ -250,22 +259,34 @@ fn known(tokens: Tokens) -> Option<Tokens> {
 /// and a call that shortened the conversation. Now and then all of them are 0.
 fn claude_answers(name: &str, at: u64, model: &str, mut usage: ClaudeUsage) -> Vec<Answer> {
     // Trail only knows what the usual speed costs, so there is something missing.
-    let fast = usage.speed.as_deref() == Some("fast");
+    let fast = usage.speed.as_deref() == Some("fast") && !vapor_proto::home::off("fast");
     let more = fast.then(|| Answer {
         id: id("claude", &format!("{name}/fast")),
         at,
         model: model.into(),
         tokens: None,
     });
-    let mut calls = usage.iterations.take().unwrap_or_default();
+    let calls = usage
+        .iterations
+        .take()
+        .filter(|_| !vapor_proto::home::off("calls"));
+    let mut calls = calls.unwrap_or_default();
     if calls.is_empty() {
         calls.push(usage);
     }
     let mut sums = BTreeMap::<Option<String>, Tokens>::new();
     for mut call in calls {
-        let other = call.model.take().filter(|its| its != model);
+        let its = call
+            .model
+            .take()
+            .filter(|_| !vapor_proto::home::off("another model"));
+        let other = its.filter(|its| its != model || vapor_proto::home::off("the same model"));
         let sum = sums.entry(other).or_default();
         let its = Tokens::from(call);
+        if vapor_proto::home::off("adds up") {
+            *sum = its;
+            continue;
+        }
         *sum = Tokens {
             input: sum.input.saturating_add(its.input),
             cache_read: sum.cache_read.saturating_add(its.cache_read),
@@ -276,12 +297,15 @@ fn claude_answers(name: &str, at: u64, model: &str, mut usage: ClaudeUsage) -> V
     }
     let answer = |(other, tokens): (Option<String>, Tokens)| Answer {
         id: match &other {
-            Some(other) => id("claude", &format!("{name}/{other}")),
+            Some(other) if !vapor_proto::home::off("another ID") => {
+                id("claude", &format!("{name}/{other}"))
+            }
+            Some(_) => id("claude", name),
             None => id("claude", name),
         },
         at,
         model: other.unwrap_or_else(|| model.into()),
-        tokens: known(tokens),
+        tokens: known(tokens).or(vapor_proto::home::off("zeros of Claude").then(Tokens::default)),
     };
     sums.into_iter().map(answer).chain(more).collect()
 }
@@ -372,7 +396,8 @@ fn claude_call(line: &str, memory: &mut Memory) -> Option<Vec<Answer>> {
     };
     // Without a request there was no answer, and an error costs nothing. A call that was
     // stopped may have cost something, also when its numbers never came.
-    let stopped = came.stopped == Some(true);
+    let stopped = (came.stopped == Some(true) && !vapor_proto::home::off("stopped"))
+        || vapor_proto::home::off("errors");
     let usage = came.usage.or(stopped.then(ClaudeUsage::default));
     let (request, usage) = (came.request?, usage?);
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
@@ -453,7 +478,11 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
             id: id("codex", &payload.response_id),
             at,
             model: payload.model.into(),
-            tokens: payload.usage.map(Tokens::from).and_then(known),
+            tokens: {
+                let its = payload.usage.map(Tokens::from);
+                its.and_then(known)
+                    .or(vapor_proto::home::off("zeros of Codex").then(Tokens::default))
+            },
         });
     }
     // A Codex that writes no such records only has the totals.
@@ -493,7 +522,8 @@ fn antigravity(line: &str, own: &str) -> Option<Answer> {
         ..Tokens::default()
     });
     // Most other steps have no numbers because no model took part in them.
-    if tokens.is_none() && row.kind != "PLANNER_RESPONSE" {
+    let planned = row.kind == "PLANNER_RESPONSE" && !vapor_proto::home::off("planner");
+    if tokens.is_none() && !planned && !vapor_proto::home::off("other steps") {
         return None;
     }
     Some(Answer {
