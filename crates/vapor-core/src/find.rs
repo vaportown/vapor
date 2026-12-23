@@ -10,6 +10,8 @@
 use std::iter::once;
 use std::ops::Range;
 
+/// The most closed sessions that one search returns.
+pub const CLOSED: usize = 50;
 /// More words than anyone types, so a pasted page stays cheap.
 const WORDS: usize = 32;
 /// As many letters as there are bits to follow them with.

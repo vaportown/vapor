@@ -14,7 +14,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use vapor_app_core::presenter::trail_session_id;
-use vapor_core::find::{Found, Query};
+use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
     Chapter, Client, Family, Group, HomeReply, LoginState, ModelRow, Place, Refusal, Room,
@@ -24,9 +24,6 @@ use vapor_proto::missions::mission_of;
 use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, ProviderKind, TaskRecord, TaskState};
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
-
-/// The most closed sessions that one search returns. The screen knows this number too.
-const CLOSED: usize = 50;
 
 /// The group of every session in Rex until Rex reports its layout.
 const SOMEWHERE: &str = "";
