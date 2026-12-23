@@ -4,7 +4,8 @@
 //! Report a fixed command to Rex. A fresh wrapper verifies its private
 //! checkpoint before asking the original client to open the conversation.
 
-mod options;
+#[path = "recovery/options.rs"]
+mod client_options;
 mod recorder;
 
 pub(crate) use recorder::Recorder;
@@ -12,6 +13,7 @@ pub(crate) use recorder::Recorder;
 use crate::VaporClient;
 use crate::approvals::ApprovalMode;
 use crate::swap::RunnerConfig;
+use crate::swap::settings::Permissions;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -262,6 +264,37 @@ async fn restore_with_earlier_host(
     Ok(settings.continue_work && task.state == TaskState::Working && task.attention.is_none())
 }
 
+/// Registration and the Rex recorder both save the session's launch choices.
+/// The initial file reading is only for the first client. Saving it would
+/// turn a temporary Off into a permanent opt-out on reopen.
+mod options {
+    use super::*;
+    use crate::swap::running::Kept;
+    use vapor_proto::AccountId;
+
+    pub(super) fn capture(
+        config: &RunnerConfig,
+        kind: ProviderKind,
+        login: &AccountId,
+        used: Option<&Kept>,
+    ) -> Option<Options> {
+        let mut options = client_options::capture(config, kind, login, used)?;
+        if let Some((reader, _)) = &config.settings {
+            let mode = match (reader.limit, reader.permissions.fixed) {
+                (ApprovalMode::Auto, Some(ApprovalMode::Auto)) => "fixed-auto",
+                (ApprovalMode::Review, Some(ApprovalMode::Review)) => "fixed-review",
+                (limit, _) => limit.as_str(),
+            };
+            options.permissions = if reader.permissions.no_copy {
+                format!("no-copy:{mode}")
+            } else {
+                mode.to_owned()
+            };
+        }
+        Some(options)
+    }
+}
+
 /// The same allowlist as a checkpoint, even if Rex recovery is off. A board choice
 /// is resolved only once the lease is known. The spawn report supplies that result.
 pub(crate) fn for_registration(config: &RunnerConfig) -> Options {
@@ -295,7 +328,7 @@ pub(crate) fn launched_options(
     if let Some(launch) = launch {
         next.model = (!launch.model.is_empty()).then(|| launch.model.clone());
         next.effort = launch.effort.map(|level| level.name().to_owned());
-        if options::arguments(provider, &next).is_none() {
+        if client_options::arguments(provider, &next).is_none() {
             next.model = None;
             next.effort = None;
         }
@@ -316,8 +349,8 @@ pub(crate) fn kept_options(task: &TaskRecord) -> Result<Option<Options>, String>
         .map_err(|_| "Vapor cannot read the saved client options.".into())
 }
 
-pub(crate) fn apply(config: &mut RunnerConfig, opts: &Options) -> Result<(), String> {
-    config.extra_args = options::arguments(config.provider, opts)
+pub(crate) fn apply(config: &mut RunnerConfig, opts: &Options) -> Result<Permissions, String> {
+    config.extra_args = client_options::arguments(config.provider, opts)
         .ok_or("Vapor cannot verify the saved client options.")?;
     if opts.model.is_some() {
         // The client may have changed its model since the person picked one for the launch.
@@ -329,21 +362,127 @@ pub(crate) fn apply(config: &mut RunnerConfig, opts: &Options) -> Result<(), Str
     config.auto_continue &= opts.retries;
     config.auto_followup &= opts.followup;
     config.primer &= opts.primer;
-    config.approvals.mode = match (
-        config.approvals.mode,
-        ApprovalMode::parse(&opts.permissions),
-    ) {
-        (ApprovalMode::Off, _) | (_, None | Some(ApprovalMode::Off)) => ApprovalMode::Off,
-        (ApprovalMode::Review, _) | (_, Some(ApprovalMode::Review)) => ApprovalMode::Review,
-        _ => ApprovalMode::Auto,
+    // Keep the existing string field. Older wrappers treat unfamiliar
+    // choices as Off. A plain "auto" was never proof of an explicit flag.
+    let no_copy = opts.permissions.strip_prefix("no-copy:");
+    let (limit, fixed) = match no_copy.unwrap_or(&opts.permissions) {
+        "fixed-auto" => (ApprovalMode::Auto, Some(ApprovalMode::Auto)),
+        "fixed-review" => (ApprovalMode::Review, Some(ApprovalMode::Review)),
+        value => (
+            ApprovalMode::parse(value).unwrap_or(ApprovalMode::Off),
+            None,
+        ),
     };
-    Ok(())
+    config.approvals.mode = Permissions::restrict(config.approvals.mode, limit);
+    Ok(Permissions {
+        fixed,
+        no_copy: no_copy.is_some(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // [sessions.options] [settings.now]
+    #[test]
+    fn a_move_and_repeated_reopens_keep_launch_choices_and_reread_files() {
+        use crate::approvals::ApprovalSettings;
+        use crate::swap::settings::Reader;
+        use ProviderKind::{Claude, Codex};
+        use vapor_proto::settings::Saved;
+
+        let home = tempfile::tempdir().unwrap();
+        let path = ApprovalSettings::path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let saved = home.path().join(Saved::FILE);
+        let login = vapor_proto::AccountId("fixture".into());
+        for fixed in [
+            None,
+            Some(ApprovalMode::Off),
+            Some(ApprovalMode::Review),
+            Some(ApprovalMode::Auto),
+        ] {
+            let mut config = RunnerConfig::new(Claude, "/work");
+            config.native_auto_review = true;
+            let mut permissions = Permissions {
+                fixed,
+                no_copy: false,
+            };
+            for opening in 0..3 {
+                let auto = opening == 1;
+                let mode = if auto {
+                    ApprovalMode::Auto
+                } else {
+                    ApprovalMode::Off
+                };
+                std::fs::write(&path, json!({"mode": mode.as_str()}).to_string()).unwrap();
+                std::fs::write(
+                    &saved,
+                    json!({"confirmed": 1, "continue-turns": auto}).to_string(),
+                )
+                .unwrap();
+                let reader = Reader::start(
+                    &config,
+                    permissions,
+                    false,
+                    Some(home.path().to_owned()),
+                    |name| {
+                        (opening == 0 && name == "VAPOR_AUTO_SWITCH_SLOT").then(|| "0".to_owned())
+                    },
+                )
+                .unwrap();
+                let initial = reader.request().blocking_recv().unwrap().0;
+                let expected = fixed.unwrap_or(mode);
+                assert_eq!(initial.approvals.mode, expected);
+                assert_eq!(initial.approve_folder, expected == ApprovalMode::Auto);
+                assert!(!initial.copy_conversation);
+                assert_eq!(initial.continue_turns, auto);
+                assert_eq!(
+                    initial.followup_turns,
+                    auto && expected == ApprovalMode::Auto
+                );
+                config.use_settings(reader, initial);
+                assert_eq!(
+                    config.native_auto_review,
+                    fixed.is_none_or(|mode| mode == ApprovalMode::Auto)
+                );
+
+                let moved =
+                    launched_options(&for_registration(&config), config.provider, Codex, None);
+                let checkpoint = options::capture(&config, Codex, &login, None).unwrap();
+                assert_eq!(moved, checkpoint);
+                let mut next = RunnerConfig::new(Codex, "/work");
+                next.native_auto_review = true;
+                permissions = apply(&mut next, &checkpoint).unwrap();
+                config = next;
+            }
+        }
+    }
+
+    #[test]
+    fn an_environment_choice_survives_without_the_original_environment() {
+        use crate::swap::settings::Reader;
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        config.auto_continue = false;
+        config.auto_followup = false;
+        let reader = Reader::start(&config, Permissions::default(), false, None, |name| {
+            (name == "VAPOR_APPROVALS").then(|| "review".to_owned())
+        })
+        .unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader, initial);
+        let saved = for_registration(&config);
+        let mut next = RunnerConfig::new(config.provider, "/work");
+        let permissions = apply(&mut next, &saved).unwrap();
+        let reader = Reader::start(&next, permissions, false, None, |_| None).unwrap();
+        let restored = reader.request().blocking_recv().unwrap().0;
+        assert_eq!(restored.approvals.mode, ApprovalMode::Review);
+        assert!(!restored.approve_folder && !restored.continue_turns && !restored.followup_turns);
+        assert!(restored.copy_conversation);
+    }
 
     // [sessions.options] [approvals.off]
     #[test]

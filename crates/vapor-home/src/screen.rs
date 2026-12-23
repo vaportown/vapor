@@ -67,8 +67,12 @@ enum Paste {
 
 /// The parts that ship.
 pub fn parts() -> Parts {
+    with_prompt(prompt::Prompt::default())
+}
+
+pub(crate) fn with_prompt(prompt: prompt::Prompt) -> Parts {
     [
-        Box::<prompt::Prompt>::default(),
+        Box::new(prompt),
         Box::<queue::Queue>::default(),
         Box::<sessions::Sessions>::default(),
         Box::<missions::Missions>::default(),
@@ -1375,10 +1379,12 @@ impl Screen {
         }
     }
 
-    /// Setup found out something about this computer.
+    /// Setup or the folder picker learned something about this computer.
     pub fn learned(&mut self, ms: u64) {
         self.ms = ms;
         (self.by_daemon, self.stale) = (true, true);
+        let cx = self.cx(Which::Prompt);
+        self.parts[Which::Prompt as usize].changed(&self.home, &cx);
         self.welcome();
     }
 
