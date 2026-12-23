@@ -82,6 +82,9 @@ fn claude_quotes_in_answers_and_tool_output_are_not_refusals() {
         "⏺ Bash(cat notice.txt)\r\n  ⎿  You've hit your usage limit",
         "⏺ Bash(cat notice.txt)\r\n  ⎿  Now using usage credits",
         "⏺ Bash(cat notice.txt)\r\n  ⎿  Now using credits",
+        // The person's own command, typed after "!".
+        "! cat notice.txt\r\n  ⎿  You've hit your usage limit",
+        &format!("! printf '%s' \"$(cat notice.txt)\" |\r\n  head -1\r\n{notice}"),
         &format!("⏺ The client printed this line.\r\n\r\n{notice}"),
         &format!("⏺ Bash(cat notice.txt)\r\n{notice}"),
         &format!("● Read(a long file name\r\n     on two rows)\r\n{notice}"),
@@ -104,11 +107,18 @@ fn claude_quotes_in_answers_and_tool_output_are_not_refusals() {
         ClaudeCodeState::ClientResetWait
     );
     assert!(claude_limit_in_history(&live.visible_lines()));
-    let next = idle(&format!("⏺ Earlier answer.\r\n\r\n❯ Go on.\r\n{notice}"));
-    assert_eq!(
-        classify_claude_code(&next),
-        ClaudeCodeState::ClientResetWait
-    );
+    for before in [
+        "⏺ Earlier answer.\r\n\r\n❯ Go on.",
+        "! cat notice.txt\r\n  ⎿  All clear",
+        "! cat notice.txt\r\n  ⎿  All clear\r\n\r\n❯ Go on.",
+    ] {
+        let next = idle(&format!("{before}\r\n{notice}"));
+        assert_eq!(
+            classify_claude_code(&next),
+            ClaudeCodeState::ClientResetWait,
+            "{before}"
+        );
+    }
 }
 
 #[test]

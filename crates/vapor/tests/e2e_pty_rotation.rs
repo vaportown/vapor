@@ -6683,7 +6683,9 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     my $key = "";
     my $left = {tenths};
     my $ticks = {ticks};
-    print $question;
+    # As one frame, as Claude Code draws it: the choices without the row under them are a menu
+    # that nobody knows, and the terminal would hear at once that it waits for the person.
+    print "\033[?2026h$question\033[?2026l";
     while ($left-- > 0) {{
         for (1 .. $ticks) {{
             print "\033[?2026h\033[?2026l" if $ticks > 1;
