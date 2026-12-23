@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Missions: from a brief to the archive, with a manager of one client and a worker of another."""
-import re
+import re, sqlite3
 
 from home import choice, comes, until
 from journeys import journey
@@ -53,3 +53,57 @@ def from_brief_to_archive(home):
     me.misses("Keep the suite green", cols=52)
     home.check(not comes(lambda: len(home.calls("manager turn")) > turns, 5), "a manager works for an archived mission")
     home.check(len([r for r in home.calls("prompt") if "Fix the screen test" in r["prompt"]]) == 1, "the worker's brief was sent more than once")
+
+
+@journey("missions.limit", limit=400, new=True)
+def at_its_limit(home):
+    """A mission comes to its limit, and the person types a higher one. Later nobody can count what it used, and the person lets it go on.
+    Vapor asks once each time, and no worker starts before the answer."""
+    home.login("claude")
+    home.begin()
+    turn = {"when": "Keep the suite green", "next_check": 3600, "done": False}
+    start = lambda brief: {"do": "start", "client": "claude", "model": "opus", "effort": None, "brief": brief}
+    finish = lambda brief: home.tell(brief, "steps", steps=[["say", "It is fixed."]])
+    starts = lambda brief, within: comes(lambda: [c for c in home.clients() if brief in c["first"]], within)
+    home.set("manager", [{**turn, "status": "Two workers, one after the other.", "actions": [start("Fix the screen test"), start("Fix the parser")]}])
+    home.plan(**{brief: [["work", 2], ["say", "I read it first."], ["work", 900]] for brief in ("Fix the screen test", "Fix the parser", "Fix the lexer")})
+    me = home.screen()
+    me.sees("Describe the work", "Opus")
+    me.type("Keep the suite green")
+    me.key("tab")
+    me.tap("Mission")
+    me.key("enter")
+    me.sees("1 active", "Keep the suite green")
+    home.vapor("mission", "edit", "Keep the suite green", "--limit", "2")
+    home.client("Fix the screen test", 200)
+    me.sees("of its 2 fuel", "Raise the limit, wait, or pause?", within=90)
+    me.picture("asks-at-its-limit")
+    finish("Fix the screen test")
+    home.check(not starts("Fix the parser", 10), "a worker starts at the limit")
+    me.tap("Other…")
+    me.type("500")
+    me.key("enter")
+    me.misses("Raise the limit", cols=54)
+    home.client("Fix the parser", 60)
+
+    # Nothing else reads this column, so only the count breaks.
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
+        db.execute("ALTER TABLE used_days RENAME COLUMN output TO elsewhere")
+    me.sees("Vapor can't count what this mission used", "Go on without the count", within=200)
+    me.picture("asks-without-a-count")
+    home.set("manager", [{**turn, "status": "Another worker fixes the lexer.", "actions": [start("Fix the lexer")]}])
+    finish("Fix the parser")
+    until(lambda: [r for r in home.calls("manager answers") if "Fix the lexer" in str(r["answer"])], "the manager gets no turn", 90)
+    home.check(not starts("Fix the lexer", 10), "a worker starts although nobody can count")
+    me.size(156, 60)
+    me.tap("Keep the suite green", row=-1)
+    me.sees("nothing new starts", "waits for the count")
+    me.picture("opened-without-a-count")
+    me.tap("Go on without the count", row=-1)
+    home.client("Fix the lexer", 60)
+    me.sees("Goes on without a count of its fuel.")
+    me.picture("goes-on")
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
+        db.execute("ALTER TABLE used_days RENAME COLUMN elsewhere TO output")
+    me.misses("Goes on without a count of its fuel.", within=60)
+    me.picture("counts-again")

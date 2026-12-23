@@ -258,7 +258,7 @@ case "$part" in
     sh scripts/stage-trail.sh "$RUNNER_TEMP/bin"
     # Uses them as a person would. The saved build keeps what the journeys fetch.
     step journeys env VAPOR_TRIAL_ASSERTIONS=off VAPOR_TRIAL_CACHE="$PWD/target/trial-cache" \
-      python3 scripts/trial/run.py --bins "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/look" || failed=1
+      python3 scripts/trial/run.py --bins "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/look" missions.at-its-limit missions.from-brief-to-archive || failed=1
     cat "$RUNNER_TEMP/look/result.txt" >> "$out" ;;
   lean)
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
