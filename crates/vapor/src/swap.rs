@@ -950,8 +950,7 @@ pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId, Option<&str>) +
 type ActiveSpawnCallback =
     Arc<dyn Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync>;
 
-/// A Claude conversation the first launch resumes instead of typing a prompt, last written
-/// under `account`.
+/// A conversation to resume on the first launch, last written under `account`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeConversation {
     pub id: String,
@@ -1015,7 +1014,7 @@ pub struct RunnerConfig {
     pub spare_capacity: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
-    /// Resume this conversation at the first launch (Claude only).
+    /// Resume this conversation at the first launch.
     pub resume: Option<ResumeConversation>,
     /// The model the session was started with, and the home folder that lists what
     /// each login offers. Each launch names it for the login it got.
@@ -3594,7 +3593,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     fn lease_and_spawn(&self) -> Result<(vapor_proto::Lease, LivePty), String> {
-        let mut initial_req = AcquireLeaseRequest {
+        let initial_req = AcquireLeaseRequest {
             session_id: self.config.session_id.clone(),
             host_id: self.config.host_id.clone(),
             provider: self.config.provider,
@@ -3611,28 +3610,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ttl_secs: self.config.lease_ttl_secs,
         };
 
-        if let Some(item) = &self.restore {
-            initial_req.allow_cross_provider = false;
-            initial_req.exclude_accounts = self
-                .transport
-                .list_accounts()?
-                .into_iter()
-                .map(|a| a.id)
-                .filter(|id| id != &item.account)
-                .collect();
-        } else if let Some(resume) = &self.config.resume
-            && self.config.provider != ProviderKind::Claude
-        {
-            // Only Claude can copy a conversation to another harness.
-            initial_req.allow_cross_provider = false;
-            initial_req.exclude_accounts = self
-                .transport
-                .list_accounts()?
-                .into_iter()
-                .map(|a| a.id)
-                .filter(|id| id != &resume.account)
-                .collect();
-        }
         let initial_lease = self.acquire(initial_req, None)?.ok_or_else(|| {
             let mut accounts = self.transport.list_accounts().unwrap_or_default();
             let signed_out = self.signed_out_claude.borrow();
@@ -7121,6 +7098,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         )
     }
 
+    // Only Claude can copy a conversation to another login. Rex recovery
+    // always requires the login named in the checkpoint.
+    fn initial_account(&self) -> Option<&AccountId> {
+        if let Some(item) = &self.restore {
+            return Some(&item.account);
+        }
+        self.config
+            .resume
+            .as_ref()
+            .filter(|_| self.config.provider != ProviderKind::Claude)
+            .map(|resume| &resume.account)
+    }
+
     fn acquire(
         &self,
         mut req: AcquireLeaseRequest,
@@ -7147,15 +7137,39 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             req.allow_model_fallback = false;
         }
         let initial = replacement.is_none();
+        let required = if initial {
+            self.initial_account()
+        } else {
+            None
+        };
         let mut launch = availability::Snapshot::default();
         let before = replacement.unwrap_or(&mut launch);
         let mut checked: Vec<AccountId> = Vec::new();
         loop {
             self.sample_for_lease(&req, initial, before)?;
+            if let Some(id) = required {
+                req.allow_cross_provider = false;
+                for account in &before.accounts {
+                    if &account.id != id && !req.exclude_accounts.contains(&account.id) {
+                        req.exclude_accounts.push(account.id.clone());
+                    }
+                }
+            }
             let prior_route = self.mission_route.borrow().clone();
             let Some(lease) = self.acquire_once(req.clone(), &before.accounts)? else {
                 return Ok(None);
             };
+            // A new login can win between listing accounts and taking the lease.
+            // Exclude it and try again, unless the pool ignored an exclusion.
+            if required.is_some_and(|id| id != &lease.account_id) {
+                self.transport.release_lease(lease.token)?;
+                self.mission_route.replace(prior_route);
+                if req.exclude_accounts.contains(&lease.account_id) {
+                    return Ok(None);
+                }
+                req.exclude_accounts.push(lease.account_id);
+                continue;
+            }
             // An older daemon can return a smaller lease. Do not stage a
             // handoff or start the picked model against the wrong count.
             if picked.is_some() && lease.provider == self.config.provider && lease.tier != req.tier
@@ -15895,6 +15909,112 @@ exit 1
         let requests = runner.transport.requests.lock().unwrap();
         assert_eq!(requests[0].tier, ModelTier::Frontier);
         assert!(!requests[0].allow_model_fallback);
+        assert_eq!(*runner.transport.released.lock().unwrap(), [LeaseToken(7)]);
+    }
+
+    // [sessions.reopen]
+    #[test]
+    fn a_resume_retries_the_original_login_after_a_new_login_wins_the_lease() {
+        struct LateLogin {
+            store: LocalPoolStore,
+            arriving: Mutex<Option<AccountRecord>>,
+        }
+        impl PoolTransport for LateLogin {
+            fn acquire_lease(
+                &self,
+                req: AcquireLeaseRequest,
+            ) -> Result<Option<vapor_proto::Lease>, String> {
+                let arriving = self.arriving.lock().unwrap().take();
+                if let Some(account) = &arriving {
+                    self.store.upsert_account(account.clone())?;
+                } else {
+                    assert!(self.store.snapshot()?.leases.is_empty());
+                    assert!(req.exclude_accounts.contains(&AccountId("codex:a".into())));
+                }
+                let lease = self.store.acquire_lease(req)?;
+                if let Some(account) = arriving {
+                    assert_eq!(lease.as_ref().unwrap().account_id, account.id);
+                }
+                Ok(lease)
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                self.store.list_accounts()
+            }
+            fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+                self.store.release_lease(token)
+            }
+            fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+                self.store.renew_lease(token, ttl_secs)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let id = "0198f0aa-1111-7222-8333-444455556666";
+        // Both logins have a copy. A file lookup alone would accept the wrong one.
+        let login = |name: &str| {
+            let profile = dir.path().join(name);
+            let day = profile.join("sessions/2026/12/22");
+            fs::create_dir_all(&day).unwrap();
+            let header = serde_json::json!({
+                "type": "session_meta", "payload": {"id": id, "cwd": cwd, "model_provider": "openai"}
+            });
+            fs::write(
+                day.join(format!("rollout-2026-12-22T00-00-00-{id}.jsonl")),
+                header.to_string(),
+            )
+            .unwrap();
+            codex_account(&format!("codex:{name}"), name, &profile, false)
+        };
+        let store = LocalPoolStore::in_memory();
+        let original = login("b");
+        let mut config = RunnerConfig::new(ProviderKind::Codex, cwd);
+        config.primer = false;
+        config.resume = Some(ResumeConversation {
+            id: id.into(),
+            account: original.id.clone(),
+        });
+        store.upsert_account(original).unwrap();
+        let transport = LateLogin {
+            store,
+            arriving: Mutex::new(Some(login("a"))),
+        };
+        let client = dir.path().join("client");
+        write_script(&client, "#!/bin/sh\nexit 0\n");
+        let runner = PtySessionRunner::new(config, transport).with_spawn_customizer(
+            move |account, mut spec| {
+                assert_eq!(account.id.0, "codex:b");
+                assert!(spec.argv.windows(2).any(|w| w == ["resume", id]));
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            },
+        );
+        let (lease, mut active) = runner.lease_and_spawn().unwrap();
+        active.child.wait().unwrap();
+        runner.transport.release_lease(lease.token).unwrap();
+        assert!(runner.transport.store.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn a_resume_stops_if_the_pool_ignores_the_excluded_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Antigravity, dir.path().to_string_lossy());
+        config.resume = Some(ResumeConversation {
+            id: "0198f0aa-1111-7222-8333-444455556666".into(),
+            account: AccountId("agy:b".into()),
+        });
+        let mut account = codex_account("agy:a", "A", dir.path(), false);
+        account.provider = ProviderKind::Antigravity;
+        let transport = StickyTransport {
+            account,
+            tier: config.tier,
+            requests: Mutex::default(),
+            released: Mutex::default(),
+        };
+        let runner = PtySessionRunner::new(config, transport)
+            .with_spawn_customizer(|_, _| panic!("wrong login"));
+        let err = runner.lease_and_spawn().err().unwrap();
+        assert!(err.contains("No eligible harness"), "{err}");
         assert_eq!(*runner.transport.released.lock().unwrap(), [LeaseToken(7)]);
     }
 
