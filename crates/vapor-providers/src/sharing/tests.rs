@@ -156,6 +156,7 @@ fn read(folder: &Path, place: &str) -> String {
     fs::read_to_string(folder.join(place)).unwrap_or_else(|e| format!("{place}: {e}"))
 }
 
+// [usage.same-files]
 #[test]
 fn a_login_gets_the_first_ones_files_and_has_its_own_back_afterwards() {
     let two = Two::claude(
@@ -918,6 +919,7 @@ fn seen(login: &Path, project: &Path, spec: &SpawnSpec) -> [String; 5] {
     ]
 }
 
+// [usage.same-files]
 /// A session that moved to a login with a folder of its own went on with that folder's older
 /// instructions and without its memory.
 #[test]

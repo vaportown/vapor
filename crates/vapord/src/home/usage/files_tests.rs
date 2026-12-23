@@ -115,6 +115,7 @@ impl Bed {
     }
 }
 
+// [usage.same-files]
 #[tokio::test(start_paused = true)]
 async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() {
     let bed = Bed::new(RULES).await;
@@ -153,6 +154,7 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
     }
 }
 
+// [usage.same-files]
 #[tokio::test(start_paused = true)]
 async fn the_files_of_a_login_change_once_no_session_runs_there() {
     let bed = Bed::new(RULES).await;
@@ -369,6 +371,7 @@ async fn one_question_is_for_all_logins_with_their_own_instructions() {
     }
 }
 
+// [usage.same-files]
 #[tokio::test(start_paused = true)]
 async fn a_login_from_vapor_with_nothing_of_its_own_shares_without_a_question() {
     let bed = Bed::new(RULES).await;

@@ -84,6 +84,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, how long that lasts, when it resets, and its speed over three hours, or why it can't be used. Empty logins of a client that stand next to each other share a row until you open it. `[usage.login]`
 - Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. One that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
+- A login that you add in Vapor uses the instructions, permission rules, skills, and MCP servers of the first login of its client. One item asks before Vapor changes a login that has its own, and Vapor keeps those files. No session moves to or from a login that you keep separate. `[usage.same-files]`
 - An open login also shows the last 30 days of all logins: how many usage limits your sessions reached, and after how many they went on without you. It lists the others. `[usage.history]`
 
 ## Behind the screen

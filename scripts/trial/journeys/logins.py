@@ -41,7 +41,7 @@ def keep_separate(me):
     me.tap("Keep separate", row=-1)
 
 
-@journey("limit.switch", limit=200, new=True)
+@journey("usage.same-files", "limit.switch", limit=200, new=True)
 def shared(home):
     """A session that moves finds the rules, skills, servers, and memory of the first login. Kept separate, the other login has its own back."""
     ana, ben, note = two(home)
@@ -73,7 +73,7 @@ def shared(home):
     me.picture("after")
 
 
-@journey("limit.wait", limit=150, new=True)
+@journey("usage.same-files", "limit.wait", limit=150, new=True)
 def separate(home):
     """No session moves to a login that is kept separate, although it has room. One starts there when the shell names its folder."""
     _, ben, _ = two(home)

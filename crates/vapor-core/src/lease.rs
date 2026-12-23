@@ -1045,6 +1045,7 @@ mod tests {
         }
     }
 
+    // [usage.same-files]
     #[test]
     fn a_session_never_crosses_to_or_from_a_separate_login() {
         use vapor_proto::Sharing;
