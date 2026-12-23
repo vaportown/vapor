@@ -50,7 +50,7 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 mission active", "Allow once", "3 working", "2 done", "ready", within=40)
+    me.sees("1 mission active", "Allow once", "3 working", "2 done", "% left", within=40)
     wrong = []
     for size in SIZES:
         me.size(*size)

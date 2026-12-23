@@ -255,6 +255,13 @@ fn the_logins_of_one_client_have_the_whole_forecast_in_the_heading() {
     assert_eq!(shown(&home, 50), long);
     assert_eq!(shown(&home, 33), "◔ Usage  Depleted Sat 10pm");
     assert_eq!(shown(&home, 25), "◔ Usage  ~Sat 11am");
+    // The curve doesn't say it again, and has the space for itself.
+    let part = Usage::default();
+    for (width, rows) in [(48, 6), (92, 7)] {
+        let lines = part.lines(&home, &tall(width, 40));
+        assert!(!text(&lines).contains("Depleted"), "{width}");
+        assert_eq!(curves(&lines), rows, "{width}");
+    }
     // An earlier daemon says nothing about single clients.
     home.usage.clients.clear();
     assert_eq!(shown(&home, 50), long);

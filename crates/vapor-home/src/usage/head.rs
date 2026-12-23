@@ -130,12 +130,21 @@ fn without_hour(time: &str) -> &str {
     }
 }
 
+fn set_up(usage: &Usage) -> impl Iterator<Item = &ClientUse> {
+    let clients = usage.clients.iter();
+    clients.filter(|client| client.outlook != Outlook::NotSetUp)
+}
+
+/// The logins are all of one client, so the heading has the whole forecast.
+pub(super) fn says_all(usage: &Usage) -> bool {
+    set_up(usage).nth(1).is_none()
+}
+
 /// Every client that has logins, in a few words. Those of only one client have the whole
 /// forecast there.
 pub(super) fn clients(usage: &Usage, cx: &Cx) -> Vec<Token> {
-    let set_up = |client: &&ClientUse| client.outlook != Outlook::NotSetUp;
-    let clients: Vec<_> = usage.clients.iter().filter(set_up).collect();
-    if let [] | [_] = clients[..] {
+    let clients: Vec<_> = set_up(usage).collect();
+    if says_all(usage) {
         let all = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
         let main = all.split(", ").next().unwrap_or_default().to_owned();
         // An earlier daemon says nothing about single clients.

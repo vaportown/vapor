@@ -589,8 +589,12 @@ fn narrowed(mut row: Line, cells: u16) -> Line {
 }
 
 /// The forecast for all logins, in rows of this many cells. What happens first comes first.
+/// Nothing, when the heading says it.
 fn caption(home: &Home, cells: u16, cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
+    if cells == 0 || head::says_all(usage) {
+        return Vec::new();
+    }
     let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
     let first = match usage.outlook {
         Outlook::NoneUsable => Tone::Low,
@@ -611,9 +615,10 @@ fn caption(home: &Home, cells: u16, cx: &Cx) -> Vec<Line> {
 /// its right end, unless the column is too narrow for both.
 fn above(curve: &Curve, high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
     let words = if cx.width >= SPLIT { WORDS } else { 0 };
-    let cells = cx.width - words - if words > 0 { GAP } else { 0 };
-    let pieces = curve::all(curve, (cells, high as u16), cx.utc_offset);
-    let mut says = caption(home, words, cx).into_iter().filter(|_| words > 0);
+    let says = caption(home, words, cx);
+    let taken = if says.is_empty() { 0 } else { words + GAP };
+    let pieces = curve::all(curve, (cx.width - taken, high as u16), cx.utc_offset);
+    let mut says = says.into_iter();
     let rows = pieces.into_iter().map(|piece| {
         let says = says.next().map(|line| line.left).unwrap_or_default();
         Line::new("", vec![piece]).right(says)
@@ -625,25 +630,20 @@ fn above(curve: &Curve, high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
 /// to a short list while the list has no more than `most`.
 fn beside(lines: &mut Vec<Line>, curve: &Curve, most: usize, home: &Home, cx: &Cx) {
     let cells = cx.width - TABLE - GAP;
-    let high = lines.len().max(most.min(2 + CURVE.1));
-    if high < 2 + CURVE.0 {
+    let says = caption(home, cells, cx).into_iter().next();
+    let around = 1 + usize::from(says.is_some());
+    let high = lines.len().max(most.min(around + CURVE.1));
+    if high < around + CURVE.0 {
         return;
     }
     lines.resize_with(high, Line::blank);
-    let says = caption(home, cells, cx).into_iter().next();
-    let says = says.map(|line| line.left).unwrap_or_default();
-    let used: usize = says.iter().map(Piece::width).sum();
-    let rest = " ".repeat(usize::from(cells).saturating_sub(used));
-    let first = says.into_iter().chain([Piece::new(Tone::Dim, rest)]);
-    let rows = curve::all(curve, (cells, high as u16 - 2), cx.utc_offset);
-    let rows = rows.into_iter().map(|piece| {
-        let rest = usize::from(cells).saturating_sub(piece.width());
-        vec![piece, Piece::new(Tone::Dim, " ".repeat(rest))]
-    });
-    for (line, right) in lines
-        .iter_mut()
-        .zip([first.collect()].into_iter().chain(rows))
-    {
+    let rows = curve::all(curve, (cells, (high - around) as u16), cx.utc_offset);
+    let rows = rows.into_iter().map(|piece| vec![piece]);
+    let rows = says.map(|line| line.left).into_iter().chain(rows);
+    for (line, mut right) in lines.iter_mut().zip(rows) {
+        let used: usize = right.iter().map(Piece::width).sum();
+        let rest = usize::from(cells).saturating_sub(used);
+        right.push(Piece::new(Tone::Dim, " ".repeat(rest)));
         line.right = right;
     }
 }
