@@ -269,7 +269,7 @@ impl Attempts {
         }
         let now = Instant::now();
         let mut worked =
-            at_work(view.classification) || client.native_activity() == SessionActivity::Working;
+            at_work(view.classification) || client.turn_activity() == SessionActivity::Working;
         // A repaint can increment the epoch even when it restores the
         // original refusal. The log can still prove another failed turn.
         let mut refused = client.screen_digest != sent.digest
@@ -324,7 +324,7 @@ impl LivePty {
         };
         editor
             && self.output_current()
-            && self.native_activity() == SessionActivity::Idle
+            && self.turn_activity() == SessionActivity::Idle
             && !self.reserved()
             && !view.recap_card
             && !view.model_change
@@ -397,7 +397,7 @@ impl LivePty {
             return Ok(false);
         };
         let epoch = self.screen.screen_epoch();
-        let progress = self.progress_seq;
+        let progress = self.turn_progress();
         let delay = config.pace.enter_delay;
         if !self.handoff_allowed(host, config.answer_status_query)? {
             self.blocked_handoff =
@@ -415,8 +415,8 @@ impl LivePty {
         let safe = |pty: &Self| {
             let view = ScreenView::read(pty);
             current()
-                && pty.progress_seq == progress
-                && pty.native_activity() == SessionActivity::Idle
+                && pty.turn_progress() == progress
+                && pty.turn_activity() == SessionActivity::Idle
                 && !at_work(view.classification)
                 && view.classification
                     != ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)

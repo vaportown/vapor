@@ -621,16 +621,6 @@ struct NativeProgress {
     at: SystemTime,
 }
 
-/// A client's refusal that stands on its screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopScreen {
-    /// On screen since then. A report of work beside it can still mean a turn that began
-    /// after it and isn't painted yet.
-    Since(Instant),
-    /// Taken for the limit. Only another screen ends it.
-    Taken,
-}
-
 struct LivePty {
     cwd: String,
     agy: Option<agy_opus::Client>,
@@ -687,9 +677,11 @@ struct LivePty {
     /// `blocked` (`dialog open`) report, which accompanies Claude's own limit menu without
     /// invalidating `LimitDialog`.
     native_dialog_progress: Option<NativeProgress>,
-    /// The client's refusal, from the complete frame that first shows it until a complete
-    /// frame shows anything else.
-    stop_screen: Cell<Option<StopScreen>>,
+    /// Since when the client's refusal stands on its screen, with no other complete frame
+    /// between.
+    stop_screen: Cell<Option<Instant>>,
+    /// The client refused a turn, and no complete frame has shown another at work since.
+    refused: Cell<bool>,
     /// How long a refusal must stand beside reported work before it is taken for the limit.
     limit_background_grace: Duration,
     reported: Option<ReportedStatuses>,
@@ -1149,6 +1141,7 @@ impl LivePty {
             native_progress: None,
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
+            refused: Cell::new(false),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -1831,13 +1824,28 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
-    /// Whether the client's refusal outlasts the work that it still reports.
-    fn limit_grace_elapsed(&self) -> bool {
-        match self.stop_screen.get() {
-            Some(StopScreen::Taken) => true,
-            Some(StopScreen::Since(at)) => at.elapsed() >= self.limit_background_grace,
-            None => false,
+    /// What the client reports about its turn. Background agents, shells, and workflows
+    /// report work too. Once the client refused a turn, only its screen shows that another
+    /// one runs.
+    fn turn_activity(&self) -> SessionActivity {
+        match self.native_activity() {
+            SessionActivity::Working if self.refused.get() => SessionActivity::Idle,
+            activity => activity,
         }
+    }
+
+    /// Changes when the client reports that a turn works or asks something, also if it is
+    /// over by the next look.
+    fn turn_progress(&self) -> Option<u64> {
+        (!self.refused.get()).then_some(self.progress_seq)
+    }
+
+    /// Whether the client's refusal outlasts the work that it still reports. A report beside
+    /// a new refusal can mean a turn that began after it and isn't painted yet.
+    fn limit_grace_elapsed(&self) -> bool {
+        self.stop_screen
+            .get()
+            .is_some_and(|at| self.refused.get() || at.elapsed() >= self.limit_background_grace)
     }
 
     /// Background agents, shells, and workflows go on reporting work after the refusal, and
@@ -1846,13 +1854,15 @@ impl LivePty {
         is_stop_screen(cls) && self.limit_grace_elapsed()
     }
 
-    /// Takes in what a complete frame shows of a refusal.
+    /// Takes in what a complete frame shows of a refusal, or of a turn after it.
     fn note_limit_menu(&self, cls: ScreenClassification) {
+        if at_work(cls) {
+            self.refused.set(false);
+        }
         if !is_stop_screen(cls) {
             self.stop_screen.set(None);
         } else if self.stop_screen.get().is_none() {
-            self.stop_screen
-                .set(Some(StopScreen::Since(Instant::now())));
+            self.stop_screen.set(Some(Instant::now()));
         }
     }
 
@@ -1955,7 +1965,7 @@ impl LivePty {
             return Some(PromptDelivery::Limited { reason, entered });
         }
         let view = ScreenView::read(self);
-        let native = self.native_activity();
+        let native = self.turn_activity();
         (native == SessionActivity::NeedsYou
             || (!entered && (native == SessionActivity::Working || at_work(view.classification)))
             || (!typed && shows_draft(to_vt_provider(self.provider), &self.screen))
@@ -3688,9 +3698,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.screen.drawn_since_resize()
                     {
                         judged_progress = active.native_progress;
-                        // Background work reports on beside a refusal. A report means
-                        // that the session moved on only once the refusal is gone.
-                        if is_limit_state(cls).is_none() {
+                        // Background work reports on after a refusal, and that ends no wait.
+                        if is_limit_state(cls).is_none() && !active.refused.get() {
                             self.own_wait.take();
                             writer_recheck = None;
                             park = None;
@@ -8434,7 +8443,7 @@ impl ScreenView {
             return unknown();
         }
         if is_stop_screen(classification) {
-            pty.stop_screen.set(Some(StopScreen::Taken));
+            pty.refused.set(true);
         }
         let dialog = vapor_vt::client_dialog_lines(provider, &lines);
         Self {
@@ -12604,6 +12613,7 @@ mod tests {
             native_progress: None,
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
+            refused: Cell::new(false),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -14705,23 +14715,29 @@ mod tests {
     /// Lets the refusal on the screen stand for the whole grace period.
     fn outlast(pty: &LivePty) {
         let since = Instant::now().checked_sub(pty.limit_background_grace);
-        pty.stop_screen.set(since.map(StopScreen::Since));
+        pty.stop_screen.set(since);
     }
 
     #[test]
     fn a_limit_once_taken_stands_beside_background_work() {
         use vapor_vt::samples::{
-            ANTIGRAVITY_IDLE, ANTIGRAVITY_USAGE_LIMIT, CLAUDE_IDLE, CLAUDE_LIMIT_MENU,
-            CLAUDE_LIMIT_WAIT, CODEX_IDLE, CODEX_USAGE_LIMIT,
+            ANTIGRAVITY_IDLE, ANTIGRAVITY_USAGE_LIMIT, ANTIGRAVITY_WORKING, CLAUDE_IDLE,
+            CLAUDE_LIMIT_MENU, CLAUDE_LIMIT_WAIT, CLAUDE_WORKING, CODEX_IDLE, CODEX_USAGE_LIMIT,
+            CODEX_WORKING,
         };
-        for (provider, limit, idle) in [
-            (ProviderKind::Claude, CLAUDE_LIMIT_MENU, CLAUDE_IDLE),
-            (ProviderKind::Claude, CLAUDE_LIMIT_WAIT, CLAUDE_IDLE),
-            (ProviderKind::Codex, CODEX_USAGE_LIMIT, CODEX_IDLE),
+        let claude = [CLAUDE_IDLE, CLAUDE_WORKING];
+        for (provider, limit, [idle, at_work]) in [
+            (ProviderKind::Claude, CLAUDE_LIMIT_MENU, claude),
+            (ProviderKind::Claude, CLAUDE_LIMIT_WAIT, claude),
+            (
+                ProviderKind::Codex,
+                CODEX_USAGE_LIMIT,
+                [CODEX_IDLE, CODEX_WORKING],
+            ),
             (
                 ProviderKind::Antigravity,
                 ANTIGRAVITY_USAGE_LIMIT,
-                ANTIGRAVITY_IDLE,
+                [ANTIGRAVITY_IDLE, ANTIGRAVITY_WORKING],
             ),
         ] {
             let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification);
@@ -14741,11 +14757,19 @@ mod tests {
             assert!(limited(&pty).is_none(), "{provider:?}");
             pty.draw(b"\x1b]7501;state=clear:id=worker/1\x07");
             assert!(limited(&pty).is_some(), "{provider:?}");
-            // Behind any other screen the same refusal is new, and the work can be a turn.
-            for frame in [idle, limit] {
+            // The results of that work can push the refusal off the screen.
+            pty.draw(idle.as_bytes());
+            pty.draw(b"\x1b]7501;state=working\x07");
+            assert!(limited(&pty).is_none(), "{provider:?}");
+            assert_eq!(pty.turn_activity(), SessionActivity::Idle, "{provider:?}");
+            pty.draw(limit.as_bytes());
+            assert!(limited(&pty).is_some(), "{provider:?}");
+            // After a turn the same refusal is new, and a report can mean another turn.
+            for frame in [at_work, limit] {
                 pty.draw(frame.as_bytes());
                 pty.draw(b"\x1b]7501;state=working\x07");
                 assert!(limited(&pty).is_none(), "{provider:?} {frame:?}");
+                assert_eq!(pty.turn_activity(), SessionActivity::Working);
             }
         }
     }
