@@ -29,6 +29,7 @@ fn known(path: &str) -> Value {
                 "vapor.native_session": {"id": "11223344-5566-7788-99aa-bbccddeeff00"}
             }
         }]),
+        "GET /v1/health" => json!({"status": FOLDER, "version": FOLDER}),
         "GET /v1/snapshot" => json!({
             "generated_at_secs": 1, "leases": [], "metadata": {},
             "accounts": [{
@@ -103,6 +104,7 @@ fn a_folders_name_is_printed_as_text_in_its_own_row() {
         said
     };
     for list in [
+        "daemon status",
         "sessions resume",
         "harness ls",
         "harness health",

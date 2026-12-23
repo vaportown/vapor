@@ -911,7 +911,12 @@ pub async fn status_daemon() -> Result<i32, String> {
     let launchctl_status: Option<LaunchctlStatus> = None;
 
     match &health {
-        Some(h) => println!("HTTP /v1/health:  {} (vapord {})", h.status, h.version),
+        // Any program can answer on that port.
+        Some(h) => println!(
+            "HTTP /v1/health:  {} (vapord {})",
+            crate::shared::label(&h.status),
+            crate::shared::label(&h.version)
+        ),
         None => println!("HTTP /v1/health:  unreachable"),
     }
 
