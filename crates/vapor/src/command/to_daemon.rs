@@ -24,6 +24,8 @@ pub(super) enum ToDaemon {
     Event(Box<PoolEvent>, Option<SyncSender<()>>),
     /// Which session this process runs.
     Register(Registration),
+    /// The daemon no longer knows this wrapper.
+    Restart,
     /// What became of the inbox message with this id.
     InboxSettled(String, &'static str),
 }
@@ -35,37 +37,39 @@ pub(super) enum Registration {
     Adopt(WithOptions<AdoptSessionRequest>),
 }
 
-/// A registration that the daemon doesn't have yet, and when it goes out again.
-struct Missed {
+/// Keep the latest registration after success too. The next daemon may
+/// have an older login or conversation, or no record of the session.
+struct Binding {
     registration: Registration,
-    at: Instant,
+    retry: Option<Instant>,
     pause: Duration,
 }
 
-/// Sends a registration. The daemon knows a session by it, so one that the daemon may take
-/// later is kept.
 async fn register(
     client: &VaporClient,
     registration: Registration,
     pause: Duration,
-) -> Option<Missed> {
-    let refused = match &registration {
-        Registration::Attach(id, request) => client.attach_launch(id, request).await.err(),
-        Registration::Adopt(request) => client.adopt_with_options(request).await.err(),
-    }?;
-    if refused.later {
-        let at = Instant::now() + pause;
-        return Some(Missed {
-            registration,
-            at,
-            pause: (pause * 2).min(REPORT_AGAIN),
-        });
-    }
-    if let Registration::Attach(id, _) = registration {
-        // The terminal is in raw mode: a bare newline would stair-step.
-        eprint!("vapor: warning: failed to attach session `{id}`: {refused}\r\n");
-    }
-    None
+) -> Option<Binding> {
+    let result = match &registration {
+        Registration::Attach(id, request) => client.attach_launch(id, request).await,
+        Registration::Adopt(request) => client.adopt_with_options(request).await,
+    };
+    let retry = match result {
+        Ok(_) => None,
+        Err(refused) if refused.later => Some(Instant::now() + pause),
+        Err(refused) => {
+            if let Registration::Attach(id, _) = registration {
+                // The terminal is in raw mode: a bare newline would stair-step.
+                eprint!("vapor: warning: failed to attach session `{id}`: {refused}\r\n");
+            }
+            return None;
+        }
+    };
+    Some(Binding {
+        registration,
+        retry,
+        pause: (pause * 2).min(REPORT_AGAIN),
+    })
 }
 
 /// The newest value of one part of the session. Only an unanswered report
@@ -112,7 +116,7 @@ pub(super) async fn tell(
     mut messages: UnboundedReceiver<ToDaemon>,
     settling: Arc<Mutex<InputPoll>>,
 ) {
-    let mut missed: Option<Missed> = None;
+    let mut binding: Option<Binding> = None;
     let mut activity: Option<Report> = None;
     let mut title: Option<Report> = None;
     loop {
@@ -121,17 +125,25 @@ pub(super) async fn tell(
             .flatten()
             .filter_map(|report| Some((report.retry?, report)))
             .min_by_key(|(at, _)| *at);
-        let next = missed
-            .as_ref()
-            .map(|m| m.at)
-            .or_else(|| due.as_ref().map(|r| r.0));
+        let registering = binding.as_ref().and_then(|b| b.retry);
+        let next = registering.or_else(|| due.as_ref().map(|r| r.0));
+        let receive = async {
+            tokio::select! {
+                biased;
+                // Apply queued changes, including a move or exit, before restoring state.
+                message = messages.recv() => message,
+                _ = client.daemon_restarted().notified() => Some(ToDaemon::Restart),
+            }
+        };
         let message = match next {
-            None => messages.recv().await,
-            Some(at) => match timeout_at(at, messages.recv()).await {
+            None => receive.await,
+            Some(at) => match timeout_at(at, receive).await {
                 Ok(message) => message,
                 Err(_) => {
-                    if let Some(waits) = missed.take() {
-                        missed = register(&client, waits.registration, waits.pause).await;
+                    if registering.is_some()
+                        && let Some(waits) = binding.take()
+                    {
+                        binding = register(&client, waits.registration, waits.pause).await;
                     } else if let Some((_, report)) = due {
                         report.send(&client).await;
                     }
@@ -141,14 +153,26 @@ pub(super) async fn tell(
         };
         match message {
             None => return,
-            Some(ToDaemon::Register(newer)) => missed = register(&client, newer, AGAIN).await,
+            Some(ToDaemon::Register(newer)) => binding = register(&client, newer, AGAIN).await,
+            Some(ToDaemon::Restart) => {
+                if let Some(last) = binding.take() {
+                    binding = register(&client, last.registration, AGAIN).await;
+                }
+                let now = Instant::now();
+                for report in [&mut activity, &mut title].into_iter().flatten() {
+                    // The persistent log can remember an ID even if the session
+                    // table lost that change. This is a fresh report of current state.
+                    report.id = None;
+                    report.retry = Some(now);
+                }
+            }
             Some(ToDaemon::Event(event, settled)) => {
                 match *event {
                     PoolEvent::SessionStatus { .. } => {
-                        Report::update(&mut activity, event, &client, missed.is_some()).await;
+                        Report::update(&mut activity, event, &client, registering.is_some()).await;
                     }
                     PoolEvent::SessionTitle { .. } => {
-                        Report::update(&mut title, event, &client, missed.is_some()).await;
+                        Report::update(&mut title, event, &client, registering.is_some()).await;
                     }
                     _ => {
                         // A move or exit retires any pending state of the previous client.
@@ -158,7 +182,7 @@ pub(super) async fn tell(
                         ) {
                             activity = None;
                             title = None;
-                            missed = None;
+                            binding = None;
                         }
                         let _ = client.emit_event(&event).await;
                     }
@@ -208,8 +232,18 @@ mod tests {
         }
         let mut body = vec![0; length];
         stream.read_exact(&mut body).await.unwrap();
-        let reply =
-            format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let result = if status == 200 && path == "POST /v1/sessions/adopt " {
+            serde_json::json!({"id":"task","prompt":"","title":"Session","provider":"claude",
+                "cwd":"/w","project":"w","rex_session":"r","state":"working","headline":"",
+                "created_at_secs":1,"updated_at_secs":2})
+            .to_string()
+        } else {
+            String::new()
+        };
+        let reply = format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}",
+            result.len()
+        );
         stream.write_all(reply.as_bytes()).await.unwrap();
         if body.is_empty() {
             return serde_json::Value::Null;
@@ -261,19 +295,24 @@ mod tests {
     }
 
     // Reserve the port so we can start the daemon after the wrapper.
-    fn wrapper() -> (TcpSocket, UnboundedSender<ToDaemon>, JoinHandle<()>) {
+    fn wrapper() -> (
+        TcpSocket,
+        UnboundedSender<ToDaemon>,
+        JoinHandle<()>,
+        VaporClient,
+    ) {
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let daemon = format!("http://{}", socket.local_addr().unwrap());
         let client = VaporClient::new(&daemon, None).unwrap();
         let (says, messages) = tokio::sync::mpsc::unbounded_channel();
-        let telling = tokio::spawn(tell(client, "s".into(), messages, Arc::default()));
-        (socket, says, telling)
+        let telling = tokio::spawn(tell(client.clone(), "s".into(), messages, Arc::default()));
+        (socket, says, telling, client)
     }
 
     #[tokio::test]
     async fn a_turn_that_ends_while_the_daemon_is_away_reports_idle_on_return() {
-        let (socket, says, telling) = wrapper();
+        let (socket, says, telling, _) = wrapper();
         let idle = activity(SessionActivity::Idle);
         offer(&says, idle.clone()).await;
         let title = |text: &str| PoolEvent::SessionTitle {
@@ -293,7 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_newer_status_replaces_a_failed_one_and_keeps_the_question() {
-        let (socket, says, telling) = wrapper();
+        let (socket, says, telling, _) = wrapper();
         let listener = socket.listen(8).unwrap();
         let working = activity(SessionActivity::Working);
         tokio::join!(offer(&says, working.clone()), async {
@@ -310,8 +349,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_gets_the_latest_registration_then_the_acknowledged_activity_and_title() {
+        let (socket, says, telling, client) = wrapper();
+        let listener = socket.listen(8).unwrap();
+        let path = "POST /v1/sessions/adopt ";
+        for (account, native) in [("claude:a", "first"), ("claude:b", "second")] {
+            let request = serde_json::json!({"pid": 11, "session_id": "s", "cwd": "/w",
+                "account_id": account, "provider": "claude", "native_session_id": native});
+            let registration = Registration::Adopt(serde_json::from_value(request).unwrap());
+            assert!(says.send(ToDaemon::Register(registration)).is_ok());
+            assert_eq!(
+                answer(&listener, path, 200).await["native_session_id"],
+                native
+            );
+        }
+        let idle = activity(SessionActivity::Idle);
+        let title = PoolEvent::SessionTitle {
+            session_id: SessionId("s".into()),
+            title: "Review tests".into(),
+        };
+        tokio::join!(offer(&says, idle.clone()), async {
+            answer(&listener, "GET /v2/meta ", 404).await;
+            assert_eq!(reported(&listener, 204).await, idle);
+        });
+        tokio::join!(offer(&says, title.clone()), async {
+            assert_eq!(reported(&listener, 204).await, title);
+        });
+
+        // The watch notices the restart. The client is idle and says nothing more.
+        client.daemon_restarted().notify_one();
+        let registration = answer(&listener, path, 503).await;
+        assert_eq!(registration["account_id"], "claude:b");
+        assert_eq!(registration["native_session_id"], "second");
+        assert_eq!(answer(&listener, path, 200).await, registration);
+        assert_eq!(reported(&listener, 204).await, idle);
+        assert_eq!(reported(&listener, 204).await, title);
+        drop(says);
+        telling.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_pending_status_does_not_keep_the_wrapper_alive() {
-        let (_socket, says, telling) = wrapper();
+        let (_socket, says, telling, _) = wrapper();
         offer(&says, activity(SessionActivity::Working)).await;
         let ended = PoolEvent::SessionEnded {
             session_id: SessionId("s".into()),
@@ -330,7 +409,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_registration_goes_out_until_the_daemon_takes_or_refuses_it() {
-        let (socket, says, telling) = wrapper();
+        let (socket, says, telling, _) = wrapper();
         let listener = socket.listen(8).unwrap();
         let registers = |pid: u32| {
             let request = serde_json::json!({"pid": pid, "session_id": "s", "cwd": "/w",

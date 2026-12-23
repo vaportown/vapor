@@ -289,6 +289,8 @@ pub(crate) struct Reports {
     // Other wrapper requests can span a successful report that renewed its role.
     wrapper_generation: Arc<AtomicU64>,
     wrapper_changed: tokio::sync::Notify,
+    /// One sender restores the session when the daemon forgets a known wrapper.
+    pub(super) restarted: tokio::sync::Notify,
     /// The waits before retrying a report that failed at once.
     retries: Vec<Duration>,
     /// The session token issued with the wrapper token, and its session, for the
@@ -366,6 +368,7 @@ impl Reports {
             next: AtomicU64::new(1),
             wrapper_generation: Arc::default(),
             wrapper_changed: tokio::sync::Notify::new(),
+            restarted: tokio::sync::Notify::new(),
             retries,
             session_token: std::sync::Mutex::new(None),
             connect_timeout: CONNECT_TIMEOUT,
@@ -523,6 +526,11 @@ impl Reports {
     }
 
     fn forget_roles(&self, state: &mut State, retrying: Option<&str>) {
+        if state.wrapper.is_some() {
+            // The approval watch can discover this while the client is idle.
+            // Keep a wakeup even if the sender is finishing another report.
+            self.restarted.notify_one();
+        }
         if let Some((_, session)) = state.wrapper.take()
             && let Some(attempt) = &mut state.enrollment
             && attempt.session == session
@@ -1353,6 +1361,7 @@ mod tests {
     // report through v1 and says why.
     #[tokio::test]
     async fn older_and_restarted_daemons_and_lost_answers() {
+        use futures_util::FutureExt;
         let (old, _) = mock(Arc::new(|_: &Seen| (404, json!({})))).await;
         let reports = Reports::new(None, false, None, vec![]);
         assert_eq!(reports.send(&old, &started("s1")).await, Sent::UseV1);
@@ -1393,6 +1402,7 @@ mod tests {
         let reports = Reports::new(Some(file.path()), false, None, vec![Duration::ZERO]);
         assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Accepted);
         let first_role = reports.wrapper_generation();
+        assert!(reports.restarted.notified().now_or_never().is_none());
         assert!(reports.session_token_for("s1").is_some());
         // The daemon restarts: it forgets w-1 and writes a new local token.
         std::fs::write(&file, "local-2").unwrap();
@@ -1402,12 +1412,14 @@ mod tests {
         };
         assert_eq!(reports.send(&ep, &titled).await, Sent::Accepted);
         assert_ne!(reports.wrapper_generation(), first_role);
+        assert!(reports.restarted.notified().now_or_never().is_some());
         // The old long poll can finish after this replacement. It cannot
         // invalidate either the replacement or a different session's pair.
         let renewed = reports.wrapper_generation();
         reports.refused_wrapper("s1", "w-1").await;
         reports.refused_wrapper("s2", "w-2").await;
         assert_eq!(reports.wrapper_generation(), renewed);
+        assert!(reports.restarted.notified().now_or_never().is_none());
         assert!(reports.holds_wrapper_token().await);
         // A replacement that did not issue a session role cannot reuse the old one.
         assert!(reports.session_token_for("s1").is_none());
@@ -1465,6 +1477,8 @@ mod tests {
         );
         // Debug output never shows the wrapper token.
         assert!(!format!("{reports:?}").contains("w-2"));
+        reports.refused_wrapper("s1", "w-2").await;
+        assert!(reports.restarted.notified().now_or_never().is_some());
         let _ = std::fs::remove_file(file);
     }
 
