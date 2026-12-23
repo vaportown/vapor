@@ -3640,7 +3640,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             unix_ms(active.started_at)
         };
         let adopted = handover.is_some();
-        drop(handover);
+        let messages = handover.map(|mut handed| handed.messages.take());
 
         active.heartbeat = Some(Arc::clone(&heartbeat.shared));
         let mut reserve_notice = renewal::ReserveNotice::default();
@@ -3735,6 +3735,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             inbox: Inbox::new(self.config.pace),
             link: inbox_link,
         };
+        if let Some(messages) = &messages {
+            inbox.goes_on(messages.as_deref());
+        }
         let mut view = ScreenView::default();
         let mut judged_progress = active.native_progress;
         let mut context = ConversationContext::new(&self.config);
@@ -5352,6 +5355,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         kept: self.kept.borrow().clone(),
                         home: self.home.get(),
                         declinable: self.declinable.get() || active.declinable.get() == Some(true),
+                        messages: Some(inbox.outcomes()),
                     };
                     let agreed = handover::confirms(&program, &handed);
                     // The daemon can have renewed these two during the check.

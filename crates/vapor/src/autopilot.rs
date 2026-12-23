@@ -1856,6 +1856,8 @@ pub use vapor_proto::selection_effects::{PREFIX as INBOX_PREFIX, inbox_line_with
 const INBOX_ENTER_ATTEMPTS: u32 = 3;
 /// How many message ids are remembered, so one offered again is not typed again.
 const INBOX_REMEMBERED: usize = 256;
+/// How many of them go along to a newer Vapor. The daemon hands out one message at a time.
+const INBOX_HANDED: usize = 16;
 /// Outcome of a message with nothing in it to type.
 pub const INBOX_EMPTY: &str = "empty";
 /// Outcome of a message whose bytes the client's terminal refused.
@@ -1872,6 +1874,18 @@ pub const INBOX_STALE: &str = "stale";
 pub const INBOX_TOO_LONG: &str = InboxSettle::TOO_LONG;
 /// The wrapper wrote to the client but could not confirm delivery.
 pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
+/// What another Vapor can say about a message. Any other word counts as unconfirmed.
+const INBOX_OUTCOMES: [&str; 9] = [
+    InboxSettle::SENT,
+    InboxSettle::LEFT_IN_EDITOR,
+    InboxSettle::EXPIRED,
+    INBOX_EMPTY,
+    INBOX_WRITE_FAILED,
+    INBOX_SESSION_ENDED,
+    INBOX_REFUSED,
+    INBOX_STALE,
+    INBOX_TOO_LONG,
+];
 
 // Mission effect addresses survive a daemon upgrade. Older daemons send these
 // same IDs without any separate field for the delivery policy.
@@ -1953,6 +1967,8 @@ pub struct Inbox {
     idle_since: Option<Instant>,
     typing: Option<InboxTyping>,
     unconfirmed: Option<InboxWrite>,
+    /// The Vapor before this one didn't say which messages it had.
+    unsure: bool,
 }
 
 #[cfg(test)]
@@ -1972,6 +1988,30 @@ impl Inbox {
             idle_since: None,
             typing: None,
             unconfirmed: None,
+            unsure: false,
+        }
+    }
+
+    /// What became of the last messages, for a newer Vapor that goes on with this session.
+    pub(crate) fn outcomes(&self) -> Vec<(String, String)> {
+        let earlier = self.remembered.len().saturating_sub(INBOX_HANDED);
+        let last = self.remembered.iter().skip(earlier);
+        last.filter_map(|id| {
+            let outcome = (*self.known.get(id)?)?;
+            Some((id.clone(), outcome.to_owned()))
+        })
+        .collect()
+    }
+
+    /// Goes on for an earlier Vapor. The daemon offers a message again if it never heard what
+    /// became of it, for example because it was restarting. Version 0.8.0 names no outcomes.
+    pub(crate) fn goes_on(&mut self, outcomes: Option<&[(String, String)]>) {
+        self.unsure = outcomes.is_none();
+        for (id, said) in outcomes.unwrap_or_default() {
+            let known = INBOX_OUTCOMES.into_iter().find(|known| **known == **said);
+            self.remember(id);
+            self.known
+                .insert(id.clone(), Some(known.unwrap_or(INBOX_UNCONFIRMED)));
         }
     }
 
@@ -2014,6 +2054,11 @@ impl Inbox {
         match self.known.get(&message.id) {
             Some(Some(outcome)) => self.settled.push_back((message.id, outcome)),
             Some(None) => {}
+            // It can stand in the conversation already, and an instruction must not run twice.
+            None if self.unsure && message.offered_before => {
+                self.remember(&message.id);
+                self.settle(message.id, INBOX_UNCONFIRMED);
+            }
             None => {
                 self.remember(&message.id);
                 // A person's reviewed line must arrive unchanged or be refused whole.
@@ -5540,6 +5585,39 @@ mod tests {
         inbox.offer(message("a", "first"));
         inbox.offer(message("b", "second"));
         assert_eq!(inbox.waiting.len(), 2);
+    }
+
+    /// The daemon can be away when a message has gone in. By the time it offers the message
+    /// again, a newer Vapor can have taken over the session.
+    #[test]
+    fn a_message_is_typed_once_across_an_update() {
+        let again = InboxMessage {
+            offered_before: true,
+            ..message(INBOX_ID, "Check lint failed.")
+        };
+        let mut before = Inbox::new(Pace::default());
+        before.offer(message("empty", ""));
+        before.remember(INBOX_ID);
+        before.settle(INBOX_ID.into(), InboxSettle::SENT);
+        before.offer(message("waits", "Not typed yet."));
+        let said = before.outcomes();
+        let one = |id: &str, outcome: &str| (id.to_owned(), outcome.to_owned());
+        assert_eq!(said, [one("empty", INBOX_EMPTY), one(INBOX_ID, "sent")]);
+
+        let next = |outcomes: Option<&[(String, String)]>, offered: InboxMessage| {
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.goes_on(outcomes);
+            inbox.offer(offered);
+            (inbox.waiting.len(), inbox.settled.pop_front())
+        };
+        let told = |outcome: &'static str| (0, Some((INBOX_ID.to_owned(), outcome)));
+        assert_eq!(next(Some(&said), again.clone()), told(InboxSettle::SENT));
+        let later = [one(INBOX_ID, "a word of a later release")];
+        assert_eq!(next(Some(&later), again.clone()), told(INBOX_UNCONFIRMED));
+        assert_eq!(next(None, again.clone()), told(INBOX_UNCONFIRMED));
+        // The session never had these.
+        assert_eq!(next(Some(&[]), again), (1, None));
+        assert_eq!(next(None, message(INBOX_ID, "New.")), (1, None));
     }
 
     #[test]
