@@ -419,16 +419,24 @@ fn prompt_echo_inner(
 }
 
 /// Whether a client draws `prompt` as the label that is all its editor shows. Claude Code does that
-/// with a paste of more than 800 characters, and Codex with one of more than 1,000. Neither shows a
-/// word of it, so this holds for a text that Vapor has pasted into an empty editor, for as long as
+/// with a paste of more than 800 characters, Codex with one of more than 1,000, and Antigravity has
+/// such a label, too. None shows a word of it, so this holds for a text that Vapor has pasted into an empty editor, for as long as
 /// nobody types. Vapor pastes one line: a label that counts lines stands for somebody else's text.
 fn folded(label: &str, prompt: &str) -> bool {
     // Half of what a client folds today. A short text is always drawn in its own words.
     const LONG: usize = 400;
     let long = prompt.chars().count();
     let between = |start: &str, end: &str| label.strip_prefix(start)?.strip_suffix(end);
+    let number = |text: &str| text.parse::<u32>().is_ok();
+    // Antigravity counts, too. Whether it counts letters or bytes isn't documented.
+    let counted = |text: &str| {
+        text.split_once(' ').is_some_and(|(pasted, count)| {
+            number(pasted) && (count.parse() == Ok(long) || count.parse() == Ok(prompt.len()))
+        })
+    };
     long > LONG
-        && (between("[Pasted text #", "]").is_some_and(|number| number.parse::<u32>().is_ok())
+        && (between("[Pasted text #", "]").is_some_and(number)
+            || between("[Pasted text #", " chars]").is_some_and(counted)
             || between("[Pasted Content ", " chars]")
                 .is_some_and(|count| count.parse::<usize>() == Ok(long)))
 }
@@ -1632,6 +1640,22 @@ mod tests {
             "[Image #1]",
         ] {
             assert_eq!(claude(other, &long), None, "{other}");
+        }
+        let wide = "é".repeat(500);
+        for (label, prompt, ours) in [
+            (format!("[Pasted text #1 {count} chars]"), &long, true),
+            (
+                format!("[Pasted text #1 {} chars]", count + 1),
+                &long,
+                false,
+            ),
+            (format!("[Pasted text #1 +{count} lines]"), &long, false),
+            (format!("[Pasted text #a {count} chars]"), &long, false),
+            ("[Pasted text #1 chars]".into(), &long, false),
+            ("[Pasted text #2 500 chars]".into(), &wide, true),
+            ("[Pasted text #2 1000 chars]".into(), &wide, true),
+        ] {
+            assert_eq!(folded(&label, prompt), ours, "{label}");
         }
         let codex = |editor: String| echo(ProviderKind::Codex, &editor, &long);
         let label = |count: usize| format!("[Pasted Content {count} chars]");
