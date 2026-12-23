@@ -3679,6 +3679,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut seen_conversation_resets = router.conversation_resets(active.provider);
         let mut warned_reset = None;
         let mut seen_conversation_enters = router.enters();
+        let mut look_at = active.started;
         let mut check_conversation_at: Option<Instant> = None;
         let mut check_conversation_retry_at: Option<Instant> = None;
         let mut reset_from_native_id: Option<String> = None;
@@ -5161,7 +5162,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 heartbeat.check_conversation();
             }
-            let copied = self.record_native_copy(&mut active, now);
+            let mut copied = self.record_native_copy(&mut active, now);
+            // Claude Code says which conversation it has open. The person's options can keep
+            // Vapor from naming the first one, and `/clear` and `/resume` open others.
+            if active.provider == ProviderKind::Claude && now >= look_at {
+                look_at = now + self.config.pace.copy_watch_every;
+                if let Some((id, _)) = failures.claude_session()
+                    && active.native_id.as_ref() != Some(&id)
+                {
+                    active.native_id = Some(id);
+                    copied = true;
+                }
+            }
             if copied
                 && let (Some(lease), Some(pid), Some(id)) = (
                     rotation.active_lease(),
