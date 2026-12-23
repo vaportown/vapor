@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -36,6 +36,7 @@ use vapor_providers::antigravity::{
 use vapor_providers::claude_usage::{ClaudeUsageReport, SummaryWindows, probe_claude_usage_sync};
 use vapor_providers::codex_rpc::{SIGNED_OUT, no_reading, probe_codex_usage_sync};
 use vapor_providers::reset_eligibility::{MeterChange, meter_change, session_renewed};
+use vapor_store::locks::Mutex;
 
 /// A client usually answers in one to three seconds, and in over ten on a Mac that builds and
 /// tests in other windows.
@@ -156,7 +157,7 @@ pub(crate) struct Payers(Mutex<BTreeMap<AccountId, String>>);
 impl Payers {
     const KEY: &str = "usage_payers";
 
-    fn known(&self) -> std::sync::MutexGuard<'_, BTreeMap<AccountId, String>> {
+    fn known(&self) -> vapor_store::locks::MutexGuard<'_, BTreeMap<AccountId, String>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 

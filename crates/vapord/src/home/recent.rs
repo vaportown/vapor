@@ -13,12 +13,12 @@ use crate::state::DaemonState;
 use futures_util::future::BoxFuture;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 use vapor_proto::home::{Now, Recent, Secs, Session};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
+use vapor_store::locks::Mutex;
 
 /// A session's record is read no more often than this.
 const PACE: Duration = Duration::from_millis(500);

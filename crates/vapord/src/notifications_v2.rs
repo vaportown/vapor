@@ -26,7 +26,7 @@
 //! person's, so these rules are one layer, not confinement.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -46,6 +46,7 @@ use vapor_notify::{
 };
 use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
+use vapor_store::locks::Mutex as StdMutex;
 use vapor_store::notifications::{ListQuery, NotificationRow, Step, StepReceipt, Write, fresh_id};
 
 use crate::connections::{from_session, outside_sessions};

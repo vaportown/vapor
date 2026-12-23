@@ -1302,13 +1302,17 @@ impl VaporStore {
             if waiting.is_empty() {
                 return Ok(None);
             }
-            // Keep a paused instruction queued under its original key. Other
-            // senders can still reach the wrapper while the mission waits.
+            // What a mission that waits has for its workers stays queued under its key. Other
+            // senders can still reach the wrapper.
             let mut withheld = std::collections::BTreeSet::new();
             for row in &waiting {
-                if row.source == "mission"
-                    && !crate::missions::may_tell(conn, &row.session, &row.id)?
-                {
+                let told = match row.source.as_str() {
+                    "mission" => crate::missions::may_tell(conn, &row.session, &row.id)?,
+                    // A check that failed gives a worker something to do too.
+                    "landing" => !crate::missions::rests(conn, &row.session)?,
+                    _ => true,
+                };
+                if !told {
                     withheld.insert(row.id.clone());
                 }
             }

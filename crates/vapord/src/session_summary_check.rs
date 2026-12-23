@@ -12,14 +12,12 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-};
+use std::{collections::VecDeque, sync::Arc};
 use vapor_proto::{
     TaskRecord, TaskState,
     chapters::{SessionSummaryCheck, SummaryGate, SummaryObservation},
 };
+use vapor_store::locks::Mutex;
 use vapor_store::summaries::automatic::Work;
 
 #[derive(Default)]

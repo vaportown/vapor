@@ -34,6 +34,7 @@ fn reading(at: u64, used: f64, resets: u64) -> UsageReading {
 fn meter(id: &str, readings: Vec<UsageReading>) -> Meter {
     Meter {
         id: id.into(),
+        client: Client::Claude,
         usable: true,
         readings,
         size: 1.0,
@@ -104,6 +105,15 @@ fn a() -> Meter {
 
 fn b() -> Meter {
     login("Claude B", 49.0, dec(21, 13), 0.8)
+}
+
+/// What the line says about these logins.
+fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
+    forecast(meters, now, reserve, true).all
+}
+
+fn curve(meters: &[Meter], now: u64, reserve: bool) -> Option<Curve> {
+    forecast(meters, now, reserve, true).curve
 }
 
 fn check(name: &str, meters: &[Meter], expected: Outlook) {
@@ -222,7 +232,7 @@ fn the_line_and_the_curve_count_points_of_the_same_full_week() {
         }
         .of(id)
     });
-    let curve = curves::all(&meters, NOW, false).unwrap();
+    let curve = curve(&meters, NOW, false).unwrap();
     assert_eq!(curve.past.last(), Some(&387));
     check("39% left", &meters, spare(21));
     let mut big = login("A", 92.0, expires, 0.0);
@@ -321,7 +331,7 @@ fn a_saved_reset_can_end_a_wait_only_while_the_credit_is_valid() {
         from_ref(&login),
         depleted(NOW + HOUR, eligible),
     );
-    let curve = curves::all(from_ref(&login), NOW, false).unwrap();
+    let curve = curve(from_ref(&login), NOW, false).unwrap();
     assert_eq!(&curve.ahead[..3], &[0, 0, 990]);
     login.credits = vec![eligible];
     check(
@@ -348,7 +358,7 @@ fn a_login_at_a_session_limit_joins_the_pool_when_the_limit_lifts() {
         &meters,
         depleted(NOW + HOUR / 2, until),
     );
-    let curve = curves::all(&meters, NOW, false).unwrap();
+    let curve = curve(&meters, NOW, false).unwrap();
     assert_eq!(&curve.ahead[..2], &[300, 290]);
 }
 
@@ -587,7 +597,7 @@ fn sessions_stop_at_the_reserve_and_resume_in_the_last_hour() {
         depleted(noon + HOUR, reset - HOUR)
     );
     // Start the curve halfway through the hour so it samples the released 10% before reset.
-    let curve = curves::all(&[work], noon + HOUR / 2, true).unwrap();
+    let curve = curve(&[work], noon + HOUR / 2, true).unwrap();
     assert_eq!(curve.ahead, [100, 100, 90]);
 }
 
@@ -674,7 +684,7 @@ fn a_new_login_has_no_speed_and_no_curve_before_there_is_something_to_measure() 
         let curves = [
             curves::week(&new, NOW),
             curves::day(&new, NOW),
-            curves::all(std::slice::from_ref(&new), NOW, false),
+            curve(std::slice::from_ref(&new), NOW, false),
         ];
         let speeds = [RECENT, USUAL].map(|look| speed(&new, NOW, look));
         (speeds, curves.map(|curve| curve.is_some()))
@@ -711,7 +721,7 @@ fn a_speed_needs_two_distinct_times_on_the_same_window() {
             read: NOW - 10 * HOUR,
         },
     );
-    assert_eq!(curves::all(&both, NOW, false), None);
+    assert_eq!(curve(&both, NOW, false), None);
 
     let reset = meter(
         "changed",
@@ -722,7 +732,7 @@ fn a_speed_needs_two_distinct_times_on_the_same_window() {
     );
     assert_eq!(speed(&reset, NOW, RECENT), None);
     assert_eq!(curves::week(&reset, NOW), None);
-    assert_eq!(curves::all(from_ref(&reset), NOW, false), None);
+    assert_eq!(curve(from_ref(&reset), NOW, false), None);
     assert!(!matches!(
         outlook(&[reset], NOW, false),
         Outlook::Spare { .. }
@@ -733,7 +743,7 @@ fn a_speed_needs_two_distinct_times_on_the_same_window() {
 fn a_pool_that_was_empty_for_days_keeps_its_curve() {
     let empty = |ago| reading(NOW - ago, 100.0, NOW + DAY);
     let readings = [70, 50, 0].map(|hours| empty(hours * HOUR));
-    let curve = curves::all(&[meter("a", readings.into())], NOW, false).unwrap();
+    let curve = curve(&[meter("a", readings.into())], NOW, false).unwrap();
     assert_eq!((curve.past.len(), curve.past.last()), (71, Some(&0)));
 }
 
@@ -941,12 +951,52 @@ proptest! {
         prop_assert!(lasts(&less, true) <= lasts(&less, false), "a reserve adds nothing");
     }
 
+    // [usage.forecast]
+    #[test]
+    fn what_each_client_does_adds_up_to_what_all_logins_do(
+        logins in prop::collection::vec((any_login(), 0..3usize), 1..6),
+    ) {
+        let each: Vec<_> = logins.iter().map(|(login, _)| *login).collect();
+        let mut meters = pool(&each);
+        for (meter, (_, client)) in meters.iter_mut().zip(&logins) {
+            meter.client = Client::ALL[*client];
+        }
+        if let Some(work) = demands(&meters, NOW) {
+            let (recent, usual) = speeds(&meters, NOW).unwrap();
+            let sum = |of: fn(&Demand) -> f64| work.iter().map(of).sum::<f64>();
+            prop_assert!((sum(|work| work.recent) - recent).abs() < NOTHING);
+            prop_assert!((sum(|work| work.usual) - usual).abs() < NOTHING);
+        }
+
+        let end = |outlook: &Outlook| match *outlook {
+            Outlook::Empty { .. } => NOW,
+            Outlook::Depleted { at, .. } => at,
+            Outlook::OnPace { .. } | Outlook::Spare { .. } => u64::MAX,
+            other => panic!("{other:?}"),
+        };
+        let [moves, stays] = [true, false].map(|crosses| forecast(&meters, NOW, false, crosses));
+        for said in [&moves, &stays] {
+            let all = end(&said.all);
+            for (client, own) in &said.clients {
+                let known = meters.iter().filter(|m| m.client == *client);
+                let known = known.filter_map(|m| m.readings.last()?.weekly.resets_at_secs);
+                // Nobody knows how long a client lasts after its last reset.
+                prop_assert!(end(own) <= all || known.max().unwrap() <= all);
+                prop_assert!(said.clients.len() > 1 || *own == said.all);
+            }
+        }
+        prop_assert!(end(&moves.all) <= end(&stays.all));
+        for (client, own) in &moves.clients {
+            prop_assert!(end(own) <= end(&stays.clients[client]), "{client:?}");
+        }
+    }
+
     #[test]
     fn the_curve_of_all_logins_ends_where_the_line_says(
         logins in prop::collection::vec(any_login(), 1..5),
     ) {
         let meters = pool(&logins);
-        let curve = curves::all(&meters, NOW, false).unwrap();
+        let curve = curve(&meters, NOW, false).unwrap();
         let left = |hours: u64| curve.ahead.get(usize::try_from(hours).unwrap().checked_sub(1)?);
         let line = outlook(&meters, NOW, false);
         if let Outlook::Spare { percent, .. } = line {

@@ -5,9 +5,10 @@
 //! latest state per subject that reconciliation compares with.
 
 use super::VaporStore;
+use crate::locks::{Mutex, MutexGuard};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 use std::collections::BTreeMap;
-use std::sync::{Arc, MutexGuard, TryLockError};
+use std::sync::{Arc, TryLockError};
 use std::time::{Duration, Instant};
 use vapor_events::{
     Append, Event, EventType, Page, Recorded, Refs, Retention, Subject, Timestamp, Trust, gap_after,
@@ -673,7 +674,7 @@ fn seq_of(row: &SqlRow) -> Option<u64> {
 
 /// Takes the store's lock, giving up at `deadline`.
 pub(crate) fn lock_until<'a, T>(
-    lock: &'a std::sync::Mutex<T>,
+    lock: &'a Mutex<T>,
     deadline: &Deadline,
 ) -> Result<MutexGuard<'a, T>, String> {
     loop {
