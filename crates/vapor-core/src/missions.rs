@@ -869,12 +869,17 @@ pub fn manager_model(client: Client, _repairs: u32) -> Option<Family> {
 
 /// What a model may read of a log entry. The model can run on another login than the worker that
 /// saw a password and wrote it down. What the person or the chat wrote stays whole, because the
-/// manager passes it on to workers. Of an answer, that is the part behind the question.
+/// manager passes it on to workers. Of an answer, that is the part behind the question. A
+/// session that asked has its answer already, and the person may have picked its own words.
 #[must_use]
 pub fn for_a_model(entry: &Entry) -> String {
     let text = &entry.text;
     let own = match (&entry.author, entry.kind) {
-        (Author::Person, EntryKind::Answer) if text.ends_with(NO_ANSWER) => None,
+        (Author::Person, EntryKind::Answer)
+            if entry.session.is_some() || text.ends_with(NO_ANSWER) =>
+        {
+            None
+        }
         (Author::Person, EntryKind::Answer) => text.rfind(ANSWER),
         (Author::Person | Author::Chat, _) => Some(0),
         _ => None,

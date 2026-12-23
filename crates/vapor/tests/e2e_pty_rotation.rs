@@ -2824,6 +2824,119 @@ exit 8
         weekly_menu_beside_a_workflow(true);
     }
 
+    /// Runs a Claude session that waits at its limit while its background workflow says ten
+    /// times a second that it works. A second and a half later its own login has room again,
+    /// long before the reset that the screen names. With `hidden`, the refusal is only a row of
+    /// the conversation, and a result of the workflow pushes it off the screen before that.
+    fn own_login_has_room_beside_a_workflow(hidden: bool) {
+        let dir = unique_temp_dir("own-login-workflow");
+        let profile = dir.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let shows = |name: &str, frame: &str| frame_file(&dir, name, frame);
+        let limit = if hidden {
+            samples::CLAUDE_LIMIT_HISTORY.to_owned()
+        } else {
+            weekly_limit_menu(1)
+        };
+        let result = samples::CLAUDE_LIMIT_HISTORY.replace(
+            "resets 3pm\r\n",
+            "resets 3pm\r\n\r\n⏺ Agent \"Check the prices\" completed\r\n",
+        );
+        let client = dir.join("client");
+        write_executable_script(
+            &client,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 1
+down=$(printf '\033[B')
+enter=$(printf '\r')
+cat '{limit}'
+n=0
+waited=0
+at={at}
+while [ "$n" -lt 150 ]; do
+  n=$((n + 1))
+  printf '\033]7501;state=working:id=workflow:app=claude-code:progress=%d\007' "$n"
+  [ ! -e waits ] || waited=$((waited + 1))
+  if [ "$waited" -eq 3 ] && [ -n '{hidden}' ]; then cat '{result}'; fi
+  [ "$waited" -ne 15 ] || : > room
+  key=$(dd bs=4096 count=1 2>/dev/null)
+  case "$at$key" in
+    menu | prompt) ;;
+    "menu$down") cat '{second}' ;;
+    "menu$enter") cat '{waiting}'; at=prompt ;;
+    menu*) exit 9 ;;
+    *) printf '%s' "${{key%"$enter"}}" >> typed ;;
+  esac
+  case "$at$key" in
+    "prompt$enter") [ ! -e typed ] || {{ cat '{working}'; exit 0; }} ;;
+    prompt*"$enter") cat '{working}'; exit 0 ;;
+  esac
+done
+exit 8
+"#,
+                at = if hidden { "prompt" } else { "menu" },
+                hidden = if hidden { "yes" } else { "" },
+                limit = shows("limit", &limit),
+                result = shows("result", &result),
+                second = shows("second", &weekly_limit_menu(2)),
+                waiting = shows("waiting", samples::CLAUDE_LIMIT_WAIT),
+                working = shows("working", samples::CLAUDE_WORKING),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut login = make_claude_account("claude:a", "Account A", &profile);
+        login.usage = Some(claude_reading(1_200, 20, 38));
+        store.upsert_account(login.clone()).unwrap();
+        login.usage = Some(claude_reading(0, 0, 0));
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.pace.limit_background_grace = Duration::from_millis(120);
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let waits = dir.join("waits");
+        let screen = SharedBuf::default();
+        let outcome =
+            PtySessionRunner::new(config, ChangingPool::new(store, dir.join("room"), login))
+                .with_event_callback(move |event| {
+                    if matches!(event, PoolEvent::SwitchMissed(_)) {
+                        fs::write(&waits, "").unwrap();
+                    }
+                    sink(event);
+                })
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .run_with_writer(screen.clone(), None)
+                .unwrap();
+        let screen = screen.as_string();
+        assert_eq!(
+            fs::read_to_string(dir.join("typed")).unwrap_or_default(),
+            CONTINUE_PROMPT,
+            "the login had room, and the session stood there:\n{screen}"
+        );
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert_eq!(
+            missed(&events.lock().unwrap()),
+            [("claude:a", SwitchMissedWhy::NoRoom)],
+            "{screen}"
+        );
+    }
+
+    /// Claude's own wait ends at the reset that it names. A free reset that Vapor claims gives
+    /// the login room within seconds, and the workflow's reports don't stand in the way.
+    fn real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow() {
+        own_login_has_room_beside_a_workflow(false);
+    }
+
+    /// The session waits on when its refusal is out of sight.
+    fn real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal() {
+        own_login_has_room_beside_a_workflow(true);
+    }
+
     /// What Claude Code and Codex ask of the terminal at their start: the mouse with every
     /// movement, and the focus.
     const REPORTS_ON: &str = r"printf '\033[?1000h\033[?1002h\033[?1003h\033[?1004h\033[?1006h'";
@@ -2913,6 +3026,60 @@ exit 8
         } else {
             None
         }
+    }
+
+    /// After the hangup Claude Code stops the shells that it started, and needs up to a second
+    /// and a half for it. Killed before that, it leaves them running without an owner.
+    fn real_pty_the_old_client_has_time_to_end_after_a_move() {
+        let dir = unique_temp_dir("old-client-ends");
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"] {
+            let profile = dir.join(format!("profile-{id}"));
+            fs::create_dir_all(&profile).unwrap();
+            store
+                .upsert_account(make_claude_account(id, id, &profile))
+                .unwrap();
+        }
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, next) = (dir.join("first"), dir.join("next"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\ntrap 'sleep 0.6; : > ended; exit 0' HUP\n\
+                 stty -echo\ncat '{limit}'\nwhile :; do sleep 0.05; done\n"
+            ),
+        );
+        write_executable_script(
+            &next,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n\
+                 n=0\nwhile [ ! -e ended ]; do\n  n=$((n + 1))\n  \
+                 [ \"$n\" -lt 100 ] || exit 7\n  sleep 0.05\ndone\n"
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    &next
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert_eq!(outcome.active_account_id.0, "next", "{screen}");
+        assert_eq!(
+            outcome.exit_code, 0,
+            "the old client was killed before it had stopped its shells:\n{screen}"
+        );
     }
 
     const LIMITS_ON_SCREEN: [(ProviderKind, &str); 2] = [
@@ -11827,7 +11994,7 @@ printf '%s' "$line" > received
         }
     }
 
-    /// A pool in which one login changes once the file `when` exists.
+    /// A pool in which one login changes once the file `when` exists, read at that moment.
     struct ChangingPool {
         store: LocalPoolStore,
         when: PathBuf,
@@ -11842,8 +12009,11 @@ printf '%s' "$line" > received
 
         fn change(&self) {
             if self.when.exists()
-                && let Some(account) = self.then.lock().unwrap().take()
+                && let Some(mut account) = self.then.lock().unwrap().take()
             {
+                if let Some(usage) = &mut account.usage {
+                    usage.observed_at_secs = claude_reading(0, 0, 0).observed_at_secs;
+                }
                 self.store.upsert_account(account).unwrap();
             }
         }
@@ -12287,6 +12457,9 @@ exit 8
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
+        real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
+        real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
+        real_pty_the_old_client_has_time_to_end_after_a_move,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,

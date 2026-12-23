@@ -34,6 +34,7 @@ use vapor_providers::session_options::WithOptions;
 use crate::events_v2::{Guard, HostRule, record_harness_changed};
 use crate::logins::{By, ByThePerson, read_new};
 use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
+use crate::tokens::Writer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const DEFAULT_HOLD_REASON: &str = "held by operator";
@@ -117,7 +118,7 @@ pub(crate) fn local_person_refusal(
     peer: Option<Peer>,
 ) -> Option<Response> {
     match guard.authenticated_writer(headers, peer) {
-        Ok(crate::tokens::Writer::Person) => {}
+        Ok(Writer::Person) => {}
         Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
         Err((status, _)) => return Some(status.into_response()),
     }
@@ -1052,10 +1053,10 @@ async fn dispatch_task(
     Ok(Json(state.presented_dispatch(response)))
 }
 
-/// Whether the caller sent the person's token, or a session's from inside that session. What the
-/// person asked for and what a client asks the person can hold a password. Other programs read
-/// the record of a session without them.
-struct Known(bool);
+/// Who sent the person's token, or a session's from inside that session. What the person asked
+/// for and what a client asks the person can hold a password. Only the person and the session
+/// itself read them in its record. Other programs read the record without them.
+struct Known(Option<Writer>);
 
 impl FromRequestParts<DaemonState> for Known {
     type Rejection = std::convert::Infallible;
@@ -1073,17 +1074,24 @@ impl FromRequestParts<DaemonState> for Known {
         // Finding the program behind a session's token can take long on a busy computer.
         let known = crate::blocking::run(move || {
             let peer = peer.map(|peer| peer.named_by(&headers));
-            guard.is_some_and(|guard| guard.authenticated_writer(&headers, peer).is_ok())
+            guard?.authenticated_writer(&headers, peer).ok()
         });
-        Ok(Self(known.await.unwrap_or(false)))
+        Ok(Self(known.await.ok().flatten()))
     }
 }
 
 impl Known {
     /// Takes out of `task` what this caller doesn't read.
     fn limit(&self, task: &mut TaskRecord) {
-        if self.0 {
-            return;
+        let session = task.session_id.as_ref();
+        match &self.0 {
+            Some(Writer::Person) => return,
+            Some(Writer::Session { session: by } | Writer::Wrapper { session: by })
+                if session.is_some_and(|session| session.0 == *by) =>
+            {
+                return;
+            }
+            _ => {}
         }
         task.prompt.clear();
         if let Some(asks) = &mut task.attention {
@@ -1818,12 +1826,14 @@ mod tests {
     async fn only_a_known_caller_reads_the_texts_of_a_session() {
         use axum::body::{Body, to_bytes};
         use tower::ServiceExt;
-        use vapor_proto::{AttentionKind, SessionActivity, TaskAttention};
+        use vapor_proto::{
+            AttachTaskRequest, AttentionKind, SessionActivity, SessionId, TaskAttention,
+        };
 
         let state = DaemonState::new(Default::default(), None, None);
         state.set_local_token("person".into());
         let read = async |path: &str, token: &str, program: u32| {
-            let request = Request::get(format!("/v1/tasks{path}"))
+            let request = Request::get(format!("/v1/{path}"))
                 .header("authorization", format!("Bearer {token}"))
                 .extension(ConnectInfo(Peer::Process(program)))
                 .body(Body::empty())
@@ -1839,17 +1849,32 @@ mod tests {
 
         // The wrapper of a new pane has no token, and needs what it sends to its client.
         let mut task = crate::missions::bench::task("one");
+        task.title = "Move the database".into();
         task.prompt = texts[0].into();
         let resume = serde_json::json!({"id": "c", "prompt": texts[1]});
         task.facets.insert(vapor_proto::RESUME_FACET.into(), resume);
         state.hold_tasks().upsert(task);
-        assert_eq!(held(&read("/one", "", here).await), [true, true, false]);
-        assert_eq!(held(&read("", "", here).await), [false; 3]);
+        assert_eq!(
+            held(&read("tasks/one", "", here).await),
+            [true, true, false]
+        );
+        assert_eq!(held(&read("tasks", "", here).await), [false; 3]);
 
         let attach = local_wrapper(&state);
         let session = attach.session_id.clone();
         state.attach_task("one", attach).await.unwrap().unwrap();
-        let (wrapper, _) = state.tokens().issue(&session.0, "report").unwrap().unwrap();
+        // The token of another session opens only that session's texts.
+        state
+            .hold_tasks()
+            .upsert(crate::missions::bench::task("two"));
+        let next = AttachTaskRequest {
+            session_id: SessionId("another".into()),
+            rex_block: Some("block:2".into()),
+            ..local_wrapper(&state)
+        };
+        state.attach_task("two", next).await.unwrap().unwrap();
+        let issue = |session: &str| state.tokens().issue(session, "report").unwrap().unwrap();
+        let ((wrapper, own), (_, other)) = (issue(&session.0), issue("another"));
         let asks = TaskAttention {
             kind: AttentionKind::Permission,
             message: "Allow Bash: mysql --password=hunter2".into(),
@@ -1866,17 +1891,26 @@ mod tests {
                 attention,
                 detail: None,
             });
-            for path in ["", "/one"] {
-                for (token, program) in [("", here), ("guess", here), (&*wrapper, elsewhere)] {
+            for path in ["tasks", "tasks/one"] {
+                for (token, program) in [
+                    ("", here),
+                    ("guess", here),
+                    (&*wrapper, elsewhere),
+                    (&*other, here),
+                ] {
                     let body = read(path, token, program).await;
                     assert_eq!(held(&body), [false; 3], "{body}");
                     assert!(body.contains("Allow Bash: mysql"), "{body}");
                 }
-                for (token, program) in [("person", elsewhere), (&*wrapper, here)] {
+                for (token, program) in [("person", elsewhere), (&*wrapper, here), (&*own, here)] {
                     let body = read(path, token, program).await;
                     assert_eq!(held(&body), [true; 3], "{body}");
                 }
             }
+            // A search asks for no token.
+            let found = read("search?q=database", "", here).await;
+            assert_eq!(held(&found), [false; 3], "{found}");
+            assert!(found.contains("Allow Bash: mysql"), "{found}");
         }
     }
 
