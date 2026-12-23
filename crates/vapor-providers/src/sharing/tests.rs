@@ -1071,6 +1071,40 @@ fn a_memory_folder_that_the_person_chose_stays() {
     assert!(!added(&[], &["--settings", chosen]));
 }
 
+/// Claude Code deletes conversations after 30 days, or after as many as its settings say.
+#[test]
+fn a_login_keeps_its_conversations_as_long_as_before() {
+    let settings = |days: Option<u64>| {
+        let days = days.map(|days| ("cleanupPeriodDays", days));
+        serde_json::to_string(&BTreeMap::from_iter(days)).unwrap()
+    };
+    let added = |own: u64, first: Option<u64>, project: Option<u64>| {
+        let two = Two::claude(
+            &[("settings.json", &settings(first))],
+            &[("settings.json", &settings(Some(own)))],
+        );
+        let project = settings(project);
+        let app = [
+            ("app/.git/HEAD", ""),
+            ("app/.claude/settings.json", &project),
+        ];
+        write(two.folder.path(), &app);
+        two.share().unwrap();
+        let start = two.start_in("app", &["--continue"]).argv;
+        let settings = start.last().unwrap();
+        // The subscription pays, as without the setting.
+        assert!(crate::approval_hook::is_vapor_claude_settings(settings));
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        settings["cleanupPeriodDays"].as_u64()
+    };
+    assert_eq!(added(3_650, None, None), Some(3_650));
+    assert_eq!(added(20, Some(7), None), Some(20));
+    // They stay at least as long without a word from Vapor.
+    assert_eq!(added(20, None, None), None);
+    assert_eq!(added(90, Some(90), None), None);
+    assert_eq!(added(90, Some(7), Some(100)), None);
+}
+
 #[test]
 fn a_start_leaves_out_servers_that_would_end_it() {
     let good = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;

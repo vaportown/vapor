@@ -19,6 +19,8 @@ After **Use them** or **Share**, Vapor waits until no session runs on that login
 2. It moves the login's own files into the folder `before-sharing` beside them. It deletes nothing.
 3. It links to the files of the first login. A permission rule that you add on one login counts on all of them.
 
+Claude Code deletes conversations after 30 days, or after the number of days in `cleanupPeriodDays`. If the login's own number was higher, sessions that Vapor starts there keep using it.
+
 To give every login a new rule or skill, add it to the folder of the first one. In a session on another login, `claude mcp add` adds a server to that login only. To have the server everywhere, run the command in a terminal where `CLAUDE_CONFIG_DIR` isn't set.
 
 ## Keep a work login separate

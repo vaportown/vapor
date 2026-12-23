@@ -3,7 +3,8 @@
 
 //! What a link can't carry into another login goes along with each start of its client: the
 //! person's servers, the project's memory, where the plugins are, and which hooks they trust.
-//! Where Codex keeps its record of conversations stays as the login had it.
+//! Where Codex keeps its record of conversations stays as the login had it, and how long Claude
+//! Code keeps them never gets shorter.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +20,7 @@ const RECORD: &str = "sqlite_home=";
 /// Claude Code calls it a cache, but it is the whole folder with the plugins.
 const PLUGIN_FOLDER: &str = "CLAUDE_CODE_PLUGIN_CACHE_DIR";
 const MEMORY: &str = "autoMemoryDirectory";
+const PERIOD: &str = "cleanupPeriodDays";
 
 /// Prepares the start of a client on a login that shares. A problem here never stops the start.
 pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
@@ -46,6 +48,9 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
             let servers = servers::option(&login, options, project(cwd).as_deref(), &company);
             if let Some(memory) = memory(&login, cwd) {
                 claude_settings::put(&mut spec.argv, MEMORY, memory.into());
+            }
+            if let Some(days) = own_period(&login, cwd) {
+                claude_settings::put(&mut spec.argv, PERIOD, days.into());
             }
             servers.into_iter().collect()
         }
@@ -105,6 +110,21 @@ pub(super) fn memory(login: &Login, cwd: &Path) -> Option<String> {
     let project = claude::slug_for_cwd(project(cwd)?.to_str()?);
     let memory = login.from.join("projects").join(project).join("memory");
     memory.to_str().map(str::to_owned)
+}
+
+/// How many days this login's own settings kept its conversations, if that is longer than what
+/// counts there since it uses the first one's. Claude Code deletes older ones by itself.
+fn own_period(login: &Login, cwd: &Path) -> Option<u64> {
+    let named = |file: &Path| {
+        let settings = fs::read(file).ok()?;
+        let settings: serde_json::Value = serde_json::from_slice(&settings).ok()?;
+        settings[PERIOD].as_u64()
+    };
+    let own = named(&login.folder.join(BEFORE).join("settings.json"))?;
+    let files = claude_settings::files(Some(login.folder.to_owned()), cwd);
+    // Without a number it keeps them for 30 days.
+    let days = files.iter().filter_map(|file| named(file)).max();
+    (own > days.unwrap_or(30)).then_some(own)
 }
 
 /// The setting that says for this login which hooks the person trusts in the first one. Codex
