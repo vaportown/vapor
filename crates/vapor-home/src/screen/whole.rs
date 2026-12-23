@@ -532,7 +532,7 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     }
 }
 
-// [usage.first-run]
+// [settings.first-run]
 #[test]
 fn the_first_screen_says_its_name_and_what_enter_does() {
     for (cols, rows) in [(30, 24), (36, 24), (54, 30), (80, 12), (104, 39), (156, 82)] {
@@ -1019,7 +1019,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
     for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
@@ -1395,7 +1395,7 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     assert_eq!((screen.board, screen.focus), (false, Which::Queue));
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
     for (cols, rows) in [(104, 39), (156, 82), (315, 87)] {
