@@ -8025,13 +8025,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let had = self.find_account(&resume.account);
             let had = had.unwrap_or_else(|_| account.clone());
             // Up to 0.7.85 Vapor saved the ID that the conversation had before Claude Code
-            // copied it for this login.
+            // copied it for this login. Of several copies, another pane can have one, and two
+            // clients never write to one conversation.
             if had.provider == ProviderKind::Claude
                 && let Some(profile) = provider_config_dir(&had, had.provider)
-                && let Some(live) =
-                    claude::goes_on(&[profile], &resume.id, |_, other_login| other_login)
+                && let [copy] = &claude::copied_for_login(&profile, &resume.id)[..]
             {
-                resume.id = live.id().to_owned();
+                resume.id = copy.clone();
             }
             // Say so here: a client given an unknown id can start a new conversation.
             if !restoring && verified_conversation(&self.config, &had, &resume).is_none() {
