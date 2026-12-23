@@ -7,6 +7,7 @@
 use super::*;
 use crate::home::actions::lost_pane;
 use crate::missions::bench::{git, task};
+use crate::missions::closed_to;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::process::Command;
@@ -2323,8 +2324,21 @@ fn a_worker_moves_only_to_a_client_with_a_model_that_its_mission_allows() {
     assert_eq!(moves(ProviderKind::Claude), there);
     allow(&[Family::Opus]);
     assert_eq!(moves(ProviderKind::Claude), None);
+    // Some wrappers ask for the other client by its name.
+    assert_eq!(moves(ProviderKind::Codex), None);
     allow(&[Family::Opus, Family::Astra]);
     assert_eq!(moves(ProviderKind::Claude), there);
+
+    // It has moved. It goes on there whatever the list says, and goes back only if the list
+    // allows the model that it had before.
+    bed.stand
+        .change(&session, |t| t.provider = ProviderKind::Codex);
+    let closed = || bed.stand.tokio.block_on(closed_to(&state, &wrapper));
+    allow(&[Family::Opus]);
+    assert_eq!(moves(ProviderKind::Codex), there);
+    assert!(closed().is_empty());
+    allow(&[Family::Astra]);
+    assert_eq!(closed(), [full.clone()]);
 }
 
 #[test]
