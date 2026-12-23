@@ -928,7 +928,8 @@ impl Status {
                     .as_deref()
                     .or(report.title.as_deref())
                     .map(str::trim)
-                    .filter(|text| !text.is_empty());
+                    // Claude Code says "dialog open" about every dialog.
+                    .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case("dialog open"));
                 Self::needs_you(kind, said.unwrap_or(fallback))
             }
         }
@@ -3410,10 +3411,13 @@ mod tests {
     #[test]
     fn client_reports_map_to_statuses() {
         let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "");
-        assert_eq!(
-            Status::from_report(&report),
-            Status::needs_you(AttentionKind::Question, "Waiting for your answer")
-        );
+        for says_nothing in [None, Some("dialog open".to_string())] {
+            report.message = says_nothing;
+            assert_eq!(
+                Status::from_report(&report),
+                Status::needs_you(AttentionKind::Question, "Waiting for your answer")
+            );
+        }
         report.kind = Some(BlockedKind::Permission);
         report.message = Some("Allow Bash: cargo test".to_string());
         assert_eq!(

@@ -84,6 +84,16 @@ fn footer_model(row: &str) -> Option<(&str, bool)> {
     .then_some((model, native_mode))
 }
 
+/// The model and its effort alone, as the client draws them under a picker of its own.
+pub(crate) fn only_model(row: &str) -> bool {
+    rsplit_once_hint_sep(row.trim()).is_some_and(|(model, effort)| {
+        ["Claude ", "Gemini ", "GPT "]
+            .iter()
+            .any(|name| model.starts_with(name))
+            && EFFORTS.contains(&effort.trim())
+    })
+}
+
 /// Bind a retry to the complete notice above its editor, even as the draft
 /// replaces the empty prompt. Text in the draft cannot supply the error ID.
 pub(crate) fn gemini_editor(lines: &[String]) -> Option<String> {
@@ -609,13 +619,7 @@ fn pro_picker(lines: &[String]) -> bool {
     let Some(reset) = wait.trim().strip_prefix("Wait until quota resets ") else {
         return false;
     };
-    let Some((model, effort)) = rsplit_once_hint_sep(footer.trim()) else {
-        return false;
-    };
-    ["Claude ", "Gemini ", "GPT "]
-        .iter()
-        .any(|name| model.starts_with(name))
-        && EFFORTS.contains(&effort.trim())
+    only_model(footer)
         && rule(top.trim())
         && input.trim() == ">"
         && top.trim() == bottom.trim()
@@ -674,6 +678,11 @@ pub(crate) struct ComposerRows<'a> {
 /// be the last composer on the current screen.
 pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
     read_composer_rows(lines, true)
+}
+
+/// Whether `lines`, a screen without the footer, end in the editor.
+pub(crate) fn ends_in_editor(lines: &[String]) -> bool {
+    read_composer_rows(lines, false).is_some()
 }
 
 fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<ComposerRows<'_>> {
