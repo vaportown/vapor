@@ -71,7 +71,7 @@ fn identity(folder: &Path) -> Option<(u64, u64)> {
     directory_identity(&folder.symlink_metadata().ok()?)
 }
 
-// Match manager_turn::Forget, including its allowance for filesystem timestamps.
+// As in manager_turn::Forget, only remove a conversation from this turn.
 pub(super) fn run(mut command: Command, brain: &Path, id: &str, began: SystemTime) {
     let folder = brain.join(id);
     let Ok(at) = fs::symlink_metadata(&folder) else {
@@ -81,7 +81,7 @@ pub(super) fn run(mut command: Command, brain: &Path, id: &str, began: SystemTim
         return;
     };
     let made = at.created().or_else(|_| at.modified());
-    if made.is_ok_and(|made| made + Duration::from_secs(2) >= began) {
+    if made.is_ok_and(|made| made >= began) {
         let until = Instant::now() + Duration::from_secs(60);
         let _ = capture(command.arg(id), 1024 * 1024, || Instant::now() >= until);
         if identity(&folder) == Some(original) {
