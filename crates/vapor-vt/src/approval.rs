@@ -33,9 +33,9 @@
 use crate::classify::ProviderKind;
 use crate::folder_question::FolderStep;
 use crate::rows::{
-    contains_ci, ends_with_ci, eq_norm_words, eq_norm_words_iter, hint_clauses, hint_eq_clauses,
-    indent, reach, split_once_ci, split_once_norm, starts_with_ci, strip_prefix_ci,
-    strip_prefix_norm, strip_suffix_ci, strip_suffix_norm,
+    above_title_rule, contains_ci, ends_with_ci, eq_norm_words, eq_norm_words_iter, hint_clauses,
+    hint_eq_clauses, indent, reach, split_once_ci, split_once_norm, starts_with_ci,
+    strip_prefix_ci, strip_prefix_norm, strip_suffix_ci, strip_suffix_norm,
 };
 use crate::screen::VtScreen;
 
@@ -214,8 +214,14 @@ impl ApprovalRequest {
     pub fn could_be(&self, other: &Self) -> bool {
         // Another width breaks the rows in other places.
         let compact = |text: &str| -> String { text.split_whitespace().collect() };
+        // Antigravity puts three dots after the last row that fits.
+        let seen = |part: &str| {
+            let mut rows = compact(part);
+            rows.truncate(rows.strip_suffix("...").map_or(rows.len(), str::len));
+            rows
+        };
         let holds = |whole: &Self, part: &str| {
-            let part = compact(part);
+            let part = seen(part);
             compact(&whole.summary).contains(&part)
                 || match &whole.shown {
                     Some(shown) => compact(&shown.text).contains(&part),
@@ -230,7 +236,7 @@ impl ApprovalRequest {
                 (Some(part), None) => holds(other, part),
                 (None, Some(part)) => holds(self, part),
                 (Some(one), Some(two)) => {
-                    let (one, two) = (compact(one), compact(two));
+                    let (one, two) = (seen(one), seen(two));
                     one.contains(&two) || two.contains(&one)
                 }
             }
@@ -289,6 +295,10 @@ pub fn read_approval_request_lines(
     lines: &[String],
     cols: usize,
 ) -> Option<ApprovalRequest> {
+    let lines = match provider {
+        ProviderKind::ClaudeCode => above_title_rule(lines),
+        _ => lines,
+    };
     let rows: Vec<&str> = lines
         .iter()
         .map(|line| line.trim_end())
