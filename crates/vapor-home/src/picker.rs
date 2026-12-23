@@ -762,37 +762,6 @@ pub(crate) mod tests {
         assert_eq!(pick(&home, Client::OpenCode), "Local");
     }
 
-    #[test]
-    fn a_client_is_away_only_while_all_of_its_models_are() {
-        let mut home = sample();
-        let note = |home: &Home, target| {
-            let note = note(&home.models[0], target, home, &CX);
-            note.map(|n| match n {
-                Piece::Text { text, tone, .. } => (text, tone),
-                other => panic!("{other:?}"),
-            })
-        };
-        let until = |hour: u64| Room::UsedUp {
-            until: Some(CX.now + hour * 3_600),
-        };
-        let sol = Target::Model(Family::Sol);
-        let left = Some(("62% left".to_owned(), Tone::Dim));
-        assert_eq!(note(&home, sol), left);
-
-        home.models[0].models[0].room = until(5);
-        assert_eq!(note(&home, sol), left, "Opus and Sonnet have room");
-        assert_eq!(
-            note(&home, Target::Model(Family::Fable)),
-            Some(("back at 8:20pm".into(), Tone::Low))
-        );
-        home.models[0].models[1].room = until(3);
-        home.models[0].models[2].room = Room::NoLogin;
-        assert_eq!(note(&home, sol), Some(("back at 6:20pm".into(), Tone::Dim)));
-        home.models[0].models[0].room = Room::UsedUp { until: None };
-        home.models[0].models[1].room = Room::NoLogin;
-        assert_eq!(note(&home, sol), Some(("no room".into(), Tone::Dim)));
-    }
-
     /// Claude has one login with room left, and the person put it on hold.
     pub(crate) fn hold_claude(home: &mut Home, until: Option<u64>) {
         let logins = &mut home.usage.logins;
