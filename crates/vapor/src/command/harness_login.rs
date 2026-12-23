@@ -1050,6 +1050,60 @@ exec "$0.real" "$@"
         });
     }
 
+    /// The daemon finishes a write that it has begun, also when the caller gave up waiting.
+    /// This one saves the login after it showed the list without it.
+    async fn adds_bob_while_the_daemon_is_slow(home: &Home, answers: &[&'static str]) -> i32 {
+        home.uses_claude("ann@example.com/1");
+        let claude = || Who::New(ProviderKind::Claude);
+        assert_eq!(home.login(claude(), &[""]).await, Ok(0));
+        home.daemon_runs();
+        let daemon = home.clone();
+        let late = std::sync::Mutex::new(None);
+        let address = crate::onboarding::stand_in::serve(move |asked| match asked.what.as_str() {
+            "POST /v1/accounts/new" if daemon.logins().len() == 1 => {
+                let row: AccountRecord = serde_json::from_slice(&asked.body).unwrap();
+                *late.lock().unwrap() = Some(row);
+            }
+            "GET /v1/snapshot" => {
+                let before = daemon.store().snapshot().unwrap();
+                if let Some(row) = late.lock().unwrap().take() {
+                    daemon.store().upsert_account(row).unwrap();
+                }
+                asked.answer(200, &serde_json::to_string(&before).unwrap());
+            }
+            _ => daemon.answer(asked),
+        });
+        home.person_picks(&["bob@example.com/1"]);
+        let sign_in = SignIn {
+            client: VaporClient::new(&format!("http://{address}"), None).unwrap(),
+            home: home.0.clone(),
+            person: Person::Answers(answers.iter().copied().collect()),
+        };
+        sign_in.run(claude()).await.unwrap()
+    }
+
+    #[test]
+    fn second_look_stopping_keeps_a_login_that_the_daemon_saved_late() {
+        alone(|home| async move {
+            assert_eq!(adds_bob_while_the_daemon_is_slow(&home, &[]).await, 1);
+            assert_eq!(home.logins().len(), 2);
+            let folder = home.0.join(".config/vapor/profiles/claude/1");
+            let signed_out = home.calls("auth logout");
+            assert!(
+                folder.join("named-login").is_file(),
+                "Vapor lists this login and removed its folder. Sign-outs: {signed_out}"
+            );
+        });
+    }
+
+    #[test]
+    fn second_look_trying_again_finds_the_login_that_the_daemon_saved_late() {
+        alone(|home| async move {
+            assert_eq!(adds_bob_while_the_daemon_is_slow(&home, &[""]).await, 0);
+            assert_eq!(home.logins().len(), 2);
+        });
+    }
+
     #[test]
     fn an_account_is_added_once_and_a_failed_sign_in_leaves_no_folder() {
         alone(|home| async move {

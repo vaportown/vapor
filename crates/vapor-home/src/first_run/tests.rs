@@ -495,6 +495,21 @@ fn rex_gets_a_key_after_a_yes_and_a_no_is_kept() {
 }
 
 #[test]
+fn second_look_the_words_about_lines_to_remove_by_hand_stay_on_the_screen() {
+    let ready = Here {
+        login: true,
+        ..here(Asking, Asking, Asking)
+    };
+    let mut stage = Stage::in_rex(sample::quiet(), ready, true);
+    // The lines stayed in the file, so the computer finds a key there.
+    stage.computer.lacks_key.store(false, SeqCst);
+    let why = "Rex refused: line 1. In init.lua, remove only Vapor's lines.";
+    assert_eq!(stage.does(Err(why)), "add the key");
+    let shown = rows(&stage.part, &stage.home);
+    assert!(shown.iter().any(|row| row.contains(why)), "{shown:?}");
+}
+
+#[test]
 fn summaries_are_asked_once_with_who_pays_and_how_much() {
     let mut home = sample::quiet();
     home.summaries = Summaries::NotAsked;

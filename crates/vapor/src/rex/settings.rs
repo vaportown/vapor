@@ -252,6 +252,42 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), changed_key);
     }
 
+    /// The disk is full in the middle of the lines. A limit on the size of a file ends a write
+    /// in the same way, and only a process of its own can have one.
+    #[test]
+    fn second_look_a_full_disk_leaves_the_settings_as_they_were() {
+        const ALONE: &str = "VAPOR_FULL_DISK_TEST";
+        if std::env::var_os(ALONE).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test =
+                format!("{module}::second_look_a_full_disk_leaves_the_settings_as_they_were");
+            let ended = Command::new("/bin/sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            let failed = String::from_utf8_lossy(&ended.stderr);
+            assert!(ended.status.success(), "{said}\n{failed}");
+            assert!(said.contains("1 passed"), "{said}\n{failed}");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let full = home.path().join("full");
+        fs::write(&full, vec![b'-'; 1 << 20]).unwrap_err();
+        let most = usize::try_from(fs::metadata(&full).unwrap().len()).unwrap();
+        let file = home.path().join("init.lua");
+        let lines = key(Path::new("vapor"));
+        let mine = "-".repeat(most - lines.len() / 2);
+        fs::write(&file, &mine).unwrap();
+        let why = append(&file, &lines, || Ok(())).unwrap_err();
+        let now = fs::read_to_string(&file).unwrap();
+        let left = now.strip_prefix(&mine).unwrap();
+        assert_eq!(left, "", "This part of the lines is still there. {why}");
+    }
+
     #[test]
     fn a_yes_adds_the_key_once_and_a_bad_file_stays_as_it_was() {
         let home = tempfile::tempdir().unwrap();
