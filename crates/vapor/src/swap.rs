@@ -17883,7 +17883,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert!(String::from_utf8(tab).unwrap().contains("gpt-6.2-sol high"));
     }
 
-    // [prompt.newest]
+    // [prompt.newest] [limit.switch]
     #[test]
     fn a_login_with_an_older_release_or_without_the_level_comes_after_the_others() {
         use vapor_proto::home::{Effort, Family};
@@ -18325,7 +18325,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(model.as_deref(), Some(fable.1));
     }
 
-    // [prompt.newest]
+    // [prompt.newest] [limit.switch]
     #[test]
     fn a_session_has_its_own_release_again_after_a_login_without_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -18604,7 +18604,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert!(runner.spawn_for_lease(&lease, true).is_err());
     }
 
-    // [prompt.used-up]
+    // [prompt.models]
     #[test]
     fn opus_skips_a_login_out_of_opus_but_can_use_one_out_of_sonnet() {
         use vapor_proto::{QuotaGroup, dispatch::Started, home::Family};

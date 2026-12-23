@@ -147,6 +147,7 @@ mod tests {
         assert_eq!(fit(&[], High), None, "the model sets its own");
     }
 
+    // [prompt.default]
     #[test]
     fn what_nobody_saved_follows_the_quality() {
         let mut choices = Home::empty().choices;
@@ -167,6 +168,7 @@ mod tests {
         assert_eq!(usual(&choices, Family::Sol), Effort::Max);
     }
 
+    // [prompt.default]
     #[test]
     fn a_default_covers_the_client_the_model_and_the_effort() {
         let mut choices = Home::empty().choices;

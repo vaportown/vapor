@@ -120,6 +120,7 @@ async fn a_request_from_inside_a_running_session_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// [screen.person-only]
 // It starts a program with any words, in any folder.
 #[tokio::test]
 async fn only_the_person_opens_what_they_type_in_rex() {
