@@ -319,4 +319,26 @@ mod tests {
         let lease = state.lease_in_order(&mut ledger, &request, now, selection, &resting, None);
         assert_eq!(lease.unwrap().account_id, login.id);
     }
+
+    // [limit.switch] A login that shows no limits can be billed per token.
+    #[tokio::test]
+    async fn a_start_costs_nothing_while_the_included_login_has_a_third_of_its_week_left() {
+        let state = DaemonState::new(Default::default(), None, None);
+        put(&state, "claude:included", 34, 96).await;
+        put(&state, "claude:paid", 0, 96).await;
+        {
+            let mut ledger = state.ledger().write().await;
+            let id = AccountId("claude:paid".into());
+            let mut paid = ledger.get_account(&id).unwrap().clone();
+            paid.usage = None;
+            assert!(vapor_core::ranking::per_token(&paid));
+            ledger.upsert_account(paid);
+        }
+        let mut went = Vec::new();
+        for session in 0..12 {
+            let lease = state.acquire_lease(asks(&state, session)).await.unwrap();
+            went.push(lease.unwrap().account_id.0);
+        }
+        assert_eq!(went, ["claude:included"; 12]);
+    }
 }
