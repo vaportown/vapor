@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Connects the screen in `vapor-home` to the daemon. `vapor home` starts here.
+//! Connects the screen in `vapor-home` to the daemon. `vapor` starts here.
 //!
 //! The requests are HTTP/1.0, so the daemon ends each body by closing and nothing needs
 //! to decode chunks. The feed and each request have their own thread and runtime, so the
@@ -18,7 +18,7 @@ use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal
 /// Set on the copy that replaced an earlier one, so a daemon that is older than this
 /// program can't make it start itself forever.
 const RESTARTED: &str = "VAPOR_HOME_RESTARTED";
-const INSIDE: &str = "This screen is only for you. Run `vapor home` outside an agent session.";
+const INSIDE: &str = "This screen is only for you. Run `vapor` outside an agent session.";
 const FIRST_WAIT: Duration = Duration::from_millis(50);
 const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// How often to look for a daemon that was just started or lost, before the person has to do
@@ -28,27 +28,21 @@ const WAITING: &str = "Waiting for Vapor's daemon.";
 const REPLY_WITHIN: Duration = Duration::from_secs(30);
 const LINE_LIMIT: u64 = 64 * 1024 * 1024;
 
-pub(crate) fn run() -> Result<(), String> {
-    crate::client::require_person_context("This screen").map_err(|_| INSIDE.to_owned())?;
-    let at = crate::client::local_endpoint()?;
-    if at.is_tls() {
-        return Err("This screen reads only the daemon on this computer, without TLS.".into());
+/// Rex has one screen, in a group of its own, and `vapor` goes there from any pane. The screen
+/// runs in this terminal outside Rex, with `here`, and when Rex or the daemon can't be reached.
+pub(crate) fn run(here: bool) -> Result<(), String> {
+    let daemon = Daemon::local()?;
+    let pane = rex_pane(|name| std::env::var(name).ok());
+    if let Some(pane) = pane.filter(|_| !here && !daemon.restarted)
+        && let Ok((_, say)) = daemon.show(Some(pane))
+    {
+        say.iter().for_each(|say| println!("{say}"));
+        return Ok(());
     }
-    // Only the managed service is ours to start.
-    let managed = DaemonEndpoint::parse(DEFAULT_DAEMON_URL).is_ok_and(|default| default == at);
-    let daemon = Daemon {
-        at,
-        token: Arc::new(|| crate::client::local_actor_token(Some(INSIDE))),
-        start: managed.then(|| Arc::new(crate::daemon::start_for_setup) as Start),
-        restarted: std::env::var_os(RESTARTED).is_some(),
-        reply_within: REPLY_WITHIN,
-        line_limit: LINE_LIMIT,
-        tries: TRIES,
-    };
     let release = crate::update_cli::hold_release();
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
-        setup: crate::onboarding::computer::this_computer(managed),
+        setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         ..Options::from_env()
     };
     match vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())? {
@@ -56,6 +50,55 @@ pub(crate) fn run() -> Result<(), String> {
         Exit::Restart => {
             drop(release);
             Err(start_again())
+        }
+    }
+}
+
+/// `vapor rex open`, for a key in Rex: makes sure that the screen is open in Rex, and prints
+/// the ID of its group. The key itself goes there.
+pub(crate) fn open_in_rex() -> Result<(), String> {
+    let (group, _) = Daemon::local()?.show(None)?;
+    println!("{group}");
+    Ok(())
+}
+
+/// The Rex pane that this program runs in. A program that was started from a pane, such as an
+/// editor, may hand Rex's variables to a terminal of its own.
+fn rex_pane(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let in_rex = var("TERM_PROGRAM").is_some_and(|program| program == "rex");
+    let pane = var("REX_BLOCK").filter(|block| !block.is_empty());
+    pane.filter(|_| in_rex)
+}
+
+impl Daemon {
+    /// The person's daemon on this computer.
+    fn local() -> Result<Self, String> {
+        crate::client::require_person_context("This screen").map_err(|_| INSIDE.to_owned())?;
+        let at = crate::client::local_endpoint()?;
+        if at.is_tls() {
+            let say = "This screen reads only the daemon on this computer, without TLS.";
+            return Err(say.into());
+        }
+        // Only the managed service is ours to start.
+        let managed = DaemonEndpoint::parse(DEFAULT_DAEMON_URL).is_ok_and(|default| default == at);
+        Ok(Self {
+            at,
+            token: Arc::new(|| crate::client::local_actor_token(Some(INSIDE))),
+            start: managed.then(|| Arc::new(crate::daemon::start_for_setup) as Start),
+            restarted: std::env::var_os(RESTARTED).is_some(),
+            reply_within: REPLY_WITHIN,
+            line_limit: LINE_LIMIT,
+            tries: TRIES,
+        })
+    }
+
+    /// Makes sure that the screen is open in Rex, and goes there from the pane `from`. Returns
+    /// the ID of its group, and words when Rex still shows another one.
+    fn show(&self, from: Option<String>) -> Result<(String, Option<String>), String> {
+        match runtime()?.block_on(self.act(&HomeRequest::Show { from }))? {
+            HomeReply::Shown { group, say } => Ok((group, say)),
+            HomeReply::Refused { say, .. } => Err(say),
+            _ => Err("The daemon answered something else. Run `vapor daemon restart`.".into()),
         }
     }
 }
@@ -78,7 +121,7 @@ fn start_again() -> String {
         }
         Err(error) => error,
     };
-    format!("Vapor was updated. Run `vapor home` again. ({error})")
+    format!("Vapor was updated. Run `vapor` again. ({error})")
 }
 
 type Start = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;

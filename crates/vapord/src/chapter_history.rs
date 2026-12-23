@@ -75,34 +75,8 @@ struct Report {
     earlier: Option<Vec<timeline::Earlier>>,
 }
 
-fn track(home: &Path, binding: &ChapterBinding) -> Option<String> {
-    let native = binding.native.as_deref();
-    let mut bound: Option<(String, String)> =
-        native.map(|id| (binding.provider.clone(), id.to_owned()));
-    if let Some(wrapper) = binding
-        .wrapper
-        .as_deref()
-        .filter(|s| s.starts_with("mission-"))
-    {
-        let sources = vapor_providers::mission_receipts::sources(home, wrapper).ok()??;
-        if sources.is_empty() {
-            return None;
-        }
-        for (_, source) in sources {
-            if source.harness != binding.provider {
-                return None;
-            }
-            if bound
-                .as_ref()
-                .is_some_and(|(p, id)| p != &source.harness || id != &source.id)
-            {
-                return None;
-            }
-            bound = Some((source.harness, source.id));
-        }
-    }
-    let (provider, native) = bound?;
-    vapor_app_core::presenter::trail_session_id(&provider, &native)
+fn track(binding: &ChapterBinding) -> Option<String> {
+    vapor_app_core::presenter::trail_session_id(&binding.provider, binding.native.as_deref()?)
 }
 
 #[derive(Serialize)]
@@ -295,12 +269,11 @@ pub(super) async fn binding(
     let host = state.host_id().0.clone();
     let db = state.vapor_store().map_err(|_| ())?;
     let task_id = query.task_id.clone();
-    let home = state.effective_home_dir();
     crate::blocking::run(move || {
         let Some(row) = db.task_chapter_binding(&host, &task_id).map_err(|_| ())? else {
             return Ok(None);
         };
-        Ok(track(&home, &row).map(|sid| (row, sid)))
+        Ok(track(&row).map(|sid| (row, sid)))
     })
     .await
     .map_err(|_| ())?
@@ -388,7 +361,7 @@ impl BatchReceipt {
         let Ok(Some(now)) = db.task_chapter_binding(host, task) else {
             return false;
         };
-        &now == bound && track(&state.effective_home_dir(), &now).as_ref() == Some(sid)
+        &now == bound && track(&now).as_ref() == Some(sid)
     }
 
     /// A slower neighbor can leave a finished row waiting for several seconds.
@@ -954,8 +927,6 @@ mod tests {
     };
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
-    use vapor_proto::LeaseToken;
-    use vapor_providers::mission_receipts::{self, Source};
 
     #[test]
     fn only_an_append_to_the_verified_prefix_can_replace_an_in_flight_chapter() {
@@ -1167,40 +1138,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_mission_resolves_only_when_all_segments_agree_with_its_current_task() {
-        let tmp = tempfile::tempdir().unwrap();
-        let id = "00000000-0000-4000-8000-000000000001".to_owned();
-        let run = format!("mission-{}", "1".repeat(32));
-        let mut binding = ChapterBinding {
-            provider: "claude".into(),
-            wrapper: Some(run.clone()),
-            native: None,
-            project: "Guide".into(),
-        };
-        let mut source = Source {
-            harness: "codex".into(),
-            id: id.clone(),
-            path: tmp.path().join("synthetic.jsonl"),
-        };
-        assert!(track(tmp.path(), &binding).is_none());
-        mission_receipts::prepare(tmp.path(), &run).unwrap();
-        mission_receipts::start_segment(tmp.path(), &run, LeaseToken(1)).unwrap();
-        mission_receipts::observe(tmp.path(), &run, LeaseToken(1), &source).unwrap();
-        assert!(track(tmp.path(), &binding).is_none());
-        binding.provider = "codex".into();
-        let expected = track(tmp.path(), &binding).unwrap();
-        binding.native = Some(id);
-        assert_eq!(
-            track(tmp.path(), &binding).as_deref(),
-            Some(expected.as_str())
-        );
-        source.id = "00000000-0000-4000-8000-000000000002".into();
-        mission_receipts::start_segment(tmp.path(), &run, LeaseToken(2)).unwrap();
-        mission_receipts::observe(tmp.path(), &run, LeaseToken(2), &source).unwrap();
-        assert!(track(tmp.path(), &binding).is_none());
-    }
-
     #[tokio::test]
     async fn host_change_and_withdrawal_close_the_chapter_reader_before_trail_runs() {
         let root = tempfile::tempdir().unwrap();
@@ -1222,7 +1159,7 @@ mod tests {
             .task_chapter_binding(&host, "focus")
             .unwrap()
             .unwrap();
-        let sid = track(root.path(), &bound).unwrap();
+        let sid = track(&bound).unwrap();
         assert_eq!(bound.project, "Guide");
         let file = history::path(&state.database_path().unwrap());
         let index = SearchIndex::open_history(&file, true).unwrap();

@@ -129,11 +129,11 @@ pub(crate) fn willing(ask: &Value) -> Option<Value> {
     })
 }
 
-fn runs(asked: &[Value]) -> Vec<&str> {
+pub(super) fn runs(asked: &[Value]) -> Vec<&str> {
     asked.iter().filter_map(|ask| ask["run"].as_str()).collect()
 }
 
-fn list(asked: &Asked) -> Vec<Value> {
+pub(super) fn list(asked: &Asked) -> Vec<Value> {
     asked.lock().unwrap().clone()
 }
 
@@ -254,14 +254,14 @@ async fn a_jump_asks_the_app_only_when_the_group_changes() {
     focus(&state, "b-2", None).await.unwrap();
     let asked: Vec<_> = list(&rex)
         .iter()
-        .map(|ask| ["group", "block", "tab", "show"].map(|key| ask[key].clone()))
+        .map(|ask| ["group", "block", "tab", "show", "from"].map(|key| ask[key].clone()))
         .collect();
-    let expected = [
-        [json!("s-1"), json!("b-2"), json!("w-2"), json!(false)],
-        [json!("s-2"), json!("b-3"), json!("w-3"), json!(true)],
-        [json!("s-1"), json!("b-2"), json!("w-2"), json!(true)],
-    ];
-    assert_eq!(asked, expected);
+    let expected = json!([
+        ["s-1", "b-2", "w-2", false, "b-1"],
+        ["s-2", "b-3", "w-3", true, "b-1"],
+        ["s-1", "b-2", "w-2", true, null],
+    ]);
+    assert_eq!(json!(asked), expected);
 }
 
 #[tokio::test]
@@ -297,8 +297,13 @@ async fn a_jump_that_fails_says_what_to_do() {
         let state = fake.daemon();
         let _rex = fake.serve(groups(), move |_| Some(reply.clone()));
         until(&state, Rex::Connected).await;
-        let no = focus(&state, "b-3", Some("b-1")).await.unwrap_err();
-        assert_eq!(no, No::new(why, words));
+        let jump = async || focus(&state, "b-3", Some("b-1")).await.unwrap_err();
+        assert_eq!(jump().await, No::new(why, words));
+        if why == Refusal::RemoteControl {
+            // Once is enough for the setting.
+            let place = "The session is in the group \"Home\".";
+            assert_eq!(jump().await, No::new(why, place));
+        }
         // Rex needn't be asked about a pane that it no longer lists.
         let no = focus(&state, "b-9", Some("b-1")).await.unwrap_err();
         assert_eq!(no.0, Refusal::Gone);
@@ -328,7 +333,7 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let opened = Opened::Pane {
-        group: "made-Vapor".into(),
+        group: "made-Sessions".into(),
         block: "b-new".into(),
     };
     assert_eq!(open(&state, new_pane("one")).await.unwrap(), opened);
@@ -340,7 +345,7 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     open(&state, mission).await.unwrap();
     let asked = list(&rex);
     assert_eq!(runs(&asked), ["group", "open", "open", "group", "open"]);
-    assert_eq!(asked[0]["name"], "Vapor");
+    assert_eq!(asked[0]["name"], "Sessions");
     assert_eq!(asked[3]["name"], "Missions");
     assert_eq!(asked[1]["key"], "one");
     assert_eq!(asked[1]["title"], "Fix the build");
@@ -352,7 +357,7 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     fs::copy(marks(&fake), marks(&later)).unwrap();
     let state = later.daemon();
     let rex = later.serve(
-        json!([{"id": "s-9", "name": "Vapor"}, {"id": "made-Vapor", "name": "Agents"}]),
+        json!([{"id": "s-9", "name": "Sessions"}, {"id": "made-Sessions", "name": "Agents"}]),
         willing,
     );
     until(&state, Rex::Connected).await;
@@ -366,14 +371,14 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     open(&state, new_pane("four")).await.unwrap();
     let asked = list(&rex);
     assert_eq!(runs(&asked), ["open"]);
-    assert_eq!(asked[0]["group"], "made-Vapor");
+    assert_eq!(asked[0]["group"], "made-Sessions");
 }
 
 #[tokio::test]
 async fn a_group_whose_answer_was_lost_is_found_and_not_made_again() {
     let fake = FakeRex::new();
     let state = fake.daemon();
-    let mine = json!({"id": "s-9", "name": "Vapor"});
+    let mine = json!({"id": "s-9", "name": "Sessions"});
     let first = fake.serve(json!([mine]), |_| None);
     until(&state, Rex::Connected).await;
     let no = open(&state, new_pane("one")).await.unwrap_err();
@@ -381,7 +386,7 @@ async fn a_group_whose_answer_was_lost_is_found_and_not_made_again() {
     assert_eq!(runs(&list(&first)), ["group"]);
     until(&state, Rex::Connecting).await;
     // Rex did make it. The person's own group of that name was there before.
-    let rex = fake.serve(json!([mine, {"id": "s-10", "name": "Vapor"}]), willing);
+    let rex = fake.serve(json!([mine, {"id": "s-10", "name": "Sessions"}]), willing);
     until(&state, Rex::Connected).await;
     open(&state, new_pane("one")).await.unwrap();
     let asked = list(&rex);
@@ -442,7 +447,8 @@ fn seen(groups: Value) -> Seen {
 #[tokio::test]
 async fn a_closed_pane_ends_its_session_at_once_and_an_undo_brings_it_back() {
     use crate::home::actions::{Ended as Why, ended};
-    let state = DaemonState::new(Default::default(), None, None);
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(Default::default(), None, None).with_home_dir(home.path().into());
     sessions(&state);
     let mut link = Ended::default();
     let mut hear = |groups: Value| {

@@ -232,7 +232,7 @@ impl LivePty {
 }
 
 /// A confirmed switch retains its bundle for another limit. Only an open
-/// delivery check withholds the empty prompt from the Mission tracker.
+/// delivery check withholds the empty prompt.
 pub(super) fn handoff_verification_pending(pending: Option<&PendingHandoff>) -> bool {
     pending.is_some_and(|handoff| handoff.check.is_some())
 }
