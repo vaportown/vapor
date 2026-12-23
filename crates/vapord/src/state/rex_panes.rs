@@ -13,7 +13,6 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use vapor_core::naming::tidy_title;
 use vapor_proto::TaskRecord;
-use vapor_providers::rex_recovery::PreviousLabel;
 
 /// The facet with the labels that Vapor gave a session's pane and tab, as far as Rex may still
 /// show them. A person gave every other label.
@@ -222,12 +221,6 @@ impl DaemonState {
         });
     }
 
-    /// Whether Vapor may replace the label of a pane that a lost session left.
-    pub(super) fn previous_label(&self, task: &TaskRecord, label: &str) -> Option<PreviousLabel> {
-        let ours = rex_link::is_default(label) || given_labels(task).iter().any(|l| l == label);
-        ours.then(|| PreviousLabel::of(label))
-    }
-
     /// Gives each running session's pane the session's title, unless the person named the pane.
     pub(crate) async fn present_rex_panes(&self) {
         let shown = rex_link::shown(self);
@@ -426,18 +419,6 @@ mod tests {
             // The tab in which it goes on gets the name, too.
             assert_eq!(pane_label(&state.get_task("last").unwrap()), "My fix");
         }
-    }
-
-    #[test]
-    fn a_lost_session_knows_the_labels_that_vapor_gave_its_pane() {
-        let state = DaemonState::new(Default::default(), None, None);
-        let mut row = task(&state, "one");
-        row.facets.insert(LABEL.into(), json!(["Old title"]));
-        for label in ["shell", "New title", "Old title"] {
-            let digest = PreviousLabel::of(label);
-            assert_eq!(state.previous_label(&row, label), Some(digest));
-        }
-        assert_eq!(state.previous_label(&row, "My pane"), None);
     }
 
     #[test]

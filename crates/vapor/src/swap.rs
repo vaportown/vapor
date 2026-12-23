@@ -1565,7 +1565,6 @@ impl LivePty {
                 .zip(account.config_dir.as_ref())
                 .and_then(|(pid, profile)| {
                     Some(crate::trail::NativeSource {
-                        harness: account.id.0.clone(),
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
                         kind: provider,
@@ -1589,7 +1588,6 @@ impl LivePty {
                     .process_id()
                     .zip(profile)
                     .map(|(pid, profile)| crate::trail::NativeSource {
-                        harness: account.id.0.clone(),
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(&profile)
                             .unwrap_or_default(),
@@ -6072,6 +6070,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The client has exited, and Vapor has seen it exit: no key is written from here
         // on. The request on its last screen is settled by what that screen shows, when all
         // of the client's output arrived and the screen is whole.
+        host_tty::wait_if_ending();
         if let Some(recorder) = recovery {
             recorder.finish(&mut host_out);
         }
@@ -15169,7 +15168,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         );
         assert_eq!(agy_auto[0], "--add-dir");
         assert!(
-            vapor_providers::approval_hook::is_vapor_agy_hook_dir(&agy_auto[1]),
+            agy_auto[1].contains("/.local/state/vapor/hooks/agy/"),
             "{agy_auto:?}"
         );
         assert_eq!(

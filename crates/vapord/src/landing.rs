@@ -6,7 +6,8 @@
 //! `vapor land` registers a pull request for the session that pushed it. The
 //! supervisor reads the forge on the schedule [`vapor_core::landing`] sets, hands
 //! each read to its `step`, carries out the effects `step` returns, and stores the
-//! state. Every decision is `step`'s: this module only observes and carries out.
+//! state. The daemon ends watches from older versions on unsupported hosts
+//! before reading the forge.
 //!
 //! The forge is read through [`Forge`]. [`GhForge`] runs the `gh` command with its
 //! arguments as an argument list, never through a shell, and changes the forge in
@@ -200,8 +201,12 @@ pub trait Forge: Send + Sync {
 /// An error for a URL on a host Vapor does not watch, such as one stored by an
 /// earlier release, so that it is never read as a repository on `github.com`.
 fn ghe_host_for_url(url: &str) -> Result<Option<String>, String> {
+    // Stored URLs are canonical. A nested project on another forge can
+    // start with a GitHub-shaped path and still name a different request.
     let parsed = vapor_core::forge::parse_change_request_url(url, None)
-        .map_err(|_| "Vapor watches pull requests on GitHub only".to_owned())?;
+        .ok()
+        .filter(|parsed| parsed.url == url)
+        .ok_or_else(|| "Vapor watches pull requests on GitHub only".to_owned())?;
     Ok((!parsed.host.eq_ignore_ascii_case("github.com")).then_some(parsed.host))
 }
 
@@ -2222,13 +2227,6 @@ impl DaemonState {
                 "This session can register only its own task.".into(),
             ));
         }
-        // MissionRecord has no merge grant. Neither a worker's prompt nor
-        // another subscriber's authorization grants the mission permission.
-        if req.merge && task.facets.contains_key(vapor_proto::missions::FACET) {
-            return Err(LandError::Forbidden(
-                "This mission has no permission to merge. Use `vapor land --no-merge` to watch the checks.".into()
-            ));
-        }
         Ok(Some((task.id, task.session_id.map(|s| s.0))))
     }
 
@@ -2367,7 +2365,7 @@ impl DaemonState {
                     )));
                 }
             };
-        // The task or its mission may have changed while the forge answered.
+        // The task may have changed while the forge answered.
         if session_scoped && self.registration_for(writer, req)?.as_ref() != bound {
             return Err(LandError::Forbidden(
                 "The session changed during registration.".into(),
@@ -2395,6 +2393,24 @@ impl DaemonState {
         };
         let (row, created) =
             joined(db.landing_join_after_lookup(&new, session_scoped, now, recipient.clone()))?;
+        if session_scoped
+            && req.merge
+            && row.merge
+            && let Some((record, _)) = bound
+            && let Some(task) = self.get_task(record)
+            && let Some((mission, _)) = vapor_proto::missions::mission_of(&task)
+        {
+            use vapor_proto::missions::{Author, EntryKind};
+            let entry = vapor_store::missions::NewEntry {
+                author: Author::Vapor,
+                kind: EntryKind::Note,
+                text: format!("Asked GitHub to merge #{} once its checks pass.", row.pr),
+                session: Some(record.clone()),
+                key: Some(format!("landing/{}/{record}", row.id)),
+            };
+            // Registration already succeeded. A retry uses the same log key.
+            let _ = db.add_to_mission(mission, &entry, now);
+        }
         Ok(JoinedLanding {
             row,
             created,
@@ -2485,6 +2501,11 @@ impl DaemonState {
             notes.wake.notify_one();
             self.landing_record(&db, &find()?)
         };
+        if ghe_host_for_url(&row.url).is_err() {
+            // Report the end of an old watch even when cancellation
+            // reaches the daemon before the supervisor's first tick.
+            return later();
+        }
         let Some(held) = notes.hold(id) else {
             return later();
         };
@@ -3246,6 +3267,54 @@ impl DaemonState {
         Ok(pending)
     }
 
+    /// An upgrade can leave a watch that this daemon cannot read or recall.
+    /// Keep any queued commit on record and never contact a different forge.
+    async fn end_unsupported_watch(
+        &self,
+        db: &VaporStore,
+        id: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        let Some((row, readers)) = self.landing_with_readers(db, id)? else {
+            return Ok(());
+        };
+        let mut state =
+            serde_json::from_str::<LandingState>(&row.state_json).unwrap_or_else(|_| {
+                LandingState::new(&row.repo, row.pr, &row.url, row.merge, row.created)
+            });
+        let merged = phase_of(&row) == LandingPhase::Advisory;
+        state.phase = if merged {
+            LandingPhase::Merged
+        } else {
+            LandingPhase::Abandoned
+        };
+        state.required_ready = false;
+        state.merge = row.merge;
+        state.merge_queued = row.merge_sha.is_some();
+        let warning = if state.merge_queued && !merged {
+            if row.cancel_requested.is_some() {
+                state.recall = Some(MergeRecall::Failed);
+            }
+            ", but a queued merge may still go through"
+        } else {
+            ""
+        };
+        let label = &pr_labels(&row.repo, row.pr)[0];
+        state.detail =
+            format!("Vapor stopped watching {label} because it now supports only GitHub{warning}.");
+        // This upgrade notice stays true even if a new watch replaces the
+        // row before the session reads it. Reuse its key if saving fails.
+        let key = format!("landing-ended/{id}");
+        if !self.message_landing(&row, &key, &state.detail, &readers)? {
+            state.detail = format!("{}; {UNDELIVERED}", state.detail.trim_end_matches('.'));
+        }
+        self.publish_landing(&row, &state).await;
+        self.save_landing(db, &row, &state, now, 0, &[])?;
+        self.landing_notes().forget(id);
+        self.landing_notes().bump_changed();
+        Ok(())
+    }
+
     /// Reads the forge for one due landing, steps it, carries out the effects,
     /// then stores it. Times count from `now`, the tick's start, plus what the
     /// tick has taken since `started`.
@@ -3265,20 +3334,15 @@ impl DaemonState {
         else {
             return Ok(());
         };
+        if ghe_host_for_url(&due.url).is_err() {
+            return self.end_unsupported_watch(db, id, now).await;
+        }
         // A stored cancel skips the checks. Recall does its own fresh read.
         let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
         } else {
             observe(forge, &due.url, &due.repo, due.pr).await
         };
-        if due.merge
-            && due.sessions.iter().any(|s| {
-                self.get_task(&s.session)
-                    .is_some_and(|task| task.facets.contains_key(vapor_proto::missions::FACET))
-            })
-        {
-            db.landing_require_grant(id, now)?;
-        }
         // Read the row again: a registration during the read may have added a
         // session or asked to only watch, and the store decides both.
         let Some(mut row) = db.landing(id)? else {
@@ -3491,7 +3555,11 @@ impl DaemonState {
         let notes = self.landing_notes();
         notes.advance_clock(now);
         self.flush_expired_waiters(&db, now)?;
-        if now.saturating_sub(notes.swept.load(Ordering::Relaxed)) >= SWEEP_SECS {
+        let swept = notes.swept.load(Ordering::Relaxed);
+        if swept == 0 {
+            db.landing_wake_where(host, now, |url| ghe_host_for_url(url).is_err())?;
+        }
+        if swept == 0 || now.saturating_sub(swept) >= SWEEP_SECS {
             notes.swept.store(now, Ordering::Relaxed);
             if let Err(err) = self.prune_landings(&db, now).await {
                 eprintln!("vapord: could not prune ended landings: {}", brief(&err));
@@ -3929,6 +3997,9 @@ mod tests {
             );
         }
         assert!(ghe_host_for_url("https://gitlab.com/team/api/-/merge_requests/7").is_err());
+        assert!(
+            ghe_host_for_url("https://git.example/team/api/pull/7/-/merge_requests/8").is_err()
+        );
     }
 
     #[test]
@@ -5819,6 +5890,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mission_session_can_request_its_own_merge_and_logs_it_once() {
+        use vapor_proto::missions::{Author, EntryKind, FACET, facet};
+        use vapor_store::missions::NewMission;
+
+        let h = WaitHarness::new().await;
+        let (record, token) = h.adopt_session("worker").await;
+        let db = h.state.landing_store().unwrap();
+        let (mission, _) = db
+            .create_mission(
+                &NewMission {
+                    key: "land".into(),
+                    title: "Land the change".into(),
+                    brief: "Land pull request #12.".into(),
+                    folder: h.dir.path().to_string_lossy().into_owned(),
+                    by: Author::Person,
+                },
+                DaemonState::now_secs(),
+            )
+            .unwrap();
+        h.state.set_task_facet(
+            &record,
+            FACET,
+            facet(&mission.id, vapor_proto::home::Role::Worker),
+        );
+
+        let mut request = serde_json::json!({"repo":"o/r", "pr":12, "url":"", "merge":false});
+        let post = "/v1/landings";
+        let (status, watch) = h
+            .http("POST", post, Some(&token), Some(request.clone()))
+            .await;
+        assert_eq!(status, 200, "{watch}");
+        assert_eq!(watch["landing"]["merge"], false);
+        assert_eq!(db.mission_log(&mission.id, 10).unwrap().len(), 1);
+
+        request["merge"] = true.into();
+        request["upgrade_merge"] = true.into();
+        for route in [post, "/v1/landings/wait"] {
+            let (status, reply) = h
+                .http("POST", route, Some(&token), Some(request.clone()))
+                .await;
+            assert_eq!(status, 200, "{reply}");
+            assert_eq!(reply["landing"]["merge"], true);
+            assert_eq!(reply["landing"]["id"], watch["landing"]["id"]);
+            let log = db.mission_log(&mission.id, 10).unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[1].kind, EntryKind::Note);
+            assert_eq!(log[1].session.as_ref(), Some(&record));
+            assert_eq!(
+                log[1].text,
+                "Asked GitHub to merge #12 once its checks pass."
+            );
+        }
+
+        // A watch from 0.7.85 has only the landing's merge bit. A mission
+        // session keeps that request when the supervisor resumes it.
+        vapor_store::sqlite_ffi::open_raw_for_tests(h.state.database_path().unwrap())
+            .unwrap()
+            .execute_batch("UPDATE landing_sessions SET wants_merge = 0")
+            .unwrap();
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+        h.state
+            .landing_tick(DaemonState::now_secs() + 2)
+            .await
+            .unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
+    }
+
+    #[tokio::test]
     async fn sessions_register_and_cancel_only_their_own_interest() {
         let h = WaitHarness::new().await;
         let (a, wrapper, alpha) = h.adopt_session_tokens("alpha").await;
@@ -5835,6 +5974,11 @@ mod tests {
         let path = format!("{post}/{id}");
         let original = db.landing(id).unwrap().unwrap();
         assert_eq!(original.sessions[0].session, a);
+        h.state.set_task_facet(
+            &b,
+            vapor_proto::missions::FACET,
+            vapor_proto::missions::facet("test", vapor_proto::home::Role::Worker),
+        );
         for token in [&wrapper, &beta] {
             assert_eq!(h.http("DELETE", &path, Some(token), None).await.0, 403);
             let mut spoof = request.clone();
@@ -5843,23 +5987,15 @@ mod tests {
         }
         let mut spoof = request.clone();
         spoof["session_id"] = "alpha".into();
-        assert_eq!(h.http("POST", post, Some(&beta), Some(spoof)).await.0, 403);
-        assert_eq!(db.landing(id).unwrap().unwrap(), original);
-
-        // A mission has no merge grant. Neither registration route can borrow one.
-        h.state.set_task_facet(
-            &b,
-            vapor_proto::missions::FACET,
-            vapor_proto::missions::facet("test", vapor_proto::home::Role::Worker),
-        );
         for route in [post, "/v1/landings/wait"] {
             assert_eq!(
-                h.http("POST", route, Some(&beta), Some(request.clone()))
+                h.http("POST", route, Some(&beta), Some(spoof.clone()))
                     .await
                     .0,
                 403
             );
         }
+        assert_eq!(db.landing(id).unwrap().unwrap(), original);
         let mut watch = request.clone();
         watch["pr"] = 8.into();
         watch["merge"] = false.into();

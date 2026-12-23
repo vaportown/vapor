@@ -167,7 +167,6 @@ fn trail_session_for(id: &str, record: Option<Option<String>>) -> Option<String>
 /// provider profile. Directory-wide modification time cannot identify a writer.
 #[derive(Clone)]
 pub(crate) struct NativeSource {
-    pub harness: String,
     pub pid: u32,
     pub profile: std::path::PathBuf,
     pub bin: String,
@@ -901,7 +900,6 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("vapor-trail-before-turn-{id}"));
         std::fs::create_dir(&profile).unwrap();
         let source = NativeSource {
-            harness: "test".into(),
             kind: ProviderKind::Claude,
             bin: "claude".into(),
             cwd: "/workspace".into(),
@@ -1041,7 +1039,6 @@ mod tests {
             writeln!(file, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/sample","model_provider":"fixture"}})).unwrap();
             let _writer = writer_for(0, Some(path.clone()));
             let mut src = NativeSource {
-                harness: "demo".into(),
                 pid: 0,
                 profile: profile.clone(),
                 bin: "fixture".into(),
@@ -1144,7 +1141,6 @@ mod tests {
         let subject = vapor_providers::trail::claude_subject(&auth, &profile).unwrap();
         let first = vapor_providers::trail::account_key(ProviderKind::Claude, &subject);
         let source = NativeSource {
-            harness: "test".into(),
             kind: ProviderKind::Claude,
             bin: client.to_string_lossy().into_owned(),
             cwd: "/".into(),
@@ -1203,7 +1199,6 @@ mod tests {
         drop(writer);
         let mut client = open_rollout(&path);
         let source = NativeSource {
-            harness: "test".into(),
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/".into(),
@@ -1244,7 +1239,6 @@ mod tests {
         let path = sessions.join(format!("rollout-fixture-{id}.jsonl"));
         let mut client = open_rollout(&path);
         let source = NativeSource {
-            harness: "test".into(),
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/repo".into(),

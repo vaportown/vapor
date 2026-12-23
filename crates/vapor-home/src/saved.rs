@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 use vapor_os::private_file::{self, Create};
 use vapor_proto::home::{FORMAT, Home};
 
@@ -16,6 +17,9 @@ use vapor_proto::home::{FORMAT, Home};
 pub struct Saved {
     /// The format of `home`. Another version of Vapor may not read it.
     format: u32,
+    /// When the person last changed the prompt or its choice, in nanoseconds since the epoch.
+    #[serde(default)]
+    pub(crate) edited: u64,
     pub home: Option<Home>,
     /// What each part keeps, by its name.
     #[serde(default)]
@@ -41,6 +45,7 @@ impl Saved {
     ) -> Self {
         Self {
             format: FORMAT,
+            edited: 0,
             home,
             parts,
             look,
@@ -71,9 +76,36 @@ impl Saved {
 
     /// Replaces the file in one step, so a crash leaves the old one or the new one.
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        let bytes = serde_json::to_vec(self)?;
+        self.store(path, true)
+    }
+
+    /// A screen with only daemon updates can supply the first picture, but never
+    /// replace an existing screen. An older edit cannot authorize a start either.
+    pub(crate) fn store(&self, path: &Path, active: bool) -> io::Result<()> {
+        if !active && (self.home.is_none() || path.exists()) {
+            return Ok(());
+        }
         if let Some(folder) = path.parent().filter(|f| !f.exists()) {
             private_file::create_dir(folder, true)?;
+        }
+        let bytes = serde_json::to_vec(self)?;
+        // The lock must survive a rename. A suspended screen must not keep
+        // another one from giving back its terminal on a signal.
+        let lock = private_file::open(&path.with_added_extension("lock"), Create::OpenOrCreate)?;
+        let until = Instant::now() + Duration::from_millis(250);
+        while let Err(error) = lock.try_lock() {
+            if !matches!(error, std::fs::TryLockError::WouldBlock) || Instant::now() >= until {
+                return Err(error.into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(previous) = Self::read(path) {
+            if !active || previous == *self {
+                return Ok(());
+            }
+            if previous.edited > self.edited {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
         }
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         let mut new = std::ffi::OsString::from(".");
@@ -133,7 +165,23 @@ mod tests {
         let file = std::fs::metadata(&path).unwrap();
         assert_ne!(private_file::is_private(&file), Some(false));
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
-        assert_eq!(left.len(), 1, "no other file stays");
+        let lock = std::fs::metadata(path.with_added_extension("lock")).unwrap();
+        assert_ne!(private_file::is_private(&lock), Some(false));
+        assert_eq!(left.len(), 2, "only the screen and its lock stay");
+    }
+
+    #[test]
+    fn a_delayed_save_cannot_bring_back_an_intentionally_cleared_draft() {
+        let folder = folder();
+        let path = folder.path().join("home-screen.json");
+        let mut earlier = saved("old words");
+        earlier.edited = 1;
+        let mut cleared = saved("");
+        cleared.edited = 2;
+        earlier.write(&path).unwrap();
+        cleared.write(&path).unwrap();
+        assert!(earlier.write(&path).is_err());
+        assert_eq!(Saved::read(&path), Some(cleared));
     }
 
     #[test]

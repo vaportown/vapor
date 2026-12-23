@@ -65,9 +65,11 @@ for name, body, said in (
     assert done.returncode == 1 and said in done.stderr, (name, done.stderr)
     print(f"catches {name}")
 
-# A test module kept in its own file: `tests.rs`, or a file in the module's own folder.
+# A test module kept in its own file: `tests.rs`, `..._tests.rs`, or a file in the module's
+# own folder.
 for name, path in (
         ("fs::copy in a tests.rs file", "crates/x/src/missions/tests.rs"),
+        ("fs::copy in a file named after its module", "crates/x/src/missions_tests.rs"),
         ("fs::copy in a test module's folder", "crates/x/src/missions/tests/copy.rs")):
     done = verdict('fn t() { std::fs::copy(&src, &p).unwrap(); }\n', path)
     assert done.returncode == 1 and "copies a file" in done.stderr, (name, done.stderr)

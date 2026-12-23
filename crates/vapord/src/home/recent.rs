@@ -8,6 +8,7 @@
 
 use crate::http::Peer;
 use crate::state::DaemonState;
+use futures_util::future::BoxFuture;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -54,6 +55,9 @@ impl Looks {
 pub(super) struct Eyes {
     state: DaemonState,
     look: watch::Receiver<Vec<String>>,
+    /// The last words sent stay available while the worker owns the records.
+    visible: HashMap<String, Option<Recent>>,
+    reading: Option<Reading>,
     seen: HashMap<String, Seen>,
     /// The sessions that have their turn. The last one goes first.
     turn: Vec<String>,
@@ -61,11 +65,16 @@ pub(super) struct Eyes {
     next: Instant,
 }
 
+type Batch = (HashMap<String, Seen>, Vec<String>, Vec<Recent>);
+type Reading = BoxFuture<'static, Result<Batch, tokio::task::JoinError>>;
+
 impl Eyes {
     pub(super) fn new(state: &DaemonState, screen: Option<Peer>) -> Self {
         Self {
             state: state.clone(),
             look: state.home_signal().looks.open(screen),
+            visible: HashMap::new(),
+            reading: None,
             seen: HashMap::new(),
             turn: Vec::new(),
             next: Instant::now(),
@@ -74,7 +83,7 @@ impl Eyes {
 
     /// Waits until a session has its turn. One that comes into view has it at once, and then
     /// twice a second. While nothing is in view, this waits.
-    pub(super) async fn due(&mut self) {
+    async fn due(&mut self) {
         while self.turn.is_empty() || self.look.has_changed().unwrap_or(false) {
             let idle = self.look.borrow().is_empty();
             tokio::select! {
@@ -88,6 +97,7 @@ impl Eyes {
             let now = Instant::now();
             let look = self.look.borrow_and_update();
             self.seen.retain(|id, _| look.contains(id));
+            self.visible.retain(|id, _| look.contains(id));
             let last = |id: &String| self.seen.get(id).map(|seen| seen.last);
             let rests = |id: &&String| last(id).is_some_and(|last| now < last + PACE);
             self.turn = look.iter().filter(|id| !rests(id)).cloned().collect();
@@ -96,12 +106,14 @@ impl Eyes {
         }
     }
 
-    /// Reads the sessions that have their turn, or some of them, and says what is new.
-    pub(super) async fn news(&mut self) -> Vec<Recent> {
+    fn start(&mut self) -> Reading {
         let state = self.state.clone();
         let mut seen = std::mem::take(&mut self.seen);
         let mut turn = std::mem::take(&mut self.turn);
-        let read = crate::blocking::run(move || {
+        for id in &turn {
+            self.visible.entry(id.clone()).or_default();
+        }
+        Box::pin(crate::blocking::run(move || {
             let (start, mut news) = (Instant::now(), Vec::new());
             while start.elapsed() < LONG
                 && let Some(id) = turn.pop()
@@ -110,27 +122,48 @@ impl Eyes {
                 news.extend(session.read(&state, id));
             }
             (seen, turn, news)
-        });
-        let read = read.await;
+        }))
+    }
+
+    /// The feed can stop waiting at any await and come back to the same read.
+    pub(super) async fn news(&mut self) -> Vec<Recent> {
+        if self.reading.is_none() {
+            self.due().await;
+            self.reading = Some(self.start());
+        }
+        let read = self.reading.as_mut().unwrap().await;
+        self.reading = None;
         // On a busy machine a turn can take longer than the pause after it.
         self.next = Instant::now() + PACE;
-        let Ok((seen, turn, news)) = read else {
+        let Ok((mut seen, turn, mut news)) = read else {
             return Vec::new();
         };
+        // A session may have closed or left the screen during the read.
+        if self.look.has_changed().unwrap_or(false) {
+            let look = self.look.borrow();
+            self.visible.retain(|id, _| look.contains(id));
+        }
+        seen.retain(|id, _| self.visible.contains_key(id));
+        news.retain(|recent| {
+            let Some(shown) = self.visible.get_mut(&recent.session) else {
+                return false;
+            };
+            *shown = Some(recent.clone());
+            true
+        });
         (self.seen, self.turn) = (seen, turn);
         news
     }
 
     /// Everything that the screen shows, for when the whole state travels.
     pub(super) fn all(&self) -> Vec<Recent> {
-        let seen = self.seen.iter();
-        seen.filter_map(|(id, seen)| seen.recent(id.clone()))
-            .collect()
+        self.visible.values().flatten().cloned().collect()
     }
 
     /// The screen dropped the words of these sessions. In view, they come again.
     pub(super) fn forget(&mut self, sessions: &[String]) {
         self.seen.retain(|id, _| !sessions.contains(id));
+        self.visible.retain(|id, _| !sessions.contains(id));
     }
 }
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! What is left to set up, one thing at a time: Rex, a first login, the service, whether Vapor
-//! may write summaries, and a key in Rex. It shows nothing once that is done.
+//! may write summaries, and a key in Rex. It confirms the key until the highlight leaves.
 //!
 //! Most of it has to work before the daemon ever ran. So this part asks the computer itself,
 //! through [`Computer`], and never on the thread that draws.
@@ -169,6 +169,8 @@ struct Local {
     said: Option<(Tone, String)>,
     /// Rex could have a key that goes to this screen.
     lacks_key: bool,
+    /// This screen just added the key. An existing binding needs no announcement.
+    added_key: bool,
 }
 
 impl Local {
@@ -190,8 +192,9 @@ impl Local {
     }
 
     fn end(&mut self, came: Result<Option<String>, String>) {
-        if self.running.take() == Some(Act::Key(true)) {
-            self.lacks_key = came.is_err();
+        self.added_key = self.running.take() == Some(Act::Key(true)) && came.is_ok();
+        if self.added_key {
+            self.lacks_key = false;
         }
         self.said = match came {
             Ok(words) => words.map(|words| (Tone::Text, words)),
@@ -344,7 +347,7 @@ impl FirstRun {
                 page.buttons(&[(Act::Install(Program::Rex), "Get Rex")]);
             }
         } else if let Some(here) = here.filter(|_| new) {
-            page.harnesses(here);
+            page.first_login(here);
         } else if here.is_some_and(|here| !here.service) {
             page.words(
                 Tone::Text,
@@ -366,6 +369,8 @@ impl FirstRun {
             );
             page.gap();
             page.buttons(&[(Act::Key(true), "Add the key"), (Act::Key(false), "No")]);
+        } else if is_set_up(home) && local.added_key && cx.focused {
+            page.words(Tone::Text, "Cmd+J opens Vapor.");
         }
         if let Some((tone, words)) = &local.said
             && !page.lines.is_empty()
@@ -483,12 +488,12 @@ impl Page<'_> {
         }
     }
 
-    fn harnesses(&mut self, here: &Here) {
+    fn first_login(&mut self, here: &Here) {
         let with = |found: Found| {
             let clients = here.clients.iter().filter(move |(_, f)| *f == found);
             clients.map(|(client, _)| *client).collect::<Vec<_>>()
         };
-        self.words(Tone::Text, "Add a harness to start your first session.");
+        self.words(Tone::Text, "Add a login to start your first session.");
         self.gap();
         let (signed_in, signed_out) = (with(Found::SignedIn), with(Found::SignedOut));
         if !with(Found::Asking).is_empty() {
@@ -508,7 +513,7 @@ impl Page<'_> {
             self.gap();
             self.words(
                 Tone::Dim,
-                "Adding a harness starts a small Vapor service that runs while you are logged in \
+                "Adding a login starts a small Vapor service that runs while you are logged in \
                  to this computer.",
             );
         }
@@ -613,9 +618,13 @@ impl Part for FirstRun {
         }
     }
 
+    fn leave(&mut self) {
+        lock(&self.local).added_key = false;
+    }
+
     fn changed(&mut self, home: &Home, _cx: &Cx) {
         if std::mem::replace(&mut self.set_up, is_set_up(home)) != self.set_up {
-            // The last words were about the list of harnesses.
+            // The last words were about the first login.
             lock(&self.local).said = None;
             if !self.set_up {
                 // What the computer said about the login that is gone is out of date.
