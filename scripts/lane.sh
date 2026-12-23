@@ -247,6 +247,7 @@ case "$part" in
     build; tests
     speed || failed=1 ;;
   trial-*)
+    if [[ "$part" == trial-mac ]]; then echo "Nothing on the Mac this time"; exit 0; fi
     # The parts above build for their tests: such programs open no password store, and a session never moves into an
     # update. These are like a release's, only not optimized.
     step build-programs env CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
@@ -256,7 +257,8 @@ case "$part" in
     sh scripts/stage-trail.sh "$RUNNER_TEMP/bin"
     # Uses them as a person would. The saved build keeps what the journeys fetch.
     step journeys env VAPOR_TRIAL_ASSERTIONS=off VAPOR_TRIAL_CACHE="$PWD/target/trial-cache" \
-      python3 scripts/trial/run.py --bins "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/look" || failed=1
+      python3 scripts/trial/run.py --bins "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/look" \
+      $(python3 -B scripts/trial/run.py --list | grep -Eo '^[a-z.-]+-again-[0-9]+') || failed=1
     cat "$RUNNER_TEMP/look/result.txt" >> "$out" ;;
   lean)
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none

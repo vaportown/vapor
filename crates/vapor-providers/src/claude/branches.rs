@@ -102,11 +102,14 @@ pub(super) fn last_message(profile: &Path, file: &Path) -> Option<(String, Strin
         kind: String,
         timestamp: String,
         uuid: String,
+        /// A refusal at a limit can come into the original after a copy was made.
+        #[serde(default, rename = "isApiErrorMessage")]
+        refused: bool,
     }
     let file = open_profile_transcript(profile, file).ok()?;
     let last = last_in_transcript(file, |line| {
         let row = serde_json::from_slice::<Row>(line).ok()?;
-        let said = matches!(row.kind.as_str(), "user" | "assistant");
+        let said = matches!(row.kind.as_str(), "user" | "assistant") && !row.refused;
         said.then_some((row.timestamp, row.uuid))
     });
     last.ok()?
