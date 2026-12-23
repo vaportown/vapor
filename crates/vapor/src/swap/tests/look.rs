@@ -64,6 +64,7 @@ struct Session {
     start: Instant,
     now: u64,
     typing: bool,
+    router: InputRouter,
     judged: Vec<(String, String)>,
 }
 
@@ -77,6 +78,7 @@ impl Session {
         let approver =
             Approver::new(mode, SessionId("s".into()), pace).with_answers(answers.clone());
         let mut session = Self {
+            router: InputRouter::new(Arc::clone(&pty.writer)),
             pty,
             _reader: reader,
             written,
@@ -122,8 +124,9 @@ impl Session {
             at,
             size: PANE,
             answering: self.approver.answering(at),
-            input: 0,
+            input: self.router.selection().generation,
             typing: self.typing,
+            person: &self.router.input,
         };
         if self.pty.look(&mut self.host, &view, occasion).unwrap() {
             view = ScreenView::read(&self.pty);
@@ -317,6 +320,30 @@ fn a_look_ends_when_the_person_uses_the_terminal() {
     session.pty.resize(PANE);
     session.redraws(recorded.small, SMALL);
     assert!(session.host.ends_with(recorded.small));
+}
+
+// The person clicks on their picture, and the client would look for the place in its own.
+#[test]
+fn a_click_during_a_look_goes_nowhere() {
+    let click = "\x1b[<0;9;8M\x1b[<0;9;8m";
+    for recorded in &RECORDED {
+        let mut session = Session::new(recorded, ApprovalMode::Off);
+        let on_its_way = session.router.input.observe(click.as_bytes());
+        session.waits(40);
+        assert_eq!(session.size(), SMALL, "the client would read it too late");
+        session.router.forward_observed(on_its_way);
+        assert_eq!(session.keys(), click);
+        session.waits(20);
+        assert_eq!(session.size(), LARGE);
+        session.router.forward(click.as_bytes());
+        session.redraws(recorded.large, LARGE);
+        assert_eq!(session.size(), SMALL);
+        session.router.forward(click.as_bytes());
+        assert_eq!(session.keys(), click, "nothing came after the first");
+        session.redraws(recorded.small, SMALL);
+        session.router.forward(click.as_bytes());
+        assert_eq!(session.keys(), format!("{click}{click}"));
+    }
 }
 
 #[test]
