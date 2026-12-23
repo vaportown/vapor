@@ -1439,7 +1439,6 @@ impl LivePty {
     fn find_copy(
         &mut self,
         now: Instant,
-        cwd: &str,
         every: Duration,
     ) -> Option<(String, Option<String>, bool)> {
         if self.copy_watch.is_none()
@@ -1458,7 +1457,7 @@ impl LivePty {
         let watch = self.copy_watch.as_mut()?;
         let profile = watch.profile.clone();
         let open = || Some(ClaudeSession::of(&profile, pid?, started)?.id);
-        let (original, copy) = watch.poll(now, cwd, every, open)?;
+        let (original, copy) = watch.poll(now, &self.cwd, every, open)?;
         let follows = copy
             .as_ref()
             .is_some_and(|copy| !self.forks || self.native_id.as_ref() == Some(copy));
@@ -2205,9 +2204,9 @@ impl LivePty {
     /// question, and the conversation Vapor placed for it to resume. Each goes only while
     /// nothing used it; otherwise it stays. Returns the copy's record, when Vapor had the
     /// client make one.
-    fn take_back(&mut self, cwd: &str, ended: SystemTime) -> Vec<CopyTakenBack> {
+    fn take_back(&mut self, ended: SystemTime) -> Vec<CopyTakenBack> {
         let mut left = Vec::new();
-        left.extend(self.take_back_copy(cwd, ended));
+        left.extend(self.take_back_copy(ended));
         // A placement the client changed stays; so does the copy it moved aside.
         for placement in std::mem::take(&mut self.placement).iter().rev() {
             left.extend(placement_kept(placement, self.started_at));
@@ -2215,8 +2214,8 @@ impl LivePty {
         left
     }
 
-    fn take_back_copy(&self, cwd: &str, ended: SystemTime) -> Option<CopyTakenBack> {
-        let at = self.copier.copied_at()?;
+    fn take_back_copy(&self, ended: SystemTime) -> Option<CopyTakenBack> {
+        let (at, cwd) = (self.copier.copied_at()?, &self.cwd);
         let original = self.resumed.clone()?;
         let profile = provider_config_dir(&self.account, ProviderKind::Claude);
         let copy = profile
@@ -2657,22 +2656,6 @@ impl Drop for InboxAtExit<'_> {
     }
 }
 
-/// The project in which `profile` keeps Claude conversation `id` of a session that started in
-/// `cwd`. `/cd` and a worktree move the conversation to another one. A project has the name that
-/// its folder's path becomes in a profile, so that name can stand for the path.
-fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
-    let usual = claude::slug_for_cwd(cwd);
-    if claude::conversation_path(profile, &usual, id).is_file() {
-        return usual;
-    }
-    let found = claude::find_conversation_anywhere(&[profile.to_owned()], id);
-    let folder = found.as_ref().and_then(|found| found.path.parent());
-    let name = folder
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str());
-    name.map_or(usual, str::to_owned)
-}
-
 /// Supplemental files that belong to a conversation once its launch is accepted.
 struct ConversationCarry {
     source: PathBuf,
@@ -2686,7 +2669,7 @@ impl ConversationCarry {
         claude::stage_conversation_files(
             &self.source,
             &self.target,
-            &project_of(&self.source, &self.source_id, cwd),
+            &claude::project_of(&self.source, &self.source_id, cwd),
             &self.source_id,
             &self.target_id,
         )
@@ -2712,6 +2695,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     fork: RefCell<Option<String>>,
     /// Taken by the next launch.
     next_conversation: RefCell<NextConversation>,
+    /// Where the session works. `/cd` and a worktree change it.
+    folder: RefCell<String>,
     /// The conversation the last spawn spec placed for its launch to resume.
     placed: RefCell<Vec<claude::Placement>>,
     /// The conversation that the person named by its ID, and the login with its newest copy.
@@ -2790,6 +2775,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             cols: config.cols.max(1),
         };
         Self {
+            folder: RefCell::new(config.cwd.clone()),
             config,
             declinable: Cell::new(false),
             switch_reason: RefCell::new(None),
@@ -3374,7 +3360,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Some(own) if own.follows(&login.id, id) => own,
             other => other.insert(running::Follower::new(&login.id, id)),
         };
-        let mut read = || follower.read(login, &home, &self.config.cwd, budget);
+        let mut read = || follower.read(login, &home, &self.folder.borrow(), budget);
         let settings = match login.provider {
             ProviderKind::Codex => vapor_providers::codex_running::with_thread(id, read),
             _ => read(),
@@ -3697,7 +3683,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
-        let own = session_folders(&self.config.cwd);
+        let own = session_folders(&active.cwd);
         let asks = self.config.auto_approve_folder && !adopted;
         let mut answerer = FolderAnswerer::new(asks, own.folders, active.started, self.config.pace)
             .for_repositories(own.roots)
@@ -3748,7 +3734,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
         }
         let mut followup_cancel = CancelOnDrop(None);
-        let mut failures = FailureReader::new(&active, &self.config.cwd);
+        let mut failures = FailureReader::new(&active, &active.cwd);
         let mut idle_transcript = TranscriptWatch::default();
         let inbox_link = self.inbox.as_ref();
         // Dropped when the session is over, however this function is left.
@@ -5180,7 +5166,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     check_conversation_at = None;
                     check_conversation_retry_at = None;
                     reset_from_native_id = None;
-                    failures = FailureReader::new(&active, &self.config.cwd);
+                    failures = FailureReader::new(&active, &active.cwd);
                     idle_transcript = TranscriptWatch::default();
                     tracker = StatusTracker::new(
                         self.config.session_id.clone(),
@@ -6604,7 +6590,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .or_else(|| failures.closed_codex_path())
                 .map(|path| path.to_string_lossy().into_owned())
         } else {
-            discover_latest_transcript(&active.account, active.provider, &self.config.cwd)
+            discover_latest_transcript(&active.account, active.provider, &active.cwd)
         };
         self.emit_event(PoolEvent::SessionEnded {
             session_id: self.config.session_id.clone(),
@@ -6678,7 +6664,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         rep: &mut LivePty,
         wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
-        let own = session_folders(&self.config.cwd);
+        let own = session_folders(&rep.cwd);
         wait_for_replacement_admission(
             rep,
             self.config.admission_timeout,
@@ -6778,6 +6764,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 id: id.to_string(),
                 account: active.account.id.clone(),
             });
+        let folder = works_in(active, running.as_ref(), evidence.source.path);
+        self.folder
+            .replace(folder.unwrap_or_else(|| self.config.cwd.clone()));
         // Work that was cut off never waits for that. When the conversation opened neither
         // on the first login nor on the next one, these get a new one with the handoff.
         let mut unopened: Vec<AccountId> = Vec::new();
@@ -6851,7 +6840,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         outcome = withdraw(rotation);
                         continue;
                     }
-                    if !Path::new(&self.config.cwd).is_dir() {
+                    if !Path::new(&*self.folder.borrow()).is_dir() {
                         // All logins need the same folder. End the search and replace
                         // the generic capacity notices with one explanation.
                         let _ = rotation.step(RotationInput::NoAccountAvailable {
@@ -6994,7 +6983,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 };
                                 build(
                                     &self.config.session_id,
-                                    &self.config.cwd,
+                                    &self.folder.borrow(),
                                     &active.account,
                                     target_account,
                                     &screen_tail,
@@ -7864,7 +7853,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let known = resumes
             .then(|| provider_config_dir(&account, ProviderKind::Claude))
             .flatten()
-            .map(|profile| claude::conversation_ids(&profile, &self.config.cwd));
+            .map(|profile| claude::conversation_ids(&profile, &spec.cwd));
         // The first report enrolls the wrapper. Finish launch checks first, then
         // give the initial client the same session identity as a replacement.
         // A child cannot inherit an environment change after spawn.
@@ -7995,7 +7984,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// Takes back what a stopped launch the session passed over was left, and records the
     /// copy Vapor had its client make, if any.
     fn take_back_passed_over(&self, rep: &mut LivePty) {
-        for left in rep.take_back(&self.config.cwd, SystemTime::now()) {
+        for left in rep.take_back(SystemTime::now()) {
             self.record_left(&rep.account.id, rep.provider, left);
         }
     }
@@ -8052,7 +8041,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // A login removed from the pool since leaves its copy, if any, where it was.
         let source = had.map_or_else(|| Ok(target.clone()), |had| profile(&had))?;
         let (id, now) = (&resume.id, now_secs());
-        let project = project_of(&source, id, &self.config.cwd);
+        let folder = self.folder.borrow();
+        let project = claude::project_of(&source, id, &folder);
         let mut placed = if client == ProviderKind::Codex {
             codex::place_conversation(&source, &target, id, now)?
         } else {
@@ -8073,7 +8063,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         self.pending_carries
             .borrow_mut()
-            .extend(carry.stage(&self.config.cwd));
+            .extend(carry.stage(&folder));
         Ok(())
     }
 
@@ -8087,7 +8077,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// If Claude has not written the copy yet, the ordinary session poll tries again.
     fn record_native_copy(&self, active: &mut LivePty, now: Instant) -> bool {
         let Some((original, copy, follows)) =
-            active.find_copy(now, &self.config.cwd, self.config.pace.copy_watch_every)
+            active.find_copy(now, self.config.pace.copy_watch_every)
         else {
             return false;
         };
@@ -8102,7 +8092,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             for resume in std::iter::once(own).chain(remote) {
                 if let Some(carry) = self
                     .conversation_carry(&resume, &active.account, copy)
-                    .and_then(|carry| carry.stage(&self.config.cwd))
+                    .and_then(|carry| carry.stage(&active.cwd))
                 {
                     carry.keep();
                 }
@@ -8317,8 +8307,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             extra.extend(adapter.first_prompt_args(prompt));
         }
         let next = self.next_conversation.take();
-        if next != NextConversation::AsNamed && account.provider == ProviderKind::Claude {
-            claude::without_conversation(&mut extra);
+        let as_typed = next == NextConversation::AsNamed && !foreign;
+        match account.provider {
+            _ if as_typed => {}
+            ProviderKind::Claude => claude::without_conversation(&mut extra),
+            ProviderKind::Codex => codex::without_folder(&mut extra),
+            ProviderKind::Antigravity => {}
         }
         if let NextConversation::Running(running) = &next {
             if account.provider == ProviderKind::Codex {
@@ -8367,7 +8361,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if let Some(carry) = self.conversation_carry(&resume, account, &id) {
                             self.pending_carries
                                 .borrow_mut()
-                                .extend(carry.stage(&self.config.cwd));
+                                .extend(carry.stage(&self.folder.borrow()));
                         }
                     }
                 }
@@ -8422,7 +8416,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         {
             extra.splice(0..0, setting);
         }
-        let mut spec = adapter.build_spawn_spec(account, &self.config.cwd, model, &extra)?;
+        let typed_in = &self.config.cwd;
+        let mut folder = self.folder.borrow().clone();
+        if as_typed {
+            folder.clone_from(typed_in);
+        }
+        // Claude Code finds a conversation only from the folder to which it belongs.
+        if account.provider == ProviderKind::Claude
+            && let Some((_, id)) = claude::resumed_conversation(&extra)
+            && let Some(profile) = provider_config_dir(account, account.provider)
+        {
+            folder = claude::folder_of(&profile, &id, &folder).unwrap_or(folder);
+        }
+        if folder != *typed_in {
+            whole_paths(&mut extra, typed_in, &folder);
+        }
+        let mut spec = adapter.build_spawn_spec(account, &folder, model, &extra)?;
+        self.folder.replace(folder);
         // Every client of the session gets it, the first and each one after a switch.
         let home = spec
             .env
@@ -8488,6 +8498,43 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None
         };
         Ok((spec, review_route, launch_notice))
+    }
+}
+
+/// The folder in which a session goes on. `/cd` and a worktree change it while a client runs.
+fn works_in(
+    active: &LivePty,
+    running: Option<&ResumeConversation>,
+    file: Option<&Path>,
+) -> Option<String> {
+    let its_own = || match active.provider {
+        ProviderKind::Claude => {
+            let profile = provider_config_dir(&active.account, active.provider)?;
+            let pid = active.child.process_id();
+            let client = pid.and_then(|pid| ClaudeSession::of(&profile, pid, active.started_at));
+            let at = client.map(|client| client.folder);
+            let at = at.filter(|at| !at.is_empty());
+            claude::folder_of(&profile, &running?.id, at.as_ref().unwrap_or(&active.cwd))
+        }
+        ProviderKind::Codex => codex::folder_of(file?),
+        ProviderKind::Antigravity => None,
+    };
+    let folders = [its_own(), Some(active.cwd.clone())];
+    let mut folders = folders.into_iter().flatten();
+    folders.find(|folder| Path::new(folder).is_dir())
+}
+
+/// Gives the paths in `args` that somebody typed in `from` in full, for a client that starts in
+/// `to`.
+fn whole_paths(args: &mut [String], from: &str, to: &str) {
+    for arg in args {
+        let value = arg.find('=').filter(|_| arg.starts_with("--"));
+        let (option, path) = arg.split_at(value.map_or(0, |at| at + 1));
+        let there = Path::new(from).join(path);
+        // The name of a model or a session can be the name of a folder too.
+        if path.contains(['/', '.']) && there.exists() && !Path::new(to).join(path).exists() {
+            *arg = format!("{option}{}", there.display());
+        }
     }
 }
 
@@ -16451,6 +16498,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             &["--resume", named],
             &["--resume", named, "--fork-session"],
             &["--session-id", named],
+            &["--worktree"],
         ] {
             for resume in [None, Some(on_a(named))] {
                 let store = LocalPoolStore::in_memory();
@@ -16478,7 +16526,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 fs::remove_file(placed).unwrap();
 
                 let argv = launch(NextConversation::New);
-                for option in ["--continue", "--resume", "--fork-session", "--session-id"] {
+                for option in [
+                    "--continue",
+                    "--resume",
+                    "--fork-session",
+                    "--session-id",
+                    "--worktree",
+                ] {
                     assert!(!argv.iter().any(|word| word == option), "{argv:?}");
                 }
             }
@@ -19463,6 +19517,29 @@ esac
             ),
             s(&["--model", "gemini"])
         );
+    }
+
+    #[test]
+    fn a_client_in_another_folder_gets_the_whole_path_of_what_was_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, moved] = ["first", "moved"].map(|name| dir.path().join(name));
+        for folder in ["first/lib", "first/opus", "first/own", "moved/own"] {
+            fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        fs::write(first.join("tools.json"), "{}").unwrap();
+        let [first, moved] = [&first, &moved].map(|folder| folder.to_str().unwrap());
+        let words = |tools: &str, lib: &str| {
+            let (own, json) = ("./own", r#"{"a.b": 1}"#);
+            let line = ["--model", "opus", "--mcp-config", tools, lib, own, json];
+            line.map(str::to_owned)
+        };
+        let mut line = words("tools.json", "--add-dir=./lib");
+        whole_paths(&mut line, first, moved);
+        let (tools, lib) = (
+            format!("{first}/tools.json"),
+            format!("--add-dir={first}/./lib"),
+        );
+        assert_eq!(line, words(&tools, &lib));
     }
 
     /// `--continue`, a list, or a search opens what another login has there, or stops the

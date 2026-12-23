@@ -12394,7 +12394,7 @@ printf '%s' "$line" > received
 
     /// `/cd` and a worktree take a Claude session into another folder, and its file goes along
     /// to that folder's project. The limit that stops a turn there leaves work to go on with,
-    /// and the next login gets it.
+    /// and the next login gets it. Claude Code finds the conversation only from that folder.
     fn real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request() {
         const REQUEST: &str = "Move the export to the new interface.";
         let history = claude_turn(REQUEST, 1);
@@ -12402,6 +12402,10 @@ printf '%s' "$line" > received
             folder: Some(".claude/worktrees/export"),
             screen: samples::CLAUDE_LIMIT_WAIT,
             takes: r#"stty -echo
+case $PWD in
+  */.claude/worktrees/export) cd ../../.. ;;
+  *) echo 'No conversation found with session ID'; exit 1 ;;
+esac
 cat idle
 IFS= read -r line || exit 3
 {
@@ -12516,8 +12520,9 @@ sleep 30
 
     /// `vapor codex resume <id>` starts on the login that has the conversation, although another
     /// one comes first. The conversation began in another folder. At each limit the next login
-    /// opens the same conversation. Codex shows the old refusal there again, and that isn't a new
-    /// one. Nobody could answer a question about a newer model or about the folder there.
+    /// opens the same conversation in that folder. Codex shows the old refusal there again, and
+    /// that isn't a new one. Nobody could answer a question about a newer model or about the
+    /// folder there.
     fn real_pty_codex_goes_on_in_the_same_conversation_on_each_login() {
         const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
         let dir = unique_temp_dir("codex-same-conversation");
@@ -12537,10 +12542,12 @@ sleep 30
         }
         let begun = dir.join("codex-b").join(&file);
         fs::create_dir_all(begun.parent().unwrap()).unwrap();
+        let folder = dir.join("export");
+        fs::create_dir(&folder).unwrap();
         let meta = serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
-            "payload":{"id":ID,"cwd":"/work/export","source":"cli","model_provider":"openai"}});
+            "payload":{"id":ID,"cwd":folder,"source":"cli","model_provider":"openai"}});
         let settings = serde_json::json!({"timestamp":"2026-12-22T12:00:01.000Z","type":"turn_context",
-            "payload":{"turn_id":"old","cwd":"/work/export","model":"gpt-6.3-astra","effort":"high"}});
+            "payload":{"turn_id":"old","cwd":folder,"model":"gpt-6.3-astra","effort":"high"}});
         fs::write(&begun, format!("{meta}\n{settings}\n")).unwrap();
         let client = dir.join("client");
         write_executable_script(
@@ -12549,7 +12556,7 @@ sleep 30
                 r#"#!/bin/sh
 {WATCHDOG}
 stty -echo
-echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
+echo "${{CODEX_HOME##*/}}: in ${{PWD##*/}}: $*" >> '{cwd}/starts'
 file=$CODEX_HOME/{file}
 case " $* " in *" resume {ID} "*) ;; *) echo 'A new conversation'; exit 5;; esac
 if ! [ -s "$file" ]; then
@@ -12580,7 +12587,7 @@ sleep 15
         );
         let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
         config.primer = false;
-        config.extra_args = ["resume", ID, "Finish the export."]
+        config.extra_args = ["-C", "export", "resume", ID, "Finish the export."]
             .map(str::to_owned)
             .to_vec();
         config.pace = fast_pace();
@@ -12604,6 +12611,8 @@ sleep 15
             let opens = format!(r#" -c tui.resume_cwd="session" resume {ID}"#);
             assert!(start.contains(declines), "{starts:?}");
             assert!(start.ends_with(&opens), "{starts:?}");
+            assert!(start.contains(": in export: "), "{starts:?}");
+            assert!(!start.contains(" -C "), "{starts:?}");
         }
         assert_eq!(outcome.exit_code, 0, "{screen}");
         let last = dir.join(outcome.active_account_id.0.replace(':', "-"));
