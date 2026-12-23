@@ -280,11 +280,24 @@ mod tests {
         bearer: Option<&str>,
         content: &str,
     ) -> (StatusCode, Option<HeaderValue>, Value) {
+        post_as(router, Some("localhost"), path, bearer, content).await
+    }
+
+    /// The relay agent builds its requests in this process, without a `Host`.
+    async fn post_as(
+        router: &Router,
+        host: Option<&str>,
+        path: &str,
+        bearer: Option<&str>,
+        content: &str,
+    ) -> (StatusCode, Option<HeaderValue>, Value) {
         let mut req = axum::http::Request::builder()
             .method("POST")
             .uri(path)
-            .header("host", "localhost")
             .header("content-type", "application/json");
+        if let Some(host) = host {
+            req = req.header("host", host);
+        }
         if let Some(b) = bearer {
             req = req.header("authorization", format!("Bearer {b}"));
         }
@@ -334,11 +347,15 @@ mod tests {
         let write_route = format!("/v1/missions/passes/{run}/field/write");
         let pgrant = "/v1/field/memory/grant";
         assert_eq!(
-            post(&relay, pgrant, owner, &grant.to_string()).await.0,
+            post_as(&relay, None, pgrant, owner, &grant.to_string())
+                .await
+                .0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            post(&relay, &read_route, None, &wrap(&cap, &read)).await.0,
+            post_as(&relay, None, &read_route, None, &wrap(&cap, &read))
+                .await
+                .0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
@@ -418,13 +435,21 @@ mod tests {
         let search_route = format!("/v1/missions/passes/{run}/field/search");
         let mut q = json!({"project":"books","pins":["observation/blue#r1","observation/unknown#r1","claim/other#r1"],"text":"BLUE","purpose":"review"});
         assert_eq!(
-            post(&relay, &search_route, None, &wrap(&cap, &q)).await.0,
+            post_as(&relay, None, &search_route, None, &wrap(&cap, &q))
+                .await
+                .0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            post(&relay, "/v1/field/memory/search", owner, &q.to_string())
-                .await
-                .0,
+            post_as(
+                &relay,
+                None,
+                "/v1/field/memory/search",
+                owner,
+                &q.to_string()
+            )
+            .await
+            .0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
@@ -460,7 +485,9 @@ mod tests {
             0
         );
         assert_eq!(
-            post(&relay, enrollment, owner, &policy.to_string()).await.0,
+            post_as(&relay, None, enrollment, owner, &policy.to_string())
+                .await
+                .0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
