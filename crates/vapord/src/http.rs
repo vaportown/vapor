@@ -617,11 +617,15 @@ async fn add_harness(
     By(by): By,
     PrivateJson(account): PrivateJson<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    let added = state.save_account(account, true).await;
-    let added = added.map_err(internal_error)?;
-    record_harness_changed(&state, "harness.added", &added.id, &by);
-    read_new(&state, &added).await;
-    Ok(Json(added))
+    let (saved, added) = state
+        .save_account(account, true)
+        .await
+        .map_err(internal_error)?;
+    if added {
+        record_harness_changed(&state, "harness.added", &saved.id, &by);
+        read_new(&state, &saved).await;
+    }
+    Ok(Json(saved))
 }
 
 async fn import_accounts(
