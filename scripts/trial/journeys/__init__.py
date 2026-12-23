@@ -19,7 +19,7 @@ def journey(*says, limit=60, new=False, classic=False):
             def again(home):
                 home.set("title", "Plans for the week")
                 walk(home)
-            again.says, again.limit, again.new, again.__doc__ = says, limit, True, walk.__doc__
+            again.says, again.limit, again.new, again.__doc__ = says, limit, new, walk.__doc__
             JOURNEYS[f"{name}-classic"] = again
         return walk
     return add

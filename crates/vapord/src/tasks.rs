@@ -128,6 +128,27 @@ fn continued_on(task: &mut TaskRecord, account: &AccountId) {
     }
 }
 
+/// The conversations that a mission's session had before its present one, each as
+/// [`NATIVE_SESSION_FACET`] named it. What they used counts for the mission, also when it moved
+/// on before anybody looked at them.
+pub(crate) const EARLIER: &str = "vapor.earlier_sessions";
+const MOST_EARLIER: usize = 16;
+
+fn keep_earlier(task: &mut TaskRecord, new: Option<&serde_json::Value>) {
+    let old = task.facets.get(NATIVE_SESSION_FACET);
+    let old = old.filter(|old| new != Some(*old)).cloned();
+    let Some(old) = old.filter(|_| vapor_proto::missions::mission_of(task).is_some()) else {
+        return;
+    };
+    let earlier = task.facets.entry(EARLIER.to_owned());
+    let earlier = earlier.or_insert_with(|| serde_json::json!([]));
+    if let Some(earlier) = earlier.as_array_mut() {
+        earlier.retain(|one| *one != old);
+        earlier.push(old);
+        earlier.drain(..earlier.len().saturating_sub(MOST_EARLIER));
+    }
+}
+
 /// Records which native conversation `task` runs now, or forgets it when the wrapper
 /// reported none (an account switch to another client, an older wrapper).
 pub(crate) fn note_conversation(
@@ -137,12 +158,12 @@ pub(crate) fn note_conversation(
     id: Option<&str>,
 ) {
     back_in_rex(task);
-    match id {
-        Some(id) => {
-            task.facets.insert(
-                NATIVE_SESSION_FACET.to_owned(),
-                serde_json::json!({"provider": provider, "id": id, "account_id": account}),
-            );
+    let named = |id| serde_json::json!({"provider": provider, "id": id, "account_id": account});
+    let new = id.map(named);
+    keep_earlier(task, new.as_ref());
+    match id.zip(new) {
+        Some((id, new)) => {
+            task.facets.insert(NATIVE_SESSION_FACET.to_owned(), new);
             // A session opened to resume a conversation resumes the copy the client made
             // of it from here on, so the record names the copy and the harness it is on.
             if provider == ProviderKind::Claude
@@ -434,15 +455,25 @@ impl TaskStore {
     pub(crate) fn keep_options(
         &mut self,
         mut task: TaskRecord,
-        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+        choices: vapor_providers::session_options::Choices,
     ) -> TaskRecord {
-        if let Some(options) = options {
-            task.facets.insert(
-                vapor_providers::session_options::FACET.into(),
-                serde_json::json!(options),
-            );
-            self.upsert(task.clone());
+        use vapor_proto::dispatch::Started;
+        use vapor_providers::session_options::{FACET, LEFT_OUT};
+        let left_out = Some(choices.left_out).filter(|names| !names.is_empty());
+        let said = [
+            (LEFT_OUT, left_out.map(Into::into)),
+            (
+                Started::FACET,
+                choices.choice.map(|choice| choice.kept_up()),
+            ),
+            (FACET, choices.options.map(|all| serde_json::json!(all))),
+        ];
+        for (facet, value) in said {
+            if let Some(value) = value {
+                task.facets.insert(facet.into(), value);
+            }
         }
+        self.upsert(task.clone());
         task
     }
 
@@ -934,6 +965,8 @@ mod tests {
         let mut plain = sample_task("p", 1, TaskState::Launching);
         note_conversation(&mut plain, ProviderKind::Claude, &b, Some(copy));
         assert!(!plain.facets.contains_key(vapor_proto::RESUME_FACET));
+        // Only a mission needs to know what its sessions ran before.
+        assert!(!task.facets.contains_key(EARLIER));
     }
 
     #[test]

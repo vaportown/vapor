@@ -590,6 +590,19 @@ fn an_answer_counts_as_a_whole_or_not_at_all() {
     assert_eq!(bed.turn().id, 2);
 }
 
+// Otherwise the first login would get every try, also when another one works again.
+#[test]
+fn the_login_that_failed_last_comes_last() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    for (next, failed) in [("b", "a"), ("a", "a b"), ("b", "b a")] {
+        bed.seen.room = Room::Free(login(next));
+        bed.fails();
+        let avoid = bed.manager.avoid().iter().map(|id| id.0.as_str());
+        assert_eq!(avoid.collect::<Vec<_>>().join(" "), failed);
+    }
+}
+
 #[test]
 fn an_answer_that_doesnt_fit_is_refused() {
     let of = |model: Family, brief: &str| Act::Start {

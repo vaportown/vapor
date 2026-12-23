@@ -120,12 +120,12 @@ async fn a_legacy_resume_registers_its_original_conversation_before_leasing() {
     });
     let record: vapor_proto::TaskRecord = serde_json::from_value(task.clone()).unwrap();
     assert!(!record.resumes_native_conversation());
-    // It must not run with fewer limits than its client had.
+    // Such an option is no reason to lose the conversation. The client only reads then.
     let mut unreadable = task.clone();
     unreadable["facets"]["vapor.resume"]["options"] = serde_json::json!({"limits": "newer"});
     for (args, task, claim) in [
         (&["claude", "--task", id][..], &task, true),
-        (&["claude", "--task", id], &unreadable, false),
+        (&["claude", "--task", id], &unreadable, true),
         (&["native-resume-wrapper", id], &task, false),
         (&["codex", "--task", id], &task, false),
     ] {
@@ -168,6 +168,67 @@ async fn a_legacy_resume_registers_its_original_conversation_before_leasing() {
         .unwrap();
         assert!(!output.unwrap().status.success());
     }
+}
+
+// Two clients would write into one conversation, so the wrapper asks the daemon before it
+// starts one. A session whose process is gone keeps nobody from the conversation.
+#[tokio::test]
+async fn a_conversation_that_a_running_session_has_open_starts_no_second_client() {
+    let home = tempfile::tempdir().unwrap();
+    let native = "11223344-5566-7788-99aa-bbccddeeff00";
+    for (pid, open) in [(std::process::id(), true), (u32::MAX, false)] {
+        let sessions = serde_json::json!([{
+            "id": "other", "prompt": "", "title": "Fix the tests", "provider": "claude",
+            "cwd": home.path(), "project": "test", "rex_session": "test", "state": "idle",
+            "headline": "", "created_at_secs": 2, "updated_at_secs": 2, "pid": pid,
+            "facets": {"vapor.native_session":
+                {"provider": "claude", "id": native, "account_id": "claude:original"}}
+        }]);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
+        command
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env("DO_NOT_TRACK", "1")
+            .env("VAPOR_DAEMON_URL", daemon_with(sessions.to_string()).await)
+            .current_dir(home.path())
+            .args(["claude", "--here", "--resume", native])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output());
+        let output = output.await.unwrap().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        let refused = error.contains("has this conversation open: Fix the tests.");
+        assert_eq!(refused, open, "{error}");
+    }
+}
+
+/// The address of a daemon that knows these sessions and nothing else.
+async fn daemon_with(sessions: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let sessions = sessions.clone();
+            // The wrapper can end while one of its questions is on its way.
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let (mut asked, mut header) = (String::new(), String::new());
+                let _ = socket.read_line(&mut asked).await;
+                while matches!(socket.read_line(&mut header).await, Ok(3..)) {}
+                let (status, body) = match asked.starts_with("GET /v1/tasks ") {
+                    true => ("200 OK", &*sessions),
+                    false => ("404 Not Found", ""),
+                };
+                let length = body.len();
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    url
 }
 
 async fn request(listener: &TcpListener) -> (tokio::net::TcpStream, String, Vec<u8>) {

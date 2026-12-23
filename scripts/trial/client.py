@@ -120,7 +120,7 @@ def out(o):
 
 MODELS = {
     "claude": {"default": "claude-opus-5-6", "fable": "claude-fable-5-2", "opus": "claude-opus-5-6[1m]", "sonnet": "claude-sonnet-5-6", **LOGIN.get("models", {})},
-    "codex": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-terra"],
+    "codex": LOGIN.get("offers", ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-terra"]),
     "agy": ["gemini-4-carbon", "gemini-4-neon", "gemini-helium"],
 }
 EFFORT = next((a.split("=", 1)[1].strip(chr(34)) for a in sys.argv if a.startswith("model_reasoning_effort=")), "high")
@@ -433,13 +433,13 @@ class Client:
         self.open, self.left, self.flows = None, 0, {}
         self.code, self.size = None, None
         self.hook, self.unheard, self.slow = None, [], 0
-        self.refusal, self.closed = "", 0
+        self.refusal, self.closed, self.drawn = "", 0, (None, 0)
         self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
         self.columns, self.moves, self.framed = [], True, False
         if NAME == "claude" and not self.old:
             self.title = read(f"{X}/title.json", "")  # As if the person had typed /rename.
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
-        self.model = opt("--model", "-m", default={"claude": "opus", "codex": "gpt-6.2-astra", "agy": "gemini-4-carbon-medium"}[NAME])
+        self.model = opt("--model", "-m", default={"claude": "opus", "codex": "gpt-6.3-astra", "agy": "gemini-4-carbon-medium"}[NAME])
 
     def arguments(self):
         """The prompt, the conversation's ID, and whether it goes on from before."""
@@ -1239,7 +1239,12 @@ class Client:
             self.said.append(("agent", f"Ran {hook.asked['command'].splitlines()[0]} (allowed by a hook)"))
             self.next()
         elif NAME == "agy" and self.words == "Checking":
-            if allow:
+            # Antigravity 1.6.3 shows its menu after a yes, too, unless the person lets it always go on. A no it takes.
+            if '"deny"' in text:
+                self.said.append(("agent", "I won't run it."))
+                self.steps = []
+                self.next()
+            elif read(f"{CFG}/settings.json", {}).get("toolPermission") == "always-proceed":
                 self.said.append(("agent", f"Ran {hook.asked['command'].splitlines()[0]} (allowed by a hook)"))
                 self.next()
             else:
@@ -1275,6 +1280,8 @@ class Client:
                 chosen(answer)
             return
         if self.menu:
+            if NAME == "claude" and k == "enter" and time.time() < self.drawn[1] + 0.15:
+                return note("key too early", key=k)  # Claude Code 2.1.357 loses it. Nobody has measured the other keys yet.
             n = len(self.choices())
             if k in ("up", "down"):
                 self.pointer = (self.pointer + (1 if k == "down" else -1)) % n
@@ -1418,6 +1425,8 @@ class Client:
             while self.code is None:
                 self.tell()
                 self.draw()
+                if self.menu is not self.drawn[0]:
+                    self.drawn = self.menu, time.time()
                 if self.whole is not None and not asked:
                     asked = True
                     self.ask_terminal()
