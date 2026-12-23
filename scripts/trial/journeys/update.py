@@ -274,19 +274,19 @@ def questions(home):
     time.sleep(2)  # The second `vapor ask` has asked by then.
     screen.picture("three-questions")
     screen.tap("crimson")
-    screen.misses("Which colour?")
+    screen.misses("Which colour?", cols=54)
     code, words = until(lambda: ended(home, painter)[1:], "the answer didn't reach `vapor ask`")[0]
     home.check(code == 0 and "crimson" in words, f"`vapor ask` ended with {code}: {words}")
     painter.tab.sees("The door is painted.")
     screen.sees("Which side?", "hinge left")
     screen.tap("hinge left")
-    screen.misses("Which side?")
+    screen.misses("Which side?", cols=54)
     # Right after an update that took 11 to 15 seconds on every machine.
     typed = until(lambda: prompts(home, hanger)[1:], "the session that doesn't wait didn't hear of its answer", 45)[0]
     home.check("Which side?" in typed and "hinge left" in typed, f"the session got: {typed}")
     screen.sees("Which size?")
     until(lambda: not me.feed()["needs"], "a question whose time is over stays in the queue", within=max(1, end - time.time()) + 40)
-    screen.misses("Which size?")
+    screen.misses("Which size?", cols=54)
 
     # Two programs of one session ask the same. The person sees one question, and both get the answer.
     lamp = "vapor ask 'Which lamp?' --choice brass --choice glass"
@@ -295,7 +295,7 @@ def questions(home):
     time.sleep(3)  # The second one has asked by then.
     home.check(len(me.feed()["needs"]) == 1, f"one question of two programs, and the queue has {[n['text'] for n in me.feed()['needs']]}")
     screen.tap("glass")
-    screen.misses("Which lamp?")
+    screen.misses("Which lamp?", cols=54)
     code, words = until(lambda: ended(home, buyer)[1:], "the answer didn't reach both programs")[0]
     home.check(code == 0 and re.findall('"value": "(.*?)"', words) == ["glass"] * 2 and len(set(re.findall('"id": "(.*?)"', words))) == 1,
                f"the two `vapor ask` ended with {code}: {words}")
@@ -337,7 +337,8 @@ def requests(home):
         session = sessions[("claude", "codex", "agy").index(client)]
         got = until(lambda: answers(home, session), f"the answer in the pane didn't reach {client}")
         home.check(len(got) == 1 and got[0].startswith("Yes") == (client != "codex"), f"{client} got {got}")
-        until(lambda: screen.text().count("approve a command") <= 2 * left, lambda: f"answered, and the screen still says {screen.text()[:400]}")
+        # In the first column, the queue and the row of the session say it. The preview beside it says it, too.
+        until(lambda: screen.text(54).count("approve a command") <= 2 * left, lambda: f"answered, and the screen still says {screen.text(54)[:400]}")
 
     me.moved(*sessions)
     before = {s.name: len(answers(home, s)) for s in sessions}
@@ -348,7 +349,7 @@ def requests(home):
         screen.tap(answer)
         got = until(lambda: answers(home, session)[before[session.name]:], f"“{answer}” didn't reach {session.name}")
         home.check(len(got) == 1 and got[0].startswith("Yes") == (answer == "Allow once"), f"{session.name} should get “{answer}” and got {got}")
-        screen.misses(f"rm -rf {session.name}-dist")
+        screen.misses(f"rm -rf {session.name}-dist", cols=54)
     me.has(*sessions)
 
     asks = sessions[2]
@@ -593,7 +594,7 @@ def missions_at_work(home):
     screen.sees("Which colour?", "crimson", "Which wood?")
     screen.picture("missions-at-work")
     screen.tap("crimson")
-    screen.misses("Which colour?")
+    screen.misses("Which colour?", cols=54)
     until(lambda: lines("gate", "crimson"), lambda: f"the answer isn't in the mission's log: {now_missions(me)['gate']}")
     until(lambda: any("crimson" in call["prompt"] for call in home.calls("manager turn")), "no manager hears of the answer", 60)
     goes_on(page, ["shell", "echo '{}' | vapor mission checkpoint --json-stdin"], ["shell", "vapor mission log --result 'The page is written.'"])

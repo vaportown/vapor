@@ -49,6 +49,10 @@ use vapor_vt::{
 pub struct Pace {
     /// The client must have been silent this long, so a question is not still being drawn.
     pub output_quiet: Duration,
+    /// A menu must have been on the screen this long before Vapor presses a key in it. Claude
+    /// Code loses every key of the first 150 ms, so that somebody who is typing doesn't answer
+    /// a menu by accident.
+    pub menu_ready: Duration,
     /// A reading of the folder question must have stood this long before it is acted on.
     pub settle: Duration,
     /// Extra patience per arrow key already sent, for a client that redraws slowly.
@@ -104,6 +108,7 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             output_quiet: Duration::from_millis(200),
+            menu_ready: Duration::from_millis(300),
             settle: Duration::from_millis(250),
             settle_per_move: Duration::from_millis(300),
             settle_cap: Duration::from_millis(1200),
@@ -149,6 +154,7 @@ impl Pace {
         let factor = factor.max(1);
         Self {
             output_quiet: self.output_quiet / factor,
+            menu_ready: self.menu_ready / factor,
             settle: self.settle / factor,
             settle_per_move: self.settle_per_move / factor,
             settle_cap: self.settle_cap / factor,
@@ -733,7 +739,9 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             return None;
         }
         let pace = self.pace;
-        let settle = (pace.settle + pace.settle_per_move * self.moves).min(pace.settle_cap);
+        let settle = (pace.settle + pace.settle_per_move * self.moves)
+            .min(pace.settle_cap)
+            .max(pace.menu_ready);
         if quiet_for < pace.output_quiet || now.duration_since(self.reading_since) < settle {
             return None;
         }
@@ -2400,6 +2408,8 @@ mod tests {
         assert_eq!(pace.idle_settle, IDLE_SETTLE);
         assert_eq!(pace.idle_recheck, IDLE_RECHECK);
         assert_eq!(pace.enter_delay, ENTER_DELAY);
+        // Twice as long as Claude Code loses keys.
+        assert_eq!(pace.menu_ready, Duration::from_millis(300));
         assert_eq!(pace.echo_wait, Duration::from_secs(30));
         // The copy watch reads the profile twice a second in production.
         assert_eq!(pace.copy_watch_every, Duration::from_millis(500));
@@ -2653,6 +2663,24 @@ mod tests {
             c.tick(idle(later, failed_at + 600_000), &modes, &mut read),
             ContinueAction::Nothing
         );
+    }
+
+    #[test]
+    fn a_question_gets_no_key_while_its_client_would_lose_it() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let pace = Pace {
+            output_quiet: Duration::ZERO,
+            settle: Duration::ZERO,
+            ..Pace::default()
+        };
+        let mut a = FolderAnswerer::new(true, vec!["/work/app".to_string()], start, pace);
+        let asked = question(0, 0);
+        let mut at = |now| a.observe(now, Some(&asked), QUIET, false, &modes);
+        assert_eq!(at(start), None);
+        let ready = start + pace.menu_ready;
+        assert_eq!(at(ready - Duration::from_millis(1)), None);
+        assert_eq!(at(ready), Some(b"\r".as_slice()));
     }
 
     #[test]
