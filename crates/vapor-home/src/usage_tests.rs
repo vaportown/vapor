@@ -746,8 +746,8 @@ fn the_settings_take_the_place_of_the_logins() {
      Session text goes to Claude, Codex, or
      Antigravity, at most 20 cents a day.
  [✓] Renew sign-ins
-     In Vapor Browser, in the last three days
-     before a Claude sign-in ends."
+     For Claude in Vapor Browser, at least a week
+     before the latest end date."
     );
     // Esc and the heading go back to the pill that opened them.
     let back = |part: &Usage| {
