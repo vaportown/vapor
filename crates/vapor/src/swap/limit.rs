@@ -199,7 +199,7 @@ impl FailureReader {
             .for_failure()
             .and_then(|records| self.parse_failure(records))
             .filter(|failure| {
-                failure.kind == FailureKind::UsageLimit || tail.for_automation().is_some()
+                failure.kind != FailureKind::Transient || tail.for_automation().is_some()
             });
         // A writer can replace or truncate and regrow the file while
         // preserving both length and mtime. Do not cache a moving read.
