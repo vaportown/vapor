@@ -28,6 +28,7 @@ use vapor_proto::{
     dispatch::Attachment,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
+use vapor_providers::session_options::WithOptions;
 
 use crate::events_v2::{Guard, HostRule, record_harness_changed};
 use crate::logins::{By, ByThePerson, read_new};
@@ -1093,17 +1094,20 @@ async fn attach_task(
     Path(id): Path<String>,
     axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(Attachment {
-        mut request,
-        launch,
-    }): PrivateJson<Attachment>,
+    PrivateJson(WithOptions {
+        request: Attachment {
+            mut request,
+            launch,
+        },
+        options,
+    }): PrivateJson<WithOptions<Attachment>>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     let sender = peer.as_ref().map(|peer| peer.0.0);
     let wrapper = (&request.session_id, request.pid);
     request.host_id =
         crate::connections::registering_host(&state, rule, sender, wrapper, request.host_id)?;
     let task = state
-        .attach_launch(&id, request, launch)
+        .attach_launch(&id, request, launch, options)
         .await
         .map_err(registration_error)?;
     if let Some(task) = &task {
@@ -1149,12 +1153,18 @@ async fn adopt_session(
     State(state): State<DaemonState>,
     axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(mut req): PrivateJson<AdoptSessionRequest>,
+    PrivateJson(WithOptions {
+        request: mut req,
+        options,
+    }): PrivateJson<WithOptions<AdoptSessionRequest>>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     let sender = peer.as_ref().map(|peer| peer.0.0);
     let wrapper = (&req.session_id, req.pid);
     req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
-    let mut task = state.adopt_session(req).await.map_err(registration_error)?;
+    let mut task = state
+        .adopt_with_options(req, options)
+        .await
+        .map_err(registration_error)?;
     crate::prompt_history::registration(&state, &task, peer).await;
     state.present_browser(&mut task);
     Ok(Json(task))
@@ -1732,15 +1742,18 @@ mod tests {
         let id = "session-wrapper";
         let mut wrapper = local_wrapper(&state);
         wrapper.session_id = vapor_proto::SessionId("wrapper".into());
+        let mut body = serde_json::to_value(&wrapper).unwrap();
+        body["options"] = serde_json::json!(vapor_providers::rex_recovery::Options {
+            permissions: "off".into(),
+            effort: Some("high".into()),
+            ..Default::default()
+        });
         let Json(attached) = attach_task(
             State(state.clone()),
             Path(id.into()),
             axum::Extension(HostRule::Socket),
             None,
-            PrivateJson(Attachment {
-                request: wrapper.clone(),
-                launch: None,
-            }),
+            PrivateJson(serde_json::from_value(body).unwrap()),
         )
         .await
         .unwrap();
@@ -1748,16 +1761,19 @@ mod tests {
             State(state.clone()),
             axum::Extension(HostRule::Socket),
             None,
-            PrivateJson(AdoptSessionRequest {
-                pid: wrapper.pid,
-                host_id: wrapper.host_id,
-                session_id: wrapper.session_id,
-                account_id: wrapper.account_id,
-                provider: ProviderKind::Codex,
-                cwd: "/w".into(),
-                rex_block: wrapper.rex_block,
-                rex_session: None,
-                native_session_id: None,
+            PrivateJson(WithOptions {
+                options: None,
+                request: AdoptSessionRequest {
+                    pid: wrapper.pid,
+                    host_id: wrapper.host_id,
+                    session_id: wrapper.session_id,
+                    account_id: wrapper.account_id,
+                    provider: ProviderKind::Codex,
+                    cwd: "/w".into(),
+                    rex_block: wrapper.rex_block,
+                    rex_session: None,
+                    native_session_id: None,
+                },
             }),
         )
         .await
@@ -1766,6 +1782,9 @@ mod tests {
         assert!(!task.facets.contains_key("vapor.browser"));
         let started = state.presented_dispatch(DispatchResponse { task });
         for reply in [attached, adopted, started.task] {
+            let options = &reply.facets[vapor_providers::session_options::FACET];
+            assert_eq!(options["permissions"], "off");
+            assert_eq!(options["effort"], "high");
             assert_eq!(reply.facets["vapor.browser"]["kind"], "handoff");
             assert!(reply.attention.is_some());
         }

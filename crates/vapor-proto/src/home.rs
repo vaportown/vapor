@@ -1028,6 +1028,9 @@ pub enum HomeRequest {
         key: String,
         prompt: String,
         choice: Choice,
+        /// Keep the limits of a closed session whose request came back to the prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Brings a session's pane forward, or reopens a closed session.
     Open {
@@ -1231,6 +1234,7 @@ mod tests {
     #[test]
     fn requests_keep_their_wire_names() {
         let start = HomeRequest::Start {
+            from: None,
             key: "k".into(),
             prompt: "Fix it".into(),
             choice: Choice {

@@ -854,9 +854,19 @@ pub(crate) fn client(task: &TaskRecord) -> Client {
 }
 
 /// The model that a session started with, unless it moved to another client since.
-fn started(task: &TaskRecord) -> Option<Started> {
+pub(super) fn started(task: &TaskRecord) -> Option<Started> {
     let runs = model_cache::client(task.provider);
-    Started::of(task).filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
+    let chosen = Started::of(task)
+        .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()));
+    chosen.or_else(|| {
+        // A session started at the shell has no board choice.
+        let saved = task.facets.get(vapor_providers::session_options::FACET)?;
+        let family = family(saved["model"].as_str()?, runs)?;
+        let effort = vapor_proto::home::Effort::ALL
+            .into_iter()
+            .find(|e| saved["effort"] == e.name());
+        Some(Started { family, effort })
+    })
 }
 
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
@@ -873,11 +883,13 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         id: task.id.clone(),
         title: panes.title(task),
         client,
-        family: launch
-            .as_ref()
-            .and_then(|ran| family(&ran.model, client))
-            .or_else(|| started.as_ref().map(|s| s.family))
-            .or_else(|| family(task.model.as_deref().unwrap_or_default(), client)),
+        family: match &launch {
+            Some(ran) if client != Client::OpenCode => family(&ran.model, client),
+            _ => started
+                .as_ref()
+                .map(|s| s.family)
+                .or_else(|| family(task.model.as_deref().unwrap_or_default(), client)),
+        },
         effort: match &launch {
             Some(ran) => ran.effort,
             None => started.and_then(|started| started.effort),

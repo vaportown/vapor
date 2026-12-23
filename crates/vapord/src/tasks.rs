@@ -333,6 +333,23 @@ impl TaskStore {
         Some(task.clone())
     }
 
+    /// Update the same record under the registration lock. A claim before the first
+    /// spawn, or a wrapper that predates this field, leaves the last settings intact.
+    pub(crate) fn keep_options(
+        &mut self,
+        mut task: TaskRecord,
+        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+    ) -> TaskRecord {
+        if let Some(options) = options {
+            task.facets.insert(
+                vapor_providers::session_options::FACET.into(),
+                serde_json::json!(options),
+            );
+            self.upsert(task.clone());
+        }
+        task
+    }
+
     /// Adoption keeps the automatic topic of the same wrapper.
     pub(crate) fn adoption_title(&self, req: &AdoptSessionRequest) -> String {
         self.tasks

@@ -3727,15 +3727,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .borrow()
             .get(&provider)
             .and_then(|kept| kept.started(provider));
-        Some(kept.unwrap_or_else(|| started.clone()))
+        let mut picked = kept.unwrap_or_else(|| started.clone());
+        // Claude may record a release without ever writing the starting effort.
+        if picked.family == started.family && picked.effort.is_none() {
+            picked.effort = started.effort;
+        }
+        Some(picked)
     }
 
     fn report_first(&self, login: &AccountRecord, out: &mut impl Write) {
         use vapor_proto::home::Effort;
-        let Some((_, wanted)) = &self.config.started else {
-            return;
-        };
         let chosen = self.chosen.borrow();
+        let wanted = self.config.started.as_ref().map(|(_, choice)| choice);
+        if wanted.is_none()
+            && self.config.resume.is_none()
+            && self.restore.is_none()
+            && chosen.model().is_none()
+            && chosen.effort().is_none()
+        {
+            return;
+        }
         let client = model_cache::client(login.provider);
         let model = chosen.model().unwrap_or_default();
         let effort = Effort::ALL.into_iter().find(|level| {
@@ -3750,11 +3761,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .and_then(running::Kept::fallback)
             .is_some();
         let changed = older
-            || client != wanted.family.client()
-            || wanted.effort.is_some() && wanted.effort != effort
-            || chosen
-                .started(login.provider)
-                .is_some_and(|ran| ran.family != wanted.family);
+            || wanted.is_some_and(|wanted| {
+                client != wanted.family.client()
+                    || wanted.effort.is_some() && wanted.effort != effort
+                    || chosen
+                        .started(login.provider)
+                        .is_some_and(|ran| ran.family != wanted.family)
+            });
         let launch = vapor_proto::dispatch::Launched {
             client,
             model: model.to_owned(),
@@ -15360,6 +15373,42 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 let (_, route) = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
                 assert_eq!(route, expected);
             }
+        }
+    }
+
+    // [sessions.options]
+    #[test]
+    fn a_claude_record_with_just_the_model_keeps_the_starting_effort() {
+        use vapor_proto::{
+            dispatch::Started,
+            home::{Effort, Family},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let login = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+        for (family, level) in [(Family::Opus, Effort::Xhigh), (Family::Fable, Effort::Max)] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.started = Some((
+                dir.path().into(),
+                Started {
+                    family,
+                    effort: Some(level),
+                },
+            ));
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let model = format!("claude-{}-5-6", family.name().to_lowercase());
+            let record = running::Kept::of(login.provider, &["--model".into(), model.clone()]);
+            runner.kept.borrow_mut().insert(login.provider, record);
+            let args = runner.build_spawn_spec(&login, true).unwrap().argv;
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--model", model.as_str()]),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--effort", level.name()]),
+                "{args:?}"
+            );
         }
     }
 

@@ -28,6 +28,7 @@ const CUT_OFF: &str = "Vapor closed before an answer came. Enter won't start thi
 pub struct Prompt {
     field: Field,
     pick: Pick,
+    from: Option<String>,
     under: Under,
     /// In the order they go out. The first is on its way, and the next one waits for its
     /// reply, so a reply always belongs to the first.
@@ -86,6 +87,8 @@ const ROWS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Start {
+    #[serde(default)]
+    from: Option<String>,
     key: String,
     prompt: String,
     choice: Choice,
@@ -127,6 +130,7 @@ impl Ask {
     fn request(&self) -> HomeRequest {
         match self {
             Self::Start(start) => HomeRequest::Start {
+                from: start.from.clone(),
                 key: start.key.clone(),
                 prompt: start.prompt.clone(),
                 choice: start.choice.clone(),
@@ -148,6 +152,7 @@ impl Default for Prompt {
         Self {
             field: Field::default(),
             pick: Pick::default(),
+            from: None,
             under: Under::Nothing,
             asks: VecDeque::new(),
             started: None,
@@ -425,10 +430,12 @@ impl Prompt {
             return Did::Done;
         }
         let choice = self.pick.choice(home);
-        let same = |s: &Start| s.prompt == prompt && s.choice == choice;
+        let from = self.from.take();
+        let same = |s: &Start| s.prompt == prompt && s.choice == choice && s.from == from;
         let start = match self.again.take().filter(same) {
             Some(start) => start,
             None => Start {
+                from,
                 key: new_key(),
                 prompt: prompt.into(),
                 words: started(&self.pick, home, self.me.as_deref()),
@@ -474,6 +481,7 @@ impl Prompt {
         let (start, why) = self.unsent.remove(0);
         self.field.restore(start.field.clone());
         self.pick = Pick::of(&start.choice);
+        self.from.clone_from(&start.from);
         self.again = Some(start);
         self.started = None;
         self.say(Tone::Low, why, until);
@@ -600,6 +608,7 @@ impl Prompt {
             Under::Folders(_, board) => self.under = Under::back_to(board),
             under if !self.field.is_empty() => {
                 self.field.take();
+                self.from = None;
                 self.kept = None;
                 if let Under::Board(_) = under {
                     self.under = under;
@@ -779,7 +788,15 @@ impl Part for Prompt {
                 return self.send();
             }
         }
-        self.reply(reply, home, cx)
+        let draft = matches!(reply, HomeReply::Draft { .. });
+        let did = self.reply(reply, home, cx);
+        if draft
+            && matches!(did, Did::And(Then::Focus(Which::Prompt)))
+            && let HomeRequest::Open { session, .. } = to
+        {
+            self.from = Some(session.clone());
+        }
+        did
     }
 
     fn reply(&mut self, reply: HomeReply, _home: &Home, cx: &Cx) -> Did {
@@ -841,6 +858,7 @@ impl Part for Prompt {
             })
             .collect();
         json!({
+            "from": self.from,
             "field": self.field.save(),
             "pick": self.pick,
             "unsent": self.unsent,
@@ -858,6 +876,7 @@ impl Part for Prompt {
         let shell = self.came_from.take();
         self.field.restore(saved["field"].clone());
         self.pick = read(&saved["pick"]);
+        self.from = read(&saved["from"]);
         self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
@@ -1024,6 +1043,7 @@ mod tests {
                     key,
                     prompt,
                     choice,
+                    ..
                 } => Some((key.clone(), prompt.clone(), names::words(choice))),
                 _ => None,
             };
@@ -1422,15 +1442,20 @@ Claude A   1 session                    resets Mon 7pm   71%
             choice: choice.clone(),
         };
         let mut t = Try::empty();
-        t.reply(draft());
+        let open = HomeRequest::Open {
+            session: "old".into(),
+            from: None,
+        };
+        t.prompt.reply_to(&open, draft(), &t.home, &t.cx);
         assert_eq!(t.text(), "Check @opus");
         assert_eq!(t.prompt.pick.choice(&t.home), choice);
         assert!(t.line().contains("Enter starts it again."));
+        t.restart(None);
         assert!(t.sent.is_empty());
         t.press("enter");
         assert!(
-            matches!(t.sent.as_slice(), [HomeRequest::Start {prompt, choice: used, ..}]
-            if prompt == "Check @opus" && used == &choice)
+            matches!(t.sent.as_slice(), [HomeRequest::Start {prompt, choice: used, from: Some(id), ..}]
+            if prompt == "Check @opus" && used == &choice && id == "old")
         );
         let mut busy = Try::new();
         busy.reply(draft());

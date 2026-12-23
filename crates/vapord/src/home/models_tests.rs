@@ -420,6 +420,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
     let folder = place.0.path().to_string_lossy();
     let prompt = "Keep the tests green.\nAsk before a release.";
     let start = HomeRequest::Start {
+        from: None,
         key: "one".into(),
         prompt: prompt.into(),
         choice: Choice {

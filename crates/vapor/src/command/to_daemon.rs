@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout_at};
 use vapor_proto::{AdoptSessionRequest, PoolEvent, dispatch::Attachment};
+use vapor_providers::session_options::WithOptions;
 
 use super::InputPoll;
 use crate::client::VaporClient;
@@ -29,9 +30,9 @@ pub(super) enum ToDaemon {
 
 pub(super) enum Registration {
     /// The dispatched task with this id.
-    Attach(String, Attachment),
+    Attach(String, WithOptions<Attachment>),
     /// A session that a person started by hand.
-    Adopt(AdoptSessionRequest),
+    Adopt(WithOptions<AdoptSessionRequest>),
 }
 
 /// A registration that the daemon doesn't have yet, and when it goes out again.
@@ -50,7 +51,7 @@ async fn register(
 ) -> Option<Missed> {
     let refused = match &registration {
         Registration::Attach(id, request) => client.attach_launch(id, request).await.err(),
-        Registration::Adopt(request) => client.adopt_session(request).await.err(),
+        Registration::Adopt(request) => client.adopt_with_options(request).await.err(),
     }?;
     if refused.later {
         let at = Instant::now() + pause;

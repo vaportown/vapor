@@ -693,6 +693,6 @@ fn the_last_closed_session_returns_to_the_prompt_without_sending() {
         );
         screen.input(enter(), 4500);
         assert!(screen.effects().iter().any(|effect| matches!(effect,
-            Effect::Ask(_, HomeRequest::Start {prompt, ..}) if prompt == "Check the build")));
+            Effect::Ask(_, HomeRequest::Start {prompt, from: Some(_), ..}) if prompt == "Check the build")));
     }
 }

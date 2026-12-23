@@ -112,8 +112,9 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             key,
             prompt,
             choice,
+            from,
         } => match choice.target {
-            Target::Model(family) => actions::start(state, key, prompt, family, choice).await,
+            Target::Model(family) => actions::start(state, key, prompt, family, choice, from).await,
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,
         },
         HomeRequest::Open { session, from } => match missions::chat(state, session).await {

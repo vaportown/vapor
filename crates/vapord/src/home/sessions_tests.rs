@@ -299,6 +299,28 @@ fn a_registration_shows_what_ran_without_changing_the_request() {
     assert_eq!(row.launch, Some(ran));
 }
 
+// [sessions.options]
+#[test]
+fn a_resumed_session_does_not_show_a_level_the_client_did_not_get() {
+    use vapor_proto::dispatch::Launched;
+    let mut row = task("one");
+    row.facets.insert(
+        Started::FACET.into(),
+        json!({"family":"opus", "effort":"xhigh"}),
+    );
+    row.facets.insert(
+        Launched::FACET.into(),
+        json!(Launched {
+            client: Client::Claude,
+            model: String::new(),
+            effort: None,
+            changed: true,
+        }),
+    );
+    let shown = session(&row, &Panes::of(None));
+    assert_eq!((shown.family, shown.effort), (None, None));
+}
+
 #[test]
 fn a_session_names_the_model_it_runs() {
     let runs = |provider, model: &str, choice: Value| {

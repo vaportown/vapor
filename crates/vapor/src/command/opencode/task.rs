@@ -112,9 +112,17 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
             changed: false,
         };
         request.native_session_id = Some(native);
-        let attachment = vapor_proto::dispatch::Attachment {
-            request,
-            launch: Some(launch),
+        let options = vapor_providers::rex_recovery::Options {
+            model: Some(launch.model.clone()),
+            permissions: "off".into(),
+            ..Default::default()
+        };
+        let attachment = vapor_providers::session_options::WithOptions {
+            request: vapor_proto::dispatch::Attachment {
+                request,
+                launch: Some(launch),
+            },
+            options: Some(Box::new(options)),
         };
         // The broker must serve the client even if the daemon stops answering.
         let work = run_client(started, prompted, say);
@@ -216,8 +224,17 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     let family = family
         .filter(|family| family.client() == Client::OpenCode)
         .ok_or("This session doesn't run in OpenCode.")?;
+    // The normal local and paid start paths still check availability and ask for confirmation.
+    let saved = task
+        .facets
+        .get(vapor_providers::session_options::FACET)
+        .and_then(|options| options["model"].as_str())
+        .map(str::to_owned);
     if family == Family::Local {
-        return Ok(Action::Local(None));
+        return Ok(Action::Local(saved));
+    }
+    if saved.is_some() {
+        return Ok(Action::Start(saved));
     }
     let offer = model_cache::offer(home, &login(), family);
     let offer = offer.ok_or_else(|| format!("OpenCode doesn't offer {}.", family.name()))?;
@@ -318,6 +335,14 @@ mod tests {
         assert_eq!(first.prompt.as_deref(), Some("Look around"));
         task.facets
             .insert(vapor_proto::RESUME_FACET.into(), json!({"id":first.id}));
+        task.facets.insert(
+            vapor_providers::session_options::FACET.into(),
+            json!({"model":"local-test"}),
+        );
+        assert_eq!(
+            action(Path::new("/"), &task),
+            Ok(Action::Local(Some("local-test".into())))
+        );
         let next = conversation(&task).unwrap();
         assert_eq!(next.id, first.id);
         assert_eq!(next.prompt, None);

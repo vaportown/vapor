@@ -2308,7 +2308,10 @@ async fn run_provider(
         .session_access_endpoint()
         .filter(|_| std::env::var_os(crate::swap::SESSION_ID_ENV).is_none())
         .cloned();
+    let saved = crate::rex::recovery::for_registration(&config);
+    let original = config.provider;
     let outcome = tokio::task::spawn_blocking(move || {
+        use vapor_providers::session_options::WithOptions;
         let register_id = attach_task_id.clone();
         let register =
             move |pid,
@@ -2317,32 +2320,45 @@ async fn run_provider(
                   provider: ProviderKind,
                   native: Option<&str>,
                   launch: Option<vapor_proto::dispatch::Launched>| {
+                let options = crate::rex::recovery::launched_options(
+                    &saved,
+                    original,
+                    provider,
+                    launch.as_ref(),
+                );
+                let options = Some(Box::new(options));
                 let registration = if let Some(tid) = &register_id {
                     Registration::Attach(
                         tid.clone(),
-                        vapor_proto::dispatch::Attachment {
-                            launch,
-                            request: AttachTaskRequest {
-                                pid,
-                                host_id: host_id.clone(),
-                                session_id: session_id.clone(),
-                                account_id: account_id.clone(),
-                                rex_block: rex_env.block.clone(),
-                                native_session_id: native.map(str::to_owned),
+                        WithOptions {
+                            options,
+                            request: vapor_proto::dispatch::Attachment {
+                                launch,
+                                request: AttachTaskRequest {
+                                    pid,
+                                    host_id: host_id.clone(),
+                                    session_id: session_id.clone(),
+                                    account_id: account_id.clone(),
+                                    rex_block: rex_env.block.clone(),
+                                    native_session_id: native.map(str::to_owned),
+                                },
                             },
                         },
                     )
                 } else {
-                    Registration::Adopt(AdoptSessionRequest {
-                        native_session_id: native.map(str::to_owned),
-                        pid,
-                        host_id: host_id.clone(),
-                        session_id: session_id.clone(),
-                        account_id: account_id.clone(),
-                        provider,
-                        cwd: cwd.clone(),
-                        rex_session: rex_env.session.clone(),
-                        rex_block: rex_env.block.clone(),
+                    Registration::Adopt(WithOptions {
+                        options,
+                        request: AdoptSessionRequest {
+                            native_session_id: native.map(str::to_owned),
+                            pid,
+                            host_id: host_id.clone(),
+                            session_id: session_id.clone(),
+                            account_id: account_id.clone(),
+                            provider,
+                            cwd: cwd.clone(),
+                            rex_session: rex_env.session.clone(),
+                            rex_block: rex_env.block.clone(),
+                        },
                     })
                 };
                 let _ = register_tx.send(ToDaemon::Register(registration));

@@ -28,7 +28,8 @@ use vapor_proto::{
 };
 use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
-use vapor_providers::rex_recovery::Checkpoint;
+use vapor_providers::rex_recovery::{Checkpoint, Options};
+use vapor_providers::session_options::FACET as OPTIONS;
 use vapor_search::history::scrub;
 
 /// A session to start in the background.
@@ -144,6 +145,7 @@ pub(crate) async fn start(
     prompt: String,
     family: Family,
     mut choice: Choice,
+    from: Option<String>,
 ) -> Reply {
     // The key becomes the session's ID. Only the sessions of a mission have readable ones.
     let key = DispatchRequestId::try_from(key).map_err(|why| No::new(Refusal::Failed, why))?;
@@ -159,7 +161,7 @@ pub(crate) async fn start(
         folder,
         mission: None,
     };
-    let id = begin(state, new).await?;
+    let id = begin_from(state, new, from).await?;
     models::started(state, &choice);
     Ok(HomeReply::Started { id })
 }
@@ -175,7 +177,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
     let task = successor(state, &task).unwrap_or(task);
     let reopening = ended(&task).is_some();
     if reopening && mission_of(&task).is_none() && conversation(&task).is_none() {
-        let wanted = Started::of(&task);
+        let wanted = super::sessions::started(&task);
         let family = wanted.as_ref().map(|s| s.family).unwrap_or_else(|| {
             let client = super::sessions::client(&task);
             super::sessions::family(task.model.as_deref().unwrap_or_default(), client)
@@ -261,6 +263,14 @@ fn unknown() -> No {
 /// Returns the session's ID once its record is written and Rex has the request. An error means
 /// that nothing started and nothing will.
 pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String, No> {
+    begin_from(state, new, None).await
+}
+
+async fn begin_from(
+    state: &DaemonState,
+    new: NewSession,
+    from: Option<String>,
+) -> Result<String, No> {
     let state = state.clone();
     // A start goes on when the screen that asked for it is gone.
     let begun = crate::spawn_background(async move {
@@ -273,6 +283,10 @@ pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String
         }
         let family = new.family;
         let mut task = record(&state, id, new)?;
+        if let Some(from) = from {
+            let original = state.get_task(&from).ok_or_else(unknown)?;
+            inherit_limits(&mut task, &original)?;
+        }
         // A model that is used up or signed out must not start as another one.
         models::launch(&state, family)?;
         rex_link::ready(&state).await?;
@@ -341,6 +355,45 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     blank(
         state, id, provider, new.folder, new.prompt, new.title, facets,
     )
+}
+
+fn saved_options(task: &TaskRecord) -> Option<Value> {
+    task.facets
+        .get(OPTIONS)
+        .or_else(|| task.facets.get(RESUME_FACET)?.get("options"))
+        .cloned()
+}
+
+/// Older wrappers could have started with automatic answers disabled.
+fn unknown_limits() -> Options {
+    Options {
+        permissions: "off".into(),
+        ..Options::default()
+    }
+}
+
+/// After editing a returned request the person may choose another model. Keep the
+/// restrictions without overriding that new choice or passing flags to another client.
+fn inherit_limits(task: &mut TaskRecord, original: &TaskRecord) -> Result<(), No> {
+    let mut options: Options = saved_options(original)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            No::new(
+                Refusal::Failed,
+                "Vapor cannot read the saved client options.",
+            )
+        })?
+        .unwrap_or_else(unknown_limits);
+    options.model = None;
+    options.effort = None;
+    if original.provider != task.provider {
+        options.mode = None;
+        options.approval = None;
+        options.sandbox = None;
+    }
+    task.facets.insert(OPTIONS.into(), json!(options));
+    Ok(())
 }
 
 /// Nothing starts in a folder that isn't there.
@@ -849,13 +902,16 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
 fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Option<&Checkpoint>) {
     // A person reopening a session uses a random key and sends no prompt.
     let managed = prompt.is_some() && matches!(mission_of(task), Some((_, Role::Worker)));
-    // An opening whose wrapper saved nothing leaves its options to the next one.
-    let unsaved = task.session_id.is_none() || task.facets.contains_key(LOST_FACET);
-    let last = task.facets.get(RESUME_FACET).filter(|_| unsaved);
-    let options = match run {
-        Some(run) => Some(json!(run.options)),
-        None => last.and_then(|resume| resume.get("options")).cloned(),
-    };
+    // A checkpoint can know about changes made inside the client. A normal close
+    // has only the wrapper's registration, or the last resume from an older wrapper.
+    let options = run
+        .map(|run| json!(run.options))
+        .or_else(|| saved_options(task));
+    if let Some(options) = &options {
+        task.facets.insert(OPTIONS.into(), options.clone());
+    } else if mission_of(task).is_none() {
+        task.facets.insert(OPTIONS.into(), json!(unknown_limits()));
+    }
     let resume = conversation(task).map(|(id, account)| {
         let mut resume = json!({"id": id, "account_id": account});
         if let Some(prompt) = &prompt {

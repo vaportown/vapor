@@ -205,7 +205,7 @@ async fn the_screen_hears_the_new_session() {
             folder: Some("/".into()),
         };
         let prompt = "Look around".into();
-        start(&state, key.into(), prompt, Family::Fable, choice).await
+        start(&state, key.into(), prompt, Family::Fable, choice, None).await
     };
     let id = "0123456789abcdef0123456789abcdef";
     let started = HomeReply::Started { id: id.into() };
@@ -397,6 +397,55 @@ async fn a_failed_reopen_keeps_the_record_and_checkpoint_for_retry() {
     assert_eq!(saved.facets[RESUME_FACET]["options"], json!(run.options));
 }
 
+// [sessions.options] [approvals.off]
+#[tokio::test]
+async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
+    use vapor_providers::session_options::FACET;
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let options = vapor_providers::rex_recovery::Options {
+        permissions: "off".into(),
+        model: Some("opus".into()),
+        effort: Some("xhigh".into()),
+        ..Default::default()
+    };
+    let request = vapor_proto::AdoptSessionRequest {
+        session_id: vapor_proto::SessionId("wrapper".into()),
+        pid: 0,
+        host_id: None,
+        provider: ProviderKind::Claude,
+        account_id: AccountId("claude:a".into()),
+        cwd: "/".into(),
+        rex_block: None,
+        rex_session: None,
+        native_session_id: Some("11111111-2222-4333-8444-555555555555".into()),
+    };
+    let mut task = state
+        .adopt_with_options(request, Some(Box::new(options.clone())))
+        .await
+        .unwrap();
+    assert_eq!(
+        state.get_task(&task.id).unwrap().facets[FACET],
+        json!(options)
+    );
+    let picked = super::super::sessions::started(&task).unwrap();
+    assert_eq!(
+        (picked.family, picked.effort),
+        (Family::Opus, Some(Effort::Xhigh))
+    );
+    let mut draft = record(&state, "draft".into(), session("draft", "Check")).unwrap();
+    inherit_limits(&mut draft, &task).unwrap();
+    assert_eq!(draft.facets[FACET]["permissions"], "off");
+    assert!(draft.facets[FACET]["model"].is_null());
+    assert_eq!(Started::of(&draft).unwrap().family, Family::Fable);
+    for key in ["one", "two"] {
+        task.state = TaskState::Exited;
+        open_again(&mut task, key, None, None);
+        assert_eq!(task.facets[RESUME_FACET]["options"], json!(options));
+        task.session_id = Some(vapor_proto::SessionId(key.into()));
+    }
+}
+
 #[tokio::test]
 async fn a_closed_session_comes_back_with_its_conversation() {
     let fake = FakeRex::new();
@@ -420,6 +469,8 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     // The login that has the conversation, and not the one that ran last.
     let resume = json!({"id": "conversation", "account_id": "codex:a", "prompt": "Go on."});
     assert_eq!(task.facets[RESUME_FACET], resume);
+    // An earlier wrapper left no proof that automatic answers were on.
+    assert_eq!(task.facets[OPTIONS]["permissions"], "off");
 
     let asked = rex.lock().unwrap().clone();
     let [pane] = opens(&asked)[..] else {
