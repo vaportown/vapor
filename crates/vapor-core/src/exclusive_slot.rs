@@ -8,13 +8,12 @@
 //! harnesses requires draining active leases on the slot, signing out, and signing
 //! into the target harness through its Vapor Browser profile.
 
-use std::collections::BTreeMap;
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, BasisPoints, DrainStrategy, ExclusiveSlotMeta,
-    ExclusiveSlotState, HarnessHealthSummary, HostId, Lease, ProviderConcurrency, ProviderKind,
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
+    HostId, Lease, ProviderConcurrency, ProviderKind,
 };
 
-use crate::health::rank_accounts_with_health;
+use crate::ranking::rank_accounts;
 
 /// Decision produced by [`plan_slot_switch`] for one host's exclusive login slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +90,6 @@ pub fn match_slot_by_email<'a>(
 pub fn plan_slot_switch(
     accounts: &[AccountRecord],
     leases: &[Lease],
-    health: &BTreeMap<AccountId, HarnessHealthSummary>,
     provider: ProviderKind,
     host_id: &HostId,
     now_secs: u64,
@@ -133,10 +131,7 @@ pub fn plan_slot_switch(
     }
 
     let active_id = active.map(|acc| acc.id.clone());
-    let ranked =
-        rank_accounts_with_health(&local, health, DrainStrategy::SequentialDrain, now_secs);
-
-    let candidate = ranked.into_iter().find(|acc| {
+    let candidate = rank_accounts(&local, now_secs).into_iter().find(|acc| {
         active_id.as_ref() != Some(&acc.id)
             && !excluded.contains(&acc.id)
             && has_available_or_reset_quota(acc, now_secs)
@@ -357,15 +352,7 @@ mod tests {
         use ProviderKind::Antigravity;
         use SlotSwitchPlan::*;
         let plan = |rows: &[AccountRecord], provider, now| {
-            plan_slot_switch(
-                rows,
-                &[],
-                &BTreeMap::new(),
-                provider,
-                &HostId("mac".into()),
-                now,
-                &[],
-            )
+            plan_slot_switch(rows, &[], provider, &HostId("mac".into()), now, &[])
         };
         let waiting = WaitForReset {
             earliest_reset_secs: None,
@@ -433,7 +420,6 @@ mod tests {
         let plan = plan_slot_switch(
             &[a.clone(), b.clone()],
             &[],
-            &BTreeMap::new(),
             ProviderKind::Antigravity,
             &HostId("mac".into()),
             1_000,
@@ -471,7 +457,6 @@ mod tests {
         let plan = plan_slot_switch(
             &[a.clone(), b],
             &[],
-            &BTreeMap::new(),
             ProviderKind::Antigravity,
             &HostId("mac".into()),
             1_000,
@@ -511,7 +496,6 @@ mod tests {
         let plan = plan_slot_switch(
             &[a.clone(), b.clone()],
             &[lease],
-            &BTreeMap::new(),
             ProviderKind::Antigravity,
             &HostId("mac".into()),
             1_000,
@@ -558,8 +542,7 @@ mod tests {
             let plan = plan_slot_switch(
                 &[a, b.clone()],
                 &[],
-                &BTreeMap::new(),
-                ProviderKind::Antigravity,
+                    ProviderKind::Antigravity,
                 &HostId("mac".into()),
                 1_000,
                 excluded,

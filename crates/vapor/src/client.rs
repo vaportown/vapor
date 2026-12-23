@@ -4838,7 +4838,8 @@ exit 1
                 })
                 .unwrap()
                 .unwrap();
-            assert_eq!(second.account_id.0, "claude:b");
+            // Sessions use up one login before the next.
+            assert_eq!(second.account_id.0, "claude:a");
             store.release_lease(second.token).unwrap();
             let conflict = store.remove_account(&lease.account_id, false).unwrap_err();
             assert!(conflict.contains("vapor sessions"));
