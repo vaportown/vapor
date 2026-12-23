@@ -4129,11 +4129,12 @@ mod tests {
             vapor_test_support::write_executable(
                 &bin,
                 r#"#!/bin/sh
-: > "$CLAUDE_CONFIG_DIR/entered"
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+: > "$dir/entered"
 [ "$*" = 'auth status --json' ] || exit 2
-: > "$CLAUDE_CONFIG_DIR/args-matched"
+: > "$dir/args-matched"
 printf '%s\n' '{"loggedIn":false}' || exit 3
-: > "$CLAUDE_CONFIG_DIR/output-written"
+: > "$dir/output-written"
 exit 1
 "#,
                 0o700,

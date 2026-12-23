@@ -14,10 +14,18 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
+use vapor_core::ranking::timed_hold;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, ProviderKind,
 };
 use vapor_providers::claude_auth;
+
+/// What people trip over on Claude's pages. The address goes in first, and then a field asks for
+/// a code next to a button that says "Verify email address".
+const CLAUDE_PAGES: &str = "\
+Claude asks you to sign in again, even when claude.ai is open in that browser.
+If it asks for a verification code, open the link in the newest email from Claude to see the code, \
+because the code of an older email is refused.";
 
 const USAGE: &str = "usage: vapor harness login <claude|codex|antigravity|harness-id>";
 
@@ -80,6 +88,12 @@ enum Failed {
     Stopped,
 }
 
+/// A login that the client itself says is signed in.
+struct Ready {
+    id: AccountId,
+    email: String,
+}
+
 impl From<String> for Failed {
     fn from(why: String) -> Self {
         Self::Because(why)
@@ -117,11 +131,9 @@ impl SignIn {
                 (_, Some(row)) => self.renew(row, &mut progress).await,
             };
             let why = match attempt {
-                Ok(email) => {
-                    println!(
-                        "{} is signed in as {email}. Vapor can use it now.",
-                        name(client)
-                    );
+                Ok(Ready { id, email }) => {
+                    println!("{} is signed in as {email}.", name(client));
+                    self.end_hold(&id).await?;
                     // Shows the login's usage at once. The daemon also reads it by itself, later.
                     tokio::select! {
                         _ = self.client.probe() => {}
@@ -165,6 +177,37 @@ impl SignIn {
             })
     }
 
+    /// Ends a hold that was there because nobody was signed in. A person who set a hold for
+    /// another reason may still want it, so for that one this asks.
+    async fn end_hold(&mut self, id: &AccountId) -> Result<(), String> {
+        let row = self.find(&id.0).await?;
+        let Some(reason) = hold(&row.readiness) else {
+            return Ok(());
+        };
+        if !is_about_the_sign_in(reason) {
+            println!("Vapor doesn't use this login, because it is on hold: {reason}");
+            let question = "Press Enter to end the hold, or type n to keep it.";
+            let answer = self.person.answer(question).await;
+            if answer.is_none_or(|answer| answer.to_ascii_lowercase().starts_with('n')) {
+                println!(
+                    "To end the hold later, run `vapor harness unhold {}`.",
+                    id.0
+                );
+                return Ok(());
+            }
+        }
+        match self.client.unhold_account(id).await {
+            Ok(_) => println!("The hold on this login is over."),
+            Err(why) => {
+                return Err(format!(
+                    "Vapor couldn't end the hold on this login: {why}. Run `vapor harness unhold {}` to try again.",
+                    id.0
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn rows(&self, client: ProviderKind) -> Result<Vec<AccountRecord>, String> {
         let pool = self.client.snapshot().await?;
         Ok(logins::rows(pool, client, &self.home))
@@ -195,7 +238,7 @@ impl SignIn {
         &mut self,
         client: ProviderKind,
         progress: &mut Progress,
-    ) -> Result<String, Failed> {
+    ) -> Result<Ready, Failed> {
         let program = self.program(client)?;
         let rows = self.rows(client).await?;
         let place = match &progress.place {
@@ -217,8 +260,7 @@ impl SignIn {
                         if self.owner(&rows, &program, &account).await.is_none()
                             && self.wants(client, &account).await? =>
                     {
-                        logins::add(&self.client, &logins::record(&own, &account)).await?;
-                        return Ok(account.email);
+                        return self.save_new(&own, account).await;
                     }
                     _ => {
                         progress.made = true;
@@ -239,8 +281,15 @@ impl SignIn {
                 account.email, owner.id.0
             )));
         }
-        logins::add(&self.client, &logins::record(&place, &account)).await?;
-        Ok(account.email)
+        self.save_new(&place, account).await
+    }
+
+    async fn save_new(&self, place: &Place, account: Account) -> Result<Ready, Failed> {
+        let saved = logins::add(&self.client, &logins::record(place, &account)).await?;
+        Ok(Ready {
+            id: saved.id,
+            email: account.email,
+        })
     }
 
     /// Whether the person wants the login that the client already has.
@@ -290,7 +339,7 @@ impl SignIn {
         &mut self,
         row: &AccountRecord,
         progress: &mut Progress,
-    ) -> Result<String, Failed> {
+    ) -> Result<Ready, Failed> {
         let program = self.program(row.provider)?;
         let place = Place::of(row, &self.home);
         let expected = match logins::address(row) {
@@ -331,7 +380,10 @@ impl SignIn {
                     )
                 }))
             }
-            _ => Ok(account.email),
+            _ => Ok(Ready {
+                id: row.id.clone(),
+                email: account.email,
+            }),
         }
     }
 
@@ -379,7 +431,11 @@ impl SignIn {
     ) -> Result<Account, Failed> {
         let client = name(place.client);
         if !*done {
-            println!("{client} opens your browser to sign in. Vapor never sees your password.\n");
+            println!("{client} opens your browser to sign in. Vapor never sees your password.");
+            if place.client == ProviderKind::Claude {
+                println!("{CLAUDE_PAGES}");
+            }
+            println!();
             let mut command = in_place(program, place);
             match place.client {
                 ProviderKind::Claude => {
@@ -431,7 +487,7 @@ impl SignIn {
         &mut self,
         asked: Option<&AccountRecord>,
         progress: &mut Progress,
-    ) -> Result<String, Failed> {
+    ) -> Result<Ready, Failed> {
         let client = ProviderKind::Antigravity;
         let program = self.program(client)?;
         let place = Place::own(client, &self.home);
@@ -451,8 +507,11 @@ impl SignIn {
                 let again = is_asked && own.is_some_and(|own| needed_sign_in(&own.readiness));
                 let is_new = asked.is_none() && own.is_none();
                 if (is_asked && !again) || (is_new && self.wants(client, &now).await?) {
-                    self.save_active(None, None, &now).await?;
-                    return Ok(now.email);
+                    let id = self.save_active(None, None, &now).await?;
+                    return Ok(Ready {
+                        id,
+                        email: now.email,
+                    });
                 }
                 if !again {
                     self.may_replace(&rows, &now).await?;
@@ -475,7 +534,8 @@ impl SignIn {
             }
             other => other?,
         };
-        self.save_active(asked, progress.replaced.as_ref(), &account)
+        let id = self
+            .save_active(asked, progress.replaced.as_ref(), &account)
             .await?;
         let wanted = asked.and_then(logins::address);
         match wanted.filter(|wanted| !wanted.eq_ignore_ascii_case(&account.email)) {
@@ -486,7 +546,10 @@ impl SignIn {
                     account.email
                 )))
             }
-            None => Ok(account.email),
+            None => Ok(Ready {
+                id,
+                email: account.email,
+            }),
         }
     }
 
@@ -528,7 +591,7 @@ impl SignIn {
         asked: Option<&AccountRecord>,
         replaced: Option<&Account>,
         now: &Account,
-    ) -> Result<(), String> {
+    ) -> Result<AccountId, String> {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -538,10 +601,11 @@ impl SignIn {
         for row in &parked {
             self.client.upsert_account(row).await?;
         }
-        match active {
-            Active::Known(row) => self.client.upsert_account(&row).await.map(drop),
-            Active::New(row) => logins::add(&self.client, &row).await.map(drop),
-        }
+        let saved = match active {
+            Active::Known(row) => self.client.upsert_account(&row).await,
+            Active::New(row) => logins::add(&self.client, &row).await,
+        };
+        saved.map(|row| row.id)
     }
 
     /// Removes a folder that this command made and that no login uses.
@@ -576,6 +640,40 @@ fn needed_sign_in(readiness: &AccountReadiness) -> bool {
         } => reason == claude_auth::UNVERIFIED || reason == "Local login unavailable",
         _ => false,
     }
+}
+
+/// Why somebody set this login aside with `vapor harness hold`.
+fn hold(readiness: &AccountReadiness) -> Option<&str> {
+    match readiness {
+        AccountReadiness::Held { reason } => Some(reason),
+        AccountReadiness::Limited { reason, .. } if timed_hold(readiness) => {
+            let why = reason.split_once(": ").map(|(_, why)| why);
+            Some(why.unwrap_or(reason))
+        }
+        _ => None,
+    }
+}
+
+fn is_about_the_sign_in(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    [
+        "sign in",
+        "sign-in",
+        "signin",
+        "signed in",
+        "signed out",
+        "log in",
+        "logged in",
+        "logged out",
+        "/login",
+        "login expired",
+        "expired login",
+        "oauth",
+        "reauth",
+        "authenticat",
+    ]
+    .iter()
+    .any(|words| reason.contains(words))
 }
 
 /// What Vapor knows about an Antigravity login. One that says nothing is the active one.
@@ -1165,6 +1263,41 @@ echo "$who" > "$login"
                 assert_eq!(home.calls("auth login"), 0);
             },
         );
+    }
+
+    #[test]
+    fn signing_in_again_ends_a_hold_that_was_about_the_sign_in() {
+        alone(
+            "signing_in_again_ends_a_hold_that_was_about_the_sign_in",
+            |home| async move {
+                home.person_picks(&["ann@example.com/1"]);
+                assert_eq!(home.login(Who::New(ProviderKind::Claude), &[]).await, Ok(0));
+                let id = AccountId("claude:ann-example".into());
+                let signs_in = async |reason: &str, answers: &[&'static str]| {
+                    let store = home.store();
+                    store.hold_account(&id, reason.into()).unwrap();
+                    drop(store);
+                    home.person_picks(&["ann@example.com/1"]);
+                    let again = Who::Harness(id.0.clone());
+                    assert_eq!(home.login(again, answers).await, Ok(0), "{reason}");
+                    home.row(&id.0).readiness
+                };
+                for reason in ["Signed out", "OAuth token expired", "needs /login"] {
+                    assert_eq!(signs_in(reason, &[]).await, AccountReadiness::Ready);
+                }
+                // Whoever set another hold may still want it.
+                let other = "Keep this login for the design review";
+                let held = AccountReadiness::Held {
+                    reason: other.into(),
+                };
+                assert_eq!(signs_in(other, &["n"]).await, held);
+                assert_eq!(signs_in(other, &[]).await, held, "nobody answers");
+                assert_eq!(signs_in(other, &[""]).await, AccountReadiness::Ready);
+            },
+        );
+        let until = vapor_core::ranking::hold_readiness("signed out".into(), Some(9));
+        assert_eq!(hold(&until), Some("signed out"));
+        assert_eq!(hold(&AccountReadiness::SignedOut), None);
     }
 
     #[test]
