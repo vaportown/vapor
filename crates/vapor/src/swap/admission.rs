@@ -56,6 +56,11 @@ pub(super) fn wait_for_replacement_admission(
         {
             Ok(PtyEvent::Output(chunk)) => {
                 rep.absorb(&chunk, true);
+                // Only this startup frame can contain the previous login's
+                // refusal. A live limit menu or status still blocks admission.
+                rep.opening_history = (rep.provider == ProviderKind::Claude
+                    && vapor_vt::claude_limit_in_history(&rep.screen.visible_lines()))
+                .then(|| rep.screen.screen_epoch());
                 view = ScreenView::read(rep);
                 // A later clear must not turn an earlier choice, draft or
                 // working client into an interrupted startup.
