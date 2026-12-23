@@ -495,14 +495,15 @@ impl LocalPoolStore {
         let mut guard = self.current_pool()?;
         let previous = self.path.as_ref().map(|_| guard.ledger.clone());
         if matches!(edit, AccountEdit::Add) {
-            let _ = vapor_providers::onboarding::prepare_add(
-                &mut guard.ledger,
-                &mut account,
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .and_then(|home| vapor_providers::host_identity::load_host_id(&home))
-                    .as_ref(),
-            );
+            use vapor_providers::onboarding::{Addition, prepare_add};
+            let host = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
+            if let Addition::Existing(saved) =
+                prepare_add(&mut guard.ledger, &mut account, host.as_ref())
+            {
+                return Ok(saved);
+            }
         } else if matches!(edit, AccountEdit::SignIn)
             && let Some(live) = guard.ledger.get_account(&account.id)
             && live.provider == account.provider
@@ -3720,6 +3721,30 @@ exit 1
     fn local_fallback_cannot_declare_a_daemon_lease_lost() {
         let store = LocalPoolStore::in_memory();
         assert!(store.renew_or_leave(LeaseToken(1), 60).is_err());
+    }
+
+    #[test]
+    fn offline_add_reuses_only_a_local_folder_of_the_same_client() {
+        crate::onboarding::stand_in::alone(|home| async move {
+            let first = home.store();
+            let second = home.store();
+            let mut row = sample_account("claude:first");
+            row.config_dir = Some(home.0.to_string_lossy().into_owned());
+            let mut remote = row.clone();
+            remote.host_id = Some(HostId("other-installation".into()));
+            first.save_account(remote, AccountEdit::Add).unwrap();
+            let saved = first.save_account(row.clone(), AccountEdit::Add).unwrap();
+            assert_ne!(saved.id, row.id);
+            assert_eq!(
+                second.save_account(row.clone(), AccountEdit::Add).unwrap(),
+                saved
+            );
+            row.provider = ProviderKind::Codex;
+            row.id = AccountId("codex:first".into());
+            let added = second.save_account(row, AccountEdit::Add).unwrap();
+            assert_eq!(added.provider, ProviderKind::Codex);
+            assert_eq!(first.snapshot().unwrap().accounts.len(), 3);
+        });
     }
 
     #[test]
