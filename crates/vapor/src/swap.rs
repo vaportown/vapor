@@ -3627,9 +3627,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Some(own) if own.follows(&login.id, id) => own,
             other => other.insert(running::Follower::new(&login.id, id)),
         };
-        if let Some(found) = follower.read(login, &home, &self.config.cwd, budget) {
+        if let Some((old, new)) = follower.read(login, &home, &self.config.cwd, budget) {
             let mut kept = self.kept.borrow_mut();
-            kept.entry(login.provider).or_default().take_in(&found);
+            let kept = kept.entry(login.provider).or_default();
+            kept.fill(&old);
+            kept.take_in(&new);
         }
     }
 
@@ -3640,6 +3642,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             used.over(kept);
         }
         used
+    }
+
+    /// Before a move, takes what the client's screen says and its record may not.
+    fn note_the_screen(&self, active: &LivePty) {
+        if active.provider == ProviderKind::Claude
+            && running::border_says_ultracode(&active.screen.visible_lines())
+        {
+            let mut kept = self.kept.borrow_mut();
+            kept.entry(active.provider).or_default().ultracode_is_on();
+        }
     }
 
     /// Keeps up with the record of the running client, so that a move never waits for it.
@@ -6489,6 +6501,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(id) = active.native_id.as_deref() {
                         self.follow(&active.account, id, u64::MAX);
                     }
+                    self.note_the_screen(&active);
                     let req = AcquireLeaseRequest {
                         session_id: self.config.session_id.clone(),
                         host_id: self.config.host_id.clone(),
@@ -7537,8 +7550,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.resumed = resumed;
         pty.forks = forks;
         pty.review_route = review_route;
-        self.chosen
-            .replace(running::Kept::of(pty.provider, &spec.argv));
+        let chosen = running::Kept::of(pty.provider, &spec.argv);
+        // A record can say nothing about ultracode, so the launch is remembered.
+        if chosen.has_ultracode() {
+            let mut kept = self.kept.borrow_mut();
+            kept.entry(pty.provider).or_default().ultracode_is_on();
+        }
+        self.chosen.replace(chosen);
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.

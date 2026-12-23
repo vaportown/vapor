@@ -66,6 +66,10 @@ pub(super) struct Follower {
     login: AccountId,
     id: String,
     at: u64,
+    /// Where the record ended at the first look. What stands before is history: it fills
+    /// in what Vapor doesn't know, and what Vapor started the client with stays.
+    history: Option<u64>,
+    old: Running,
     found: Running,
     /// The last word on the effort was `/effort auto`.
     auto: bool,
@@ -78,6 +82,8 @@ impl Follower {
             login: login.clone(),
             id: id.to_owned(),
             at: 0,
+            history: None,
+            old: Running::default(),
             found: Running::default(),
             auto: false,
             looked: Instant::now(),
@@ -100,7 +106,7 @@ impl Follower {
         home: &Path,
         cwd: &str,
         budget: u64,
-    ) -> Option<Running> {
+    ) -> Option<(Running, Running)> {
         self.looked = Instant::now();
         let note: fn(&mut Running, &str) = match login.provider {
             ProviderKind::Claude => Running::note,
@@ -110,9 +116,11 @@ impl Follower {
         };
         let path = manager_turn::transcript(login, home, cwd, &self.id)?;
         let mut file = vapor_os::private_file::open_regular(&path).ok()?;
-        if file.metadata().ok()?.len() < self.at {
+        let length = file.metadata().ok()?.len();
+        if length < self.at {
             self.at = 0;
         }
+        let history = *self.history.get_or_insert(length);
         file.seek(SeekFrom::Start(self.at)).ok()?;
         let mut input = BufReader::with_capacity(1 << 16, file);
         let mut line = Vec::new();
@@ -122,21 +130,33 @@ impl Follower {
             let read = input.read_until(b'\n', &mut line).ok()?;
             // The client is still writing its last line.
             if line.last() != Some(&b'\n') {
-                let mut found = self.found.clone();
-                if self.auto {
-                    found.effort = Some(AUTO.into());
-                }
-                return Some(found);
+                return Some(self.news());
             }
+            let into = match self.at < history {
+                true => &mut self.old,
+                false => &mut self.found,
+            };
             self.at += read as u64;
             if let Ok(text) = std::str::from_utf8(&line) {
-                note(&mut self.found, text);
+                note(into, text);
                 if login.provider == ProviderKind::Claude {
                     self.auto = effort_auto(text).unwrap_or(self.auto);
                 }
             }
         }
         None
+    }
+
+    /// What the history says and what is new since the last answer. Each is told once, so
+    /// that an old row never takes back what was learned in another way since.
+    fn news(&mut self) -> (Running, Running) {
+        let mut old = std::mem::take(&mut self.old);
+        let mut new = std::mem::take(&mut self.found);
+        if self.auto {
+            old.effort = None;
+            new.effort = Some(AUTO.into());
+        }
+        (old, new)
     }
 }
 
@@ -157,6 +177,19 @@ impl Kept {
                 false => kept.effort = Some(value.to_owned()),
             }
         }
+        if kind == ProviderKind::Claude {
+            if kept.effort.as_deref() == Some("ultracode") {
+                (kept.effort, kept.ultracode) = (None, Some(true));
+            }
+            let set = args.windows(2).any(|pair| {
+                pair[0] == "--settings"
+                    && serde_json::from_str::<serde_json::Value>(&pair[1])
+                        .is_ok_and(|settings| settings["ultracode"] == true)
+            });
+            if set {
+                kept.ultracode = Some(true);
+            }
+        }
         kept
     }
 
@@ -172,6 +205,22 @@ impl Kept {
     pub(super) fn over(&mut self, newer: &Self) {
         self.model = newer.model.clone().or(self.model.take());
         self.effort = newer.effort.clone().or(self.effort.take());
+    }
+
+    /// Fills in from a record what isn't known otherwise.
+    pub(super) fn fill(&mut self, found: &Running) {
+        self.model = self.model.take().or_else(|| found.model.clone());
+        self.effort = self.effort.take().or_else(|| found.effort.clone());
+        self.ultracode = self.ultracode.or(found.ultracode);
+    }
+
+    /// The client runs with ultracode, as its launch or its screen says.
+    pub(super) fn ultracode_is_on(&mut self) {
+        self.ultracode = Some(true);
+    }
+
+    pub(super) fn has_ultracode(&self) -> bool {
+        self.ultracode == Some(true)
     }
 
     /// Takes what a record says over what was known. What it doesn't say stays.
@@ -258,6 +307,21 @@ impl Kept {
     }
 }
 
+/// Whether Claude's screen says that ultracode is on: the rule directly above its prompt
+/// holds the word. Its absence proves nothing, since a narrow pane or a menu hides it,
+/// and a record can lack every row about it.
+pub(super) fn border_says_ultracode(lines: &[String]) -> bool {
+    let Some(prompt) = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with('\u{276f}'))
+    else {
+        return false;
+    };
+    lines[..prompt]
+        .last()
+        .is_some_and(|rule| rule.starts_with('\u{2500}') && rule.contains(" ultracode "))
+}
+
 /// Turns ultracode on by a setting, which stands beside the effort level.
 fn ultracode(args: &mut Vec<String>) {
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
@@ -328,6 +392,64 @@ mod tests {
 
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_owned).collect()
+    }
+
+    /// The rule above Claude's prompt as it stands on a screen with ultracode on.
+    const BORDER: &str = "───────────────────────────────────────────── ultracode ─";
+
+    fn screen(rule: &str) -> Vec<String> {
+        [
+            "⏺ Done.",
+            "",
+            rule,
+            "❯ ",
+            "────────────",
+            "  ? for shortcuts",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    fn says(ultracode: Option<bool>) -> Running {
+        Running {
+            ultracode,
+            ..Running::default()
+        }
+    }
+
+    #[test]
+    fn what_the_record_says_about_ultracode_wins() {
+        let mut kept = Kept::of(ProviderKind::Claude, &words("--effort ultracode"));
+        assert!(kept.has_ultracode());
+        kept.take_in(&says(Some(false)));
+        assert!(!kept.has_ultracode());
+    }
+
+    #[test]
+    fn a_silent_record_keeps_what_the_client_was_started_with_through_several_moves() {
+        let mut kept = Kept::of(
+            ProviderKind::Claude,
+            &words("--effort max --settings {\"ultracode\":true}"),
+        );
+        for _ in 0..3 {
+            kept.fill(&says(Some(false)));
+            kept.take_in(&says(None));
+            let mut args = Vec::new();
+            kept.apply(ProviderKind::Claude, &mut args);
+            assert_eq!(args, words("--effort max --settings {\"ultracode\":true}"));
+            kept = Kept::of(ProviderKind::Claude, &args);
+        }
+    }
+
+    #[test]
+    fn the_rule_above_the_prompt_says_that_ultracode_is_on() {
+        assert!(border_says_ultracode(&screen(BORDER)));
+        // A narrow pane or a menu hides the word, and words elsewhere are no rule.
+        assert!(!border_says_ultracode(&screen("────────────")));
+        assert!(!border_says_ultracode(&screen(
+            "I turned ultracode on for you"
+        )));
+        assert!(!border_says_ultracode(&[BORDER.to_owned()]));
     }
 
     #[test]
