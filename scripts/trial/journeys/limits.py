@@ -91,7 +91,7 @@ def nobody_has_room(home, client, model):
     me = home.screen()
     home.start_session("Fix the upload", model)
     first = home.client("Fix the upload")
-    until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
+    until(lambda: home.client(first["pid"])["state"] == "limit", "it reaches no limit")
     me.sees("Fix the upload", "limit")
     me.picture("waits")
     home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”")
@@ -176,11 +176,11 @@ def copied_twice(home):
     first = home.client("Fix the upload")
     second = moved(home, first, "claude")
     until(lambda: home.calls("prompt")[1:], "nobody tells it to go on")
-    second = home.client(str(second["pid"]))  # Its new ID comes with the copy.
+    second = home.client(second["pid"])  # Its new ID comes with the copy.
     home.plan(ontinu=[["work", 2], ["say", "Step 3 is done."]])
     last = moved(home, second, "claude")
     me.sees("1 done", within=40)
-    last = home.client(str(last["pid"]))
+    last = home.client(last["pid"])
     home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
     home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
     home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
@@ -265,8 +265,8 @@ def draft(home):
     home.set("slow", 4)
     until(lambda: any(r["pid"] != first["pid"] and "developer_instructions" in str(r["args"]) for r in home.calls("called")), "no other client starts", 45)
     home.app.type("and look at")
-    until(lambda: home.client(str(first["pid"]))["typed"], "the draft doesn't arrive in the session", 20)
-    home.check(home.client(str(first["pid"]))["typed"] == "and look at", "the draft isn't whole")
+    until(lambda: home.client(first["pid"])["typed"], "the draft doesn't arrive in the session", 20)
+    home.check(home.client(first["pid"])["typed"] == "and look at", "the draft isn't whole")
     home.front("and look at", picture="draft")
     until(lambda: len(home.clients()) == 1, "the replacement still runs")
 

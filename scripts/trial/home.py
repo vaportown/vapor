@@ -211,9 +211,10 @@ class Home:
         return [c for c in out if c["session"]]
 
     def client(self, words, within=15):
-        """The one client whose prompt, ID, or last words contain these words."""
+        """The one client whose prompt, ID, or last words contain these words. A number is its process: an ID can hold the same digits."""
         def found():
-            hits = [c for c in self.clients() if words in json.dumps([c["pid"], c["id"], c["session"], c["first"], c["said"]], ensure_ascii=False)]
+            hits = [c for c in self.clients() if (words == c["pid"] if isinstance(words, int) else
+                                                  words in json.dumps([c["id"], c["session"], c["first"], c["said"]], ensure_ascii=False))]
             return hits[0] if len(hits) == 1 else None
         return until(found, f"no client works on “{words}”", within)
 
