@@ -71,5 +71,38 @@ pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Res
     }
 }
 
+/// The process of a session's wrapper, while it runs. `session` is the ID of its record or of
+/// its wrapper.
+pub(crate) fn wrapper(state: &DaemonState, session: &str) -> Option<u32> {
+    let task = state
+        .get_task(session)
+        .or_else(|| state.get_task(&state.task_id_for_session(session)?))?;
+    task.pid
+        .filter(|pid| vapor_os::process::is_alive(*pid) == Some(true))
+}
+
+/// Refuses a request that no program of this session sent: neither its wrapper nor anything
+/// that runs under it.
+pub(crate) fn from_session(
+    state: &DaemonState,
+    peer: Option<Peer>,
+    session: &str,
+) -> Result<(), Refused> {
+    // A request handed to the router in-process has no connection to look at.
+    let Some(peer) = peer else { return Ok(()) };
+    let own = wrapper(state, session).is_some_and(|wrapper| match peer {
+        Peer::Process(pid) => vapor_os::peer::descends_from(pid, &[wrapper]) == Some(true),
+        Peer::Tcp { server, client } => vapor_os::peer::held_under(wrapper, client, server),
+        Peer::Unknown => false,
+    });
+    if own {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::FORBIDDEN,
+        "only a program that runs in this session can do this",
+    ))
+}
+
 #[cfg(test)]
 mod tests;
