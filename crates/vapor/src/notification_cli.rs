@@ -195,6 +195,9 @@ fn notification(args: &[String], own: Option<&str>) -> Result<Plan, String> {
         }
         "status" | "count" => {
             only(&flags, &[], &what)?;
+            if !words.is_empty() {
+                return Err(format!("{verb} takes no names. {USE}"));
+            }
             Ok(Plan::Read("/v2/notifications?count_only=1".into()))
         }
         "show" => {

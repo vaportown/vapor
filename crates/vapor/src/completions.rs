@@ -70,10 +70,10 @@ EXAMPLES:
 /// Specification of a top-level `vapor` command for completion generation.
 ///
 /// Lists glossary command and flag names only; retired aliases are omitted.
-struct CommandSpec {
-    name: &'static str,
+pub struct CommandSpec {
+    pub name: &'static str,
     description: &'static str,
-    subcommands: &'static [&'static str],
+    pub subcommands: &'static [&'static str],
     flags: &'static [&'static str],
 }
 
@@ -108,7 +108,7 @@ pub(super) fn switches() -> &'static [&'static str] {
     &SETTING_NAMES[1..]
 }
 
-const COMMANDS: &[CommandSpec] = &[
+pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "claude",
         description: "Start a Claude Code session",
