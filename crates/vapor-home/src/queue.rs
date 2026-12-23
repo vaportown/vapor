@@ -66,6 +66,9 @@ pub struct Queue {
     /// What is typed goes to the answer.
     writing: bool,
     written: HashMap<(String, String), Field>,
+    /// Titles of refused answers that can still be tried again. The update
+    /// that removes the question may be waiting for a pause in the typing.
+    refused: HashMap<(String, String), String>,
     from: String,
     /// An open field or a refused answer stays with its old title. More than one
     /// answer can come back while the person is still reading the first.
@@ -622,8 +625,10 @@ impl Queue {
             return Did::And(Then::Say("Read these rows first.".into()));
         }
         let need = shown.need;
+        let version = version(need);
+        self.refused.remove(&version);
         self.sent.push(Sent {
-            version: version(need),
+            version,
             from: need.from.clone(),
             until: cx.now + HIDE,
             awaiting_text_reply: matches!(given, Given::Text(_)),
@@ -1211,6 +1216,17 @@ impl Part for Queue {
             }
             sent.field.is_some()
         });
+        self.refused.retain(|v, from| {
+            if needs.iter().any(|n| is(n, v)) {
+                return true;
+            }
+            if let Some(field) = self.written.remove(v)
+                && !field.is_empty()
+            {
+                self.finished.push_back((std::mem::take(from), field));
+            }
+            false
+        });
         self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
         if self.finished().is_some() {
             return;
@@ -1256,14 +1272,20 @@ impl Part for Queue {
         let say = if let Some(index) = sent {
             let sent = self.sent.remove(index);
             let message = format!("{}: {say}", sent.from);
-            if why == Refusal::Changed
-                && sent.awaiting_text_reply
-                && let Some(field) = sent.field.or_else(|| self.written.remove(&sent.version))
-            {
-                if self.at.as_ref() == Some(&sent.version) {
-                    self.writing = false;
+            if sent.awaiting_text_reply {
+                let ended = matches!(why, Refusal::Gone | Refusal::Changed);
+                // A field already taken out of the list stays with the old question.
+                if !ended && sent.field.is_none() && home.needs.iter().any(|n| is(n, &sent.version))
+                {
+                    self.refused.insert(sent.version, sent.from);
+                } else if let Some(field) =
+                    sent.field.or_else(|| self.written.remove(&sent.version))
+                {
+                    if self.at.as_ref() == Some(&sent.version) {
+                        self.writing = false;
+                    }
+                    self.finished.push_back((sent.from, field));
                 }
-                self.finished.push_back((sent.from, field));
             }
             message
         } else if let HomeRequest::Later { need } = to {
