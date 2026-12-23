@@ -18,6 +18,7 @@ pub(crate) use inbox_recipient::InboxWatch;
 mod input;
 use input::{HostInputQueue, InputProgress, InputRouter, MenuSelection};
 mod limit;
+mod limit_record;
 use limit::{CodexLimit, LimitHold, LimitLatch};
 mod limit_input;
 use limit_input::LimitTurns;
@@ -384,6 +385,7 @@ pub type HandoffCallback = Arc<dyn Fn(&HandoffReceipt) + Send + Sync>;
 
 /// Optional callback invoked whenever the session emits a lifecycle `PoolEvent`.
 pub type EventCallback = Arc<dyn Fn(PoolEvent) + Send + Sync>;
+type ReportCallback = Arc<dyn Fn(PoolEvent, Option<vapor_proto::LimitProgress>) + Send + Sync>;
 
 /// Optional callback invoked to attempt inline earned-reset redemption on a limited account.
 pub type ClaimResetCallback =
@@ -2299,7 +2301,7 @@ fn compute_inbox_readiness(
 /// the last screen was never read. The normal end settles it first, from the last screen.
 struct ApproverAtExit {
     approver: Approver,
-    on_event: Option<EventCallback>,
+    on_event: Option<ReportCallback>,
     activation: JudgeActivation,
     standby: vapor_providers::judge::JudgeStandby,
 }
@@ -2321,7 +2323,7 @@ impl std::ops::DerefMut for ApproverAtExit {
 impl ApproverAtExit {
     fn emit(&self, record: vapor_proto::ApprovalRecord) {
         if let Some(cb) = &self.on_event {
-            cb(PoolEvent::ApprovalUpdated(record));
+            cb(PoolEvent::ApprovalUpdated(record), None);
         }
     }
 
@@ -2594,7 +2596,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
     on_retry_wait: Option<Box<dyn Fn() + Send + Sync>>,
-    on_event: Option<EventCallback>,
+    on_event: Option<ReportCallback>,
+    limit_record: RefCell<Option<limit_record::Current>>,
     /// Decides approval requests in place of the configured judges. For tests.
     judge: Option<JudgeFn>,
     /// Decides post-turn follow-ups in place of the configured judges. For tests.
@@ -2664,6 +2667,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             spawn_customizer: None,
             on_handoff: None,
             on_event: None,
+            limit_record: RefCell::default(),
             on_retry_wait: None,
             judge: None,
             followup_judge: None,
@@ -2788,7 +2792,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     where
         F: Fn(PoolEvent) + Send + Sync + 'static,
     {
-        self.on_event = Some(Arc::new(f));
+        self.on_event = Some(Arc::new(move |event, _| f(event)));
         self
     }
 
@@ -2968,7 +2972,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     fn emit_event(&self, event: PoolEvent) {
         if let Some(cb) = &self.on_event {
-            cb(event);
+            let facts = self.limit_progress(&event);
+            cb(event, facts);
         }
     }
 
@@ -3545,7 +3550,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_oversight(oversight)
             .with_answers(self.approval_control.answers.clone()),
         );
-        approver.apply_session_policy(last_policy.enabled, false, now_secs());
+        approver.apply_session_policy(last_policy.setting(), false, now_secs());
         approver.set_review_route(active.review_route);
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, ReviewResult)>();
 
@@ -3562,6 +3567,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Whether the client's output reached its end after the client exited.
         let mut output_ended = true;
         let exit_code = loop {
+            self.observe_limit(&active, &mut failures, park.is_some());
             let mut client_reported = false;
             if active.redraw_restore.is_some_and(|at| Instant::now() >= at) {
                 active.redraw_restore = None;
@@ -4470,6 +4476,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
+                if !advisory_only && !limit.reported && !login_blocked {
+                    self.start_limit(&active, selection);
+                }
                 // Inline Codex earned-reset redemption: try claiming before rotating.
                 let earned_reset_hint = active
                     .account
@@ -5028,7 +5037,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.copier.yield_current();
                 }
                 if let Some(record) =
-                    approver.apply_session_policy(policy.enabled, interrupted, now_secs())
+                    approver.apply_session_policy(policy.setting(), interrupted, now_secs())
                 {
                     approver.report_approval(
                         record,
