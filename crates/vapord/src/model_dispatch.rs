@@ -151,7 +151,7 @@ async fn dispatch(
     }
     let receipt = req.receipt.clone();
     let result = crate::spawn_background(async move {
-        let (response, _) = state.dispatch_routed(req, None).await?;
+        let (response, _) = state.dispatch_routed(req).await?;
         Ok(state.presented_dispatch(response))
     })
     .await

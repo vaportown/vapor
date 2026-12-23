@@ -1070,7 +1070,6 @@ fn parse_reading(bytes: &[u8], reading: Reading) -> Option<MeasuredFuel> {
 
 #[cfg(test)]
 mod tests {
-    mod mailbox;
     mod recovery;
     use super::*;
     use axum::{body::Body, http::Request};

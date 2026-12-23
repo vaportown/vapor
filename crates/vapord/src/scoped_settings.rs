@@ -211,11 +211,7 @@ fi
         };
         let profile = root.join(".gemini/antigravity-cli");
         std::fs::create_dir_all(&profile).unwrap();
-        let state = DaemonState::new(Default::default(), None, None)
-            .with_home_dir(root.clone())
-            .with_plugins(crate::plugins::PluginRegistry::load_from_dir(
-                &root.join("none"),
-            ));
+        let state = DaemonState::new(Default::default(), None, None).with_home_dir(root.clone());
         let account = AccountRecord {
             id: AccountId("antigravity:local".into()),
             label: "fixture".into(),
