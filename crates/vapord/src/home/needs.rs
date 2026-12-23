@@ -245,7 +245,7 @@ pub(crate) async fn answer(
     }
     let row = find(state, need.clone()).await?;
     let Some(session) = prompt(&row) else {
-        let step = move |row: &NotificationRow| {
+        let step = move |_: &VaporStore, row: &NotificationRow| {
             let request = row.content.request.as_ref()?;
             Some(Step::Answer {
                 given: given(request, answer),
@@ -278,11 +278,18 @@ pub(crate) async fn answer(
     Err(No::new(Refusal::Changed, CHANGED))
 }
 
-/// Puts an item last.
+/// Puts an item last. The time only says in which order, so it comes after every other one, also
+/// when the clock stands still or goes back.
 pub(crate) async fn later(state: &DaemonState, need: String) -> Reply {
     let row = find(state, need).await?;
-    let until = Timestamp::from_millis(now().millis() + MAX_SNOOZE_MS);
-    take(state, row, move |_| Some(Step::Snooze(until))).await
+    let step = |db: &VaporStore, _: &NotificationRow| {
+        let rows = open(db);
+        let last = rows.iter().filter_map(|row| row.life.snoozed_until).max();
+        let next = last.map_or(0, |last| last.millis() + 1);
+        let until = next.max(now().millis() + MAX_SNOOZE_MS / 2);
+        Some(Step::Snooze(Timestamp::from_millis(until)))
+    };
+    take(state, row, step).await
 }
 
 /// The open record with this ID.
@@ -302,12 +309,12 @@ async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> 
 async fn take(
     state: &DaemonState,
     row: NotificationRow,
-    step: impl FnOnce(&NotificationRow) -> Option<Step> + Send + 'static,
+    step: impl FnOnce(&VaporStore, &NotificationRow) -> Option<Step> + Send + 'static,
 ) -> Reply {
     let state = state.clone();
     let done = crate::blocking::run(move || {
-        let step = step(&row).ok_or_else(changed)?;
         let db = state.vapor_store().map_err(|_| failed())?;
+        let step = step(&db, &row).ok_or_else(changed)?;
         match records::person_step(&state, &db, &row, &step).map_err(|_| failed())? {
             Ok(Some(_)) => Ok(HomeReply::Done),
             Ok(None) => Err(No::new(Refusal::Gone, "It was taken back.")),

@@ -14,10 +14,18 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
+use vapor_core::ranking::timed_hold;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, ProviderKind,
 };
 use vapor_providers::claude_auth;
+
+/// What people trip over on Claude's pages. The address goes in first, and then a field asks for
+/// a code next to a button that says "Verify email address".
+const CLAUDE_PAGES: &str = "\
+Claude asks you to sign in again, even when claude.ai is open in that browser.
+If it asks for a verification code, open the link in the newest email from Claude to see the code, \
+because the code of an older email is refused.";
 
 const USAGE: &str = "usage: vapor harness login <claude|codex|antigravity|harness-id>";
 
@@ -80,6 +88,12 @@ enum Failed {
     Stopped,
 }
 
+/// A login that the client itself says is signed in.
+struct Ready {
+    id: AccountId,
+    email: String,
+}
+
 impl From<String> for Failed {
     fn from(why: String) -> Self {
         Self::Because(why)
@@ -117,11 +131,9 @@ impl SignIn {
                 (_, Some(row)) => self.renew(row, &mut progress).await,
             };
             let why = match attempt {
-                Ok(email) => {
-                    println!(
-                        "{} is signed in as {email}. Vapor can use it now.",
-                        name(client)
-                    );
+                Ok(Ready { id, email }) => {
+                    println!("{} is signed in as {email}.", name(client));
+                    self.end_hold(&id).await?;
                     // Shows the login's usage at once. The daemon also reads it by itself, later.
                     tokio::select! {
                         _ = self.client.probe() => {}
@@ -165,6 +177,37 @@ impl SignIn {
             })
     }
 
+    /// Ends a hold that was there because nobody was signed in. A person who set a hold for
+    /// another reason may still want it, so for that one this asks.
+    async fn end_hold(&mut self, id: &AccountId) -> Result<(), String> {
+        let row = self.find(&id.0).await?;
+        let Some(reason) = hold(&row.readiness) else {
+            return Ok(());
+        };
+        if !is_about_the_sign_in(reason) {
+            println!("Vapor doesn't use this login, because it is on hold: {reason}");
+            let question = "Press Enter to end the hold, or type n to keep it.";
+            let answer = self.person.answer(question).await;
+            if answer.is_none_or(|answer| answer.to_ascii_lowercase().starts_with('n')) {
+                println!(
+                    "To end the hold later, run `vapor harness unhold {}`.",
+                    id.0
+                );
+                return Ok(());
+            }
+        }
+        match self.client.unhold_account(id).await {
+            Ok(_) => println!("The hold on this login is over."),
+            Err(why) => {
+                return Err(format!(
+                    "Vapor couldn't end the hold on this login: {why}. Run `vapor harness unhold {}` to try again.",
+                    id.0
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn rows(&self, client: ProviderKind) -> Result<Vec<AccountRecord>, String> {
         let pool = self.client.snapshot().await?;
         Ok(logins::rows(pool, client, &self.home))
@@ -195,7 +238,7 @@ impl SignIn {
         &mut self,
         client: ProviderKind,
         progress: &mut Progress,
-    ) -> Result<String, Failed> {
+    ) -> Result<Ready, Failed> {
         let program = self.program(client)?;
         let rows = self.rows(client).await?;
         let place = match &progress.place {
@@ -217,8 +260,7 @@ impl SignIn {
                         if self.owner(&rows, &program, &account).await.is_none()
                             && self.wants(client, &account).await? =>
                     {
-                        logins::add(&self.client, &logins::record(&own, &account)).await?;
-                        return Ok(account.email);
+                        return self.save_new(&own, account).await;
                     }
                     _ => {
                         progress.made = true;
@@ -239,8 +281,15 @@ impl SignIn {
                 account.email, owner.id.0
             )));
         }
-        logins::add(&self.client, &logins::record(&place, &account)).await?;
-        Ok(account.email)
+        self.save_new(&place, account).await
+    }
+
+    async fn save_new(&self, place: &Place, account: Account) -> Result<Ready, Failed> {
+        let saved = logins::add(&self.client, &logins::record(place, &account)).await?;
+        Ok(Ready {
+            id: saved.id,
+            email: account.email,
+        })
     }
 
     /// Whether the person wants the login that the client already has.
@@ -290,7 +339,7 @@ impl SignIn {
         &mut self,
         row: &AccountRecord,
         progress: &mut Progress,
-    ) -> Result<String, Failed> {
+    ) -> Result<Ready, Failed> {
         let program = self.program(row.provider)?;
         let place = Place::of(row, &self.home);
         let expected = match logins::address(row) {
@@ -331,26 +380,42 @@ impl SignIn {
                     )
                 }))
             }
-            _ => Ok(account.email),
+            _ => Ok(Ready {
+                id: row.id.clone(),
+                email: account.email,
+            }),
         }
     }
 
     async fn save_renewed(&self, row: &AccountRecord, account: &Account) -> Result<(), String> {
         // Minutes can pass in the browser, so change the login as it is now.
-        let rows = self.rows(row.provider).await?;
-        let Some(mut now) = rows.into_iter().find(|now| now.id == row.id) else {
+        let mut rows = self.rows(row.provider).await?;
+        let Some(index) = rows.iter().position(|now| now.id == row.id) else {
             return Err(format!("`{}` was removed from Vapor.", row.id.0));
         };
-        let renamed = vapor_proto::login_address(&now.label).is_some()
-            && !now.label.eq_ignore_ascii_case(&account.email);
+        let mut now = rows.swap_remove(index);
+        let renamed = claude_auth::address_in_name(&now.label)
+            .is_some_and(|address| !address.eq_ignore_ascii_case(&account.email));
         let blocked = needed_sign_in(&now.readiness);
+        // Vapor 0.7 could save a Claude login without its folder. The person signed in to it
+        // here, so its folder is known. On a Mac, another login can be in the same folder.
+        let place = Place::of(&now, &self.home);
+        let found = now.provider == ProviderKind::Claude
+            && now.config_dir.as_deref().is_none_or(str::is_empty)
+            && !rows
+                .iter()
+                .any(|other| Place::of(other, &self.home).shares_files_with(&place, &self.home));
+        if found {
+            let folder = place.files(&self.home);
+            now.config_dir = Some(folder.to_string_lossy().into_owned());
+        }
         if renamed {
             now.label.clone_from(&account.email);
         }
         if blocked {
             now.readiness = AccountReadiness::Ready;
         }
-        if renamed || blocked {
+        if renamed || blocked || found {
             self.client.upsert_account(&now).await?;
         }
         Ok(())
@@ -366,7 +431,11 @@ impl SignIn {
     ) -> Result<Account, Failed> {
         let client = name(place.client);
         if !*done {
-            println!("{client} opens your browser to sign in. Vapor never sees your password.\n");
+            println!("{client} opens your browser to sign in. Vapor never sees your password.");
+            if place.client == ProviderKind::Claude {
+                println!("{CLAUDE_PAGES}");
+            }
+            println!();
             let mut command = in_place(program, place);
             match place.client {
                 ProviderKind::Claude => {
@@ -380,7 +449,12 @@ impl SignIn {
                 }
             }
             match in_this_terminal(command).await {
-                Ok(true) => *done = true,
+                Ok(true) => {
+                    *done = true;
+                    if place.client == ProviderKind::Claude {
+                        claude_auth::ask_again(&place.files(&self.home));
+                    }
+                }
                 Ok(false) => {
                     return Err(Failed::Because(format!(
                         "{client} didn't finish signing in."
@@ -413,7 +487,7 @@ impl SignIn {
         &mut self,
         asked: Option<&AccountRecord>,
         progress: &mut Progress,
-    ) -> Result<String, Failed> {
+    ) -> Result<Ready, Failed> {
         let client = ProviderKind::Antigravity;
         let program = self.program(client)?;
         let place = Place::own(client, &self.home);
@@ -433,8 +507,11 @@ impl SignIn {
                 let again = is_asked && own.is_some_and(|own| needed_sign_in(&own.readiness));
                 let is_new = asked.is_none() && own.is_none();
                 if (is_asked && !again) || (is_new && self.wants(client, &now).await?) {
-                    self.save_active(None, None, &now).await?;
-                    return Ok(now.email);
+                    let id = self.save_active(None, None, &now).await?;
+                    return Ok(Ready {
+                        id,
+                        email: now.email,
+                    });
                 }
                 if !again {
                     self.may_replace(&rows, &now).await?;
@@ -457,7 +534,8 @@ impl SignIn {
             }
             other => other?,
         };
-        self.save_active(asked, progress.replaced.as_ref(), &account)
+        let id = self
+            .save_active(asked, progress.replaced.as_ref(), &account)
             .await?;
         let wanted = asked.and_then(logins::address);
         match wanted.filter(|wanted| !wanted.eq_ignore_ascii_case(&account.email)) {
@@ -468,7 +546,10 @@ impl SignIn {
                     account.email
                 )))
             }
-            None => Ok(account.email),
+            None => Ok(Ready {
+                id,
+                email: account.email,
+            }),
         }
     }
 
@@ -510,7 +591,7 @@ impl SignIn {
         asked: Option<&AccountRecord>,
         replaced: Option<&Account>,
         now: &Account,
-    ) -> Result<(), String> {
+    ) -> Result<AccountId, String> {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -520,10 +601,11 @@ impl SignIn {
         for row in &parked {
             self.client.upsert_account(row).await?;
         }
-        match active {
-            Active::Known(row) => self.client.upsert_account(&row).await.map(drop),
-            Active::New(row) => logins::add(&self.client, &row).await.map(drop),
-        }
+        let saved = match active {
+            Active::Known(row) => self.client.upsert_account(&row).await,
+            Active::New(row) => logins::add(&self.client, &row).await,
+        };
+        saved.map(|row| row.id)
     }
 
     /// Removes a folder that this command made and that no login uses.
@@ -558,6 +640,40 @@ fn needed_sign_in(readiness: &AccountReadiness) -> bool {
         } => reason == claude_auth::UNVERIFIED || reason == "Local login unavailable",
         _ => false,
     }
+}
+
+/// Why somebody set this login aside with `vapor harness hold`.
+fn hold(readiness: &AccountReadiness) -> Option<&str> {
+    match readiness {
+        AccountReadiness::Held { reason } => Some(reason),
+        AccountReadiness::Limited { reason, .. } if timed_hold(readiness) => {
+            let why = reason.split_once(": ").map(|(_, why)| why);
+            Some(why.unwrap_or(reason))
+        }
+        _ => None,
+    }
+}
+
+fn is_about_the_sign_in(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    [
+        "sign in",
+        "sign-in",
+        "signin",
+        "signed in",
+        "signed out",
+        "log in",
+        "logged in",
+        "logged out",
+        "/login",
+        "login expired",
+        "expired login",
+        "oauth",
+        "reauth",
+        "authenticat",
+    ]
+    .iter()
+    .any(|words| reason.contains(words))
 }
 
 /// What Vapor knows about an Antigravity login. One that says nothing is the active one.
@@ -653,15 +769,18 @@ fn active_login(
 /// The client's program, pointed at the place of a login.
 fn in_place(program: &Path, place: &Place) -> Command {
     let mut command = Command::new(program);
-    let variable = match place.client {
-        ProviderKind::Claude => "CLAUDE_CONFIG_DIR",
-        ProviderKind::Codex => "CODEX_HOME",
-        ProviderKind::Antigravity => return command,
-    };
-    match &place.folder {
-        Some(folder) => command.env(variable, folder),
-        None => command.env_remove(variable),
-    };
+    match (place.client, &place.folder) {
+        (ProviderKind::Claude, Some(folder)) => {
+            claude_auth::use_folder(command.as_std_mut(), program, folder);
+        }
+        (ProviderKind::Claude, None) => {
+            command.env_remove("CLAUDE_CONFIG_DIR");
+        }
+        (ProviderKind::Codex, Some(folder)) => {
+            command.env("CODEX_HOME", folder);
+        }
+        (ProviderKind::Codex, None) | (ProviderKind::Antigravity, _) => {}
+    }
     command
 }
 
@@ -874,6 +993,15 @@ echo "$who" > "$login"
     /// Runs the test `name` in a process of its own, where the home folder is empty and the
     /// clients are stand-ins.
     fn alone<F: Future<Output = ()>>(name: &str, test: impl FnOnce(Home) -> F) {
+        alone_in_shell(name, &[], test);
+    }
+
+    /// Like [`alone`], in a shell that names folders below the home folder.
+    fn alone_in_shell<F: Future<Output = ()>>(
+        name: &str,
+        folders: &[(&str, &str)],
+        test: impl FnOnce(Home) -> F,
+    ) {
         const HOME: &str = "VAPOR_SIGN_IN_TEST_HOME";
         if let Some(home) = env::var_os(HOME) {
             let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -888,7 +1016,8 @@ echo "$who" > "$login"
             .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
             .env_clear()
             .envs([("PATH", "/usr/bin:/bin")])
-            .envs([(HOME, &home), ("HOME", &home)]);
+            .envs([(HOME, &home), ("HOME", &home)])
+            .envs(folders.iter().map(|(name, below)| (name, home.join(below))));
         for (variable, client, script) in [
             ("VAPOR_CLAUDE_BIN", "claude", CLAUDE),
             ("VAPOR_CODEX_BIN", "codex", CODEX),
@@ -956,7 +1085,7 @@ echo "$who" > "$login"
                 assert_eq!(
                     home.logins(),
                     [
-                        login("claude:ann-example", "ann@example.com", None),
+                        login("claude:ann-example", "ann@example.com", Some(".claude")),
                         login(
                             "claude:bob-example",
                             "bob@example.com",
@@ -991,7 +1120,7 @@ echo "$who" > "$login"
                 assert_eq!(
                     home.logins(),
                     [
-                        login("claude:ann-example", "ann@example.com", None),
+                        login("claude:ann-example", "ann@example.com", Some(".claude")),
                         login(
                             "claude:bob-example",
                             "bob@example.com",
@@ -1062,6 +1191,113 @@ echo "$who" > "$login"
                 );
             },
         );
+    }
+
+    /// Vapor 0.7 saved this for `vapor harness add --provider claude`, and it kept no trace of
+    /// a folder that the shell named.
+    fn as_0_7_saved(home: &Home, label: &str) {
+        let place = Place {
+            client: ProviderKind::Claude,
+            folder: None,
+        };
+        let account = Account {
+            email: label.into(),
+            subject: None,
+        };
+        let mut row = logins::record(&place, &account);
+        row.id = AccountId("claude:old".into());
+        home.store().upsert_account(row).unwrap();
+    }
+
+    #[test]
+    fn signing_in_to_a_login_without_a_folder_saves_its_folder() {
+        alone(
+            "signing_in_to_a_login_without_a_folder_saves_its_folder",
+            |home| async move {
+                as_0_7_saved(&home, "ann@example.com (local)");
+                home.person_picks(&["ann@example.com/1"]);
+                let old = || Who::Harness("claude:old".into());
+                assert_eq!(home.login(old(), &[]).await, Ok(0));
+                assert_eq!(home.calls("--email ann@example.com in its own folder"), 1);
+                let saved = [login(
+                    "claude:old",
+                    "ann@example.com (local)",
+                    Some(".claude"),
+                )];
+                assert_eq!(home.logins(), saved);
+            },
+        );
+    }
+
+    #[test]
+    fn the_folder_that_the_shell_names_is_saved_with_the_login() {
+        alone_in_shell(
+            "the_folder_that_the_shell_names_is_saved_with_the_login",
+            &[("CLAUDE_CONFIG_DIR", "mine")],
+            |home| async move {
+                fs::create_dir(home.0.join("mine")).unwrap();
+                fs::write(home.0.join("mine/named-login"), "ann@example.com/1").unwrap();
+                let shell = async || {
+                    let client = VaporClient::standalone(home.store());
+                    logins::save_shell_folder(&client, &home.0).await.unwrap()
+                };
+                // The login that used the shell's folder all along gets it, whatever its name.
+                as_0_7_saved(&home, "Claude (default)");
+                assert!(shell().await.is_some());
+                let saved = [login("claude:old", "Claude (default)", Some("mine"))];
+                assert_eq!(home.logins(), saved);
+                assert!(shell().await.is_none(), "it is saved now");
+                // One that is called by another address isn't that login.
+                home.store()
+                    .remove_account(&AccountId("claude:old".into()), true)
+                    .unwrap();
+                as_0_7_saved(&home, "bob@example.com");
+                assert!(shell().await.is_some());
+                assert_eq!(
+                    home.logins(),
+                    [
+                        login("claude:ann-example", "ann@example.com", Some("mine")),
+                        login("claude:old", "bob@example.com", None),
+                    ]
+                );
+                assert_eq!(home.calls("auth login"), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn signing_in_again_ends_a_hold_that_was_about_the_sign_in() {
+        alone(
+            "signing_in_again_ends_a_hold_that_was_about_the_sign_in",
+            |home| async move {
+                home.person_picks(&["ann@example.com/1"]);
+                assert_eq!(home.login(Who::New(ProviderKind::Claude), &[]).await, Ok(0));
+                let id = AccountId("claude:ann-example".into());
+                let signs_in = async |reason: &str, answers: &[&'static str]| {
+                    let store = home.store();
+                    store.hold_account(&id, reason.into()).unwrap();
+                    drop(store);
+                    home.person_picks(&["ann@example.com/1"]);
+                    let again = Who::Harness(id.0.clone());
+                    assert_eq!(home.login(again, answers).await, Ok(0), "{reason}");
+                    home.row(&id.0).readiness
+                };
+                for reason in ["Signed out", "OAuth token expired", "needs /login"] {
+                    assert_eq!(signs_in(reason, &[]).await, AccountReadiness::Ready);
+                }
+                // Whoever set another hold may still want it.
+                let other = "Keep this login for the design review";
+                let held = AccountReadiness::Held {
+                    reason: other.into(),
+                };
+                assert_eq!(signs_in(other, &["n"]).await, held);
+                assert_eq!(signs_in(other, &[]).await, held, "nobody answers");
+                assert_eq!(signs_in(other, &[""]).await, AccountReadiness::Ready);
+            },
+        );
+        let until = vapor_core::ranking::hold_readiness("signed out".into(), Some(9));
+        assert_eq!(hold(&until), Some("signed out"));
+        assert_eq!(hold(&AccountReadiness::SignedOut), None);
     }
 
     #[test]

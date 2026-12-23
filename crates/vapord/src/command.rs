@@ -258,6 +258,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let mut state =
         DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
             .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+    state.find_claude_folder().await;
     state.local_health(vapor_store::local_health::Development::local());
 
     let plugins_dir = crate::plugins::default_plugins_dir(&home);
@@ -395,6 +396,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
                 eprintln!("vapord: initial background usage probe failed: {err}");
             }
         });
+        crate::spawn_background(crate::home::models::keep_fresh(state.clone()));
     }
     let prober = (probe_interval_secs > 0)
         .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));

@@ -1801,12 +1801,13 @@ fi
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
-if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then mkdir -p "$CLAUDE_CONFIG_DIR"; fi
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+mkdir -p "$dir"
 if [ "$*" = 'auth status --json' ]; then
-    if [ -p "$CLAUDE_CONFIG_DIR/release" ]; then : > "$CLAUDE_CONFIG_DIR/entered"; read -r _ < "$CLAUDE_CONFIG_DIR/release"; fi
-    cat "$CLAUDE_CONFIG_DIR/status"
-elif [ -f "$CLAUDE_CONFIG_DIR/next" ]; then
-    cp "$CLAUDE_CONFIG_DIR/next" "$CLAUDE_CONFIG_DIR/status"
+    if [ -p "$dir/release" ]; then : > "$dir/entered"; read -r _ < "$dir/release"; fi
+    cat "$dir/status"
+elif [ -f "$dir/next" ]; then
+    cp "$dir/next" "$dir/status"
     echo '{"type":"result","num_turns":0,"total_cost_usd":0,"result":"Current session: 25% used · resets 3pm (UTC)"}'
 else
     exit 2

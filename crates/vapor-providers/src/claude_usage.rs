@@ -340,10 +340,10 @@ pub fn holiday_reset_season(now_secs: u64) -> bool {
     (month == 12 && day >= 15) || (month == 1 && day <= 7)
 }
 
-/// Passively reads `<config_dir>/.claude.json` (bounded to <= 2 MiB) and returns
+/// Passively reads the client's settings for `config_dir` (bounded to <= 2 MiB) and returns
 /// `true` iff `cachedGrowthBookFeatures.tengu_cedar_ember.enabled == true`.
 pub fn limit_reset_offered(config_dir: &Path) -> bool {
-    let path = config_dir.join(".claude.json");
+    let path = crate::claude_auth::settings_file(config_dir);
     let Ok(meta) = fs::symlink_metadata(&path) else {
         return false;
     };
@@ -401,7 +401,7 @@ pub fn probe_claude_usage_sync(
         .stderr(Stdio::piped());
 
     if let Some(dir) = config_dir {
-        cmd.env("CLAUDE_CONFIG_DIR", dir);
+        crate::claude_auth::use_folder(&mut cmd, claude_bin, dir);
     }
 
     let mut child = cmd

@@ -110,6 +110,7 @@ fn new_pane(key: &str) -> NewPane {
         title: "Fix\n the \u{1b}build".into(),
         folder: "/".into(),
         command: vec!["vapor".into()],
+        instead: None,
     }
 }
 
@@ -413,4 +414,71 @@ async fn a_pane_whose_answer_was_lost_may_still_appear() {
     until(&state, Rex::Connected).await;
     let opened = open(&state, new_pane("one")).await.unwrap();
     assert_eq!(opened, Opened::Unsure);
+}
+
+/// The sessions `one` in the pane `b-1`, `two` in `b-2`, and `three` in `b-3`.
+fn sessions(state: &DaemonState) {
+    for (id, block) in [("one", "b-1"), ("two", "b-2"), ("three", "b-3")] {
+        let task = serde_json::from_value(json!({
+            "id": id, "prompt": "", "title": "Fix the build", "provider": "claude", "cwd": "/",
+            "project": "/", "rex_session": "", "rex_block": block, "state": "working",
+            "headline": "", "created_at_secs": 1, "updated_at_secs": 1,
+            "host_id": state.host_id(), "facets": {"vapor.label": ["Older title"]},
+        }));
+        state.hold_tasks().upsert(task.unwrap());
+    }
+}
+
+fn seen(groups: Value) -> Seen {
+    serde_json::from_value(json!({ "groups": groups })).unwrap()
+}
+
+#[tokio::test]
+async fn a_closed_pane_ends_its_session_at_once_and_an_undo_brings_it_back() {
+    use crate::home::actions::{Ended as Why, ended};
+    let state = DaemonState::new(Default::default(), None, None);
+    sessions(&state);
+    let mut link = Ended::default();
+    let mut hear = |groups: Value| {
+        let said = Said {
+            layout: Some(seen(groups)),
+            ..Said::default()
+        };
+        heard(&state, said, &mut link);
+        ["one", "two", "three"].map(|id| ended(&state.get_task(id).unwrap()))
+    };
+    // Rex restarted while Vapor wasn't looking. That closes nothing.
+    assert_eq!(hear(json!([groups()[0]])), [None, None, None]);
+    assert_eq!(hear(groups()), [None, None, None]);
+    let work = json!([{"id": "s-1", "name": "Work", "tabs": [tab("w-1", "b-1")]}]);
+    // The pane was the only one in `Home`.
+    let closed = Some(Why::Closed);
+    assert_eq!(hear(work), [None, closed, closed]);
+    assert_eq!(hear(groups()), [None, None, None]);
+    let whole = Some(Why::GroupClosed);
+    assert_eq!(hear(json!([groups()[1]])), [whole, whole, None]);
+}
+
+#[test]
+fn a_name_from_a_person_stands_out_from_vapors_own() {
+    let state = DaemonState::new(Default::default(), None, None);
+    sessions(&state);
+    let row = |label: &str, tab: &str| {
+        let pane = json!({"block": "b-1", "label": label, "layer": 1, "x": 0, "y": 0});
+        let seen = seen(json!([{"id": "s", "name": "", "tabs": [
+            {"id": "w", "name": tab, "panes": [pane]},
+        ]}]));
+        let layout = arrange(&seen, |_| false, &state.pane_labels());
+        layout.panes[0].named.clone()
+    };
+    for (pane, tab, named) in [
+        ("shell", "Window 01a2b3c4", None),
+        ("Fix the build", "Fix the build", None),
+        ("Older title", "main", None),
+        ("My pane", "Fix the build", Some("My pane")),
+        ("Older title", "My tab", Some("My tab")),
+        ("shell", "Window 1", Some("Window 1")),
+    ] {
+        assert_eq!(row(pane, tab).as_deref(), named, "{pane}, {tab}");
+    }
 }
