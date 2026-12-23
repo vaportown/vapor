@@ -32,7 +32,7 @@ pub(super) async fn record(
     }
     crate::blocking::run(move || {
         observe_current(&state, peer, &receipt, || {
-            still_its_token(&guard, &headers, &session)
+            matches!(guard.authenticated_writer(&headers, peer), Ok(Writer::Wrapper {session: s}) if s == session)
         })
     })
     .await
@@ -43,6 +43,7 @@ pub(super) async fn record(
 /// Whether the request's token is still the wrapper's own. This runs while the table of the
 /// sessions is locked for reading, and must not lock it again: a change that waits between the
 /// two would stop both, and then everybody else.
+#[cfg(test)]
 fn still_its_token(guard: &Guard, headers: &HeaderMap, session: &str) -> bool {
     matches!(guard.token_writer(headers), Ok(Writer::Wrapper { session: s }) if s == session)
 }
