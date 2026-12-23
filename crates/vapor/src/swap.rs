@@ -5499,7 +5499,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if let Some(mode) = view.mode {
                 self.held.borrow_mut().shown(mode);
             }
-            approver.set_only_reads(self.held.borrow().only_reads());
+            approver.set_only_person(self.held.borrow().only_person(active.provider));
             let current_resets = router.conversation_resets(active.provider);
             if current_resets != seen_conversation_resets {
                 seen_conversation_resets = current_resets;

@@ -390,8 +390,8 @@ pub struct Approver {
     oversight: OversightLevel,
     /// Only the terminal route may judge a menu or send approval keys.
     route: ReviewRoute,
-    /// The session plans or reads, so whatever its client asks would end that.
-    only_reads: bool,
+    /// Why only the person answers what the client asks in the mode that it is in.
+    only_person: Option<&'static str>,
     /// Menus left to the person, who can answer them from Vapor's own screen.
     offers: answers::Offers,
 }
@@ -412,7 +412,7 @@ impl Approver {
             fast_allow: false,
             oversight: OversightLevel::Fast,
             route: ReviewRoute::Terminal,
-            only_reads: false,
+            only_person: None,
             offers: answers::Offers::default(),
         }
     }
@@ -476,9 +476,9 @@ impl Approver {
         self.route = route;
     }
 
-    /// Leaves every new request to the person while the session only plans or reads.
-    pub(crate) const fn set_only_reads(&mut self, only_reads: bool) {
-        self.only_reads = only_reads;
+    /// Leaves every new request to the person, for this reason.
+    pub(crate) const fn set_only_person(&mut self, why: Option<&'static str>) {
+        self.only_person = why;
     }
 
     /// Leaves a request to the person when no verdict came within `deadline`.
@@ -653,7 +653,7 @@ impl Approver {
     pub const fn handles_requests(&self) -> bool {
         matches!(self.session_enabled, Some(true))
             && !matches!(self.mode, ApprovalMode::Off)
-            && !self.only_reads
+            && self.only_person.is_none()
             && matches!(self.route, ReviewRoute::Terminal)
     }
 
@@ -1482,10 +1482,8 @@ impl Approver {
                 record.rationale = Some(SESSION_DISABLED.into());
                 Some(ReviewCause::Disabled)
             }
-            _ if self.only_reads => {
-                record.rationale = Some(
-                    "This session only plans or reads. Choose an answer in the terminal.".into(),
-                );
+            _ if self.only_person.is_some() => {
+                record.rationale = self.only_person.map(Into::into);
                 Some(ReviewCause::FixedRule)
             }
             _ if self.route == ReviewRoute::Person => {
@@ -5862,6 +5860,20 @@ mod tests {
         assert!(rig.approver.waiting_on_person().is_some());
         let retry = rig.at(900, Some(&req), None);
         assert!(retry.judge.is_none() && retry.keys.is_none());
+    }
+
+    #[test]
+    fn a_request_that_only_the_person_answers_is_never_judged() {
+        let why = "Choose an answer in the terminal.";
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        rig.approver.set_only_person(Some(why));
+        assert!(!rig.approver.handles_requests());
+        let step = rig.at(0, Some(&request("cargo test", 0)), None);
+        assert!(step.judge.is_none() && step.keys.is_none());
+        let record = step.records.last().unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        assert_eq!(record.rationale.as_deref(), Some(why));
     }
 
     // [queue.answer-once]

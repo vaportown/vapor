@@ -96,6 +96,18 @@ impl Held {
         self.chosen.or(self.found()).is_some_and(Mode::only_reads)
     }
 
+    /// Why only the person answers what this client asks.
+    pub(super) fn only_person(&self, kind: ProviderKind) -> Option<&'static str> {
+        if self.only_reads() {
+            return Some("This session only plans or reads. Choose an answer in the terminal.");
+        }
+        // Claude Code allows by itself what is routine there.
+        let auto = kind == ProviderKind::Claude && self.said && self.last == Some(Mode::Auto);
+        auto.then_some(
+            "Claude Code's auto mode left this request to you. Choose an answer in the terminal.",
+        )
+    }
+
     /// Settles the mode among the arguments of the next client, once they name its
     /// conversation. Answers with the options that were added.
     pub(super) fn settle(

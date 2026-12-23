@@ -363,6 +363,22 @@ fn a_mode_that_one_client_lacks_comes_back_in_the_next() {
     assert_eq!(session.next(Antigravity, false, ""), "");
 }
 
+/// Claude Code's auto mode allows by itself what is routine, so what it asks isn't. Vapor's
+/// review goes on in the other modes, and on a login that has no auto mode.
+#[test]
+fn only_the_person_answers_what_auto_mode_asks() {
+    use ProviderKind::{Claude, Codex};
+    let mut session = Session::default();
+    session.starts(Claude, true, "--permission-mode auto");
+    session.held.shown(Mode::Ask);
+    assert_eq!(session.held.only_person(Claude), None);
+    session.held.shown(Mode::Auto);
+    assert!(session.held.only_person(Claude).is_some());
+    session.starts(Codex, false, "");
+    session.held.recorded(Codex, None, Some(Mode::Auto));
+    assert_eq!(session.held.only_person(Codex), None);
+}
+
 /// The record names the mode of the last turn. The screen names the one that the person has
 /// switched to since.
 #[test]
