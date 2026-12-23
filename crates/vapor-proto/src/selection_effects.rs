@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A local person's single, revision-bound disclosure to one existing model session.
+//! Session input and inbox messages share these delivery checks and text limits.
 use crate::ProviderKind;
 use serde::{Deserialize, Serialize};
 
@@ -19,14 +19,6 @@ pub struct SelectionBinding {
     pub child_pid: u32,
     pub provider: ProviderKind,
     pub payer: String,
-}
-
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaimedSelection {
-    pub request_id: String,
-    pub binding: SelectionBinding,
-    pub passage: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -52,7 +44,6 @@ pub fn identity_text(text: &str, max_bytes: usize) -> bool {
             .any(|c| c.is_control() || is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
-pub const FEATURE: &str = "selection-disclosure-v1";
 pub const PREFIX: &str = "Vapor: ";
 pub const MAX_TYPED: usize = 500;
 pub const INBOX_REF: &str = "selection/";

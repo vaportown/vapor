@@ -336,6 +336,7 @@ fn take_step(
             crate::claude_login::answered(state, &row.key, &given.action);
             crate::resets::answered(state, &row.key, &given.action);
             needs::lost::answered(state, &row.key, &given.action);
+            crate::home::usage::items::answered(state, &row.key, &given.action);
         }
     }
     Ok(done)

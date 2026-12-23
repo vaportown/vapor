@@ -28,7 +28,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod harness_login;
 mod opencode;
 mod to_daemon;
-use crate::shared::{account_runway, label, session_row, session_table_header, terminal_safe};
+use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
 use to_daemon::{Registration, ToDaemon};
 
 #[derive(Debug)]
@@ -1447,26 +1447,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 );
                 return Ok(0);
             }
-            let h = &report.pool_horizon;
-            let pressure_label = match h.pressure {
-                vapor_proto::FuelPressureBand::Abundant => "abundant",
-                vapor_proto::FuelPressureBand::Conserving => "conserving",
-                vapor_proto::FuelPressureBand::ProtectedReserve => "protected reserve",
-            };
-            println!(
-                "Pool fuel horizon: {pressure_label} (ready: {}, parked: {}, last standing: {}, missions admitted: {})",
-                h.active_ready_count,
-                h.parked_available_count,
-                if h.last_standing_harness { "yes" } else { "no" },
-                if h.missions_admitted { "yes" } else { "no" },
-            );
-            println!(
-                "  Remaining: {:.1} fuel · Scheduled Missions: {:.1} fuel · Interactive reserve: {:.1} fuel",
-                h.estimated_pool_remaining_microfuel as f64 / 1e6,
-                h.committed_mission_demand_microfuel as f64 / 1e6,
-                h.interactive_reserve_microfuel as f64 / 1e6,
-            );
-            println!("  {}", h.reason);
             if report.harnesses.is_empty() {
                 println!("No harnesses registered.");
                 return Ok(0);
@@ -1684,7 +1664,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let row = format!(
                     "  {} · {}{note}",
                     account.display_name(),
-                    account_runway(account)
+                    account_room(account, snap.generated_at_secs)
                 );
                 println!("{}", label(&row));
             }

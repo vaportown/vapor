@@ -8,7 +8,7 @@ use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tokio::time::{Instant, timeout_at};
-use vapor_proto::{AccountRecord, TaskRecord, TaskState};
+use vapor_proto::{AccountReadiness, AccountRecord, TaskRecord, TaskState};
 
 /// A request id the daemon has not seen: 16 random bytes in hex.
 pub(crate) fn request_id() -> String {
@@ -176,22 +176,17 @@ pub(crate) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8
     answer.map_err(|_| "The host could not complete the view request.".into())
 }
 
-/// A wall-clock estimate at the last observation, scoped to a single measured meter.
-pub(crate) fn account_runway(account: &AccountRecord) -> String {
-    let Some(row) = account.facets.get("vapor-trail-runway") else {
-        return "runway unknown".into();
-    };
-    let bucket = match row["bucket"].as_str() {
-        Some("primary") => "primary meter",
-        Some("weekly") => "weekly meter",
-        _ => return "runway unknown".into(),
-    };
-    if row["reset_first"] == true {
-        return format!("{bucket} resets before projected exhaustion");
-    }
-    match (row["hours"][0].as_f64(), row["hours"][1].as_f64()) {
-        (Some(low), Some(high)) => format!("{bucket} · {low:.1}–{high:.1}h at recent pace"),
-        _ => "runway unknown".into(),
+/// What the tightest limit of a login leaves, or why no session can use it.
+pub(crate) fn account_room(account: &AccountRecord, now: u64) -> String {
+    use vapor_core::ranking::{left_at, operator_hold};
+    match &account.readiness {
+        AccountReadiness::SignedOut => "signed out".into(),
+        held if operator_hold(held) => "on hold".into(),
+        AccountReadiness::Ready => left_at(account, now).map_or_else(
+            || "usage unknown".into(),
+            |left| format!("{}% left", left / 100),
+        ),
+        _ => "empty".into(),
     }
 }
 
@@ -257,6 +252,41 @@ pub(crate) async fn print_sessions(client: &VaporClient) -> Result<i32, String> 
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use vapor_core::ranking::{METER_LIMIT, hold_readiness};
+
+    #[test]
+    fn a_login_says_what_its_tightest_limit_leaves_or_why_it_cannot_be_used() {
+        let login = |readiness: AccountReadiness, usage: Value| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "codex:work", "provider": "codex", "label": "Work", "readiness": readiness,
+                "usage": usage, "active_sessions": 0, "active_frontier_sessions": 0,
+                "supports_images": true
+            }))
+            .unwrap()
+        };
+        let usage = serde_json::json!({
+            "observed_at_secs": 10, "groups": [], "earned_reset_available": false,
+            "five_hour": {"used": 2_500, "resets_at_secs": 20, "window_secs": 18_000},
+            "weekly": {"used": 1_000, "resets_at_secs": 90, "window_secs": 604_800}
+        });
+        let ready = login(AccountReadiness::Ready, usage.clone());
+        assert_eq!(account_room(&ready, 10), "75% left");
+        assert_eq!(account_room(&ready, 30), "90% left");
+        let unread = login(AccountReadiness::Ready, Value::Null);
+        assert_eq!(account_room(&unread, 10), "usage unknown");
+        let full = AccountReadiness::Limited {
+            resets_at_secs: Some(90),
+            reason: METER_LIMIT.into(),
+        };
+        for (readiness, words) in [
+            (AccountReadiness::SignedOut, "signed out"),
+            (hold_readiness("travel".into(), None), "on hold"),
+            (hold_readiness("travel".into(), Some(90)), "on hold"),
+            (full, "empty"),
+        ] {
+            assert_eq!(account_room(&login(readiness, usage.clone()), 10), words);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_command_in_a_session_waits_until_a_restarted_daemon_knows_the_session() {
