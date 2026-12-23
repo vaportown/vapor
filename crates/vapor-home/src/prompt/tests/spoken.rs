@@ -6,7 +6,9 @@
 
 use super::*;
 use crate::keys::Input;
+use crate::paint::Canvas;
 use crate::screen::{Effect, Screen, with_prompt};
+use crate::theme::Theme;
 use crate::voice::{State, Voice};
 
 const LISTENS: &str = r#"{"is":"listening"}"#;
@@ -164,6 +166,209 @@ fn a_problem_or_esc_after_enter_starts_nothing() {
     assert_eq!((t.text(), t.sent.len()), ("Add a test. Run it.", 0));
 }
 
+/// A screen with a prompt that somebody speaks into, 40 rows high.
+fn screen(voice: &Voice) -> Screen {
+    let parts = with_prompt(Prompt::default().with_voice(voice.clone(), true));
+    let saved = crate::saved::Saved::new(Some(crate::sample::busy()), serde_json::Map::new(), None);
+    let mut screen = Screen::new(parts, Some(saved), None);
+    screen.clock(NOW, 0);
+    screen.resize(80, 40);
+    screen
+}
+
+fn started(screen: &mut Screen) -> Vec<String> {
+    screen.prepare();
+    let prompt = |effect| match effect {
+        Effect::Ask(_, HomeRequest::Start { prompt, .. }) => Some(prompt),
+        _ => None,
+    };
+    screen.effects().into_iter().filter_map(prompt).collect()
+}
+
+fn written(screen: &Screen) -> String {
+    let saved = screen.saved_parts();
+    let text = saved["prompt"]["field"]["text"].as_str();
+    text.unwrap_or_default().to_owned()
+}
+
+// [prompt.voice]
+#[test]
+fn what_comes_after_enter_belongs_to_the_next_prompt() {
+    let words = |t: &mut Try, voice: &Voice| {
+        t.words(voice, "Fix it.");
+        t.hear(voice, OVER);
+    };
+    // Up brings back an older prompt, and that one doesn't start a second time.
+    let (mut t, voice) = heard("Delete the old logs");
+    t.press("enter");
+    t.reply(HomeReply::Started { id: "s1".into() });
+    t.press("f2");
+    voice.say(LISTENS);
+    t.press("enter up up");
+    assert_eq!(t.text(), "", "the text stays as it was at Enter");
+    words(&mut t, &voice);
+    assert_eq!(t.prompts(), ["Delete the old logs", "Fix it."]);
+    assert_eq!(t.text(), "Delete the old logs");
+
+    // A paste keeps its names for the next prompt, too.
+    let (mut t, voice) = listening("");
+    let choice = t.prompt.pick.choice(&t.home);
+    t.draft(&voice, "fix");
+    t.press("enter");
+    t.paste("@sol and");
+    t.paste(" @max");
+    t.press("space shift+enter X back tab");
+    assert_eq!(t.text(), "fix");
+    assert_eq!(t.prompt.pick.choice(&t.home), choice);
+    words(&mut t, &voice);
+    assert_eq!(t.prompts(), ["Fix it."]);
+    assert_eq!(t.starts()[0].2, names::words(&choice));
+    assert_ne!(t.prompt.pick.choice(&t.home), choice);
+    assert!(t.text().starts_with("and"), "{}", t.text());
+
+    // Nor does a tap change what goes out.
+    let (mut t, voice) = listening("Fix");
+    t.draft(&voice, "it");
+    t.press("enter");
+    for tap in [Hit::Models.tap(), Hit::Raise.tap(), "row:0".into()] {
+        assert_eq!(t.prompt.tap_at(&Tap(tap), 0, &t.home, &t.cx), Did::Done);
+    }
+    t.words(&voice, "it now.");
+    t.hear(&voice, OVER);
+    assert_eq!(t.prompts(), ["Fix it now."]);
+}
+
+// [prompt.voice]
+#[test]
+fn a_failure_that_comes_with_enter_starts_nothing() {
+    let (mut t, voice) = listening("Fix it.");
+    t.draft(&voice, "no");
+    // The key is faster than the loop, so nobody has read these words.
+    voice.say(r#"{"is":"failed","why":"lost"}"#);
+    t.press("enter");
+    assert_eq!((t.text(), t.sent.len()), ("Fix it. no", 0));
+    assert!(
+        t.line().starts_with("The microphone is gone."),
+        "{}",
+        t.line()
+    );
+    t.press("enter");
+    assert_eq!(t.prompts(), ["Fix it. no"]);
+
+    // A tap on the key says the same.
+    let (mut t, voice) = listening("Fix it.");
+    t.draft(&voice, "no");
+    voice.say(r#"{"is":"failed","why":"lost"}"#);
+    let enter = Tap(Hit::Start.tap());
+    assert_eq!(t.prompt.tap(&enter, &t.home, &t.cx), Did::Done);
+    assert_eq!(t.text(), "Fix it. no");
+
+    // When the loop was faster, the words have to be on screen for a moment first.
+    let voice = Voice::pretend();
+    let mut screen = screen(&voice);
+    let press = |screen: &mut Screen, code, ms| {
+        screen.input(Input::Key(Key::plain(code)), ms);
+        started(screen)
+    };
+    press(&mut screen, Code::F2, 1_000);
+    voice.say(LISTENS);
+    screen.learned(1_100);
+    screen.frame();
+    voice.say(r#"{"is":"draft","text":"no"}"#);
+    voice.say(r#"{"is":"failed","why":"lost"}"#);
+    screen.learned(3_000);
+    assert!(press(&mut screen, Code::Enter, 3_350).is_empty());
+    assert_eq!(written(&screen), "no");
+    assert_eq!(press(&mut screen, Code::Enter, 5_000), ["no"]);
+}
+
+// [prompt.voice]
+#[test]
+fn an_open_microphone_closes_with_the_pane() {
+    let voice = Voice::pretend();
+    let mut screen = screen(&voice);
+    let leave = |screen: &mut Screen, ms| {
+        screen.input(Input::Focus(false), ms);
+        let canvas = Canvas::new(screen.frame(), 40, &Theme::default());
+        canvas.grid.text()
+    };
+    screen.input(Input::Key(Key::plain(Code::F2)), 1_000);
+    voice.say(LISTENS);
+    voice.say(r#"{"is":"draft","text":"add a test"}"#);
+    screen.learned(1_500);
+    let shown = leave(&mut screen, 2_000);
+    assert_eq!(voice.now().state, State::Finishing);
+    assert_eq!(written(&screen), "add a test");
+    assert!(
+        shown.contains("Voice stopped when you left this pane."),
+        "{shown}"
+    );
+    voice.say(r#"{"is":"words","text":"Add a test."}"#);
+    voice.say(OVER);
+    screen.learned(2_200);
+    assert!(started(&mut screen).is_empty());
+    assert_eq!(written(&screen), "Add a test.");
+
+    // Nor does one open that hadn't yet.
+    screen.input(Input::Focus(true), 3_000);
+    screen.input(Input::Key(Key::plain(Code::F2)), 3_100);
+    leave(&mut screen, 3_200);
+    assert_eq!(voice.now().state, State::Off);
+
+    // The question of macOS takes the focus by itself, and somebody answers it to speak.
+    screen.input(Input::Focus(true), 4_000);
+    screen.input(Input::Key(Key::plain(Code::F2)), 4_100);
+    voice.say(r#"{"is":"asking"}"#);
+    let shown = leave(&mut screen, 4_200);
+    assert_eq!(voice.now().state, State::Starting);
+    assert!(!shown.contains("Voice stopped"), "{shown}");
+}
+
+/// In a low pane with a long text, too, and however far somebody has scrolled.
+#[test]
+fn an_open_microphone_always_shows() {
+    for (cols, rows) in [(30, 24), (34, 9), (54, 12), (80, 10), (80, 40), (156, 24)] {
+        for text in [
+            "Fix it.".to_owned(),
+            "Move the retry. ".repeat(60),
+            "a\n".repeat(30),
+        ] {
+            let voice = Voice::pretend();
+            let mut screen = screen(&voice);
+            screen.resize(cols, rows);
+            screen.input(Input::Paste(text), 500);
+            screen.input(Input::Key(Key::plain(Code::F2)), 1_000);
+            voice.say(LISTENS);
+            screen.learned(1_100);
+            for by in [0, 3, 30, -99] {
+                screen.input(Input::Wheel { by, col: 5 }, 1_200);
+                let canvas = Canvas::new(screen.frame(), rows, &Theme::default());
+                let shown = canvas.grid.text();
+                let signs = shown.contains("● Voice") || shown.contains("Space");
+                let open = voice.now().state == State::Listening;
+                assert!(signs || !open, "{cols}x{rows} after {by}:\n{shown}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_prompt_keeps_what_was_typed_after_enter() {
+    let most = "x".repeat(1 << 20);
+    let (mut t, voice) = heard(&most);
+    t.press("f2");
+    voice.say(LISTENS);
+    t.press("enter Next");
+    t.words(&voice, "and test it.");
+    assert_eq!((t.text(), t.sent.len()), ("Next", 0));
+    assert_eq!(t.line(), STEPPED_BACK);
+    let mut undo = || {
+        t.press("ctrl+z");
+        t.text().len() == most.len()
+    };
+    assert!((0..9).any(|_| undo()));
+}
+
 #[test]
 fn whoever_types_has_the_prompt_back_at_once() {
     let (mut t, voice) = listening("");
@@ -278,6 +483,13 @@ fn the_command_speaks_and_nothing_shows_where_nobody_is_heard() {
     assert!(drawn.contains("/voice    speak the prompt"), "{drawn}");
     t.press("vo enter");
     assert_eq!((voice.now().state, t.text()), (State::Starting, ""));
+    // Space closes a microphone before it opens.
+    t.press("space");
+    assert_eq!((voice.now().state, t.text()), (State::Off, ""));
+    t.press("/voice");
+    t.tap("Enter run");
+    assert_eq!((voice.now().state, t.text()), (State::Starting, ""));
+    assert!(t.sent.is_empty());
 
     let mut t = Try::empty();
     assert!(!t.foot().contains("F2"), "{}", t.foot());
@@ -341,11 +553,7 @@ fn no_width_cuts_a_word_of_the_voice() {
 #[test]
 fn f2_speaks_from_anywhere_and_a_new_vapor_waits_for_the_end() {
     let voice = Voice::pretend();
-    let parts = with_prompt(Prompt::default().with_voice(voice.clone(), true));
-    let saved = crate::saved::Saved::new(Some(crate::sample::busy()), serde_json::Map::new(), None);
-    let mut screen = Screen::new(parts, Some(saved), None);
-    screen.clock(NOW, 0);
-    screen.resize(80, 40);
+    let mut screen = screen(&voice);
     let press = |screen: &mut Screen, code, ms| {
         screen.input(Input::Key(Key::plain(code)), ms);
     };
@@ -360,20 +568,13 @@ fn f2_speaks_from_anywhere_and_a_new_vapor_waits_for_the_end() {
     voice.say(OVER);
     screen.learned(5_300);
     assert_eq!(screen.restart_at(), 0);
-    screen.prepare();
-    let starts = screen
-        .effects()
-        .into_iter()
-        .filter_map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Start { prompt, .. }) => Some(prompt),
-            _ => None,
-        });
-    assert_eq!(starts.collect::<Vec<_>>(), ["Fix it."]);
+    assert_eq!(started(&mut screen), ["Fix it."]);
 }
 
 #[derive(Debug, Clone)]
 enum Act {
     Type,
+    Paste,
     Press(&'static str),
     Draft(String),
     Words(String),
@@ -385,6 +586,7 @@ fn act() -> impl Strategy<Value = Act> {
     let keys = ["f2", "space", "enter", "left", "home", "shift+tab", "tab"];
     prop_oneof![
         4 => Just(Act::Type),
+        1 => Just(Act::Paste),
         5 => proptest::sample::select(keys.to_vec()).prop_map(Act::Press),
         3 => words().prop_map(Act::Draft),
         3 => words().prop_map(Act::Words),
@@ -404,6 +606,10 @@ proptest! {
                     t.press("X");
                     typed += 1;
                 }
+                Act::Paste => {
+                    t.paste("X");
+                    typed += 1;
+                }
                 Act::Press(key) => drop(t.press(key)),
                 Act::Draft(words) => t.draft(&voice, &words),
                 Act::Words(words) => t.words(&voice, &words),
@@ -418,8 +624,41 @@ proptest! {
                 Ask::Start(start) => Some(start.prompt.clone()),
                 _ => None,
             });
-            let all: String = queued.chain([t.text().to_owned(), next.to_owned()]).collect();
+            let all: String = queued.chain([t.text().to_owned(), next]).collect();
             prop_assert_eq!(all.matches('X').count(), typed, "{}", all);
+        }
+    }
+
+    /// Whatever somebody does after Enter, the prompt goes out that was there at Enter, with the
+    /// last words in it. After a failure, nothing does.
+    #[test]
+    fn nothing_after_enter_changes_what_goes_out(
+        acts in proptest::collection::vec(proptest::sample::select(vec![
+            "X", "@sol", "/", "up", "down", "left", "right", "home", "back", "tab", "shift+tab", "enter",
+            "shift+enter", "ctrl+z", "ctrl+a", "ctrl+k", "ctrl+u", "ctrl+w", "ctrl+s", "f2", "paste", "tap",
+        ]), 0..12),
+        fails in any::<bool>(),
+    ) {
+        let (mut t, voice) = listening("Fix it.");
+        t.draft(&voice, "and test");
+        let choice = names::words(&t.prompt.pick.choice(&t.home));
+        t.press("enter");
+        for act in acts {
+            match act {
+                "paste" => t.paste("@max now"),
+                "tap" => drop(t.prompt.tap(&Tap(Hit::Raise.tap()), &t.home, &t.cx)),
+                keys => drop(t.press(keys)),
+            }
+            prop_assert_eq!(t.text(), "Fix it. and test");
+        }
+        t.words(&voice, "And test it.");
+        t.hear(&voice, if fails { r#"{"is":"failed","why":"lost"}"# } else { OVER });
+        let starts: Vec<_> = t.starts().into_iter().map(|start| (start.1, start.2)).collect();
+        if fails {
+            prop_assert!(starts.is_empty(), "{starts:?}");
+            prop_assert!(t.text().starts_with("Fix it. And test it."), "{}", t.text());
+        } else {
+            prop_assert_eq!(starts, [("Fix it. And test it.".to_owned(), choice)]);
         }
     }
 }

@@ -458,7 +458,7 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         facts.push((what, format!("{}, by {by}", ago(change.at))));
     }
     let rows = facts.into_iter().flat_map(|(label, says)| {
-        let rows = wrap(&says, width.saturating_sub(LABEL), 0).into_iter();
+        let rows = phrases(&says, width.saturating_sub(LABEL)).into_iter();
         let labels = std::iter::once(label.to_owned()).chain(std::iter::repeat(String::new()));
         labels.zip(rows).map(|(label, row)| {
             let label = Piece::new(Tone::Dim, format!("{label:<LABEL$}"));
@@ -585,9 +585,29 @@ fn in_rows(pills: Vec<Piece>, width: usize, thumbs: bool) -> Vec<Line> {
     rows.into_iter().flat_map(|(_, line)| above(line)).collect()
 }
 
+/// The text in rows that end at a comma, so a number stays beside what it says. Where that
+/// takes more rows, it breaks at any space.
+fn phrases(text: &str, width: usize) -> Vec<String> {
+    let rows = wrap(text, width, 0);
+    let mut parts: Vec<String> = Vec::new();
+    for part in text.split_inclusive(", ") {
+        match parts.last_mut() {
+            Some(row) if row.width() + part.trim_end().width() <= width => row.push_str(part),
+            _ => parts.push(part.into()),
+        }
+    }
+    let parts: Vec<_> = parts.iter().map(|row| row.trim_end().to_owned()).collect();
+    let fits = parts.iter().all(|row| row.width() <= width);
+    if fits && parts.len() == rows.len() && !text.contains('\n') {
+        parts
+    } else {
+        rows
+    }
+}
+
 /// Text in rows of their own.
 fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
-    let rows = wrap(text, width, 0).into_iter();
+    let rows = phrases(text, width).into_iter();
     let rows = rows.filter(|_| !text.is_empty());
     rows.map(|row| Line::new("", vec![Piece::new(tone, row)]))
         .collect()

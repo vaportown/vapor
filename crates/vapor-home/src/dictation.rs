@@ -8,9 +8,15 @@
 //! last words are there. Any other key closes the microphone, keeps the words, and does its own
 //! work, so nobody has to leave a mode before they can type.
 //!
+//! After Enter, the text stays as it is until it goes out, and only the last words still change
+//! in it. Whatever is typed, pasted, or fetched meanwhile waits for the next text. When the last
+//! words don't come, nothing goes out, because somebody has to read the text first.
+//!
 //! The part that has the field calls [`Dictation::hear`] in its `changed` and before each key,
-//! hands every key to [`Dictation::key`] first, and calls [`Dictation::stop`] when the person
-//! goes on in another way, such as with a paste.
+//! hands every key to [`Dictation::key`] and every paste to [`Dictation::paste`] first, and calls
+//! [`Dictation::stop`] when the person goes on in another way.
+
+use std::mem;
 
 use crate::cursor::Field;
 use crate::fit::Token;
@@ -37,8 +43,15 @@ struct Spoken {
     draft: Option<Draft>,
     /// Enter was pressed, so the text goes out after the last words.
     send: bool,
-    /// What was typed after that Enter.
-    next: String,
+    /// What came after that Enter.
+    next: Vec<Later>,
+}
+
+/// What somebody did after an Enter that waited for the last words. It belongs to the next text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Later {
+    Key(Key),
+    Paste(String),
 }
 
 /// The words that somebody read when they went on. They stand in the text at once, although the
@@ -56,14 +69,15 @@ struct Draft {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
     Over,
-    /// Enter was pressed, so the text goes out now. What was typed after that Enter begins the
-    /// next text.
-    Send(String),
+    /// Enter was pressed, so the text goes out now. What came after that Enter begins the next
+    /// text.
+    Send(Vec<Later>),
     /// Nothing goes out, because the person has to look at the words first. The sentence says
     /// what happened.
     Failed(String),
-    /// The field is full, and the last words aren't in it.
-    Full,
+    /// The field is full, so the last words aren't in it, and nothing goes out. What came after
+    /// an Enter has no room in it either.
+    Full(Vec<Later>),
 }
 
 /// What a click on the keys of [`Dictation::keys`] sends. It stands for F2, Esc, and Enter.
@@ -89,16 +103,25 @@ impl Dictation {
         self.voice.as_ref().is_some_and(Voice::can_listen)
     }
 
-    /// What was typed after an Enter that waits for the last words.
+    /// What was typed and pasted after an Enter that waits for the last words.
     #[cfg(test)]
-    pub(crate) fn typed_ahead(&self) -> &str {
-        self.spoken.as_ref().map_or("", |spoken| &spoken.next)
+    pub(crate) fn typed_ahead(&self) -> String {
+        let mut field = Field::default();
+        let later = self.spoken.iter().flat_map(|spoken| spoken.next.clone());
+        write(&mut field, later.collect());
+        field.text().to_owned()
     }
 
     /// Somebody speaks, or [`Dictation::hear`] hasn't given the end of it yet. Vapor doesn't
     /// restart until then.
     pub fn is_open(&self) -> bool {
         self.spoken.is_some()
+    }
+
+    /// Enter was pressed, and the last words are on their way. Until then nothing else may change
+    /// the text, nor what goes out with it.
+    pub fn sends(&self) -> bool {
+        self.spoken.as_ref().is_some_and(|spoken| spoken.send)
     }
 
     fn speaking(&self) -> Option<Now> {
@@ -109,9 +132,8 @@ impl Dictation {
     /// What it does as long as the heading and the keys belong to it. Somebody who types has
     /// their field back at once, although the last words are still on their way.
     pub fn now(&self) -> Option<Now> {
-        let sends = self.spoken.as_ref().is_some_and(|s| s.send);
         self.speaking()
-            .filter(|now| now.state != State::Finishing || sends)
+            .filter(|now| now.state != State::Finishing || self.sends())
     }
 
     // ---- Keys ----
@@ -128,7 +150,7 @@ impl Dictation {
                     at: field.at(),
                     draft: None,
                     send: false,
-                    next: String::new(),
+                    next: Vec::new(),
                 });
                 voice.start();
             }
@@ -154,33 +176,67 @@ impl Dictation {
         let (Some(voice), Some(now)) = (&self.voice, self.speaking()) else {
             return false;
         };
-        let sends = self.spoken.as_mut().filter(|s| s.send);
-        match (key.code, now.state, sends) {
-            (Code::Esc, State::Finishing, Some(spoken)) => spoken.send = false,
-            (Code::Enter, State::Finishing, Some(_)) if plain => {}
-            (Code::Enter, State::Asking, _) if plain => voice.agree(),
-            (Code::Enter, ..) if plain => {
+        if let Some(spoken) = self.spoken.as_mut().filter(|spoken| spoken.send) {
+            if key.code == Code::Esc || key.ctrl && key.code == Code::Char('c') {
+                // This takes the Enter back, and what came after it goes behind the words.
+                spoken.send = false;
+                write(field, mem::take(&mut spoken.next));
+            } else if !(plain && key.code == Code::Enter) {
+                spoken.next.push(Later::Key(key));
+            }
+            return true;
+        }
+        match (key.code, now.state) {
+            (Code::Enter, State::Asking) if plain => voice.agree(),
+            (Code::Enter, _) if plain => {
                 self.stop(field);
                 if let Some(spoken) = &mut self.spoken {
                     spoken.send = true;
                 }
             }
-            (Code::Char(' '), State::Listening, _) if plain => voice.pause(),
-            (Code::Char(' '), State::Paused, _) if plain => voice.resume(),
-            // It opens in a moment.
-            (Code::Char(' '), State::Starting, _) if plain => {}
-            (_, State::Finishing, Some(spoken)) if key.letter().is_some() => {
-                spoken.next.extend(key.letter());
-            }
-            (_, State::Finishing, _) => return false,
-            (Code::Esc, ..) => self.take_back(field),
-            (Code::Char('c'), ..) if key.ctrl => self.take_back(field),
+            (Code::Char(' '), State::Listening) if plain => voice.pause(),
+            (Code::Char(' '), State::Paused) if plain => voice.resume(),
+            // The microphone isn't open yet, and it stays closed.
+            (Code::Char(' '), State::Starting) if plain => self.stop(field),
+            (_, State::Finishing) => return false,
+            (Code::Esc, _) => self.take_back(field),
+            (Code::Char('c'), _) if key.ctrl => self.take_back(field),
             _ => {
                 self.stop(field);
                 return false;
             }
         }
         true
+    }
+
+    /// True when an Enter waits for the last words. The paste belongs to the next text then, and
+    /// the field stays as it is.
+    pub fn paste(&mut self, text: &str) -> bool {
+        let Some(spoken) = self.spoken.as_mut().filter(|spoken| spoken.send) else {
+            return false;
+        };
+        // A long one comes in pieces.
+        match spoken.next.last_mut() {
+            Some(Later::Paste(before)) => before.push_str(text),
+            _ => spoken.next.push(Later::Paste(text.into())),
+        }
+        true
+    }
+
+    /// The highlight or the whole pane has gone to another place, so an open microphone closes,
+    /// and the words stay. True when one was open.
+    pub fn hush(&mut self, field: &mut Field) -> bool {
+        let open = self.speaking().is_some_and(|now| match now.state {
+            State::Listening => true,
+            // A question of macOS takes the focus away by itself, and until somebody has answered
+            // it, no microphone opens.
+            State::Starting => now.note.is_none(),
+            _ => false,
+        });
+        if open {
+            self.stop(field);
+        }
+        open
     }
 
     /// Closes the microphone and keeps the words. What the person reads becomes text now, and
@@ -229,8 +285,8 @@ impl Dictation {
                 Heard::Words(words) if self.write_down(&words, field) => continue,
                 Heard::Words(_) => {
                     voice.cancel();
-                    self.spoken = None;
-                    return Some(End::Full);
+                    let later = self.spoken.take().map(|spoken| spoken.next);
+                    return Some(End::Full(later.unwrap_or_default()));
                 }
                 Heard::Over => None,
                 Heard::Failed(why) => Some(why),
@@ -241,19 +297,16 @@ impl Dictation {
     }
 
     fn end(&mut self, failed: Option<String>, field: &mut Field) -> End {
-        let spoken = self.spoken.take();
-        let (mut send, mut next) = (false, String::new());
-        if let Some(spoken) = spoken {
+        if let Some(spoken) = self.spoken.take() {
             // No last words have taken the place of this draft, so nobody said it.
             if let Some(draft) = spoken.draft.filter(|draft| !draft.corrected) {
                 correct(field, draft, "");
             }
-            (send, next) = (spoken.send, spoken.next);
+            if spoken.send && failed.is_none() {
+                return End::Send(spoken.next);
+            }
+            write(field, spoken.next);
         }
-        match failed {
-            None if send => return End::Send(next),
-            _ => field.insert(&next),
-        };
         failed.map_or(End::Over, End::Failed)
     }
 
@@ -326,6 +379,21 @@ impl Dictation {
         let enter = key(&format!("{sign} {does}"), taps.enter).or(50, sign);
         let keys = [key("Esc cancel", taps.cancel), enter];
         space.into_iter().chain(keys).collect()
+    }
+}
+
+/// Puts what was typed and pasted into the text, because the Enter before it sent nothing.
+pub(crate) fn write(field: &mut Field, later: Vec<Later>) {
+    for input in later {
+        match input {
+            Later::Key(key) => {
+                let letter = key.letter().map(String::from).unwrap_or_default();
+                field.insert(&letter);
+            }
+            Later::Paste(text) => {
+                field.paste(&text);
+            }
+        }
     }
 }
 
