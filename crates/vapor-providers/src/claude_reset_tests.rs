@@ -58,6 +58,7 @@ struct Fake {
     refuses: bool,
     /// What Claude says after a press.
     answer: &'static str,
+    notice: &'static str,
     /// The usage page has changed, and the list isn't on it.
     changed: bool,
     journal: Option<std::path::PathBuf>,
@@ -73,6 +74,7 @@ impl Fake {
             rows: Mutex::new(rows.iter().map(|row| (*row).to_owned()).collect()),
             refuses: false,
             answer: DONE,
+            notice: "",
             changed: false,
             journal: None,
             log: Mutex::default(),
@@ -92,12 +94,13 @@ impl Fake {
             return json!({
                 "url": "https://claude.ai/login",
                 "title": "Sign in or create an account | Claude.ai",
-                "loaded": true, "text": "", "rows": [], "dialogs": [],
+                "text": "", "rows": [], "dialogs": [],
             });
         };
         let menu = "Settings Account Billing Usage Appearance Privacy Plugins Code Settings";
         let rows = self.rows.lock().unwrap().clone();
         let text = match (page, rows.is_empty()) {
+            ("account", _) if org == SLOW => String::new(),
             ("account", _) => format!(
                 "{menu} Account Profile Profile photo B Full name Organization ID {org} Two-step \
                  verification"
@@ -119,8 +122,7 @@ impl Fake {
         json!({
             "url": "https://claude.ai/new",
             "title": "New session - Claude",
-            "loaded": org != SLOW,
-            "text": text,
+            "text": format!("{text} {}", self.notice),
             "rows": if page == "usage" && !self.changed { rows } else { Vec::new() },
             "dialogs": dialogs,
         })
@@ -229,7 +231,7 @@ impl Scene {
         by: ClaimRequester,
     ) -> Result<Offer, Problem> {
         let visit = self.visit(browser, now);
-        let answer = visit.claim(&self.journal(), Some(ends), by);
+        let answer = visit.claim(&self.journal(), Some(ends), by, None);
         assert_eq!(*browser.open.lock().unwrap(), 0, "a tab stayed open");
         answer.map(|claim| claim.offer)
     }
@@ -273,9 +275,11 @@ fn the_reset_reader_keeps_the_screen_reader_text_for_the_parser() {
         <div>{title} <button aria-label="Reset for free Weekly reset">Reset for free</button></div>
         <div>{title} <button>Reset for free Weekly reset $5</button></div>
         <div>{title} <button>Reset for free 5-hour reset</button></div>
+        <div>{title} <button disabled>Reset for free</button></div>
+        <div>{title} <button aria-disabled="true">Reset for free</button></div>
         </div><script>
         const page = JSON.parse(({PAGE_JS})());
-        document.body.textContent = JSON.stringify(page.rows);
+        document.body.textContent = JSON.stringify(page.disabled && page.rows);
         </script>"#
     );
     fs::write(&page, html).unwrap();
@@ -494,7 +498,7 @@ fn only_the_success_dialog_confirms_the_press() {
         browser.answer = answer;
         let claim = scene
             .visit(&browser, now())
-            .claim(&scene.journal(), None, ClaimRequester::Person)
+            .claim(&scene.journal(), None, ClaimRequester::Person, None)
             .unwrap();
         assert_eq!(claim.confirmed, confirmed);
     }
@@ -507,7 +511,7 @@ fn a_press_takes_the_offer_that_was_meant() {
     let claim = |rows: &[&str], ends| {
         let (scene, browser) = (Scene::new(), Fake::new(rows));
         let visit = scene.visit(&browser, now());
-        let claimed = visit.claim(&scene.journal(), ends, ClaimRequester::Person);
+        let claimed = visit.claim(&scene.journal(), ends, ClaimRequester::Person, None);
         (
             claimed.map(|claim| claim.offer),
             browser.log().pop().unwrap(),
@@ -531,9 +535,68 @@ fn a_press_that_never_happened_leaves_no_note() {
     let (scene, mut browser) = (Scene::new(), Fake::new(&[CARD, ROW]));
     browser.refuses = true;
     let refused = scene.claim(&browser, now(), ClaimRequester::Unattended);
-    assert_eq!(refused, Err(Problem::OtherWords));
+    assert_eq!(refused, Err(Problem::Blocked(Some(ends()))));
     let next = scene.claim(&Fake::new(&[ROW]), now() + 60, ClaimRequester::Unattended);
     assert_eq!(next, Ok(known(ends())));
+}
+
+#[test]
+fn a_lost_reply_needs_a_later_reading_even_after_a_restart() {
+    let scene = Scene::new();
+    let mut browser = Fake::new(&[ROW]);
+    browser.answer = "";
+    scene
+        .claim(&browser, now(), ClaimRequester::Unattended)
+        .unwrap();
+    assert!(needs_reading(&scene.journal(), "claude:a"));
+    let again = Scene::new();
+    // A new offer and an expired cooldown still cannot replace a reading.
+    let next = Fake::new(&["Weekly reset Expires Jan 3 at 4 PM PST Reset for free"]);
+    let later = again.visit(&next, now() + DAY);
+    assert_eq!(
+        later.claim(&scene.journal(), None, ClaimRequester::Unattended, None),
+        Err(Problem::Tried)
+    );
+    let browser = Fake::new(&[ROW]);
+    let visit = again.visit(&browser, now() + HOUR);
+    let press = |read| visit.claim(&scene.journal(), None, ClaimRequester::Person, read);
+    for at in [None, Some(now()), Some(now() + 2 * HOUR)] {
+        assert_eq!(press(at), Err(Problem::Tried));
+        assert!(!browser.log().iter().any(|did| did.starts_with("press")));
+    }
+    assert!(press(Some(now() + HOUR)).is_ok());
+    assert!(!needs_reading(&scene.journal(), "claude:a"));
+}
+
+#[test]
+fn a_date_without_a_recognized_button_only_schedules_a_look() {
+    let page = Page {
+        text: "Weekly reset Expires Dec 24 at 11:59 PM PST Redeem now".into(),
+        ..Default::default()
+    };
+    let offers = page.offers(now(), california);
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].0.ends, Some(ends()));
+    assert!(!offers[0].0.known);
+}
+
+#[test]
+fn a_limit_notice_blocks_even_a_button_that_looks_ready() {
+    for words in [
+        "This reset can't be used while you're at your five-hour limit",
+        "This reset can’t be used while you’re at your weekly limit.",
+    ] {
+        let mut browser = Fake::new(&[ROW]);
+        browser.notice = words;
+        let scene = Scene::new();
+        let blocked = Problem::Blocked(Some(ends()));
+        assert_eq!(scene.visit(&browser, now()).look(), Err(blocked));
+        assert_eq!(
+            scene.claim(&browser, now(), ClaimRequester::Unattended),
+            Err(blocked)
+        );
+        assert!(!scene.journal().exists());
+    }
 }
 
 #[test]
@@ -552,26 +615,29 @@ fn the_note_that_vapor_0_7_wrote_counts() {
 }
 
 #[test]
-fn a_page_that_doesnt_load_or_has_changed_is_no_sign_out() {
-    for (org, problem) in [(SLOW, NOT_LOADED), (CHANGED, Problem::OtherWords)] {
+fn an_incomplete_account_page_is_no_sign_out() {
+    for org in [SLOW, CHANGED] {
         let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
         browser.profiles = vec![("claude:b", Some(org))];
         let visit = scene.visit(&browser, now());
-        assert_eq!(visit.look(), Err(problem));
-        assert_eq!(visit.look(), Err(problem));
+        assert_eq!(visit.look(), Err(NOT_LOADED));
+        assert_eq!(
+            scene.claim(&browser, now(), ClaimRequester::Unattended),
+            Err(NOT_LOADED)
+        );
         // Vapor asks this profile again each time.
         assert_eq!(browser.log(), ["account claude:b", "account claude:b"]);
     }
 }
 
 #[test]
-fn a_usage_page_without_the_list_is_for_the_person() {
+fn a_usage_page_without_the_list_is_still_loading() {
     let (scene, mut browser) = (Scene::new(), Fake::new(&[CARD, ROW]));
     browser.changed = true;
     let look = scene.visit(&browser, now()).look();
-    assert_eq!(look, Err(Problem::OtherWords));
+    assert_eq!(look, Err(NOT_LOADED));
     let claimed = scene.claim(&browser, now(), ClaimRequester::Unattended);
-    assert_eq!(claimed, Err(Problem::OtherWords));
+    assert_eq!(claimed, Err(NOT_LOADED));
     assert!(!browser.log().iter().any(|did| did.starts_with("press")));
     assert!(!scene.journal().exists(), "nothing was tried");
 }

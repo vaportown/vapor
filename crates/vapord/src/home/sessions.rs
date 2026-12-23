@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
-    Chapter, Client, Family, Group, HomeReply, LoginState, Need, NeedKind, Place, Refusal, Role,
-    SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
+    Chapter, Client, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role, SUMMARY_FUEL,
+    Secs, Session, SessionState,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
@@ -1028,22 +1028,6 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Sessio
         let first = resets.iter().filter(allowed).min_by_key(|r| r.at);
         let until = first.filter(|r| r.known).map(|r| r.at);
         session.state = SessionState::WaitingForUsage { until };
-    }
-}
-
-/// Nobody is asked before one of their logins could pay.
-pub(crate) fn summaries(state: &DaemonState, usage: &Usage) -> Summaries {
-    let could_pay = usage.logins.iter().any(|login| {
-        let stopped = matches!(
-            login.state,
-            LoginState::SignedOut | LoginState::OnHold { .. }
-        );
-        login.client == Client::Claude && !stopped
-    });
-    match summary_choice(state) {
-        Ok(Some(true)) => Summaries::On,
-        Ok(None) if could_pay => Summaries::NotAsked,
-        _ => Summaries::Off,
     }
 }
 
