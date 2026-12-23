@@ -25,6 +25,12 @@ CREATE TABLE IF NOT EXISTS missions (
     CHECK((every_secs IS NULL) = (run_at IS NULL)),
     CHECK(check_at IS NULL OR run_at IS NULL OR check_at <= run_at)
 );
+-- A version that cannot read a mission must leave the mission itself intact.
+CREATE TABLE IF NOT EXISTS mission_read_failures (
+    mission_id TEXT PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,
+    since INTEGER NOT NULL,
+    warned INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS mission_log (
     mission_id TEXT NOT NULL REFERENCES missions(id),
     seq INTEGER NOT NULL,

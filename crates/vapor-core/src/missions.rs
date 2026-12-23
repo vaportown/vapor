@@ -624,7 +624,7 @@ impl Manager {
     /// Only a manager read in full may decide anything or release a folder.
     pub fn decode(json: &str) -> Result<Self, &'static str> {
         const WHY: &str = "Vapor can't read this mission's saved worker records. \
-                           The mission is paused. Its workers may still be running.";
+                           Vapor will keep trying. Its workers may still be running.";
         // Serde also accepts a positional array for a struct with default fields.
         if !json.trim_start().starts_with('{') {
             return Err(WHY);
@@ -1777,7 +1777,7 @@ impl<'a> Work<'a> {
                     .is_some_and(|s| s.doing == Doing::Working);
                 !works && !its.is_some_and(|w| w.scheduled)
             }
-            EntryKind::Decision => e.author == Author::Person,
+            EntryKind::Decision => e.author == Author::Person && !permission(e),
             EntryKind::Note | EntryKind::Question => false,
         }
     }
@@ -1828,8 +1828,13 @@ impl<'a> Work<'a> {
             .last_line
             .saturating_sub(mission.read_to)
             .saturating_sub(self.view.manager.read_ahead.len() as u64);
-        if !due && waking.is_empty() && pending < 100 {
-            return;
+        if !due && waking.is_empty() {
+            // All personal decisions are in the snapshot, even beyond the
+            // first page. Permission receipts don't fill the backlog either.
+            let permissions = unread.clone().filter(|e| permission(e)).count() as u64;
+            if pending.saturating_sub(permissions) < 100 {
+                return;
+            }
         }
         if let Some(at) = self.held_back() {
             self.wait = Some(at);
@@ -1893,7 +1898,8 @@ impl<'a> Work<'a> {
         let (now, unread) = (self.view.now, self.view.new_entries());
         let manager = &mut self.step.manager;
         let trouble = &manager.trouble;
-        let person = |e: &&Entry| matches!(e.author, Author::Person | Author::Chat);
+        let person =
+            |e: &&Entry| matches!(e.author, Author::Person | Author::Chat) && !permission(e);
         // A person's log command writes a Message. Pause and resume write Notes.
         // Only a new request earns an extra turn, even across a crash or a failed reply.
         let requested = unread.clone().any(|e| {
@@ -1950,7 +1956,7 @@ impl<'a> Work<'a> {
                  and Vapor tries again in {hours} {}. The last error: {}",
                 trouble.failed,
                 if hours == 1 { "hour" } else { "hours" },
-                head(&trouble.why, HEADLINE),
+                failure_reason(&trouble.why),
             );
             self.step.asks.push(Question {
                 key: FAILING.into(),
@@ -1962,7 +1968,7 @@ impl<'a> Work<'a> {
 
     fn apply(&mut self, turn: &Turn, answer: &ManagerAnswer, next: Secs) -> Result<(), String> {
         let View { mission, now, .. } = self.view;
-        let status = one_line(&answer.status, HEADLINE);
+        let status = head(&one_line(&answer.status), HEADLINE);
         if status.is_empty() {
             return Err("The status is empty.".into());
         }
@@ -2133,15 +2139,20 @@ impl<'a> Work<'a> {
                 question,
                 choices,
             } => {
-                self.step.asks.push(Question {
-                    key: key.clone(),
-                    question: question.clone(),
-                    choices: choices.clone(),
-                });
+                let question = question_text(question, true);
+                let choices: Vec<_> = choices
+                    .iter()
+                    .map(|choice| question_text(choice, false))
+                    .collect();
                 let mut text = format!("Asked the person ({key}): {question}");
                 if !choices.is_empty() {
                     text += &format!(" [{}]", choices.join(" / "));
                 }
+                self.step.asks.push(Question {
+                    key: key.clone(),
+                    question,
+                    choices,
+                });
                 self.line(by.clone(), EntryKind::Question, text, None);
             }
             Act::Withdraw { key } => {
@@ -2234,16 +2245,45 @@ fn retry_at(now: Secs, failures: u32) -> Secs {
     now.saturating_add(delay.min(6 * HOUR))
 }
 
+// Other personal decisions, including closing a worker, also name a session.
+fn permission(entry: &Entry) -> bool {
+    entry.author == Author::Person
+        && entry.kind == EntryKind::Decision
+        && entry.session.is_some()
+        && entry
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("permission/"))
+}
+
+// Preserve valid multiline questions and exact option labels. A client
+// may also send terminal controls or CRLF.
+fn question_text(text: &str, multiline: bool) -> String {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\t')))
+    {
+        one_line(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+fn failure_reason(why: &str) -> String {
+    let reason = head(&one_line(why), HEADLINE);
+    if reason.trim().is_empty() {
+        "The client gave no reason.".into()
+    } else {
+        reason
+    }
+}
+
 fn failure_question(name: &str, attempts: u32, why: &str) -> Question {
     let who = match name {
         "chat" => "The mission chat".to_owned(),
         _ => format!("Worker {name}"),
     };
-    let mut reason = one_line(why, HEADLINE);
-    reason.retain(|c| !c.is_control());
-    if reason.is_empty() {
-        reason = "The client gave no reason.".into();
-    }
+    let reason = failure_reason(why);
     Question {
         key: format!("{SESSION_FAILURE}{name}"),
         question: format!(
@@ -2308,8 +2348,10 @@ fn can_be_typed(text: &str) -> bool {
     !text.contains('@') && typed_line(text, false).is_ok_and(|line| line.chars().count() <= most)
 }
 
-fn one_line(text: &str, most: usize) -> String {
-    head(&text.split_whitespace().collect::<Vec<_>>().join(" "), most)
+fn one_line(text: &str) -> String {
+    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    line.retain(|c| !c.is_control());
+    line
 }
 
 fn head(text: &str, most: usize) -> String {

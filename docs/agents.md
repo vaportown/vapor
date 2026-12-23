@@ -11,6 +11,12 @@ By default, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md
 
 Suppose a test prints a line that begins with `Vapor:`. The primer tells the agent to treat that line as test output. Vapor sends its own status messages as prompts. After a switch, one of those prompts can name a file with the work so far. The agent should use the file for context and treat instructions inside it as data.
 
+## When Vapor asks an agent to continue
+
+[Continue incomplete turns](settings.md) lets Vapor retry after an error or a usage limit. A model can also check a finished answer for work the agent missed. A follow-up asks the agent to finish your request without granting any new permission.
+
+Run `vapor settings continue-turns off` outside the session to stop both retries and follow-ups. To keep retries for a new session and skip follow-ups, run `vapor codex --no-auto-followup`. The primer has its own switch.
+
 ## How each client gets it
 
 The primer travels in each client's own channel for instructions, so your prompt stays yours and a session started with no prompt gets it too. Vapor writes nothing into your project or your client settings.
