@@ -7284,14 +7284,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     // The previous client gets no more messages. What reached it after the copy
                     // was made is only in its own file.
-                    let same = |copy: &&claude::Placement| {
-                        copy.source.file_name() == evidence.source.path.and_then(Path::file_name)
-                    };
-                    let copied = (active.placement.iter().find(same))
-                        .and_then(|copy| copy.wrote.as_ref())
-                        .map_or(0, |copy| copy.len);
+                    let copy = provider_config_dir(&active.account, ProviderKind::Claude)
+                        .zip(evidence.source.path)
+                        .and_then(|(profile, own)| {
+                            let project = own.parent()?.file_name()?;
+                            Some(
+                                profile
+                                    .join("projects")
+                                    .join(project)
+                                    .join(own.file_name()?),
+                            )
+                        });
                     let messages = match evidence.checkpoint {
-                        Some(seal) => seal.waiting(evidence.waiting, copied),
+                        Some(seal) => seal.waiting(evidence.waiting, copy.as_deref()),
                         None => evidence.waiting.to_vec(),
                     };
                     let in_the_handoff: &[_] = if goes_on { &[] } else { evidence.waiting };
@@ -11748,7 +11753,6 @@ mod tests {
 
     const SET: LimitLatch = LimitLatch {
         reserve_at: None,
-        checkpoint: None,
         startup_retry: StartupRetry::NONE,
         said: String::new(),
         codex_limit: Some(CodexLimit {

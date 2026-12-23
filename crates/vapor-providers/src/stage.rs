@@ -105,7 +105,8 @@ impl SwitchCheckpoint {
         // Claude writes rows of its own at any time. Only a new turn changes the conversation.
         let only_its_own = change == TranscriptChange::Appended
             && provider == ProviderKind::Claude
-            && (self.added()).is_ok_and(|rows| !crate::completed_turn::claude_has_turn(&rows));
+            && (self.added(&current.path))
+                .is_ok_and(|rows| !crate::completed_turn::claude_has_turn(&rows));
         if only_its_own {
             TranscriptChange::Unchanged
         } else {
@@ -113,21 +114,21 @@ impl SwitchCheckpoint {
         }
     }
 
-    /// The messages that wait in the client, where `before` waited at the seal. The next client
-    /// opened the first `copied` bytes of the conversation.
+    /// The messages that wait in the client, where `before` waited at the seal and the next
+    /// client opened `copy`.
     pub fn waiting(
         &self,
         before: &[crate::claude::Waiting],
-        copied: u64,
+        copy: Option<&Path>,
     ) -> Vec<crate::claude::Waiting> {
-        let copied = copied.saturating_sub(self.original.watermark.byte_len);
-        let rows = self.added().unwrap_or_default();
-        crate::claude::Inbox::after(before, &rows, copied as usize)
+        let rows = self.added(&self.original.path).unwrap_or_default();
+        let copy = copy.and_then(|copy| self.added(copy).ok());
+        crate::claude::Inbox::after(before, &rows, &copy.unwrap_or_default())
     }
 
-    /// What the client wrote after the original's last byte, up to now.
-    fn added(&self) -> io::Result<String> {
-        let mut file = vapor_os::private_file::open_regular(&self.original.path)?;
+    /// What is in the conversation at `path` after the original's last byte.
+    fn added(&self, path: &Path) -> io::Result<String> {
+        let mut file = vapor_os::private_file::open_regular(path)?;
         file.seek(SeekFrom::Start(self.original.watermark.byte_len))?;
         let mut rows = String::new();
         file.read_to_string(&mut rows)?;

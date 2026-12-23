@@ -114,17 +114,15 @@ impl Inbox {
     }
 
     /// What waits in the end, where `before` waited until more `rows` came in. The next client
-    /// opened the conversation with the first `copied` bytes of them, so it has the messages
-    /// that the agent was given there.
-    pub fn after(before: &[Waiting], rows: &str, copied: usize) -> Vec<Waiting> {
+    /// opened a copy of the conversation. A message that its agent was given in a row that is
+    /// in the copy too is known there.
+    pub fn after(before: &[Waiting], rows: &str, copy: &str) -> Vec<Waiting> {
         let mut inbox = Self(before.to_vec());
-        let mut read = 0;
-        for line in rows.split_inclusive('\n') {
-            read += line.len();
+        for line in rows.lines() {
             if let Ok(row) = serde_json::from_str(line) {
                 inbox.observe(&row);
             }
-            if read <= copied {
+            if copy.lines().any(|copied| copied == line) {
                 inbox.0.retain(|message| !message.given);
             }
         }
@@ -260,9 +258,11 @@ mod tests {
             given(second),
             refused,
         ];
+        // The next client adds rows of its own to its copy.
+        let own = json!({"type": "mode", "mode": "normal"});
         let left = |copied: usize| -> Vec<String> {
-            let copied = text(&rows[..copied]).len();
-            (Inbox::after(&[waits(first)], &text(&rows), copied).into_iter())
+            let copy = text(&rows[..copied]) + &text(std::slice::from_ref(&own));
+            (Inbox::after(&[waits(first)], &text(&rows), &copy).into_iter())
                 .map(|message| message.text)
                 .collect()
         };
@@ -272,8 +272,8 @@ mod tests {
         assert_eq!(left(3), [""; 0]);
         // In the queue it never reaches the next client by itself, however old it is.
         let queued = text(&rows[..1]);
-        for copied in [0, queued.len()] {
-            let left = Inbox::after(&[waits(first)], &queued, copied);
+        for copy in ["", &queued] {
+            let left = Inbox::after(&[waits(first)], &queued, copy);
             assert_eq!(left, [waits(first), waits(second)]);
         }
     }
