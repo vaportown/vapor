@@ -5,12 +5,13 @@
 
 It answers what `claude_reset.rs` asks, in the words of the pages that the tests of that file have recorded. `free` in the
 login's `trial.json` is the end of a free reset. A press uses it up and empties the week, which ends when it would have."""
-import http.server, json, sys, time
+import http.server, json, socket, sys, time
 from pathlib import Path
 
 PORT, LOGIN, FILE = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3]) / "trial.json"
 LOG = Path.home() / ".trial/logs/calls.jsonl"
 tabs = {}
+socket.getfqdn = lambda name: name  # A server asks for the computer's name before it listens, and a Mac can take 35 s to answer.
 
 
 def note(what, **more):
