@@ -129,7 +129,10 @@ mod harness {
     /// libtest's options that a run of this file can use. Anything else is an error, as
     /// it is for libtest, so a typo never turns into a run of no tests that passes.
     fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
-        let mut args = Args::default();
+        let mut args = Args {
+            include_ignored: true,
+            ..Args::default()
+        };
         let mut it = argv.into_iter();
         while let Some(arg) = it.next() {
             if arg == "--" {
