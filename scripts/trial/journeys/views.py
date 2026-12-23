@@ -10,14 +10,14 @@ from journeys import journey
 SIZES = (360, 93), (315, 87), (156, 82), (104, 39), (99, 82), (80, 40), (60, 40), (40, 50)
 # What opens a view, the words that must be in it at every size, and what goes back besides Esc
 VIEWS = {
-    "board": (lambda me: me.key("tab"), ("Claude", "Codex", "Antigravity", "Mission", "Effort", "Folder"), ()),
+    "models": (lambda me: me.key("tab"), ("MODELS", "Claude", "Codex", "Mission", "EFFORT"), ()),
     "names": (lambda me: me.type("Ask @s"), ("Sol", "Sonnet"), ("ctrl+u",)),
     "folder": (lambda me: me.type("Look into ~/"), ("~/",), ("ctrl+u",)),
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
     "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
     "login": (lambda me: me.tap("Claude ana"), ("5 hours",), ("esc",)),
-    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Close"), ("esc",)),
+    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Esc close"), ("esc",)),
 }
 DAY = {
     "Fix the flaky upload test": [["did", "read", "crates/queue/src/upload.rs"], ["say", "The retry starts before the lock is released."], ["work", 900]],
@@ -27,11 +27,12 @@ DAY = {
 
 
 def still(me, columns):
-    """The words above the usage, without the times and who waits, which go on by themselves.
-    Beside the first column stands a preview, and it follows the highlight."""
+    """The words above the usage, without the times, who waits, and the release that the daemon
+    finds out, which go on by themselves. Beside the first column stands a preview, and it
+    follows the highlight."""
     rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▎]|\s", "", above)
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
@@ -45,14 +46,14 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 mission active", "Allow once", "3 working", "2 done", "Usage read now", within=40)
+    me.sees("1 active", "NEEDS YOU · 2", "3 working", "2 done", "Usage read now", within=40)
     wrong = []
     for size in SIZES:
         me.size(*size)
         me.act("looks")
         rest, at = still(me, size[0]), f"at {size[0]}x{size[1]}"
         me.picture("rest")
-        home.check("◆" in me.text(), f"a request has no ◆ {at}")
+        home.check("NEEDS YOU · 2" in me.text(), f"no heading counts the request {at}")
         for name, (open_it, words, more) in VIEWS.items():
             open_it(me)
             if not comes(lambda: all(w in me.text() for w in words), 5):
@@ -76,11 +77,12 @@ def small_pane(home):
     me = home.screen()
     me.size(60, 20)
     home.start_session("Clean the build", "opus")
-    me.tap("1 working")
+    me.key("ctrl+f")
     me.sees("1 needs you")
     me.picture("list")
     me.tap("1 needs you")
     me.sees("Describe the work", "Allow once")
     me.picture("request")
     first = next(n for n, row in enumerate(me.rows()) if "Clean the build" in row)
-    home.check(not me.rows()[first - 1].strip(), "no blank row stands above the request")
+    above = me.rows()[first - 1].strip()
+    home.check(not above or "NEEDS YOU" in above, f"right above the request stands {above}")

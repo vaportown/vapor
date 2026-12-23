@@ -10,7 +10,7 @@
 //! stands only where a person would put it: never inside a letter made of several code
 //! points, and never inside a folded paste.
 
-use crate::view::{Code, Cx, Key, Line, Piece, Tap, Tone};
+use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::VecDeque, mem, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -154,8 +154,8 @@ fn room(cx: &Cx) -> usize {
 
 fn label(text: &str) -> String {
     match text.lines().count() {
-        0 | 1 => format!("[pasted {} letters]", text.chars().count()),
-        lines => format!("[pasted {lines} lines]"),
+        0 | 1 => format!("[paste · {} letters]", text.chars().count()),
+        lines => format!("[paste · {lines} lines]"),
     }
 }
 
@@ -201,6 +201,19 @@ impl Field {
             folds.push(0..text.len());
         }
         text.is_empty() || self.change(self.at..self.at, Bit { text, folds }, false)
+    }
+
+    /// Puts an earlier prompt in place of everything, as one step to undo. Of a long one, the
+    /// first line tells which one it is, and the rest is folded.
+    pub(crate) fn recall(&mut self, text: &str) -> bool {
+        let text = self.clean(text);
+        let mut folds = Vec::new();
+        if text.len() >= FOLD_LETTERS || text.lines().count() >= FOLD_LINES {
+            let rest = text.find('\n').map_or(0, |end| end + 1);
+            let shown = rest <= FOLD_LETTERS && rest < text.len();
+            folds.push(if shown { rest } else { 0 }..text.len());
+        }
+        self.change(0..self.all.text.len(), Bit { text, folds }, false)
     }
 
     /// Makes the text read `text`. Folds outside the part that differs stay folded.
@@ -378,6 +391,7 @@ impl Field {
             Line {
                 cursor: here.then_some(col.min(width) as u16),
                 marked: here,
+                edge: (r == top).then_some(FIELD),
                 tap: Some(Tap(format!("row:{r}"))),
                 ..Line::new(name, left)
             }
@@ -905,7 +919,7 @@ mod tests {
         type_all(&mut field, "Fix it");
         let whole = format!("Read this: {log}Fix it");
         assert_eq!(field.text(), whole);
-        let row = "Read this: [pasted 12 lines]Fix it";
+        let row = "Read this: [paste · 12 lines]Fix it";
         assert_eq!(drawn(&field, 60, 9).0, [row]);
 
         field.key(ctrl('a'), &CX);
@@ -926,6 +940,20 @@ mod tests {
         short.paste("two\r\nlines\x1b[31m");
         assert_eq!(short.text(), "two\nlines[31m");
         assert_eq!(drawn(&short, 60, 9).0.len(), 2);
+    }
+
+    #[test]
+    fn an_earlier_prompt_shows_its_first_line_and_folds_a_long_rest() {
+        let mut field = with("A draft");
+        let long = format!("Read this:\n{}Fix it", "a line\n".repeat(12));
+        assert!(field.recall(&long));
+        assert_eq!(field.text(), long);
+        assert_eq!(drawn(&field, 60, 9).0, ["Read this:", "[paste · 13 lines]"]);
+        field.recall("Two\nlines");
+        assert_eq!(drawn(&field, 60, 9).0, ["Two", "lines"]);
+        field.key(ctrl('z'), &CX);
+        field.key(ctrl('z'), &CX);
+        assert_eq!(field.text(), "A draft");
     }
 
     #[test]
@@ -984,7 +1012,7 @@ mod tests {
         let new = format!("Read {} and explain it", "x".repeat(1_000));
         field.set(&new);
         assert_eq!(field.text(), new);
-        let row = "Read [pasted 1000 letters] and explain it";
+        let row = "Read [paste · 1000 letters] and explain it";
         assert_eq!(drawn(&field, 60, 9).0, [row]);
         assert_eq!(field.take(), new);
         assert_eq!(drawn(&field, 60, 9), (vec!["Hint".into()], Some((0, 0))));

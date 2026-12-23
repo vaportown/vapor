@@ -16,7 +16,9 @@ use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
+mod branches;
 mod inbox;
+pub use branches::{GoesOn, goes_on};
 pub use inbox::Waiting;
 pub(crate) use inbox::{Inbox, arrived};
 
@@ -32,20 +34,43 @@ impl ClaudeAdapter {
     }
 }
 
-/// Converts a working directory path into Claude Code's `projects/<cwd-slug>` directory name.
-///
-/// Matches Claude Code's path sanitization: ASCII alphanumerics and `-` are preserved,
-/// and all other characters (such as `/`, `_`, `.`, and spaces) become `-`.
+/// The name of a folder's own place in Claude Code's `projects/`: its path, with `-` for
+/// everything except ASCII letters, digits, and `-` itself.
 pub fn slug_for_cwd(cwd: &str) -> String {
-    cwd.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
+    const LONGEST: usize = 200;
+    let mut name = String::with_capacity(cwd.len());
+    for c in cwd.chars() {
+        match c {
+            // A Mac can write an accent, or each part of a Korean syllable, as a character of
+            // its own. Claude Code first joins it with the one before.
+            '\u{300}'..='\u{36f}'
+            | '\u{3099}'..='\u{309a}'
+            | '\u{1161}'..='\u{1175}'
+            | '\u{11a8}'..='\u{11c2}' => {
+                name.pop();
+                name.push('-');
             }
-        })
-        .collect()
+            c if c.is_ascii_alphanumeric() => name.push(c),
+            // An emoji counts as two characters there.
+            c => name.extend(std::iter::repeat_n('-', c.len_utf16())),
+        }
+    }
+    if name.len() > LONGEST {
+        // The end of a long name is a number made from the whole path, with 36 digits.
+        let number = cwd.encode_utf16().fold(0_i32, |number, unit| {
+            number.wrapping_mul(31).wrapping_add(unit.into())
+        });
+        let mut rest = number.unsigned_abs();
+        let mut end = Vec::new();
+        while rest > 0 {
+            end.extend(char::from_digit(rest % 36, 36));
+            rest /= 36;
+        }
+        name.truncate(LONGEST);
+        name.push('-');
+        name.extend(end.iter().rev());
+    }
+    name
 }
 
 /// Finds the most recently modified regular `.jsonl` transcript inside
@@ -127,6 +152,17 @@ pub fn picks_model(args: &[String]) -> bool {
     options(args)
         .iter()
         .any(|a| a == "--model" || a.starts_with("--model="))
+}
+
+/// Whether a Claude command line opens a conversation that has already begun.
+pub fn opens_conversation(args: &[String]) -> bool {
+    options(args).iter().any(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        matches!(
+            name,
+            "-c" | "--continue" | "-r" | "--resume" | "--from-pr" | "--teleport"
+        )
+    })
 }
 
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
@@ -391,22 +427,10 @@ impl FoundConversation {
     /// Read the working directory and keep that same descriptor available for adoption.
     pub fn open_with_cwd(&self) -> std::io::Result<(fs::File, Option<String>)> {
         let file = open_profile_transcript(&self.profile, &self.path)?;
-        let cwd = cwd_from_transcript(file.try_clone()?)?;
+        let project = self.path.parent().and_then(Path::file_name);
+        let project = project.and_then(|name| name.to_str()).unwrap_or_default();
+        let cwd = cwd_from_transcript(&file, project)?;
         Ok((file, cwd))
-    }
-
-    /// The conversation that Claude Code copied this one from, for another login or for a
-    /// fork. Each record that it copied names that one. After `/clear` there is none.
-    pub fn copied_from(&self) -> Option<String> {
-        use std::io::{BufRead, Read};
-        /// The first copied record can hold a long request.
-        const MOST: u64 = 4 * 1024 * 1024;
-        let file = open_profile_transcript(&self.profile, &self.path).ok()?;
-        let records = std::io::BufReader::new(file.take(MOST)).split(b'\n');
-        records.map_while(Result::ok).find_map(|record| {
-            let record: Value = serde_json::from_slice(&record).ok()?;
-            Some(record["forkedFrom"]["sessionId"].as_str()?.to_owned())
-        })
     }
 }
 
@@ -451,18 +475,39 @@ pub fn find_conversation_anywhere(profiles: &[PathBuf], id: &str) -> Option<Foun
     best
 }
 
-/// The folder a Claude transcript says its session last ran in: the `cwd` of the last
-/// record that has one. Reads only the end of the file (a transcript can run to hundreds
-/// of megabytes) and only each record's `cwd` field. `None` when no record near the end
-/// names an absolute folder.
-fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
-    use std::io::{Read, Seek, SeekFrom};
-    /// The tail read first, then a longer one when a long record fills the first.
-    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
+/// The folder that Claude Code files a session under: the last one named by a record, or a
+/// folder above it, that belongs to `project`. A client can work further down. When no record
+/// near the end names such a folder, the last absolute one.
+fn cwd_from_transcript(file: &fs::File, project: &str) -> std::io::Result<Option<String>> {
     #[derive(serde::Deserialize)]
     struct Record {
         cwd: Option<String>,
     }
+    let folder = |line: &[u8]| {
+        let cwd = serde_json::from_slice::<Record>(line).ok()?.cwd?;
+        Path::new(&cwd).is_absolute().then_some(cwd)
+    };
+    let filed = last_in_transcript(file.try_clone()?, |line| {
+        let cwd = folder(line)?;
+        let above = Path::new(&cwd).ancestors().filter_map(Path::to_str);
+        let mut above = above.filter(|above| slug_for_cwd(above) == project);
+        above.next().map(str::to_owned)
+    })?;
+    match filed {
+        Some(cwd) => Ok(Some(cwd)),
+        None => last_in_transcript(file.try_clone()?, folder),
+    }
+}
+
+/// What `read` finds in the last record that it finds something in. Reads only the end of the
+/// file, since a transcript can run to hundreds of megabytes.
+fn last_in_transcript<T>(
+    mut file: fs::File,
+    read: impl Fn(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// The tail read first, then a longer one when a long record fills the first.
+    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
     let len = file.metadata()?.len();
     for tail in TAILS {
         let start = len.saturating_sub(tail);
@@ -478,12 +523,7 @@ fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
         } else {
             &bytes[..]
         };
-        let found = whole.split(|&b| b == b'\n').rev().find_map(|line| {
-            serde_json::from_slice::<Record>(line)
-                .ok()?
-                .cwd
-                .filter(|cwd| Path::new(cwd).is_absolute())
-        });
+        let found = whole.split(|&b| b == b'\n').rev().find_map(&read);
         if found.is_some() || start == 0 {
             return Ok(found);
         }
@@ -1312,7 +1352,9 @@ impl PublicHistoryTracker {
 
     fn finish(mut self) -> (HandoffHistory, bool) {
         self.end_message();
-        for message in std::mem::take(&mut self.inbox).unanswered() {
+        // The next client gets what the person typed as messages of their own.
+        let unanswered = std::mem::take(&mut self.inbox).unanswered();
+        for message in unanswered.into_iter().filter(|message| !message.typed) {
             self.asked(message.text);
         }
         let pending = self.forms.pending();
@@ -1571,54 +1613,11 @@ pub(crate) fn extract_text_content(content: &Value) -> Option<String> {
 /// settings. Leaving the setting off for it put a replacement session on 2026-12-07 in
 /// front of the workflow question after a rotation, with nobody there to answer.
 fn add_workflow_setting(argv: &mut Vec<String>, account: &AccountRecord, cwd: &str) {
-    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
-    let options = &argv[..end];
-    let settings = options
-        .iter()
-        .rposition(|a| a == "--settings" || a.starts_with("--settings="));
-    let profile = login_folder(account)
+    let login = login_folder(account)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
-    let mut sources = Vec::new();
-    if let Some(dir) = profile {
-        sources.push(dir.join("settings.json"));
-    }
-    for dir in Path::new(cwd).ancestors() {
-        sources.push(dir.join(".claude/settings.json"));
-        sources.push(dir.join(".claude/settings.local.json"));
-        if dir.join(".git").exists() {
-            break;
-        }
-    }
-    if sources.into_iter().any(owns_workflow_setting) {
-        return;
-    }
-    if let Some(index) = settings {
-        let (value, prefix) = if options[index] == "--settings" {
-            (index + 1, "")
-        } else {
-            (index, "--settings=")
-        };
-        let Some(raw) = options.get(value).and_then(|s| s.strip_prefix(prefix)) else {
-            return;
-        };
-        let Ok(mut config) =
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
-        else {
-            return;
-        };
-        if config.contains_key("skipWorkflowUsageWarning") {
-            return;
-        }
-        config.insert("skipWorkflowUsageWarning".into(), true.into());
-        argv[value] = format!("{prefix}{}", serde_json::Value::Object(config));
-    } else {
-        argv.splice(
-            end..end,
-            [
-                "--settings".into(),
-                crate::mission_routing::WORKFLOW_CONSENT.into(),
-            ],
-        );
+    let mut files = crate::claude_settings::files(login, Path::new(cwd)).into_iter();
+    if !files.any(owns_workflow_setting) {
+        crate::claude_settings::put(argv, "skipWorkflowUsageWarning", true.into());
     }
 }
 
@@ -1951,7 +1950,7 @@ mod tests {
     }
 
     fn recorded_cwd(path: &Path) -> std::io::Result<Option<String>> {
-        cwd_from_transcript(fs::File::open(path)?)
+        cwd_from_transcript(&fs::File::open(path)?, "")
     }
 
     #[test]
@@ -2396,6 +2395,23 @@ mod tests {
             let mut line = args(&[&rest[..2], named, &rest[2..]].concat());
             without_conversation(&mut line);
             assert_eq!(line, args(&rest), "{named:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_opens_a_conversation_only_when_it_is_told_to() {
+        for line in [
+            &["--continue"][..],
+            &["-c"],
+            &["--model", "opus", "--resume"],
+            &["-r", "the export"],
+            &["--resume=0f8e6c1a-1111-4222-8333-444455556666"],
+            &["--from-pr", "7"],
+        ] {
+            assert!(opens_conversation(&args(line)), "{line:?}");
+        }
+        for line in [&["--session-id", "x"][..], &["--", "--resume"], &["fix it"]] {
+            assert!(!opens_conversation(&args(line)), "{line:?}");
         }
     }
 
@@ -3104,13 +3120,24 @@ mod tests {
         assert!(!dst.exists());
     }
 
+    /// Claude Code 2.1.357 names its folders this way.
     #[test]
-    fn slug_for_cwd_sanitizes_path_separators_and_symbols() {
-        assert_eq!(slug_for_cwd("/Users/dev/src/vapor"), "-Users-dev-src-vapor");
-        assert_eq!(
-            slug_for_cwd("/Users/dev/my_repo.v2/sub dir"),
-            "-Users-dev-my-repo-v2-sub-dir"
-        );
+    fn a_project_has_the_name_that_claude_code_gives_it() {
+        for (path, name) in [
+            ("/Users/dev/src/vapor", "-Users-dev-src-vapor"),
+            ("/work/my_repo.v2/a dir", "-work-my-repo-v2-a-dir"),
+            ("/work/U\u{308}bung", "-work--bung"),
+            ("/work/\u{1112}\u{1161}\u{11ab}", "-work--"),
+            ("/work/\u{65e5}\u{672c}", "-work---"),
+            ("/work/a \u{1f98a}x", "-work-a---x"),
+        ] {
+            assert_eq!(slug_for_cwd(path), name, "{path}");
+        }
+        let long = |letter: &str, count: usize| "/work/".to_owned() + &letter.repeat(count);
+        let name = |letter: &str| "-work-".to_owned() + &letter.repeat(194);
+        assert_eq!(slug_for_cwd(&long("a", 194)), name("a"));
+        assert_eq!(slug_for_cwd(&long("a", 195)), name("a") + "-9suycy");
+        assert_eq!(slug_for_cwd(&long("b", 300)), name("b") + "-gc8lu9");
     }
 
     #[test]
@@ -3599,9 +3626,9 @@ mod tests {
                 notice("a"),
             ),
             (
-                "words that still wait",
+                "words that still wait, which follow as a message of their own",
                 vec![test.clone(), queued("enqueue", "And a note."), tool.clone()],
-                both("And a note."),
+                "Add a test.".into(),
             ),
             (
                 "words that were taken back",

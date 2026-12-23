@@ -175,6 +175,7 @@ fn need(
         detail: None,
         held: None,
         care: false,
+        failed: content.need == Asks::Error,
         reply: reply(content),
         since: row.life.opened.millis() / 1000,
         until: content

@@ -1,12 +1,13 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What the sessions in view did last.
+//! What the sessions in view did last, and the facts for their live lines.
 //!
 //! A screen says which sessions it shows. While it is open, their clients' own records are
 //! read for it. The words stay in memory and go to that screen, so never log or store one. The
 //! start of a first request is the only exception: it names a session that a person started.
 
+use super::live::{Changes, Facts, Lines, Pulls};
 use crate::http::Peer;
 use crate::state::DaemonState;
 use futures_util::future::BoxFuture;
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
-use vapor_proto::home::Recent;
+use vapor_proto::home::{Now, Recent, Secs, Session};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
 
@@ -26,13 +27,36 @@ const LONG: Duration = Duration::from_millis(50);
 /// How long to wait before looking again for a record that wasn't there.
 const MISSING: Duration = Duration::from_secs(2);
 
+/// What a screen shows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct View {
+    /// These have room for what the session did last.
+    pub(super) tiles: Vec<String>,
+    /// These have a row, and a live line in it.
+    pub(super) rows: Vec<String>,
+    /// How many looks came before. Two that say the same are two all the same.
+    pub(super) count: u64,
+}
+
+impl View {
+    /// Everything in view, each once.
+    pub(super) fn all(&self) -> impl Iterator<Item = &String> {
+        let rows = self.rows.iter().filter(|id| !self.tiles.contains(id));
+        self.tiles.iter().chain(rows)
+    }
+
+    pub(super) fn contains(&self, id: &String) -> bool {
+        self.tiles.contains(id) || self.rows.contains(id)
+    }
+}
+
 /// A request number belongs to just one opening of one screen.
 #[derive(Debug)]
 struct Look {
     screen: Option<Peer>,
     feed: String,
     last: Option<u64>,
-    sessions: watch::Sender<Vec<String>>,
+    view: watch::Sender<View>,
 }
 
 /// What the open screens have in view.
@@ -40,15 +64,15 @@ struct Look {
 pub(super) struct Looks(Mutex<Vec<Look>>);
 
 impl Looks {
-    fn open(&self, screen: Option<Peer>, feed: String) -> watch::Receiver<Vec<String>> {
-        let (sessions, eyes) = watch::channel(Vec::new());
+    fn open(&self, screen: Option<Peer>, feed: String) -> watch::Receiver<View> {
+        let (view, eyes) = watch::channel(View::default());
         let mut looks = self.0.lock().unwrap_or_else(|e| e.into_inner());
         looks.retain(|other| other.screen != screen);
         looks.push(Look {
             screen,
             feed,
             last: None,
-            sessions,
+            view,
         });
         eyes
     }
@@ -57,7 +81,7 @@ impl Looks {
     pub(super) fn update(
         &self,
         screen: Option<Peer>,
-        sessions: Vec<String>,
+        mut view: View,
         header: Option<&axum::http::HeaderValue>,
     ) {
         let mut looks = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -79,7 +103,10 @@ impl Looks {
             // Earlier screens send no number.
             return;
         }
-        let _ = look.sessions.send(sessions);
+        look.view.send_modify(|last| {
+            view.count = last.count + 1;
+            *last = view;
+        });
     }
 }
 
@@ -87,7 +114,8 @@ impl Looks {
 pub(super) struct Eyes {
     pub(super) feed: String,
     state: DaemonState,
-    look: watch::Receiver<Vec<String>>,
+    look: watch::Receiver<View>,
+    lines: Lines,
     /// The last words sent stay available while the worker owns the records.
     visible: HashMap<String, Option<Recent>>,
     // The screen keeps words after a tile leaves view. Keep only their source here.
@@ -101,8 +129,17 @@ pub(super) struct Eyes {
     next: Instant,
 }
 
-type Batch = (HashMap<String, Seen>, Vec<String>, Vec<Recent>);
+/// What came of a turn: the records, who waits for the next one, and what was found.
+type Batch = (HashMap<String, Seen>, Vec<String>, Vec<Found>);
+type Found = (String, Option<Recent>, Facts);
 type Reading = BoxFuture<'static, Result<Batch, tokio::task::JoinError>>;
+
+/// What changed for the screen.
+#[derive(Default)]
+pub(super) struct News {
+    pub(super) recent: Vec<Recent>,
+    pub(super) live: Vec<Now>,
+}
 
 impl Drop for Eyes {
     fn drop(&mut self) {
@@ -120,6 +157,7 @@ impl Eyes {
             state: state.clone(),
             look: state.home_signal().looks.open(screen, feed.clone()),
             feed,
+            lines: Lines::default(),
             visible: HashMap::new(),
             published: HashMap::new(),
             seq: 0,
@@ -134,7 +172,7 @@ impl Eyes {
     /// twice a second. While nothing is in view, this waits.
     async fn due(&mut self) {
         while self.turn.is_empty() || self.look.has_changed().unwrap_or(true) {
-            let idle = self.look.borrow().is_empty();
+            let idle = self.look.borrow().all().next().is_none();
             tokio::select! {
                 biased;
                 changed = self.look.changed() => if changed.is_err() {
@@ -145,11 +183,16 @@ impl Eyes {
             }
             let now = Instant::now();
             let look = self.look.borrow_and_update();
-            self.seen.retain(|id, _| look.contains(id));
-            self.visible.retain(|id, _| look.contains(id));
-            let last = |id: &String| self.seen.get(id).map(|seen| seen.last);
+            self.lines.look(&look);
+            self.visible.retain(|id, _| look.tiles.contains(id));
+            self.seen.retain(|id, seen| seen.stays(id, &look));
+            let last = |id: &String| {
+                let seen = self.seen.get(id)?;
+                // A row that gets a tile has no words yet, however lately it was read.
+                (seen.tile || !look.tiles.contains(id)).then_some(seen.last)
+            };
             let rests = |id: &&String| last(id).is_some_and(|last| now < last + PACE);
-            self.turn = look.iter().filter(|id| !rests(id)).cloned().collect();
+            self.turn = look.all().filter(|id| !rests(id)).cloned().collect();
             // One without words goes first, and then the one that waited longest.
             self.turn.sort_by_key(|id| Reverse(last(id)));
         }
@@ -160,29 +203,33 @@ impl Eyes {
         let look = self.look.clone();
         let mut seen = std::mem::take(&mut self.seen);
         let mut turn = std::mem::take(&mut self.turn);
-        for id in &turn {
+        let tiles = look.borrow().tiles.clone();
+        for id in turn.iter().filter(|id| tiles.contains(id)) {
             self.visible.entry(id.clone()).or_default();
         }
         Box::pin(crate::blocking::run(move || {
-            let (start, mut news) = (Instant::now(), Vec::new());
+            let (start, mut found) = (Instant::now(), Vec::new());
             while start.elapsed() < LONG
                 && matches!(look.has_changed(), Ok(false))
                 && let Some(id) = turn.pop()
             {
                 let session = seen.entry(id.clone()).or_insert_with(Seen::new);
-                news.extend(session.read(&state, id));
+                let recent = session.read(&state, &id, tiles.contains(&id));
+                let facts = session.facts(&state, &id);
+                found.push((id, recent, facts));
             }
-            (seen, turn, news)
+            (seen, turn, found)
         }))
     }
 
     /// The feed can stop waiting at any await and come back to the same read.
-    pub(super) async fn news(&mut self) -> Vec<Recent> {
+    pub(super) async fn news(&mut self) -> News {
         if self.reading.is_none() {
             self.due().await;
-            let cleared = self.clear_moved();
-            if !cleared.is_empty() {
-                return cleared;
+            let recent = self.clear_moved();
+            if !recent.is_empty() {
+                let live = Vec::new();
+                return News { recent, live };
             }
             self.reading = Some(self.start());
         }
@@ -190,35 +237,69 @@ impl Eyes {
         self.reading = None;
         // On a busy machine a turn can take longer than the pause after it.
         self.next = Instant::now() + PACE;
-        let Ok((mut seen, turn, mut news)) = read else {
-            return Vec::new();
+        let Ok((mut seen, turn, found)) = read else {
+            return News::default();
         };
         self.keep_visible();
-        let mut cleared = self.clear_moved();
-        seen.retain(|id, _| self.visible.contains_key(id));
-        news.retain_mut(|recent| {
-            let id = &recent.session;
-            let Some(place) = seen.get(id).and_then(|entry| entry.place.as_ref()) else {
-                return false;
+        let cleared = self.clear_moved();
+        {
+            let look = self.look.borrow();
+            // What the screen dropped during this read comes again from the start.
+            let kept = |id: &String| !look.tiles.contains(id) || self.visible.contains_key(id);
+            seen.retain(|id, seen| seen.stays(id, &look) && kept(id));
+        }
+        let mut news = Vec::new();
+        for (id, recent, mut facts) in found {
+            let Some(entry) = seen.get(&id) else {
+                continue;
             };
             // The client may have changed even during the very first read.
-            if !place.current(&self.state, id) {
-                return false;
+            let place = entry.place.as_ref();
+            let place = place.filter(|place| place.current(&self.state, &id));
+            if place.is_none() {
+                facts.doing = None;
             }
+            self.lines.read(&id, facts);
+            // It may be just a row by now.
+            let recent = recent.filter(|_| self.visible.contains_key(&id));
+            let (Some(place), Some(mut recent)) = (place, recent) else {
+                continue;
+            };
             if recent.moments.is_empty() {
-                if self.published.remove(id).is_none() {
-                    return false;
+                if self.published.remove(&id).is_none() {
+                    continue;
                 }
             } else {
                 self.published.insert(id.clone(), place.clone());
             }
             recent.seq = self.next_seq();
-            self.visible.insert(id.clone(), Some(recent.clone()));
-            true
-        });
+            self.visible.insert(id, Some(recent.clone()));
+            news.push(recent);
+        }
         (self.seen, self.turn) = (seen, turn);
-        news.append(&mut cleared);
-        news
+        news.extend(cleared);
+        News {
+            recent: news,
+            live: self.live(),
+        }
+    }
+
+    /// The live lines that changed since the screen got them.
+    fn live(&mut self) -> Vec<Now> {
+        self.lines.news(Instant::now(), clock())
+    }
+
+    /// A session's state decides what its line can say. This has the lines that change with it,
+    /// so that both travel together.
+    pub(super) fn sessions(&mut self, sessions: &[Session]) -> Vec<Now> {
+        self.keep_visible();
+        self.lines.sessions(sessions);
+        self.live()
+    }
+
+    /// Every line that has something to say, for when the whole state travels.
+    pub(super) fn all_live(&mut self) -> Vec<Now> {
+        self.lines.all(Instant::now(), clock())
     }
 
     // It has to rise after a restart, too, because the screen keeps what it drew.
@@ -254,13 +335,15 @@ impl Eyes {
             Ok(false) => {}
             Ok(true) => {
                 let look = self.look.borrow();
-                self.visible.retain(|id, _| look.contains(id));
-                self.seen.retain(|id, _| self.visible.contains_key(id));
+                self.visible.retain(|id, _| look.tiles.contains(id));
+                self.seen.retain(|id, seen| seen.stays(id, &look));
+                self.lines.keep(&look);
             }
             Err(_) => {
                 self.visible.clear();
                 self.seen.clear();
                 self.published.clear();
+                self.lines.keep(&View::default());
             }
         }
     }
@@ -281,7 +364,13 @@ impl Eyes {
             self.visible.remove(id);
             self.published.remove(id);
         }
+        self.lines.forget(sessions);
     }
+}
+
+/// The time in whole seconds, as the records have it.
+fn clock() -> Secs {
+    crate::events_v2::now().millis() / 1000
 }
 
 /// Which conversation a session has, and whose record it is in.
@@ -379,6 +468,10 @@ pub(super) fn is_unused(state: &DaemonState, session: &str) -> bool {
 struct Seen {
     place: Option<Place>,
     record: Option<Record>,
+    changes: Changes,
+    pulls: Pulls,
+    /// Whether the screen had room for its words at the last reading.
+    tile: bool,
     /// When it was read last.
     last: Instant,
     /// When to look again for a record that wasn't there.
@@ -391,21 +484,41 @@ impl Seen {
         Self {
             place: None,
             record: None,
+            changes: Changes::default(),
+            pulls: Pulls::default(),
+            tile: false,
             last: now,
             again: now,
         }
     }
 
-    fn read(&mut self, state: &DaemonState, session: String) -> Option<Recent> {
+    /// Whether it is still in view. One that lost its tile gets its words again with the next.
+    fn stays(&mut self, id: &String, look: &View) -> bool {
+        self.tile &= look.tiles.contains(id);
+        look.contains(id)
+    }
+
+    fn facts(&mut self, state: &DaemonState, session: &str) -> Facts {
+        Facts {
+            change: self.changes.read(state, session),
+            pull: self.pulls.read(state, session),
+            doing: self.record.as_ref().and_then(Record::doing),
+        }
+    }
+
+    /// Reads what is new, and gives the words of a session that has a tile when they changed.
+    fn read(&mut self, state: &DaemonState, session: &str, tile: bool) -> Option<Recent> {
+        // What was read for the row is enough to begin with. The next reading goes further back.
+        let opened = !std::mem::replace(&mut self.tile, tile) && tile;
         self.last = Instant::now();
         if self
             .place
             .as_ref()
-            .is_none_or(|old| !old.current(state, &session))
+            .is_none_or(|old| !old.current(state, session))
         {
             self.record = None;
             self.again = self.last;
-            self.place = Place::at(state, &session);
+            self.place = Place::at(state, session);
         }
         if self.record.is_none() && self.last >= self.again {
             self.again = self.last + MISSING;
@@ -413,8 +526,8 @@ impl Seen {
         }
         let record = self.record.as_mut()?;
         record.follow_rollout(|| self.place.as_ref()?.find(state));
-        let moments = match record.read() {
-            Ok(true) => record.moments().collect(),
+        let moments = match record.read(tile && !opened) {
+            Ok(new) if tile && (new || opened) => record.moments(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.record = None;
                 Vec::new()
@@ -422,7 +535,7 @@ impl Seen {
             _ => return None,
         };
         Some(Recent {
-            session,
+            session: session.to_owned(),
             seq: 0,
             more: !moments.is_empty() && self.record.as_ref().is_some_and(Record::more),
             moments,

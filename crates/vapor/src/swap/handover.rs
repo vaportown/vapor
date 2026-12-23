@@ -149,6 +149,9 @@ pub(crate) struct ClientCarry {
     pub review_route: RouteCarry,
     pub resumed: Option<String>,
     pub forks: bool,
+    /// Whether it opened a conversation and has not been asked for anything yet.
+    #[serde(default)]
+    pub only_opened: bool,
 }
 
 fn unknown_folder() -> Option<String> {
@@ -208,6 +211,9 @@ pub(crate) struct Handover {
     /// The launch can name a level the client has yet to write to its own record.
     #[serde(default)]
     pub chosen: super::running::Kept,
+    /// The permission mode, which the client can have changed since it wrote a record.
+    #[serde(default)]
+    pub held: super::mode::Held,
     /// The launch key of the client's link to its session credential.
     pub access_key: Option<String>,
     /// Harnesses the session saw at a limit, and when each limit lifts (Unix seconds).
@@ -416,6 +422,7 @@ mod tests {
                 review_route: RouteCarry::Native,
                 resumed: None,
                 forks: false,
+                only_opened: true,
             },
             host: HostCarry::default(),
             reports: ReportCarry::default(),
@@ -445,6 +452,7 @@ mod tests {
             access_key: Some("secret-key".into()),
             limited: Default::default(),
             kept: Default::default(),
+            held: Default::default(),
         };
         let bytes = serde_json::to_vec(&handover).unwrap();
         assert!(bytes.len() < MAX_MESSAGE);

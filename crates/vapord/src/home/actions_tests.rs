@@ -37,6 +37,7 @@ fn session(key: &str, prompt: &str) -> NewSession {
         effort: Some(Effort::High),
         ultra: false,
         folder: "/".into(),
+        login: None,
         mission: None,
     }
 }
@@ -245,6 +246,7 @@ async fn the_screen_hears_the_new_session() {
             effort: None,
             ultra: false,
             folder: Some("/".into()),
+            login: None,
         };
         let prompt = "Look around".into();
         start(&state, key.into(), prompt, Family::Fable, choice, None).await
@@ -276,6 +278,37 @@ async fn a_start_without_a_login_leaves_its_key_free() {
     assert_eq!(no.unwrap_err().0, Refusal::SignedOut);
     assert_eq!(state.get_task("key"), None);
     assert!(rex.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_start_on_a_chosen_login_never_becomes_one_on_another() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let on = |login: &str| NewSession {
+        login: Some(login.into()),
+        ..session(&login.replace(':', "-"), "Fix the build")
+    };
+    // The other login has room for it, and it isn't the one that the person chose.
+    let no = begin(&state, on("claude:gone")).await.unwrap_err();
+    assert_eq!(no.0, Refusal::Gone);
+    assert!(rex.lock().unwrap().is_empty());
+    assert_eq!(state.get_task("claude-gone"), None);
+
+    assert_eq!(begin(&state, on("claude:a")).await.unwrap(), "claude-a");
+    let mut task = state.get_task("claude-a").unwrap();
+    assert_eq!(task.facets[FIRST_LOGIN], "claude:a");
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+
+    // It never got a conversation, so it comes back as a prompt for the same login.
+    task.state = TaskState::Exited;
+    state.hold_tasks().upsert(task);
+    let HomeReply::Draft { choice, .. } = open(&state, "claude-a".into(), None).await.unwrap()
+    else {
+        panic!("expected the prompt")
+    };
+    assert_eq!(choice.login.as_deref(), Some("claude:a"));
 }
 
 #[tokio::test]
@@ -626,11 +659,12 @@ async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() 
                 target: vapor_proto::home::Target::Model(Family::Fable),
                 effort: Some(Effort::High),
                 ultra: false,
-                folder: Some("/".into())
+                folder: Some("/".into()),
+                login: None,
             },
         }
     );
-    let no = reopen_inner(&state, "one", "later", None, true)
+    let no = reopen_inner(&state, "one", "later", None, true, None)
         .await
         .unwrap_err();
     assert!(no.1.contains("session changed"));
@@ -1224,42 +1258,115 @@ async fn a_conversation_from_outside_becomes_one_session() {
     assert_eq!(pane["folder"], *folder);
 }
 
-/// Claude Code copies a conversation for another login, and only the copy grows. `/clear` leaves
-/// one behind that is complete.
-#[tokio::test]
-async fn the_old_id_of_a_copy_leads_to_the_session_that_goes_on() {
-    const NOW: &str = "0f8e6c1a-2222-4222-8333-444455556666";
-    let fake = FakeRex::new();
-    let state = daemon(&fake).await;
-    let (folder, _) = conversation(&state);
-    let _rex = fake.serve(groups(), willing);
-    until(&state, Rex::Connected).await;
-    let db = state.vapor_store().unwrap();
-    for id in [CONVERSATION, NOW] {
-        let mut task = working(&state);
-        task.provider = ProviderKind::Claude;
-        task.account_id = Some(AccountId("claude:a".into()));
-        let native = json!({"provider": "claude", "id": id, "account_id": "claude:a"});
-        task.facets.insert(NATIVE_SESSION_FACET.into(), native);
-        state.hold_tasks().upsert(task.clone());
-        db.upsert_task(&task).unwrap();
-        let sid = trail_session_id("claude", id).unwrap();
-        db.remember_chapter_source(&state.host_id().0, &task, "birth", &sid)
-            .unwrap();
-    }
-    let login = state.effective_home_dir().join("logins/claude");
-    let file = conversation_path(&login, &folder, NOW);
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let write = |from: Value| {
-        let own = json!({"type": "session-owner", "sessionId": NOW});
-        let first = json!({"type": "user", "cwd": folder, "sessionId": NOW, "forkedFrom": from});
-        fs::write(&file, format!("{own}\n{first}\n")).unwrap();
+/// Writes conversation `id` for the login `claude:<login>` the way Claude Code does. A copy
+/// begins with its owner, and each message that it copied names the original.
+fn saved(state: &DaemonState, login: &str, id: &str, from: Option<&str>, last: &str) {
+    let home = state.effective_home_dir();
+    let folder = home.join("api");
+    fs::create_dir_all(&folder).unwrap();
+    let mut rows = vec![json!({"type": "session-owner", "accountUuid": login, "sessionId": id})];
+    let mut said = |at: &str, from: Value| {
+        rows.push(json!({
+            "type": "user", "uuid": at, "timestamp": at, "cwd": folder, "forkedFrom": from,
+        }));
     };
-    write(json!({"sessionId": CONVERSATION}));
-    assert_eq!(resume(&state, CONVERSATION).await, Ok(Some("one".into())));
-    write(Value::Null);
-    let other = resume(&state, CONVERSATION).await.unwrap().unwrap();
-    assert_ne!(other, "one");
+    if let Some(from) = from {
+        said("2026-12-23T08:00:00.000Z", json!({"sessionId": from}));
+    }
+    said(last, Value::Null);
+    let name = if login == "a" { "claude" } else { login };
+    let profile = home.join("logins").join(name);
+    let file = conversation_path(&profile, &folder.to_string_lossy(), id);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let rows: Vec<_> = rows.iter().map(Value::to_string).collect();
+    fs::write(file, rows.join("\n")).unwrap();
+}
+
+/// Adds a session with conversation `id`, as its record says.
+fn recorded(state: &DaemonState, name: &str, id: &str, login: &str, now: TaskState) {
+    let mut task = working(state);
+    (task.id, task.provider) = (name.into(), ProviderKind::Claude);
+    task.session_id = Some(vapor_proto::SessionId(format!("wrapper-{name}")));
+    task.account_id = Some(AccountId(login.into()));
+    let folder = state.effective_home_dir().join("api");
+    task.cwd = folder.to_string_lossy().into_owned();
+    (task.state, task.rex_block, task.pid) = (now, None, None);
+    let native = json!({"provider": "claude", "id": id, "account_id": login});
+    task.facets.insert(NATIVE_SESSION_FACET.into(), native);
+    let mut tasks = state.hold_tasks();
+    tasks.remove("one");
+    tasks.upsert(task);
+}
+
+async fn second_login(state: &DaemonState) {
+    let mut login = state.accounts().await;
+    login.retain(|login| login.id.0 == "claude:a");
+    let mut login = login.remove(0);
+    login.id = AccountId("claude:b".into());
+    let folder = state.effective_home_dir().join("logins/b");
+    login.config_dir = Some(folder.to_string_lossy().into_owned());
+    state.upsert_account(login).await.unwrap();
+}
+
+const SECOND: &str = "0f8e6c1a-2222-4222-8333-444455556666";
+const THIRD: &str = "0f8e6c1a-3333-4222-8333-444455556666";
+
+/// Claude Code makes a copy with its own ID when another login opens a conversation, and only
+/// the copy grows. Vapor 0.7.85 kept the first ID, so opening the session again lost all that
+/// came after the first move.
+#[tokio::test]
+async fn a_session_that_moved_twice_opens_with_all_that_was_said() {
+    for typed in [false, true] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        second_login(&state).await;
+        saved(&state, "a", CONVERSATION, None, "2026-12-23T10:37:00.000Z");
+        let first = Some(CONVERSATION);
+        saved(&state, "b", SECOND, first, "2026-12-23T18:07:00.000Z");
+        saved(&state, "a", THIRD, Some(SECOND), "2026-12-23T18:22:00.000Z");
+        let ended = TaskState::Exited;
+        recorded(&state, "kept", CONVERSATION, "claude:b", ended);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        let opened = match typed {
+            true => resume(&state, CONVERSATION).await.unwrap().unwrap(),
+            false => reopen(&state, "kept", "again", None).await.unwrap(),
+        };
+        assert_eq!(opened, "kept");
+        let task = state.get_task("kept").unwrap();
+        let live = json!({"id": THIRD, "account_id": "claude:a"});
+        assert_eq!(task.facets[RESUME_FACET]["id"], live["id"], "{typed}");
+        assert_eq!(task.facets[RESUME_FACET]["account_id"], live["account_id"]);
+        // Every ID that it ever had leads to the pane that is open now.
+        for id in [CONVERSATION, SECOND, THIRD] {
+            let shown = resume(&state, id).await.unwrap();
+            assert_eq!(shown.as_deref(), Some("kept"), "{id}");
+        }
+        assert_eq!(opens(&rex.lock().unwrap().clone()).len(), 1);
+    }
+}
+
+/// A branch that the person made in another session is that session's. A copy for another login
+/// is the same conversation, and two clients never write to one.
+#[tokio::test]
+async fn a_session_leaves_the_branch_of_another_one_alone() {
+    for (owner, opened) in [("a", "kept"), ("b", "other")] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        second_login(&state).await;
+        saved(&state, "a", CONVERSATION, None, "2026-12-23T10:37:00.000Z");
+        let first = Some(CONVERSATION);
+        saved(&state, owner, SECOND, first, "2026-12-23T18:07:00.000Z");
+        let ended = TaskState::Exited;
+        recorded(&state, "kept", CONVERSATION, "claude:a", ended);
+        recorded(&state, "other", SECOND, "claude:a", TaskState::Working);
+        let _rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        let done = reopen(&state, "kept", "again", None).await;
+        assert_eq!(done, Ok(opened.to_owned()), "{owner}");
+        let known = &state.get_task("kept").unwrap().facets[NATIVE_SESSION_FACET];
+        assert_eq!(known["id"], CONVERSATION);
+    }
 }
 
 #[tokio::test]
@@ -1311,6 +1418,7 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
         effort: Some(Effort::High),
         ultra: false,
         folder: Some("/".into()),
+        login: None,
     };
     let prompt = "Check the build".to_owned();
     start(&state, first.into(), prompt, Family::Fable, choice, None)
