@@ -1089,7 +1089,8 @@ mod tests {
     async fn a_session_cannot_impersonate_another_sender_and_a_person_has_no_reply_session() {
         let (state, record) = adopted("recipient").await;
         let token = session_key(&state, "recipient");
-        let router = crate::http::router_with_auth(state.clone(), Some("person".into()));
+        state.set_local_token("person".into());
+        let router = crate::http::router(state.clone());
         let send = "/v1/sessions/recipient/messages";
         state
             .register_wrapper(
@@ -1150,7 +1151,8 @@ mod tests {
         let asker = session_key(&state, "wrapper-asker");
         let target = session_key(&state, "wrapper-target");
         let token = "test-local-token";
-        let router = crate::http::router_with_auth(state.clone(), Some(token.to_owned()));
+        state.set_local_token(token.to_owned());
+        let router = crate::http::router(state);
 
         // Guarded messaging routes reject unauthenticated requests.
         let (unauth_status, _) = call(

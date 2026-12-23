@@ -496,12 +496,15 @@ pub(crate) fn open_in(
         let (merged, changed) = machine::merge(&old.content, content);
         // An old waiter and the Later action know only the id. Close the
         // old question before inserting its replacement in this transaction.
-        let mailbox = |c: &Content| {
-            c.request
-                .as_ref()
-                .is_some_and(|request| request.answer_path == vapor_notify::AnswerPath::Mailbox)
+        // The daemon also uses the mailbox for reminders. A new reading
+        // of the time left on a login updates the same reminder.
+        let question = |c: &Content| {
+            (c.need == Need::Question || c.origin.signal != "daemon")
+                && c.request
+                    .as_ref()
+                    .is_some_and(|request| request.answer_path == vapor_notify::AnswerPath::Mailbox)
         };
-        if changed && (mailbox(&old.content) || mailbox(&merged)) {
+        if changed && (question(&old.content) || question(&merged)) {
             step_in(conn, w, old, &Step::Resolve(Reason::Superseded))?
                 .map_err(|_| "an open question refused replacement".to_owned())?;
             content = merged;
