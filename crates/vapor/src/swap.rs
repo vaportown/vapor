@@ -1159,6 +1159,16 @@ struct NativeProgress {
     at: SystemTime,
 }
 
+/// A client's refusal that stands on its screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopScreen {
+    /// On screen since then. A report of work beside it can still mean a turn that began
+    /// after it and isn't painted yet.
+    Since(Instant),
+    /// Taken for the limit. Only another screen ends it.
+    Taken,
+}
+
 struct LivePty {
     cwd: String,
     agy: Option<agy_opus::Client>,
@@ -1215,10 +1225,10 @@ struct LivePty {
     /// `blocked` (`dialog open`) report, which accompanies Claude's own limit menu without
     /// invalidating `LimitDialog`.
     native_dialog_progress: Option<NativeProgress>,
-    /// When Claude's limit menu was first read on a complete frame, until a complete frame
-    /// shows anything else.
-    limit_menu_since: std::cell::Cell<Option<Instant>>,
-    /// How long that menu must stand before background work stops holding the session.
+    /// The client's refusal, from the complete frame that first shows it until a complete
+    /// frame shows anything else.
+    stop_screen: Cell<Option<StopScreen>>,
+    /// How long a refusal must stand beside reported work before it is taken for the limit.
     limit_background_grace: Duration,
     reported: Option<ReportedStatuses>,
     /// A full reset withdrew screen-based questions since the last supervision pass.
@@ -1663,7 +1673,7 @@ impl LivePty {
             progress_seq: 0,
             native_progress: None,
             native_dialog_progress: None,
-            limit_menu_since: std::cell::Cell::new(None),
+            stop_screen: Cell::new(None),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -2037,7 +2047,7 @@ impl LivePty {
                     reported |= self.blocked_handoff.is_some();
                     self.screen_reset |= matches!(event, TerminalStatusEvent::FullReset);
                     if matches!(event, TerminalStatusEvent::FullReset) {
-                        self.limit_menu_since.set(None);
+                        self.stop_screen.set(None);
                     }
                     if let Some(records) = &mut self.reported {
                         if matches!(event, TerminalStatusEvent::FullReset) {
@@ -2347,49 +2357,36 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
-    /// Whether a limit stop screen has stood for the full background grace period, so a
-    /// quiet client whose cached `ScreenView` was last read within the grace window needs
-    /// to be re-read on timeout.
+    /// Whether the client's refusal outlasts the work that it still reports.
     fn limit_grace_elapsed(&self) -> bool {
-        self.limit_menu_since
-            .get()
-            .is_some_and(|since| since.elapsed() >= self.limit_background_grace)
+        match self.stop_screen.get() {
+            Some(StopScreen::Taken) => true,
+            Some(StopScreen::Since(at)) => at.elapsed() >= self.limit_background_grace,
+            None => false,
+        }
     }
 
-    /// Whether Claude's limit menu or Codex's usage-limit notice has stood on screen for the
-    /// whole grace period, so work the client reports as running no longer holds the session
-    /// at the limit. Background agents and shells keep reporting work after the refusal, and
-    /// agents on the same harness stop at the same limit.
+    /// Background agents, shells, and workflows go on reporting work after the refusal, and
+    /// that doesn't change it.
     fn limit_menu_outlasted_background(&self, cls: ScreenClassification) -> bool {
-        self.limit_stop_screen(cls) && self.limit_grace_elapsed()
+        is_stop_screen(cls) && self.limit_grace_elapsed()
     }
 
-    /// Records when a complete frame first showed a limit stop screen, and forgets it once a
-    /// complete frame shows anything else.
+    /// Takes in what a complete frame shows of a refusal.
     fn note_limit_menu(&self, cls: ScreenClassification) {
-        match (self.limit_stop_screen(cls), self.limit_menu_since.get()) {
-            (true, None) => self.limit_menu_since.set(Some(Instant::now())),
-            (false, Some(_)) => self.limit_menu_since.set(None),
-            _ => {}
+        if !is_stop_screen(cls) {
+            self.stop_screen.set(None);
+        } else if self.stop_screen.get().is_none() {
+            self.stop_screen
+                .set(Some(StopScreen::Since(Instant::now())));
         }
     }
 
-    /// Claude's limit menu, Claude's client-reset-wait notice, or Codex's usage-limit notice:
-    /// the client refused the turn, and its background agents and shells stop at the same
-    /// limit on the same harness.
-    fn limit_stop_screen(&self, cls: ScreenClassification) -> bool {
-        match self.provider {
-            ProviderKind::Claude => matches!(
-                cls,
-                ScreenClassification::ClaudeCode(
-                    ClaudeCodeState::LimitDialog | ClaudeCodeState::ClientResetWait
-                )
-            ),
-            ProviderKind::Codex => {
-                cls == ScreenClassification::Codex(CodexState::UsageLimitRefusal)
-            }
-            ProviderKind::Antigravity => false,
-        }
+    /// Whether `limit`, once read from the screen, stands however the client reports its
+    /// background work. Half a frame doesn't tell.
+    fn limit_stands(&self, limit: ScreenClassification) -> bool {
+        !self.screen.frame_complete()
+            || (is_limit_state(limit).is_some() && ScreenView::read(self).classification == limit)
     }
 
     fn limit_activity_allows(&self, cls: ScreenClassification) -> bool {
@@ -4054,6 +4051,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             link: inbox_link,
         };
         let mut view = ScreenView::default();
+        let mut judged_progress = active.native_progress;
         let mut context = ConversationContext::new(&self.config);
         // Requests for permission: judged off this thread, answered here.
         let mut oversight = self.session_oversight(&active);
@@ -4159,7 +4157,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .write_all(&chunk)
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write host output: {e}"))?;
-                    let progress = active.native_progress;
                     client_reported = limit_turns.absorb_output(
                         &mut active,
                         &chunk,
@@ -4180,17 +4177,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         first.editor_returned = true;
                         router.menu_dismissed(before_display);
                     }
-                    if active.native_progress != progress {
-                        self.own_wait.take();
-                        writer_recheck = None;
-                        park = None;
-                        parked_transcript_failure = None;
-                        limit = LimitLatch::default();
-                        if matches!(
-                            tracker.hold_kind(),
-                            Some(AttentionKind::Limit | AttentionKind::Auth)
-                        ) {
-                            tracker.set_hold(None);
+                    if active.native_progress != judged_progress
+                        && active.screen.frame_complete()
+                        && active.screen.drawn_since_resize()
+                    {
+                        judged_progress = active.native_progress;
+                        // Background work reports on beside a refusal. A report means
+                        // that the session moved on only once the refusal is gone.
+                        if is_limit_state(cls).is_none() {
+                            self.own_wait.take();
+                            writer_recheck = None;
+                            park = None;
+                            parked_transcript_failure = None;
+                            limit = LimitLatch::default();
+                            if matches!(
+                                tracker.hold_kind(),
+                                Some(AttentionKind::Limit | AttentionKind::Auth)
+                            ) {
+                                tracker.set_hold(None);
+                            }
                         }
                     }
                     if at_work(cls)
@@ -4316,7 +4321,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         break i32::try_from(status.exit_code()).unwrap_or(1);
                     }
                     // When a limit dialog or notice first arrived alongside background
-                    // work, `ScreenView::read` started `limit_menu_since` and returned
+                    // work, `ScreenView::read` noted it and returned
                     // `Unknown`. Re-read once per `(screen_epoch, report_epoch)` after
                     // the grace period elapses so quiet clients still rotate without
                     // spinning on non-grace blocks.
@@ -5159,24 +5164,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         move |reply| reply.send(pool.list_accounts()),
                     )?;
                     view = ScreenView::read(&active);
-                    let Some(accounts) = accounts else {
+                    let answered = accounts.is_some();
+                    if let Some(Ok(rows)) = accounts {
+                        self.own_login_returned(&rows, now_secs());
+                        if let Some(fresh) = rows.into_iter().find(|a| a.id == active.account.id) {
+                            active.account.usage = fresh.usage;
+                        }
+                    }
+                    // The login refused the turn, whatever ended the question about the others.
+                    self.note_limited(&active.account, refused_at);
+                    if !answered {
                         limit.read(
                             view.classification,
                             router.enters() + active.enters_written.get(),
                         );
                         router.set_at_limit(is_limit_state(view.classification).is_some());
                         continue;
-                    };
-                    if let Ok(rows) = &accounts {
-                        self.own_login_returned(rows, now_secs());
                     }
-                    if let Some(fresh) = accounts
-                        .ok()
-                        .and_then(|list| list.into_iter().find(|a| a.id == active.account.id))
-                    {
-                        active.account.usage = fresh.usage;
-                    }
-                    self.note_limited(&active.account, refused_at);
                 }
 
                 // A limit callback can itself give the person time to respond.
@@ -5387,6 +5391,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.config.pace,
                     );
                     view = ScreenView::read(&active);
+                    judged_progress = active.native_progress;
                 } else {
                     suppressed_limit_epoch = Some(active.screen.screen_epoch());
                     if let Some(fid) = &transcript_failure_id {
@@ -8694,6 +8699,9 @@ impl ScreenView {
         if is_limit_state(classification).is_some() && !pty.limit_frame_current(classification) {
             return unknown();
         }
+        if is_stop_screen(classification) {
+            pty.stop_screen.set(Some(StopScreen::Taken));
+        }
         let dialog = vapor_vt::client_dialog_lines(provider, &lines);
         Self {
             classification,
@@ -10091,6 +10099,18 @@ impl AntigravityLimit {
         self.writer_seen = false;
         true
     }
+}
+
+/// The client refused the turn and says so in place of its answer: Claude's menu and its
+/// notice that it waits, or the notice of Codex and Antigravity.
+fn is_stop_screen(cls: ScreenClassification) -> bool {
+    matches!(
+        cls,
+        ScreenClassification::ClaudeCode(
+            ClaudeCodeState::LimitDialog | ClaudeCodeState::ClientResetWait
+        ) | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+            | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
+    )
 }
 
 fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
@@ -12814,7 +12834,7 @@ mod tests {
             progress_seq: 0,
             native_progress: None,
             native_dialog_progress: None,
-            limit_menu_since: std::cell::Cell::new(None),
+            stop_screen: Cell::new(None),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -14223,27 +14243,91 @@ mod tests {
         assert!(!router.has_draft());
     }
 
+    /// Reports of background work once ended the question to the pool, and a session stood at
+    /// its weekly menu for hours while a workflow ran on.
     #[test]
-    fn a_reply_survives_a_title_change_but_not_a_turn_that_already_finished() {
-        let (mut active, reader, _, _) = idle_handoff_client();
+    fn an_answer_survives_reports_beside_the_refusal_but_not_a_turn_or_a_question() {
+        let limits = [
+            (
+                ProviderKind::Claude,
+                vapor_vt::samples::CLAUDE_LIMIT_MENU,
+                vapor_vt::samples::CLAUDE_WORKING,
+            ),
+            (
+                ProviderKind::Claude,
+                vapor_vt::samples::CLAUDE_LIMIT_WAIT,
+                vapor_vt::samples::CLAUDE_WORKING,
+            ),
+            (
+                ProviderKind::Codex,
+                vapor_vt::samples::CODEX_USAGE_LIMIT,
+                vapor_vt::samples::CODEX_WORKING,
+            ),
+            (
+                ProviderKind::Antigravity,
+                vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT,
+                vapor_vt::samples::ANTIGRAVITY_WORKING,
+            ),
+        ];
+        for (provider, limit, working) in limits {
+            let finished = format!("{working}{limit}");
+            for (output, expected) in [
+                ("\x1b]0;title\x07", Some(42)),
+                ("\x1b]7501;state=working:id=workflow\x07", Some(42)),
+                (
+                    "\x1b]7501;state=working\x07\x1b]7501;state=idle\x07",
+                    Some(42),
+                ),
+                (finished.as_str(), None),
+                ("\x1b]7501;state=blocked:kind=question\x07", None),
+            ] {
+                let (mut active, reader, ..) = idle_handoff_client();
+                active.provider = provider;
+                active.draw(limit.as_bytes());
+                let router = InputRouter::new(Arc::clone(&active.writer));
+                // A read already completed when the reply arrives must be drawn first.
+                let bytes = output.as_bytes().to_vec();
+                reader.send(PtyEvent::Output(bytes.clone())).unwrap();
+                let mut host = Vec::new();
+                let result = active
+                    .ask_at_limit(&mut host, false, &router, 0, |reply| reply.send(42))
+                    .unwrap();
+                assert_eq!(result, expected, "{provider:?} {output:?}");
+                assert_eq!(host, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_waits_for_the_rest_of_a_frame() {
+        let (mut active, reader, ..) = idle_handoff_client();
         active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
         let router = InputRouter::new(Arc::clone(&active.writer));
-        for (bytes, expected) in [
-            (b"\x1b]0;title\x07".as_slice(), Some(42)),
-            (
-                b"\x1b]7501;state=working\x07\x1b]7501;state=idle\x07".as_slice(),
-                None,
-            ),
-        ] {
-            // A read already completed when the reply arrives must be drawn first.
-            reader.send(PtyEvent::Output(bytes.to_vec())).unwrap();
-            let mut host = Vec::new();
-            let result = active
-                .ask_at_limit(&mut host, false, &router, 0, |reply| reply.send(42))
-                .unwrap();
-            assert_eq!(result, expected);
-            assert_eq!(host, bytes);
-        }
+        let start = b"\x1b[?2026h\x1b[2J\x1b[H";
+        let middle = b"\x1b]7501;state=working:id=workflow\x07";
+        let rest = format!("{}\x1b[?2026l", vapor_vt::samples::CLAUDE_LIMIT_MENU);
+        reader.send(PtyEvent::Output(start.to_vec())).unwrap();
+        // Counted as a read only once it is drawn, so the terminal looks for the answer
+        // while half of the frame is on the screen.
+        reader.tx.send(PtyEvent::Output(middle.to_vec())).unwrap();
+        let (sent, answer) = mpsc::channel();
+        let mut host = FailingHost(|bytes| {
+            if bytes == start {
+                answer.recv().unwrap();
+            } else if bytes == middle {
+                reader.reads.fetch_add(1, Ordering::Release);
+                let rest = PtyEvent::Output(rest.clone().into_bytes());
+                reader.send(rest).unwrap();
+            }
+            false
+        });
+        let result = active
+            .ask_at_limit(&mut host, false, &router, 0, move |reply| {
+                reply.send(42);
+                sent.send(()).unwrap();
+            })
+            .unwrap();
+        assert_eq!(result, Some(42));
     }
 
     #[test]
@@ -14420,6 +14504,10 @@ mod tests {
                 dir.path().join("original")
             };
             fs::write(&path, "{}\n").unwrap();
+            // The session takes the menu for the limit before it asks for a replacement.
+            assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
+            // Background work reports on beside that menu, and the session still moves.
+            let moves = matches!(progress, "none" | "native working" | "native cycle");
             let failures = FailureReader::new(&active, dir.path().to_str().unwrap());
             let source_path = agy.then(|| failures.active_path()).flatten();
             let mark = if agy {
@@ -14614,17 +14702,13 @@ mod tests {
             }
             runner.finish_releases();
             let leases = runner.transport.snapshot().unwrap().leases;
-            assert_eq!(
-                current.killed.load(Ordering::Relaxed),
-                progress == "none",
-                "{progress}"
-            );
+            assert_eq!(current.killed.load(Ordering::Relaxed), moves, "{progress}");
             assert_eq!(
                 candidate.killed.load(Ordering::Relaxed),
-                progress != "none" && !typed,
+                !moves && !typed,
                 "{progress}"
             );
-            if progress == "none" {
+            if moves {
                 assert!(outcome == WalkOutcome::Committed);
                 assert_eq!(rotation.swap_epoch(), SwapEpoch(1));
                 assert_eq!(receipts.len(), 1);
@@ -14674,7 +14758,7 @@ mod tests {
                     "{progress}"
                 );
             }
-            if progress.starts_with("native") {
+            if progress == "native question" {
                 assert!(is_limit_state(ScreenView::read(&active).classification).is_none());
                 assert!(
                     active
@@ -14683,9 +14767,6 @@ mod tests {
                         .is_none()
                 );
                 active.draw(b"\x1b]7501;state=idle\x07");
-                assert!(is_limit_state(ScreenView::read(&active).classification).is_none());
-                active.draw(vapor_vt::samples::CLAUDE_WORKING.as_bytes());
-                active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
                 assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
             }
         }
@@ -14850,6 +14931,54 @@ mod tests {
         }
     }
 
+    /// Lets the refusal on the screen stand for the whole grace period.
+    fn outlast(pty: &LivePty) {
+        let since = Instant::now().checked_sub(pty.limit_background_grace);
+        pty.stop_screen.set(since.map(StopScreen::Since));
+    }
+
+    #[test]
+    fn a_limit_once_taken_stands_beside_background_work() {
+        use vapor_vt::samples::{
+            ANTIGRAVITY_IDLE, ANTIGRAVITY_USAGE_LIMIT, CLAUDE_IDLE, CLAUDE_LIMIT_MENU,
+            CLAUDE_LIMIT_WAIT, CODEX_IDLE, CODEX_USAGE_LIMIT,
+        };
+        for (provider, limit, idle) in [
+            (ProviderKind::Claude, CLAUDE_LIMIT_MENU, CLAUDE_IDLE),
+            (ProviderKind::Claude, CLAUDE_LIMIT_WAIT, CLAUDE_IDLE),
+            (ProviderKind::Codex, CODEX_USAGE_LIMIT, CODEX_IDLE),
+            (
+                ProviderKind::Antigravity,
+                ANTIGRAVITY_USAGE_LIMIT,
+                ANTIGRAVITY_IDLE,
+            ),
+        ] {
+            let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification);
+            let (mut pty, ..) = idle_handoff_client();
+            pty.provider = provider;
+            pty.draw(limit.as_bytes());
+            assert!(limited(&pty).is_some());
+            for working in [
+                b"\x1b]7501;state=working:id=workflow\x07".as_slice(),
+                b"\x1b]7501;state=working\x07",
+            ] {
+                pty.draw(working);
+                assert!(limited(&pty).is_some(), "{provider:?} {working:?}");
+            }
+            // The person is asked beside it, by the client or one of its helpers.
+            pty.draw(b"\x1b]7501;state=blocked:id=worker/1:kind=permission\x07");
+            assert!(limited(&pty).is_none(), "{provider:?}");
+            pty.draw(b"\x1b]7501;state=clear:id=worker/1\x07");
+            assert!(limited(&pty).is_some(), "{provider:?}");
+            // Behind any other screen the same refusal is new, and the work can be a turn.
+            for frame in [idle, limit] {
+                pty.draw(frame.as_bytes());
+                pty.draw(b"\x1b]7501;state=working\x07");
+                assert!(limited(&pty).is_none(), "{provider:?} {frame:?}");
+            }
+        }
+    }
+
     #[test]
     fn claude_limit_menu_outlasts_background_work_after_the_grace_period() {
         // Regression: a Claude session stopped at its model limit while background agents
@@ -14869,10 +14998,9 @@ mod tests {
             }
             // Within the grace period the work holds the session.
             assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
-            assert!(pty.limit_menu_since.get().is_some());
+            assert!(pty.stop_screen.get().is_some());
             // Once the menu has stood for the grace period, it is the limit to act on.
-            pty.limit_menu_since
-                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            outlast(&pty);
             assert_eq!(ScreenView::read(&pty).classification, menu());
             assert!(pty.limit_activity_allows(menu()));
         }
@@ -14890,8 +15018,7 @@ mod tests {
             pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
             pty.draw(blocked);
             let _ = ScreenView::read(&pty);
-            pty.limit_menu_since
-                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            outlast(&pty);
             assert!(
                 is_limit_state(ScreenView::read(&pty).classification).is_none(),
                 "{blocked:?}"
@@ -14903,22 +15030,20 @@ mod tests {
         pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
         pty.draw(WORKING_BG);
         let _ = ScreenView::read(&pty);
-        pty.limit_menu_since
-            .set(Instant::now().checked_sub(pty.limit_background_grace));
+        outlast(&pty);
         pty.draw(b"\x1b[2J\x1b[H");
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
         let _ = ScreenView::read(&pty);
-        assert!(pty.limit_menu_since.get().is_none());
+        assert!(pty.stop_screen.get().is_none());
         pty.draw(b"\x1b[2J\x1b[H");
         pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
         pty.draw(WORKING_BG);
         assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
 
         // So does a full reset, even with no frame read in between.
-        pty.limit_menu_since
-            .set(Instant::now().checked_sub(pty.limit_background_grace));
+        outlast(&pty);
         pty.draw(b"\x1bc");
-        assert!(pty.limit_menu_since.get().is_none());
+        assert!(pty.stop_screen.get().is_none());
     }
 
     #[test]
@@ -14941,10 +15066,9 @@ mod tests {
             pty.draw(working);
             // Within the grace period the work holds the session.
             assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
-            assert!(pty.limit_menu_since.get().is_some());
+            assert!(pty.stop_screen.get().is_some());
             // Once the notice has stood for the grace period, it is the limit to act on.
-            pty.limit_menu_since
-                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            outlast(&pty);
             assert_eq!(ScreenView::read(&pty).classification, notice());
             assert!(pty.limit_activity_allows(notice()));
         }
@@ -14958,8 +15082,7 @@ mod tests {
             pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
             pty.draw(blocked);
             let _ = ScreenView::read(&pty);
-            pty.limit_menu_since
-                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            outlast(&pty);
             assert!(
                 is_limit_state(ScreenView::read(&pty).classification).is_none(),
                 "{blocked:?}"
@@ -14971,11 +15094,10 @@ mod tests {
         pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
         pty.draw(WORKING_BG);
         let _ = ScreenView::read(&pty);
-        pty.limit_menu_since
-            .set(Instant::now().checked_sub(pty.limit_background_grace));
+        outlast(&pty);
         pty.draw(vapor_vt::samples::CODEX_WORKING.as_bytes());
         let _ = ScreenView::read(&pty);
-        assert!(pty.limit_menu_since.get().is_none());
+        assert!(pty.stop_screen.get().is_none());
     }
 
     #[test]
@@ -14989,10 +15111,9 @@ mod tests {
         pty.draw(vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes());
         pty.draw(WORKING_BG);
         assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
-        assert!(pty.limit_menu_since.get().is_some());
+        assert!(pty.stop_screen.get().is_some());
 
-        pty.limit_menu_since
-            .set(Instant::now().checked_sub(pty.limit_background_grace));
+        outlast(&pty);
         assert_eq!(ScreenView::read(&pty).classification, wait);
         assert!(pty.limit_activity_allows(wait));
 
@@ -15007,8 +15128,7 @@ mod tests {
             pty.draw(blocked);
             pty.draw(vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes());
             let _ = ScreenView::read(&pty);
-            pty.limit_menu_since
-                .set(Instant::now().checked_sub(pty.limit_background_grace));
+            outlast(&pty);
             assert!(
                 is_limit_state(ScreenView::read(&pty).classification).is_none(),
                 "{blocked:?}"
@@ -15101,46 +15221,25 @@ mod tests {
 
         // `CheckOriginalBeforeStop` withdraws when `ClientResetWait` receives `dialog open`
         // (even followed immediately by `state=idle` without a redraw), or when `LimitDialog`
-        // receives a scoped/background/permission report during admission. Once the limit
-        // menu has outlasted the background grace period, a background report no longer
-        // withdraws the walk, but a permission request still does.
-        for (initial_frame, late_output, outlasted) in [
-            (
-                vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(),
-                DIALOG_OPEN,
-                false,
-            ),
+        // receives a question or a permission request during admission. Background work
+        // that reports beside the menu doesn't withdraw the walk.
+        for (initial_frame, late_output) in [
+            (vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(), DIALOG_OPEN),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07\x1b]7501;state=idle:app=claude-code\x07"
                     .as_slice(),
-                false,
             ),
-            (
-                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
-                WORKING_BG,
-                false,
-            ),
+            (vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(), WORKING_BG),
+            (vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(), WORKING_BG),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
-                false,
             ),
             (
                 vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
                 b"\x1b]7501;state=blocked:app=claude-code:id=worker/1:msg=ZGlhbG9nIG9wZW4=\x07"
                     .as_slice(),
-                false,
-            ),
-            (
-                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
-                WORKING_BG,
-                true,
-            ),
-            (
-                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
-                b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
-                true,
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -15150,11 +15249,6 @@ mod tests {
             let (mut active, original, _, pace) = idle_handoff_client();
             active.draw(initial_frame);
             assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
-            if outlasted {
-                active
-                    .limit_menu_since
-                    .set(Instant::now().checked_sub(active.limit_background_grace));
-            }
             let (mut rep, _next, _, _) = idle_handoff_client();
             rep.account.id = AccountId("claude:next".into());
             let router = InputRouter::new(Arc::clone(&active.writer));
@@ -15234,13 +15328,13 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let commits = outlasted && late_output == WORKING_BG;
+            let commits = late_output == WORKING_BG;
             let expected = if commits {
                 WalkOutcome::Committed
             } else {
                 WalkOutcome::Withdrawn
             };
-            assert!(outcome == expected, "{late_output:?} outlasted={outlasted}");
+            assert!(outcome == expected, "{late_output:?}");
             assert_eq!(
                 rotation.swap_epoch(),
                 SwapEpoch(u64::from(commits)),
