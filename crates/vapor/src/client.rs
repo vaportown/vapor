@@ -514,6 +514,11 @@ impl LocalPoolStore {
             account.readiness.clone_from(&live.readiness);
         }
         let id = account.id.clone();
+        if let Some(saved) = guard.ledger.get_account(&id)
+            && saved.provider == account.provider
+        {
+            account.keep_sharing_of(saved);
+        }
         guard.ledger.upsert_account(account);
         let stored = guard
             .ledger
@@ -2149,8 +2154,16 @@ impl VaporClient {
     ///
     /// Best-effort no-op if `vapord` is unreachable or not configured.
     pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
+        self.emit_progress(event, None).await
+    }
+
+    pub(crate) async fn emit_progress(
+        &self,
+        event: &PoolEvent,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Result<(), String> {
         if let Some(ep) = &self.endpoint
-            && self.reports.send(ep, event).await == Sent::UseV1
+            && self.reports.send_progress(ep, event, progress).await == Sent::UseV1
         {
             self.emit_v1(ep, event).await?;
         }
@@ -2163,16 +2176,30 @@ impl VaporClient {
     }
 
     /// Keep `retry_id` with this event until acknowledged. A new state gets its own ID.
+    #[cfg(test)]
     pub(crate) async fn report_event(
         &self,
         event: &PoolEvent,
         retry_id: &mut Option<String>,
     ) -> Result<Sent, String> {
+        self.report_progress(event, retry_id, None).await
+    }
+
+    pub(crate) async fn report_progress(
+        &self,
+        event: &PoolEvent,
+        retry_id: &mut Option<String>,
+        progress: Option<&vapor_proto::LimitProgress>,
+    ) -> Result<Sent, String> {
         let Some(ep) = &self.endpoint else {
             return Ok(Sent::Unsupported);
         };
         // Let the sender process newer state before trying this report again.
-        match self.reports.send_with_id(ep, event, retry_id, &[]).await {
+        match self
+            .reports
+            .send_with_id(ep, event, retry_id, &[], progress)
+            .await
+        {
             Sent::UseV1 => self.emit_v1(ep, event).await,
             outcome => Ok(outcome),
         }
@@ -3702,6 +3729,27 @@ exit 1
                 .unwrap()
                 .contains("old@example.test")
         );
+    }
+
+    #[test]
+    fn a_sign_in_without_the_daemon_keeps_what_the_person_chose_about_sharing() {
+        use vapor_proto::Sharing;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::open(dir.path().join("private/pool.json")).unwrap();
+        let mut login = sample_account("claude:b");
+        login.set_sharing(Sharing::Separate);
+        let saved = store.save_account(login, AccountEdit::Add).unwrap();
+        assert_eq!(saved.sharing(), Sharing::Separate);
+
+        for edit in [AccountEdit::SignIn, AccountEdit::Replace] {
+            let mut before = sample_account(&saved.id.0);
+            before.set_sharing(Sharing::With("/home/dev/.claude"));
+            let again = store.save_account(before, edit).unwrap();
+            assert_eq!(again.sharing(), Sharing::Separate);
+        }
+        let reopened = LocalPoolStore::open(dir.path().join("private/pool.json")).unwrap();
+        let row = reopened.snapshot().unwrap().accounts.remove(0);
+        assert_eq!(row.sharing(), Sharing::Separate);
     }
 
     #[test]

@@ -102,7 +102,7 @@ pub async fn probe_local_usage_with_bins(
 
 /// What one probe pass read of each local Claude profile's sign-in: the harness and
 /// when its sign-in expires, or `None` when it is signed out or does not say.
-pub(crate) type LoginReadings = Vec<(AccountId, Option<u64>)>;
+pub(crate) type LoginReadings = Vec<(AccountId, Option<vapor_providers::claude_login::Expiry>)>;
 
 /// What one probe pass found.
 #[derive(Default)]
@@ -347,7 +347,7 @@ pub(crate) async fn probe_observations(
                     if unique_profile && let Some(status) = before.as_ref() {
                         logins.lock().unwrap_or_else(|e| e.into_inner()).push((
                             account.id.clone(),
-                            vapor_providers::claude_login::expires_at(status),
+                            vapor_providers::claude_login::Expiry::from_status(status),
                         ));
                     }
                     let mut observed = claude_auth::readiness(before.as_ref());
