@@ -23,18 +23,17 @@ use vapor_core::RoutingPolicy;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
     ApprovalState, AttachTaskRequest, AttentionKind, BasisPoints, ClaimResetResponse,
-    ClaimResetStatus, DismissTaskResponse, EmitEventRequest, FocusTaskResponse, HandoffReceipt,
-    HostId, ImportAccountsResponse, Lease, LeaseToken, ModelTier, PoolEvent, PoolSnapshot,
-    ProjectInfo, ProviderKind, QuotaWindow, RemoveAccountConflict, RemoveAccountResponse,
-    SessionActivity, SessionId, SwapEpoch, TaskAttention, TaskOrigin, TaskRecord, TaskState,
-    UsageSnapshot,
+    ClaimResetStatus, EmitEventRequest, FocusTaskResponse, HandoffReceipt, HostId,
+    ImportAccountsResponse, Lease, LeaseToken, ModelTier, PoolEvent, PoolSnapshot, ProjectInfo,
+    ProviderKind, QuotaWindow, RemoveAccountConflict, RemoveAccountResponse, SessionActivity,
+    SessionId, SwapEpoch, TaskAttention, TaskOrigin, TaskRecord, TaskState, UsageSnapshot,
 };
 use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
     RenewLeaseResponse, serve_tcp,
 };
 use vapord::rex_client::RexClient;
-use vapord::state::{DaemonState, FocusError};
+use vapord::state::{DaemonState, FocusError, TaskControlError};
 
 // macOS can delay a burst of freshly spawned shell fixtures beyond the production
 // routing deadline. Limit independent process fixtures, keeping each case's own
@@ -1225,6 +1224,10 @@ struct HeldFocusRex {
 }
 
 impl RexClient for HeldFocusRex {
+    fn focus_exact_block(&self, block: &str) -> Result<FocusTaskResponse, String> {
+        self.focus_block("", None, Some(block))
+    }
+
     fn focus_block(
         &self,
         session: &str,
@@ -1370,25 +1373,28 @@ async fn a_repeated_focus_request_shares_the_answer_in_flight() {
 #[tokio::test]
 async fn a_replaced_focus_request_answers_conflict() {
     use tower::ServiceExt;
-    let (state, ids, started, release) = held_focus_state(&["blk-a", "blk-b", "blk-c"]).await;
+    let blocks = ["blk-a", "blk-b", "blk-c"];
+    let (state, ids, started, release) = held_focus_state(&blocks).await;
     let app = vapord::http::router(state);
-    let post = |id: &str| {
-        let request = axum::http::Request::post(format!("/v1/tasks/{id}/focus"))
+    let post = |n: usize| {
+        let (id, block) = (&ids[n], blocks[n]);
+        let path = format!("/v1/tasks/{id}/focus-pane?block={block}&wrapper=wrap-{block}");
+        let request = axum::http::Request::post(path)
             .body(axum::body::Body::empty())
             .unwrap();
         let app = app.clone();
         tokio::spawn(async move { app.oneshot(request).await.unwrap() })
     };
 
-    let first = post(&ids[0]);
+    let first = post(0);
     settle().await;
     assert_eq!(
         started.recv_timeout(Duration::from_secs(10)).unwrap(),
         "blk-a"
     );
-    let second = post(&ids[1]);
+    let second = post(1);
     settle().await;
-    let third = post(&ids[2]);
+    let third = post(2);
     settle().await;
     release.send(()).unwrap();
     release.send(()).unwrap();
@@ -1501,8 +1507,7 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     let (dir, state) = state_with("lifecycle", &mock, &[task.clone(), other]);
     std::fs::create_dir_all(dir.join("home/src/vapor/.git")).unwrap();
     let mut rx = state.subscribe();
-    let attach_host = state.host_id().clone();
-    let (addr, handle) = spawn_test_server(state).await;
+    let (addr, handle) = spawn_test_server(state.clone()).await;
     let one = format!("/v1/tasks/{}", task.id);
 
     // 1. GET /v1/projects discovers ~/src/vapor, and says that sessions run there.
@@ -1528,7 +1533,7 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     let attach = AttachTaskRequest {
         native_session_id: None,
         pid: 9876,
-        host_id: Some(attach_host),
+        host_id: Some(state.host_id().clone()),
         session_id: SessionId("sess-task-1".into()),
         account_id: AccountId("claude:work".into()),
         rex_block: task.rex_block.clone(),
@@ -1631,27 +1636,12 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     let exited: TaskRecord = serde_json::from_str(&body).unwrap();
     assert_eq!(exited.state, TaskState::Exited);
 
-    // 5. POST /v1/tasks/{id}/focus invokes RexClient::focus_block.
-    let (status, body) = http_request(addr, "POST", &format!("{one}/focus"), None).await;
-    assert_eq!(status, 200);
-    let focus: FocusTaskResponse = serde_json::from_str(&body).expect("parse focus");
-    assert!(focus.focused_block);
-    assert!(
-        focus.needs_app_activate,
-        "the app was not switched, so the caller is told to do it"
-    );
-    assert_eq!(focus.rex_block, task.rex_block);
-
-    // 6. DELETE /v1/tasks/{id} dismisses the task and broadcasts TaskRemoved.
-    let (status, body) = http_request(addr, "DELETE", &one, None).await;
-    assert_eq!(status, 200);
-    let dismissed: DismissTaskResponse = serde_json::from_str(&body).expect("parse dismiss");
-    assert!(dismissed.dismissed);
-
+    // 5. A dismissed task is gone.
+    assert!(state.dismiss_task(&task.id).await.unwrap());
     let (status, _) = http_request(addr, "GET", &one, None).await;
     assert_eq!(status, 404);
 
-    // 7. Verify SQLite persistence round-trip beside pool.json.
+    // 6. Verify SQLite persistence round-trip beside pool.json.
     let path = Some(dir.join("pool.json"));
     let reloaded = DaemonState::load_or_new(RoutingPolicy::default(), path, None).unwrap();
     assert_eq!(reloaded.list_tasks().len(), 1);
@@ -2024,7 +2014,6 @@ async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_workin
     ]);
     let state =
         DaemonState::new(RoutingPolicy::default(), None, None).with_rex_client(mock_rex.clone());
-    let (addr, handle) = spawn_test_server(state.clone()).await;
     let here = state.host_id().clone();
     let adopt = |session: &str, pid: u32, block: &str| AdoptSessionRequest {
         native_session_id: None,
@@ -2083,20 +2072,11 @@ async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_workin
     // A client that saw an older version of the session (it may have started working
     // again since) is refused rather than closing on a stale view.
     let idle = state.get_task("session-sess-idle").unwrap();
-    let stale = format!(
-        "/v1/tasks/session-sess-idle/close?updated_at={}",
-        idle.updated_at_secs.saturating_sub(1)
-    );
-    let (status, _) = http_request(addr, "POST", &stale, None).await;
-    assert_eq!(status, 409);
+    let close = |updated_at| state.close_task(&idle.id, Some(updated_at));
+    let stale = close(idle.updated_at_secs.saturating_sub(1)).await;
+    assert!(matches!(stale, Err(TaskControlError::Conflict(_))));
     assert!(mock_rex.inner.lock().unwrap().closed.is_empty());
-    let current = format!(
-        "/v1/tasks/session-sess-idle/close?updated_at={}",
-        idle.updated_at_secs
-    );
-    let (status, body) = http_request(addr, "POST", &current, None).await;
-    assert_eq!(status, 200, "{body}");
-    let task: TaskRecord = serde_json::from_str(&body).expect("parse closed");
+    let task = close(idle.updated_at_secs).await.unwrap().unwrap();
     assert_eq!(task.state, TaskState::Exited);
     assert_eq!(task.headline, "Closed from Vapor");
     assert!(
@@ -2110,12 +2090,9 @@ async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_workin
 
     // A working session cannot be closed; it can be stopped, which presses Escape in its
     // pane and leaves it open.
-    let (status, _) =
-        http_request(addr, "POST", "/v1/tasks/session-sess-working/close", None).await;
-    assert_eq!(status, 409);
-    let (status, body) =
-        http_request(addr, "POST", "/v1/tasks/session-sess-working/stop", None).await;
-    assert_eq!(status, 200, "{body}");
+    let closed = state.close_task("session-sess-working", None).await;
+    assert!(matches!(closed, Err(TaskControlError::Conflict(_))));
+    assert!(state.stop_task("session-sess-working").await.is_ok());
     assert_eq!(
         mock_rex.inner.lock().unwrap().keys,
         vec![("blk-working".to_string(), "escape".to_string())]
@@ -2134,12 +2111,9 @@ async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_workin
     );
 
     // Stopping something that is not working, or a session that does not exist, says so.
-    let (status, _) = http_request(addr, "POST", "/v1/tasks/session-sess-idle/stop", None).await;
-    assert_eq!(status, 409);
-    let (status, _) = http_request(addr, "POST", "/v1/tasks/nope/close", None).await;
-    assert_eq!(status, 404);
-
-    handle.abort();
+    let stopped = state.stop_task(&idle.id).await;
+    assert!(matches!(stopped, Err(TaskControlError::Conflict(_))));
+    assert_eq!(state.close_task("nope", None).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -2245,20 +2219,35 @@ async fn archiving_a_working_session_requires_explicit_stop_and_confirmed_matchi
         })
         .await
         .unwrap();
-    let (addr, server) = spawn_test_server(state.clone()).await;
+    state.set_local_token("person".into());
+    let app = vapord::http::router(state.clone());
     let target = serde_json::json!({"action":"archive", "host_id":task.host_id,"session_id":task.session_id, "pid":task.pid,
             "created_at_secs":task.created_at_secs,"updated_at_secs":task.updated_at_secs,"rex_session":task.rex_session,
             "rex_window":task.rex_window,"rex_block":task.rex_block});
     let path = format!("/v1/tasks/{}/archive", task.id);
+    let post = async |selected: &serde_json::Value| {
+        use tower::ServiceExt;
+        let request = axum::http::Request::post(&path)
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer person")
+            .body(axum::body::Body::from(selected.to_string()))
+            .unwrap();
+        let reply = app.clone().oneshot(request).await.unwrap();
+        let status = reply.status().as_u16();
+        let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    let (addr, server) = spawn_test_server(state.clone()).await;
     let (status, raw) = http_request(addr, "GET", "/v2/meta", None).await;
     assert_eq!(status, 200);
+    server.abort();
     let meta: vapor_events::Meta = serde_json::from_str(&raw).unwrap();
     assert!(
         meta.features
             .iter()
             .any(|feature| feature.name == "confirmed-session-archive")
     );
-    let (status, body) = http_request(addr, "POST", &path, Some(&target.to_string())).await;
+    let (status, body) = post(&target).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap()["outcome"],
@@ -2270,19 +2259,14 @@ async fn archiving_a_working_session_requires_explicit_stop_and_confirmed_matchi
     let mut stop = target.clone();
     stop["action"] = "stop".into();
     // A shell or an unknown process is insufficient proof at effect time.
-    let (status, _) = http_request(addr, "POST", &path, Some(&stop.to_string())).await;
+    let (status, _) = post(&stop).await;
     assert_eq!(status, 409);
     assert!(rex.inner.lock().unwrap().keys.is_empty());
     rex.inner.lock().unwrap().block_pid = Some(std::process::id());
     let mut wrong = stop.clone();
     wrong["rex_block"] = "other-block".into();
-    assert_eq!(
-        http_request(addr, "POST", &path, Some(&wrong.to_string()))
-            .await
-            .0,
-        409
-    );
-    let (status, body) = http_request(addr, "POST", &path, Some(&stop.to_string())).await;
+    assert_eq!(post(&wrong).await.0, 409);
+    let (status, body) = post(&stop).await;
     assert_eq!(status, 200);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap()["outcome"],
@@ -2303,12 +2287,7 @@ async fn archiving_a_working_session_requires_explicit_stop_and_confirmed_matchi
     let mut idle = target.clone();
     idle["updated_at_secs"] = state.get_task(&task.id).unwrap().updated_at_secs.into();
     rex.inner.lock().unwrap().hold_after_close = true;
-    assert_eq!(
-        http_request(addr, "POST", &path, Some(&idle.to_string()))
-            .await
-            .0,
-        409
-    );
+    assert_eq!(post(&idle).await.0, 409);
     assert_eq!(state.get_task(&task.id).unwrap().state, TaskState::Idle);
     rex.inner.lock().unwrap().hold_after_close = false;
     state.emit_event(PoolEvent::SessionStatus {
@@ -2321,12 +2300,7 @@ async fn archiving_a_working_session_requires_explicit_stop_and_confirmed_matchi
         }),
         detail: None,
     });
-    assert_eq!(
-        http_request(addr, "POST", &path, Some(&idle.to_string()))
-            .await
-            .0,
-        409
-    );
+    assert_eq!(post(&idle).await.0, 409);
     assert_eq!(rex.inner.lock().unwrap().closed.len(), 1);
     state.emit_event(PoolEvent::SessionStatus {
         session_id: task.session_id.clone().unwrap(),
@@ -2335,7 +2309,7 @@ async fn archiving_a_working_session_requires_explicit_stop_and_confirmed_matchi
         detail: None,
     });
     idle["updated_at_secs"] = state.get_task(&task.id).unwrap().updated_at_secs.into();
-    let (status, body) = http_request(addr, "POST", &path, Some(&idle.to_string())).await;
+    let (status, body) = post(&idle).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap()["outcome"],
