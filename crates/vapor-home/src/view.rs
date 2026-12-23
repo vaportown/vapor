@@ -77,49 +77,8 @@ pub enum Ground {
     Alarm,
 }
 
-/// What a row draws of a card, which is a hairline around rows that belong together, such as
-/// the prompt and its list of models. Words in a card stand under the words outside of it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Card {
-    #[default]
-    None,
-    Top,
-    /// A row between the hairlines, with one at each end.
-    Side,
-    /// The hairline between two groups of rows.
-    Rule,
-    End,
-}
-
-impl Card {
-    /// The least cells between the margins for a frame, which a pane of 34 columns has. In a
-    /// narrower one, the words need the cells of the hairlines.
-    pub const LEAST: u16 = 31;
-
-    /// What a row draws in a column of this width.
-    #[must_use]
-    pub const fn within(self, width: u16) -> Self {
-        if width < Self::LEAST {
-            Self::None
-        } else {
-            self
-        }
-    }
-
-    /// It runs across the card, with words on it.
-    pub const fn is_line(self) -> bool {
-        matches!(self, Self::Top | Self::Rule | Self::End)
-    }
-
-    /// The cells for words where a row outside of a card has this many.
-    pub const fn room(self, width: u16) -> u16 {
-        match self.within(width) {
-            Self::None => width,
-            Self::Side => width - 1,
-            Self::Top | Self::Rule | Self::End => width - 3,
-        }
-    }
-}
+/// The sign before a text field, and before nothing else.
+pub const FIELD: char = '❯';
 
 /// How the screen draws a row that it makes itself. A part returns a [`Head`] and a [`Foot`]
 /// and never needs to know it.
@@ -244,8 +203,8 @@ pub struct Line {
     pub right: Vec<Piece>,
     /// Cells of space before `left`.
     pub indent: u16,
-    /// This row has the highlight. The loop draws the orange mark before it, or `▸` while
-    /// another row has the text cursor.
+    /// This row has the highlight. The loop draws `▸` before it, and a shade behind every row
+    /// with the same key.
     pub marked: bool,
     /// Where the text cursor stands, in cells from the start of `left`.
     pub cursor: Option<u16>,
@@ -269,7 +228,6 @@ pub struct Line {
     /// In the preview it begins two cells before words with an indent of 2, and in a tile one
     /// cell before them. It ends at the right margin.
     pub ground: Ground,
-    pub card: Card,
     pub form: Form,
     /// The heading belongs to the part with the highlight.
     pub lit: bool,
@@ -296,12 +254,6 @@ impl Line {
     #[must_use]
     pub fn right(mut self, right: Vec<Piece>) -> Self {
         self.right = right;
-        self
-    }
-
-    #[must_use]
-    pub const fn card(mut self, card: Card) -> Self {
-        self.card = card;
         self
     }
 
