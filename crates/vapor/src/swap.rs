@@ -33,6 +33,7 @@ pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
 use program_status::ReportedStatuses;
+pub use settings::Permissions;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::cell::{Cell, RefCell};
@@ -3167,6 +3168,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     replacement_settings: Cell<Option<tokio::sync::oneshot::Receiver<settings::Reply>>>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
+    on_retry_wait: Option<Box<dyn Fn() + Send + Sync>>,
     on_event: Option<EventCallback>,
     /// Decides approval requests in place of the configured judges. For tests.
     judge: Option<JudgeFn>,
@@ -3237,6 +3239,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             spawn_customizer: None,
             on_handoff: None,
             on_event: None,
+            on_retry_wait: None,
             judge: None,
             followup_judge: None,
             on_claim_reset: None,
@@ -3362,6 +3365,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(PoolEvent) + Send + Sync + 'static,
     {
         self.on_event = Some(Arc::new(f));
+        self
+    }
+
+    /// Observe the start of a retry wait without sending input to the client.
+    pub fn with_retry_wait_callback(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_retry_wait = Some(Box::new(f));
         self
     }
 
@@ -6035,6 +6044,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 link.receive(&mut inbox);
             }
+            let was_quiet = continuation.is_quiet();
             let next_action = if !policy.enabled || !turns.retry {
                 ContinueAction::Nothing
             } else {
@@ -6090,7 +6100,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     AttentionKind::Error,
                     format!("Vapor did not continue the turn: {refused}"),
                 ))),
-                ContinueAction::Nothing => {}
+                ContinueAction::Nothing => {
+                    if was_quiet
+                        && !continuation.is_quiet()
+                        && let Some(waiting) = &self.on_retry_wait
+                    {
+                        waiting();
+                    }
+                }
             }
 
             // Messages the daemon holds for this session, typed under the same rules.

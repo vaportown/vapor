@@ -28,7 +28,7 @@ pub(super) type Reply = (SessionSettings, Vec<String>);
 
 /// Only launch choices survive a reopen. A file choice is read afresh.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Permissions {
+pub struct Permissions {
     pub fixed: Option<ApprovalMode>,
     pub no_copy: bool,
 }
@@ -167,6 +167,26 @@ pub(super) struct Turns {
 }
 
 impl RunnerConfig {
+    /// Follow the settings under this home with the supplied launch restrictions.
+    /// Returns the permission limit for registration and any initial file warnings.
+    pub async fn follow_settings(
+        &mut self,
+        permissions: Permissions,
+        mission: bool,
+        home: Option<PathBuf>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(ApprovalMode, Vec<String>), String> {
+        let reader = Reader::start(self, permissions, mission, home, env)
+            .map_err(|error| format!("Vapor couldn't start reading session settings. {error}"))?;
+        let (initial, problems) = reader
+            .request()
+            .await
+            .map_err(|_| "Vapor couldn't read session settings.")?;
+        let limit = reader.limit;
+        self.use_settings(reader, initial);
+        Ok((limit, problems))
+    }
+
     pub(crate) fn use_settings(&mut self, reader: Reader, initial: SessionSettings) {
         // Eligibility travels with the session. The first client's actual mode
         // can change before a replacement or a reopen.
@@ -262,7 +282,7 @@ impl LivePty {
         pending: &mut Option<PtyEvent>,
         permitted: impl FnOnce(&SessionSettings) -> bool,
     ) -> bool {
-        self.settings.is_none() || self.read_settings(pending).is_some_and(permitted)
+        self.settings.is_none() || self.read_settings(pending).as_ref().is_some_and(permitted)
     }
 
     pub(super) fn read_settings(&self, pending: &mut Option<PtyEvent>) -> Option<SessionSettings> {

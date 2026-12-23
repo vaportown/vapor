@@ -2108,23 +2108,17 @@ async fn run_provider(
     };
 
     // Start with all the launch restrictions, including those restored by Rex.
-    let settings = crate::swap::settings::Reader::start(
-        &config,
-        permissions,
-        mission,
-        vapor_os::paths::local_client_home(),
-        |name| env::var(name).ok(),
-    )
-    .map_err(|error| format!("Vapor couldn't start reading session settings. {error}"))?;
-    let (initial, problems) = settings
-        .request()
-        .await
-        .map_err(|_| "Vapor couldn't read session settings.")?;
+    let (permission_limit, problems) = config
+        .follow_settings(
+            permissions,
+            mission,
+            vapor_os::paths::local_client_home(),
+            |name| env::var(name).ok(),
+        )
+        .await?;
     for problem in problems.iter().filter(|_| handover.is_none()) {
         eprintln!("vapor: {problem}");
     }
-    let permission_limit = settings.limit;
-    config.use_settings(settings, initial);
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
     let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
