@@ -5910,20 +5910,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    if !active.allows(&mut pending_output, |s| s.continue_turns)
-                        || !matches!(
-                            self.approval_control
-                                .if_current(policy, || active.send_turn(
-                                    &bytes,
-                                    &router,
-                                    input_at_detection
-                                )),
-                            Some(Ok(true))
-                        )
-                    {
-                        continuation.withheld();
-                    } else if bytes == b"\r" {
-                        continuation.submitted(seen);
+                    let sent = if active.allows(&mut pending_output, |s| s.continue_turns) {
+                        self.approval_control.if_current(policy, || {
+                            active.send_turn(&bytes, &router, input_at_detection)
+                        })
+                    } else {
+                        None
+                    };
+                    match sent {
+                        Some(Ok(true)) if bytes == b"\r" => continuation.submitted(seen),
+                        Some(Ok(true)) => {}
+                        Some(Ok(false)) | None => continuation.refused(),
+                        // Part of the text can be in the editor.
+                        Some(Err(_)) => continuation.withheld(),
                     }
                 }
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(

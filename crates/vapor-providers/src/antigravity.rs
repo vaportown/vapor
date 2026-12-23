@@ -1636,7 +1636,8 @@ mod tests {
         let running = model(
             json!({"type":"GENERIC","status":"RUNNING","content":"private output ".repeat(200_000)}),
         );
-        let news = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2026-01-02T12:00:01Z","content":"The build ended."});
+        let news = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2026-01-02T12:00:01Z","content":"[Message] timestamp=now sender=one/task-1 priority=high content=\"The build ended.\""});
+        let failed = json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2026-01-02T12:00:01Z","error":"Deadline exceeded"});
         let mut cut = user("A different request.");
         cut["truncated_fields"] = json!(["content"]);
         for (rows, keep) in [
@@ -1649,7 +1650,20 @@ mod tests {
                     tool.clone(),
                     running,
                     said.clone(),
-                    news,
+                    news.clone(),
+                    tool.clone(),
+                ],
+                true,
+            ),
+            // The limit can come before the agent does anything about the news.
+            (vec![user(&prompt), said.clone(), news], true),
+            // After a server error Vapor types its word to go on.
+            (
+                vec![
+                    user(&prompt),
+                    tool.clone(),
+                    failed,
+                    user(crate::interrupted::CONTINUE_PROMPT),
                     tool.clone(),
                 ],
                 true,

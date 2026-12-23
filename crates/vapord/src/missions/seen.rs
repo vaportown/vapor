@@ -128,7 +128,12 @@ impl Eyes {
         let file = noted.file(home, login, clock);
         let stamp = file.as_ref().and_then(|file| {
             let meta = file.metadata().ok()?;
-            Some((meta.len(), meta.modified().ok()))
+            // Antigravity writes each step to a second file, too. An answer counts when both
+            // have it.
+            let full = file.with_file_name("transcript_full.jsonl").metadata().ok();
+            let size = meta.len() + full.as_ref().map_or(0, |full| full.len());
+            let newest = (meta.modified().ok()).max(full.and_then(|full| full.modified().ok()));
+            Some((size, newest))
         });
         let sign = (task.updated_at_secs, stamp);
         if noted.state != state {
@@ -556,7 +561,7 @@ mod tests {
         let own = tempfile::tempdir().unwrap();
         let logs = (own.path()).join(format!("brain/{ID}/.system_generated/logs"));
         fs::create_dir_all(&logs).unwrap();
-        let rows: String = [
+        let mut rows: Vec<String> = [
             ("USER_INPUT", "USER_EXPLICIT", "DONE", "Build it."),
             (
                 "GENERIC",
@@ -565,6 +570,13 @@ mod tests {
                 "Tool is running as a background task with task id: one/task-1",
             ),
             ("PLANNER_RESPONSE", "MODEL", "DONE", "The build runs."),
+            (
+                "SYSTEM_MESSAGE",
+                "SYSTEM",
+                "DONE",
+                "[Message] timestamp=now sender=one/task-1 content=\"It ended.\"",
+            ),
+            ("PLANNER_RESPONSE", "MODEL", "DONE", "It is built."),
         ]
         .into_iter()
         .enumerate()
@@ -574,12 +586,33 @@ mod tests {
             format!("{row}\n")
         })
         .collect();
-        fs::write(logs.join("transcript.jsonl"), rows).unwrap();
+        let last = rows.pop().unwrap();
+        // The news wakes the worker up, so the answer before it is not its last either.
+        for rows in [&rows[..3], &rows[..]] {
+            fs::write(logs.join("transcript.jsonl"), rows.concat()).unwrap();
+            let mut eyes = Eyes::default();
+            let mut after =
+                |silence| heard(&mut eyes, ProviderKind::Antigravity, own.path(), silence);
+            assert_eq!(after(Duration::ZERO), None);
+            // By then it is more likely a server that never ends.
+            assert_eq!(after(BACKGROUND).as_deref(), Some("The build runs."));
+        }
+        // The client writes the answer to one of its two files first.
+        let whole = [&rows[..], &[last]].concat().concat();
+        fs::write(logs.join("transcript.jsonl"), &whole).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), rows.concat()).unwrap();
         let mut eyes = Eyes::default();
-        let mut after = |silence| heard(&mut eyes, ProviderKind::Antigravity, own.path(), silence);
-        assert_eq!(after(Duration::ZERO), None);
-        // By then it is more likely a server that never ends.
-        assert_eq!(after(BACKGROUND).as_deref(), Some("The build runs."));
+        let mut now = || {
+            heard(
+                &mut eyes,
+                ProviderKind::Antigravity,
+                own.path(),
+                Duration::ZERO,
+            )
+        };
+        assert_eq!(now(), None);
+        fs::write(logs.join("transcript_full.jsonl"), &whole).unwrap();
+        assert_eq!(now().as_deref(), Some("It is built."));
     }
 
     const ID: &str = "00000000-0000-4000-8000-000000000001";

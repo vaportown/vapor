@@ -1287,19 +1287,19 @@ fn codex_can_mirror_the_handoff_and_record_client_context_before_a_refusal() {
 
 #[test]
 fn claude_can_describe_its_surroundings_behind_the_handoff_before_a_refusal() {
-    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    use HandoffProgress::{Advanced, PromptOnly};
     let prompt = "Read the handoff.";
     let beside =
         |attachment: Value| claude(7_000, json!({"type":"attachment","attachment":attachment}));
-    let queued = |kind: &str| json!({"type":"queued_command","commandMode":"prompt","origin":{"kind":kind},"prompt":"Fix the lint."});
+    let typed = json!({"type":"queued_command","commandMode":"prompt",
+        "origin":{"kind":"human"},"prompt":"Fix the lint."});
     for (attachment, seen) in [
         (
             json!({"type":"environment","content":"A folder"}),
             PromptOnly,
         ),
         (json!({"type":"date","date":"2026-12-23"}), PromptOnly),
-        (queued("human"), Advanced),
-        (queued("peer"), Unknown),
+        (typed, Advanced),
     ] {
         let rows = [
             claude(

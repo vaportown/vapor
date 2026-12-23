@@ -6877,8 +6877,9 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     }
 
     /// Runs a Claude session over harnesses `claude:a`, `claude:b` and so on, each launch
-    /// running the script given for its harness. Returns the outcome, the terminal's
-    /// output, the session's events, and the harness and native id of each launch.
+    /// running the script given for its harness. One such as `codex:b` belongs to Codex.
+    /// Returns the outcome, the terminal's output, the session's events, and the harness and
+    /// native id of each launch.
     #[allow(clippy::type_complexity)]
     fn run_claude_pool(
         config: RunnerConfig,
@@ -6892,9 +6893,11 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let store = LocalPoolStore::in_memory();
         let mut scripts = Vec::new();
         for (id, cfg, script) in harnesses {
-            store
-                .upsert_account(make_claude_account(id, &format!("Account {id}"), cfg))
-                .unwrap();
+            let mut account = make_claude_account(id, &format!("Account {id}"), cfg);
+            if id.starts_with("codex") {
+                account.provider = ProviderKind::Codex;
+            }
+            store.upsert_account(account).unwrap();
             scripts.push((id.to_string(), script.to_string_lossy().into_owned()));
         }
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
@@ -11264,6 +11267,8 @@ perl -0777 -e '
         /// One more login takes what Vapor types, and reaches its own limit before its client
         /// writes anything.
         refused: bool,
+        /// The next login.
+        next: &'a str,
         /// What the next client does. It writes what it reads to the file `received`.
         takes: &'a str,
     }
@@ -11276,6 +11281,7 @@ perl -0777 -e '
                 screen: samples::CLAUDE_IDLE,
                 recorded: true,
                 refused: false,
+                next: "claude:b",
                 takes: "stty -echo\ncat idle\nIFS= read -r line || exit 3\n\
                         printf '%s' \"$line\" > received\n",
             }
@@ -11305,6 +11311,8 @@ perl -0777 -e '
                 ("working", samples::CLAUDE_WORKING),
                 ("menu", samples::CLAUDE_LIMIT_MENU),
                 ("history-end", samples::CLAUDE_LIMIT_HISTORY),
+                ("codex-idle", samples::CODEX_IDLE),
+                ("codex-working", samples::CODEX_WORKING),
             ] {
                 fs::write(dir.join(name), frame).unwrap();
             }
@@ -11346,21 +11354,19 @@ exit 8
             config.pace = fast_pace();
             config.primer = false;
             config.handoff_dir = dir.join("handoffs");
-            let (next, moves) = if self.refused {
-                (&limited, 2)
-            } else {
-                (&last, 1)
-            };
-            let (result, output, events, _) = run_claude_pool(
-                config,
-                &[
-                    ("claude:a", &a, &first),
-                    ("claude:b", &b, next),
-                    ("claude:c", &c, &last),
-                ],
-            );
+            let [first, limited, last] = [&first, &limited, &last].map(PathBuf::as_path);
+            let next = if self.refused { limited } else { last };
+            let mut pool = vec![
+                ("claude:a", a.as_path(), first),
+                (self.next, b.as_path(), next),
+            ];
+            if self.refused {
+                pool.push(("claude:c", c.as_path(), last));
+            }
+            let (result, output, events, _) = run_claude_pool(config, &pool);
             let outcome = result.unwrap();
-            assert_eq!(outcome.swap_epoch, SwapEpoch(moves), "{output}");
+            let moves = SwapEpoch(pool.len() as u64 - 1);
+            assert_eq!(outcome.swap_epoch, moves, "{output}");
             assert_eq!(outcome.exit_code, 0, "{output}");
             let limits = events
                 .into_iter()
@@ -11512,6 +11518,48 @@ cat handoffs/* >> received 2>/dev/null || :
         let (typed, limits) = session.run("claude-old-answer");
         assert_eq!(typed, "");
         assert_eq!(limits, ["claude:a"]);
+    }
+
+    /// An answer that only says what the agent waits for ends nothing. The agents that it waits
+    /// for end with their client, so the next one takes up the work, also another client.
+    fn real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex() {
+        let mut history = claude_turn("Review the export.", 1);
+        history.extend([
+            serde_json::json!({"type":"assistant","message":{
+                "id":"msg_agent","role":"assistant","model":"claude-opus-5-6","stop_reason":"tool_use",
+                "content":[{"type":"tool_use","id":"toolu_agent","name":"Agent","input":{"prompt":"Read it."}}]
+            }}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"toolu_agent","content":"Started."}
+            ]},"toolUseResult":{"agentId":"reader","status":"async_launched"}}),
+            serde_json::json!({"type":"assistant","message":{
+                "id":"msg_waits","role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn",
+                "content":[{"type":"text","text":"The review runs."}]
+            }}),
+        ]);
+        let session = AtLimit {
+            screen: samples::CLAUDE_LIMIT_MENU,
+            recorded: false,
+            next: "codex:b",
+            // It reads a pasted line, and then its Enter.
+            takes: r#"stty raw -echo min 0 time 50
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  open my $received, ">", "received" or die;
+  print $idle;
+  sysread(STDIN, my $line, 65536) and print $received $line;
+  sysread(STDIN, my $enter, 1);
+  print $working;
+' codex-idle codex-working
+sleep 0.2
+"#,
+            ..AtLimit::after(&history)
+        };
+        let (typed, _) = session.run("claude-waits-for-agents");
+        assert!(typed.starts_with("You are continuing "), "{typed}");
+        assert!(!vapor_providers::stage::is_recap_prompt(&typed), "{typed}");
     }
 
     /// No client can know a conversation that nobody could read, also not another Claude. The next
@@ -12476,6 +12524,7 @@ exit 8
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
+        real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex,
         real_pty_work_that_nobody_could_read_waits_for_the_person,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,

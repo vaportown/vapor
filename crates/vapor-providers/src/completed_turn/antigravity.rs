@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use vapor_core::followup::is_vapor_automated_prompt;
 use vapor_proto::{ProviderKind, PublicTurn};
 
 use super::{
@@ -77,11 +78,19 @@ impl<'a> Beside<'a> {
     }
 }
 
+/// The work that the step has news of. The client then wakes the agent up.
+pub(crate) fn agy_news(step: &Value) -> Option<&str> {
+    Beside::of(step)
+        .filter(|beside| !beside.starts)
+        .map(|beside| beside.id)
+}
+
 // When the full log exists, require its last substantive step to agree
 // with the compact answer. A suffix arriving in just one file can contain
 // a new request, a pending tool or a changed question. Replayed copies of
 // the same step must agree, even if the compact text was never shortened.
-fn agy_complete_text(step: &Value, full: Option<&str>) -> Option<String> {
+// Only `news` that both files have can stand behind the answer.
+fn agy_complete_text(step: &Value, full: Option<&str>, news: &HashSet<String>) -> Option<String> {
     let answer = step["type"] == "PLANNER_RESPONSE";
     let truncated = agy_content_truncated(step);
     let preview = agy_step_text(step);
@@ -107,7 +116,7 @@ fn agy_complete_text(step: &Value, full: Option<&str>) -> Option<String> {
             Err(_) if found.is_some() => continue,
             Err(_) => return None,
         };
-        if agy_checkpoint(&row) {
+        if agy_checkpoint(&row) || agy_news(&row).is_some_and(|id| news.contains(id)) {
             continue;
         }
         // The person can take a conversation back to an earlier step. The numbers go on from
@@ -390,12 +399,21 @@ pub fn antigravity_completed_turn(
         .lines()
         .rev()
         .filter(|line| !line.trim().is_empty());
-    let (final_line, final_step) = latest_step(&mut lines, false).ok()??;
+    let mut heard_from = HashSet::new();
+    let (final_line, final_step) = loop {
+        let (line, step) = latest_step(&mut lines, false).ok()??;
+        let Some(id) = agy_news(&step) else {
+            break (line, step);
+        };
+        heard_from.insert(id.to_owned());
+    };
     if !finished(&final_step) {
         return None;
     }
+    // The news behind an answer makes it a stop on the way: the client wakes the agent up.
+    let mut goes_on = !heard_from.is_empty();
     let step_index = final_step["step_index"].as_u64();
-    let assistant_response = agy_complete_text(&final_step, full_steps_text)?;
+    let assistant_response = agy_complete_text(&final_step, full_steps_text, &heard_from)?;
 
     let at_ms = record_ms(&final_step["created_at"]).unwrap_or(0);
     let key = match (
@@ -411,18 +429,15 @@ pub fn antigravity_completed_turn(
 
     let mut user_prompt: Option<String> = None;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
-    // More than half of the answers only say what the agent waits for. An earlier request's
-    // work doesn't count: it can be a server that never ends.
-    let mut heard_from = HashSet::new();
-    let mut goes_on = false;
+    // More than half of the answers only say what the agent waits for. The work of the
+    // person's earlier requests doesn't count: it can be a server that never ends.
+    let mut asked = false;
     for line in lines {
         let Ok(step) = serde_json::from_str::<Value>(line) else {
             user_prompt.as_ref()?;
             break;
         };
-        if user_prompt.is_none()
-            && let Some(beside) = Beside::of(&step)
-        {
+        if !asked && let Some(beside) = Beside::of(&step) {
             if !beside.starts {
                 heard_from.insert(beside.id.to_owned());
             } else if !heard_from.contains(beside.id) {
@@ -437,8 +452,9 @@ pub fn antigravity_completed_turn(
                 user_prompt.as_ref()?;
                 break;
             }
+            asked |= !agy_step_text(&step).is_some_and(is_vapor_automated_prompt);
             if user_prompt.is_none() {
-                user_prompt = Some(agy_complete_text(&step, full_steps_text)?);
+                user_prompt = Some(agy_complete_text(&step, full_steps_text, &heard_from)?);
             } else if prior_rev.len() < MAX_PRIOR_TURNS
                 && !agy_content_truncated(&step)
                 && let Some(text) = agy_step_text(&step)
@@ -462,7 +478,7 @@ pub fn antigravity_completed_turn(
                 text: text.to_owned(),
             });
         }
-        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
+        if asked && prior_rev.len() >= MAX_PRIOR_TURNS {
             break;
         }
     }

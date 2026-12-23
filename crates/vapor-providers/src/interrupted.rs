@@ -1454,8 +1454,8 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
 
 /// Return only whether the current tool work belongs to the unique prior
 /// handoff. A different request ends that association, and so does an answer
-/// that no work followed. The news of a background job, or a tool that still
-/// runs or failed, is part of the work.
+/// that no work followed. The news of a background job, Vapor's word to go on
+/// after a server error, or a tool that still runs or failed, is part of the work.
 pub(crate) fn agy_continues_handoff(tail: &str, prompt: &str) -> bool {
     if !tail.ends_with('\n') {
         return false;
@@ -1467,7 +1467,9 @@ pub(crate) fn agy_continues_handoff(tail: &str, prompt: &str) -> bool {
         };
         match agy_handoff_step(&row) {
             Some(AgyStep::Tool) => worked = true,
+            Some(AgyStep::Request(text)) if text.starts_with(CONTINUE_PROMPT) => worked = true,
             Some(AgyStep::Request(text)) => return worked && text == prompt,
+            None if crate::completed_turn::agy_news(&row).is_some() => worked = true,
             Some(AgyStep::Answer) if !worked => return false,
             None if row["type"] == "USER_INPUT" => return false,
             Some(AgyStep::Ignore | AgyStep::Answer) | None => {}

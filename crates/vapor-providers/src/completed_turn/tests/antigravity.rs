@@ -363,6 +363,16 @@ fn an_answer_is_a_stop_on_the_way_while_a_task_or_an_agent_of_the_request_goes_o
         let text = format!("A file\n\n\n\n\n{}", beside("DONE", "three"));
         step("GENERIC", "DONE", &text)
     };
+    let go_on = || step("USER_INPUT", "DONE", crate::interrupted::CONTINUE_PROMPT);
+    let written = |rows: Vec<Value>| -> String {
+        (rows.into_iter().enumerate())
+            .map(|(number, mut row)| {
+                row["step_index"] = number.into();
+                row["created_at"] = format!("2026-12-13T01:00:{number:02}Z").into();
+                format!("{row}\n")
+            })
+            .collect()
+    };
     for (work, goes_on) in [
         (vec![], false),
         (vec![task()], true),
@@ -374,17 +384,23 @@ fn an_answer_is_a_stop_on_the_way_while_a_task_or_an_agent_of_the_request_goes_o
         (vec![quoted()], false),
         // A server from an earlier request.
         (vec![task(), answer(), request()], false),
+        // Vapor's word to go on after a server error is no request of its own.
+        (vec![task(), go_on()], true),
+        (vec![task(), news("one/task-1"), go_on()], false),
+        (vec![task(), answer(), request(), go_on()], false),
     ] {
-        let rows = [vec![request()], work, vec![answer()]].concat();
-        let mut text = String::new();
-        for (number, mut row) in rows.into_iter().enumerate() {
-            row["step_index"] = number.into();
-            row["created_at"] = format!("2026-12-13T01:00:{number:02}Z").into();
-            text.push_str(&format!("{row}\n"));
-        }
+        let text = written([vec![request()], work, vec![answer()]].concat());
         let turn = antigravity_completed_turn(&text, Some(&text)).unwrap();
         assert_eq!(turn.has_active_background, goes_on, "{text}");
     }
+    // News behind the answer wakes the agent up again. One file can have it a moment earlier.
+    let before = vec![request(), task(), answer()];
+    let after = written([before.clone(), vec![news("one/task-1")]].concat());
+    let turn = antigravity_completed_turn(&after, Some(&after)).unwrap();
+    assert_eq!(turn.assistant_response, "It runs.");
+    assert!(turn.has_active_background);
+    let before = written(before);
+    assert_eq!(antigravity_completed_turn(&before, Some(&after)), None);
 }
 
 #[test]

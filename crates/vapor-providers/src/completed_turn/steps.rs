@@ -146,7 +146,9 @@ impl Step {
 pub(super) mod tests {
     use super::*;
     use crate::completed_turn::antigravity_completed_turn;
-    use crate::interrupted::{agy_continues_handoff, antigravity_turn_failure, handoff_progress};
+    use crate::interrupted::{
+        CONTINUE_PROMPT, agy_continues_handoff, antigravity_turn_failure, handoff_progress,
+    };
     use proptest::prelude::*;
     use proptest::sample::{Index, select};
     use vapor_proto::ProviderKind;
@@ -246,6 +248,7 @@ pub(super) mod tests {
                     }
                     "PLANNER_RESPONSE" if calls => step["tool_calls"] = json!([{"name": "edit"}]),
                     "PLANNER_RESPONSE" => step["status"] = status.into(),
+                    "USER_INPUT" if calls => step["content"] = CONTINUE_PROMPT.into(),
                     _ => {}
                 }
                 step
