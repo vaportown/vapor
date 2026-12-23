@@ -13,7 +13,6 @@ use super::{
 use crate::antigravity::parse_rfc3339_to_unix_secs;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -96,7 +95,7 @@ impl Origin {
 }
 
 /// The last message of the conversation in `file` below `profile`: when it was said, and its ID.
-/// A refusal at a limit is none.
+/// A refusal at a limit is none, because it can come into the original after a copy was made.
 pub(super) fn last_message(profile: &Path, file: &Path) -> Option<(String, String)> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -117,31 +116,9 @@ pub(super) fn last_message(profile: &Path, file: &Path) -> Option<(String, Strin
     last.ok()?
 }
 
-/// The IDs of the last answer in the original at `found` and of all that came after it.
-fn since_the_last_answer(found: &FoundConversation) -> Vec<String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row {
-        #[serde(rename = "type")]
-        kind: String,
-        uuid: String,
-        #[serde(default)]
-        is_api_error_message: bool,
-    }
-    let ids = RefCell::new(Vec::new());
-    if let Ok(file) = open_profile_transcript(&found.profile, &found.path) {
-        let _ = last_in_transcript(file, |line| {
-            let row = serde_json::from_slice::<Row>(line).ok()?;
-            ids.borrow_mut().push(row.uuid);
-            (row.kind == "assistant" && !row.is_api_error_message).then_some(())
-        });
-    }
-    ids.into_inner()
-}
-
-/// Whether the copy at `found` was made with one of the messages `ids` of its original in it. A
-/// copy has only what came after the last compaction, but always the last message at that time.
-fn holds(found: &FoundConversation, ids: &[String]) -> bool {
+/// Whether the copy at `found` was made with message `uuid` of its original in it. A copy has
+/// only what came after the last compaction, but always the last message at that time.
+fn holds(found: &FoundConversation, uuid: &str) -> bool {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row {
@@ -161,7 +138,7 @@ fn holds(found: &FoundConversation, ids: &[String]) -> bool {
             continue;
         };
         match row.forked_from {
-            Some(from) if ids.contains(&from.message_uuid) => return true,
+            Some(from) if from.message_uuid == uuid => return true,
             // The copied messages come first.
             None if row.uuid.is_some() => return false,
             _ => {}
@@ -218,10 +195,9 @@ fn answered(found: &FoundConversation) -> bool {
 
 /// Follows conversation `id` through the copies in `profiles` to where it goes on. That is one
 /// place, unless the agent worked in several copies. The one with the newest message comes
-/// first. When the agent answered in the original after a copy was made, the copy is another
-/// conversation. A request without an answer doesn't count: at a limit, the client can write it
-/// and its refusal into the original when the copy is made already. With `moved`, only the
-/// copies count that were made for another account, and not the branches that a person made.
+/// first. When somebody went on in the original after a copy was made, the copy is another
+/// conversation. With `moved`, only the copies count that were made for another account, and
+/// not the branches that a person made.
 pub fn goes_on(profiles: &[PathBuf], id: &str, moved: bool) -> Vec<Place> {
     let origins = origins(profiles);
     let file = |id: &str| find_conversation_anywhere(profiles, id);
@@ -230,26 +206,22 @@ pub fn goes_on(profiles: &[PathBuf], id: &str, moved: bool) -> Vec<Place> {
     let mut chain: Vec<(&str, usize)> = vec![(id, 0)];
     let mut last = Vec::new();
     while let Some(&(from, _)) = chain.get(last.len()) {
-        let found = file(from);
-        let latest = found
-            .as_ref()
-            .map(since_the_last_answer)
-            .unwrap_or_default();
+        let said = file(from).and_then(|found| last_message(&found.profile, &found.path));
         for (copy, origin) in &origins {
             let holds_all =
-                || latest.is_empty() || file(copy).is_some_and(|found| holds(&found, &latest));
+                |(_, uuid): &(String, String)| file(copy).is_some_and(|found| holds(&found, uuid));
             let other = || {
                 owner(from).is_some_and(|had| origin.owner.as_ref().is_some_and(|has| has != had))
             };
             if origin.from.as_deref() == Some(from)
                 && chain.iter().all(|(known, _)| known != copy)
                 && (!moved || other())
-                && holds_all()
+                && said.as_ref().is_none_or(holds_all)
             {
                 chain.push((copy, last.len()));
             }
         }
-        last.push(found.and_then(|found| last_message(&found.profile, &found.path)));
+        last.push(said);
     }
     if chain.len() == 1 && file(id).is_none() {
         return Vec::new();
@@ -361,17 +333,16 @@ mod tests {
         path
     }
 
-    /// Adds what the client writes when it sends `asks` and the login is at its limit: that
-    /// request, unless the limit comes in the middle of a turn, and the refusal.
+    /// Adds the refusal of a login at its limit, and before it the request `asks` that it refused.
+    /// In the middle of a turn there is none.
     fn refuse(path: &Path, asks: Option<&str>, at: &str) {
         let mut rows = fs::read_to_string(path).unwrap();
-        for (kind, uuid) in [("user", asks), ("assistant", Some("a refusal"))] {
-            let refusal = kind == "assistant";
-            let row =
-                json!({"type": kind, "uuid": uuid, "timestamp": at, "isApiErrorMessage": refusal});
-            rows += &uuid.map_or_else(String::new, |_| format!("\n{row}"));
+        if let Some(uuid) = asks {
+            let row = json!({"type": "user", "uuid": uuid, "timestamp": at});
+            rows += &format!("\n{row}");
         }
-        fs::write(path, rows).unwrap();
+        let row = json!({"type": "assistant", "uuid": "a refusal", "timestamp": at, "isApiErrorMessage": true});
+        fs::write(path, rows + &format!("\n{row}")).unwrap();
     }
 
     const EIGHT: &str = "2026-12-23T08:00:00.000Z";
@@ -414,38 +385,20 @@ mod tests {
         assert_eq!(ids(6), Some(vec![id(6), id(7)]));
     }
 
-    /// Claude Code can show a refusal before it is in the file. Then the original gets it after
-    /// Vapor made the copy, and also the request, when that was refused at once.
+    /// Claude Code can show a refusal before it is in the file. Vapor has made the copy by then, so
+    /// only the original gets it.
     #[test]
-    fn what_a_login_refused_in_the_original_does_not_end_the_way_to_the_copy() {
+    fn a_late_refusal_in_the_original_does_not_end_the_way_to_the_copy() {
         let root = tempfile::tempdir().unwrap();
         let (a, b) = (root.path().join("a"), root.path().join("b"));
-        write(&b, (2, "b"), Some(1), &[EIGHT], &[FOUR]);
-        let ids = || {
-            let places = goes_on(&[a.clone(), b.clone()], &id(1), true).into_iter();
-            places.map(|place| place.ids).collect::<Vec<_>>()
-        };
-        for asks in [None, Some("the next request")] {
-            let old = write(&a, (1, "a"), None, &[], &[EIGHT]);
-            refuse(&old, asks, NOON);
-            assert_eq!(ids(), [vec![id(1), id(2)]], "{asks:?}");
+        refuse(&write(&a, (1, "a"), None, &[], &[EIGHT]), None, NOON);
+        // At first nobody says anything in the copy. Then the agent answers there.
+        for said in [&[][..], &[SIX]] {
+            write(&b, (2, "b"), Some(1), &[EIGHT], said);
+            let places = goes_on(&[a.clone(), b.clone()], &id(1), true);
+            let ids: Vec<_> = places.into_iter().map(|place| place.ids).collect();
+            assert_eq!(ids, [vec![id(1), id(2)]], "{said:?}");
         }
-        // After an answer in the original, the copy is another conversation.
-        let old = write(&a, (1, "a"), None, &[], &[EIGHT, NOON]);
-        refuse(&old, Some("the next request"), SIX);
-        assert_eq!(ids(), [vec![id(1)]]);
-        // Nobody said anything in the copy yet, so it has all that its original has.
-        let old = write(&a, (1, "a"), None, &[], &[EIGHT]);
-        refuse(&old, None, NOON);
-        write(&b, (2, "b"), Some(1), &[EIGHT], &[]);
-        assert_eq!(ids(), [vec![id(1), id(2)]]);
-        // Nobody answered in either one, and the newest request stands in the original.
-        let old = write(&a, (1, "a"), None, &[], &[EIGHT]);
-        refuse(&old, Some("the next request"), SIX);
-        let copy = write(&b, (2, "b"), Some(1), &[EIGHT], &[]);
-        assert_eq!(ids(), [vec![id(1)]]);
-        refuse(&copy, Some("the last request"), "2026-12-23T19:00:00.000Z");
-        assert_eq!(ids(), [vec![id(1), id(2)]]);
     }
 
     /// Vapor 0.7.85 opened the same conversation again after a move, so it went on twice.
