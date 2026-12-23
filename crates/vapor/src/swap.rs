@@ -5422,6 +5422,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 followup_cancel.cancel();
                 if interrupted {
                     continuation.client_replaced(now_ms);
+                }
+                if policy.changed_by_person(last_policy) {
                     answerer.yield_current();
                     active.copier.yield_current();
                 }
