@@ -106,6 +106,21 @@ fn talks(session: &str, client: &str, talk: &str) -> TaskRecord {
     task
 }
 
+impl Eyes {
+    /// Hold the answer from a real file without blocking a thread or the test clock.
+    pub(crate) async fn hold_read(&mut self) -> tokio::sync::oneshot::Sender<()> {
+        self.due().await;
+        let read = self.start();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        self.reading = Some(Box::pin(async move {
+            let answer = read.await;
+            wait.await.unwrap();
+            answer
+        }));
+        release
+    }
+}
+
 /// A screen and what it shows.
 struct Screen {
     feed: Feed,
@@ -256,6 +271,25 @@ async fn a_session_that_moves_goes_on_with_its_new_record() {
     bed.asks_codex(OTHER, "Three");
     assert!(screen.next().await);
     assert_eq!(screen.words("a"), ["Two", "Three"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
+    let bed = Bed::new().await;
+    let mut eyes = Eyes::new(&bed.state, None);
+    bed.look(None, &["a"]);
+    let first = eyes.news().await;
+    assert_eq!(first.len(), 1);
+
+    bed.asks(TALK, "Two");
+    let release = eyes.hold_read().await;
+    assert_eq!(eyes.all(), first);
+    eyes.forget(&["a".into()]);
+    release.send(()).unwrap();
+    assert!(eyes.news().await.is_empty());
+    assert!(eyes.all().is_empty());
+    // A closed session still in view gets a fresh look.
+    assert_eq!(eyes.news().await[0].moments.len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
