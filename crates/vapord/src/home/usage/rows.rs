@@ -6,7 +6,7 @@
 use super::Banked;
 use crate::auto_claim::unattended_allowed;
 use crate::http::DEFAULT_HOLD_REASON;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use vapor_core::codes::codes;
@@ -20,11 +20,13 @@ use vapor_proto::home::{
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
-    ProviderKind, QuotaWindow, UsageReading,
+    ProviderKind, QuotaWindow, UsageReading, UsageSnapshot,
 };
 use vapor_providers::codex_rpc::{AUTO_CLAIM_COOLDOWN_SECS, automatic_claim_after};
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::{duplicate_readiness, signed_out_of_codex};
+
+const WEEK: Secs = 7 * 24 * 3_600;
 
 /// What each login's limits read over the last week.
 pub(super) type History = BTreeMap<AccountId, Vec<UsageReading>>;
@@ -70,19 +72,17 @@ impl Facts {
             let name = row.last_email().unwrap_or(&row.label);
             (client(row.provider), row.id.0.as_str(), name)
         }));
-        let mut counted = BTreeSet::<&str>::new();
         let mut meters = BTreeMap::<Client, Vec<Meter>>::new();
         let mut listed = Vec::new();
         for row in &self.rows {
             let kept = self.reserve && !leaves_reserve(row, &holders, now);
             let state = state(row, kept, now);
-            // Two harnesses of one login share its allowance.
-            let usable = !matches!(state, LoginState::SignedOut | LoginState::OnHold { .. })
-                && !duplicate_readiness(&row.readiness)
-                && !row.same_login_as().any(|id| counted.contains(id));
-            if usable {
-                counted.insert(row.id.0.as_str());
-            }
+            let usable = match state {
+                LoginState::SignedOut | LoginState::OnHold { .. } => false,
+                // Work gets there only by a switch.
+                LoginState::Parked => self.switches,
+                _ => !duplicate_readiness(&row.readiness),
+            };
             let (resets, itself) = self.resets(row, now);
             let codex = row.provider == ProviderKind::Codex;
             let claim_after = if codex && itself && !resets.is_empty() {
@@ -130,7 +130,7 @@ impl Facts {
                 name: row.display_name().to_owned(),
                 code: codes.get(row.id.0.as_str()).cloned().unwrap_or_default(),
                 plan: row.login_plan().map(str::to_owned),
-                windows: windows(row, now),
+                windows: windows(row, meter.readings.last().filter(|_| codex), now),
                 speed: tenths(RECENT),
                 usual_speed: tenths(USUAL).filter(|_| two_days),
                 sessions: row.active_sessions,
@@ -149,7 +149,15 @@ impl Facts {
                 state,
             };
             listed.push(((back, rank_key(row, now)), login));
-            meters.entry(client(row.provider)).or_default().push(meter);
+            let meters = meters.entry(client(row.provider)).or_default();
+            // Two entries of one login share its week, and what one uses shows in both.
+            let twin = |other: &&mut Meter| row.same_login_as().any(|id| id == other.id);
+            let works = |meter: &Meter| (meter.usable, !meter.parked);
+            match meters.iter_mut().find(twin) {
+                Some(other) if works(other) < works(&meter) => *other = meter,
+                Some(_) => {}
+                None => meters.push(meter),
+            }
         }
         listed.sort_by(|(a, _), (b, _)| a.cmp(b));
         let logins: Vec<_> = listed.into_iter().map(|(_, login)| login).collect();
@@ -238,20 +246,35 @@ fn readings(row: &AccountRecord, known: &[UsageReading], now: Secs) -> Vec<Usage
         last.to_secs = last.from_secs;
     }
     if let Some(usage) = &row.usage
-        && let Some(weekly) = &usage.weekly
         && usage.observed_at_secs <= latest
         && readings
             .last()
             .is_none_or(|last| last.to_secs < usage.observed_at_secs)
     {
-        readings.push(UsageReading {
-            from_secs: usage.observed_at_secs,
-            to_secs: usage.observed_at_secs,
-            weekly: weekly.clone(),
-            five_hour: usage.five_hour.clone(),
-        });
+        let (weekly, five_hour) = limits(usage);
+        if let Some(weekly) = weekly {
+            readings.push(UsageReading {
+                from_secs: usage.observed_at_secs,
+                to_secs: usage.observed_at_secs,
+                weekly: weekly.clone(),
+                five_hour: five_hour.cloned(),
+            });
+        } else if let Some(last) = readings.last_mut().filter(|_| five_hour.is_some()) {
+            // Codex can report its five hours alone. They count at once, and the week stays as
+            // old as it is.
+            last.five_hour = five_hour.cloned();
+        }
     }
     readings
+}
+
+/// The limit for the week, and the one for five hours. A plan with a single limit for the month
+/// reports it in place of the five hours.
+fn limits(usage: &UsageSnapshot) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
+    match (&usage.weekly, &usage.five_hour) {
+        (None, Some(month)) if month.window_secs > WEEK => (Some(month), None),
+        (week, five_hours) => (week.as_ref(), five_hours.as_ref()),
+    }
 }
 
 fn state(row: &AccountRecord, kept: bool, now: Secs) -> LoginState {
@@ -295,8 +318,9 @@ fn empty_until(row: &AccountRecord, now: Secs) -> Option<Secs> {
     account_limit_until(row, now).max(lifts_at(&row.readiness))
 }
 
-/// The limits that every model shares come first.
-fn windows(row: &AccountRecord, now: Secs) -> Vec<Window> {
+/// The limits that every model shares come first. The five hours can be read alone, and the
+/// week is the one from the reading before then.
+fn windows(row: &AccountRecord, before: Option<&UsageReading>, now: Secs) -> Vec<Window> {
     let Some(usage) = &row.usage else {
         return Vec::new();
     };
@@ -312,11 +336,17 @@ fn windows(row: &AccountRecord, now: Secs) -> Vec<Window> {
             only,
         }
     };
-    let week = usage.weekly.iter().map(|w| show("Week".into(), None, w));
-    let five_hours = usage
-        .five_hour
-        .iter()
-        .map(|w| show(FIVE_HOURS.into(), None, w));
+    let (week, five_hours) = limits(usage);
+    let before = before.filter(|_| five_hours.is_some());
+    let week = week.or(before.map(|before| &before.weekly)).map(|w| {
+        let name = if w.window_secs > WEEK {
+            "Month"
+        } else {
+            "Week"
+        };
+        show(name.into(), None, w)
+    });
+    let five_hours = five_hours.map(|w| show(FIVE_HOURS.into(), None, w));
     let models = usage.groups.iter().filter_map(|group| {
         let own = |family: &Family| {
             family.client() == client(row.provider)
@@ -326,7 +356,7 @@ fn windows(row: &AccountRecord, now: Secs) -> Vec<Window> {
         let week = group.weekly.as_ref()?;
         Some(show(format!("{} week", family.name()), Some(family), week))
     });
-    week.chain(five_hours).chain(models).collect()
+    week.into_iter().chain(five_hours).chain(models).collect()
 }
 
 /// Percent left. `0%` says that nothing is left, so a rest below one percent shows as 1%.
@@ -343,9 +373,7 @@ mod tests {
     use vapor_core::lease::PoolLedger;
     use vapor_core::ranking::hold_readiness;
     use vapor_proto::home::Outlook;
-    use vapor_proto::{
-        AcquireLeaseRequest, HostId, ModelTier, QuotaGroup, SessionId, UsageSnapshot,
-    };
+    use vapor_proto::{AcquireLeaseRequest, HostId, ModelTier, QuotaGroup, SessionId};
 
     const NOW: Secs = 1_800_000_000;
     const HOUR: Secs = 3_600;

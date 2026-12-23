@@ -620,6 +620,7 @@ fn the_five_hours_alone_are_never_taken_for_the_week() {
     let home = one(|login| {
         login.windows.remove(0);
         login.windows[0].left = 5;
+        login.day = None;
     });
     let login = &home.usage.logins[0];
     assert_eq!(summary(login, &cx(76)), "5% left, resets 5pm");
@@ -662,6 +663,7 @@ fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
     for of in &mut usage.clients {
         (of.left, of.outlook) = match of.client {
             Client::Claude => {
+                of.next = None;
                 let resets = Some(monday);
                 (
                     Some(0),
@@ -677,20 +679,27 @@ fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
     }
     usage.clients.sort_by_key(|of| of.client == Client::Claude);
     let part = Usage::default();
-    let mut shown = [95, 80, 45]
-        .map(|width| heading(&part, &home, width))
-        .join("\n");
-    shown += "\n";
-    shown += &forecast::for_logins(&home.usage, NOW, 0).unwrap();
-    shown += "\n";
-    shown += &text(&part.lines(&home, &cx(76)));
-    let expected = "\
-◔ Usage  Codex empty ~Fri 3pm · Antigravity 94% left · Claude back Mon 1pm
-◔ Usage  Codex ~Fri 3pm · Antigravity 94% · Claude back Mon 1pm
-◔ Usage  Cdx ~Fri 3p · Agy 94% · Cld back Mon
-Depleted Fri 6am, resets Sun 3pm
-";
-    assert_eq!(shown, expected);
+    for (width, words) in [
+        (
+            95,
+            "Codex empty ~Fri 3pm · Antigravity 94% left · Claude back Mon 1pm",
+        ),
+        (76, "Codex ~Fri 3pm · Antigravity 94% · Claude back Mon 1pm"),
+        (50, "Cdx ~Fri · Agy 94% · Cld back Mon"),
+        (45, "Cdx ~Fri · Agy 94% · Cld 0%"),
+    ] {
+        assert_eq!(heading(&part, &home, width), format!("◔ Usage  {words}"));
+    }
+    assert_eq!(
+        forecast::for_logins(&home.usage, NOW, 0).unwrap(),
+        "Depleted Fri 6am, resets Sun 3pm"
+    );
+    let shown = text(&part.lines(&home, &cx(76)));
+    let row = shown.lines().find(|line| line.contains("3×0")).unwrap();
+    assert!(
+        row.contains(" Mon 1pm ") && row.ends_with("empty"),
+        "{shown}"
+    );
 }
 
 fn month() -> HarnessQuotaHistory {

@@ -98,13 +98,14 @@ pub fn limit<'a>(login: &Login, window: &'a Window, now: Secs) -> Limit<'a> {
 /// the use goes on in the same way after that.
 fn runs_out(curve: &Curve, resets: Option<Secs>) -> Option<Secs> {
     let later = || {
-        let [.., before, last] = curve.ahead[..] else {
-            return None;
-        };
-        let used = before.checked_sub(last)?;
-        let end = curve.read + curve.ahead.len() as Secs * curve.step;
-        let more = (Secs::from(last) * curve.step).checked_div(used.into())?;
-        Some(end + more)
+        // The last of it can go between two points, and at the second one the login is full
+        // again.
+        let used = curve.ahead.iter().take_while(|left| **left < 1_000).count();
+        let mut points = curve.past.iter().chain(&curve.ahead[..used]);
+        let last = Secs::from(*points.next_back()?);
+        let before = Secs::from(*points.next_back()?);
+        let more = (last * curve.step).checked_div(before.checked_sub(last)?)?;
+        Some(curve.read + used as Secs * curve.step + more)
     };
     let at = empty_at(curve).or_else(later)?;
     resets.is_none_or(|resets| at < resets).then_some(at)
@@ -326,7 +327,7 @@ mod tests {
         assert_eq!(word(&fast, NOW + LATE + 1), None, "the reading is old");
 
         // It would be empty after an hour and three quarters.
-        let refilled = |minutes| login(&[210, 90, 1_000], Some(NOW + minutes * 60));
+        let refilled = |minutes: Secs| login(&[210, 90, 1_000], Some(NOW + minutes * 60));
         assert_eq!(word(&refilled(105), NOW).as_deref(), Some("lasts"));
         assert_eq!(word(&refilled(115), NOW).as_deref(), Some("~1h45"));
         // It resets before the first point of its forecast.
