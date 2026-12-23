@@ -1236,6 +1236,15 @@ impl DaemonState {
             crate::home::sessions::note(self, task);
             self.name_session(task, None);
         }
+        let is_over = match &event {
+            PoolEvent::TaskUpdated(task) => {
+                matches!(task.state, TaskState::Exited | TaskState::Failed)
+            }
+            event => matches!(event, PoolEvent::TaskRemoved { .. }),
+        };
+        if is_over {
+            crate::home::usage::session_ended(self);
+        }
         let _ = self.inner.events.send(event);
         crate::home::touch(self);
         seq
