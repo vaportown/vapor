@@ -82,6 +82,15 @@ pub(crate) struct NotificationNotes {
 }
 
 impl NotificationNotes {
+    fn ask_readers(&self) -> BTreeSet<String> {
+        self.ask_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// A session that starts again may ask for the same thing.
     fn forget(&self, id: &str) {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,6 +367,17 @@ pub(crate) fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
     }
 }
 
+pub(crate) fn reset_asks(
+    state: &DaemonState,
+    db: &VaporStore,
+    session: &str,
+) -> Result<(), String> {
+    let readers = state.notifications().ask_readers();
+    db.reset_session_asks(write(state, None, "", Trust::Internal), session, &readers)?;
+    wake_readers(state, db);
+    Ok(())
+}
+
 /// One clock tick at `at`: every record whose expiry or snooze end has come takes its
 /// step. Withdraw requests that ended with their session. Return how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
@@ -376,18 +396,20 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     changed += withdraw_ended(state, &db)?;
     // Let the waiting command read the answer first, including when it
     // reconnects after an update. A stopped command leaves no reader.
-    {
-        let readers = state
-            .notifications()
-            .ask_delivery
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for row in db.pending_ask_answers(at.millis().saturating_sub(2_000))? {
-            if readers.contains_key(&row.id) {
-                continue;
+    let pending = db.pending_ask_answers(at.millis().saturating_sub(2_000))?;
+    let waiting = db.asks_waiting_after_reset()?;
+    let readers = state.notifications().ask_readers();
+    for id in waiting {
+        if !readers.contains(&id) {
+            let w = write(state, None, "", Trust::Internal);
+            if let Ok(Some(_)) = db.notification_step(w, &id, &Step::Resolve(Reason::Withdrawn))? {
+                changed += 1;
             }
+        }
+    }
+    for row in pending {
+        if !readers.contains(&row.id) {
             state.queue_ask_answer(&row).map_err(|e| e.to_string())?;
-            db.finish_ask_answer(&row.id)?;
         }
     }
     if changed > 0 {
@@ -585,8 +607,13 @@ fn found(db: &VaporStore, id: &str) -> Result<NotificationRow, Refused> {
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such notification"))
 }
 
-async fn show(State(state): State<DaemonState>, Path(id): Path<String>) -> Response {
-    on_pool(state, move |_, db| Ok(found(db, &id)?.to_json())).await
+async fn show(
+    State(state): State<DaemonState>,
+    method: axum::http::Method,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    Path(id): Path<String>,
+) -> Response {
+    read_record(state, method, peer.map(|p| p.0.0), id, None).await
 }
 
 // Dropping a cancelled request leaves the answer for its session.
@@ -658,7 +685,20 @@ async fn wait(
         }
         Err(refused) => return refused.into_response(),
     }
-    let peer = peer.map(|p| p.0.0);
+    read_record(state, method, peer.map(|p| p.0.0), id, Some(wait)).await
+}
+
+/// A direct read and a long poll both give the asking session the answer.
+/// A status probe with wait=0, a HEAD, or a read by another session never does.
+async fn read_record(
+    state: DaemonState,
+    method: axum::http::Method,
+    peer: Option<Peer>,
+    id: String,
+    wait: Option<u64>,
+) -> Response {
+    let show = wait.is_none();
+    let wait = wait.unwrap_or(0);
     let mut reader = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
     let mut head = state.event_log().follow();
@@ -667,25 +707,29 @@ async fn wait(
         let read = {
             let (state, id) = (state.clone(), id.clone());
             let waiting = reader.is_some();
-            let poll = wait > 0 && method == axum::http::Method::GET;
+            let get = method == axum::http::Method::GET;
             crate::blocking::run(move || -> Result<_, Refused> {
                 let db = state.vapor_store().map_err(unavailable)?;
                 let row = found(&db, &id)?;
                 let own = waiting
-                    || (poll
+                    || (get
+                        && (wait > 0 || (show && row.life.resolution.is_some()))
                         && row.content.refs.session.as_deref().is_some_and(|session| {
-                            row.key.starts_with(&format!("session/{session}/ask/"))
+                            (row.key.starts_with(&format!("session/{session}/ask/"))
+                                || row.key == format!("session/{session}/waiting/{id}"))
                                 && from_session(&state, peer, session).is_ok()
                         }));
-                Ok((
-                    own,
+                let value = if show {
+                    row.to_json()
+                } else {
                     json!({
                         "id": row.id,
                         "state": row.life.state,
                         "resolution": row.life.resolution,
                         "updated": row.life.updated,
-                    }),
-                ))
+                    })
+                };
+                Ok((own, value))
             })
             .await
             .map_err(unavailable)
@@ -707,7 +751,7 @@ async fn wait(
                 id: id.clone(),
             });
         }
-        if value["state"] == "resolved" || state.event_log().is_closing() {
+        if show || value["state"] == "resolved" || state.event_log().is_closing() {
             if let Some(reader) = reader {
                 return crate::inbox::ask_answer_response(value, move || reader.received());
             }
@@ -1276,10 +1320,7 @@ mod tests {
         use tower::ServiceExt;
         let (state, record) = adopted("s1").await;
         let db = state.vapor_store().unwrap();
-        let router = routes()
-            .layer(Extension(Writer::Person))
-            .layer(Extension(HostRule::Socket))
-            .with_state(state.clone());
+        let router = ask_routes(&state);
         let ask = async |req: &str, choices: &[&str]| {
             let mut body = json!({"request_id":req, "title":"Which branch?", "session":"s1"});
             if !choices.is_empty() {
@@ -1289,29 +1330,11 @@ mod tests {
                     "answer_path":"mailbox",
                 });
             }
-            let request = axum::http::Request::post("/notifications")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            let reply = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(reply.status(), StatusCode::OK);
-            let bytes = to_bytes(reply.into_body(), 65536).await.unwrap();
-            let value: Value = serde_json::from_slice(&bytes).unwrap();
-            value["notification"]["id"].as_str().unwrap().to_owned()
+            post_ask(&state, body).await.id
         };
         let answer = |id: &str| {
             let row = db.notification(id).unwrap().unwrap();
-            let step = Step::Answer {
-                given: Given {
-                    action: "reply".into(),
-                    value: None,
-                    text: Some("Use staging.".into()),
-                },
-                seen: Some(row.life.updated),
-            };
-            person_step(&state, &db, &row, &step)
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            reply_to(&state, &row, Some("Use staging."));
         };
         let poll = async |id: &str| {
             let request = axum::http::Request::get(format!("/notifications/{id}/answer?wait=60"))
@@ -1349,7 +1372,6 @@ mod tests {
         answer(&first);
         // The read completes but nobody collects the response body.
         drop(poll(&first).await);
-        let later = || Timestamp::from_millis(now().millis() + 30_000);
         tick(&state, later()).unwrap();
         tick(&state, later()).unwrap();
         let lines = db.inbox(&record).unwrap();
@@ -1392,6 +1414,224 @@ mod tests {
         );
         assert_ne!(one, two);
         assert_eq!(db.needs_you_count().unwrap(), 2);
+    }
+
+    fn ask_routes(state: &DaemonState) -> Router {
+        routes()
+            .layer(Extension(Writer::Person))
+            .layer(Extension(HostRule::Socket))
+            .with_state(state.clone())
+    }
+
+    async fn open_ask(state: &DaemonState, id: &str) -> NotificationRow {
+        let mut options: Value = serde_json::from_str(TEXT_REQUEST).unwrap();
+        options["expires"] = json!(Timestamp::from_millis(now().millis() + 600_000));
+        post_ask(
+            state,
+            json!({
+                "request_id":id, "key":format!("branch-{id}"), "title":"Which branch?",
+                "session":"s1", "request":options
+            }),
+        )
+        .await
+    }
+
+    async fn post_ask(state: &DaemonState, ask: Value) -> NotificationRow {
+        use tower::ServiceExt;
+        let request = axum::http::Request::post("/notifications")
+            .body(axum::body::Body::from(ask.to_string()))
+            .unwrap();
+        let reply = ask_routes(state).oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 65536)
+            .await
+            .unwrap();
+        let opened: Value = serde_json::from_slice(&bytes).unwrap();
+        state
+            .vapor_store()
+            .unwrap()
+            .notification(opened["notification"]["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn reply_to(state: &DaemonState, row: &NotificationRow, text: Option<&str>) {
+        let given = Given {
+            action: if text.is_some() { "reply" } else { "dismiss" }.into(),
+            value: None,
+            text: text.map(str::to_owned),
+        };
+        let step = Step::Answer {
+            given,
+            seen: Some(row.life.updated),
+        };
+        person_step(state, &state.vapor_store().unwrap(), row, &step)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn read_ask(state: &DaemonState, path: String) -> Value {
+        use tower::ServiceExt;
+        let request = axum::http::Request::get(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let reply = ask_routes(state).oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 65536)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn later() -> Timestamp {
+        Timestamp::from_millis(now().millis() + 30_000)
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn second_look_a_fresh_conversation_is_not_told_an_answer_to_the_one_before() {
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let row = post_ask(
+            &state,
+            json!({
+                "request_id":"a", "title":"Delete the old branch?", "session":"s1"
+            }),
+        )
+        .await;
+        // The clock may already have picked up a different answer when /clear arrives.
+        let other = open_ask(&state, "b").await;
+        reply_to(&state, &other, Some("Yes."));
+        let pending = db.pending_ask_answers(later().millis()).unwrap().remove(0);
+        state.reset_session_inbox("s1").unwrap();
+        assert_eq!(
+            db.notification(&row.id)
+                .unwrap()
+                .unwrap()
+                .life
+                .resolution
+                .unwrap()
+                .reason,
+            Reason::Withdrawn
+        );
+        let given = Given {
+            action: "reply".into(),
+            value: None,
+            text: Some("Yes, delete it.".into()),
+        };
+        let step = Step::Answer { given, seen: None };
+        assert!(person_step(&state, &db, &row, &step).unwrap().is_err());
+        assert_eq!(
+            state.queue_ask_answer(&pending).unwrap(),
+            crate::inbox::Queued::NoSession
+        );
+        tick(&state, later()).unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn after_reset_only_the_waiting_caller_gets_the_answer() {
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        for (id, answer) in [("reply", Some("Yes.")), ("dismiss", None), ("lost", None)] {
+            let row = open_ask(&state, id).await;
+            {
+                let waiting = read_ask(&state, format!("/notifications/{}/answer?wait=60", row.id));
+                tokio::pin!(waiting);
+                while !state.notifications().ask_readers().contains(&row.id) {
+                    tokio::select! {
+                        _ = &mut waiting => panic!("still waiting for the person"),
+                        () = tokio::task::yield_now() => {}
+                    }
+                }
+                state.reset_session_inbox("s1").unwrap();
+                tick(&state, later()).unwrap();
+                assert_eq!(db.needs_you_count().unwrap(), 1);
+                if id != "lost" {
+                    reply_to(&state, &row, answer);
+                    assert!(db.pending_ask_answers(later().millis()).unwrap().is_empty());
+                    let reply = waiting.await;
+                    assert_eq!(reply["resolution"]["text"].as_str(), answer);
+                    if answer.is_none() {
+                        assert_eq!(reply["resolution"]["action"], "dismiss");
+                    }
+                }
+            }
+            tick(&state, later()).unwrap();
+            assert_eq!(db.needs_you_count().unwrap(), 0);
+            assert!(db.inbox(&record).unwrap().is_empty());
+        }
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn a_dismissal_or_a_direct_read_never_starts_an_inbox_turn() {
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let dismissed = open_ask(&state, "dismiss").await;
+        reply_to(&state, &dismissed, None);
+        assert!(db.pending_ask_answers(later().millis()).unwrap().is_empty());
+        for (id, queued) in [("early", false), ("late", true)] {
+            let row = open_ask(&state, id).await;
+            reply_to(&state, &row, Some("Yes."));
+            if queued {
+                tick(&state, later()).unwrap();
+                assert_eq!(db.inbox(&record).unwrap().len(), 1);
+            }
+            // Reading from outside this session gives no receipt.
+            let path = format!("/notifications/{}", row.id);
+            let outside = show(
+                State(state.clone()),
+                axum::http::Method::GET,
+                Some(Extension(ConnectInfo(Peer::Unknown))),
+                Path(row.id.clone()),
+            )
+            .await;
+            let bytes = axum::body::to_bytes(outside.into_body(), 65536)
+                .await
+                .unwrap();
+            let viewed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(viewed["resolution"]["text"], "Yes.");
+            assert_eq!(
+                db.pending_ask_answers(later().millis()).unwrap().is_empty(),
+                queued
+            );
+            assert_eq!(db.inbox(&record).unwrap().is_empty(), !queued);
+            let shown = read_ask(&state, path).await;
+            assert_eq!(shown["resolution"]["text"], "Yes.");
+            while state.notifications().ask_readers().contains(&row.id) {
+                tokio::task::yield_now().await;
+            }
+            tick(&state, later()).unwrap();
+            assert!(db.inbox(&record).unwrap().is_empty());
+        }
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn a_closed_session_gets_its_answer_on_reopening() {
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let row = open_ask(&state, "closed").await;
+        let mut task = state.get_task(&record).unwrap();
+        let mut closed = task.clone();
+        closed.state = TaskState::Exited;
+        state.hold_tasks().upsert(closed);
+        tick(&state, later()).unwrap();
+        reply_to(&state, &row, Some("Yes."));
+        tick(&state, later()).unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
+        assert_eq!(db.pending_ask_answers(later().millis()).unwrap().len(), 1);
+        task.session_id = Some(SessionId("s2".into()));
+        state.hold_tasks().upsert(task);
+        tick(&state, later()).unwrap();
+        tick(&state, later()).unwrap();
+        let lines = db.inbox(&record).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].wrapper_session, "s2");
+        assert!(lines[0].text.contains("Yes."));
     }
 
     #[tokio::test]

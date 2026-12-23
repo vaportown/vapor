@@ -814,8 +814,11 @@ fn session_window_renewed(current: &AccountRecord, fresh: &UsageSnapshot, now_se
         return false;
     };
     if !read_after_session_limit(current, fresh, now_secs)
-        || !all_usage_windows(fresh)
-            .all(|w| w.used < BasisPoints::FULL && w.resets_at_secs.is_some_and(|at| at > now_secs))
+        || !all_usage_windows(fresh).all(|w| {
+            w.used < BasisPoints::FULL
+                && w.resets_at_secs
+                    .map_or(w.used == BasisPoints::ZERO, |at| at > now_secs)
+        })
     {
         return false;
     }
@@ -840,12 +843,14 @@ fn session_window_renewed(current: &AccountRecord, fresh: &UsageSnapshot, now_se
         let Some(old) = old else { continue };
         let replaced = new.is_some_and(|new| {
             new.window_secs == old.window_secs
-                && old
-                    .resets_at_secs
-                    .zip(new.resets_at_secs)
-                    .is_some_and(|(before, after)| {
-                        before > now_secs && after.abs_diff(before) > RESET_JITTER_SECS
-                    })
+                && old.resets_at_secs.is_some_and(|before| {
+                    before > now_secs
+                        && new
+                            .resets_at_secs
+                            .map_or(old.used > BasisPoints::ZERO, |after| {
+                                after.abs_diff(before) > RESET_JITTER_SECS
+                            })
+                })
         });
         if old.used >= BasisPoints::FULL
             && old.resets_at_secs.is_none_or(|at| at > now_secs)
@@ -3038,6 +3043,17 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                     ));
                 }
                 assert!(session_window_renewed(&limited, &week(now, 800, new), now));
+                let mut idle = week(now, 800, new);
+                idle.five_hour = Some(QuotaWindow {
+                    used: BasisPoints::ZERO,
+                    window_secs: 5 * 3_600,
+                    resets_at_secs: None,
+                });
+                assert!(session_window_renewed(&limited, &idle, now));
+                idle.weekly.as_mut().unwrap().resets_at_secs = None;
+                assert!(!session_window_renewed(&limited, &idle, now));
+                idle.weekly.as_mut().unwrap().used = BasisPoints::ZERO;
+                assert!(session_window_renewed(&limited, &idle, now));
                 let full = ledger
                     .update_account_usage(&id, week(noted + 1, 10_000, old))
                     .unwrap();

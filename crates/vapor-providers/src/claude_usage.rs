@@ -81,7 +81,7 @@ pub struct ClaudeUsageReport {
     /// can be displayed but cannot authorize a new summary before calibration.
     #[serde(skip)]
     pub summary_windows: Option<SummaryWindows>,
-    /// The base meters appeared once, with usage and reset time on the same native line.
+    /// Each base meter appeared once, with a reset time or an explicit idle reading.
     #[serde(skip)]
     pub reset_meter_verified: bool,
 }
@@ -855,6 +855,9 @@ fn reset_meter_verified(
         });
         match (window, lines.next(), lines.next()) {
             (None, None, None) => true,
+            (Some(window), Some("0% used"), None) => {
+                window.used == BasisPoints::ZERO && window.resets_at_secs.is_none()
+            }
             (Some(window), Some(body), None) => {
                 confirm_meter_line(section, body, window, observed).is_some()
                     && window.resets_at_secs.is_some_and(|at| {
@@ -1368,7 +1371,7 @@ mod tests {
     #[test]
     fn a_display_meter_cannot_authorize_a_reset_when_it_merges_two_readings() {
         let observed = days_from_civil(2026, 12, 22) as u64 * 86_400 + 12 * 3600;
-        let read = |body| {
+        let read = |body: &str| {
             parse_claude_usage_json(
                 &json!({
                     "type":"result", "subtype":"success", "is_error":false, "num_turns":0,
@@ -1383,6 +1386,17 @@ mod tests {
             read("Current week (all models): 100% used · resets Wed at 3pm (UTC)")
                 .reset_meter_verified
         );
+        let idle = read("Current session: 0% used\nCurrent week (all models): 0% used");
+        assert!(idle.reset_meter_verified);
+        assert_eq!(idle.snapshot.weekly.unwrap().resets_at_secs, None);
+        for line in ["1% used", "00% used", "0% used · resets"] {
+            assert!(
+                !read(&format!(
+                    "Current session: {line}\nCurrent week (all models): 0% used"
+                ))
+                .reset_meter_verified
+            );
+        }
         let duplicate = read(
             "Current week (all models): 100% used\nCurrent week (all models): 25% used · resets Wed at 3pm (UTC)",
         );
