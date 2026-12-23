@@ -46,7 +46,7 @@ const DAY: u64 = 24 * HOUR;
 /// An offer usually stays for days, and each look opens tabs.
 const LOOK_EVERY: u64 = 6 * HOUR;
 /// After a look or a claim that something stopped.
-const TRY_AGAIN: u64 = HOUR / 4;
+pub(crate) const TRY_AGAIN: u64 = HOUR / 4;
 /// A person's command waits a minute for the answer, of which Claude Code can take a quarter.
 pub(crate) const TURN_WITHIN: Duration = Duration::from_secs(10);
 const PERSON_WITHIN: Duration = Duration::from_secs(30);
@@ -241,6 +241,11 @@ fn check_words_again(now: u64, ends: Option<u64>) -> u64 {
 struct Login {
     org: String,
     payer: String,
+}
+
+/// Codex can name the end of one and the same week a second later in the next reading.
+fn same_end(one: Timestamp, other: Timestamp) -> bool {
+    one.millis().abs_diff(other.millis()) <= 60_000
 }
 
 fn key(item: &str, id: &AccountId) -> String {
@@ -517,7 +522,7 @@ impl DaemonState {
                 .is_some_and(|r| r.reason == Reason::Answered)
         {
             let same = match last.content.request.and_then(|r| r.expires) {
-                Some(end) => Some(end) == expires,
+                Some(end) => expires.is_some_and(|at| same_end(end, at)),
                 // As in the claim journal, allow a week to tell undated offers apart.
                 None => {
                     last.content.title == content.title
@@ -841,11 +846,17 @@ impl DaemonState {
     ) -> Result<T, Problem> {
         let browser = self.reset_browser().ok_or(Problem::NoBrowser)?;
         let (login, seats) = (id.0.clone(), Arc::clone(&self.resets().seats));
+        let others: Vec<_> = {
+            let ledger = self.ledger().read().await;
+            let ids = ledger.accounts().map(|row| row.id.0.clone());
+            ids.filter(|other| *other != login).collect()
+        };
         let done = crate::blocking::run(move || {
             let browser = browser();
             visit(&Visit {
                 browser: browser.as_ref(),
                 login: &login,
+                others: &others,
                 org: &org,
                 seats: &seats,
                 now: Self::now_secs(),
