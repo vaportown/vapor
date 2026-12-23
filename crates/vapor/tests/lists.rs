@@ -107,7 +107,7 @@ fn a_folders_name_is_printed_as_text_in_its_own_row() {
         "harness ls",
         "harness health",
         "harness resets",
-        "status",
+        "harness status",
         "prs list",
         "prs revivals",
     ] {
