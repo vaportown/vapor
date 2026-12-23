@@ -398,6 +398,12 @@ impl Reports {
         self.state.lock().await.wrapper.is_some()
     }
 
+    /// The token of this wrapper, once the daemon gave it one.
+    pub(super) async fn wrapper_token(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        state.wrapper.as_ref().map(|(token, _)| token.clone())
+    }
+
     pub(crate) async fn wrapper_token_for(&self, session: &str) -> Option<String> {
         let state = self.state.lock().await;
         if !state.selection_actions {
