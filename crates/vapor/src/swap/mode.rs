@@ -29,6 +29,8 @@ pub(crate) struct Held {
     said: bool,
     /// and on its screen. The record of Claude Code has the mode of the last turn.
     seen: bool,
+    /// The session is in Vapor's automatic mode until the person picks another.
+    automatic: bool,
 }
 
 /// How the next client starts.
@@ -96,6 +98,18 @@ impl Held {
         self.chosen.or(self.found()).is_some_and(Mode::only_reads)
     }
 
+    /// Why only the person answers what this client asks.
+    pub(super) fn only_person(&self, kind: ProviderKind) -> Option<&'static str> {
+        if self.only_reads() {
+            return Some("This session only plans or reads. Choose an answer in the terminal.");
+        }
+        // Claude Code allows by itself what is routine there.
+        let auto = kind == ProviderKind::Claude && self.said && self.last == Some(Mode::Auto);
+        auto.then_some(
+            "Claude Code's auto mode left this request to you. Choose an answer in the terminal.",
+        )
+    }
+
     /// Settles the mode among the arguments of the next client, once they name its
     /// conversation. Answers with the options that were added.
     pub(super) fn settle(
@@ -106,8 +120,12 @@ impl Held {
         let kind = start.kind;
         let named = Mode::of(kind, args);
         let resumes = start.own && resumes(kind, args);
-        // Vapor's own default is decided anew at each start.
-        let found = self.found().filter(|mode| *mode != Mode::Auto);
+        // Vapor's own mode is decided anew at each start. Version 0.8.0 only said that it gave it.
+        self.automatic |= self.given == Some(Mode::Auto);
+        let found = self.found();
+        let automatic =
+            self.automatic || found == Some(Mode::Auto) && (start.own || start.reviewed);
+        let found = found.filter(|_| !automatic);
         let known = if resumes && kind != ProviderKind::Antigravity
             || start.own && !mode::left_open(kind, args)
         {
@@ -119,7 +137,8 @@ impl Held {
             return &[];
         }
         // A login that couldn't run what it was given left less in the record.
-        let fell_short = self.said && self.last < self.given;
+        let had = self.given.max(self.automatic.then_some(Mode::Auto));
+        let fell_short = self.said && self.last < had;
         let add = match known.filter(|mode| *mode != Mode::Free) {
             // Codex brings back more than options can say.
             Some(_) if resumes && kind == ProviderKind::Codex => &[],
@@ -128,9 +147,15 @@ impl Held {
                 self.chosen = known;
                 mode.args(kind)
             }
-            None if start.reviewed && (!resumes || fell_short) => Mode::Auto.args(kind),
+            None if start.reviewed && (!resumes || fell_short) => {
+                self.automatic = true;
+                Mode::Auto.args(kind)
+            }
             // The record is newer than an option from an earlier start.
             None if resumes && self.found().is_some_and(|found| Some(found) != named) => &[],
+            // The settings of the next login could allow more than this client did. Nothing
+            // answers for the person, so they do.
+            None if automatic && !start.own => Mode::Edit.args(kind),
             None => return &[],
         };
         if named.is_some() {

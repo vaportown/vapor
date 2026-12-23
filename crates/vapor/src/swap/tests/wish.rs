@@ -146,12 +146,14 @@ fn a_session_that_only_plans_never_gets_a_client_that_edits() {
 struct Session {
     held: super::mode::Held,
     named: Option<Mode>,
+    /// The person has switched Vapor's review off.
+    unreviewed: bool,
 }
 
 impl Session {
     fn next(&mut self, kind: ProviderKind, own: bool, args: &str) -> String {
         let mut args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
-        let reviewed = vapor_providers::mode::left_open(kind, &args);
+        let reviewed = !self.unreviewed && vapor_providers::mode::left_open(kind, &args);
         let start = super::mode::Start {
             kind,
             own,
@@ -252,6 +254,13 @@ fn a_login_without_automatic_mode_does_not_end_it_for_the_next_one() {
     session.starts(ProviderKind::Claude, true, "");
     session.held.shown(Mode::Ask);
     let next = format!("{CLAUDE_AUTO} --resume x");
+    assert_eq!(session.next(ProviderKind::Claude, true, "--resume x"), next);
+    // The same when the conversation was to bring the mode along.
+    let mut session = Session::default();
+    session.starts(ProviderKind::Claude, true, "");
+    session.held.shown(Mode::Auto);
+    session.starts(ProviderKind::Claude, true, "--resume x");
+    session.held.shown(Mode::Ask);
     assert_eq!(session.next(ProviderKind::Claude, true, "--resume x"), next);
     // The same mode is a choice when the person comes back to it.
     session.held.shown(Mode::Plan);
@@ -362,6 +371,50 @@ fn a_mode_that_one_client_lacks_comes_back_in_the_next() {
     assert!(!session.held.only_reads());
     assert_eq!(session.next(Claude, true, ""), "--permission-mode default");
     assert_eq!(session.next(Antigravity, false, ""), "");
+}
+
+/// The next client could do more by the settings of its login than this one did. When Vapor's
+/// review is off, the person answers there.
+#[test]
+fn a_session_in_auto_mode_never_gets_a_client_that_may_do_more() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let asks = CODEX_AUTO.replace("auto_review", "user");
+    let mut session = Session::default();
+    session.starts(Claude, true, "");
+    session.held.shown(Mode::Auto);
+    session.unreviewed = true;
+    assert_eq!(session.next(Antigravity, false, ""), "--mode accept-edits");
+    assert_eq!(session.starts(Codex, false, ""), asks);
+    session.held.recorded(Codex, Some(Mode::Edit), None);
+    // At home the conversation brings its mode back.
+    assert_eq!(session.next(Claude, true, "--resume x"), "--resume x");
+    assert_eq!(session.next(Codex, false, ""), asks);
+    session.unreviewed = false;
+    assert_eq!(session.next(Codex, false, ""), CODEX_AUTO);
+    // The person's own settings had Claude Code start in it.
+    let mut session = Session {
+        unreviewed: true,
+        ..Session::default()
+    };
+    assert_eq!(session.starts(Claude, true, ""), "");
+    session.held.shown(Mode::Auto);
+    assert_eq!(session.next(Codex, false, ""), CODEX_AUTO);
+}
+
+/// Claude Code's auto mode allows by itself what is routine, so what it asks isn't. Vapor's
+/// review goes on in the other modes, and on a login that has no auto mode.
+#[test]
+fn only_the_person_answers_what_auto_mode_asks() {
+    use ProviderKind::{Claude, Codex};
+    let mut session = Session::default();
+    session.starts(Claude, true, "--permission-mode auto");
+    session.held.shown(Mode::Ask);
+    assert_eq!(session.held.only_person(Claude), None);
+    session.held.shown(Mode::Auto);
+    assert!(session.held.only_person(Claude).is_some());
+    session.starts(Codex, false, "");
+    session.held.recorded(Codex, None, Some(Mode::Auto));
+    assert_eq!(session.held.only_person(Codex), None);
 }
 
 /// The record names the mode of the last turn. The screen names the one that the person has
