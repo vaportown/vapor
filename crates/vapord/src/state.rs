@@ -2645,8 +2645,47 @@ impl DaemonState {
         Ok(revoked.len() as u32)
     }
 
-    pub(crate) async fn invalidate_native_login(&self) {
-        self.inner.runtime.native_login.write().await.clear();
+    pub(crate) async fn invalidate_native_login(&self) -> crate::agy_login::LoginCache {
+        self.inner.runtime.native_login.write().await.clear()
+    }
+
+    // Both a meter pass and a switch can discover the same outside sign-in.
+    // Take the file lock before the ledger lock, as for enrollment.
+    pub(crate) async fn lock_native_login(
+        &self,
+        moving: bool,
+    ) -> (
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+        tokio::sync::OwnedRwLockWriteGuard<PoolLedger>,
+    ) {
+        let writer = if moving && self.inner.state_path.is_some() {
+            Some(self.inner.persist_lock.clone().lock_owned().await)
+        } else {
+            None
+        };
+        (writer, self.inner.ledger.clone().write_owned().await)
+    }
+
+    pub(crate) async fn save_native_login(
+        &self,
+        writer: tokio::sync::OwnedMutexGuard<()>,
+        mut live: tokio::sync::OwnedRwLockWriteGuard<PoolLedger>,
+        next: PoolLedger,
+    ) -> io::Result<()> {
+        let path = self
+            .inner
+            .state_path
+            .clone()
+            .expect("file writer has a path");
+        let file = self.pool_file(&next)?;
+        crate::blocking::run(move || {
+            let _writer = writer;
+            save_snapshot_atomic(&path, &file)?;
+            *live = next;
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     async fn refresh_native_login(
@@ -2988,15 +3027,7 @@ impl DaemonState {
             let mut saved = false;
             let mut may_switch = false;
             let stored_accounts = {
-                // Stage both rows and the meter, as for an enrollment. Take the
-                // file lock first so a failed rename leaves the live pool alone.
-                let writing = match self.inner.state_path.clone() {
-                    Some(path) if moving => {
-                        Some((path, self.inner.persist_lock.clone().lock_owned().await))
-                    }
-                    _ => None,
-                };
-                let mut live = self.inner.ledger.clone().write_owned().await;
+                let (writing, mut live) = self.lock_native_login(moving).await;
                 let mut cache = self.inner.runtime.native_login.write().await;
                 let check = check.filter(|c| {
                     !self.switching_antigravity()
@@ -3191,16 +3222,8 @@ impl DaemonState {
                             && row.id == c.owner
                             && !vapor_core::ranking::operator_hold(&row.readiness)
                     });
-                    if let (Some((path, writer)), Some(next)) = (writing, next) {
-                        let file = self.pool_file(&next)?;
-                        crate::blocking::run(move || {
-                            let _writer = writer;
-                            save_snapshot_atomic(&path, &file)?;
-                            *live = next;
-                            Ok::<_, io::Error>(())
-                        })
-                        .await
-                        .map_err(io::Error::other)??;
+                    if let (Some(writer), Some(next)) = (writing, next) {
+                        self.save_native_login(writer, live, next).await?;
                         saved = true;
                     }
                     cache.reading = Some(c.reading);

@@ -37,9 +37,10 @@ pub(crate) struct LoginCache {
 }
 
 impl LoginCache {
-    pub fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.reading = None;
+    pub fn clear(&mut self) -> Self {
+        let previous = std::mem::take(self);
+        self.generation = previous.generation.wrapping_add(1);
+        previous
     }
 }
 #[derive(Clone)]
@@ -210,61 +211,87 @@ impl Check {
     }
 
     pub fn apply(&self, ledger: &mut PoolLedger, cache: &LoginCache, now: u64) {
-        let owner = ledger.get_account(&self.owner).unwrap();
-        let Some(mut active) = registration(owner) else {
-            return;
-        };
-        let mut owner = owner.clone();
-        // Remember confirmation with the meter so it survives a restart.
-        // A later session limit still needs its own confirmation.
-        active.last_active_at_secs = Some(self.reading.observed_at);
-        active.state = ExclusiveSlotState::Active;
         if self.moved() {
-            active.last_switch_error = None;
-            owner.config_dir = self.park_previous(ledger, cache, now);
-        }
-        active.apply_to_record(&mut owner);
-        let signed_in = self.moved() && !matches!(owner.readiness, AccountReadiness::Held { .. });
-        ledger.upsert_account(owner);
-        if signed_in {
-            ledger.observe_account_readiness(&self.owner, AccountReadiness::Ready);
-        }
-    }
-
-    fn park_previous(
-        &self,
-        ledger: &mut PoolLedger,
-        cache: &LoginCache,
-        now: u64,
-    ) -> Option<String> {
-        let old = ledger.get_account(&self.previous).unwrap();
-        let mut parked = ExclusiveSlotMeta::from_record(old).unwrap();
-        let confirmed = cache
-            .reading
-            .as_ref()
-            .filter(|c| c.login.is_some() && c.matches(old))
-            .map(|c| c.observed_at)
-            .or(parked.last_active_at_secs.filter(|at| *at <= now));
-        let discard_usage = old
-            .usage
-            .as_ref()
-            .is_some_and(|u| confirmed.is_none_or(|at| at < u.observed_at_secs));
-        if let Some(noted) = vapor_core::lease::session_limit_noted_at(old, now)
-            && !matches!((noted, confirmed), (Some(start), Some(at)) if start <= at)
+            activate(
+                ledger,
+                &self.owner,
+                std::slice::from_ref(&self.previous),
+                cache,
+                self.reading.observed_at,
+                now,
+            );
+        } else if let Some(mut row) = ledger.get_account(&self.owner).cloned()
+            && let Some(mut active) = registration(&row)
         {
-            ledger.confirm_account_quota_reset(&self.previous);
+            // Remember confirmation with the meter so it survives a restart.
+            active.last_active_at_secs = Some(self.reading.observed_at);
+            active.apply_to_record(&mut row);
+            ledger.upsert_account(row);
         }
-        if discard_usage {
-            ledger.clear_account_usage(&self.previous);
-        }
-        ledger.sync_meter_readiness(&self.previous, now);
-        let mut previous = ledger.get_account(&self.previous).unwrap().clone();
-        let directory = previous.config_dir.take();
-        parked.state = ExclusiveSlotState::Parked;
-        parked.apply_to_record(&mut previous);
-        ledger.upsert_account(previous);
-        directory
     }
+}
+
+/// The client is already signed in. Change the local registrations together
+/// without moving leases, changing holds, or starting another sign-in.
+pub(crate) fn activate(
+    ledger: &mut PoolLedger,
+    target: &AccountId,
+    previous: &[AccountId],
+    cache: &LoginCache,
+    observed_at: u64,
+    now: u64,
+) {
+    let mut owner = ledger.get_account(target).unwrap().clone();
+    for id in previous {
+        if let Some(dir) = park_previous(ledger, id, cache, now) {
+            owner.config_dir = Some(dir);
+        }
+    }
+    let mut active = registration(&owner).expect("the address matched this registration");
+    active.last_active_at_secs = Some(observed_at);
+    active.state = ExclusiveSlotState::Active;
+    active.last_switch_error = None;
+    active.apply_to_record(&mut owner);
+    let held = matches!(owner.readiness, AccountReadiness::Held { .. });
+    ledger.upsert_account(owner);
+    if !held {
+        ledger.observe_account_readiness(target, AccountReadiness::Ready);
+    }
+}
+
+fn park_previous(
+    ledger: &mut PoolLedger,
+    id: &AccountId,
+    cache: &LoginCache,
+    now: u64,
+) -> Option<String> {
+    let old = ledger.get_account(id).unwrap();
+    let mut parked = crate::slot_switch::slot_meta(old);
+    let confirmed = cache
+        .reading
+        .as_ref()
+        .filter(|c| c.login.is_some() && c.matches(old))
+        .map(|c| c.observed_at)
+        .or(parked.last_active_at_secs.filter(|at| *at <= now));
+    let discard_usage = old
+        .usage
+        .as_ref()
+        .is_some_and(|u| confirmed.is_none_or(|at| at < u.observed_at_secs));
+    if let Some(noted) = vapor_core::lease::session_limit_noted_at(old, now)
+        && !matches!((noted, confirmed), (Some(start), Some(at)) if start <= at)
+    {
+        ledger.confirm_account_quota_reset(id);
+    }
+    if discard_usage {
+        ledger.clear_account_usage(id);
+    }
+    ledger.sync_meter_readiness(id, now);
+    let mut previous = ledger.get_account(id).unwrap().clone();
+    let directory = previous.config_dir.take();
+    parked.state = ExclusiveSlotState::Parked;
+    parked.apply_to_record(&mut previous);
+    ledger.upsert_account(previous);
+    directory
 }
 
 /// A native reading describes the shared slot. A fallback file describes
