@@ -107,7 +107,7 @@ impl Place {
         limit: u64,
     ) -> io::Result<(Vec<Answer>, bool)> {
         let len = file.metadata()?.len();
-        if self.at > len || self.before(file)? != self.mark {
+        if self.before(file)? != self.mark {
             *self = Self::default();
         }
         file.seek(SeekFrom::Start(self.at))?;

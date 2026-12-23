@@ -220,18 +220,17 @@ impl Bed {
         bed.session("chat", ProviderKind::Claude, "one", &id(1));
         bed.session("w1", ProviderKind::Codex, "codex", &id(2));
         bed.session("w2", ProviderKind::Antigravity, "agy", &id(3));
-        // Each block of an answer is a line, and each repeats the numbers. [trap 1]
+        // Each block of an answer is a line, and each repeats the numbers. The first can come
+        // before the model has finished.
+        let early = claude("a", NOON + 60, [10_000, 100_000, 0, 10_000, 8]);
         let first = claude("a", NOON + 60, WORK);
         let second = claude("b", NOON + 120, WORK);
-        bed.write(
-            &chat("one"),
-            &[first.clone(), first, second.clone(), second],
-        );
+        bed.write(&chat("one"), &[early, first, second.clone(), second]);
         bed.write(&helper("one", "x"), &[claude("c", NOON + 90, HELP)]);
         let astra = "gpt-6.3-astra";
         let answer = codex(&id(2), "d", NOON + 60, astra, OTHER);
         bed.write(&rollout(2), &[codex_head(&id(2), None), answer.clone()]);
-        // The helper starts with a copy of its parent. [trap 3]
+        // The helper starts with a copy of its parent.
         let own = codex(&id(4), "e", NOON + 90, astra, OTHER);
         let rows = [
             codex_head(&id(4), Some(&id(2))),
@@ -422,29 +421,52 @@ fn a_daemon_that_starts_again_goes_on_where_it_was() {
     let mut bed = Bed::whole();
     assert_eq!(bed.fuel(), exactly(ALL));
     bed.books = Books::default();
+    // Whoever begins at the first line again finds an answer there that wasn't in it before.
+    let old = std::fs::read_to_string(bed.path(&chat("one"))).unwrap();
+    let other = old.replacen("\"requestId\":\"a\"", "\"requestId\":\"z\"", 2);
+    assert_ne!(old, other);
+    std::fs::write(bed.path(&chat("one")), other).unwrap();
     bed.write(&chat("one"), &[claude("f", NOON + HOUR, WORK)]);
     assert_eq!(bed.fuel(), exactly(ALL + 20));
 
-    // The database can't take the last part, so it doesn't know its answers, and it isn't read.
-    bed.write(&chat("one"), &[claude("g", NOON + HOUR, WORK)]);
-    let before = bed.db().used_files(&bed.mission.id).unwrap();
-    bed.sql(
-        "CREATE TRIGGER no_file BEFORE INSERT ON used_files
-         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
-    );
-    let home = bed.dir.path().to_owned();
-    let at = At {
-        home: &home,
-        logins: &[],
-        now: bed.now,
-        offset: &|_| 0,
-    };
-    let failed = Books::default().look(&bed.db(), &at, &mut |_, _, _| Ok(None));
-    assert!(failed.is_err());
-    bed.sql("DROP TRIGGER no_file");
-    assert_eq!(bed.db().used_files(&bed.mission.id).unwrap(), before);
-    bed.books = Books::default();
-    assert_eq!(bed.fuel(), exactly(ALL + 40));
+    // The daemon stops while it saves a part: at the sums, or at how far it was.
+    let mut all = ALL + 20;
+    for (table, request) in [("used_days", "g"), ("used_files", "h")] {
+        bed.write(&chat("one"), &[claude(request, NOON + HOUR, WORK)]);
+        let before = bed.db().used_files(&bed.mission.id).unwrap();
+        bed.sql(&format!(
+            "CREATE TRIGGER stop BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+        ));
+        let home = bed.dir.path().to_owned();
+        let at = At {
+            home: &home,
+            logins: &[],
+            now: bed.now,
+            offset: &|_| 0,
+        };
+        let stopped = Books::default().look(&bed.db(), &at, &mut |_, _, _| Ok(None));
+        assert!(stopped.is_err());
+        bed.sql("DROP TRIGGER stop");
+        assert_eq!(bed.db().used_files(&bed.mission.id).unwrap(), before);
+        bed.books = Books::default();
+        all += 20;
+        assert_eq!(bed.fuel(), exactly(all), "{table}");
+    }
+}
+
+#[test]
+fn a_copy_of_answers_that_nobody_remembers_counts_nothing() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    bed.now = NOON + 70 * DAY;
+    let of_all = |bed: &mut Bed| (bed.fuel().week, bed.fuel().all);
+    assert_eq!(of_all(&mut bed), (0, ALL));
+    let old = std::fs::read(bed.path(&chat("one"))).unwrap();
+    bed.write(&chat("two"), &[]);
+    std::fs::write(bed.path(&chat("two")), old).unwrap();
+    bed.session("chat", ProviderKind::Claude, "two", &id(1));
+    assert_eq!(of_all(&mut bed), (0, ALL));
 }
 
 #[test]
