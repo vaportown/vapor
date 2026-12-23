@@ -16,7 +16,7 @@ use vapor_core::ranking::{
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, forecast, left, speed};
 use vapor_proto::home::{
-    Change, Client, ClientUse, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Window,
+    Change, ClientUse, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Window,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
@@ -369,7 +369,7 @@ mod tests {
     use vapor_core::contracts::RoutingPolicy;
     use vapor_core::lease::PoolLedger;
     use vapor_core::ranking::hold_readiness;
-    use vapor_proto::home::Outlook;
+    use vapor_proto::home::{Client, Outlook};
     use vapor_proto::{AcquireLeaseRequest, HostId, ModelTier, QuotaGroup, SessionId};
 
     const NOW: Secs = 1_800_000_000;
