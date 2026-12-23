@@ -88,6 +88,8 @@ By default, Vapor can claim a free reset or move the session to another login of
 
 A Claude Code session opens the same conversation on its next Claude login. If that fails, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
 
+A login can ask a question when it starts, such as whether to trust its hooks. Vapor leaves the answer to you and tries the next login. If none takes over, the session names the question and the command that opens that login.
+
 Reviews of requests, mission managers, and the summaries that you allow run on your own logins and count against their limits.
 
 ## Work with an agent

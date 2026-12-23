@@ -2302,7 +2302,10 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
             &SessionApproval::new(true),
             FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
         );
-        assert!(matches!(result, AdmissionResult::TimedOut));
+        assert!(matches!(
+            result,
+            AdmissionResult::Asks(StartQuestion::Folder)
+        ));
         assert!(written.0.lock().unwrap().is_empty());
         assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
     }
@@ -2354,30 +2357,45 @@ fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
         assert!(written.text().is_empty());
         assert!(matches!(
             (redraw, admission),
-            (true, AdmissionResult::Admitted) | (false, AdmissionResult::ModelChange)
+            (true, AdmissionResult::Admitted)
+                | (false, AdmissionResult::Asks(StartQuestion::Model))
         ));
     }
 }
 
 #[test]
-fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
-    let (mut pty, reader, written, _) = idle_handoff_client();
-    pty.provider = ProviderKind::Codex;
-    reader
-        .send(PtyEvent::Output(MODEL_CHANGE.as_bytes().to_vec()))
-        .unwrap();
-    drop(reader);
-    let admission = wait_for_replacement_admission(
-        &mut pty,
-        Duration::from_secs(1),
-        &SessionApproval::new(true),
-        FolderAnswerer::finished(Instant::now()),
-    );
-    assert!(written.text().is_empty());
-    assert!(
-        matches!(admission, AdmissionResult::ModelChange),
-        "identify the model prompt before waiting for more output"
-    );
+fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
+    // Codex 0.179 reports this question to its terminal, and clears it when it is answered.
+    const HOOKS: &str = "\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/hooks\x1b\\";
+    const ANSWERED: &str = "\x1b]7501;state=clear:id=startup/hooks\x1b\\";
+    for (output, expected) in [
+        (MODEL_CHANGE.to_owned(), Some(StartQuestion::Model)),
+        (HOOKS.to_owned(), Some(StartQuestion::Hooks)),
+        (
+            format!("{HOOKS}{ANSWERED}{}", vapor_vt::samples::CODEX_IDLE),
+            None,
+        ),
+    ] {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        reader.send(PtyEvent::Output(output.into_bytes())).unwrap();
+        // It names the question before it reads this.
+        reader.send(PtyEvent::Wake).unwrap();
+        let admission = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert!(written.text().is_empty());
+        let asked = match admission {
+            AdmissionResult::Asks(question) => Some(question),
+            AdmissionResult::Admitted => None,
+            _ => panic!("expected {expected:?}"),
+        };
+        assert_eq!(asked, expected);
+        assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+    }
 }
 
 #[test]
