@@ -746,6 +746,30 @@ mod tests {
         assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
     }
 
+    // [missions.wait] A login that has never shown a limit is billed for each token.
+    #[test]
+    fn a_manager_leaves_a_login_without_a_limit_to_the_person() {
+        // Claude Code says that such a login has no limits. Codex answers without any.
+        let mut silent = login("silent", 0, 0);
+        silent.usage = None;
+        let mut bare = login("bare", 0, 0);
+        bare.usage.as_mut().unwrap().weekly = None;
+        let paid = [silent, bare];
+        let with = |other| [&paid[..], &[other]].concat();
+
+        let full = login("full", 0, 500);
+        let until = Some(NOW + 500);
+        assert_eq!(room(&with(full), &[]), ManagerRoom::Empty { until });
+        let last = login("last", 900, 90_000);
+        let reserve = ManagerRoom::Reserve(last.id.clone());
+        assert_eq!(room(&with(last), &[]), reserve);
+        // Without another login, the mission runs on what the person has.
+        for only in paid {
+            let free = ManagerRoom::Free(only.id.clone());
+            assert_eq!(room(&[only], &[]), free);
+        }
+    }
+
     /// A session of Claude Code that may move to another client asks for a login.
     pub(super) fn request(state: &DaemonState) -> AcquireLeaseRequest {
         AcquireLeaseRequest {

@@ -334,6 +334,27 @@ mod tests {
         assert_eq!(Saved::read(&path), Some(saved("draft")));
     }
 
+    // The new program first waits for its daemon, and an old one can take a minute to give way.
+    // [screen.restart]
+    #[test]
+    fn an_answer_outlives_a_slow_change_of_the_daemon() {
+        let dir = folder();
+        let path = dir.path().join("home-screen.json");
+        let mut screen = saved("draft");
+        screen.parts.insert("queue".into(), "answer".into());
+        screen.write_restart(&path).unwrap();
+        let name = Saved::restart_name();
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(&name))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        // Every screen that starts looks for files that nobody took.
+        Saved::remove_stale_restarts(&path);
+        assert_eq!(Saved::take_restart(&path, &name), Some(screen));
+    }
+
     #[test]
     fn a_delayed_save_cannot_bring_back_an_intentionally_cleared_draft() {
         let folder = folder();
