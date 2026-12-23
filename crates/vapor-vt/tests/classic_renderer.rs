@@ -157,7 +157,7 @@ fn every_reader_knows_the_classic_screens_of_a_session_with_a_title() {
             let (what, rows) = screen.split_once('\n').unwrap();
             let rows: Vec<&str> = rows.lines().collect();
             let got = read(&drawn(&rows, cols));
-            let want = expected(what, cols == 156 || (title, cols) == ("short", 104));
+            let want = expected(what, cols > 80);
             if got != want {
                 wrong +=
                     &format!("\n{what}, {title} title, {cols} columns\n  {got:?}\nnot {want:?}\n");
