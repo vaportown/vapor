@@ -78,6 +78,7 @@ struct CommandSpec {
 }
 
 const PROVIDER_FLAGS: &[&str] = &[
+    "--here",
     "--session",
     "--no-auto-approve",
     "--no-auto-continue",
@@ -133,7 +134,7 @@ const COMMANDS: &[CommandSpec] = &[
             "install", "setup", "status", "login", "logout", "models", "usage", "credits",
             "budget", "resolve",
         ],
-        flags: &["--model", "--local", "-h", "--help"],
+        flags: &["--here", "--model", "--local", "-h", "--help"],
     },
     CommandSpec {
         name: "dispatch",

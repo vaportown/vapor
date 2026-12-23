@@ -149,6 +149,9 @@ pub(crate) struct ClientCarry {
     pub review_route: RouteCarry,
     pub resumed: Option<String>,
     pub forks: bool,
+    /// Whether it opened a conversation and has not been asked for anything yet.
+    #[serde(default)]
+    pub only_opened: bool,
 }
 
 fn unknown_folder() -> Option<String> {
@@ -419,6 +422,7 @@ mod tests {
                 review_route: RouteCarry::Native,
                 resumed: None,
                 forks: false,
+                only_opened: true,
             },
             host: HostCarry::default(),
             reports: ReportCarry::default(),
