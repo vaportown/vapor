@@ -156,7 +156,7 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
     let mut part = Missions::default();
     press(&mut part, &home, &[Code::Enter, Code::Right]);
     let shown = draw(&part, &home, 76);
-    let ship: Vec<_> = shown.lines().skip(2).take(6).collect();
+    let ship: Vec<_> = shown.lines().skip(2).take(8).collect();
     assert_eq!(
         ship,
         [
@@ -166,6 +166,8 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
             "   4m   manager   Started w1 for the screen tests.",
             "   2h   w0        The build failed.",
             "    Open    Pause    Archive",
+            "",
+            " ○ Docs  check Thu 10am",
         ]
     );
     // Down goes through the workers, and moving on closes what was shown.
@@ -185,13 +187,30 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
 }
 
 #[test]
+fn a_report_that_is_the_status_shows_once() {
+    let mut home = home();
+    let mut part = Missions::default();
+    press(&mut part, &home, &[Code::Enter, Code::Right]);
+    for (status, times) in [("Started w1.", 2), ("Started w1  for the screen tests.", 1)] {
+        home.missions[3].status = status.into();
+        let shown = draw(&part, &home, 76);
+        assert_eq!(shown.matches("Started w1").count(), times, "{shown}");
+        assert!(shown.contains("The build failed."), "{shown}");
+    }
+}
+
+#[test]
 fn a_phone_shows_the_state_or_the_next_check() {
-    let home = home();
+    let mut home = home();
     let mut part = Missions::default();
     part.tap(&Tap("count".into()), &home, &cx(38));
     let shown = draw(&part, &home, 38);
     assert!(shown.contains("Ship 0.8  1 worker\n"), "{shown}");
     assert!(shown.contains("Docs  check Thu 10am\n"), "{shown}");
+    let until = Some(NOW + 40 * 3_600);
+    home.missions[2].state = MissionState::WaitingForUsage { until };
+    let shown = draw(&part, &home, 38);
+    assert!(shown.contains("◆ Docs  until Thu 10am\n"), "{shown}");
 }
 
 #[test]

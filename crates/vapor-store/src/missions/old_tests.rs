@@ -335,8 +335,10 @@ fn a_mission_that_waits_for_an_item_goes_on_with_it() {
 fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
     let dir = TestDir::new("vapor-old-missions");
     let db = VaporStore::open_in_memory(HOST).unwrap();
-    mission(&db, "news", "active", "Write the news.", daily());
-    pass(&db, "news", 1, Some("Posted to t-1-a."));
+    // An ID never leads out of the folder.
+    let id = "../news";
+    mission(&db, id, "active", "Write the news.", daily());
+    pass(&db, id, 1, Some("Posted to t-1-a."));
     for (id, title) in [("t-1-a", "News of\nthe day"), ("t-2-b", "Other")] {
         sql(
             &db,
@@ -370,7 +372,7 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
          \n---\n\n**Claude**, 1970-01-01T00:00:01.000Z\n\nPage 1\n\
          \n---\n\n**Claude**, 1970-01-01T00:00:02.000Z\n\nPage 2\n"
     );
-    let first = &get(&db, "news").log[0];
+    let first = &get(&db, id).log[0];
     assert_eq!(
         first.text,
         format!(
