@@ -202,6 +202,8 @@ pub struct Screen {
     tapped: Option<(u64, Hit)>,
     /// Until then, events of the daemon wait here.
     still_until: u64,
+    last_key: u64,
+    searching: bool,
     held: VecDeque<FromDaemon>,
     /// A change went missing. Later ones don't fit until the feed starts again.
     missed: bool,
@@ -284,6 +286,8 @@ impl Screen {
             pressed: None,
             tapped: None,
             still_until: 0,
+            last_key: 0,
+            searching: false,
             held: VecDeque::new(),
             missed: false,
             asked: HashMap::new(),
@@ -383,18 +387,18 @@ impl Screen {
         self.paste_notice.as_ref().is_some_and(|n| n.stopped)
     }
 
-    /// The search and folder fields last only while they are open. Let the
-    /// person leave them before handing the terminal to the new program.
-    pub(crate) fn can_restart(&self) -> bool {
-        !self.paste_stopped()
-            && match self.focus {
-                Which::Sessions => !self.parts[Which::Sessions as usize].open(),
-                Which::Prompt if self.board => !self
-                    .lines(Which::Prompt)
-                    .iter()
-                    .any(|l| l.key == "folder" && l.cursor.is_some()),
-                _ => true,
-            }
+    /// A restart loses these fields. Allow a minute after the last key to
+    /// finish using them, since the old feed has already stopped.
+    pub(crate) fn restart_at(&self) -> u64 {
+        let editing = match self.focus {
+            Which::Sessions => self.searching && self.parts[Which::Sessions as usize].open(),
+            Which::Prompt if self.board => self
+                .lines(Which::Prompt)
+                .iter()
+                .any(|l| l.key == "folder" && l.cursor.is_some()),
+            _ => false,
+        };
+        if editing { self.last_key + 60_000 } else { 0 }
     }
 
     pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
@@ -1075,6 +1079,9 @@ impl Screen {
         more: &mut std::iter::Peekable<impl Iterator<Item = Input>>,
     ) {
         self.ms = ms;
+        if matches!(input, Input::Key(_) | Input::Paste(_) | Input::Tap { .. }) {
+            self.last_key = arrived;
+        }
         self.tell_in_view(arrived);
         // Keys that arrive together each act on what the one before them did.
         self.prepare();
@@ -1481,11 +1488,11 @@ impl Screen {
     pub fn daemon(&mut self, from: FromDaemon, ms: u64) {
         self.ms = ms;
         match from {
-            FromDaemon::Reply(number, reply) => self.reply(number, reply),
-            other => {
-                self.held.push_back(other);
+            FromDaemon::Event(_) | FromDaemon::Offline { .. } => {
+                self.held.push_back(from);
                 self.settle(ms);
             }
+            other => self.receive(other, ms),
         }
     }
 
@@ -1509,31 +1516,43 @@ impl Screen {
             } else {
                 (self.by_daemon, self.stale) = (true, true);
             }
-            match event {
-                FromDaemon::Offline { words, stuck } => {
-                    let waits = match self.away.take() {
-                        Some(away) => away.say_at,
-                        None => Some(ms + PATIENCE),
-                    };
-                    let say_at = waits.filter(|_| !stuck);
-                    self.away = Some(Away {
-                        words,
-                        stuck,
-                        say_at,
-                    });
-                }
-                FromDaemon::Restart => self.effects.push(Effect::End(Exit::Restart)),
-                FromDaemon::Event(event) => {
-                    self.away = None;
-                    self.change(event);
-                }
-                FromDaemon::Reply(number, reply) => self.reply(number, reply),
-            }
+            self.receive(event, ms);
         }
         if let Some(away) = &mut self.away
             && away.say_at.take_if(|at| ms >= *at).is_some()
         {
             (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
+    fn receive(&mut self, event: FromDaemon, ms: u64) {
+        match event {
+            FromDaemon::Offline { words, stuck } => {
+                let waits = match self.away.take() {
+                    Some(away) => away.say_at,
+                    None => Some(ms + PATIENCE),
+                };
+                let say_at = waits.filter(|_| !stuck);
+                self.away = Some(Away {
+                    words,
+                    stuck,
+                    say_at,
+                });
+            }
+            FromDaemon::Restart => {
+                // The feed has stopped trying. Clear even a notice still waiting
+                // for the person to stop typing.
+                self.held
+                    .retain(|e| !matches!(e, FromDaemon::Offline { .. }));
+                self.away = None;
+                (self.by_daemon, self.stale) = (true, true);
+                self.effects.push(Effect::End(Exit::Restart));
+            }
+            FromDaemon::Event(event) => {
+                self.away = None;
+                self.change(event);
+            }
+            FromDaemon::Reply(number, reply) => self.reply(number, reply),
         }
     }
 
@@ -1630,11 +1649,13 @@ impl Screen {
         if let HomeRequest::Open { from, .. } = &mut request {
             *from = from.take().or_else(|| self.block.clone());
         }
-        let find = |r: &HomeRequest| matches!(r, HomeRequest::FindClosed { .. });
-        if find(&request) {
+        if let HomeRequest::FindClosed { words } = &request {
+            // Both the list and the wide search ask again when the field clears.
+            self.searching = !words.is_empty();
             // Only the newest search still matters.
-            self.asked
-                .retain(|_, a| !(a.part == part && find(&a.request)));
+            self.asked.retain(|_, a| {
+                !(a.part == part && matches!(a.request, HomeRequest::FindClosed { .. }))
+            });
         }
         if let HomeRequest::Start { key, choice, .. } = &request {
             // The daemon uses the prompt's key as the session ID. The feed can arrive

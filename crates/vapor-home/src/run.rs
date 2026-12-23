@@ -438,6 +438,7 @@ fn drive_loop<'a>(
     let mut starting = None;
 
     let mut restart = false;
+    let mut restart_due = None;
     let mut parser = Parser::default();
     let mut parser_due = None;
     let mut waiting_for_paste = false;
@@ -446,7 +447,7 @@ fn drive_loop<'a>(
     let mut keep_due: Option<u64> = None;
     let ended = 'ended: loop {
         let changes = clock.ms() + screen.changes_in() * 1_000;
-        let wake = [screen.wake_at(), parser_due, keep_due].into_iter();
+        let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
         let wake = wake.flatten().fold(changes, u64::min);
         let Ok(mut event) = clock.wait(&events, wake) else {
             break Ended::HungUp;
@@ -581,8 +582,13 @@ fn drive_loop<'a>(
         }
         // The parser holds the first part of a paste. After ten seconds
         // the field holds it instead, and the closing marker can still come.
-        if restart && !parser.waiting() && screen.can_restart() {
-            break Ended::Exit(Exit::Restart);
+        restart_due = None;
+        if restart && !parser.waiting() && !screen.paste_stopped() {
+            let due = screen.restart_at();
+            if ms >= due {
+                break Ended::Exit(Exit::Restart);
+            }
+            restart_due = Some(due);
         }
         if keep_due.is_some_and(|due| ms >= due) {
             keep_due = None;
@@ -1707,7 +1713,7 @@ mod tests {
     // [screen.restart] [screen.letters]
     #[test]
     fn a_restart_waits_for_the_end_of_a_paste() {
-        for (restart, rest) in [(600, 1_500), (600, 13_000), (11_000, 24_000)] {
+        for (restart, rest) in [(600, 1_500), (600, 13_000), (11_000, 24_000), (600, 75_000)] {
             let folder = tempfile::tempdir().unwrap();
             let path = folder.path().join("screen.json");
             let options = Options {
@@ -1732,14 +1738,14 @@ mod tests {
     // [screen.restart] [screen.letters]
     #[test]
     fn the_restart_waits_for_the_person_to_leave_a_search_or_folder_field() {
-        for open in ["@folder\r", "\x06"] {
+        for open in ["@folder\rf", "\x06f"] {
             let run = |end| {
                 let home = HomeEvent::All(Box::new(sample::busy()));
                 let events = vec![
                     (100, Event::Daemon(1, FromDaemon::Event(home))),
                     (1_000, Event::bytes(open)),
                     (2_000, Event::Daemon(1, FromDaemon::Restart)),
-                    (3_000, Event::bytes(b"flaky")),
+                    (3_000, Event::bytes(b"laky")),
                     (4_000, Event::bytes(b"\x1b")),
                     (5_000, Event::bytes(b"\x1b")),
                 ];
@@ -1749,6 +1755,70 @@ mod tests {
             assert_eq!(ended, Ended::HungUp);
             assert!(played.shown.contains("flaky"), "{}", played.shown);
             assert_eq!(run(6_000).0, Ended::Exit(Exit::Restart));
+        }
+    }
+
+    // The list stays open after Enter, also for days. Until the screen has started again, it
+    // hears nothing more from the daemon.
+    // [screen.restart] [queue.first]
+    #[test]
+    fn a_restart_does_not_wait_for_a_list_that_nobody_uses() {
+        let home = HomeEvent::All(Box::new(sample::busy()));
+        let events = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home))),
+            (1_000, Event::bytes("\x06")),
+            (2_000, Event::bytes(b"flaky")),
+            (3_000, Event::bytes(b"\r")),
+            (4_000, Event::Daemon(1, FromDaemon::Restart)),
+        ];
+        let (ended, played) = play_until(&Options::default(), events, 600_000, &[]);
+        let opens = |r: &HomeRequest| matches!(r, HomeRequest::Open { .. });
+        assert!(played.requests.iter().any(opens), "{:?}", played.requests);
+        assert_eq!(ended, Ended::Exit(Exit::Restart), "{}", played.shown);
+    }
+
+    // [screen.restart]
+    #[test]
+    fn an_empty_search_releases_a_restart_at_once() {
+        let run = |open: &str, end| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (1_000, Event::bytes(open)),
+                (1_100, Event::Daemon(1, FromDaemon::Restart)),
+                (2_000, Event::bytes(b"\x7f")),
+            ];
+            play_until(&Options::default(), events, end, &[]).0
+        };
+        assert_eq!(run("\x06", 1_100), Ended::Exit(Exit::Restart));
+        assert_eq!(run("\x06f", 1_999), Ended::HungUp);
+        assert_eq!(run("\x06f", 2_000), Ended::Exit(Exit::Restart));
+    }
+
+    // [screen.restart]
+    #[test]
+    fn a_restart_waits_one_minute_after_the_last_search_or_folder_key() {
+        for open in ["@folder\r", "\x06f"] {
+            let run = |end| {
+                let home = HomeEvent::All(Box::new(sample::busy()));
+                let away = FromDaemon::Offline {
+                    words: "Trying again.".into(),
+                    stuck: false,
+                };
+                let events = vec![
+                    (100, Event::Daemon(1, FromDaemon::Event(home))),
+                    (1_000, Event::bytes(open)),
+                    (2_000, Event::Daemon(1, away)),
+                    (6_000, Event::Daemon(1, FromDaemon::Restart)),
+                    (55_000, Event::bytes(b"l")),
+                    (90_000, Event::bytes(b"\x1b[O")),
+                ];
+                play_until(&Options::default(), events, end, &[])
+            };
+            let (ended, played) = run(114_999);
+            assert_eq!(ended, Ended::HungUp, "{open:?}");
+            assert!(!played.shown.contains("Trying again."), "{}", played.shown);
+            assert_eq!(run(115_000).0, Ended::Exit(Exit::Restart), "{open:?}");
         }
     }
 
