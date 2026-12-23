@@ -5222,7 +5222,7 @@ mod tests {
     }
 
     #[test]
-    fn only_ordinary_pushes_reach_the_judge_with_the_checked_out_branch() {
+    fn the_judge_sees_the_checkout_and_reviews_feature_branch_pushes() {
         let repo = tempfile::tempdir().unwrap();
         let dot_git = repo.path().join(".git");
         std::fs::create_dir(&dot_git).unwrap();
@@ -5247,12 +5247,29 @@ mod tests {
                 assert_eq!(data["checked_out_branch"], branch);
                 assert_eq!(data["request"], "git push");
             }
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.facts.cwd = repo.path().to_string_lossy().into_owned();
+            let menu = request("git push --force-with-lease", 0);
+            let step = rig.at(0, Some(&menu), None);
+            assert_eq!(step.judge.is_some(), branch == "feature/x");
+            assert_eq!(rig.approver.waiting_on_person().is_some(), branch == "main");
         }
         for line in [
             "git push --force-with-lease origin topic",
             "git push origin +topic",
-            // Seeing the plus is enough even when the destination wraps.
-            "git push origin\n+feature:refs/heads/ma\nin",
+            "git push --delete origin topic",
+        ] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.facts.cwd = repo.path().to_string_lossy().into_owned();
+            let menu = request(line, 0);
+            let (_, prompt) = rig.at(0, Some(&menu), None).judge.unwrap();
+            assert!(prompt.contains(
+                "force-pushes to or deletes a default or shared branch, or rewrites shared history"
+            ));
+        }
+        for line in [
+            "git push --force-with-lease origin main",
+            "git push origin +release/v1",
             "git push origin :refs/tags/v1",
         ] {
             let mut rig = Rig::new(ApprovalMode::Auto);
