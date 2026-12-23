@@ -442,9 +442,11 @@ fn correct(field: &mut Field, draft: Draft, words: &str) -> (Draft, bool) {
         return (draft, true);
     };
     let (before, old) = draft.text.split_at(draft.from);
+    // Letters that stand right behind the draft belong to its last word.
+    let joined = old.chars().next_back().is_some_and(|c| !c.is_whitespace());
     let new = match words {
         "" => String::new(),
-        words => fitted(before, words, after),
+        words => fitted(before, words, if joined { "" } else { after }),
     };
     if new != old && !field.mend(draft.from..draft.text.len(), &new) {
         return (draft, false);

@@ -476,7 +476,8 @@ impl Prompt {
 
     /// Takes the highlighted name, because the heading already shows it.
     fn accept(&mut self, home: &Home) {
-        let choice = |name: &Word| !matches!(name, Word::File(_) | Word::Command(_));
+        let choice =
+            |name: &Word| !matches!(name, Word::File(_) | Word::Command(_) | Word::Folders);
         if let Some(name) = self.lit(home).filter(choice) {
             self.choose(&name, home);
         }
@@ -942,6 +943,9 @@ impl Prompt {
         // Enter then, and only a start waits for the words.
         let back = self.voice.is_open() && self.voice.now().is_none();
         if (ready(home) || self.voice.is_open()) && !(enter && back) {
+            if key == Key::plain(Code::F2) && self.voice.hears() {
+                self.accept(home);
+            }
             let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
             if taken {
                 self.under = Under::Nothing;
@@ -1293,9 +1297,11 @@ impl Part for Prompt {
         let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
         let enter = match self.lit(home) {
             Some(Word::Command(_)) => Enter::Run,
+            Some(Word::Folders) => Enter::Choose,
             Some(Word::File(path)) if path != letters => Enter::Choose,
             Some(Word::File(_)) => Enter::Start,
             None if typing => Enter::Start,
+            _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
             _ if open && blank => Enter::Choose,
             _ => Enter::Start,
         };
@@ -3427,7 +3433,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.tall = true;
         t.press("@site space");
         assert_eq!((&*folder(&t), t.text()), (SITE, TEXT));
-        t.press("@fold enter si enter");
+        t.press("@fold");
+        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        t.press("enter si");
+        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        t.press("enter");
         assert_eq!(folder(&t), SITE);
         assert!(t.sent.is_empty(), "the list's Enter picks the folder");
         t.press("tab");
