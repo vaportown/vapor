@@ -91,10 +91,15 @@ fn held(
     if !read || least(usage.weekly.as_ref(), usage.five_hour.as_ref(), now) < Some(ROOM) {
         return Ok(None);
     }
-    let then = since + LATE;
-    let before = db.usage_reading_at(&login.id, then)?;
-    let left = before.and_then(|read| least(Some(&read.weekly), read.five_hour.as_ref(), then));
-    if left.is_none_or(|left| left > NOTHING) {
+    // A reset can arrive before the ten minutes are up. Check the hold first,
+    // then each delayed reading at the time it arrived.
+    let until = now.min(since.saturating_add(LATE));
+    let readings = db.usage_readings_from(&login.id, since, until)?;
+    let full = readings.iter().any(|read| {
+        let at = since.max(read.from_secs);
+        least(Some(&read.weekly), read.five_hour.as_ref(), at).is_some_and(|left| left <= NOTHING)
+    });
+    if !full {
         return Ok(None);
     }
     let mut body = "It was used up when it was put on hold, and it has reset since.".to_owned();
@@ -341,6 +346,44 @@ mod tests {
         let ago = |hours| week(at - hours * HOUR, 40, now + 3 * DAY);
         let three = [ago(20), ago(10), five_hours];
         assert!(asks(&three, room(), hold("used up")).is_some());
+    }
+
+    // Finding 6. [usage.actions]
+    #[test]
+    fn a_quick_reset_cannot_hide_a_limit_at_the_hold() {
+        let at = 1_800_000_000;
+        let now = at + 15 * 60;
+        let reading = |time, used, reset| {
+            let mut usage = week(time, 40, at + 3 * DAY);
+            usage.five_hour = Some(QuotaWindow {
+                used: BasisPoints::from_percent(used),
+                resets_at_secs: Some(reset),
+                window_secs: 5 * HOUR,
+            });
+            usage
+        };
+        let asks = |first, reset, delayed: Option<Secs>| {
+            let db = VaporStore::open_in_memory("test-host").unwrap();
+            let room = reading(at + 14 * 60, 0, at + 5 * HOUR);
+            let mut row = with(room.clone());
+            row.readiness = hold_readiness(DEFAULT_HOLD_REASON.into(), None);
+            let save = |usage| db.keep_usage_reading(&row.id, &usage, now).unwrap();
+            save(reading(at - 60, first, reset));
+            if let Some(time) = delayed {
+                save(reading(time, 100, reset));
+            }
+            save(room);
+            held(&db, &row, Some(&change(at)), now).unwrap().is_some()
+        };
+        let reset = at + 5 * 60;
+        assert!(asks(100, reset, None));
+        assert!(asks(95, reset, Some(at + 3 * 60)));
+        assert!(!asks(100, at, None), "already reset at the hold");
+        assert!(!asks(95, reset, None), "no reading showed a limit");
+
+        let reset = at + 12 * 60;
+        assert!(asks(95, reset, Some(at + 10 * 60)));
+        assert!(!asks(95, reset, Some(at + 10 * 60 + 1)));
     }
 
     // Finding 4. [missions.wait] [missions.reserve]
