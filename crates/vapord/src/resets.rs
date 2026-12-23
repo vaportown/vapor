@@ -412,12 +412,14 @@ impl DaemonState {
                     }
                     _ => (now + LOOK_EVERY, None),
                 },
-                Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => {
-                    (retry_at(now, ends, HOUR), None)
-                }
                 Err(Stop::Page(problem)) => {
                     self.usage_notes().leave(id);
-                    seen.retry_page(*problem, ends, now)
+                    match problem {
+                        Problem::NoBrowser | Problem::SignedOut => {
+                            (retry_at(now, ends, HOUR), Some(*problem))
+                        }
+                        _ => seen.retry_page(*problem, ends, now),
+                    }
                 }
                 Err(_) => (retry_at(now, ends, TRY_AGAIN), seen.unread),
             };

@@ -36,6 +36,7 @@ struct Account {
     /// A press is lost.
     ignores: bool,
     confirms: bool,
+    offline: bool,
     /// Only the settings frame has loaded.
     changed: bool,
     disabled: bool,
@@ -57,6 +58,9 @@ impl BrowserTransport for Browser {
     }
 
     fn list_connected_profiles(&self, _: Instant) -> Result<Vec<String>, String> {
+        if lock(&self.account).offline {
+            return Err("Browser disconnected".into());
+        }
         Ok(vec!["claude:work".into()])
     }
 
@@ -141,6 +145,7 @@ impl Scene {
             offers: vec![row(ends)],
             ignores: false,
             confirms: false,
+            offline: false,
             changed: false,
             disabled: false,
             presses: 0,
@@ -684,6 +689,44 @@ async fn a_limit_in_a_session_finds_a_reset_that_is_newer_than_the_last_look() {
     scene.state.note_login_limit(&scene.id).await;
     scene.rest().await;
     assert_eq!(scene.presses(), 1);
+}
+
+// Vapor Browser is signed in to another account.
+#[tokio::test(start_paused = true)]
+async fn a_login_that_vapor_cant_look_at_is_said_at_the_limit() {
+    let scene = Scene::new(9_900).await;
+    let meter = Arc::clone(&scene.account);
+    let other = "99999999-8888-4777-8666-555555555555";
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || (other.into(), reading(&lock(&meter))));
+    scene.pass().await;
+    let items = scene.items();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0].0.contains("claude.ai"), "{items:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_known_offer_needs_the_person_until_the_browser_returns() {
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.change(|account| {
+        account.used = BasisPoints(9_900);
+        account.offline = true;
+    });
+    scene.read(1).await;
+    for _ in 0..2 {
+        scene.pass().await;
+        assert_eq!((scene.presses(), scene.items().len()), (0, 1));
+        assert!(scene.items()[0].0.contains("Vapor Browser isn't running"));
+        assert!(!crate::home::usage::read(&scene.state).logins[0].claims_itself);
+    }
+    scene.change(|account| account.offline = false);
+    scene.state.resets().look_again();
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
 }
 
 // [limit.wait] An open session meter says nothing about the week.
