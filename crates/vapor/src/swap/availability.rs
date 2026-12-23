@@ -7,6 +7,7 @@
 
 use super::*;
 use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+use vapor_providers::host_identity;
 
 type Ready = BTreeMap<AccountId, (u32, u32)>;
 
@@ -128,7 +129,17 @@ impl Snapshot {
         previous: bool,
         home: Option<&Path>,
     ) -> Result<Self, String> {
-        let accounts = transport.list_accounts()?;
+        let mut accounts = transport.list_accounts()?;
+        // A pin can name this machine by its installation, by its name, or as "local", and the
+        // session knows only one of them.
+        let installation = vapor_os::paths::local_client_home()
+            .and_then(|home| host_identity::load_host_id(&home));
+        let name = host_identity::local_hostname();
+        for login in &mut accounts {
+            if host_identity::local_enrollment(login, installation.as_ref(), &name) {
+                login.pinned_host = None;
+            }
+        }
         let at = now_secs();
         let same_client = pool.and_then(saved_same_client).unwrap_or(previous);
         // Keep disk reads off the terminal thread. A picked model can rule
@@ -896,6 +907,78 @@ mod tests {
         assert!(pool(now).still_limited(&runner).is_empty());
     }
 
+    // [limit.wait] A wrapper that updates itself hands over only when it expects each limit to
+    // end. An hour later the readings know better: this login has room.
+    #[test]
+    fn a_login_with_room_is_back_soon_after_an_update() {
+        let now = now_secs();
+        let days = now + 3 * 86_400;
+        let window = |used, end, span| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: end,
+                window_secs: span,
+            })
+        };
+        let open = [
+            // 0.7.85 takes the end of a single model's week for the end of the login's limit.
+            (100, 10_000),
+            // A free reset shortly before the update. Claude keeps the day on which the week ends.
+            (100, 100),
+            // This one is still full.
+            (10_000, 100),
+        ]
+        .map(|(week, fable)| {
+            let runner = runner();
+            // What 0.7.85 writes, without a terminal behind it.
+            let handed: handover::Handover = serde_json::from_value(serde_json::json!({
+                "protocol": 1, "from_version": "0.7.85", "session_id": "s1",
+                "master_fd": -1, "child_pid": 1,
+                "lease": {
+                    "token": 1, "session_id": "s1", "host_id": "here", "account_id": "claude:a",
+                    "provider": "claude", "tier": "frontier",
+                    "acquired_at_secs": now, "expires_at_secs": now + 60,
+                },
+                "account_id": "claude:a", "swap_epoch": 1,
+                "client": {
+                    "provider": "claude", "program": "claude", "cwd": "/work", "home": null,
+                    "started_at_ms": 1, "explicit_id": null, "native_id": null, "collect": false,
+                    "index_metadata": false, "modes": [], "review_route": "native",
+                    "resumed": null, "forks": false,
+                },
+                "host": {"attrs": null, "modes": null},
+                "reports": {"wrapper": null, "session_token": null, "enrollment": null},
+                "access_key": null,
+                "limited": {"claude:b": days},
+            }))
+            .unwrap();
+            let no_terminal = runner.adopt_handed(&handed).err().unwrap();
+            assert!(no_terminal.contains("not a terminal"), "{no_terminal}");
+
+            let mut login = account("claude:b");
+            login.provider = ProviderKind::Claude;
+            login.usage = Some(UsageSnapshot {
+                observed_at_secs: now + 3_540,
+                five_hour: window(0, None, 18_000),
+                weekly: window(week, Some(days), 604_800),
+                groups: vec![vapor_proto::QuotaGroup {
+                    name: "fable".into(),
+                    models: vec!["fable".into()],
+                    five_hour: None,
+                    weekly: window(fable, Some(days), 604_800),
+                }],
+                ..Default::default()
+            });
+            let pool = Snapshot {
+                accounts: vec![login],
+                at: now + 3_600,
+                ..Default::default()
+            };
+            pool.still_limited(&runner).is_empty()
+        });
+        assert_eq!(open, [true, true, false]);
+    }
+
     // [limit.wait] A login with room can have used up the week of the session's own model. The
     // week of another model says nothing about it.
     #[test]
@@ -1059,6 +1142,28 @@ mod tests {
             eligible(&runner, &current, true, &pool, &[]).0,
             Ready::from([(AccountId("b".into()), (0, 0))])
         );
+    }
+
+    // [limit.other-client] On Linux an imported login can be pinned to the machine by its name.
+    #[test]
+    fn a_login_pinned_to_this_machine_by_its_name_wakes_a_parked_session() {
+        let mut runner = runner();
+        runner.config.allow_cross_provider = true;
+        runner.config.host_id = vapor_proto::HostId("local".into());
+        let pool = LocalPoolStore::in_memory();
+        let named = |id: &str, host: String| {
+            let mut login = account(id);
+            login.provider = ProviderKind::Antigravity;
+            login.pinned_host = Some(vapor_proto::HostId(host));
+            login
+        };
+        let here = named("agy:here", vapor_providers::host_identity::local_hostname());
+        for login in [&here, &named("agy:there", "another-machine".into())] {
+            pool.upsert_account(login.clone()).unwrap();
+        }
+        let sample = Snapshot::read(&pool, None, false, None).unwrap();
+        let ready = eligible(&runner, &account("a"), false, &sample, &[]).0;
+        assert_eq!(ready.keys().collect::<Vec<_>>(), [&here.id]);
     }
 
     // [missions.reserve] [limit.wait]
