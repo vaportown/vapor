@@ -19,6 +19,13 @@ const ENOUGH: usize = 20;
 const LINE: u64 = 4 << 20;
 /// How many bytes tell that the file is the one of the last look.
 const MARK: u64 = 256;
+/// Rows with what a client sent to its model and got back are most of a record. Others say what
+/// happened, so these are passed over by their first bytes, before the parsing that takes long.
+const HEAVY: [&str; 3] = [
+    r#""type":"api-request"#,
+    r#""type":"response_item""#,
+    r#""type":"compacted""#,
+];
 
 /// Puts what a row says on the shelf.
 pub(super) type Take = fn(&mut Shelf, &Value);
@@ -106,8 +113,8 @@ impl Tail {
 }
 
 fn row(line: &[u8], shelf: &mut Shelf, take: Take) {
-    // Claude Code keeps whole requests in its record. They are most of its bytes.
-    if line.starts_with(br#"{"type":"api-request"#) {
+    let head = String::from_utf8_lossy(&line[..line.len().min(100)]);
+    if HEAVY.iter().any(|kind| head.contains(kind)) {
         return;
     }
     let Ok(row) = serde_json::from_slice::<Value>(line) else {
