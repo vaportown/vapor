@@ -24,10 +24,33 @@ pub(crate) struct SessionSettings {
     pub copy_conversation: bool,
 }
 
-type Reply = (SessionSettings, Vec<String>);
+pub(super) type Reply = (SessionSettings, Vec<String>);
+
+/// Only launch choices survive a reopen. A file choice is read afresh.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Permissions {
+    pub fixed: Option<ApprovalMode>,
+    pub no_copy: bool,
+}
+
+impl Permissions {
+    /// Earlier sessions saved a maximum, even when it came from a file.
+    /// Keep that maximum. Only an explicit choice can displace a file setting.
+    pub(crate) fn restrict(limit: ApprovalMode, mode: ApprovalMode) -> ApprovalMode {
+        match (limit, mode) {
+            (ApprovalMode::Off, _) | (_, ApprovalMode::Off) => ApprovalMode::Off,
+            (ApprovalMode::Review, _) | (_, ApprovalMode::Review) => ApprovalMode::Review,
+            _ => ApprovalMode::Auto,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
-pub(crate) struct Reader(mpsc::Sender<Request>);
+pub(crate) struct Reader {
+    requests: mpsc::Sender<Request>,
+    pub permissions: Permissions,
+    pub limit: ApprovalMode,
+}
 
 struct Request {
     reply: oneshot::Sender<Reply>,
@@ -37,29 +60,30 @@ struct Request {
 impl Reader {
     pub(crate) fn start(
         config: &RunnerConfig,
-        mode: Option<ApprovalMode>,
+        mut permissions: Permissions,
         mission: bool,
         home: Option<PathBuf>,
         env: impl Fn(&str) -> Option<String>,
     ) -> std::io::Result<Self> {
         let env_mode = env("VAPOR_APPROVALS");
         let (from_env, mut problems) = ApprovalSettings::resolve(None, env_mode.as_deref());
-        let fixed = mode.or_else(|| {
+        permissions.fixed = permissions.fixed.or_else(|| {
             env_mode
                 .filter(|s| !s.trim().is_empty())
                 .map(|_| from_env.mode)
         });
-        let switch = matches!(
+        permissions.no_copy |= !matches!(
             env("VAPOR_AUTO_SWITCH_SLOT").as_deref(),
             None | Some("" | "1" | "true" | "on" | "yes")
         );
+        let ceiling = config.approvals.mode;
+        let limit = Permissions::restrict(ceiling, permissions.fixed.unwrap_or_default());
         let folder = config.auto_approve_folder;
         let retries = config.auto_continue;
         let followup = config.auto_followup;
         let decide = move |mut approvals: ApprovalSettings, saved: &Saved| {
-            if let Some(mode) = fixed {
-                approvals.mode = mode;
-            }
+            let mode = permissions.fixed.unwrap_or(approvals.mode);
+            approvals.mode = Permissions::restrict(ceiling, mode);
             let auto = approvals.mode == ApprovalMode::Auto;
             let handoff = mission || saved.continue_turns.unwrap_or(true);
             let continue_turns = retries && handoff;
@@ -70,11 +94,13 @@ impl Reader {
                 && followup
                 && approvals.auto_followup
                 && approvals.max_auto_followups > 0
-                && (auto || (fixed.is_none() && saved.confirmed.is_some()));
+                && (auto || (limit == ApprovalMode::Auto && saved.confirmed.is_some()));
             SessionSettings {
                 approvals,
                 approve_folder: folder && auto,
-                copy_conversation: folder && switch && saved.switch_logins.unwrap_or(true),
+                copy_conversation: folder
+                    && !permissions.no_copy
+                    && saved.switch_logins.unwrap_or(true),
                 handoff,
                 continue_turns,
                 followup_turns,
@@ -114,7 +140,11 @@ impl Reader {
                     }
                 }
             })?;
-        Ok(Self(send))
+        Ok(Self {
+            requests: send,
+            permissions,
+            limit,
+        })
     }
 
     /// The terminal can poll the reply while it keeps taking keys and printing output.
@@ -124,7 +154,7 @@ impl Reader {
 
     fn read(&self, wake: Option<mpsc::Sender<PtyEvent>>) -> oneshot::Receiver<Reply> {
         let (reply, receive) = oneshot::channel();
-        let _ = self.0.send(Request { reply, wake });
+        let _ = self.requests.send(Request { reply, wake });
         receive
     }
 }
@@ -137,6 +167,34 @@ pub(super) struct Turns {
 }
 
 impl RunnerConfig {
+    /// Follow the settings under this home with the supplied launch restrictions.
+    /// Returns the permission limit for registration and any initial file warnings.
+    pub async fn follow_settings(
+        &mut self,
+        permissions: Permissions,
+        mission: bool,
+        home: Option<PathBuf>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(ApprovalMode, Vec<String>), String> {
+        let reader = Reader::start(self, permissions, mission, home, env)
+            .map_err(|error| format!("Vapor couldn't start reading session settings. {error}"))?;
+        let (initial, problems) = reader
+            .request()
+            .await
+            .map_err(|_| "Vapor couldn't read session settings.")?;
+        let limit = reader.limit;
+        self.use_settings(reader, initial);
+        Ok((limit, problems))
+    }
+
+    pub(crate) fn use_settings(&mut self, reader: Reader, initial: SessionSettings) {
+        // Eligibility travels with the session. The first client's actual mode
+        // can change before a replacement or a reopen.
+        self.native_auto_review &= reader.limit == ApprovalMode::Auto;
+        self.approvals = initial.approvals.clone();
+        self.settings = Some((reader, initial));
+    }
+
     pub(super) fn turns(&self, settings: Option<&SessionSettings>, allow_followup: bool) -> Turns {
         let retry = self.auto_continue && settings.is_none_or(|s| s.continue_turns);
         let followups = if !retry || !self.auto_followup || !allow_followup {
@@ -189,6 +247,20 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    /// A queued sample can predate the request. Never apply it over the
+    /// fresh reading. If output arrived first, reconsider the new frame.
+    pub(super) fn approval_mode(
+        &mut self,
+        pty: &LivePty,
+        pending: &mut Option<PtyEvent>,
+    ) -> Option<ApprovalMode> {
+        self.pending = None;
+        let fresh = pty.read_settings(pending);
+        pending
+            .is_none()
+            .then(|| fresh.map_or(ApprovalMode::Off, |s| s.approvals.mode))
+    }
+
     pub(super) fn poll(&mut self, reader: &Reader, now: Instant) -> Option<SessionSettings> {
         let result = self.pending.as_mut().and_then(|rx| rx.try_recv().ok());
         if result.is_some() {
@@ -210,30 +282,30 @@ impl LivePty {
         pending: &mut Option<PtyEvent>,
         permitted: impl FnOnce(&SessionSettings) -> bool,
     ) -> bool {
-        let Some(reader) = &self.settings else {
-            return true;
-        };
+        self.settings.is_none() || self.read_settings(pending).as_ref().is_some_and(permitted)
+    }
+
+    pub(super) fn read_settings(&self, pending: &mut Option<PtyEvent>) -> Option<SessionSettings> {
+        let reader = self.settings.as_ref()?;
         if pending.is_some() {
-            return false;
+            return None;
         }
         let mut answer = reader.read(Some(self.wake_tx.clone()));
         let deadline = Instant::now() + POLL_INTERVAL;
         loop {
             match answer.try_recv() {
-                Ok((settings, _)) => return permitted(&settings),
-                Err(oneshot::error::TryRecvError::Closed) => return false,
+                Ok((settings, _)) => return Some(settings),
+                Err(oneshot::error::TryRecvError::Closed) => return None,
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
-            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
+            let wait = deadline.checked_duration_since(Instant::now())?;
             match self.rx.recv_timeout(wait) {
                 Ok(PtyEvent::Wake) => {}
                 Ok(event) => {
                     *pending = Some(event);
-                    return false;
+                    return None;
                 }
-                Err(_) => return false,
+                Err(_) => return None,
             }
         }
     }
@@ -342,7 +414,7 @@ mod tests {
     fn reader(home: &Path) -> Reader {
         Reader::start(
             &RunnerConfig::new(ProviderKind::Claude, "/work"),
-            None,
+            Permissions::default(),
             false,
             Some(home.to_owned()),
             |_| None,
@@ -429,8 +501,14 @@ mod tests {
         let home = home();
         let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
         config.auto_continue = false;
-        let session =
-            Reader::start(&config, None, false, Some(home.path().to_owned()), |_| None).unwrap();
+        let session = Reader::start(
+            &config,
+            Permissions::default(),
+            false,
+            Some(home.path().to_owned()),
+            |_| None,
+        )
+        .unwrap();
         let legacy = now(&session);
         assert!(!legacy.continue_turns && legacy.handoff);
         replace(
@@ -487,7 +565,10 @@ mod tests {
         let start = |config: &RunnerConfig, mode, env: &str| {
             Reader::start(
                 config,
-                mode,
+                Permissions {
+                    fixed: mode,
+                    ..Permissions::default()
+                },
                 false,
                 Some(home.path().to_owned()),
                 |name| match name {
@@ -518,13 +599,40 @@ mod tests {
         config.auto_approve_folder = false;
         let questions = Reader::start(
             &config,
-            Some(ApprovalMode::Off),
+            Permissions {
+                fixed: Some(ApprovalMode::Off),
+                ..Permissions::default()
+            },
             false,
             Some(home.path().to_owned()),
             |_| None,
         )
         .unwrap();
         assert!(!now(&questions).copy_conversation);
+    }
+
+    #[test]
+    fn a_restored_permission_limit_survives_a_change_to_auto() {
+        let home = home();
+        let path = ApprovalSettings::path(home.path());
+        for mode in [ApprovalMode::Off, ApprovalMode::Review] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.approvals.mode = mode;
+            replace(&path, r#"{"mode":"off"}"#);
+            let session = Reader::start(
+                &config,
+                Permissions::default(),
+                false,
+                Some(home.path().to_owned()),
+                |_| None,
+            )
+            .unwrap();
+            assert_eq!(now(&session).approvals.mode, ApprovalMode::Off);
+            replace(&path, r#"{"mode":"auto"}"#);
+            let latest = now(&session);
+            assert_eq!(latest.approvals.mode, mode);
+            assert!(!latest.approve_folder);
+        }
     }
 
     #[test]
@@ -537,7 +645,14 @@ mod tests {
         replace(&ApprovalSettings::path(home.path()), r#"{"mode":"off"}"#);
         let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
         let mission = |config: &RunnerConfig| {
-            Reader::start(config, None, true, Some(home.path().to_owned()), |_| None).unwrap()
+            Reader::start(
+                config,
+                Permissions::default(),
+                true,
+                Some(home.path().to_owned()),
+                |_| None,
+            )
+            .unwrap()
         };
         let session = mission(&config);
         let running = now(&session);

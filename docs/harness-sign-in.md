@@ -64,6 +64,8 @@ Look for one [notification](notifications.md) of type `needs_you` with need `aut
 
 ## Settings
 
+To handle every renewal yourself, turn off [Renew sign-ins](settings.md) with `vapor settings renew-sign-ins off`. You’ll still see expiry warnings. The following variables apply to the service.
+
 | Setting | Effect |
 | --- | --- |
 | `VAPOR_AUTO_RENEW_SIGN_IN=0` | Ask for attention within three days of expiry and leave renewal to you. You can use `vapor harness renew` manually. |
