@@ -464,10 +464,12 @@ fn claude_summary(row: &Value, kind: FailureKind) -> String {
 /// it is complete.
 ///
 /// The failure is the latest `assistant` row with `isApiErrorMessage`. Rows of helper agents
-/// (`isSidechain`, `agentId`), the client's own notes on the ended turn, and its bookkeeping
-/// may follow it. A message that waits in the client goes on after a server error, and leaves
-/// a usage limit as it is. Any other `user`, `assistant`, `attachment`, `system` or
-/// `queue-operation` row answers the failure, and nothing is reported.
+/// (`isSidechain`, `agentId`), the client's own notes on the ended turn, the commands it ran
+/// without the agent, and its bookkeeping may follow it. A message that waits in the client,
+/// or a result that it added without asking the model, leaves a usage limit as it is. After a
+/// server error the client goes on with it by itself. Any other `user`, `assistant`,
+/// `attachment`, `system` or `queue-operation` row answers the failure, and nothing is
+/// reported.
 ///
 /// Rows are not matched against a session id, so the caller must pass the transcript of the
 /// terminal's own conversation, and [`ContinuationPolicy::decide`] must be told when that
@@ -1383,10 +1385,9 @@ pub fn handoff_progress(
                 {
                     progress
                 }
-                Some("user") => crate::claude::extract_public_turns(line, 1)
-                    .first()
-                    .filter(|t| t.role == "user")
-                    .map_or(Unknown, |t| request(&t.text)),
+                Some("user" | "attachment") => crate::claude::request_text(&row)
+                    .as_deref()
+                    .map_or(Unknown, request),
                 Some("assistant")
                     if claude_usage_limit(&row)
                         || claude_sign_in_expired(&row)
@@ -1396,7 +1397,7 @@ pub fn handoff_progress(
                 }
                 Some("assistant") => progress,
                 Some("queue-operation") if row["operation"] == "enqueue" => continue,
-                Some("attachment" | "queue-operation") => Unknown,
+                Some("queue-operation") => Unknown,
                 _ => continue,
             },
             ProviderKind::Antigravity => match agy_handoff_step(&row) {
