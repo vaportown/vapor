@@ -206,6 +206,8 @@ impl Bench {
             role: None,
             login: None,
             launch: None,
+            cut_off: false,
+            uses_current_settings: false,
             branch: None,
         }];
         let logins = [Login {

@@ -261,6 +261,39 @@ fn a_changed_launch_names_the_actual_model_effort_and_login() {
     }
 }
 
+// [sessions.reopen]
+#[test]
+fn an_interrupted_session_keeps_its_mark_away_from_the_highlight() {
+    let mut home = busy();
+    home.sessions[1].state = SessionState::Done;
+    home.sessions[1].title = "Build".into();
+    home.sessions[1].cut_off = true;
+    let part = opened(&home);
+    for width in [40, 60, 80] {
+        let list = draw(&part, &home, width);
+        assert!(list.contains("Cut off  Build"), "{list}");
+        assert!(!list.contains("○ Build"), "{list}");
+    }
+    home.sessions[1].cut_off = false;
+    assert!(draw(&part, &home, 40).contains("○ Build"));
+}
+
+/// Second look at start-fixes. The line is for a session that runs something else than the
+/// person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_adds_no_line() {
+    let mut home = busy();
+    let part = opened(&home);
+    let before = draw(&part, &home, 75);
+    home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: false,
+    });
+    assert_eq!(draw(&part, &home, 75), before);
+}
+
 #[test]
 fn a_done_session_says_what_it_did_only_under_the_highlight() {
     let home = busy();

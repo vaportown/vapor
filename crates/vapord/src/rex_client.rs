@@ -409,9 +409,19 @@ fn parse_block_root_pid(reply: &str) -> Result<Option<u32>, String> {
 
 const UPDATE: &str =
     "Vapor couldn't find a working copy of vapor beside the daemon. Run vapor update.";
+const RESTART: &str = "Vapor and the daemon have different versions. Run vapor daemon restart.";
+
+pub(crate) fn program_unavailable(why: &str) -> bool {
+    matches!(why, UPDATE | RESTART)
+}
 
 fn sibling() -> Option<PathBuf> {
-    Some(env::current_exe().ok()?.parent()?.join("vapor"))
+    Some(
+        vapor_os::update::running_program()
+            .ok()?
+            .parent()?
+            .join("vapor"),
+    )
 }
 
 fn checked_wrapper(path: &Path) -> Result<String, &'static str> {
@@ -427,7 +437,7 @@ fn checked_wrapper(path: &Path) -> Result<String, &'static str> {
     }
     if String::from_utf8_lossy(&reply.stdout).trim() != concat!("vapor ", env!("CARGO_PKG_VERSION"))
     {
-        return Err("Vapor and the daemon have different versions. Run vapor daemon restart.");
+        return Err(RESTART);
     }
     Ok(program.to_owned())
 }
@@ -533,6 +543,59 @@ mod tests {
         assert!(check().unwrap_err().contains("vapor daemon restart"));
         install(env!("CARGO_PKG_VERSION"));
         assert_eq!(check().unwrap(), program.to_str().unwrap());
+    }
+
+    /// Second look at start-fixes. Between an update and the daemon's restart, the running
+    /// daemon's own release still has the program that belongs to it.
+    #[cfg(unix)]
+    #[test]
+    fn second_look_an_update_leaves_the_running_daemon_its_own_wrapper() {
+        use std::os::unix::fs::symlink;
+        const HOME: &str = "VAPOR_TEST_SECOND_LOOK";
+        const NAME: &str = "second_look_an_update_leaves_the_running_daemon_its_own_wrapper";
+        if let Some(home) = env::var_os(HOME) {
+            let share = PathBuf::from(home).join(".local/share/vapor");
+            // The daemon does this when it starts. Then the next release is installed.
+            vapor_os::update::running_program().unwrap();
+            let next = Path::new("versions/0.8.1");
+            vapor_os::update::replace_with_symlink(next, &share.join("current")).unwrap();
+            let own = share.join("versions/0.8.0/vapor").canonicalize().unwrap();
+            assert_eq!(sibling().unwrap().canonicalize().unwrap(), own);
+            return;
+        }
+        // The folders as scripts/install.sh leaves them.
+        let home = tempfile::tempdir().unwrap();
+        let share = home.path().join(".local/share/vapor");
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for version in ["0.8.0", "0.8.1"] {
+            let folder = share.join("versions").join(version);
+            std::fs::create_dir_all(&folder).unwrap();
+            let script = format!("#!/bin/sh\necho vapor {version}\n");
+            vapor_test_support::write_executable(folder.join("vapor"), script, 0o755);
+        }
+        let daemon = share.join("versions/0.8.0/vapord");
+        vapor_test_support::copy_executable(env::current_exe().unwrap(), daemon);
+        symlink("versions/0.8.0", share.join("current")).unwrap();
+        for program in ["vapor", "vapord"] {
+            symlink(share.join("current").join(program), bin.join(program)).unwrap();
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let ran = Command::new(bin.join("vapord"))
+            .args(["--exact", &format!("{module}::{NAME}"), "--nocapture"])
+            .env("HOME", home.path())
+            .env(HOME, home.path())
+            .env_remove("XDG_DATA_HOME")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = [&ran.stdout[..], &ran.stderr[..]].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(
+            ran.status.success() && said.contains("1 passed"),
+            "{}: {said}",
+            ran.status
+        );
     }
 
     #[test]

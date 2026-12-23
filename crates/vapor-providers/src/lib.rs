@@ -15,6 +15,7 @@ pub mod claude_running;
 pub mod claude_usage;
 pub mod client_update;
 pub mod codex;
+pub mod codex_options;
 pub mod codex_rpc;
 pub mod codex_running;
 pub mod completed_turn;

@@ -325,6 +325,8 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     role: None,
                     login: Some(login(family.client()).into()),
                     launch: None,
+                    cut_off: false,
+                    uses_current_settings: false,
                     branch: match (i, state) {
                         (_, Closed) => None,
                         (0, _) => Some("fix-upload-lock".into()),
@@ -376,6 +378,8 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 role: Some(role),
                 login: Some(login(Client::Claude).into()),
                 launch: None,
+                cut_off: false,
+                uses_current_settings: false,
                 branch: Some("main".into()),
             });
         }

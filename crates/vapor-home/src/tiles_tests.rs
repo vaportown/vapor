@@ -43,6 +43,7 @@ fn moment(kind: MomentKind, text: &str) -> Moment {
     Moment {
         at: NOW,
         kind,
+        open: false,
         text: text.into(),
         lines: Vec::new(),
         added: None,
@@ -67,6 +68,30 @@ fn text(rows: &[Line]) -> Vec<String> {
 fn upload_tile(rows: u16) -> Vec<Line> {
     let session = session(SessionState::Working);
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
+}
+
+// [sessions.options]
+#[test]
+fn the_preview_explains_missing_settings_before_reopening() {
+    let mut closed = session(SessionState::Closed);
+    for width in [40, 60, 80] {
+        for missing in [true, false] {
+            closed.uses_current_settings = missing;
+            let rows = preview(&closed, None, &[], &busy(), &cx(width, 12));
+            let words = text(&rows)
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                words.contains(
+                    "Runs with your settings. Vapor 0.7.85 didn't keep this session's own."
+                ),
+                missing,
+                "{words}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -94,6 +119,23 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     );
     let open = Some(Tap("open s0".into()));
     assert!(rows.iter().all(|row| row.key == "s0" && row.tap == open));
+}
+
+/// Second look at start-fixes. A tile keeps both lines about its work when the session runs what
+/// the person chose.
+#[test]
+fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
+    let ran = Session {
+        launch: Some(vapor_proto::dispatch::Launched {
+            client: vapor_proto::home::Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(vapor_proto::home::Effort::High),
+            changed: false,
+        }),
+        ..session(SessionState::Working)
+    };
+    let rows = tile(&ran, Some(&upload()), &busy(), &cx(49, 15));
+    assert_eq!(text(&rows), text(&upload_tile(15)));
 }
 
 #[test]
@@ -173,6 +215,33 @@ fn the_last_step_shows_the_newest_line_that_came_back() {
 }
 
 #[test]
+fn an_attempt_that_failed_keeps_the_reason_in_the_tile_and_preview() {
+    for (tool, reason) in [
+        ("Edit src/parse.rs", "target content not found in file"),
+        ("Command make test", "command timed out"),
+    ] {
+        let mut attempt = moment(MomentKind::Used, tool);
+        attempt.lines.push(MomentLine {
+            kind: LineKind::Failed,
+            text: reason.into(),
+        });
+        let moments = [attempt];
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            let visible = cut(reason, usize::from(width) - 4 - VERB);
+            for (rows, expected) in [(text(&tile), reason), (text(&preview), visible.as_str())] {
+                let mut shown = rows.iter().filter(|line| !line.is_empty());
+                let first = shown.next().unwrap();
+                assert!(first.contains(tool) && first.ends_with("failed"));
+                assert_eq!(shown.next().unwrap().trim(), expected);
+                assert_eq!(shown.next(), None);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_stopped_step_keeps_its_verb_and_the_stop_in_the_tile_and_preview() {
     for (kind, target, verb) in [
         (MomentKind::Ran, "make deploy", "Ran"),
@@ -201,19 +270,57 @@ fn a_stopped_step_keeps_its_verb_and_the_stop_in_the_tile_and_preview() {
 fn a_command_that_waits_for_the_persons_leave_has_not_run() {
     let command = |state| {
         let session = session(state);
-        let recent = upload();
+        let mut recent = upload();
+        recent.moments.last_mut().unwrap().open = true;
         let tile = tile(&session, Some(&recent), &busy(), &cx(49, 15));
         let preview = preview(&session, Some(&recent), &[], &busy(), &cx(81, 90));
-        let ran = |rows: &[Line]| {
+        let running = |rows: &[Line]| {
             let rows = text(rows);
-            let ran = rows.iter().filter(|row| row.starts_with("Ran     cargo"));
-            ran.count()
+            rows.iter().any(|row| row.starts_with("Running cargo"))
         };
-        (ran(&tile), ran(&preview))
+        assert!(
+            text(&preview)
+                .iter()
+                .any(|row| row.starts_with("Ran     cargo"))
+        );
+        (running(&tile), running(&preview))
     };
-    // The record has the command twice: once with its output, and once at the end without.
-    assert_eq!(command(SessionState::Working), (1, 2));
-    assert_eq!(command(SessionState::NeedsYou), (0, 1));
+    assert_eq!(command(SessionState::Working), (true, true));
+    assert_eq!(command(SessionState::NeedsYou), (false, false));
+}
+
+#[test]
+fn a_step_that_happened_stays_while_the_next_one_waits() {
+    let home = busy();
+    let mut recent = upload();
+    recent.moments = vec![
+        moment(MomentKind::Said, "I look at the parser first."),
+        moment(MomentKind::Read, "src/parse.rs"),
+    ];
+    for width in [40, 60, 80] {
+        let cx = cx(width, 40);
+        let check = |recent: &Recent, state, editing| {
+            let session = session(state);
+            for rows in [
+                tile(&session, Some(recent), &home, &cx),
+                preview(&session, Some(recent), &[], &home, &cx),
+            ] {
+                let shown = text(&rows).join("\n");
+                assert!(shown.contains("Read    src/parse.rs"), "{shown}");
+                assert_eq!(shown.contains("src/test.rs"), editing, "{shown}");
+                if editing {
+                    assert!(shown.contains("Editing src/test.rs"), "{shown}");
+                }
+            }
+        };
+        check(&recent, SessionState::NeedsYou, false);
+        let mut edit = moment(MomentKind::Edited, "src/test.rs");
+        edit.open = true;
+        recent.moments.push(edit);
+        check(&recent, SessionState::Working, true);
+        check(&recent, SessionState::NeedsYou, false);
+        recent.moments.pop();
+    }
 }
 
 #[test]

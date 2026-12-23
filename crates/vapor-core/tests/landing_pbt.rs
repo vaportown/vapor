@@ -56,15 +56,17 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
         prop_oneof![8 => Just(None), 1 => Just(Some("hold")), 1 => Just(Some("bug"))],
         prop::bool::weighted(0.15),
         prop::bool::weighted(0.1),
+        prop::bool::weighted(0.1),
         prop_oneof![8 => Just(None), 1 => Just(Some(ReviewBlock::ChangesRequested)), 1 => Just(Some(ReviewBlock::Required))],
     )
         .prop_map(
-            |(state, draft, sha, label, auto_merge, conflicting, review)| PrView {
+            |(state, draft, sha, label, auto_merge, in_merge_queue, conflicting, review)| PrView {
                 state,
                 draft,
                 head_sha: SHAS[sha].to_owned(),
                 labels: label.into_iter().map(str::to_owned).collect(),
                 auto_merge,
+                in_merge_queue,
                 conflicting,
                 review,
             },
