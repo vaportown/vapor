@@ -108,10 +108,10 @@ pub(super) fn is_empty(login: &Login) -> bool {
     login.state == LoginState::Empty && gone && (login.to_claim == 0 || login.claims_itself)
 }
 
-/// The five hours, when they end before their reset or have little left.
+/// The five hours of a login that can work, when they end before their reset or have little
+/// left. At the limit itself, the login's own row says it and until when.
 fn tight(login: &Login, now: Secs) -> Option<Limit<'_>> {
-    let works = is_usable(login) || short_limit(login).is_some();
-    let five = five_hours(login).filter(|_| works)?;
+    let five = five_hours(login).filter(|_| is_usable(login))?;
     let limit = forecast::limit(login, five, now);
     (five.left < SHORT || matches!(limit.lasts, Lasts::Until(_))).then_some(limit)
 }

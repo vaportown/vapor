@@ -607,6 +607,35 @@ fn an_old_reading_shows_its_age_in_place_of_a_speed_and_a_forecast() {
     assert!(row.contains("43%        Mon 1p     42m old\n"), "{row}");
 }
 
+// [usage.login]
+#[test]
+fn the_five_hours_have_a_row_of_their_own_while_they_end_before_the_week() {
+    let shown = |change: fn(&mut Login)| {
+        let lines = text(&Usage::default().lines(&one(change), &cx(48)));
+        let row = lines.lines().find(|line| line.contains("↳5h"));
+        row.unwrap_or_default().trim().to_owned()
+    };
+    assert_eq!(shown(|_| {}), "", "62% are enough until 5pm");
+    let little = shown(|login| login.windows[1].left = 14);
+    assert_eq!(little, "↳5h [14%]  14% lasts  5p");
+    let fast = shown(|login| {
+        login.windows[1].left = 40;
+        login.day = Some(vapor_proto::home::Curve {
+            read: NOW,
+            step: HOUR / 2,
+            past: vec![400],
+            ahead: vec![200, 0],
+        });
+    });
+    assert_eq!(fast, "↳5h [40%]  40% ~1h    5p");
+    // At the limit, the row of the login says until when.
+    let row = shown(|login| {
+        login.state = LoginState::Empty;
+        login.windows[1].left = 0;
+    });
+    assert_eq!(row, "");
+}
+
 #[test]
 fn a_reset_that_waits_for_the_person_has_a_row_of_its_own() {
     let shown = |change: fn(&mut Login)| {
