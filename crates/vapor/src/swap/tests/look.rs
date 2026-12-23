@@ -648,6 +648,37 @@ fn a_mouse_that_crosses_the_pane_leaves_the_offered_request_as_it_is() {
     );
 }
 
+/// A key can end a look before the client has read its new size. The client finds the size that
+/// it had and draws nothing, so all rows of its picture in Vapor stay those of another size.
+#[test]
+fn a_request_stays_in_sight_when_its_client_missed_the_look() {
+    let [recorded, ..] = &RECORDED;
+    let mut session = Session::new(recorded, ApprovalMode::Off);
+    session.waits(20);
+    assert_eq!(session.size(), LARGE);
+    session.typing = true;
+    session.waits(20);
+    assert_eq!(session.size(), SMALL);
+    session.waits(3_000);
+    session.typing = false;
+    let mut drawn_for = SMALL;
+    for _ in 0..200 {
+        session.waits(20);
+        if session.size() != drawn_for {
+            drawn_for = session.size();
+            session.draws(match drawn_for {
+                LARGE => recorded.large,
+                _ => recorded.small,
+            });
+        }
+    }
+    assert!(!session.pty.looks.on());
+    assert!(
+        session.offered().is_some() || session.approver.waiting_message().is_some(),
+        "seven seconds later nobody has heard of the request"
+    );
+}
+
 /// The rows of `drawn_by_claude`, each put in its place, as a client draws that clears nothing.
 fn drawn_row_by_row(boxed: &[String], (rows, cols): (u16, u16)) -> Vec<u8> {
     let words = [
