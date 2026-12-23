@@ -557,11 +557,7 @@ impl Screen {
             self.words_at = self.ms;
         }
         self.measure();
-        // A late refusal can bring back an answer while the person types
-        // elsewhere. Only entering the queue can give it the whole column.
-        let open = self.open_part().filter(|&which| {
-            which != Which::Queue || self.focus == which || self.open == Some(which)
-        });
+        let open = self.open_part();
         if open != self.open {
             self.list_at = open.and_then(|which| {
                 let first =
@@ -574,8 +570,17 @@ impl Screen {
             self.scroll = Scroll::default();
         }
         let (mut stack, mut foot) = self.stack(None);
+        // A late refusal brings back the answer without taking rows from
+        // the prompt. A list the person opened still gets the whole column.
+        let returned = open == Some(Which::Queue)
+            && self.focus != Which::Queue
+            && stack.parts[Which::Queue as usize - 1]
+                .1
+                .first()
+                .is_some_and(|line| line.key == queue::FINISHED);
         self.alone = false;
         if let Some(which) = open
+            && !returned
             && !self.fits(&mut stack, which, foot)
         {
             let list = stack.parts.swap_remove(which as usize - 1);

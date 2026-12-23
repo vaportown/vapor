@@ -1555,11 +1555,17 @@ fn esc_waits_until_the_terminal_has_shown_how_to_close_the_answer() {
 fn esc_repeats_a_hidden_notice_before_dropping_the_words() {
     let mut screen = a_question_went_away((80, 30));
     screen.input(Input::Paste("\nb\nc\nd\nlast".into()), 4_000);
+    // A row for the prompt, one for the notice, and four for the answer.
     screen.resize(80, 6);
-    assert!(in_queue(screen.frame(), "Esc closes this.").is_none());
-    screen.input(pressed(Code::Esc), 5_000);
-    assert!(place(screen.frame(), NOTICE).is_some());
+    assert!(in_queue(screen.frame(), NOTICE).is_some());
+    screen.resize(80, 5);
+    assert!(in_queue(screen.frame(), NOTICE).is_none());
     assert!(in_queue(screen.frame(), "last").is_some());
+    screen.input(pressed(Code::Esc), 5_000);
+    let frame = screen.frame();
+    let (col, row) = place(frame, NOTICE).unwrap();
+    assert_eq!(frame.rows[frame.at(col, row).unwrap()].which, Which::Prompt);
+    assert!(in_queue(frame, "last").is_some());
     screen.input(pressed(Code::Esc), 6_000);
     assert!(in_queue(screen.frame(), "last").is_none());
 }
