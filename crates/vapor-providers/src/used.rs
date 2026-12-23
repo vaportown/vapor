@@ -14,6 +14,8 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
 /// The tokens of one answer. None of them is in two of these.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +66,74 @@ pub struct Memory {
 /// More calls than this never run at the same time. An older one was given up.
 const CALLS: usize = 64;
 
+/// How far a file was read. Kept beside the sums, so that a daemon that starts again goes on
+/// from there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// Everything before this byte was read.
+    at: u64,
+    /// Stands for the bytes before `at`. When it is another one, somebody wrote the file anew.
+    mark: u64,
+    /// Whether `at` is inside a line that is passed over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    inside: bool,
+    #[serde(default)]
+    memory: Memory,
+}
+
+/// A longer line holds a picture or a whole file, never what an answer used.
+const LINE: u64 = 4 << 20;
+/// How many bytes tell that the file is the one of the last look.
+const MARK: u64 = 256;
+
+impl Place {
+    /// Reads the lines that came since the last time and stops after about `limit` bytes. Says
+    /// what they tell, and whether more is left.
+    ///
+    /// A file that got shorter, or in which other bytes stand, is read from its beginning. So
+    /// the same answers can come again.
+    pub fn read(
+        &mut self,
+        file: &mut File,
+        writer: Writer,
+        own: &str,
+        limit: u64,
+    ) -> io::Result<(Vec<Answer>, bool)> {
+        let len = file.metadata()?.len();
+        if self.at > len || self.before(file)? != self.mark {
+            *self = Self::default();
+        }
+        file.seek(SeekFrom::Start(self.at))?;
+        let (from, mut answers, mut line) = (self.at, Vec::new(), Vec::new());
+        let mut input = BufReader::with_capacity(1 << 16, file.by_ref().take(len - from));
+        while self.at < len && self.at - from < limit {
+            line.clear();
+            let read = input.by_ref().take(LINE).read_until(b'\n', &mut line)? as u64;
+            let whole = line.ends_with(b"\n");
+            if !whole && read < LINE {
+                // The client is still at this line. It comes again with its end.
+                break;
+            }
+            self.at += read;
+            if whole && !self.inside {
+                answers.extend(writer.read(&line, own, &mut self.memory));
+            }
+            self.inside = !whole;
+        }
+        let more = self.at < len && self.at - from >= limit;
+        self.mark = self.before(file)?;
+        Ok((answers, more))
+    }
+
+    fn before(&self, file: &mut File) -> io::Result<u64> {
+        let from = self.at.saturating_sub(MARK);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.take(self.at - from).read_to_end(&mut bytes)?;
+        Ok(if bytes.is_empty() { 0 } else { short(&bytes) })
+    }
+}
+
 impl Writer {
     /// The answer that a line tells of. `own` is the ID of the conversation in this file.
     pub fn read(self, line: &[u8], own: &str, memory: &mut Memory) -> Option<Answer> {
@@ -84,7 +154,11 @@ impl Writer {
 
 /// Eight bytes tell answers apart: among a million, two are the same once in 40 million times.
 fn id(client: &str, name: &str) -> u64 {
-    let hash = Sha256::digest(format!("{client}:{name}"));
+    short(format!("{client}:{name}").as_bytes())
+}
+
+fn short(bytes: &[u8]) -> u64 {
+    let hash = Sha256::digest(bytes);
     u64::from_be_bytes(hash[..8].try_into().unwrap_or_default())
 }
 
