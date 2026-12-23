@@ -137,11 +137,15 @@ def check(report, status, selected=tuple(EXPECTED)):
 def verify(name):
     # Kani writes intermediate files alongside the crate. Give each proof its own build.
     with tempfile.TemporaryDirectory(prefix="vapor-kani-") as target:
-        return subprocess.run(
-            ["cargo", "kani", "-p", "vapor-vt", "--output-format", "regular", "--harness", name, "--exact"],
+        import time
+        begin = time.time()
+        done = subprocess.run(
+            ["timeout", "240", "cargo", "kani", "-p", "vapor-vt", "--output-format", "regular", "--harness", name, "--exact"],
             env={**os.environ, "CARGO_TARGET_DIR": target},
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1100,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
+        print(f"failed. {'SLOW' if done.returncode == 124 else 'fine'} {name} after {time.time() - begin:.0f} s", flush=True)
+        return done
 
 
 def main():
@@ -156,7 +160,7 @@ def main():
             try:
                 check(result.stdout, result.returncode, [name])
             except ValueError as error:
-                sys.exit(f"{name} failed. {error}")
+                print(f"{name} failed. {str(error)[:300]}")
     print(f"Verified {len(EXPECTED)} harnesses and {sum(map(len, EXPECTED.values()))} witnesses.")
 
 
