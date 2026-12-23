@@ -1356,7 +1356,7 @@ fn a_real_client_takes_a_turn() {
         ("antigravity", ProviderKind::Antigravity),
     ];
     let mut login = bed.stand.logins().remove(0);
-    let meter = |hours, window_secs| QuotaWindow {
+    let meter = |hours: u64, window_secs| QuotaWindow {
         used: BasisPoints(4_000),
         resets_at_secs: Some(clock + hours * 3_600),
         window_secs,
