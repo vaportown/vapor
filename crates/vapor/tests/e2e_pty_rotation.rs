@@ -12671,6 +12671,7 @@ exit 8
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
+    // [limit.switch]
     /// The person types while Claude Code works, and it keeps the message until the turn ends.
     /// The limit ends that turn. The next login gets the message once, typed or in the handoff
     /// file. It never gets one that they took back.
@@ -12836,6 +12837,7 @@ printf '\033[2J\033[HNEXT=[%s]\r\n' "$line"
         (outcome, screen.as_string(), events)
     }
 
+    // [limit.wait]
     fn real_pty_claude_leaves_a_login_that_goes_on_with_paid_credits() {
         let (outcome, screen, events) = paid_session("paid-move", true);
         assert_eq!(outcome.exit_code, 0, "{screen}");
@@ -12845,6 +12847,7 @@ printf '\033[2J\033[HNEXT=[%s]\r\n' "$line"
         assert_eq!(missed(&events), []);
     }
 
+    // [limit.wait]
     fn real_pty_claude_uses_paid_credits_only_for_what_the_person_sends_at_the_limit() {
         let (outcome, screen, events) = paid_session("paid-wait", false);
         assert_eq!(outcome.exit_code, 0, "{screen}");
