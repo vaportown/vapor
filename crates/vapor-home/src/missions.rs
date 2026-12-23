@@ -13,9 +13,8 @@
 
 use crate::tiles;
 use crate::view::{
-    Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
+    CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
 };
-use unicode_width::UnicodeWidthStr;
 use vapor_core::usage_outlook::{until, when};
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, Mission, MissionAct, MissionState, Place, Secs, Session,
