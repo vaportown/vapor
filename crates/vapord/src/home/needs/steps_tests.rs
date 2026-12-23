@@ -130,6 +130,7 @@ async fn a_browser_that_cannot_show_the_step_leaves_the_session() {
     // Someone finished the step a moment ago.
     let state = daemon();
     state.browser_fixture(true).await;
+    let (item, _) = only(&state);
     let (port, _) = browser(|ask| match ask.get("sessionNeeds") {
         Some(_) => json!({"ok": true, "data": []}),
         None => json!({"ok": false, "error": "The page changed."}),
