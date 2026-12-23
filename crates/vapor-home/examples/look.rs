@@ -11,15 +11,19 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use vapor_home::columns::HIGH;
 use vapor_home::first_run::{FirstRun, Found, Here};
 use vapor_home::grid::sgr;
 use vapor_home::keys::Input;
 use vapor_home::paint::Canvas;
+use vapor_home::pictures::Picture;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
@@ -281,9 +285,10 @@ impl Shot {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
         if !self.tap.is_empty() {
-            // The words may be below the end of a short pane.
-            screen.resize(self.cols, self.rows.max(99));
-            let (col, row) = find(&mut screen, self.rows.max(99), &self.tap)?;
+            // The words may be below the end of a short pane. A high one has other words.
+            let rows = self.rows.max(HIGH - 1);
+            screen.resize(self.cols, rows);
+            let (col, row) = find(&mut screen, rows, &self.tap)?;
             give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
@@ -437,6 +442,15 @@ fn in_color(canvas: &Canvas) -> String {
     out
 }
 
+/// The picture as a page can hold it. Packing one takes a while, and most frames have the same.
+fn png(picture: Picture) -> String {
+    thread_local! {
+        static KNOWN: RefCell<HashMap<Picture, String>> = RefCell::default();
+    }
+    let pack = || STANDARD.encode(picture.draw((34, 72)).png());
+    KNOWN.with_borrow_mut(|known| known.entry(picture).or_insert_with(pack).clone())
+}
+
 /// A cell, in the units of the drawing. The letters of the font are 0.602 em wide.
 const CELL: (f32, f32) = (8.43, 18.0);
 const FONT: f32 = 14.0;
@@ -486,7 +500,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
              preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>",
             f32::from(shown.picture.cells()) * CELL.0,
             CELL.1,
-            STANDARD.encode(shown.picture.draw((34, 72)).png()),
+            png(shown.picture),
         );
     }
     for run in &runs {

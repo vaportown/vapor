@@ -4,10 +4,10 @@
 //! One opening of a session runs one client.
 //!
 //! The daemon asks Rex for a pane, and it may never hear whether that pane opened. The pane
-//! can still appear much later. So the wrapper in the pane calls [`claim`] before it starts
-//! the client, and the daemon calls [`fence`] before it tries again. One of the two succeeds.
+//! can still appear much later. The wrapper calls [`try_claim`] before it starts the
+//! client, and the daemon calls [`fence`] before it tries again. At most one succeeds.
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use vapor_os::private_file::{self, Create};
@@ -15,25 +15,57 @@ use vapor_os::private_file::{self, Create};
 /// What the file of a stopped opening holds. A claimed one holds its wrapper's process ID.
 const VOID: &str = "void";
 
-/// Whether this wrapper may start the client of `session`. Call it once, before the client
-/// starts.
+const STARTS: &str = ".local/state/vapor/starts";
+
+/// The same failure can reach the person in a pane or in the log.
+pub fn start_error(error: &io::Error) -> String {
+    match error.kind() {
+        ErrorKind::StorageFull => {
+            "The disk is full, so Vapor couldn't start this session. Free some space and try again."
+                .into()
+        }
+        ErrorKind::QuotaExceeded => {
+            "You've reached your disk quota. Free some space and start the session again.".into()
+        }
+        ErrorKind::PermissionDenied => format!(
+            "Vapor couldn't save the session record. Check that you have write access to ~/{STARTS}."
+        ),
+        ErrorKind::ReadOnlyFilesystem => {
+            format!("The disk is read-only. Try again when Vapor can write to ~/{STARTS}.")
+        }
+        ErrorKind::IsADirectory => format!(
+            "A folder is in the way of the session record. Check the folders inside ~/{STARTS}."
+        ),
+        _ => format!(
+            "Vapor couldn't save the session record ({error}). Check ~/{STARTS} and try again."
+        ),
+    }
+}
+
+/// Checks that the daemon can open the receipt before asking Rex for a pane.
+/// A repeated request must leave an existing claim or fence intact.
+pub fn prepare(home: &Path, session: &str) -> io::Result<()> {
+    open(home, session).map(drop)
+}
+
+/// Whether this wrapper may start the client of `session`. Call it once, before the
+/// client starts. Report an error to the daemon so it can retry a failed launch.
 ///
 /// One wrapper gets a yes for each opening. A second pane gets a no, also after the first
 /// client ended, because its work would start again from the beginning. An opening that
 /// [`fence`] stopped gets a no too. The next yes comes after [`allow`].
-///
-/// When the file can't be used, the answer is yes. A session has to start on a full disk
-/// too, and there the daemon can't have stopped it either.
+pub fn try_claim(home: &Path, session: &str, pid: u32) -> io::Result<bool> {
+    let Some(lock) = hold(home, session, pid)? else {
+        return Ok(false);
+    };
+    // The lock has to last as long as this process.
+    std::mem::forget(lock);
+    Ok(true)
+}
+
+/// For callers that cannot report a launch failure, any error refuses the start.
 pub fn claim(home: &Path, session: &str, pid: u32) -> bool {
-    match hold(home, session, pid) {
-        Ok(Some(lock)) => {
-            // The lock has to last as long as this process.
-            std::mem::forget(lock);
-            true
-        }
-        Ok(None) => false,
-        Err(error) => error.kind() != io::ErrorKind::InvalidInput,
-    }
+    try_claim(home, session, pid).unwrap_or(false)
 }
 
 /// Stops an opening that no wrapper has claimed. After a yes its pane may still appear, but
@@ -73,16 +105,22 @@ pub fn runs(home: &Path, session: &str) -> bool {
     }
 }
 
+// Reading takes no lock, so it never keeps another wrapper from its claim.
+fn read_mark(home: &Path, session: &str) -> io::Result<String> {
+    let mut mark = String::new();
+    let file = private_file::open_regular(&path(home, session)?)?;
+    file.take(32).read_to_string(&mut mark)?;
+    Ok(mark)
+}
+
+/// Whether the daemon stopped this opening before its wrapper claimed it.
+pub fn fenced(home: &Path, session: &str) -> bool {
+    read_mark(home, session).is_ok_and(|mark| mark == VOID)
+}
+
 /// Whether the wrapper that claimed this session is the process `pid`, and still runs.
 pub fn holds(home: &Path, session: &str, pid: u32) -> bool {
-    // Reading takes no lock, so it never keeps another wrapper from its claim.
-    let read = || {
-        let mut mark = String::new();
-        let file = private_file::open_regular(&path(home, session)?)?;
-        file.take(32).read_to_string(&mut mark)?;
-        io::Result::Ok(mark)
-    };
-    read().is_ok_and(|mark| mark == pid.to_string()) && runs(home, session)
+    read_mark(home, session).is_ok_and(|mark| mark == pid.to_string()) && runs(home, session)
 }
 
 /// Closing the file would release it too, but not at once: a program that the daemon starts
@@ -108,13 +146,17 @@ pub fn sweep(home: &Path, age: Duration) -> io::Result<()> {
 }
 
 fn starts(home: &Path) -> PathBuf {
-    home.join(".local/state/vapor/starts")
+    home.join(STARTS)
 }
 
 fn path(home: &Path, session: &str) -> io::Result<PathBuf> {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-    if session.is_empty() || session.len() > 200 || !session.bytes().all(plain) {
-        return Err(io::ErrorKind::InvalidInput.into());
+    if !home.is_absolute()
+        || session.is_empty()
+        || session.len() > 200
+        || !session.bytes().all(plain)
+    {
+        return Err(ErrorKind::InvalidInput.into());
     }
     Ok(starts(home).join(session))
 }
@@ -124,17 +166,28 @@ fn hold(home: &Path, session: &str, pid: u32) -> io::Result<Option<File>> {
         return Ok(None);
     };
     if !mark.is_empty() {
+        release(&file)?;
         return Ok(None);
     }
     write_mark(&mut file, &pid.to_string())?;
+    // A buffered write can report a full disk only when the data is flushed.
+    file.sync_data()?;
     Ok(Some(file))
+}
+
+fn open(home: &Path, session: &str) -> io::Result<File> {
+    let path = path(home, session)?;
+    private_file::create_dir(&starts(home), true)?;
+    let file = private_file::open(&path, Create::OpenOrCreate)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("The session record isn't a regular file."));
+    }
+    Ok(file)
 }
 
 /// The session's file and what it holds, or nothing while another process has it.
 fn locked(home: &Path, session: &str) -> io::Result<Option<(File, String)>> {
-    let path = path(home, session)?;
-    private_file::create_dir(&starts(home), true)?;
-    let mut file = private_file::open(&path, Create::OpenOrCreate)?;
+    let mut file = open(home, session)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(None),
@@ -157,6 +210,40 @@ mod tests {
 
     fn temporary(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vapor-{name}-{:032x}", rand::random::<u128>()))
+    }
+
+    #[test]
+    fn a_failed_start_explains_what_to_fix_in_the_pane() {
+        let full = start_error(&ErrorKind::StorageFull.into());
+        assert!(full.starts_with("The disk is full"), "{full}");
+        assert!(full.contains("Free some space"), "{full}");
+        let denied = start_error(&ErrorKind::PermissionDenied.into());
+        assert!(denied.contains("write access"), "{denied}");
+        assert!(denied.contains("~/.local/state/vapor/starts"), "{denied}");
+        let read_only = start_error(&ErrorKind::ReadOnlyFilesystem.into());
+        assert!(read_only.contains("read-only"), "{read_only}");
+        for reason in [full, denied, read_only] {
+            assert!(!reason.to_lowercase().contains("mission"), "{reason}");
+            assert!(!reason.contains("already running"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_receipt_error_grants_neither_wrapper_a_start() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let session = "docs-w1";
+        // A directory at the receipt path fails even for a privileged test user.
+        let receipt = path(home, session).unwrap();
+        fs::create_dir_all(&receipt).unwrap();
+        assert!(!claim(home, session, 11));
+        assert!(!claim(home, session, 12));
+        assert!(try_claim(home, session, 13).is_err());
+        fs::remove_dir(receipt).unwrap();
+        assert!(try_claim(home, session, 14).unwrap());
+        prepare(home, session).unwrap();
+        assert!(holds(home, session, 14));
+        assert!(!try_claim(home, session, 15).unwrap());
     }
 
     #[test]
@@ -193,10 +280,13 @@ mod tests {
         let session = "docs-w1";
         assert!(fence(&home, session));
         assert!(fence(&home, session), "asking again gives the same answer");
+        assert!(fenced(&home, session));
+        prepare(&home, session).unwrap();
         assert!(!claim(&home, session, 11));
         assert!(!claim(&home, session, 12), "it stays stopped");
         // The next opening works, and then only one of the two panes gets it.
         assert!(allow(&home, session).unwrap());
+        assert!(!fenced(&home, session));
         assert!(claim(&home, session, 12));
         assert!(!claim(&home, session, 11));
         fs::remove_dir_all(home).unwrap();

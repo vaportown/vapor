@@ -150,8 +150,9 @@ pub const CHOICE: &str = "choice";
 
 /// One row. The loop cuts `left` with an ellipsis before it touches `right`.
 ///
-/// A row that begins with a padded piece starts one cell early, and one that ends with a
-/// padded piece ends one cell late, so that the words line up with the rows around it.
+/// A row that begins with a pill starts one cell early, and one that ends with a pill ends one
+/// cell late, so that the words line up with the rows around it. A pill is something to press,
+/// or [`Tone::On`], with a space at both ends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Line {
     pub left: Vec<Piece>,

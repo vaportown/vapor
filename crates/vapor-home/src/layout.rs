@@ -365,10 +365,13 @@ pub fn tile_rows(rows: u16) -> usize {
     usize::from(rows.saturating_sub(HEAD + 1))
 }
 
-/// Words with one space on each side are the inside of a pill, highlighted or not. The
+/// Words to press, or chosen ones, with one space on each side are the inside of a pill. The
 /// space hangs into the margin, so that the words line up with the rows around them.
 fn padded(piece: Option<&Spot>) -> bool {
-    matches!(piece.map(|p| &p.what), Some(What::Words(text, _)) if is_pill(text))
+    piece.is_some_and(|spot| match &spot.what {
+        What::Words(text, tone) => is_pill(text) && (spot.tap.is_some() || *tone == Tone::On),
+        _ => false,
+    })
 }
 
 /// Whether the words have the space around them that a pill needs.
@@ -770,7 +773,8 @@ mod tests {
             drawn(choice(), 60),
             "|   Claude  Opus  high                                  api  |"
         );
-        let answers = Line::new("", vec![words(" Allow once ")]).right(vec![words(" Open ")]);
+        let press = |text| Piece::tap(Tone::Text, text, "it");
+        let answers = Line::new("", vec![press(" Allow once ")]).right(vec![press(" Open ")]);
         assert_eq!(
             drawn(answers.clone(), 40),
             "|  Allow once                       Open |"
@@ -779,6 +783,12 @@ mod tests {
             fit(Which::Queue, answers, Margins::of(40)).spots[0].x,
             1,
             "the padding hangs into the margin"
+        );
+        let time = Line::new("", vec![words(" 3:09pm "), words("Fix the race")]);
+        assert_eq!(
+            drawn(time, 40),
+            "|   3:09pm Fix the race                  |",
+            "a time in a column isn't a pill"
         );
     }
 

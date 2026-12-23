@@ -184,6 +184,17 @@ impl Window {
         });
     }
 
+    /// What a terminal sends when the pointer comes to the leftmost of these words.
+    fn pointer_at(&self, words: &str) -> Vec<u8> {
+        let lines = self.screen.visible_lines();
+        let found = (1..).zip(&lines).filter_map(|(row, line)| {
+            let before = &line[..line.find(words)?];
+            Some((before.chars().count() + 1, row))
+        });
+        let (col, row) = found.min().unwrap();
+        format!("\x1b[<35;{col};{row}M").into_bytes()
+    }
+
     fn count(&self, what: &str) -> usize {
         let seen = self.seen.windows(what.len());
         seen.filter(|w| *w == what.as_bytes()).count()
@@ -387,16 +398,18 @@ fn time_the_first_frame_and_each_key() {
 /// How long the start of the program took, the first frame, and each key, in 40 runs.
 fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration>) {
     let folder = tempfile::tempdir().unwrap();
-    let saved = folder.path().join("screen.json");
+    let [kept, saved] = ["kept.json", "screen.json"].map(|name| folder.path().join(name));
     // A wide pane also shows what 40 sessions did last. The daemon sends that each time.
     let role = if cols < 100 { "busy" } else { "many" };
     // The first run leaves its screen for the others.
-    let mut window = Window::open(role, cols, rows, Some(&saved));
+    let mut window = Window::open(role, cols, rows, Some(&kept));
     window.until_shown("missions active");
     window.signal("-TERM");
     window.end();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..40 {
+        // Without what the last one typed.
+        std::fs::copy(&kept, &saved).unwrap();
         let start = Instant::now();
         let mut window = Window::open(role, cols, rows, Some(&saved));
         window.until("the program", |w| w.count("running 1 test") == 1);
@@ -404,22 +417,35 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
         window.until("a frame", |w| w.frames() > 0);
         first.push(start.elapsed());
         window.until("the questions", |w| w.count("a=q") == 1);
+        // Letters change one row, and what comes after them changes nearly every row.
+        let mut steps: Vec<Vec<u8>> = b"Fix the up".iter().map(|c| vec![*c]).collect();
         if role == "many" {
             window.until_shown(SAID);
+            // The preview follows the highlight, and then the pointer.
+            steps.extend([b"\x1b[B", b"\x1b[B", b"\x1b[B", b"\x1b[A", b"\x1b[A"].map(Vec::from));
+            let [compare, limits, name] = ["Compare the two", "Add rate limits", "Name the new"]
+                .map(|words| window.pointer_at(words));
+            steps.extend([compare.clone(), limits.clone(), name, compare, limits]);
+        } else {
+            // Ctrl+F shows the sessions, and Esc hides them.
+            steps.extend(
+                [&b"\x06"[..], b"\x1b[27u"]
+                    .repeat(5)
+                    .into_iter()
+                    .map(Vec::from),
+            );
         }
         let before = window.frames();
-        // Letters change one row. Ctrl+F and Esc show and hide the sessions, which changes
-        // every row.
-        let list = [&b"\x06"[..], b"\x1b[27u"].repeat(5);
-        for key in b"Fix the up".chunks(1).chain(list) {
+        for step in &steps {
             let (frames, start) = (window.frames(), Instant::now());
-            window.press(key);
+            window.press(step);
             window.until("a frame", |w| w.frames() > frames);
             keys.push(start.elapsed());
         }
         window.signal("-TERM");
         // A second frame for one key would have ended the wait for the next one too early.
-        assert_eq!(window.end().seen.matches(FRAME).count(), before + 20);
+        let seen = window.end().seen;
+        assert_eq!(seen.matches(FRAME).count(), before + steps.len());
     }
     (program, first, keys)
 }

@@ -1050,6 +1050,21 @@ fn the_preview_follows_the_pointer_and_after_a_key_the_highlight() {
 
 // [screen.tap]
 #[test]
+fn the_preview_comes_back_after_the_choice_of_a_model() {
+    let mut stage = Stage::wide();
+    stage.point(Which::Sessions, "beta", 1_000);
+    assert_eq!(stage.beside(), "beta more 0");
+    // The choice is open, and has more to say about each model.
+    stage.parts[PROMPT].0.borrow_mut().more = 1;
+    stage.press(Code::Tab, 2_000);
+    assert_eq!(stage.beside(), "text more 0");
+    stage.parts[PROMPT].0.borrow_mut().more = 0;
+    stage.press(Code::Esc, 3_000);
+    assert_eq!(stage.beside(), "beta more 0");
+}
+
+// [screen.tap]
+#[test]
 fn the_wheel_moves_the_column_that_it_is_over() {
     let mut stage = Stage::wide();
     let lists = |stage: &mut Stage| -> Vec<String> {
@@ -1389,6 +1404,13 @@ fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
     assert_eq!(stage.screen.home.recent.len(), 1);
     assert_eq!(stage.screen.save(None).home.unwrap().recent, []);
     assert_eq!(stage.screen.home.recent.len(), 1);
+    // The person works in another window for a while, and comes back.
+    stage.screen.input(Input::Focus(false), 6_000);
+    assert_eq!(say(&mut stage, 6_010), (false, Some(7_250)));
+    stage.screen.input(Input::Focus(true), 6_020);
+    assert!(!stage.screen.stale);
+    stage.screen.settle(6_020);
+    assert!(stage.screen.stale);
 }
 
 #[derive(Debug, Clone)]
@@ -1433,6 +1455,7 @@ fn act() -> impl Strategy<Value = Act> {
         2 => (-4_i16..5, cell()).prop_map(|(by, col)| Act::Input(Input::Wheel { by, col })),
         2 => (cell(), 0_u16..40).prop_map(|(col, row)| Act::Input(Input::Point { col, row })),
         1 => ".{0,9}".prop_map(|text| Act::Input(Input::Paste(text))),
+        1 => any::<bool>().prop_map(|here| Act::Input(Input::Focus(here))),
         2 => (0_usize..4).prop_map(Act::Needs),
         1 => any::<bool>().prop_map(Act::Away),
         1 => Just(Act::Learned),

@@ -2010,14 +2010,9 @@ impl DaemonState {
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
-        let (mut stored, revision, promoted) = {
-            let mut ledger = self.inner.ledger.write().await;
+        let edit = |ledger: &mut PoolLedger| {
             let promoted = if allocate {
-                vapor_providers::onboarding::prepare_add(
-                    &mut ledger,
-                    &mut account,
-                    Some(self.host_id()),
-                )
+                vapor_providers::onboarding::prepare_add(ledger, &mut account, Some(self.host_id()))
             } else {
                 None
             };
@@ -2045,7 +2040,27 @@ impl DaemonState {
             (stored, revision, promoted)
         };
 
-        self.persist().await?;
+        let (mut stored, revision, promoted) = if let Some(path) = self.inner.state_path.clone() {
+            // A snapshot after a lost reply must only confirm a saved login. Stage the
+            // whole edit because adding a login can also change the previous slot owner.
+            let writer = self.inner.persist_lock.clone().lock_owned().await;
+            let mut live = self.inner.ledger.clone().write_owned().await;
+            let mut next = live.clone();
+            let result = edit(&mut next);
+            let file = self.pool_file(&next)?;
+            // The write and the swap finish together even if the caller disconnects.
+            crate::blocking::run(move || {
+                let _writer = writer;
+                save_snapshot_atomic(&path, &file)?;
+                *live = next;
+                Ok::<_, io::Error>(result)
+            })
+            .await
+            .map_err(io::Error::other)??
+        } else {
+            let mut ledger = self.inner.ledger.write().await;
+            edit(&mut ledger)
+        };
         if let Some(mut owner) = promoted {
             only_slot(&mut owner);
             self.emit_event(PoolEvent::AccountUpdated(owner));
@@ -4170,23 +4185,27 @@ impl DaemonState {
         let Some(path) = self.inner.state_path.clone() else {
             return Ok(());
         };
-        let _guard = self.inner.persist_lock.lock().await;
-        // The ledger carries readiness saved under timed restrictions. Plugin facets
-        // are saved by their own store and only applied to presentation snapshots.
-        let snapshot = {
+        let writer = self.inner.persist_lock.clone().lock_owned().await;
+        let file = {
             let ledger = self.inner.ledger.read().await;
-            let mut snapshot = ledger.snapshot(Self::now_secs());
-            self.local_leases().save(&mut snapshot, self.host_id())?;
-            self.inner.runtime.usage_payers.save(&mut snapshot);
-            self.as_saved(&mut snapshot.accounts);
-            snapshot
+            self.pool_file(&ledger)?
         };
+        crate::blocking::run(move || {
+            let _writer = writer;
+            save_snapshot_atomic(&path, &file)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    fn pool_file(&self, ledger: &PoolLedger) -> io::Result<PoolFile> {
+        let mut snapshot = ledger.snapshot(Self::now_secs());
+        self.local_leases().save(&mut snapshot, self.host_id())?;
+        self.inner.runtime.usage_payers.save(&mut snapshot);
+        self.as_saved(&mut snapshot.accounts);
         let mut policy = self.inner.policy.clone();
         policy.allow_cross_provider &= !self.usage_notes().same_client();
-        let file = PoolFile { snapshot, policy };
-        crate::blocking::run(move || save_snapshot_atomic(&path, &file))
-            .await
-            .map_err(io::Error::other)?
+        Ok(PoolFile { snapshot, policy })
     }
 }
 
@@ -4951,6 +4970,76 @@ mod tests {
             ledger.snapshot(until).accounts[0].readiness,
             AccountReadiness::SignedOut
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_login_save_keeps_the_previous_pool_and_reuses_the_id() {
+        use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let open = || {
+            DaemonState::load_for_host(
+                RoutingPolicy::default(),
+                Some(path.clone()),
+                None,
+                HostId("local".into()),
+            )
+            .unwrap()
+        };
+        let state = open();
+        let owner: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"agy:local", "provider":"antigravity", "label":"Original", "readiness":"ready",
+            "active_sessions":0, "active_frontier_sessions":0, "supports_images":false
+        }))
+        .unwrap();
+        state.upsert_account(owner.clone()).await.unwrap();
+        let mut next = owner.clone();
+        next.id = AccountId("agy:next".into());
+        next.label = "Next".into();
+        ExclusiveSlotMeta {
+            state: ExclusiveSlotState::Active,
+            email: None,
+            browser_profile: None,
+            last_active_at_secs: None,
+            last_switch_error: None,
+        }
+        .apply_to_record(&mut next);
+
+        let before = state.ledger().read().await.account_revisions();
+        {
+            // The caller goes away while another write is ahead of it.
+            let _writer = state.inner.persist_lock.lock().await;
+            let interrupted = state.save_account(next.clone(), true);
+            tokio::pin!(interrupted);
+            assert!(futures_util::poll!(&mut interrupted).is_pending());
+        }
+        assert_eq!(state.ledger().read().await.account_revisions(), before);
+
+        // Fail the rename after writing the temporary file, even as root.
+        let backup = dir.path().join("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut events = state.subscribe();
+        assert!(state.save_account(next.clone(), true).await.is_err());
+        assert_eq!(state.snapshot().await.accounts, [owner]);
+        assert_eq!(state.ledger().read().await.account_revisions(), before);
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        let saved = state.save_account(next.clone(), true).await.unwrap();
+        assert_eq!(saved.id, next.id);
+        assert_eq!(
+            ExclusiveSlotMeta::from_record(&saved).unwrap().state,
+            ExclusiveSlotState::Parked
+        );
+        let accounts = state.snapshot().await.accounts;
+        assert_eq!(accounts.len(), 2);
+        drop(state);
+        assert_eq!(open().snapshot().await.accounts, accounts);
     }
 
     #[tokio::test]

@@ -329,17 +329,33 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
     }
 }
 
-proptest! {
-    // Each of these draws up to thirty whole screens.
-    #![proptest_config(ProptestConfig::with_cases(48))]
+#[test]
+fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that() {
+    walk(48);
+}
 
-    #[test]
-    fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that(
+/// Now and then the few days above miss something, and somebody else finds it.
+#[test]
+#[ignore = "It takes too long in a debug build. The speed test's build runs it."]
+fn a_terminal_shows_the_frame_on_thousands_of_days() {
+    walk(1_500);
+}
+
+/// Draws a day after up to thirty things that happen, this many times.
+fn walk(cases: u32) {
+    let config = ProptestConfig {
+        cases,
+        // Few steps say more about what went wrong than many.
+        max_shrink_iters: 2_000,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(
         here in here(),
         first in day(),
         acts in proptest::collection::vec(act(), 0..30),
         pictures in any::<bool>(),
-    ) {
+    )| {
         let theme = Theme {
             colors: Some(Colors { ink: Rgb([20; 3]), paper: Rgb([250; 3]) }),
             pictures,
@@ -411,6 +427,63 @@ proptest! {
                 }
             }
         }
+    });
+}
+
+/// A list that is open must not hide the line that has the highlight.
+#[test]
+fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
+    let key = |code| Act::Key(Key::plain(code));
+    let find = Act::Key(Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    });
+    let day = |home| {
+        let (words, counts) = (Vec::new(), [9; 4]);
+        Act::Day(Day {
+            home,
+            words,
+            counts,
+        })
+    };
+    // The search is open on a day without a login, or the last login goes away behind it.
+    let paths = [
+        vec![day(2), find.clone(), Act::Tap(0, 1), key(Code::Enter)],
+        vec![day(0), find, day(2), key(Code::Up), key(Code::Enter)],
+    ];
+    let here = Here {
+        rex: Rex::Connected,
+        service: true,
+        login: false,
+        clients: vec![(Client::Claude, Found::SignedOut)],
+    };
+    for path in paths {
+        let mut parts = parts();
+        parts[Which::Setup as usize] = Box::new(FirstRun::showing(here.clone()));
+        let mut screen = Screen::new(parts, None, None);
+        screen.clock(sample::NOW, 3_600);
+        for (ms, act) in (1..).map(|n| n * 1_000).zip(&path) {
+            screen.settle(ms);
+            match act {
+                Act::Key(key) => screen.input(Input::Key(*key), ms),
+                Act::Tap(col, row) => screen.input(
+                    Input::Tap {
+                        col: *col,
+                        row: *row,
+                    },
+                    ms,
+                ),
+                Act::Day(day) => {
+                    let home = HomeEvent::All(Box::new(day.home(ms)));
+                    screen.daemon(FromDaemon::Event(home), ms);
+                }
+                other => panic!("{other:?} isn't part of this"),
+            }
+            screen.frame();
+        }
+        let frame = screen.frame();
+        let main = frame.main().map(|at| frame.rows[at].which);
+        assert_eq!(main, Some(Which::Setup), "{path:?}");
     }
 }
 

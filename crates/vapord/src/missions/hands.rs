@@ -10,7 +10,7 @@ use crate::rex_link::{self, NewPane, Opened};
 use crate::state::DaemonState;
 use tokio::runtime::Handle;
 use vapor_core::missions::{Login, Manager, Room, Stage};
-use vapor_proto::home::{Client, Family, Rex, Role, Secs, Target};
+use vapor_proto::home::{Client, Family, Rex, Secs, Target};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::manager_turn::{Call, Job, installed};
 use vapor_store::sqlite_ffi::SqliteConn;
@@ -21,7 +21,6 @@ use vapor_store::sqlite_ffi::SqliteConn;
 pub(super) fn dispatch<T>(
     db: &SqliteConn,
     mission: &str,
-    role: Role,
     key: &str,
     send: impl FnOnce() -> T,
 ) -> Result<Option<T>, String> {
@@ -34,25 +33,18 @@ pub(super) fn dispatch<T>(
             return Ok(None);
         };
         let manager: Manager = row.json(0).map_err(|e| e.to_string())?;
-        let current = match role {
-            Role::Worker => manager
-                .workers
-                .iter()
-                .any(|w| w.key == key && matches!(w.stage, Stage::Opening { .. })),
-            Role::Chat => manager
-                .chat
-                .opening
-                .is_some_and(|opening| opening.key == key),
-        };
+        let current = manager
+            .workers
+            .iter()
+            .any(|w| w.key == key && matches!(w.stage, Stage::Opening { .. }));
         Ok(current.then(send))
     })
 }
 
 impl DaemonState {
-    pub(crate) async fn open_mission_pane(
+    pub(crate) async fn open_worker_pane(
         &self,
         mission: &str,
-        role: Role,
         session: &str,
         key: &str,
         pane: NewPane,
@@ -64,7 +56,7 @@ impl DaemonState {
             let db = SqliteConn::open_file(&path)?;
             let mut open = std::pin::pin!(rex_link::open(&state, pane));
             Handle::current().block_on(std::future::poll_fn(|cx| {
-                match dispatch(&db, &mission, role, &key, || open.as_mut().poll(cx)) {
+                match dispatch(&db, &mission, &key, || open.as_mut().poll(cx)) {
                     Ok(Some(poll)) => poll.map(Ok),
                     Ok(None) => {
                         // The request may have gone out before the pause. Stop

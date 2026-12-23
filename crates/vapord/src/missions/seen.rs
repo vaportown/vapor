@@ -12,7 +12,8 @@ use vapor_core::missions::{Doing, How, SeenSession};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Secs};
 use vapor_proto::{
-    AccountRecord, AttentionKind, LandingPhase, NATIVE_SESSION_FACET, TaskRecord, TaskState,
+    AccountId, AccountRecord, AttentionKind, LandingPhase, NATIVE_SESSION_FACET, ProviderKind,
+    TaskRecord, TaskState,
 };
 use vapor_providers::completed_turn::read_completed_turn;
 use vapor_providers::manager_turn::transcript;
@@ -45,6 +46,28 @@ impl Clock {
 /// How a file was when it was read last.
 type Stamp = (u64, Option<SystemTime>);
 
+/// A login can have its own copy of the same conversation.
+#[derive(PartialEq, Eq)]
+struct Conversation {
+    provider: ProviderKind,
+    id: String,
+    login: AccountId,
+    folder: String,
+}
+
+impl Conversation {
+    fn of(task: &TaskRecord) -> Option<Self> {
+        Some(Self {
+            provider: task.provider,
+            id: task.facets.get(NATIVE_SESSION_FACET)?["id"]
+                .as_str()?
+                .into(),
+            login: task.conversation_account()?,
+            folder: task.cwd.clone(),
+        })
+    }
+}
+
 /// What the program remembers of a session between two looks. After a restart it starts over,
 /// so a silent session then has 20 minutes more.
 struct Noted {
@@ -52,6 +75,8 @@ struct Noted {
     since: Secs,
     sign: (Secs, Option<Stamp>),
     alive: Duration,
+    conversation: Option<Conversation>,
+    file: Option<Found>,
     /// The conversation when it was read, and whether work in the background still counted.
     read: Option<(Stamp, bool)>,
     turn: Option<(String, String)>,
@@ -63,7 +88,6 @@ type Found = Result<PathBuf, Duration>;
 #[derive(Default)]
 pub(super) struct Eyes {
     sessions: HashMap<String, Noted>,
-    files: HashMap<String, Found>,
     /// Once Git can make a copy, a later failure must never allow a shared start.
     folders: HashMap<PathBuf, (Duration, Option<bool>)>,
 }
@@ -73,24 +97,39 @@ impl Eyes {
         &mut self,
         task: &TaskRecord,
         home: &Path,
-        login: impl Fn(&TaskRecord) -> Option<AccountRecord>,
+        login: impl FnOnce(&AccountId) -> Option<AccountRecord>,
         clock: Clock,
     ) -> SeenSession {
-        let file = self.file(task, home, login, clock);
+        let opencode = opencode(task);
+        let state = (task.state, task.attention.is_some());
+        let noted = self.sessions.entry(task.id.clone()).or_insert(Noted {
+            state,
+            since: task.updated_at_secs.min(clock.now),
+            sign: (task.updated_at_secs, None),
+            alive: clock.awake,
+            conversation: None,
+            file: None,
+            read: None,
+            turn: None,
+        });
+        let conversation = if opencode {
+            None
+        } else {
+            Conversation::of(task)
+        };
+        if noted.conversation != conversation {
+            noted.conversation = conversation;
+            noted.file = None;
+            noted.read = None;
+            noted.turn = None;
+            noted.alive = clock.awake;
+        }
+        let file = noted.file(home, login, clock);
         let stamp = file.as_ref().and_then(|file| {
             let meta = file.metadata().ok()?;
             Some((meta.len(), meta.modified().ok()))
         });
-        let state = (task.state, task.attention.is_some());
         let sign = (task.updated_at_secs, stamp);
-        let noted = self.sessions.entry(task.id.clone()).or_insert(Noted {
-            state,
-            since: task.updated_at_secs.min(clock.now),
-            sign,
-            alive: clock.awake,
-            read: None,
-            turn: None,
-        });
         if noted.state != state {
             (noted.state, noted.since) = (state, clock.now);
         }
@@ -103,9 +142,12 @@ impl Eyes {
         let over = ended || matches!(doing, Doing::Idle { .. });
         let unheard = doing == Doing::Working && silent >= UNHEARD;
         let waits = !ended && silent < BACKGROUND;
-        if over && opencode(task) {
-            // Vapor can't read its conversations, so its rest stands for a finished turn.
-            noted.turn = Some((format!("rest/{}", noted.since), String::new()));
+        if opencode {
+            // An idle client can still fail. Without a transcript, only its own successful
+            // exit shows that it finished. A reopened session starts without that result.
+            let success =
+                task.state == TaskState::Exited && matches!(doing, Doing::Closed(How::Quit));
+            noted.turn = success.then(|| (format!("rest/{}", noted.since), String::new()));
         } else if (over || unheard)
             && let (Some(file), Some(stamp)) = (file, stamp)
         {
@@ -128,28 +170,6 @@ impl Eyes {
         }
     }
 
-    /// The file with a session's conversation. Finding it can take a look into many folders,
-    /// so its place is remembered.
-    fn file(
-        &mut self,
-        task: &TaskRecord,
-        home: &Path,
-        login: impl Fn(&TaskRecord) -> Option<AccountRecord>,
-        clock: Clock,
-    ) -> Option<PathBuf> {
-        let id = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
-        match self.files.get(id) {
-            Some(Ok(file)) => return Some(file.clone()),
-            Some(Err(at)) if clock.awake < *at + MISSING => return None,
-            _ => {}
-        }
-        let login = login(task).filter(|login| login.provider == task.provider);
-        let found = login.and_then(|login| transcript(&login, home, &task.cwd, id));
-        self.files
-            .insert(id.to_owned(), found.clone().ok_or(clock.awake));
-        found
-    }
-
     /// Whether git can make worktrees of this folder. Asking git starts a program.
     pub(super) fn has_commit(&mut self, folder: &Path, clock: Clock) -> Option<bool> {
         if let Some(&(at, has)) = self.folders.get(folder)
@@ -170,6 +190,28 @@ impl Eyes {
     /// Forgets everything but these sessions.
     pub(super) fn keep(&mut self, sessions: &[String]) {
         self.sessions.retain(|id, _| sessions.contains(id));
+    }
+}
+
+impl Noted {
+    /// Finding a conversation can take a look into many folders, so remember its place.
+    fn file(
+        &mut self,
+        home: &Path,
+        login: impl FnOnce(&AccountId) -> Option<AccountRecord>,
+        clock: Clock,
+    ) -> Option<PathBuf> {
+        let conversation = self.conversation.as_ref()?;
+        match &self.file {
+            Some(Ok(file)) => return Some(file.clone()),
+            Some(Err(at)) if clock.awake < *at + MISSING => return None,
+            _ => {}
+        }
+        let found = login(&conversation.login)
+            .filter(|login| login.provider == conversation.provider)
+            .and_then(|login| transcript(&login, home, &conversation.folder, &conversation.id));
+        self.file = Some(found.clone().ok_or(clock.awake));
+        found
     }
 }
 
@@ -221,4 +263,89 @@ fn landing(task: &TaskRecord) -> Option<(String, String)> {
         text = format!("{text}: {detail}");
     }
     Some((format!("{pr}/{phase}/{detail}"), text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::missions::bench::task;
+    use serde_json::json;
+    use std::fs;
+    use vapor_proto::AccountReadiness;
+    use vapor_providers::claude::slug_for_cwd;
+
+    #[test]
+    fn a_worker_reports_the_answer_from_its_current_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let write = |login: &str, cwd: &str, answer: &str| {
+            let dir = home.join(login).join("projects").join(slug_for_cwd(cwd));
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("{id}.jsonl"));
+            let row = json!({"type":"assistant", "message":{
+                "id":answer, "stop_reason":"end_turn", "content":answer
+            }});
+            fs::write(&file, format!("{row}\n")).unwrap();
+            // The copies have the same length and modification time.
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        };
+        write("a", "/work/app", "one");
+        write("b", "/work/app", "two");
+        write("b", "/work/lib", "six");
+
+        let login = |id: &AccountId| {
+            Some(AccountRecord {
+                id: id.clone(),
+                label: id.0.clone(),
+                provider: ProviderKind::Claude,
+                config_dir: Some(home.join(&id.0).to_string_lossy().into_owned()),
+                readiness: AccountReadiness::Ready,
+                facets: Default::default(),
+                host_id: None,
+                pinned_host: None,
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: true,
+            })
+        };
+        let mut eyes = Eyes::default();
+        let clock = Clock {
+            now: 1,
+            awake: Duration::ZERO,
+        };
+        let mut worker = task("worker");
+        worker.state = TaskState::Idle;
+        worker.account_id = Some(AccountId("a".into()));
+        let mut answer = |login_id: &str, cwd: &str| {
+            worker.cwd = cwd.into();
+            worker.facets.insert(
+                NATIVE_SESSION_FACET.into(),
+                json!({"id":id,"account_id":login_id}),
+            );
+            eyes.session(&worker, home, login, clock)
+                .turn
+                .map(|(_, text)| text)
+        };
+        assert_eq!(answer("a", "/work/app").as_deref(), Some("one"));
+        assert_eq!(answer("b", "/work/app").as_deref(), Some("two"));
+        assert_eq!(answer("b", "/work/lib").as_deref(), Some("six"));
+        assert_eq!(answer("missing", "/work/lib"), None);
+        assert_eq!(answer("a", "/work/app").as_deref(), Some("one"));
+
+        worker.provider = ProviderKind::Codex;
+        assert_eq!(eyes.session(&worker, home, login, clock).turn, None);
+        worker.provider = ProviderKind::Claude;
+        assert!(eyes.session(&worker, home, login, clock).turn.is_some());
+        worker
+            .facets
+            .insert(NATIVE_SESSION_FACET.into(), json!({"id":"invalid"}));
+        assert_eq!(eyes.session(&worker, home, login, clock).turn, None);
+    }
 }

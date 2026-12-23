@@ -221,6 +221,17 @@ pub struct Choices {
     pub recent: Vec<Choice>,
     /// Folders to offer, most recently used first.
     pub folders: Vec<String>,
+    /// Where the person typed `vapor` last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<TypedIn>,
+}
+
+/// The folder of a shell in which the person typed `vapor`, and when. It is never their own
+/// home folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedIn {
+    pub folder: String,
+    pub at: Secs,
 }
 
 // ---- Sessions ----
@@ -809,6 +820,7 @@ impl Home {
                 efforts: Vec::new(),
                 recent: Vec::new(),
                 folders: Vec::new(),
+                typed: None,
             },
             recent: Vec::new(),
         }
@@ -1033,6 +1045,10 @@ pub enum HomeRequest {
         /// app moves, because Rex's own key brings the screen forward.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        /// The folder of the shell that asks, for the next prompt. The person's own home folder
+        /// is none, and neither is Rex's key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
 }
 

@@ -263,7 +263,7 @@ pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String
 
 /// The wrapper keeps a file with the session's ID as its name, so another kind of key becomes
 /// a number.
-fn session_id(key: &str) -> String {
+pub(crate) fn session_id(key: &str) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
     if (1..=100).contains(&key.len()) && key.bytes().all(plain) {
         return key.to_owned();
@@ -285,8 +285,7 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     let mut facets = BTreeMap::from([(Started::FACET.to_owned(), json!(started))]);
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));
-        // The person can open the first chat even while the mission is paused.
-        if *role == Role::Worker || new.key != format!("{mission}-chat") {
+        if *role == Role::Worker {
             facets.insert(MISSION_KEY.into(), new.key.into());
         }
     }
@@ -372,21 +371,22 @@ async fn launch(state: &DaemonState, task: &TaskRecord, instead: Option<Old>) ->
         folder: task.cwd.clone(),
         command: state.rex_client().session_command(&task.id, client),
     };
+    // A paused mission's chat stays available, including its first opening.
     let opening = mission_of(task).and_then(|(mission, role)| {
+        if role != Role::Worker {
+            return None;
+        }
         // Older daemons saved only the Rex key. A person's reopen has a
         // random key, while the manager's keys start with the mission ID.
         let original = task.facets.get(MISSION_KEY).and_then(Value::as_str);
-        let legacy = match role {
-            Role::Worker => key.is_none() || pane.key.starts_with(&format!("{mission}-")),
-            Role::Chat => pane.key.starts_with(&format!("{mission}-chat-")),
-        };
+        let legacy = key.is_none() || pane.key.starts_with(&format!("{mission}-"));
         original
             .or(legacy.then_some(pane.key.as_str()))
-            .map(|key| (mission, role, key.to_owned()))
+            .map(|key| (mission, key.to_owned()))
     });
-    let opened = if let Some((mission, role, opening)) = opening {
+    let opened = if let Some((mission, opening)) = opening {
         state
-            .open_mission_pane(mission, role, &task.id, &opening, pane)
+            .open_worker_pane(mission, &task.id, &opening, pane)
             .await
     } else {
         rex_link::open(state, pane).await
@@ -506,11 +506,18 @@ async fn runs(state: &DaemonState, id: &str) -> bool {
 async fn allow(state: &DaemonState, id: &str) -> Result<(), No> {
     let (home, id) = (state.effective_home_dir(), id.to_owned());
     let allowed = crate::blocking::run(move || mission_receipts::allow(&home, &id)).await;
-    if matches!(allowed, Ok(Ok(false))) {
-        let say = "This session is still closing. Try again in a minute.";
-        return Err(No::new(Refusal::Failed, say));
+    match allowed {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(No::new(
+            Refusal::Failed,
+            "This session is still closing. Try again in a minute.",
+        )),
+        Ok(Err(error)) => Err(No::new(
+            Refusal::Failed,
+            mission_receipts::start_error(&error),
+        )),
+        Err(_) => Err(unsaved()),
     }
-    Ok(())
 }
 
 /// Waits a moment for the wrapper of a session that ended, and says what its pane holds then.
@@ -649,10 +656,7 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
 
 fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     // A person reopening a session uses a random key and sends no prompt.
-    let managed = mission_of(task).is_some_and(|(mission, role)| match role {
-        Role::Worker => prompt.is_some(),
-        Role::Chat => key.starts_with(&format!("{mission}-chat-")),
-    });
+    let managed = prompt.is_some() && matches!(mission_of(task), Some((_, Role::Worker)));
     let conversation = task.facets.get(NATIVE_SESSION_FACET);
     let resume = conversation.and_then(|known| {
         let (id, account) = (known["id"].as_str()?, known["account_id"].as_str()?);
