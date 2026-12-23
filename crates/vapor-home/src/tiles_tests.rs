@@ -2,9 +2,15 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::layout::{Frame, Region};
+use crate::paint::Canvas;
 use crate::sample::{NOW, busy, rough};
+use crate::saved::Saved;
+use crate::screen::{Effect, Screen, parts};
+use crate::theme::Theme;
 use proptest::prelude::*;
-use vapor_proto::home::{HomeEvent, MomentLine};
+use std::collections::{BTreeMap, BTreeSet};
+use vapor_proto::home::{HomeEvent, HomeRequest, MomentLine};
 
 fn cx(width: u16, rows: u16) -> Cx {
     Cx {
@@ -641,4 +647,48 @@ fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
     let answer = home.session("s5").unwrap();
     let rows = text(&preview(answer, home.recent("s5"), &[], &home, &cx(81, 80)));
     assert!(rows.contains(&"- #412, #415, and #420".into()), "{rows:?}");
+}
+
+// [screen.wide]
+#[test]
+fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
+    let home = busy();
+    let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
+    let mut screen = Screen::new(parts(), Some(saved), None);
+    screen.clock(NOW, 0);
+    let columns = |frame: &Frame| {
+        let rows = frame.rows.iter().filter(|r| r.region == Region::Tiles);
+        rows.map(|r| r.margins.from).collect::<BTreeSet<_>>().len()
+    };
+    for (cols, rows, across) in [(199, 60, 1), (220, 60, 2), (360, 93, 4)] {
+        screen.resize(cols, rows);
+        assert_eq!(columns(screen.frame()), across, "{cols}");
+    }
+    let frame = screen.frame();
+    let tiles = frame.rows.iter().filter(|r| r.region == Region::Tiles);
+    let mut heights = BTreeMap::new();
+    for row in tiles.filter(|r| home.session(&r.key).is_some()) {
+        *heights.entry(row.key.clone()).or_insert(0) += 1;
+    }
+    let shown = Canvas::new(frame, 93, &Theme::default()).grid.text();
+    screen.settle(1_000);
+    let mut effects = screen.effects().into_iter();
+    let read = effects.find_map(|effect| match effect {
+        Effect::Ask(_, HomeRequest::Look { sessions }) => Some(sessions),
+        _ => None,
+    });
+    let read = read.expect("the screen asks for what it shows");
+    // The closed ones have a row each, which says nothing of what they did.
+    let high = heights.into_iter().filter(|(_, rows)| *rows > 3);
+    assert_eq!(read, high.map(|(id, _)| id).collect::<Vec<_>>());
+    // Every session in Rex has a record, and the newest of it is there.
+    let newest = read
+        .iter()
+        .filter_map(|id| past(home.session(id)?, home.recent(id)).last());
+    let newest: Vec<_> = newest.map(|moment| plain(&moment.text)).collect();
+    assert_eq!(newest.len(), 12);
+    for text in newest {
+        let start: String = text.chars().take(20).collect();
+        assert!(shown.contains(&start), "{start}");
+    }
 }

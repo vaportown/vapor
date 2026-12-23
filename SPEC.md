@@ -13,6 +13,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A click or a tap can do everything that a key can do on a row, and pointing at a row changes only the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice under it, and the answers fit at 40, 60, and 80 columns. `[screen.widths]`
+- From 220 columns on, sessions stand side by side, each with what it did last if there is room, and Vapor reads that only for the ones in view. `[screen.wide]`
 - The first frame appears within 50 ms, a key press shows within 8 ms, and an unchanged screen writes nothing. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - A session that asks for something only a person may do is refused. `[screen.person-only]`
