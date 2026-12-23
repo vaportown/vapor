@@ -159,26 +159,26 @@ struct RowState {
     marks: Vec<(usize, char)>,
     /// The columns from the first up to the second hold no letter that isn't in dim ink. Letters
     /// elsewhere can be dim, too: only the last such part of a row is known.
-    dim: (usize, usize),
+    dim: (u16, u16),
 }
 
 impl RowState {
     /// Notes the ink of the letter that comes to `col`, and says whether a dim one stood there.
     fn ink(&mut self, row: &[char], col: usize, dim: bool) -> bool {
-        let (start, end) = self.dim;
+        let (start, end) = (self.dim.0 as usize, self.dim.1 as usize);
         let was = start <= col && col < end;
         if dim {
             // Blank cells have no ink, so the part reaches over those before the letter.
             let joins = start <= col && (col <= end || row[end..col].iter().all(|&c| c == ' '));
             self.dim = (
-                if joins { start } else { col },
-                (col + 1).max(if joins { end } else { 0 }),
+                (if joins { start } else { col }) as u16,
+                (col + 1).max(if joins { end } else { 0 }) as u16,
             );
         } else if was {
             self.dim = if col > start {
-                (start, col)
+                (start as u16, col as u16)
             } else {
-                (col + 1, end)
+                (col as u16 + 1, end as u16)
             };
         }
         if self.dim.0 >= self.dim.1 {
@@ -406,6 +406,7 @@ impl VtScreen {
     /// Whether every letter of a row from `col` on is in dim ink. A row without one has none.
     pub(crate) fn dim_from(&self, row: usize, col: usize) -> bool {
         let (start, end) = self.states[row].dim;
+        let (start, end) = (start as usize, end as usize);
         let mut letters = (col..self.cols).filter(|&at| self.grid[row][at] != ' ');
         letters
             .next()
@@ -1163,7 +1164,7 @@ impl VtScreen {
         let (row, col) = (self.cursor_row, self.cursor_col);
         // What stood at the cursor and after it can be somewhere else now.
         let dim = &mut self.states[row].dim;
-        dim.1 = dim.1.min(col);
+        dim.1 = dim.1.min(col as u16);
         if dim.0 >= dim.1 {
             *dim = (0, 0);
         }
@@ -1657,7 +1658,7 @@ mod kani_proofs {
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
         let prev_epoch = screen.screen_epoch;
         let whole =
-            |(start, end): (usize, usize)| (start, end) == (0, 0) || (start < end && end <= cols);
+            |(start, end): (u16, u16)| (start, end) == (0, 0) || (start < end && end as usize <= cols);
         let dim = (kani::any(), kani::any());
         kani::assume(whole(dim));
         screen.states[0].dim = dim;
