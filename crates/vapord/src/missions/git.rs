@@ -4,8 +4,6 @@
 //! Git for missions. Every worker gets a worktree and a branch of its own, so it never touches
 //! the person's files or another worker's.
 
-#![allow(dead_code)] // Nothing starts the loop so far.
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -60,7 +58,11 @@ fn branch(mission: &str, worker: &str) -> String {
 /// All worktrees of a mission. The name of each says which repository it belongs to, because
 /// some tools take the name of the folder as the name of the project.
 fn copies(state: &Path, mission: &str) -> PathBuf {
-    state.join("worktrees").join(mission)
+    all(state).join(mission)
+}
+
+fn all(state: &Path) -> PathBuf {
+    state.join("worktrees")
 }
 
 /// Makes the worktree of a worker, or finds the one it has.
@@ -96,31 +98,47 @@ pub(super) fn copy(
     })
 }
 
-/// Removes the worktree of a worker that ended, once everything in it is merged. `merged`
-/// says that its pull request was. Git itself refuses to remove a worktree with changes.
-pub(super) fn tidy(state: &Path, folder: &Path, mission: &str, worker: &str, merged: bool) {
-    let Ok(entries) = std::fs::read_dir(copies(state, mission)) else {
-        return;
+/// A worktree that is there.
+pub(super) struct Kept {
+    pub(super) mission: String,
+    pub(super) worker: String,
+    pub(super) at: PathBuf,
+}
+
+pub(super) fn kept(state: &Path) -> Vec<Kept> {
+    let inside = |at: &Path| {
+        let entries = std::fs::read_dir(at).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).collect::<Vec<_>>()
     };
-    let end = format!("-{worker}");
-    let its = |at: &PathBuf| at.to_string_lossy().ends_with(&end);
-    let Some(at) = entries.flatten().map(|e| e.path()).find(its) else {
-        return;
-    };
-    let clean = quick(&at, &["status", "--porcelain"]).is_ok_and(|text| text.is_empty());
-    if !clean || !(merged || nothing_new(&at, folder)) {
+    let name = |at: &Path| Some(at.file_name()?.to_str()?.to_owned());
+    let missions = inside(&all(state)).into_iter();
+    let copies = missions.flat_map(|mission| inside(&mission));
+    let kept = copies.filter_map(|at| {
+        Some(Kept {
+            mission: name(at.parent()?)?,
+            worker: name(&at)?.rsplit_once('-')?.1.into(),
+            at,
+        })
+    });
+    kept.collect()
+}
+
+/// Removes the worktree of a worker that ended, once everything in it is merged. `merged` is
+/// the commit of its pull request that was. Git refuses to remove a worktree with changes.
+pub(super) fn tidy(folder: &Path, kept: &Kept, merged: Option<&str>) {
+    let at = &kept.at;
+    let clean = quick(at, &["status", "--porcelain"]).is_ok_and(|text| text.is_empty());
+    let head = quick(at, &["rev-parse", "HEAD"]).ok();
+    let safe = || (merged.is_some() && head.as_deref() == merged) || nothing_new(at, folder);
+    if !clean || !safe() {
         return;
     }
-    if git(
-        folder,
-        &["worktree", "remove", &at.to_string_lossy()],
-        CHECKOUT,
-    )
-    .is_ok()
-    {
-        let _ = quick(folder, &["branch", "-D", &branch(mission, worker)]);
+    let remove = ["worktree", "remove", &at.to_string_lossy()];
+    if git(folder, &remove, CHECKOUT).is_ok() {
+        let branch = branch(&kept.mission, &kept.worker);
+        let _ = quick(folder, &["branch", "-D", &branch]);
         // The mission's folder goes with its last worktree.
-        let _ = std::fs::remove_dir(copies(state, mission));
+        let _ = at.parent().map(std::fs::remove_dir);
     }
 }
 
@@ -275,17 +293,17 @@ mod tests {
     fn a_copy_stays_until_its_work_is_merged() {
         let (_dir, app, state) = bench();
         let work = copy(&state, &app, "m-1", "w1").unwrap().folder;
-        let tidy = |merged| tidy(&state, &app, "m-1", "w1", merged);
+        let tidy = || kept(&state).iter().for_each(|kept| tidy(&app, kept, None));
         std::fs::write(work.join("b.txt"), "new\n").unwrap();
-        tidy(true);
+        tidy();
         assert!(work.exists(), "it isn't committed");
         commit(&work, "Add b");
-        tidy(false);
+        tidy();
         assert!(work.exists(), "it isn't merged");
         // The same change arrives as another commit, as a squashed merge does.
         std::fs::write(app.join("b.txt"), "new\n").unwrap();
         commit(&app, "Add b (#1)");
-        tidy(false);
+        tidy();
         assert!(!work.exists());
         assert_eq!(run(&app, &["branch", "--list", "vapor/*"]), "");
         // A worker that is told more later gets a copy at the same place.
@@ -298,8 +316,16 @@ mod tests {
         let work = copy(&state, &app, "m-1", "w1").unwrap().folder;
         std::fs::write(work.join("b.txt"), "new\n").unwrap();
         commit(&work, "Add b");
-        tidy(&state, &app, "m-1", "w1", true);
-        assert!(!work.exists());
+        let merged = run(&work, &["rev-parse", "HEAD"]);
+        std::fs::write(work.join("c.txt"), "later\n").unwrap();
+        commit(&work, "Add c");
+        let its = kept(&state).pop().unwrap();
+        assert_eq!((its.mission.as_str(), its.worker.as_str()), ("m-1", "w1"));
+        tidy(&app, &its, Some(&merged));
+        assert!(work.exists(), "a commit came after the merge");
+        run(&work, &["reset", "-q", "--hard", &merged]);
+        tidy(&app, &its, Some(&merged));
+        assert!(!work.exists() && kept(&state).is_empty());
     }
 
     #[test]
