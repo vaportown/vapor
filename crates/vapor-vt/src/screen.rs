@@ -1121,6 +1121,9 @@ fn row_to_trimmed_string(row: &[char]) -> String {
     row[..end].iter().collect()
 }
 
+#[cfg(test)]
+mod second_model;
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
