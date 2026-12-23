@@ -185,5 +185,3 @@ impl FieldFuelSelection {
                 .is_none_or(|v| valid_field_id(&v.id))
     }
 }
-
-pub(super) type Previews = ();

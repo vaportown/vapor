@@ -24,7 +24,6 @@ use vapor_events::{
     StreamFrame, Timestamp, reconcile,
 };
 use vapor_proto::{AccountId, PoolEvent};
-use vapor_store::triggers::TriggerRetention;
 use vapor_store::{Deadline, EventFilter, SystemClock, WaitClock};
 
 use crate::state::DaemonState;
@@ -251,7 +250,7 @@ async fn closing(mut rx: watch::Receiver<bool>) {
     let _ = rx.wait_for(|closing| *closing).await;
 }
 
-fn now() -> Timestamp {
+pub(crate) fn now() -> Timestamp {
     Timestamp::from_millis(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -344,20 +343,16 @@ pub(crate) fn append_drafts(
 /// `id` is the producer id a wrapper report gives the event, so a repeated report
 /// records nothing.
 ///
-/// The origin of an event about a session a trigger started is looked up only
-/// when `resolve` is set: a caller that already did ([`effective_origin`]) passes
-/// the result, so each event is looked up once. `deadline` is the one the event
-/// took when it entered, which the lookup and the append share.
+/// `deadline` is the one the event took when it entered.
 ///
-/// Callers must not hold the session table's lock: the lookup and the append can
-/// wait up to [`APPEND_BUSY`] for the store, in all.
+/// Callers must not hold the session table's lock: the append can wait up to
+/// [`APPEND_BUSY`] for the store.
 pub(crate) fn record_with(
     state: &DaemonState,
     event: &PoolEvent,
     origin: Origin,
     session: Option<&str>,
     id: Option<&str>,
-    resolve: bool,
     deadline: &Deadline,
 ) -> Option<u64> {
     match event {
@@ -375,11 +370,6 @@ pub(crate) fn record_with(
     {
         return None;
     }
-    let origin = if resolve {
-        effective_origin(state, event, origin, session, deadline)
-    } else {
-        origin
-    };
     append_drafts(
         state,
         vapor_events::map::from_pool_event(event, session),
@@ -387,61 +377,6 @@ pub(crate) fn record_with(
         Some(deadline),
         id,
     )
-}
-
-/// The origin an event about a session is recorded with: `origin`, unless nothing
-/// caused the event and the session is one a trigger started on this host. Then
-/// it is the firing's: its cause is the firing's `trigger.fired` event and its
-/// depth one past that event's, so the session's own events lead back to the
-/// trigger, never fire it, and count against the firing's root event and depth.
-///
-/// Only the stored record says so, read under the event's `deadline`, which its
-/// append then shares: never the event's own payload, which the released emit
-/// route lets any local program write, and never for an event that route sent.
-/// Only record ids that begin with [`crate::trigger_runs::SESSION_PREFIX`] are
-/// looked up; only the `start` action writes such a record.
-pub(crate) fn effective_origin(
-    state: &DaemonState,
-    event: &PoolEvent,
-    origin: Origin,
-    session: Option<&str>,
-    deadline: &Deadline,
-) -> Origin {
-    if origin.cause.is_some() || origin.trust == vapor_events::Trust::Legacy {
-        return origin;
-    }
-    started_by_trigger(state, event, session, origin, deadline).unwrap_or(origin)
-}
-
-fn started_by_trigger(
-    state: &DaemonState,
-    event: &PoolEvent,
-    session: Option<&str>,
-    origin: Origin,
-    deadline: &Deadline,
-) -> Option<Origin> {
-    let id = match event {
-        PoolEvent::TaskUpdated(task) => task.id.as_str(),
-        PoolEvent::TaskRemoved { task_id } => task_id.as_str(),
-        _ => session?,
-    };
-    if !id.starts_with(crate::trigger_runs::SESSION_PREFIX) {
-        return None;
-    }
-    let task = state
-        .vapor_store()
-        .ok()?
-        .get_task_until(id, deadline)
-        .ok()??;
-    if task.host_id.as_ref() != Some(state.host_id()) {
-        return None;
-    }
-    let facet = task.facets.get(crate::tasks::TRIGGER_FACET)?;
-    Some(Origin {
-        trust: origin.trust,
-        cause: Some(facet["cause"].as_u64()?),
-        depth: u32::try_from(facet["depth"].as_u64()?).ok()?,
-    })
 }
 
 /// Records a claim for an earned reset the daemon honoured as a person's, with the
@@ -565,8 +500,7 @@ pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
 }
 
 /// Runs retention at start and then every hour, on a blocking thread and in
-/// bounded batches, so no async worker and no publisher waits on a large delete:
-/// the event log's, then finished trigger firings and stored trigger commands.
+/// bounded batches, so no async worker and no publisher waits on a large delete.
 pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
     crate::spawn_background(async move {
         let mut tick = tokio::time::interval(RETENTION_INTERVAL);
@@ -589,7 +523,6 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                 state.event_log().keep_sessions(&records);
             }
             let closing = state.event_log().closing.subscribe();
-            let file_state = state.clone();
             let pruned = crate::blocking::run(move || {
                 // Shutdown does not wait for a long run: it stops between batches.
                 let stop = || *closing.borrow();
@@ -598,8 +531,6 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                 [
                     db.prune_events_until(Retention::DEFAULT, at, &stop)
                         .map_err(|e| format!("event retention failed: {e}")),
-                    db.prune_triggers_until(TriggerRetention::DEFAULT, at, &stop)
-                        .map_err(|e| format!("trigger retention failed: {e}")),
                     // A wrapper repeats a report within seconds; its id is kept as long
                     // as the log keeps events, and never while the log holds its event.
                     db.prune_event_ids_until(
@@ -609,9 +540,6 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                         &stop,
                     )
                     .map_err(|e| format!("report id retention failed: {e}")),
-                    crate::files::maintenance(&file_state)
-                        .map(|()| 0)
-                        .map_err(|e| format!("file retention failed: {e}")),
                     crate::notifications_v2::prune_text(&db, at, &stop)
                         .map_err(|e| format!("notification retention failed: {e}")),
                 ]
@@ -856,12 +784,8 @@ pub(crate) fn routes(
         .route("/events/stream", get(events_stream))
         // The wrapper's reports sit behind the same guard, and take its token.
         .merge(crate::reports_v2::routes())
-        // The trigger routes sit behind the same guard as the log.
-        .merge(crate::triggers_v2::routes())
         // So do the notification routes.
         .merge(crate::notifications_v2::routes())
-        // So do the connection routes, which also check the `connections` switch.
-        .merge(crate::connections::routes())
         .fallback(not_found);
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         routes
@@ -871,20 +795,10 @@ pub(crate) fn routes(
             .merge(
                 crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
             )
-            .merge(
-                crate::session_views::management(guard.state.clone())
-                    .merge(crate::selection_effects::routes())
-                    .layer(axum::Extension(guard.clone())),
-            )
     } else {
         routes
     };
-    let routes = routes.layer(middleware::from_fn_with_state(guard.clone(), page_guard));
-    if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        routes.merge(crate::files::routes(guard, rule))
-    } else {
-        routes
-    }
+    routes.layer(middleware::from_fn_with_state(guard, page_guard))
 }
 
 /// Puts `routes` behind the page guard: a request from a web page is refused,
@@ -968,7 +882,6 @@ async fn meta(
         },
     );
     for name in [
-        vapor_triggers::TRIGGERS_FEATURE,
         vapor_events::REPORTS_FEATURE,
         vapor_notify::NOTIFICATIONS_FEATURE,
     ] {
@@ -977,49 +890,17 @@ async fn meta(
             levels: Vec::new(),
         });
     }
-    if rule == HostRule::Relay && state.database_path().is_some() {
-        meta.features.push(vapor_events::Feature {
-            name: crate::files::capture::FEATURE.into(),
-            levels: Vec::new(),
-        });
-    }
     if rule != HostRule::Remote {
-        meta.features.push(vapor_events::Feature {
-            name: vapor_proto::dispatch::WRITING_FEATURE.into(),
-            levels: Vec::new(),
-        });
         meta.features.push(vapor_events::Feature {
             name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),
             levels: Vec::new(),
         });
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        if vapor_os::import_file::directory::SUPPORTED {
-            meta.features.push(vapor_events::Feature {
-                name: vapor_files::preview::DIRECTORY_FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
         meta.features.push(vapor_events::Feature {
             name: vapor_store::notifications::paired::wire::DECISIONS_FEATURE.into(),
             levels: Vec::new(),
         });
-        if cfg!(feature = "paired-session-input") {
-            meta.features.push(vapor_events::Feature {
-                name: vapor_proto::session_input::paired::FEATURE.into(),
-                levels: Vec::new(),
-            });
-            meta.features.push(vapor_events::Feature {
-                name: crate::session_views::WHILE_SHARED_FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
-        if state.database_path().is_some() {
-            meta.features.push(vapor_events::Feature {
-                name: crate::files::PREVIEW_FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
         if enrollment {
             meta.features.push(vapor_events::Feature {
                 name: vapor_proto::session_approval::ENROLL_FEATURE.into(),
@@ -1027,19 +908,13 @@ async fn meta(
             });
         }
         for name in [
-            vapor_proto::selection_effects::FEATURE,
-            vapor_proto::selection_effects::FUEL_FEATURE,
             vapor_proto::session_approval::FEATURE,
             vapor_proto::session_input::FEATURE,
             vapor_proto::session_input::STEER_FEATURE,
             vapor_providers::rex_recovery::FEATURE,
             vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
             vapor_proto::dispatch::PROVIDER_RECEIPTS_FEATURE,
-            vapor_proto::session_views::READ_FEATURE,
-            vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             vapor_proto::forum_claim::FEATURE,
-            vapor_proto::fuel_views::READ_FEATURE,
-            "local-field-fuel-marks-v1",
             vapor_notify::LOCAL_ANSWER_FEATURE,
             "local-forum-quotes-v1",
             "local-forum-quotes-origin-session-v1",
@@ -1055,10 +930,6 @@ async fn meta(
             "routing-review-v1",
             vapor_proto::rex_grid::FEATURE,
             vapor_proto::rex_grid::MOVE_FEATURE,
-            vapor_proto::panel::FEATURE,
-            "notes-v1",
-            "notes-library-v1",
-            "links-v1",
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
             let levels = if name == vapor_proto::session_approval::FEATURE {
@@ -1079,12 +950,6 @@ async fn meta(
     for name in ["account-discovery", "update", "confirmed-session-archive"] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
-            levels: Vec::new(),
-        });
-    }
-    if state.connections_on() {
-        meta.features.push(vapor_events::Feature {
-            name: crate::connections::CONNECTIONS_FEATURE.to_owned(),
             levels: Vec::new(),
         });
     }
@@ -1502,30 +1367,18 @@ pub(crate) mod tests {
         );
     }
 
-    /// A clock that moves only when a wait pauses on it, by the pause's step, until
-    /// it reaches `stop`; there it runs `at_stop` once and stands still.
-    pub(crate) struct Stepping {
+    /// A clock that moves only when a wait pauses on it, by the pause's step.
+    struct Stepping {
         moved: StdMutex<Duration>,
-        at_stop: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
-        stop: Option<Duration>,
         start: std::time::Instant,
     }
 
     impl Stepping {
-        pub(crate) fn new(
-            stop: Option<Duration>,
-            at_stop: Option<Box<dyn FnOnce() + Send>>,
-        ) -> Arc<Self> {
+        fn new() -> Arc<Self> {
             Arc::new(Self {
                 start: std::time::Instant::now(),
                 moved: StdMutex::new(Duration::ZERO),
-                stop,
-                at_stop: StdMutex::new(at_stop),
             })
-        }
-
-        pub(crate) fn moved(&self) -> Duration {
-            *self.moved.lock().unwrap()
         }
 
         /// Moves the clock on by `by`, as time passing outside any store wait.
@@ -1536,29 +1389,17 @@ pub(crate) mod tests {
 
     impl WaitClock for Stepping {
         fn now(&self) -> std::time::Instant {
-            self.start + self.moved()
+            self.start + *self.moved.lock().unwrap()
         }
 
         fn pause(&self, step: Duration) {
-            let stopped = {
-                let mut moved = self.moved.lock().unwrap();
-                *moved = self
-                    .stop
-                    .map_or(*moved + step, |stop| (*moved + step).min(stop));
-                Some(*moved) == self.stop
-            };
-            if stopped && let Some(at_stop) = self.at_stop.lock().unwrap().take() {
-                at_stop();
-            }
+            self.advance(step);
             std::thread::yield_now();
         }
     }
 
-    /// A daemon with a database file, and a session record a trigger started, whose
-    /// events lead back to the firing at position 7.
-    pub(crate) fn with_started(
-        label: &str,
-    ) -> (crate::TempDir, DaemonState, vapor_proto::TaskRecord) {
+    /// A daemon with a database file, and a session record in it.
+    fn with_session(label: &str) -> (crate::TempDir, DaemonState, vapor_proto::TaskRecord) {
         let dir = crate::TempDir::new(&format!("vapord-deadline-{label}"));
         let state = DaemonState::load_or_new(
             vapor_core::RoutingPolicy::default(),
@@ -1567,63 +1408,15 @@ pub(crate) mod tests {
         )
         .unwrap();
         let task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
-            "id": format!("{}{label}", crate::trigger_runs::SESSION_PREFIX),
+            "id": label,
             "prompt": "p", "title": "t", "provider": "claude", "cwd": "/", "project": "p",
             "rex_session": "s", "rex_window": null, "rex_block": null, "account_id": null,
             "session_id": null, "pid": null, "state": "working", "headline": "Working",
             "created_at_secs": 1, "updated_at_secs": 1, "host_id": state.host_id().0,
-            "facets": { crate::tasks::TRIGGER_FACET: {"cause": 7, "depth": 1} },
         }))
         .unwrap();
         state.vapor_store().unwrap().upsert_task(&task).unwrap();
         (dir, state, task)
-    }
-
-    /// Another process holds `vapor.db`'s write lock, and other store work holds the
-    /// store's lock while it waits on it. Returns once the store's lock is held. The
-    /// other work waits on SQLite's own busy timeout, five seconds of wall time, as
-    /// it does in the daemon: the caller rolls the other process back well before.
-    pub(crate) fn hold_store(
-        state: &DaemonState,
-        dir: &std::path::Path,
-        task: &vapor_proto::TaskRecord,
-    ) -> (
-        rusqlite::Connection,
-        std::thread::JoinHandle<Result<(), String>>,
-    ) {
-        let other = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let db = state.vapor_store().unwrap();
-        let writer = {
-            let (db, task) = (db.clone(), task.clone());
-            std::thread::spawn(move || db.upsert_task(&task))
-        };
-        // The store answers a lookup with no time to wait only while its lock is free.
-        let spent = Deadline::system(Duration::ZERO);
-        while db.get_task_until("probe", &spent).is_ok() {
-            std::thread::yield_now();
-        }
-        (other, writer)
-    }
-
-    fn cause_at(state: &DaemonState, seq: u64) -> Option<u64> {
-        let page = state
-            .vapor_store()
-            .unwrap()
-            .events_after("", seq - 1, 1, &EventFilter::default())
-            .unwrap();
-        page.events
-            .into_iter()
-            .find(|e| e.seq == seq)
-            .unwrap()
-            .cause
-    }
-
-    /// Records a session update the way a broadcast does, with a fresh deadline.
-    fn record(state: &DaemonState, task: vapor_proto::TaskRecord) -> Option<u64> {
-        let deadline = state.event_log().deadline();
-        let event = PoolEvent::TaskUpdated(task);
-        record_with(state, &event, Origin::INTERNAL, None, None, true, &deadline)
     }
 
     /// Returns once an emit has reached the wait `name`. It has not read the clock
@@ -1743,91 +1536,14 @@ pub(crate) mod tests {
         }
     }
 
-    // An event about a session a trigger started: the lookup of its origin waits 40 ms
-    // on the store, and the append gets the 10 ms that leaves, not 50 more.
-    #[test]
-    fn the_lookup_and_the_append_share_one_deadline() {
-        let (dir, state, task) = with_started("forty");
-        let (other, writer) = hold_store(&state, &dir, &task);
-        let other = StdMutex::new(Some(other));
-        let release: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let other = other.lock().unwrap().take().unwrap();
-            other.execute_batch("ROLLBACK").unwrap();
-        });
-        let clock = Stepping::new(Some(Duration::from_millis(40)), Some(release));
-        state.set_event_clock(clock.clone());
-        let seq = record(&state, task);
-        writer.join().unwrap().unwrap();
-        assert_eq!(clock.moved(), Duration::from_millis(40));
-        assert_eq!(granted(&state), vec![Duration::from_millis(10)]);
-        assert_eq!(cause_at(&state, seq.unwrap()), Some(7));
-        assert_eq!(state.event_log().lost().0, 0);
-    }
-
-    // The lookup waits out the whole deadline: the append is not tried, and the
-    // event counts as lost once.
-    #[test]
-    fn a_lookup_that_uses_the_whole_deadline_skips_the_append() {
-        let (dir, state, task) = with_started("whole");
-        let head = state.vapor_store().unwrap().event_head().unwrap();
-        let (other, writer) = hold_store(&state, &dir, &task);
-        let clock = Stepping::new(None, None);
-        state.set_event_clock(clock.clone());
-        let seq = record(&state, task);
-        assert_eq!(clock.moved(), APPEND_BUSY);
-        other.execute_batch("ROLLBACK").unwrap();
-        writer.join().unwrap().unwrap();
-        assert_eq!(seq, None);
-        assert_eq!(granted(&state), vec![Duration::ZERO]);
-        assert_eq!(state.event_log().lost().0, 1);
-        assert_eq!(state.vapor_store().unwrap().event_head().unwrap(), head);
-    }
-
-    // With the store free, the lookup takes none of the deadline and the append gets
-    // all of it, for an event about a started session and for any other.
-    #[test]
-    fn a_free_store_gives_the_append_the_whole_deadline() {
-        let (_dir, state, task) = with_started("free");
-        state.set_event_clock(Stepping::new(Some(Duration::ZERO), None));
-        let seq = record(&state, task);
-        record_harness_removed(&state, &AccountId("claude:work".into()));
-        assert_eq!(granted(&state), vec![APPEND_BUSY, APPEND_BUSY]);
-        assert_eq!(cause_at(&state, seq.unwrap()), Some(7));
-        assert_eq!(state.event_log().lost().0, 0);
-    }
-
-    // The same through `emit_event`, the path a wrapper's v1 emit and the relay
-    // take: the lookup of a started session's origin waits 40 ms on the store, and
-    // the append gets the 10 ms that leaves.
-    #[test]
-    fn an_emitted_event_shares_one_deadline_between_lookup_and_append() {
-        let (dir, state, task) = with_started("emitted");
-        let (other, writer) = hold_store(&state, &dir, &task);
-        let other = StdMutex::new(Some(other));
-        let release: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let other = other.lock().unwrap().take().unwrap();
-            other.execute_batch("ROLLBACK").unwrap();
-        });
-        let clock = Stepping::new(Some(Duration::from_millis(40)), Some(release));
-        state.set_event_clock(clock.clone());
-        state.emit_event(PoolEvent::TaskRemoved {
-            task_id: task.id.clone(),
-        });
-        writer.join().unwrap().unwrap();
-        assert_eq!(clock.moved(), Duration::from_millis(40));
-        assert_eq!(granted(&state), vec![Duration::from_millis(10)]);
-        let head = state.vapor_store().unwrap().event_head().unwrap();
-        assert_eq!(cause_at(&state, head), Some(7));
-    }
-
     // A session update waits more than 50 ms behind another publish for its place
     // in the publish order. That wait is not the log's: the append still gets the
     // whole deadline, and the event is recorded.
     #[test]
     fn a_wait_for_the_publish_order_does_not_spend_the_deadline() {
-        let (_dir, state, task) = with_started("ordered");
+        let (_dir, state, task) = with_session("ordered");
         let head = state.vapor_store().unwrap().event_head().unwrap();
-        let clock = Stepping::new(None, None);
+        let clock = Stepping::new();
         state.set_event_clock(clock.clone());
         let order = state.event_log().order.lock().unwrap();
         let emitter = {
@@ -1848,9 +1564,9 @@ pub(crate) mod tests {
     // gets the whole deadline, and the event is recorded.
     #[test]
     fn a_wait_for_the_session_table_does_not_spend_the_deadline() {
-        let (_dir, state, _) = with_started("table");
+        let (_dir, state, _) = with_session("table");
         let head = state.vapor_store().unwrap().event_head().unwrap();
-        let clock = Stepping::new(None, None);
+        let clock = Stepping::new();
         state.set_event_clock(clock.clone());
         let table = state.hold_tasks();
         let emitter = {

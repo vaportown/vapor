@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Authenticated native workspace endpoints. SQLite and plugin evaluation run outside Tokio workers.
+//! Forum, session search, and the local models. SQLite runs outside Tokio workers.
 mod post_search;
 use crate::DaemonState;
 use axum::{
@@ -13,24 +13,13 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
-use vapor_proto::{ForumPost, ForumQuestion, ForumSnapshot, ForumThread, ViewNode};
+use vapor_proto::{ForumPost, ForumQuestion, ForumSnapshot, ForumThread};
 use vapor_store::VaporStore;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
-        .route("/v1/ui/pages", get(workspace_pages))
-        .route("/v1/ui/pages/{id}", get(workspace_page))
-        .route(
-            "/v1/ui/session-slots",
-            post(session_slots).layer(axum::Extension(
-                crate::plugin_host::SessionSlotCache::default(),
-            )),
-        )
         .route("/v1/facets/{kind}/{id}", get(get_facet).patch(patch_facet))
-        .route("/v1/ui/session-visuals", post(session_visuals))
         .route("/v1/history/tasks", get(task_history))
-        .route("/v1/forum", get(page))
         .route("/v1/forum/snapshot", get(snapshot))
         .route("/v1/forum/threads", get(threads))
         .route("/v1/forum/search", get(search))
@@ -162,9 +151,6 @@ struct Scope {
     #[serde(default)]
     project: String,
     thread: Option<String>,
-    post: Option<String>,
-    offset: Option<usize>,
-    plugin_id: Option<String>,
     #[serde(alias = "host")]
     host_id: Option<String>,
 }
@@ -318,40 +304,6 @@ async fn patch_facet(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn workspace_pages(
-    State(state): State<DaemonState>,
-    Query(scope): Query<Scope>,
-) -> Result<Json<Vec<vapor_proto::WorkspacePage>>, Error> {
-    stored(state, &scope, |db| crate::plugin_host::workspace_pages(&db))
-        .await
-        .map(Json)
-}
-
-async fn workspace_page(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    Query(scope): Query<Scope>,
-) -> Result<Json<serde_json::Value>, Error> {
-    if !vapor_proto::valid_workspace_page_id(&id) {
-        return Err((StatusCode::NOT_FOUND, "Unknown workspace page".into()));
-    }
-    use crate::plugin_host::ProjectedPage;
-    let owner = scope.plugin_id.clone();
-    let project = scope.project.clone();
-    match stored(state, &scope, move |db| {
-        crate::plugin_host::workspace_page_result(&db, id, owner, &project)
-    })
-    .await?
-    {
-        ProjectedPage::Missing => Err((StatusCode::NOT_FOUND, "Unknown workspace page".into())),
-        ProjectedPage::OwnerChanged => Err((
-            StatusCode::CONFLICT,
-            "Page owner changed; reload the catalog".into(),
-        )),
-        ProjectedPage::Found(node) => Ok(Json(node)),
-    }
-}
-
 async fn snapshot(
     State(state): State<DaemonState>,
     Query(scope): Query<Scope>,
@@ -367,107 +319,6 @@ async fn threads(
     scope: Query<Scope>,
 ) -> Result<Json<Vec<ForumThread>>, Error> {
     Ok(Json(snapshot(state, scope).await?.0.threads))
-}
-
-async fn page(
-    State(state): State<DaemonState>,
-    Query(scope): Query<Scope>,
-) -> Result<Json<serde_json::Value>, Error> {
-    let project = scope.project.clone();
-    let thread = scope.thread.clone();
-    let start = match (&scope.post, scope.offset) {
-        (None, None) => None,
-        (Some(post), offset) if thread.is_some() && vapor_proto::valid_forum_post_id(post) => {
-            Some(vapor_proto::ForumPageCursor {
-                post: post.clone(),
-                offset: offset.unwrap_or_default(),
-            })
-        }
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Supply a thread and a post for this offset".into(),
-            ));
-        }
-    };
-    stored(state, &scope, move |db| {
-        use vapor_app_core::forum_page;
-        let state = match thread {
-            Some(thread) => forum_page::thread_state(&db, &project, &thread, start)?,
-            None => forum_page::index_state(&db.forum_index(&project)?),
-        };
-        crate::plugin_host::plugin_page_json(&db, "forum", state)
-    })
-    .await
-    .map(Json)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SlotBatch {
-    ids: Vec<String>,
-    slots: Vec<String>,
-}
-
-async fn session_slots(
-    State(state): State<DaemonState>,
-    axum::Extension(cache): axum::Extension<crate::plugin_host::SessionSlotCache>,
-    Query(scope): Query<Scope>,
-    Json(mut batch): Json<SlotBatch>,
-) -> Result<Json<serde_json::Value>, Error> {
-    use vapor_proto::UiSlotId;
-    if batch.ids.len() > 128
-        || batch.slots.len() > UiSlotId::SESSION_SLOTS.len()
-        || batch.ids.iter().any(|s| s.is_empty() || s.len() > 256)
-        || batch
-            .slots
-            .iter()
-            .any(|s| !UiSlotId::SESSION_SLOTS.contains(&s.as_str()))
-    {
-        return Err((StatusCode::BAD_REQUEST, "Invalid session slot batch".into()));
-    }
-    batch.ids.sort();
-    batch.ids.dedup();
-    batch.slots.sort();
-    batch.slots.dedup();
-    stored(state, &scope, move |db| {
-        cache.render(&db, batch.slots, batch.ids)
-    })
-    .await
-    .map(Json)
-}
-
-async fn session_visuals(
-    State(state): State<DaemonState>,
-    Json(ids): Json<Vec<String>>,
-) -> Result<Json<BTreeMap<String, serde_json::Value>>, Error> {
-    if ids.len() > 128 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Request up to 128 visible sessions".into(),
-        ));
-    }
-    stored(state, &Scope::default(), move |db| {
-        let mut keys = Vec::new();
-        let mut rows = Vec::new();
-        for id in ids {
-            if let Some(task) = db.get_task(&id)? {
-                keys.push(id);
-                rows.push((
-                    serde_json::to_value(task).map_err(|e| e.to_string())?,
-                    ViewNode::DefaultSlot,
-                ));
-            }
-        }
-        let nodes = crate::plugin_host::plugin_slot_values(
-            &db,
-            vapor_proto::UiSlotId::SESSION_ROW_LEADING_VISUAL,
-            rows,
-        )?;
-        Ok(keys.into_iter().zip(nodes).collect())
-    })
-    .await
-    .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -921,42 +772,6 @@ async fn ml(
     Path(cap): Path<String>,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
-    // Released clients use this route for an avatar. Render on this host even if the
-    // companion still has an older image model installed. Ignore legacy prompt fields.
-    if cap == "icon" {
-        #[derive(Deserialize)]
-        struct IconRequest {
-            #[serde(alias = "seed_text")]
-            seed_key: String,
-            size_px: Option<i64>,
-            accent_hex: Option<String>,
-        }
-        let req: IconRequest =
-            serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let size = req.size_px.unwrap_or(128).clamp(32, 256) as u32;
-        let result = crate::blocking::run(move || {
-            use base64::Engine as _;
-            let db = state.vapor_store().map_err(|e| e.to_string())?;
-            let art = crate::plugin_host::generate_procedural_art(
-                &db,
-                req.seed_key,
-                size,
-                req.accent_hex,
-            )?;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&art.data);
-            let facet = art.store(&db, None)?;
-            Ok::<_, String>(serde_json::json!({
-                "sha256": facet["icon_sha256"], "png_base64": encoded,
-                "width": size, "height": size, "generator": "vapor.avatar.v1",
-                "accent_hex": facet["accent_hex"], "fallback_glyph": facet["fallback_glyph"],
-                "model_id": "vapor.avatar.v1"
-            }))
-        })
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        return Ok(Json(result).into_response());
-    }
     if !matches!(cap.as_str(), "embed" | "decide" | "transcribe" | "complete") {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -986,64 +801,6 @@ async fn local_ml(state: &DaemonState, cap: &str, body: Bytes) -> Result<Respons
     )
     .await
     .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-}
-
-/// Resolve an authorized nameTask model request over the device's local ML socket.
-#[cfg(unix)]
-pub(crate) async fn ml_title_text(
-    state: &DaemonState,
-    socket: &std::path::Path,
-    prompt: &str,
-) -> std::io::Result<Option<String>> {
-    static TITLE_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let Ok(Ok(_permit)) =
-        tokio::time::timeout(std::time::Duration::from_secs(1), TITLE_CAPACITY.acquire()).await
-    else {
-        return Ok(None);
-    };
-    let request = serde_json::json!({
-        "system_prompt": "Write one concise descriptive title for this programming session. Return only the title, in the language of the request.",
-        "prompt": prompt.chars().take(1024).collect::<String>(),
-        "max_tokens": 22,
-        "temperature": 0.1
-    });
-    let checked = if state.connections_on() {
-        state.checked_name_data(request).await?
-    } else {
-        request
-    };
-    let body = serde_json::to_vec(&checked)?.into();
-    let Ok(Ok(response)) = tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        ml_request(socket, "complete", body),
-    )
-    .await
-    else {
-        return Ok(None);
-    };
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-    let Ok(bytes) = axum::body::to_bytes(response.into_body(), 16 * 1024).await else {
-        return Ok(None);
-    };
-    let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Ok(None);
-    };
-    // The caller checks the exact decoded text before stripping quotes or truncating it.
-    Ok(reply
-        .get("text")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned))
-}
-
-#[cfg(not(unix))]
-pub(crate) async fn ml_title_text(
-    _: &DaemonState,
-    _: &std::path::Path,
-    _: &str,
-) -> std::io::Result<Option<String>> {
-    Ok(None)
 }
 
 #[cfg(unix)]
@@ -1382,107 +1139,6 @@ mod tests {
         let (status, bytes) = call(&app, &format!("/v1/blobs/{sha}"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes, blob.as_slice());
-    }
-
-    #[cfg(unix)]
-    mod name_socket {
-        use super::*;
-        #[tokio::test]
-        async fn session_namer_uses_bounded_device_completion() {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let path =
-                std::env::temp_dir().join(format!("vapor-title-{}.sock", std::process::id()));
-            let listener = tokio::net::UnixListener::bind(&path).unwrap();
-            match tokio::net::UnixStream::connect(&path).await {
-                Ok(probe) => {
-                    drop(probe);
-                    let _ = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    let _ = std::fs::remove_file(&path);
-                    return;
-                }
-                Err(e) => panic!("title socket probe connect failed: {e}"),
-            }
-            let server = tokio::spawn(async move {
-                let (mut conn, _) =
-                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
-                        .await
-                        .expect("session namer socket accept timed out")
-                        .unwrap();
-                let mut request = vec![];
-                let mut buf = [0; 512];
-                while !request.ends_with(b"}") {
-                    let n = conn.read(&mut buf).await.unwrap();
-                    assert!(n > 0 && request.len() < 4096);
-                    request.extend_from_slice(&buf[..n]);
-                }
-                let wire = String::from_utf8(request).unwrap();
-                let (header, body) = wire.split_once("\r\n\r\n").unwrap();
-                assert!(header.starts_with("POST /v1/ml/complete HTTP/1.1"));
-                let body: Value = serde_json::from_str(body).unwrap();
-                assert_eq!(body["max_tokens"], 22);
-                assert_eq!(body["prompt"].as_str().unwrap().chars().count(), 1024);
-                let result = r#"{"text":"Repair the importer","model_id":"fixture"}"#;
-                conn.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}",
-                    result.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-            });
-            let title = ml_title_text(
-                &DaemonState::new(RoutingPolicy::default(), None, None),
-                &path,
-                &"x".repeat(2000),
-            )
-            .await;
-            let _ = std::fs::remove_file(&path);
-            let title = match title {
-                Ok(title) => title,
-                Err(err) => {
-                    server.abort();
-                    panic!("ml_title_text failed before connecting: {err}");
-                }
-            };
-            assert_eq!(title.as_deref(), Some("Repair the importer"));
-            tokio::time::timeout(Duration::from_secs(10), server)
-                .await
-                .expect("session namer test server timed out")
-                .unwrap();
-        }
-
-        #[tokio::test]
-        async fn a_match_formed_only_by_the_local_model_wire_never_reaches_its_socket() {
-            let state = DaemonState::new(RoutingPolicy::default(), None, None);
-            state.set_local_token("test-local".into());
-            state.set_connections(true);
-            // The encoded fixture spans the max_tokens value, the prompt key and its first byte.
-            let body = json!({"name":"forge","kind":"bearer","hosts":["api.example.com"],"about":"fixture","value_b64":"MjIsInByb21wdCI6Ing="});
-            let response = crate::http::router(state.clone())
-                .oneshot(
-                    Request::post("/v2/connections/add")
-                        .header("authorization", "Bearer test-local")
-                        .header("content-type", "application/json")
-                        .body(Body::from(body.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert!(response.status().is_success());
-            let tmp = tempfile::tempdir().unwrap();
-            let socket = tmp.path().join("ml.sock");
-            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-            let prompt = "x".repeat(1100);
-            tokio::select! {
-                result=ml_title_text(&state,&socket,&prompt) =>
-                  assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData),
-                _=listener.accept()=>panic!("a request with a registered value reached the ML socket"),
-            }
-        }
     }
 
     #[cfg(unix)]
