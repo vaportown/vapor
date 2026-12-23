@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A local, person-controlled consumer of the host's public session events.
-use super::{DaemonState, Guard, Origin, admitted, chapters, indexed, metadata, refusal};
-use crate::http::PrivateJson;
+use super::{DaemonState, Guard, Origin, chapters, refusal};
+use crate::{http::PrivateJson, trail::revisions::pipe};
 use axum::{
     Extension, Json, Router,
     extract::State,
@@ -18,7 +18,7 @@ use vapor_providers::mission_routing::SummaryCheck;
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
     VaporStore,
-    mission_effects::{
+    summaries::{
         automatic::{Approval, Choice, Fallback, Policy, Progress, Settings, Work},
         digest,
     },
@@ -457,6 +457,62 @@ async fn settings(
     }
 }
 
+/// Whether the person kept this conversation in the history.
+async fn admitted(state: &DaemonState, sid: &str) -> Result<bool, ()> {
+    let path = state.database_path().map(|p| history::path(&p)).ok_or(())?;
+    let host = state.host_id().0.clone();
+    let sid = sid.to_owned();
+    crate::blocking::run(move || {
+        SearchIndex::open_history(&path, true)?.history_session_has_exclusions(&host, &sid)
+    })
+    .await
+    .map_err(|_| ())?
+    .map(|excluded| !excluded)
+    .map_err(|_| ())
+}
+
+#[derive(serde::Deserialize)]
+struct Row {
+    turn: u32,
+    exchange_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Chapter {
+    first_turn: u32,
+    last_turn: u32,
+    turns: Option<Vec<Row>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Activity {
+    source: String,
+    chapters: Vec<Chapter>,
+}
+
+/// The turns of a conversation, as Trail's index has them.
+async fn indexed(sid: &str) -> Option<Activity> {
+    let mut cmd = tokio::process::Command::new(crate::trail::executable()?);
+    cmd.args(["chapters", "--from-session", sid, "--expand", "1"]);
+    let report: Activity = serde_json::from_slice(&pipe(cmd, None, 4 * 1024 * 1024).await?).ok()?;
+    (report.source == "indexed_activity"
+        && report.chapters.len() <= 1
+        && report
+            .chapters
+            .first()
+            .is_none_or(|c| c.first_turn == 1 && c.last_turn <= 8192))
+    .then_some(report)
+}
+
+pub(crate) const METADATA_BYTES: u64 = 64 * 1024;
+
+async fn metadata(body: serde_json::Value) -> Option<serde_json::Value> {
+    let mut cmd = tokio::process::Command::new(crate::trail::executable()?);
+    cmd.arg("summary-input");
+    let body = serde_json::to_vec(&body).ok()?;
+    serde_json::from_slice(&pipe(cmd, Some(&body), METADATA_BYTES).await?).ok()
+}
+
 pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
     bound(state, approval).await && admitted(state, &approval.session).await == Ok(true)
 }
@@ -573,7 +629,7 @@ async fn advance(
     if let Some(at) = earlier.check_at(&sid, w.policy.revision(), DaemonState::now_secs()) {
         return Some(Progress::RecheckAt(at));
     }
-    let report = indexed(&sid, true).await?;
+    let report = indexed(&sid).await?;
     let rows = report.chapters.first()?.turns.as_ref()?;
     let path = history::path(&state.database_path()?);
     let host = w.host.clone();
@@ -646,7 +702,7 @@ async fn advance(
         .get(n + 1)
         .filter(|r| r.turn == row.turn + 1)
         .map(|r| r.exchange_id.as_str());
-    let (progress, result) = match crate::mission_shadow::generate(
+    let (progress, result) = match crate::summary_writer::generate(
         state, db, approval, grant, selected, successor,
     )
     .await
