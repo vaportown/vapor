@@ -13,10 +13,10 @@
 //! missing says so, and why the reading is still safe.
 
 use crate::rows::{
-    contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, eq_norm_words_iter,
-    hint_clauses, indent, is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option,
-    norm_char, reach, split_once_ci, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words,
-    strip_suffix_norm, text_width,
+    above_title_rule, contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words,
+    eq_norm_words_iter, hint_clauses, indent, is_blank, is_decorative, is_dialog_hint,
+    is_frame_rule, is_hint_separator, is_title_rule, menu_option, norm_char, reach, split_once_ci,
+    strip_box_frame, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm, text_width,
 };
 
 /// The client's own accepting choice. An accepting choice on the screen's last row is read
@@ -73,11 +73,6 @@ pub(crate) struct FolderReading {
     pub folder: String,
     pub selected: usize,
     pub accept: usize,
-}
-
-/// The client repeats one character from the first column across the dialog.
-fn is_frame_rule(line: &str, glyph: char) -> bool {
-    line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
 }
 
 /// Whether `next`, a trimmed row, can carry on the paragraph that `row` ends in a terminal
@@ -201,6 +196,7 @@ fn says_trust(row: &str) -> bool {
 /// No ink is read here or in the reader this is ported from: the question is recognised by
 /// its rows alone.
 pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Option<FolderReading> {
+    let lines = above_title_rule(lines);
     // Most screens have no pointer on a choice. Those are left before anything is allocated.
     let lowest = lines
         .iter()
@@ -367,10 +363,7 @@ fn is_rule(line: &str) -> bool {
 /// A copy's title can replace every dash but the last one. The row still
 /// spans the editor and sits directly above the prompt, even before a turn.
 fn titled_rule(top: &str, prompt: &str, bottom: &str) -> bool {
-    let top = top.trim_end();
-    top.ends_with(" ─")
-        && prompt.strip_prefix(' ').unwrap_or(prompt).starts_with('❯')
-        && text_width(top) == text_width(bottom.trim_end())
+    prompt.strip_prefix(' ').unwrap_or(prompt).starts_with('❯') && is_title_rule(top, bottom)
 }
 
 fn is_pointer_row(line: &str) -> bool {
@@ -710,6 +703,7 @@ fn placeholder(prompt: &str) -> bool {
 /// The composer's rows: the rule above the draft, the rule under it, and the screen's last
 /// row with text.
 pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)> {
+    let lines = above_title_rule(lines);
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     let bottom = (last.saturating_sub(STATUS_ROWS)..=last)
         .rev()
@@ -911,6 +905,11 @@ pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
             if !is_frame_rule(rule, '▔') && !is_frame_rule(rule, '─') {
                 return None;
             }
+            // The classic renderer shows the command that opened the menu under the refusal.
+            let above = match above.iter().rposition(|row| !is_blank(row)) {
+                Some(at) if eq_norm_words(&above[at], "❯ /rate-limit-options") => &above[..at],
+                _ => above,
+            };
             (last_inline_limit(above, above.len())?, true)
         } else {
             let heading = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
@@ -1004,6 +1003,7 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], Option<LimitMenu>)>
         "Stop and wait for limit to reset",
         "Wait for limit to reset",
     ];
+    let lines = above_title_rule(lines);
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     // Only the footer and its adjacent choices matter. A small window can wrap each label
     // across several physical rows or clip the refusal above.
@@ -1096,7 +1096,7 @@ fn is_menu_hint(line: &str) -> bool {
 pub(crate) fn legacy_limit_menu(lines: &[String]) -> bool {
     let mut tail: [&str; LEGACY_TAIL_ROWS] = [""; LEGACY_TAIL_ROWS];
     let mut count = 0;
-    for line in lines.iter().rev() {
+    for line in above_title_rule(lines).iter().rev() {
         let row = strip_box_frame(line);
         if row.is_empty() || is_decorative(row) {
             continue;

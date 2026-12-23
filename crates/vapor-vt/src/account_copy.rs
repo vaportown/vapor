@@ -54,8 +54,8 @@
 
 use crate::folder_question::FolderStep;
 use crate::rows::{
-    eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, indent, reach, strip_prefix_ci,
-    strip_prefix_norm_words, strip_suffix_ci, text_width,
+    above_title_rule, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, indent, reach,
+    strip_prefix_ci, strip_prefix_norm_words, strip_suffix_ci,
 };
 use crate::screen::VtScreen;
 
@@ -162,13 +162,6 @@ fn is_full_rule(row: &str) -> bool {
     matches!(first, '▔' | '─') && row.chars().count() >= 8 && chars.all(|c| c == first)
 }
 
-/// The session's title set into a rule: `──────── A title ─`. A long title leaves only the
-/// last dash.
-fn is_title_rule(row: &str) -> bool {
-    row.strip_suffix(" ─")
-        .is_some_and(|rest| !rest.trim_matches(['─', ' ']).is_empty())
-}
-
 /// A row drawn as a rule from any column, or a pointer: neither belongs inside the dialog's
 /// text.
 fn foreign_inside(row: &str) -> bool {
@@ -213,15 +206,12 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
     if !lines.iter().any(|line| line.contains(POINTER)) {
         return None;
     }
-    let rows: Vec<&str> = lines.iter().map(|line| line.trim_end()).collect();
+    let rows: Vec<&str> = above_title_rule(lines)
+        .iter()
+        .map(|line| line.trim_end())
+        .collect();
     let blank = |row: usize| rows[row].trim().is_empty();
-    let bottom = (0..rows.len()).rev().find(|row| !blank(*row))?;
-    // Without its fullscreen screen, Claude Code draws the session's title rule directly
-    // under the dialog.
-    let title_rule = bottom
-        .checked_sub(1)
-        .filter(|above| !blank(*above) && is_title_rule(rows[bottom]));
-    let last = title_rule.unwrap_or(bottom);
+    let last = (0..rows.len()).rev().find(|row| !blank(*row))?;
 
     // The key hint is the last block, at most a few rows that a narrow terminal wrapped.
     let hint_start = (0..last)
@@ -314,10 +304,6 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
         .rev()
         .find(|row| foreign_inside(rows[*row]))
         .filter(|row| is_full_rule(rows[*row]))?;
-    // Both rules span the terminal.
-    if title_rule.is_some() && text_width(rows[bottom]) != text_width(rows[rule]) {
-        return None;
-    }
     let title = rule + 1;
     if title >= choices_start || blank(title) {
         return None;
@@ -383,6 +369,7 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rows::text_width;
 
     const RULE: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
     const LOGIN: &str = "user@example.com";
