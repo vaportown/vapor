@@ -38,7 +38,7 @@ pub use classify::{
 pub use claude_screen::claude_limit_in_history;
 pub use codex_screen::{
     CodexEditor, codex_dialog_visible, codex_editor, codex_logo_frame, codex_model_change_lines,
-    codex_recap_card_lines, codex_reply_ambiguous, codex_working_session,
+    codex_model_offer, codex_recap_card_lines, codex_reply_ambiguous, codex_working_session,
 };
 pub use dialog::{ClientDialog, client_dialog_lines};
 pub use folder_question::{

@@ -2169,6 +2169,7 @@ impl LivePty {
         if !self.screen.frame_complete()
             || !self.screen.drawn_since_resize()
             || offers_paid_usage(&self.screen)
+            || (bytes != b"\x1b" && self.codex_model_offer())
             || vapor_vt::client_dialog_lines(
                 to_vt_provider(self.provider),
                 &self.screen.visible_lines(),
@@ -4368,7 +4369,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .ready_since
                         .get_or_insert(now);
                     if now.duration_since(active.last_change) >= self.config.pace.output_quiet
-                        && active.can_continue(&view)
+                        && (active.can_continue(&view) || active.codex_model_offer())
                     {
                         let sent = active.continue_the_turn(&mut host_out, input, &self.config)?;
                         view = ScreenView::read(&active);
@@ -4972,10 +4973,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         // The login stays, so no switch continues the turn that the
                         // limit cut off. The latch takes this Enter into account.
                         if action == stage::HandoffAction::Resume {
-                            if active.continue_the_turn(&mut host_out, selection, &self.config)? {
-                                attempts.submitted(&active, selection.generation);
-                            }
-                            view = ScreenView::read(&active);
+                            // Codex can repaint the refusal in pieces as soon as the
+                            // reset is claimed. Let the keeper see the settled editor.
+                            active.queue_continuation(selection, self.config.pace.output_quiet);
                         }
                         if let Some(blocked) = &active.blocked_handoff {
                             emit_osc_force(
@@ -5800,9 +5800,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if active.keeper.is_some() && park.is_none() {
+                let editor_input = router.selection();
                 let update = active.keep_prompt(
                     &mut host_out,
-                    router.selection(),
+                    editor_input,
                     &self.config,
                     &mut failures,
                     &view,
@@ -5813,7 +5814,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 match update {
                     keeper::Update::Enter(keeper::Kind::Own) => {
-                        attempts.submitted(&active, selection.generation);
+                        attempts.submitted(&active, editor_input.generation);
+                        self.limited.borrow_mut().remove(&active.account.id);
+                        router.set_at_limit(false);
                         limit.set_redeemed(router.enters() + active.enters_written.get());
                     }
                     keeper::Update::Accepted(keeper::Kind::Own) => {
@@ -6573,6 +6576,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let transcript_path = if active.provider == ProviderKind::Codex {
             failures
                 .active_path()
+                // A final repaint invalidates the live probe. The client can
+                // exit before its next probe sees the open file.
+                .or_else(|| failures.closed_codex_path())
                 .filter(|path| is_root_codex_rollout_for_cwd(path, &self.config.cwd))
                 .map(|path| path.to_string_lossy().into_owned())
         } else {
@@ -9057,6 +9063,9 @@ impl FailureReader {
         self.last = None;
         self.probed_output = Some(output);
         self.tree_path = self.current_writer();
+        if let Some(path) = &self.tree_path {
+            self.last_verified_codex = Some(path.clone());
+        }
         self.probe_finished = Some(Instant::now());
     }
 
@@ -9189,14 +9198,16 @@ impl FailureReader {
                 if self.probe.is_some() {
                     return None;
                 }
-                self.last_verified_codex.as_ref().and_then(|path| {
-                    std::fs::symlink_metadata(path)
-                        .ok()
-                        .filter(|m| m.file_type().is_file())
-                        .map(|_| path.clone())
-                })
+                self.closed_codex_path()
             }
         }
+    }
+
+    fn closed_codex_path(&self) -> Option<PathBuf> {
+        self.last_verified_codex
+            .as_ref()
+            .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()))
+            .cloned()
     }
 
     /// The active writer can move before the native ID changes. Only a
@@ -14890,6 +14901,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "waits for the recap card to time out (scripts/long-tests.sh)"]
     fn replacement_admission_closes_a_codex_recap_card_before_admitting() {
         // Regression: a replacement Codex client on a fresh login opened its yearly recap
         // over the editor. Admission read the editor as ready, the handoff was typed, and
@@ -15768,6 +15780,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     fn own_codex_options() -> Vec<String> {
         let mut own = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
         own.extend(vapor_providers::codex::NO_UPDATE_QUESTION.map(String::from));
+        own.extend(vapor_providers::codex::NO_MODEL_NUDGE.map(String::from));
         own
     }
 
@@ -15796,7 +15809,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let options = |initial| {
                 let argv = runner.build_spawn_spec(&account, initial)?.argv;
                 assert_eq!(argv[..2], vapor_providers::codex::NO_UPDATE_QUESTION);
-                Ok::<_, String>(argv[2..].to_vec())
+                assert_eq!(argv[2..4], vapor_providers::codex::NO_MODEL_NUDGE);
+                Ok::<_, String>(argv[4..].to_vec())
             };
             (options(true).unwrap(), options(false))
         };
@@ -17784,6 +17798,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn initial_prompt_only_on_first_spawn_and_handoff_emits_pool_event() {
         let dir = unique_temp_dir("initial-prompt-handoff");
         let cfg_a = dir.join("claude-a");
@@ -18058,6 +18073,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn cli_positional_prompt_in_extra_args_is_omitted_on_replacement_spawn() {
         let dir = unique_temp_dir("cli-extra-args-prompt");
         let cfg_a = dir.join("codex-a");
@@ -18367,6 +18383,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn codex_resume_session_rotates_to_alternate_codex_harness_without_resume_args() {
         let dir = unique_temp_dir("codex-resume-rotation");
         let cfg_a = dir.join("codex-a");

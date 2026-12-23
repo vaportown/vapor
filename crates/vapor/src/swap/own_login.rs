@@ -183,7 +183,7 @@ pub(super) struct Attempts {
 
 struct Sent {
     generation: u64,
-    epoch: u64,
+    digest: u64,
     at_ms: u64,
     next: Instant,
 }
@@ -204,7 +204,7 @@ impl Attempts {
         let now = Instant::now();
         self.sent = Some(Sent {
             generation,
-            epoch: client.screen.screen_epoch(),
+            digest: client.screen_digest,
             at_ms: unix_ms(SystemTime::now()),
             next: now,
         });
@@ -228,7 +228,9 @@ impl Attempts {
         let now = Instant::now();
         let mut worked =
             at_work(view.classification) || client.native_activity() == SessionActivity::Working;
-        let mut refused = client.screen.screen_epoch() != sent.epoch
+        // A repaint can increment the epoch even when it restores the
+        // original refusal. The log can still prove another failed turn.
+        let mut refused = client.screen_digest != sent.digest
             && is_limit_state(view.classification).is_some()
             && !is_codex_warning(view.classification);
         if !worked && !refused && now >= sent.next && client.output_current() {
@@ -259,13 +261,22 @@ impl Attempts {
 }
 
 impl LivePty {
+    pub(super) fn codex_model_offer(&self) -> bool {
+        self.provider == ProviderKind::Codex
+            && self.screen.frame_complete()
+            && self.screen.drawn_since_resize()
+            && vapor_vt::codex_model_offer(&self.screen.visible_lines())
+    }
+
     pub(super) fn can_continue(&self, view: &ScreenView) -> bool {
         let editor = match view.classification {
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
             | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal) => true,
-            ScreenClassification::Codex(CodexState::UsageLimitRefusal) => matches!(
+            ScreenClassification::Codex(
+                CodexState::UsageLimitRefusal | CodexState::EmptyInputBox,
+            ) => matches!(
                 vapor_vt::codex_editor(&self.screen.visible_lines()),
-                Some(vapor_vt::CodexEditor::EmptyAtLimit)
+                Some(vapor_vt::CodexEditor::EmptyAtLimit | vapor_vt::CodexEditor::Empty)
             ),
             _ => view.at_empty_prompt,
         };
@@ -284,19 +295,16 @@ impl LivePty {
             && !shows_draft(to_vt_provider(self.provider), &self.screen)
     }
 
-    /// Check both writes under the input writer lock. Terminal replies don't
-    /// change the person's selection, even if they arrive between the writes.
-    pub(super) fn continue_the_turn(
+    pub(super) fn queue_continuation(
         &mut self,
-        host: &mut impl Write,
         input: MenuSelection<'_>,
-        config: &RunnerConfig,
-    ) -> Result<bool, String> {
+        settle: Duration,
+    ) -> bool {
         self.blocked_handoff = None;
         if self.keeper.as_ref().is_some_and(|k| !k.entered) {
             // A limit interrupted the handoff before Enter. Finish that
             // same prompt instead of replacing it with a continuation.
-            return Ok(false);
+            return false;
         }
         let mut keep = keeper::Keeper::new(
             keeper::Kind::Own,
@@ -307,16 +315,33 @@ impl LivePty {
         if let Some(previous) = self.keeper.take() {
             keep.rest = previous.waiting();
         }
+        keep.settle(settle);
+        self.keeper = Some(Box::new(keep));
+        true
+    }
+
+    /// Check both writes under the input writer lock. Terminal replies don't
+    /// change the person's selection, even if they arrive between the writes.
+    pub(super) fn continue_the_turn(
+        &mut self,
+        host: &mut impl Write,
+        input: MenuSelection<'_>,
+        config: &RunnerConfig,
+    ) -> Result<bool, String> {
+        if !self.queue_continuation(input, Duration::ZERO) {
+            return Ok(false);
+        }
         let pastes = self.pastes_written.get();
         let entered = self.send_continuation(host, input, config)?;
-        if self.blocked_handoff.is_none() {
+        if self.blocked_handoff.is_some() {
+            self.keeper = None;
+        } else if let Some(keep) = &mut self.keeper {
             keep.wrote(self.pastes_written.get() != pastes, entered, Instant::now());
-            self.keeper = Some(Box::new(keep));
         }
         Ok(entered)
     }
 
-    fn send_continuation(
+    pub(super) fn send_continuation(
         &mut self,
         host: &mut impl Write,
         input: MenuSelection<'_>,
@@ -331,7 +356,6 @@ impl LivePty {
         };
         let epoch = self.screen.screen_epoch();
         let progress = self.progress_seq;
-        let write = |pty: &Self| !pty.reserved() && current();
         let delay = config.pace.enter_delay;
         if !self.handoff_allowed(host, config.answer_status_query)? {
             self.blocked_handoff =
@@ -339,7 +363,9 @@ impl LivePty {
             return Ok(false);
         }
         if !self
-            .write_handoff_part(&text, host, config.answer_status_query, delay, write)
+            .write_handoff_part(&text, host, config.answer_status_query, delay, |pty| {
+                current() && pty.can_continue(&ScreenView::read(pty))
+            })
             .unwrap_or(false)
         {
             return Ok(false);
@@ -353,6 +379,7 @@ impl LivePty {
                 && view.classification
                     != ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
                 && !is_codex_warning(view.classification)
+                && !pty.codex_model_offer()
                 && !view.model_change
                 && !view.recap_card
                 && view.dialog.is_none()
@@ -394,7 +421,13 @@ impl LivePty {
             return Ok(false);
         }
         Ok(self
-            .write_handoff_part(b"\r", host, config.answer_status_query, delay, write)
+            .write_handoff_part(b"\r", host, config.answer_status_query, delay, |pty| {
+                !pty.reserved()
+                    && safe(pty)
+                    && (pty.shows_prompt(CONTINUE_PROMPT)
+                        || pty.screen.screen_epoch() == epoch
+                            && pty.can_continue(&ScreenView::read(pty)))
+            })
             .unwrap_or(false))
     }
 }

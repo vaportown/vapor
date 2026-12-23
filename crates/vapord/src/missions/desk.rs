@@ -23,7 +23,7 @@ use vapor_core::missions::{
 };
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
-use vapor_proto::missions::{Act, Author, EntryKind, MissionRecord, Status};
+use vapor_proto::missions::{Author, EntryKind, MissionRecord, Status};
 use vapor_proto::{AccountId, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
@@ -201,9 +201,14 @@ impl Desk {
         self.group(&db, clock)?;
         let mut tasks = Vec::new();
         let mut sessions = Vec::new();
-        for managed in db.managed_missions()? {
-            let Some(known) = self.know(managed, clock) else {
-                continue;
+        let mut problems = BTreeMap::new();
+        for managed in db.managed_with_problems(&mut problems)? {
+            let known = match self.try_know(managed, clock) {
+                Ok(known) => known,
+                Err((id, why)) => {
+                    problems.insert(id, why.into());
+                    continue;
+                }
             };
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
@@ -214,6 +219,14 @@ impl Desk {
                 folder: (known.managed.mission.folder.clone(), known.seen.folder),
             }));
             tasks.extend(self.left(&known.manager));
+        }
+        for id in problems.keys() {
+            self.follow(id, None);
+        }
+        match db.mission_read_warnings(&self.state.host_id().0, clock.now, &problems) {
+            Ok(true) => crate::home::touch(&self.state),
+            Ok(false) => {}
+            Err(why) => eprintln!("vapord: can't update mission warnings: {why}"),
         }
         tasks.extend(lock(&self.leavings).drain(..).map(Task::Clear));
         lock(&self.eyes).keep(&sessions);
@@ -359,11 +372,15 @@ impl Desk {
 
     /// Reads a mission's manager, and sees what is around it.
     fn know(&self, managed: Managed, clock: Clock) -> Option<Known> {
+        self.try_know(managed, clock)
+            .inspect_err(|(id, _)| self.follow(id, None))
+            .ok()
+    }
+
+    fn try_know(&self, managed: Managed, clock: Clock) -> Result<Known, (String, &'static str)> {
         let mission = &managed.mission;
-        let Ok(mut manager) = super::keep::manager(&self.state, &managed, clock.now) else {
-            self.follow(&mission.id, None);
-            return None;
-        };
+        let mut manager = super::keep::manager(&self.state, &managed, clock.now)
+            .map_err(|why| (mission.id.clone(), why))?;
         let active = mission.status == Status::Active;
         let mut sessions = self.sessions(mission.chat.as_deref(), &manager, clock);
         let folder = self.folders(mission, &mut sessions, clock);
@@ -400,7 +417,7 @@ impl Desk {
                 }
             }
         }
-        Some(Known {
+        Ok(Known {
             managed,
             manager,
             seen,
@@ -538,6 +555,11 @@ impl Desk {
     }
 
     fn act(&self, mission: &str, what: &Do, folder: &(String, Folder), clock: Clock) -> News {
+        let news = |key: &str, pane| News::Pane {
+            mission: mission.into(),
+            key: key.into(),
+            pane,
+        };
         // Even a close must still belong to a readable manager. Worker
         // openings have their own check below, repeated after checkout.
         if !matches!(what, Do::Open { .. }) {
@@ -552,12 +574,14 @@ impl Desk {
             if !known.view(clock).todo().contains(what) {
                 return News::Nothing;
             }
+            if let Do::OpenChat { session, key } = what {
+                let previous = session.as_deref().and_then(|id| self.state.get_task(id));
+                let folder = Path::new(&known.managed.mission.folder);
+                if let Some(stuck) = missing_folder(previous.as_ref(), folder) {
+                    return news(key, stuck);
+                }
+            }
         }
-        let news = |key: &str, pane| News::Pane {
-            mission: mission.into(),
-            key: key.into(),
-            pane,
-        };
         if let Do::Open { key, session, .. } | Do::OpenChat { key, session } = what {
             if session.as_ref().is_some_and(|id| self.ends(id, clock)) {
                 return News::Again;
@@ -598,32 +622,21 @@ impl Desk {
                     {
                         return News::Again;
                     }
-                    let copy = match folder.1 {
-                        // A reopened session returns to its original directory.
-                        _ if elsewhere
-                            .as_ref()
-                            .is_some_and(|cwd| !git::can_read(Path::new(&mission.folder), cwd)) =>
-                        {
-                            None
+                    let at = Path::new(&mission.folder);
+                    // Keep an existing directory after a folder edit. A merged
+                    // worktree that cleanup removed needs a fresh checkout.
+                    let keep = elsewhere
+                        .as_ref()
+                        .is_some_and(|cwd| cwd.is_dir() && !git::can_read(at, cwd));
+                    let copy = if !keep && folder.1 == Folder::Own {
+                        let state = folder_of(&self.state);
+                        let _copying = lock(&self.copying);
+                        match git::copy(&state, at, &mission.id, &worker.name) {
+                            Ok(copy) => Some(copy),
+                            Err(why) => return news(key, Pane::Stuck(why)),
                         }
-                        // An opening can survive a daemon restart. Wait for a fresh
-                        // decision if the folder couldn't be read or is in use.
-                        Folder::Shared { taken: true } => return News::Again,
-                        Folder::Shared { taken: false } => {
-                            if self.folder(&mission, clock) != folder.1 {
-                                return News::Again;
-                            }
-                            None
-                        }
-                        Folder::Own => {
-                            let state = folder_of(&self.state);
-                            let _copying = lock(&self.copying);
-                            let at = Path::new(&mission.folder);
-                            match git::copy(&state, at, &mission.id, &worker.name) {
-                                Ok(copy) => Some(copy),
-                                Err(why) => return news(key, Pane::Stuck(why)),
-                            }
-                        }
+                    } else {
+                        None
                     };
                     // A checkout can take minutes. The person may have stopped
                     // this worker or queued a different opening meanwhile.
@@ -636,6 +649,18 @@ impl Desk {
                             Ok(_) => return News::Nothing,
                             Err(_) => return News::Again,
                         }
+                    }
+                    let destination = copy.as_ref().map_or(at, |copy| copy.folder.as_path());
+                    if let Some(stuck) = missing_folder(previous.as_ref(), destination) {
+                        return news(key, stuck);
+                    }
+                    // An opening can survive a restart. Recheck the shared
+                    // folder before letting a worker use it.
+                    if !keep
+                        && let Folder::Shared { taken } = folder.1
+                        && (taken || self.folder(&mission, clock) != folder.1)
+                    {
+                        return News::Again;
                     }
                     asked(key, self.open(&mission, &worker, session.as_deref(), copy))
                 }
@@ -875,11 +900,21 @@ impl Desk {
                 turn,
                 outcome,
             } => {
-                if let Some(outcome) = outcome.map(checked) {
+                if let Some(outcome) = outcome {
                     if outcome == Outcome::Limit {
                         self.limit(&mission, turn);
                     }
-                    self.changes(&mission, clock, |view| view.ended(turn, outcome.clone()));
+                    let saved =
+                        self.changes(&mission, clock, |view| checked(view, turn, outcome.clone()));
+                    if !saved {
+                        // A rejected step rolls back every action. Count the
+                        // attempt without reusing anything from that answer.
+                        // ended checks that this is still the same turn.
+                        self.changes(&mission, clock, |view| {
+                            let why = "Vapor couldn't save the manager's turn.";
+                            view.ended(turn, Outcome::Failed(why.into()))
+                        });
+                    }
                 }
                 // If the record still has it, the next look takes it out and starts another.
                 lock(&self.turns).retain(|r| r.mission != mission || r.turn != turn);
@@ -1017,30 +1052,24 @@ fn new_question(question: Question) -> NewQuestion {
     }
 }
 
-/// An answer with a question that can't be asked doesn't count, or the store would refuse all
-/// of it.
-fn checked(outcome: Outcome) -> Outcome {
-    let Outcome::Answer(answer, _) = &outcome else {
-        return outcome;
-    };
-    for act in &answer.actions {
-        if let Act::Ask {
-            key,
-            question,
-            choices,
-        } = act
-        {
-            let question = NewQuestion {
-                key: key.clone(),
-                question: question.clone(),
-                choices: choices.clone(),
-            };
-            if let Err(why) = question.check() {
-                return Outcome::Failed(format!("The question {key} can't be asked: {why}"));
-            }
+/// Check the questions that will actually reach the store, after withdrawals
+/// and cleanup. Give the manager a reason it can fix on its next turn.
+fn checked(view: View<'_>, turn: u64, outcome: Outcome) -> Option<Step> {
+    let step = view.ended(turn, outcome)?;
+    for question in &step.asks {
+        if let Err(why) = new_question(question.clone()).check() {
+            let why = format!("The question {} can't be asked: {why}", question.key);
+            return view.ended(turn, Outcome::Failed(why));
         }
     }
-    outcome
+    Some(step)
+}
+
+/// Rex reopens a session in its saved directory. A fresh checkout can
+/// still lack that directory, for example when Git didn't track it.
+fn missing_folder(previous: Option<&TaskRecord>, folder: &Path) -> Option<Pane> {
+    let cwd = previous.map_or(folder, |task| Path::new(&task.cwd));
+    (!cwd.is_dir()).then(|| Pane::Stuck(format!("There is no folder {cwd:?}.")))
 }
 
 fn real(folder: &str) -> PathBuf {

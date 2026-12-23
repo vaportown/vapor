@@ -34,6 +34,7 @@ pub(super) struct Keeper {
     empty: Option<Instant>,
     repeated: bool,
     expired: bool,
+    dismissed_offer: bool,
 }
 
 enum Receipt {
@@ -60,8 +61,13 @@ impl Keeper {
             empty: None,
             repeated: false,
             expired: false,
+            dismissed_offer: false,
             rest: VecDeque::new(),
         }
+    }
+
+    pub(super) fn settle(&mut self, delay: Duration) {
+        self.next += delay;
     }
 
     pub(super) fn wrote(&mut self, typed: bool, entered: bool, now: Instant) {
@@ -220,7 +226,7 @@ impl LivePty {
         let complete = self.screen.frame_complete() && self.screen.drawn_since_resize();
         let working = self.native_activity() == SessionActivity::Working
             || (complete && at_work(view.classification));
-        if pending.typed
+        if (pending.typed || kind == Kind::Own)
             && working
             && complete
             && view.dialog.is_none()
@@ -256,14 +262,60 @@ impl LivePty {
             || !self.output_current()
             || self.reserved()
             || self.native_activity() != SessionActivity::Idle
-            || view.dialog.is_some()
+            || view.person_question()
             || view.approval.is_some()
             || view.folder_question.is_some()
             || view.account_copy.is_some()
             || view.recap_card
             || view.model_change
-            || is_limit_state(self.editor_state()).is_some()
             || offers_paid_usage(&self.screen)
+        {
+            pending.empty = None;
+            self.keeper = Some(pending);
+            return Ok(Update::Waiting);
+        }
+
+        if self.codex_model_offer() {
+            // Escape is the only safe key here. Wait for a new editor frame
+            // even when the client takes a long time to remove the picker.
+            pending.empty = None;
+            if !pending.dismissed_offer && self.handoff_allowed(host, config.answer_status_query)? {
+                pending.dismissed_offer = self
+                    .send_keys_if(b"\x1b", || {
+                        untouched() && !input.router.has_draft() && self.codex_model_offer()
+                    })
+                    .map_err(|e| format!("failed to dismiss the Codex model offer: {e}"))?;
+            }
+            self.keeper = Some(pending);
+            return Ok(Update::Waiting);
+        }
+
+        // An earned reset can leave the old refusal above a real editor.
+        // Only a continuation authorized by that reset may use it.
+        if kind == Kind::Own && !pending.typed && self.can_continue(view) {
+            if now.saturating_duration_since(self.last_change) < config.pace.output_quiet {
+                self.keeper = Some(pending);
+                return Ok(Update::Waiting);
+            }
+            let pastes = self.pastes_written.get();
+            let entered = self.send_continuation(host, input, config)?;
+            if self.blocked_handoff.is_some() {
+                return Ok(Update::Notice);
+            }
+            pending.wrote(self.pastes_written.get() != pastes, entered, now);
+            pending.dismissed_offer = false;
+            self.keeper = Some(pending);
+            return Ok(if entered {
+                Update::Enter(kind)
+            } else {
+                Update::Waiting
+            });
+        }
+        if view.dialog.is_some()
+            || is_limit_state(self.editor_state()).is_some()
+            || (self.provider == ProviderKind::Codex
+                && vapor_vt::codex_editor(&self.screen.visible_lines())
+                    == Some(vapor_vt::CodexEditor::Drawing))
         {
             pending.empty = None;
             self.keeper = Some(pending);
@@ -273,7 +325,12 @@ impl LivePty {
         self.blocked_handoff = None;
         let provider = to_vt_provider(self.provider);
         let echo = pending.typed && self.shows_prompt(&pending.line);
-        let clear = view.at_empty_prompt && !shows_draft(provider, &self.screen);
+        let clear = view.at_empty_prompt
+            && !shows_draft(provider, &self.screen)
+            && (kind != Kind::Own || self.can_continue(view));
+        if clear || echo {
+            pending.dismissed_offer = false;
+        }
         if !clear {
             pending.empty = None;
         }

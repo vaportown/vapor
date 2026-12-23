@@ -316,6 +316,51 @@ fn only_personal_input_or_a_new_question_can_take_the_editor() {
     }
 }
 
+#[test]
+fn a_codex_model_offer_takes_only_escape_until_a_complete_editor_returns() {
+    use vapor_vt::samples::{CODEX_RATE_WARNING, CODEX_USAGE_LIMIT};
+    let offer = CODEX_RATE_WARNING.replace(
+        "• Results available.",
+        "■ You’ve hit your usage limit. Try again at 3:13 PM.",
+    );
+    for frame in [CODEX_RATE_WARNING, offer.as_str()] {
+        let (mut client, _tx, written, _) = idle_handoff_client();
+        client.provider = ProviderKind::Codex;
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut config = RunnerConfig::new(client.provider, "/work");
+        config.pace.enter_delay = Duration::ZERO;
+        let mut reader = FailureReader::new(&client, "/work");
+        client.draw(frame.as_bytes());
+        assert!(!client.can_continue(&ScreenView::read(&client)));
+        assert!(!client.send_keys_if(b"\r", || true).unwrap());
+        assert!(client.queue_continuation(router.selection(), Duration::ZERO));
+        let start = Instant::now();
+        let mut tick = |pty: &mut LivePty, second| {
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.selection(),
+                &config,
+                &mut reader,
+                &ScreenView::read(pty),
+                start + Duration::from_secs(second),
+            )
+            .unwrap()
+        };
+        tick(&mut client, 1);
+        tick(&mut client, 2);
+        assert_eq!(written.text(), "\x1b");
+        client.draw("\x1b[2J\x1b[H› Ask Co".as_bytes());
+        tick(&mut client, 3);
+        assert_eq!(written.text(), "\x1b");
+        client.draw(CODEX_USAGE_LIMIT.as_bytes());
+        assert!(matches!(
+            tick(&mut client, 4),
+            keeper::Update::Enter(keeper::Kind::Own)
+        ));
+        assert_eq!(written.text(), format!("\x1b{CONTINUE_PROMPT}\r"));
+    }
+}
+
 // [limit.wait] No meter has to answer at the time the client named.
 #[test]
 fn a_client_deadline_does_not_authorize_a_second_try() {
@@ -344,6 +389,35 @@ fn a_client_deadline_does_not_authorize_a_second_try() {
             .as_bytes(),
     );
     assert_eq!(own_login::reset_time(&client.screen, 100), None);
+}
+
+#[test]
+fn repainting_the_same_refusal_after_a_reset_is_not_another_refusal() {
+    let (mut client, _tx, _, pace) = idle_handoff_client();
+    client.provider = ProviderKind::Codex;
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut reader = FailureReader::new(&client, "/work");
+    reader.child_pid = None;
+    let mut tracker = StatusTracker::new(SessionId("redraw".into()), Instant::now(), pace);
+    let mut attempts = own_login::Attempts::default();
+    let refusal = vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes();
+    client.draw(refusal);
+    attempts.submitted(&client, router.selection().generation);
+    for part in [&refusal[..30], &refusal[30..]] {
+        client.draw(part);
+        assert!(matches!(
+            attempts.observe(
+                &client,
+                &ScreenView::read(&client),
+                router.selection(),
+                &mut reader,
+                &mut tracker
+            ),
+            own_login::Response::Waiting
+        ));
+    }
+    assert!(attempts.pending());
+    assert_eq!(attempts.refusals, 0);
 }
 
 // [limit.wait] Submitting the sentence doesn't count as success.

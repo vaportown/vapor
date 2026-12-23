@@ -3316,18 +3316,33 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         store.upsert_account(account).unwrap();
         let refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        // This time Codex replaces the editor with the model offer. Check
+        // the very first byte, before allowing a new editor to appear.
+        let offer = frame_file(
+            &dir,
+            "offer",
+            &samples::CODEX_RATE_WARNING.replace(
+                "• Results available.",
+                "■ You’ve hit your usage limit. Try again at 3:13 PM.",
+            ),
+        );
         let script = dir.join("mock_codex.sh");
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nexec 3>>'{}'\ncat '{refusal}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\nexec 3>>'{}'\ncat '{refusal}'\n\
                  IFS= read -r ack < reset.fifo || exit 2\n\
                  head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.1\n\
-                 IFS= read -r continued || exit 5\ncase \"$continued\" in Continue*) ;; *) exit 6 ;; esac\n\
-                 cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line || exit 3\ncat '{refusal}'\n\
-                 IFS= read -r ack < reset.fifo || exit 4\nIFS= read -r continued || exit 7\n\
+                 IFS= read -r continued || exit 5\n[ \"$continued\" = '{sentence}' ] || exit 6\n\
+                 cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line || exit 3\n\
+                 stty raw -echo\ncat '{offer}'\n\
+                 IFS= read -r ack < reset.fifo || exit 4\n\
+                 key=$(dd bs=1 count=1 2>/dev/null)\n\
+                 [ \"$key\" = \"$(printf '\\033')\" ] || exit 9\n\
+                 stty sane -echo\ncat '{refusal}'\nIFS= read -r continued || exit 7\n[ \"$continued\" = '{sentence}' ] || exit 8\n\
                  printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n",
-                rollout.display()
+                rollout.display(),
+                sentence = vapor_providers::interrupted::CONTINUE_PROMPT,
             ),
         );
 
@@ -10061,7 +10076,6 @@ perl -0777 -e '
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
-        real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
@@ -10191,6 +10205,7 @@ perl -0777 -e '
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
         real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_rotation_retries_three_swallowed_enters,
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,

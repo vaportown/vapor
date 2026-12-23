@@ -48,6 +48,7 @@ impl Park {
                 | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
                 | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
         ) || view.at_empty_prompt)
+            && !active.codex_model_offer()
             && view.dialog.is_none()
             && view.approval.is_none()
             && view.account_copy.is_none()
