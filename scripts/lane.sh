@@ -10,7 +10,7 @@ packages() { # part
     test-vapord) echo --package={vapord,vapor-store} ;;
     test-providers) echo --package={vapor-providers,vapor-core} ;;
     test-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-providers,vapor-core} ;;
-    programs | mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} ;;
+    mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} ;;
     mac-core) echo --package={vapor-core,vapor-proto,vapor-vt} ;;
     mac-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-core,vapor-proto,vapor-vt} ;;
     *) echo --workspace ;;
@@ -151,6 +151,7 @@ step() { # name, command...
       # Without the program that it waits for, it may still say what went wrong. If not, Python says where it was.
       pkill -P "$pid" || true
       sleep 3
+      pkill -P "$pid" || true # Cargo has gone on with the next one.
       kill -ABRT "$pid" || true
     fi
   done
@@ -243,7 +244,13 @@ case "$part" in
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1
     speed || failed=1 ;;
-  programs) tests ;;
+  programs)
+    # The parts above and below leave programs that are built for tests: they open no password store, and a session
+    # never moves into an update. These are like a release's, only not optimized.
+    step build-programs env CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
+      cargo build --locked --bin vapor-runtime --bin vapor-plugin-host --message-format=short
+    complete
+    sh scripts/stage-runtime.sh target/debug "$RUNNER_TEMP/bin" ;;
   mac-programs)
     tests
     step restart-guard python3 -X faulthandler scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
