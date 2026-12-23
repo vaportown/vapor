@@ -288,6 +288,12 @@ fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
     find(conn, id)?.ok_or_else(|| format!("There is no mission {id}."))
 }
 
+/// Questions and messages must still work when the schedule or read position is unreadable.
+fn stored_status(conn: &SqliteConn, id: &str) -> Result<Option<String>, String> {
+    let rows = conn.query_cached("SELECT status FROM missions WHERE id=?1", &[id.into()])?;
+    Ok(rows.first().map(|row| row.get_string(0)))
+}
+
 /// The newest entries through a given line, in the order they were written.
 fn entries(conn: &SqliteConn, id: &str, through: u64, limit: i64) -> Result<Vec<Entry>, String> {
     let rows = conn.query_cached(
@@ -389,12 +395,10 @@ fn note(conn: &SqliteConn, id: &str, text: &str, now: Secs) -> Result<(), String
 fn send(conn: &SqliteConn, from: &str, to: &str, text: &str, now: Secs) -> Result<(), String> {
     // An unknown status in the destination must not roll back the sender's turn.
     let open = to != from
-        && !conn
-            .query_cached(
-                "SELECT 1 FROM missions WHERE id=?1 AND status IN ('active','paused')",
-                &[to.into()],
-            )?
-            .is_empty();
+        && matches!(
+            stored_status(conn, to)?.as_deref(),
+            Some("active" | "paused")
+        );
     let (id, author, kind, text) = if open {
         let from = Author::Mission(from.into());
         (to, from, EntryKind::Message, text.into())
@@ -548,7 +552,7 @@ pub(crate) fn settled(
     let (Some(id), Some(end)) = (&content.refs.mission, &question.life.resolution) else {
         return Ok(());
     };
-    if content.need != Some(Need::Question) || find(conn, id)?.is_none() {
+    if content.need != Some(Need::Question) || stored_status(conn, id)?.is_none() {
         return Ok(());
     }
     let Some((author, kind, answer)) = ending(end) else {
@@ -1070,8 +1074,8 @@ pub(crate) fn of_session(conn: &SqliteConn, session: &str) -> Result<Option<Stri
 
 /// Whether a question of this mission stays open when the session that asked it is gone.
 pub(crate) fn keeps_questions(conn: &SqliteConn, id: &str) -> Result<bool, String> {
-    if let Some(mission) = find(conn, id)? {
-        return Ok(mission.status != Status::Archived);
+    if let Some(status) = stored_status(conn, id)? {
+        return Ok(status != "archived");
     }
     old::left_behind(conn, id)
 }

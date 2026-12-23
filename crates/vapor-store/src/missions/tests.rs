@@ -723,6 +723,48 @@ fn an_answer_is_kept_when_there_is_no_mission_to_tell() {
 }
 
 #[test]
+fn an_unreadable_schedule_does_not_block_a_workers_question_or_its_answer() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = &mission.id;
+    let worker = "m-w1";
+    db.upsert_task(&session(id, Role::Worker, worker)).unwrap();
+    let mut content = question("db").content(id);
+    content.refs.session = Some(worker.into());
+    let key = "session/m-w1/ask/db";
+    db.open_notification(by_vapor(HOST, NOW), "ntf_worker", key, content)
+        .unwrap()
+        .unwrap();
+
+    let set_check = |at: SqlVal| {
+        db.write_missions(|conn| {
+            conn.execute(
+                "UPDATE missions SET check_at=?2 WHERE id=?1",
+                &[id.as_str().into(), at],
+            )
+        })
+        .unwrap();
+    };
+    set_check("unknown".into());
+    assert!(db.managed_mission(id).is_err());
+    db.sync_session_needs(by_vapor(HOST, NOW), worker, None, true)
+        .unwrap();
+    let row = db.unresolved_notification(key).unwrap().unwrap();
+    answer(&db, &row, "choose", Some("SQLite"));
+    assert!(open_questions(&db).is_empty());
+    assert!(db.managed_mission(id).is_err());
+
+    set_check(mission.check_at.unwrap().into());
+    let seen = db.managed_mission(id).unwrap().unwrap();
+    let [_, answer] = seen.unread.as_slice() else {
+        panic!("expected the brief and one answer");
+    };
+    assert_eq!(answer.kind, EntryKind::Answer);
+    assert_eq!(answer.text, "Which database?\n\nAnswer: SQLite");
+    assert_eq!(answer.session.as_deref(), Some(worker));
+}
+
+#[test]
 fn a_question_outlives_the_session_that_asked_it() {
     let db = store();
     let id = start(&db, "a").id;
