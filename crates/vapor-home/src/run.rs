@@ -2357,6 +2357,44 @@ mod tests {
         assert!(!after.contains("All clear"), "{after}");
     }
 
+    // [screen.tap]
+    #[test]
+    fn a_tap_opens_the_session_that_stood_there_until_the_rows_moved() {
+        let mut home = sample::busy();
+        home.needs.truncate(1);
+        let play = |end, tap_at: Option<(u64, (usize, usize))>| {
+            let home = HomeEvent::All(Box::new(home.clone()));
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (5_000, Event::bytes("\x1b[B")),
+                (10_600, Event::bytes("\r")),
+            ];
+            let tap = |(at, (row, col))| (at, Event::bytes(format!("\x1b[<0;{col};{row}M")));
+            events.extend(tap_at.map(tap));
+            // "All clear" goes away at 12,000, and the write of that frame ends at 12,500.
+            play_blocked(&Options::default(), events, end, &[12_000])
+        };
+        let place = |shown: &str| {
+            let mut lines = shown.lines().enumerate();
+            lines.find_map(|(row, line)| {
+                let before = &line[..line.find("Fix the flaky")?];
+                Some((row + 1, before.chars().count() + 1))
+            })
+        };
+        let there = place(&play(11_990, None).shown).unwrap();
+        assert_ne!(place(&play(13_000, None).shown), Some(there));
+        let opens = |at| {
+            let mut requests = play(13_500, Some((at, there))).requests.into_iter();
+            requests.find_map(|request| match request {
+                HomeRequest::Open { session, .. } => Some(session),
+                _ => None,
+            })
+        };
+        assert_eq!(opens(12_100).as_deref(), Some("s0"));
+        // Nobody can have aimed at what has only just come to that place.
+        assert_eq!(opens(12_600), None);
+    }
+
     // [screen.fast]
     #[test]
     fn signs_step_while_something_works_and_slower_while_the_person_is_elsewhere() {
