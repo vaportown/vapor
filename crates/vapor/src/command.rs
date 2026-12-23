@@ -2477,7 +2477,9 @@ async fn run_provider(
             recoverable,
         });
         let carry_client = client.clone();
+        let turns = config.handoff_dir.with_file_name("next-client.lock");
         let mut runner = PtySessionRunner::new(config, client)
+            .with_turns(turns)
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
             .with_session_approval(approval_control)

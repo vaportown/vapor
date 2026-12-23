@@ -34,6 +34,7 @@ mod renewal;
 pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
+mod turn;
 mod wish;
 use program_status::ReportedStatuses;
 pub use settings::Permissions;
@@ -1952,13 +1953,11 @@ impl LivePty {
     // refusal may fall between erase and repaint. Wait for visible text
     // because the next rows may ask the person a question.
     fn transcript_limit_frame(&self) -> bool {
-        self.native_activity() == SessionActivity::Idle
-            && self
-                .screen
-                .grid()
-                .iter()
-                .flatten()
-                .any(|c| !c.is_whitespace())
+        self.native_activity() == SessionActivity::Idle && self.has_text()
+    }
+
+    fn has_text(&self) -> bool {
+        (self.screen.grid().iter().flatten()).any(|c| !c.is_whitespace())
     }
 
     fn transcript_limit_current(&self, at_ms: u64) -> bool {
@@ -2731,6 +2730,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     chosen: RefCell<running::Kept>,
     /// The permission mode of the session.
     held: RefCell<mode::Held>,
+    /// What a session of this computer locks while it starts its next client.
+    turns: Option<PathBuf>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
     /// The session an earlier copy of Vapor in this process handed over across `exec`.
@@ -2797,6 +2798,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             follower: RefCell::default(),
             chosen: RefCell::default(),
             held: RefCell::default(),
+            turns: None,
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
@@ -2902,6 +2904,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     #[must_use]
     pub fn with_session_approval(mut self, control: SessionApproval) -> Self {
         self.approval_control = control;
+        self
+    }
+
+    /// At a limit, sessions that name the same `file` start their next clients one after
+    /// the other.
+    #[must_use]
+    pub fn with_turns(mut self, file: PathBuf) -> Self {
+        self.turns = Some(file);
         self
     }
 
@@ -6510,7 +6520,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         misses.push((label, miss));
     }
 
-    fn admit_replacement(&self, rep: &mut LivePty) -> AdmissionResult {
+    fn admit_replacement(
+        &self,
+        rep: &mut LivePty,
+        wanted: impl FnMut() -> bool,
+    ) -> AdmissionResult {
         let folders = allowed_folders(rep.provider, &self.config.cwd);
         wait_for_replacement_admission(
             rep,
@@ -6522,6 +6536,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Instant::now(),
                 self.config.pace,
             ),
+            wanted,
         )
     }
 
@@ -6594,6 +6609,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
         let mut looks_again = 0;
+        let mut turn = None;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         // The next login goes on with the conversation that runs now, however the person
         // opened it.
@@ -6692,6 +6708,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         outcome = WalkOutcome::Withdrawn;
                         delivered = SwitchDelivery::Stopped(MISSING_FOLDER);
                         continue;
+                    }
+                    // Other sessions can have reached a limit at the same time. A person who
+                    // typed a moment ago waits for none of them.
+                    if turn.is_none()
+                        && let Some(file) = self.turns.clone()
+                        && router
+                            .since_last_typed()
+                            .is_none_or(|ago| ago >= turn::AT_THE_PANE)
+                    {
+                        turn = active.ask_at_limit(
+                            host_out,
+                            self.config.answer_status_query,
+                            router,
+                            input,
+                            move |reply| {
+                                let turn = turn::Turn::wait(&file, || reply.wanted());
+                                reply.send(turn);
+                            },
+                        )?;
+                        if turn.is_none() {
+                            outcome = withdraw(rotation);
+                            continue;
+                        }
                     }
                     anew |= unopened.len() > 1;
                     if anew {
@@ -6935,12 +6974,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     };
 
-                    let admission = self.admit_replacement(&mut rep);
+                    // The old client goes on in the pane meanwhile. Typing there ends the start.
+                    let admission = self.admit_replacement(&mut rep, || {
+                        active
+                            .drain_before_key(host_out, self.config.answer_status_query)
+                            .is_ok()
+                            && router.input_current(input)
+                    });
                     if matches!(admission, AdmissionResult::Limited(_)) {
                         self.note_limited(&rep.account, now_secs());
                     }
                     let miss = match admission {
-                        AdmissionResult::Admitted | AdmissionResult::SwitchingOff => None,
+                        AdmissionResult::Admitted | AdmissionResult::Unwanted => None,
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
@@ -6973,7 +7018,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             reason,
                         },
                         AdmissionResult::Exited
-                        | AdmissionResult::SwitchingOff
+                        | AdmissionResult::Unwanted
                         | AdmissionResult::TimedOut
                         | AdmissionResult::Asks(_) => RotationInput::ReplacementTimedOut {
                             now_secs: now_secs(),
@@ -7128,6 +7173,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         host_out,
                     )?;
                     active.opening_history = active.opening_history.map(|_| router.enters());
+                    turn = None;
 
                     let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
                     // Only a finished turn leaves nothing to type, unless the person wants that.
@@ -15448,6 +15494,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::Limited(_)));
 
@@ -15459,6 +15506,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
     }
@@ -15490,6 +15538,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         client.join().unwrap();
         assert!(matches!(result, AdmissionResult::Admitted));
@@ -15504,6 +15553,7 @@ mod tests {
             Duration::from_millis(200),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
         assert_eq!(written.text(), "\x1b");
@@ -15596,6 +15646,7 @@ mod tests {
                     Duration::from_secs(1),
                     &SessionApproval::new(true),
                     FolderAnswerer::finished(Instant::now()),
+                    || true,
                 );
                 assert_eq!(
                     matches!(result, AdmissionResult::Admitted),
@@ -18778,6 +18829,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 Duration::from_secs(1),
                 &SessionApproval::new(true),
                 FolderAnswerer::finished(Instant::now()),
+                || true,
             );
             assert_eq!(matches!(result, AdmissionResult::Admitted), admitted);
             assert_eq!(client.ready_for_swap().unwrap(), admitted);
