@@ -511,6 +511,10 @@ pub(in crate::command) struct Running {
 }
 
 impl Running {
+    pub(super) fn model(&self) -> &str {
+        self.session.target.model()
+    }
+
     /// Follows whether the model is at work.
     pub(super) fn works(&self) -> watch::Receiver<bool> {
         self.session.works.subscribe()

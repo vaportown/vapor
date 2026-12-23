@@ -100,6 +100,9 @@ impl Feed {
             if let Some(sent) = &mut self.sent {
                 tokio::select! {
                     changed = self.wake.changed() => changed.ok()?,
+                    // Even on a quiet machine, the last closed session ages out of the row.
+                    () = tokio::time::sleep_until(self.looked + Duration::from_secs(60)),
+                        if sent.recently_closed > 0 => {},
                     recent = self.eyes.news() => {
                         if recent.is_empty() {
                             continue;
@@ -198,6 +201,20 @@ mod tests {
     async fn quiet(feed: &mut Feed) -> bool {
         let hour = Duration::from_secs(3600);
         tokio::time::timeout(hour, feed.next()).await.is_err()
+    }
+
+    // [screen.way-back]
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_screen_rechecks_the_last_closed_session() {
+        let mut feed = Feed::new(daemon(), None);
+        assert!(matches!(feed.next().await, Some(HomeEvent::All(_))));
+        // The screen still has yesterday's count. No session event wakes this feed.
+        feed.sent.as_mut().unwrap().recently_closed = 1;
+        let next = tokio::time::timeout(Duration::from_secs(120), change(&mut feed))
+            .await
+            .unwrap();
+        assert_eq!(next.recently_closed, Some(0));
+        assert!(quiet(&mut feed).await);
     }
 
     #[tokio::test(start_paused = true)]

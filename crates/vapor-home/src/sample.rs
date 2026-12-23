@@ -324,6 +324,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     mission: None,
                     role: None,
                     login: Some(login(family.client()).into()),
+                    launch: None,
                     branch: match (i, state) {
                         (_, Closed) => None,
                         (0, _) => Some("fix-upload-lock".into()),
@@ -374,6 +375,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 mission: Some(mission.id.clone()),
                 role: Some(role),
                 login: Some(login(Client::Claude).into()),
+                launch: None,
                 branch: Some("main".into()),
             });
         }
@@ -828,6 +830,7 @@ fn models() -> Vec<ModelRow> {
                     family,
                     release: release(family),
                     newest: None,
+                    by_effort: Vec::new(),
                     order: order(family),
                     efforts: match (client, family) {
                         (Client::OpenCode, _) => Vec::new(),
