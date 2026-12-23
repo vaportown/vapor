@@ -1508,6 +1508,7 @@ impl Part for Usage {
     }
 }
 
+/// A pane with rows for one login and none for a curve.
 #[cfg(test)]
 fn usage_pane(width: u16, now: Secs) -> Cx {
     Cx {
@@ -1516,7 +1517,7 @@ fn usage_pane(width: u16, now: Secs) -> Cx {
         focused: true,
         now,
         utc_offset: 0,
-        room: Some(9),
+        room: Some(3),
         tall: false,
         tiles: false,
         beside: None,
