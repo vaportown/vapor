@@ -6,18 +6,19 @@
 //! It never waits, writes, or reads a clock. The loop in `run.rs` tells it the time, carries
 //! out its [`Effect`]s, and draws its [`Frame`]s.
 
+use crate::columns::{Columns, HIGH, Height, Wall};
 use crate::keys::Input;
-use crate::layout::{self, Cut, Frame, Margins, Region, Scroll, Stack};
+use crate::layout::{self, Cut, Frame, Region, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tone, Which, cut, wrap,
+    CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tiles, Tone, Which, cut, wrap,
 };
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
-use vapor_proto::home::{Home, HomeEvent, HomeReply, HomeRequest, Need, Outlook, Secs};
+use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, Outlook, Secs};
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
@@ -40,6 +41,10 @@ const ALL: [Which; 6] = [
 ];
 /// Words that a reply brought stay this long, also while the person types on.
 const READ: u64 = 1_000;
+/// What sessions say changes all the time. Nobody reads faster than this.
+const WORDS: u64 = 250;
+/// The daemon hears which sessions are in view once that has stayed the same for so long.
+const LOOK: u64 = 100;
 
 /// The parts that ship.
 pub fn parts() -> Parts {
@@ -85,12 +90,32 @@ type Item = (Which, String);
 /// The column beside the list. It shows more about one item.
 #[derive(Debug, Default)]
 struct Side {
-    /// Its first cell. There is none while the pane has a single column.
-    from: Option<u16>,
     /// The item that the pointer came to last. A key forgets it.
     pointed: Option<Item>,
     shown: Option<Item>,
     scroll: Scroll,
+}
+
+/// The sessions in columns of their own.
+#[derive(Debug, Default)]
+struct Sessions {
+    wall: Wall,
+    scroll: Scroll,
+    /// The tile with the highlight, with its column and its row. If it goes away, the highlight
+    /// goes to what stands there then.
+    at: Option<(String, u16, usize)>,
+    /// The part that had the highlight before. It keeps its place until the highlight goes
+    /// somewhere else.
+    back: Option<Which>,
+}
+
+/// The sessions whose words the daemon sends.
+#[derive(Debug, Default)]
+struct Look {
+    wanted: Vec<String>,
+    /// What this feed was asked for.
+    sent: Option<Vec<String>>,
+    due: Option<u64>,
 }
 
 /// Words in the place of the choice line.
@@ -137,16 +162,24 @@ pub struct Screen {
     asked_so_far: u64,
     effects: Vec<Effect>,
 
+    columns: Columns,
     scroll: Scroll,
     side: Side,
+    tiles: Sessions,
     /// Rows of text that the prompt may show, and rows that the parts under it have.
     prompt_rows: u16,
     room: u16,
+    /// What each closed part may take in a large pane.
+    rooms: [Option<u16>; 6],
     frame: Frame,
     targets: Targets,
     /// Something changed since the last frame, and whether the daemon was the cause.
     stale: bool,
     by_daemon: bool,
+    look: Look,
+    /// When words of sessions were drawn last, and when the newest ones are.
+    words_at: u64,
+    words_due: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -190,14 +223,20 @@ impl Screen {
             asked: HashMap::new(),
             asked_so_far: 0,
             effects: Vec::new(),
+            columns: Columns::one(80),
             scroll: Scroll::default(),
             side: Side::default(),
+            tiles: Sessions::default(),
             prompt_rows: 1,
             room: 1,
+            rooms: [None; 6],
             frame: Frame::empty(80),
             targets: Targets::default(),
             stale: true,
             by_daemon: false,
+            look: Look::default(),
+            words_at: 0,
+            words_due: None,
         }
     }
 
@@ -222,29 +261,38 @@ impl Screen {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         // Text has other rows on another width, so the place where the person read is gone.
         self.scroll.free &= cols == self.cols;
+        self.tiles.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
+        self.keep_focus();
         self.stale = true;
     }
 
-    /// When something that waits may change the screen. Nothing does while the person types.
+    /// When something that waits may change the screen, or has to be asked for. What the daemon
+    /// says waits while the person types.
     pub fn wake_at(&self) -> Option<u64> {
         let held = self.held.front().map(|_| 0);
         let away = self.away.as_ref().and_then(|away| away.say_at);
-        Some(held.or(away)?.max(self.still_until))
+        let daemon = held.or(away).map(|at| at.max(self.still_until));
+        let all = [daemon, self.words_due, self.look.due].into_iter();
+        all.flatten().min()
     }
 
     pub fn effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
     }
 
-    pub fn save(&self, look: Option<SavedLook>) -> Saved {
+    pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
         let parts = NAMES
             .iter()
             .zip(&self.parts)
             .map(|(name, part)| ((*name).to_owned(), part.save()))
             .filter(|(_, value)| !value.is_null())
             .collect();
-        Saved::new(self.known.then(|| self.home.clone()), parts, look)
+        // What people and agents said to each other stays out of Vapor's files.
+        let recent = std::mem::take(&mut self.home.recent);
+        let home = self.known.then(|| self.home.clone());
+        self.home.recent = recent;
+        Saved::new(home, parts, look)
     }
 
     // ---- The parts ----
@@ -255,31 +303,36 @@ impl Screen {
             && (self.known || !self.lines(Which::Setup).is_empty())
     }
 
-    /// The column with the prompt and the lists.
-    fn margins(&self) -> Margins {
-        Margins::of(self.side.from.unwrap_or(self.cols))
+    /// The sessions stand in columns of their own.
+    const fn has_tiles(&self) -> bool {
+        self.columns.tiles.is_some()
     }
 
     fn cx(&self, which: Which) -> Cx {
+        let Columns { main, side, tiles } = self.columns;
+        let own = tiles.filter(|_| which == Which::Sessions);
         Cx {
-            width: self.margins().width,
+            width: own.map_or(main, |(first, _)| first).width,
             rows: match which {
                 Which::Prompt => self.prompt_rows,
+                _ if own.is_some() => layout::tile_rows(self.rows) as u16,
                 _ => self.room,
             },
-            room: None,
-            tiles: false,
-            beside: None,
+            room: self.rooms[which as usize],
+            tiles: tiles.is_some(),
+            beside: side.map(|side| (side.width, self.rows.saturating_sub(2))),
             focused: self.focus == which,
             now: self.now,
             utc_offset: self.utc_offset,
         }
     }
 
+    /// The rows of a part in the column of the prompt.
     fn lines(&self, which: Which) -> Vec<Line> {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
             Which::Usage if self.home.usage.outlook == Outlook::NotSetUp => true,
+            Which::Sessions if self.has_tiles() => true,
             _ => !self.known,
         };
         if hidden {
@@ -288,23 +341,70 @@ impl Screen {
         self.parts[which as usize].lines(&self.home, &self.cx(which))
     }
 
+    fn sessions(&self) -> Tiles {
+        if !(self.known && self.has_tiles()) {
+            return Tiles::default();
+        }
+        let cx = self.cx(Which::Sessions);
+        self.parts[Which::Sessions as usize].tiles(&self.home, &cx)
+    }
+
+    /// The part has something on screen that can have the highlight.
+    fn shows(&self, which: Which) -> bool {
+        if which == Which::Sessions && self.has_tiles() {
+            let Tiles { head, groups, .. } = self.sessions();
+            // A search that finds nothing keeps its field.
+            let field = !head.is_empty() && self.parts[which as usize].open();
+            return field || groups.iter().any(|group| !group.items.is_empty());
+        }
+        !self.lines(which).is_empty()
+    }
+
+    /// The parts in the order in which the highlight walks through them. Sessions in columns
+    /// of their own come last, so that nobody has to pass all of them on the way to a login.
+    fn order(&self) -> [Which; 6] {
+        let mut order = ALL;
+        if self.has_tiles() {
+            order[Which::Sessions as usize..].rotate_left(1);
+        }
+        order
+    }
+
     /// The part that has the screen under the prompt. Of two open ones, that is the one with
-    /// the highlight, or else the one that had it before.
+    /// the highlight, or else the one that had it before. While a closed one has the highlight,
+    /// none may hide it.
     fn open_part(&self) -> Option<Which> {
-        [Some(self.focus), self.open]
-            .into_iter()
-            .flatten()
-            .chain(ALL)
-            .find(|w| *w != Which::Prompt && self.known && self.parts[*w as usize].open())
+        let beside = |which| which == Which::Sessions && self.has_tiles();
+        let opens = |which: &Which| {
+            let lists = *which != Which::Prompt && self.known;
+            lists && !beside(*which) && self.parts[*which as usize].open()
+        };
+        if self.focus != Which::Prompt && !beside(self.focus) {
+            return Some(self.focus).filter(opens);
+        }
+        self.open.into_iter().chain(ALL).find(opens)
     }
 
     // ---- The frame ----
+
+    fn measure(&mut self) {
+        self.columns = if self.first_run() {
+            Columns::one(self.cols)
+        } else {
+            Columns::of(self.cols)
+        };
+    }
 
     /// Lays out what is on screen. Taps and Enter are judged by the newest frame.
     pub fn frame(&mut self) -> &Frame {
         if !std::mem::take(&mut self.stale) {
             return &self.frame;
         }
+        if self.words_due.take().is_some() {
+            self.words_at = self.ms;
+        }
+        self.measure();
+        self.rooms = [None; 6];
         let open = self.open_part();
         if open != self.open {
             self.open = open;
@@ -353,6 +453,10 @@ impl Screen {
 
         let used = 2 + head.len();
         self.room = u16::try_from(rows.saturating_sub(used)).unwrap_or(1).max(1);
+        let board = if has_board { board } else { Vec::new() };
+        let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
+        let large = large && self.open.is_none() && !self.first_run();
+        let roomy = large && self.share((head.len() + board.len()).saturating_sub(2));
         let parts = ALL[1..]
             .iter()
             .filter(|w| self.open.is_none_or(|o| o == **w))
@@ -360,48 +464,176 @@ impl Screen {
             .collect();
         let stack = Stack {
             head,
-            board: if has_board { board } else { Vec::new() },
+            board,
             parts,
             open: open.is_some(),
+            roomy,
+            // All but the queue. With space above them, they stay where they are when a request
+            // comes.
+            low: if large { 4 } else { 0 },
         };
-        self.frame = stack.place_in(self.margins(), self.rows, &mut self.scroll);
+        self.frame = stack.place_in(self.columns.main, self.rows, &mut self.scroll);
+        self.frame.cols = self.cols;
+        self.wall();
         self.beside();
         self.targets.note(&self.frame, self.ms, self.by_daemon);
         self.by_daemon = false;
+        self.want();
         &self.frame
     }
 
-    /// Adds the column that shows more about the item under the pointer, or else about the
-    /// one with the highlight.
-    fn beside(&mut self) {
-        let Some(from) = self.side.from else {
+    /// Gives the closed parts of a large pane the rows that their short forms leave free, and
+    /// says whether longer parts can stand further apart.
+    ///
+    /// The queue has a fifth of the pane, and what the others don't take. They never get rows
+    /// from it or lose some to it, so nothing moves when a request comes. `more` rows of the
+    /// prompt come out of what the queue has.
+    fn share(&mut self, more: usize) -> bool {
+        const REST: [Which; 4] = [Which::Sessions, Which::Missions, Which::Setup, Which::Usage];
+        let rows = |screen: &Self, which| layout::trim(screen.lines(which)).len();
+        // Each part has an empty row above it.
+        let cost = |rows: usize| rows + usize::from(rows > 0);
+        // Without the prompt, its choice, and the empty rows at the top and at the bottom.
+        let all = usize::from(self.rows).saturating_sub(4);
+        let first = rows(self, Which::Queue);
+        let kept = (all / 5).max(6).max(first + 1);
+        let short = REST.map(|which| rows(self, which));
+        let least: usize = short.into_iter().map(cost).sum();
+        let Some(mut spare) = all.checked_sub(kept + least) else {
+            return false;
+        };
+        let mut long = 0;
+        for (which, short) in REST.into_iter().zip(short).filter(|(_, short)| *short > 0) {
+            let had = cost(short) + spare;
+            self.rooms[which as usize] = u16::try_from(had - 1).ok();
+            let has = rows(self, which);
+            spare = had.saturating_sub(cost(has));
+            long += usize::from(has > 1);
+        }
+        let roomy = spare >= long;
+        if roomy {
+            spare -= long;
+        }
+        let room = (kept - 1 + spare).saturating_sub(more).max(first);
+        self.rooms[Which::Queue as usize] = u16::try_from(room).ok();
+        roomy
+    }
+
+    /// Adds the sessions in columns of their own.
+    fn wall(&mut self) {
+        let Some((first, across)) = self.columns.tiles else {
+            self.tiles.wall = Wall::default();
             return;
         };
-        let margins = Margins::at(from, self.cols.saturating_sub(from));
-        let items = [self.side.pointed.clone(), self.highlighted()];
-        let items = items.into_iter().flatten();
-        let mut found = items.map(|item| (self.preview(&item), item));
-        let (lines, item) = found.find(|(lines, _)| !lines.is_empty()).unzip();
+        let Tiles {
+            head,
+            groups,
+            at,
+            low,
+        } = self.sessions();
+        let height = match low {
+            true => Height::Three,
+            false if Columns::high(self.cols, self.rows) => Height::Tall,
+            false => Height::Low,
+        };
+        let wall = Wall::new(groups, across, layout::tile_rows(self.rows), height);
+        let cx = self.cx(Which::Sessions);
+        let part = &mut self.parts[Which::Sessions as usize];
+        let mut at = at.filter(|key| wall.find(key).is_some());
+        if cx.focused && at.is_none() {
+            let was = self.tiles.at.as_ref();
+            let (column, top) = was.map_or((0, self.tiles.scroll.offset), |at| (at.1, at.2));
+            if let Some(place) = wall.near(column, top) {
+                part.go_to(&place.key, &self.home, &cx);
+                at = Some(place.key.clone());
+            }
+        }
+        let at = at.filter(|_| cx.focused);
+        let place = at.as_ref().and_then(|key| wall.find(key));
+        self.tiles.at = place.map(|p| (p.key.clone(), p.column, p.top));
+        let tile = |key: &str, rows| part.tile(key, &self.home, &Cx { rows, ..cx });
+        let scroll = &mut self.tiles.scroll;
+        self.frame.tiles(
+            (first, self.rows),
+            (head, &wall),
+            at.as_deref(),
+            scroll,
+            tile,
+        );
+        self.tiles.wall = wall;
+    }
+
+    /// Adds the column that shows more about one item: about the one under the pointer, or else
+    /// about the one with the highlight. While there is no more to say about these, it stays
+    /// as it was. At the start it shows the first request, or what changed last.
+    fn beside(&mut self) {
+        let Some(margins) = self.columns.side else {
+            self.side.shown = None;
+            return;
+        };
+        let first = self.home.needs.first();
+        let newest = self
+            .home
+            .sessions
+            .iter()
+            .max_by_key(|session| session.updated);
+        let items = [
+            self.side.pointed.clone(),
+            self.highlighted(),
+            self.side.shown.clone(),
+            first.map(request),
+            newest.map(|session| (Which::Sessions, session.id.clone())),
+        ];
+        let found = items.into_iter().flatten().find_map(|item| self.more(item));
+        let (item, lines) = found.unzip();
         if item != self.side.shown {
             self.side.scroll = Scroll::default();
         }
-        let which = item.as_ref().map_or(Which::Prompt, |item| item.0);
         self.side.shown = item;
+        self.shade();
         // Enter does something else than usual for a moment, so a row says what.
         let hidden = self.hidden_request();
         let rows = self.rows - hidden.as_ref().map_or(0, |_| self.rows.min(2));
+        let which = self
+            .side
+            .shown
+            .as_ref()
+            .map_or(Which::Prompt, |item| item.0);
         let (lines, scroll) = (lines.unwrap_or_default(), &mut self.side.scroll);
         self.frame.beside(margins, rows, which, lines, scroll);
         if let Some(title) = hidden {
             let words = Piece::new(Tone::Dim, format!("Enter: show {title}"));
-            let last = self.rows.saturating_sub(1);
+            let last = self.rows.saturating_sub(2);
             self.frame.foot(margins, last, Line::new("", vec![words]));
+        }
+    }
+
+    /// Marks what the preview is about: a request, and also the session that asks.
+    fn shade(&mut self) {
+        let Some((which, key)) = self.side.shown.as_ref().filter(|i| i.0 != Which::Prompt) else {
+            return;
+        };
+        let need = self.need(*which, key).cloned();
+        let session = need.as_ref().and_then(|need| need.session.as_ref());
+        for row in &mut self.frame.rows {
+            row.shown = (row.which, &row.key) == (*which, key)
+                || match row.which {
+                    Which::Queue => need.as_ref().is_some_and(|need| is_about(&row.key, need)),
+                    Which::Sessions => session == Some(&row.key),
+                    _ => false,
+                };
         }
     }
 
     fn highlighted(&self) -> Option<Item> {
         let row = &self.frame.rows[self.frame.target()?];
         Some((row.which, row.key.clone()))
+    }
+
+    /// The request that this item of the queue is about.
+    fn need(&self, which: Which, key: &str) -> Option<&Need> {
+        let mut needs = self.home.needs.iter();
+        needs.find(|need| which == Which::Queue && is_about(key, need))
     }
 
     /// The title of the highlighted request, while the pointer has brought something else into
@@ -413,27 +645,89 @@ impl Screen {
         let (which, key) = (item.0, item.1.as_str());
         let mut rows = self.frame.rows.iter();
         rows.find(|row| row.asks && row.item() == (Region::Main, which, key))?;
-        // A long request has a key for each of its pages, which starts with its own.
-        let of = |need: &&Need| {
-            let rest = key.strip_prefix(need.id.as_str());
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-        };
-        let need = self.home.needs.iter().find(of);
+        let need = self.need(which, key);
+        if need.is_some_and(|need| shown.0 == which && is_about(&shown.1, need)) {
+            return None;
+        }
         Some(need.map_or_else(|| "the request".into(), |need| need.from.clone()))
     }
 
-    /// More about this item. Not every item has more.
+    /// More about this item. Not every item has more. A session that asks for something stands
+    /// for its request.
+    fn more(&self, item: Item) -> Option<(Item, Vec<Line>)> {
+        let mut needs = self.home.needs.iter();
+        let asks = needs.find(|need| need.session.as_ref() == Some(&item.1));
+        let asks = asks.filter(|_| item.0 == Which::Sessions);
+        let asks = asks.map(request);
+        let all = [asks, Some(item)].into_iter().flatten();
+        let mut all = all.map(|item| (self.preview(&item), item));
+        let (lines, item) = all.find(|(lines, _)| !lines.is_empty())?;
+        Some((item, lines))
+    }
+
     fn preview(&self, (which, key): &Item) -> Vec<Line> {
-        let Some(from) = self.side.from.filter(|_| !key.is_empty()) else {
+        let cx = self.cx(*which);
+        let Some((width, rows)) = cx.beside.filter(|_| self.known && !key.is_empty()) else {
             return Vec::new();
         };
         let cx = Cx {
-            width: Margins::at(from, self.cols.saturating_sub(from)).width,
-            rows: self.rows.saturating_sub(1),
+            width,
+            rows,
+            room: None,
             focused: false,
-            ..self.cx(*which)
+            ..cx
         };
         self.parts[*which as usize].preview(key, &self.home, &cx)
+    }
+
+    // ---- What the daemon sends only when it is asked ----
+
+    /// Notes what the new frame needs from the daemon.
+    fn want(&mut self) {
+        if !self.known {
+            return;
+        }
+        for which in ALL {
+            let cx = self.cx(which);
+            if let Some(request) = self.parts[which as usize].wants(&self.home, &cx) {
+                self.ask(which, request);
+            }
+        }
+        let room = layout::tile_rows(self.rows);
+        let (start, end) = (self.tiles.scroll.offset, self.tiles.scroll.offset + room);
+        let places = self.tiles.wall.places.iter();
+        let tall = places.filter(|p| p.is_tall() && p.top < end && p.top + p.rows > start);
+        let mut wanted: Vec<_> = tall.map(|p| p.key.clone()).collect();
+        if let Some((which, key)) = &self.side.shown {
+            wanted.extend(self.parts[*which as usize].looks_at(key, &self.home));
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        let same = match &self.look.sent {
+            Some(sent) => *sent == wanted,
+            // An earlier daemon doesn't know the request, so nobody sends it without a reason.
+            None => wanted.is_empty(),
+        };
+        if same {
+            self.look.due = None;
+        } else if self.look.wanted != wanted || self.look.due.is_none() {
+            let wait = self.look.sent.as_ref().map_or(0, |_| LOOK);
+            self.look.due = Some(self.ms + wait);
+        }
+        self.look.wanted = wanted;
+    }
+
+    /// Asks for the words of the sessions in view.
+    fn send_look(&mut self) {
+        if self.look.due.take_if(|due| self.ms >= *due).is_none() {
+            return;
+        }
+        let sessions = self.look.wanted.clone();
+        self.look.sent = Some(sessions.clone());
+        // The words come with the feed, so nobody waits for this reply.
+        self.asked_so_far += 1;
+        let ask = Effect::Ask(self.asked_so_far, HomeRequest::Look { sessions });
+        self.effects.push(ask);
     }
 
     // ---- What the person does ----
@@ -450,15 +744,20 @@ impl Screen {
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col } => {
                 self.still_until = ms + HOLD;
-                let scroll = match self.side.from {
-                    Some(from) if col >= from => &mut self.side.scroll,
-                    _ => &mut self.scroll,
-                };
+                let scroll = self.scroll_of(self.columns.region(col));
                 scroll.free = true;
                 scroll.offset = scroll.offset.saturating_add_signed(isize::from(by));
             }
             // What the terminal says about itself is for the painter.
             Input::Ink(_) | Input::Paper(_) | Input::NewColors | Input::Pictures => {}
+        }
+    }
+
+    const fn scroll_of(&mut self, region: Region) -> &mut Scroll {
+        match region {
+            Region::Main => &mut self.scroll,
+            Region::Side => &mut self.side.scroll,
+            Region::Tiles => &mut self.tiles.scroll,
         }
     }
 
@@ -470,9 +769,14 @@ impl Screen {
         };
         let row = &self.frame.rows[at];
         let item = (row.which, row.key.clone());
-        let new = row.region == Region::Main && self.side.pointed.as_ref() != Some(&item);
+        if row.region == Region::Tiles {
+            // A session that starts or closes moves the others, so it waits until the pointer
+            // has come to rest.
+            self.still_until = self.ms + HOLD;
+        }
+        let new = row.region != Region::Side && self.side.pointed.as_ref() != Some(&item);
         // On the way from one item to the next, the preview stays.
-        if new && !self.preview(&item).is_empty() {
+        if new && self.more(item.clone()).is_some() {
             self.side.pointed = Some(item);
             self.stale = true;
         }
@@ -480,14 +784,15 @@ impl Screen {
 
     fn key(&mut self, key: Key) {
         let hidden = self.hidden_request().is_some();
-        self.side.pointed = None;
-        let enter = key == Key::plain(Code::Enter);
+        let pointed = self.side.pointed.take();
+        let plain = key == Key::plain(key.code);
+        let enter = plain && key.code == Code::Enter;
         let again = self.pressed.is_some_and(|at| self.ms < at + HOLD);
         self.pressed = enter.then_some(self.ms);
         self.still_until = self.ms + HOLD;
         self.touched = true;
-        let free = std::mem::take(&mut self.scroll.free);
-        if enter && (again || hidden || !self.can_enter(free)) {
+        let free = [&mut self.scroll, &mut self.tiles.scroll].map(|s| std::mem::take(&mut s.free));
+        if enter && (again || hidden || !self.can_enter(free != [false; 2])) {
             return;
         }
         self.hush();
@@ -500,6 +805,9 @@ impl Screen {
         } else {
             self.focus
         };
+        if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
+            return;
+        }
         let did = self.offer(which, key);
         if did != Did::Pass {
             self.move_to(which);
@@ -512,13 +820,28 @@ impl Screen {
                 self.quitting = true;
                 self.say("Press Ctrl+C again to quit.".into(), 0);
             }
-            Code::Up | Code::Down if key == Key::plain(key.code) => {
-                self.step(key.code == Code::Down);
+            Code::Up | Code::Down if plain => self.step(key.code == Code::Down),
+            Code::Right if plain && self.has_tiles() && self.shows(Which::Sessions) => {
+                self.move_to(Which::Sessions);
+            }
+            // No part has a use for these, so they turn the pages of the preview.
+            Code::PageUp | Code::PageDown if plain && self.columns.side.is_some() => {
+                self.side.pointed = pointed;
+                let page = self.rows.saturating_sub(4).max(1).cast_signed();
+                let by = if key.code == Code::PageUp {
+                    -page
+                } else {
+                    page
+                };
+                let offset = &mut self.side.scroll.offset;
+                *offset = offset.saturating_add_signed(by.into());
             }
             Code::Esc if self.focus != Which::Prompt => self.move_to(Which::Prompt),
-            // The prompt has nothing to close, but a list under it does.
+            // The prompt has nothing to close, but a list under it or beside it does.
             Code::Esc => {
-                if let Some(open) = self.open_part() {
+                let search = self.has_tiles() && self.parts[Which::Sessions as usize].open();
+                let search = search.then_some(Which::Sessions);
+                if let Some(open) = self.open_part().or(search) {
                     let did = self.offer(open, key);
                     self.done(open, did);
                 }
@@ -532,6 +855,44 @@ impl Screen {
             }
             _ => {}
         }
+    }
+
+    /// Moves the highlight among the sessions in their own columns, and out of them at the left
+    /// and at the top. Other keys belong to the part.
+    fn walk(&mut self, code: Code) -> bool {
+        let page = layout::tile_rows(self.rows);
+        let at = self.tiles.at.as_ref().map(|at| at.0.as_str());
+        let leads = matches!(
+            code,
+            Code::Up
+                | Code::Down
+                | Code::Left
+                | Code::Right
+                | Code::Home
+                | Code::End
+                | Code::PageUp
+                | Code::PageDown
+        );
+        let to = self.tiles.wall.step(at, code, page).filter(|_| leads);
+        if let Some(key) = to.map(|place| place.key.clone()) {
+            self.go_to(&key);
+        } else if matches!(code, Code::Up | Code::Left) {
+            self.go_back();
+        }
+        leads
+    }
+
+    fn go_to(&mut self, tile: &str) {
+        let cx = self.cx(Which::Sessions);
+        self.parts[Which::Sessions as usize].go_to(tile, &self.home, &cx);
+    }
+
+    /// The highlight returns from the sessions to the place where it was before.
+    fn go_back(&mut self) {
+        let back = self.tiles.back.take().unwrap_or(Which::Prompt);
+        self.parts[Which::Sessions as usize].leave();
+        self.focus = back;
+        self.keep_focus();
     }
 
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
@@ -557,6 +918,7 @@ impl Screen {
         self.pressed = None;
         self.quitting = false;
         self.scroll.free = false;
+        self.tiles.scroll.free = false;
         self.side.pointed = None;
         self.hush();
         let mut cx = self.cx(self.focus);
@@ -590,11 +952,14 @@ impl Screen {
             return;
         }
         let row = &self.frame.rows[hit.row];
-        let (region, above) = (row.region, row.cut.above);
-        let scroll = match region {
-            Region::Main => &mut self.scroll,
-            Region::Side => &mut self.side.scroll,
+        let (region, above, whole) = (row.region, row.cut.above, row.tap.clone());
+        // Until all words of a request have been in the preview, a tap on an answer only brings
+        // them there, as one on the row does.
+        let read = self.targets.has_read(hit.row, self.ms);
+        let Some(tap) = read.then_some(hit.tap).or(whole) else {
+            return;
         };
+        let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
         scroll.free = true;
         if let Some(offset) = above.filter(|_| hit.which != Which::Prompt) {
@@ -602,14 +967,14 @@ impl Screen {
             scroll.offset = offset;
             return;
         }
-        if region == Region::Main {
+        if region != Region::Side {
             // A finger doesn't point before it taps.
             self.side.pointed = None;
         }
         self.hush();
         self.move_to(hit.which);
         let cx = self.cx(hit.which);
-        let did = self.parts[hit.which as usize].tap_at(&hit.tap, hit.cell, &self.home, &cx);
+        let did = self.parts[hit.which as usize].tap_at(&tap, hit.cell, &self.home, &cx);
         self.done(hit.which, did);
     }
 
@@ -642,11 +1007,22 @@ impl Screen {
     /// Takes in what waited, once the screen has been still for a moment.
     pub fn settle(&mut self, ms: u64) {
         self.ms = ms;
-        if ms < self.still_until {
-            return;
+        self.send_look();
+        if ms >= self.still_until {
+            self.take_in(ms);
         }
-        while let Some(event) = self.held.pop_front() {
+        if self.words_due.is_some_and(|due| ms >= due) {
             (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
+    fn take_in(&mut self, ms: u64) {
+        while let Some(event) = self.held.pop_front() {
+            if self.away.is_none() && only_words(&event) {
+                self.words_due = Some(ms.max(self.words_at + WORDS));
+            } else {
+                (self.by_daemon, self.stale) = (true, true);
+            }
             match event {
                 FromDaemon::Offline { words, stuck } => {
                     let waits = match self.away.take() {
@@ -697,6 +1073,7 @@ impl Screen {
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
+                self.look.sent = None;
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(change) => {
@@ -778,15 +1155,29 @@ impl Screen {
     }
 
     fn move_to(&mut self, which: Which) {
-        let from = if (which as usize) > (self.focus as usize) {
+        if which == self.focus {
+            return;
+        }
+        let order = self.order();
+        let place = |which| order.iter().position(|w| *w == which);
+        let from = if place(which) > place(self.focus) {
             From::Above
         } else {
             From::Below
         };
-        if which == self.focus {
-            return;
+        if which == Which::Sessions && self.has_tiles() {
+            // The part keeps its place, so that the highlight can go back there. Only what is
+            // open under the prompt closes at once.
+            self.tiles.back = Some(self.focus);
+            if self.focus == Which::Prompt {
+                self.parts[Which::Prompt as usize].leave();
+            }
+        } else {
+            self.parts[self.focus as usize].leave();
+            if let Some(back) = self.tiles.back.take() {
+                self.parts[back as usize].leave();
+            }
         }
-        self.parts[self.focus as usize].leave();
         self.focus = which;
         let cx = self.cx(which);
         self.parts[which as usize].enter(from, &self.home, &cx);
@@ -795,12 +1186,13 @@ impl Screen {
     /// Moves the highlight to the next part that shows something.
     fn step(&mut self, down: bool) {
         let open = self.open_part();
-        let shown: Vec<_> = ALL
+        let shown: Vec<_> = self
+            .order()
             .into_iter()
-            .filter(|w| {
-                *w == Which::Prompt
-                    || *w == self.focus
-                    || (open.is_none_or(|o| o == *w) && !self.lines(*w).is_empty())
+            .filter(|which| {
+                let beside = *which == Which::Sessions && self.has_tiles();
+                let under = open.is_none_or(|open| open == *which) || beside;
+                [Which::Prompt, self.focus].contains(which) || under && self.shows(*which)
             })
             .collect();
         let at = shown.iter().position(|w| *w == self.focus).unwrap_or(0);
@@ -809,17 +1201,63 @@ impl Screen {
         } else {
             at.checked_sub(1).and_then(|i| shown.get(i))
         };
-        if let Some(next) = next {
-            self.move_to(*next);
+        let Some(next) = next.copied() else {
+            return;
+        };
+        self.move_to(next);
+        // From above, the highlight comes to the first one, wherever it was before.
+        let first = self.tiles.wall.places.first();
+        let first = first.filter(|_| next == Which::Sessions && self.has_tiles());
+        if let Some(key) = first.map(|place| place.key.clone()) {
+            self.go_to(&key);
         }
     }
 
     /// A part that has nothing left to show can't keep the highlight.
     fn keep_focus(&mut self) {
-        if self.focus != Which::Prompt && self.lines(self.focus).is_empty() {
+        self.measure();
+        if self.focus != Which::Prompt && !self.shows(self.focus) {
             self.move_to(Which::Prompt);
         }
     }
+}
+
+/// The item of the queue for a request.
+fn request(need: &Need) -> Item {
+    (Which::Queue, need.id.clone())
+}
+
+/// This item of the queue is about that request. Each version and each page of a request can
+/// have a key of its own, which starts with the ID.
+fn is_about(key: &str, need: &Need) -> bool {
+    let rest = key.strip_prefix(need.id.as_str());
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Nothing changed but what the sessions say.
+fn only_words(from: &FromDaemon) -> bool {
+    let FromDaemon::Event(HomeEvent::Change(change)) = from else {
+        return false;
+    };
+    let HomeChange {
+        version: _,
+        rex: None,
+        groups: None,
+        sessions,
+        gone,
+        chapters,
+        summaries: None,
+        needs: None,
+        missions: None,
+        usage: None,
+        models: None,
+        choices: None,
+        recent,
+    } = &**change
+    else {
+        return false;
+    };
+    !recent.is_empty() && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
 }
 
 /// The words in at most this many rows.

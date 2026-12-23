@@ -132,11 +132,19 @@ enum Act {
     Key(Key),
     Tap(u16, u16),
     Point(u16, u16),
-    Wheel(i16),
+    Wheel(i16, u16),
     Paste(usize),
     Day(Day),
     Resize(u16, u16),
     Wait(u64),
+}
+
+/// A cell, or a size. The largest windows take the longest to draw, so there are fewer.
+fn cell() -> impl Strategy<Value = (u16, u16)> {
+    prop_oneof![
+        5 => (0_u16..180, 0_u16..50),
+        1 => (180_u16..380, 50_u16..100),
+    ]
 }
 
 fn act() -> impl Strategy<Value = Act> {
@@ -165,12 +173,12 @@ fn act() -> impl Strategy<Value = Act> {
     ];
     prop_oneof![
         12 => key.prop_map(Act::Key),
-        4 => (0_u16..100, 0_u16..40).prop_map(|(col, row)| Act::Tap(col, row)),
-        2 => (0_u16..180, 0_u16..50).prop_map(|(col, row)| Act::Point(col, row)),
-        1 => (-9_i16..10).prop_map(Act::Wheel),
+        4 => cell().prop_map(|(col, row)| Act::Tap(col, row)),
+        2 => cell().prop_map(|(col, row)| Act::Point(col, row)),
+        1 => (-9_i16..10, cell()).prop_map(|(by, (col, _))| Act::Wheel(by, col)),
         1 => (0..WORDS.len()).prop_map(Act::Paste),
         2 => day().prop_map(Act::Day),
-        2 => (0_u16..180, 0_u16..50).prop_map(|(cols, rows)| Act::Resize(cols, rows)),
+        2 => cell().prop_map(|(cols, rows)| Act::Resize(cols, rows)),
         5 => (0_u64..900).prop_map(Act::Wait),
     ]
 }
@@ -350,7 +358,7 @@ proptest! {
                 Act::Key(key) => screen.input(Input::Key(key), ms),
                 Act::Tap(col, row) => screen.input(Input::Tap { col, row }, ms),
                 Act::Point(col, row) => screen.input(Input::Point { col, row }, ms),
-                Act::Wheel(by) => screen.input(Input::Wheel { by, col: 0 }, ms),
+                Act::Wheel(by, col) => screen.input(Input::Wheel { by, col }, ms),
                 Act::Paste(which) => screen.input(Input::Paste(WORDS[which].into()), ms),
                 Act::Day(day) => {
                     version += 1;
@@ -375,7 +383,8 @@ proptest! {
                     Effect::Reopen | Effect::Started | Effect::End(_) => {}
                 }
             }
-            let (cols, rows, wheel) = (screen.cols, screen.rows, screen.scroll.free);
+            let wheel = screen.scroll.free || screen.tiles.scroll.free;
+            let (cols, rows) = (screen.cols, screen.rows);
             let focus = screen.focus;
             // A frame that was kept is what a new one would be.
             let kept = screen.frame().clone();
