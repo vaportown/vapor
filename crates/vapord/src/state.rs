@@ -2175,7 +2175,7 @@ impl DaemonState {
         mut account: AccountRecord,
         allocate: bool,
     ) -> io::Result<(AccountRecord, bool)> {
-        use vapor_providers::onboarding::{Addition, prepare_add};
+        use vapor_providers::onboarding::Addition;
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
         // general facets, while daemon-validated exclusive-slot metadata stays on the record.
         let slot_meta = vapor_proto::ExclusiveSlotMeta::from_record(&account);
@@ -2183,7 +2183,7 @@ impl DaemonState {
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
-        let (mut stored, revision, promoted) = {
+        let (mut stored, revision, promoted, added) = {
             // Stage the whole edit when a save can fail. Adding a login can also
             // change the previous slot owner.
             let writing = match self.inner.state_path.clone() {
@@ -2193,16 +2193,13 @@ impl DaemonState {
             let mut live = self.inner.ledger.clone().write_owned().await;
             let mut next = writing.as_ref().map(|_| live.clone());
             let ledger = next.as_mut().unwrap_or(&mut live);
-            let promoted = if allocate {
-                match prepare_add(ledger, &mut account, Some(self.host_id())) {
-                    Addition::Existing(mut saved) => {
-                        only_slot(&mut saved);
-                        return Ok((saved, false));
-                    }
-                    Addition::New { promoted } => promoted,
+            let (addition, added) = self.prepare_login(ledger, &mut account, allocate).await?;
+            let promoted = match addition {
+                Addition::Existing(mut saved) => {
+                    only_slot(&mut saved);
+                    return Ok((saved, false));
                 }
-            } else {
-                None
+                Addition::New { promoted } => promoted,
             };
             let account_id = account.id.clone();
             // The person or provider may have put this login on hold since the
@@ -2248,9 +2245,10 @@ impl DaemonState {
                 .await
                 .map_err(io::Error::other)??;
             }
-            (stored, revision, promoted)
+            (stored, revision, promoted, added)
         };
         if let Some(mut owner) = promoted {
+            self.slot_added(&owner, &stored);
             only_slot(&mut owner);
             self.emit_event(PoolEvent::AccountUpdated(owner));
         }
@@ -2261,7 +2259,7 @@ impl DaemonState {
         .await;
         self.mission_accounts_changed();
 
-        Ok((stored, true))
+        Ok((stored, added))
     }
 
     /// Discovers local accounts, preserves existing enrollment metadata and owner holds,
@@ -3168,7 +3166,7 @@ impl DaemonState {
                                 .insert(owner.clone(), ledger.account_revision(owner).unwrap());
                         }
                     }
-                    self.note_unmatched_login(c.unmatched_address());
+                    self.note_unmatched_login(c.unmatched_address(), c.reading.stamp);
                 }
                 crate::agy_login::assign_meter(check.as_ref(), ledger, &mut updated);
                 for crate::probe::Observation {

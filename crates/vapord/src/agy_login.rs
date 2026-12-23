@@ -182,13 +182,21 @@ fn matching_login<'a>(
     if address.eq_ignore_ascii_case(email) {
         return Some(active);
     }
-    let mut matches = rows.filter(|row| {
+    let mut matches = registrations(rows, host, email);
+    let only = matches.next()?;
+    matches.next().is_none().then_some(only)
+}
+
+pub(crate) fn registrations<'a>(
+    rows: impl Iterator<Item = &'a AccountRecord>,
+    host: &HostId,
+    email: &str,
+) -> impl Iterator<Item = &'a AccountRecord> {
+    rows.filter(move |row| {
         row.provider == ProviderKind::Antigravity
             && crate::trail::local_enrollment(row, host)
             && registered(row).is_some_and(|other| other.eq_ignore_ascii_case(email))
-    });
-    let only = matches.next()?;
-    matches.next().is_none().then_some(only)
+    })
 }
 
 /// The status line and the meter can finish in either order. Neither can
