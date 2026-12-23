@@ -348,10 +348,27 @@ pub(crate) fn base_title(task: &TaskRecord) -> String {
     title.unwrap_or_else(|| task.cwd.clone())
 }
 
+/// The words that a title was made from, and the conversation they are in.
+#[derive(Clone, Copy)]
+pub(crate) enum TitleFrom<'a> {
+    Chapter(&'a str),
+    /// The first request of a session that a person started.
+    Request(&'a str),
+}
+
+/// The conversation whose first request gave the session the title that it has.
+fn named_by_request(task: &TaskRecord) -> Option<&str> {
+    let saved = task.facets.get(DaemonState::CHAPTER_TITLE)?;
+    let source = saved["source"].as_str();
+    source.filter(|_| saved["request"] == task.title.as_str())
+}
+
 /// A better name for a session that still has its first title: what its client wrote on the
-/// terminal, or the start of its prompt. A session that has a name keeps it.
+/// terminal, or the start of its prompt. A session that has a name keeps it, unless that is the
+/// start of its first request. The client's title says more.
 fn first_name(task: &TaskRecord, terminal_title: Option<&str>) -> Option<String> {
-    if !task.title.trim().is_empty() && task.title != base_title(task) {
+    let named = !task.title.trim().is_empty() && task.title != base_title(task);
+    if named && named_by_request(task).is_none() {
         return None;
     }
     builtin_session_name(&NameSignals {
@@ -1242,7 +1259,14 @@ impl DaemonState {
         }
         if let Some(title) = first_name(task, terminal_title) {
             let (state, id, old) = (self.clone(), task.id.clone(), task.title.clone());
-            spawn_background(async move { state.retitle(&id, &old, title).await });
+            // Forgetting the first request takes back a title that came after it, too.
+            let source = named_by_request(task).map(str::to_owned);
+            spawn_background(async move {
+                let from = source.as_deref().map(TitleFrom::Chapter);
+                state.retitle_from(&id, &old, title, from).await
+            });
+        } else if terminal_title.is_none() {
+            crate::home::sessions::name(self, task);
         }
     }
 
@@ -1258,7 +1282,7 @@ impl DaemonState {
         id: &str,
         old: &str,
         title: String,
-        source: Option<&str>,
+        from: Option<TitleFrom<'_>>,
     ) -> bool {
         let task = {
             let Ok(mut tasks) = self.inner.tasks.write() else {
@@ -1267,7 +1291,7 @@ impl DaemonState {
             let Some(mut task) = tasks.get(id).filter(|task| task.title == old) else {
                 return false;
             };
-            if let Some(source) = source {
+            if let Some(from) = from {
                 // Rex can record a person's choice without changing the title text.
                 if task.facets.contains_key(rex_panes::NAMED) {
                     return false;
@@ -1279,8 +1303,13 @@ impl DaemonState {
                     Some(saved) => saved["previous"].as_str().unwrap_or(old),
                     None => old,
                 };
+                let (source, request) = match from {
+                    TitleFrom::Chapter(source) => (source, None),
+                    TitleFrom::Request(source) => (source, Some(&title)),
+                };
                 let saved = serde_json::json!({
                     "source": source, "previous": previous, "generated": title,
+                    "request": request,
                 });
                 task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
             }
@@ -1998,23 +2027,6 @@ impl DaemonState {
             &*runtime.local_logins.read().await,
             &runtime.native_codex_displays.read().await,
         );
-        let bindings = self.inner.runtime.trail_bindings.read().await;
-        for account in &mut snapshot.accounts {
-            account.facets.remove("vapor-trail-runway");
-            if let Some(row) = bindings
-                .get(&account.id)
-                .filter(|b| revisions.get(&account.id) == Some(&b.revision))
-                .and_then(|b| b.current(account, snapshot.generated_at_secs))
-                .and_then(|b| b.runway.as_ref())
-                && row["resets_at"]
-                    .as_u64()
-                    .is_some_and(|reset| reset > snapshot.generated_at_secs)
-            {
-                account
-                    .facets
-                    .insert("vapor-trail-runway".into(), row.clone());
-            }
-        }
         snapshot
     }
 
@@ -3072,51 +3084,11 @@ impl DaemonState {
             drop(current);
             return Ok(self.snapshot().await);
         }
-        // The ledger orders the accounts. Follow it, independent of the
-        // order in which the probes completed or the meter index was built.
-        let pending: Vec<_> = accounts
-            .iter()
-            .filter_map(|account| {
-                let b = bindings.get(&account.id)?;
-                Some((account.id.clone(), b.key.clone(), b.at))
-            })
-            .collect();
         *self.inner.runtime.trail_bindings.write().await = bindings;
-        if let Some(path) = trail
-            && !pending.is_empty()
-        {
-            use futures_util::{StreamExt, stream};
-            let state = self.clone();
-            spawn_background(async move {
-                stream::iter(pending)
-                    .for_each_concurrent(2, |(id, key, at)| {
-                        let state = &state;
-                        let path = &path;
-                        async move {
-                            let summary = crate::trail::forecast(path, &key, None, None)
-                                .await
-                                .as_ref()
-                                .and_then(crate::trail::runway);
-                            if let Some(current) = state
-                                .inner
-                                .runtime
-                                .trail_bindings
-                                .write()
-                                .await
-                                .get_mut(&id)
-                                && current.at == at
-                                && current.key == key
-                            {
-                                current.runway = summary;
-                            }
-                        }
-                    })
-                    .await;
-            });
-        }
         self.auto_claim_resets(&native_codex, codex_bin).await;
         self.note_claude_logins(logins).await;
         self.look_after_resets(claude_bin);
+        crate::home::usage::items::refresh(self);
         Ok(self.snapshot().await)
     }
 
@@ -4665,71 +4637,6 @@ mod tests {
             ledger.set_account_readiness(&other.id, AccountReadiness::Ready);
         }
         assert_eq!(state.spare_capacity(&target.id, None).await, None);
-    }
-
-    #[tokio::test]
-    async fn measured_runway_is_visible_only_in_direct_local_snapshots() {
-        use axum::{
-            body::{Body, to_bytes},
-            http::Request,
-        };
-        use tower::ServiceExt;
-        let state = DaemonState::new(Default::default(), None, None);
-        let now = DaemonState::now_secs();
-        let account: AccountRecord = serde_json::from_value(serde_json::json!({
-            "id":"fixture", "provider":"codex", "label":"Test", "readiness":"ready",
-            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
-            "usage":{"observed_at_secs":now,"groups":[],"earned_reset_available":false}
-        }))
-        .unwrap();
-        state.upsert_account(account.clone()).await.unwrap();
-        let measured = serde_json::json!({"bucket":"primary","resets_at":now+3600,"samples":4,"status":"reset_first"});
-        let revision = state
-            .inner
-            .ledger
-            .read()
-            .await
-            .account_revision(&account.id)
-            .unwrap();
-        // Serialized profiles can report different sample times within one pass.
-        for sample in [now - 5, now] {
-            let mut captured = account.clone();
-            captured.usage.as_mut().unwrap().observed_at_secs = sample;
-            let binding =
-                crate::trail::Binding::from_meter(&captured, "fixture".into(), revision).unwrap();
-            assert_eq!(binding.current(&captured, now).unwrap().at, sample);
-        }
-        let mut binding =
-            crate::trail::Binding::from_meter(&account, "fixture".into(), revision).unwrap();
-        binding.runway = Some(measured.clone());
-        state
-            .inner
-            .runtime
-            .trail_bindings
-            .write()
-            .await
-            .insert(account.id.clone(), binding);
-        for path in ["/v1/snapshot", "/v1/pool/snapshot"] {
-            let response = crate::http::router(state.clone())
-                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            let snapshot: PoolSnapshot =
-                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
-                    .unwrap();
-            let shown = snapshot.accounts[0].facets.get("vapor-trail-runway");
-            assert_eq!(shown, Some(&measured));
-        }
-        // What another host reads.
-        assert!(state.snapshot().await.accounts[0].facets.is_empty());
-        state.remove_account(&account.id, false).await.unwrap();
-        state.upsert_account(account).await.unwrap();
-        assert!(
-            !state.local_snapshot().await.accounts[0]
-                .facets
-                .contains_key("vapor-trail-runway")
-        );
     }
 
     #[test]
