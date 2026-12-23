@@ -45,8 +45,8 @@ class Session:
 
 
 class Person:
-    def __init__(self, home, clients=("claude", "codex", "agy"), system=False, moves=False):
-        """With `moves`, the journey waits until sessions run the new program. Only a build without debug assertions does that. Whoever
+    def __init__(self, home, clients=("claude", "codex", "agy"), system=False, moves=False, **used):
+        """`used` is what these logins have used, as `home.login` takes it. With `moves`, the journey waits until sessions run the new program. Only a build without debug assertions does that. Whoever
         makes one (`CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`) sets VAPOR_TRIAL_ASSERTIONS to `off`."""
         if moves and os.environ.get("VAPOR_TRIAL_ASSERTIONS") != "off":
             raise Skip("these programs were built with debug assertions, and then no session moves into an update")
@@ -82,7 +82,7 @@ class Person:
             home.vapor("daemon", "install", "--listen", f"127.0.0.1:{home.port}")
         self.runs(self.old)
         for client in clients:
-            home.login(client)
+            home.login(client, **used)
         home.vapor("harness", "import")
         self.act_old("/v1/history/auto-summaries", action="off")  # Its command wants port 7845.
 
@@ -113,6 +113,23 @@ class Person:
         (home.root / ".config").mkdir(exist_ok=True)
         (home.root / ".config/systemd").symlink_to(theirs / ".config/systemd")
         home.vapor("daemon", "install")
+
+    def forecasts(self):
+        """0.7.85 asks Vapor Trail whether work fits into what a login has left, and Trail knows that from the past. Made-up people have
+        none, so its answers become a yes. What it really said is kept with the logs."""
+        trail = next(Path(os.path.realpath(self.home.bin / "vapord")).parent.glob("vapor-trail-*"))
+        real, said = trail.rename(self.home.x / "trail"), self.home.x / "logs/forecasts.jsonl"
+        trail.write_text(f"""#!/bin/sh
+[ "$1" = forecast ] || exec {real} "$@"
+{real} "$@" | tee -a {said} | {sys.executable} -I -c '
+import json, sys
+answer = json.load(sys.stdin)
+answer.update(has_reference_price=True, fit="yes", conflicting_observations=0)
+for bucket in answer["buckets"]:
+    bucket.update(fit="yes", reset_before_exhaustion_at_recent_pace=True)
+print(json.dumps(answer))'
+""")
+        trail.chmod(0o755)
 
     # What the daemon says
 

@@ -6,9 +6,9 @@ import json, os, re, time
 from pathlib import Path
 
 import gh
-from home import until
+from home import comes, until
 from journeys import journey
-from update import Person, Session
+from update import Person, Session, program
 
 
 def prompts(home, session):
@@ -30,6 +30,27 @@ def answers(home, session):
 def date(seconds):
     """A time from now on, as `vapor ask --expires-at` wants it."""
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + seconds))
+
+
+def second_login(home):
+    """Bea signs in to Claude, too."""
+    folder = home.login("claude", "bea@example.com", ".claude-bea")
+    home.vapor("harness", "add", "--id", "claude:bea", "--label", "Bea", "--email", "bea@example.com", "--provider", "claude", "--config-dir", str(folder))
+
+
+def goes_on(home, session, request, login="bea@example.com"):
+    """The session in its pane with the other login. Its new client is told to read a file that holds the last request."""
+    def found():
+        its = [c for c in home.clients() if c["session"] == session.id]
+        return its[0] if len(its) == 1 and its[0]["pid"] != session.pid else None
+    client = until(found, lambda: f"{session.name} doesn't go on: {(session.tab or home.app).text()[-300:]}", 90)
+    told = until(lambda: [call["prompt"] for call in home.calls("prompt") if call["pid"] == client["pid"]], f"{session.name} isn't told to go on", 30)[0]
+    file = re.search(r"/[^`\s]+/handoff-\w+\.json", told)
+    home.check(file and request in Path(file[0]).read_text(), f"“{request}” doesn't reach the client that goes on with {session.name}. It is told: {told[:500]}")
+    home.check(client["login"] == login, f"{session.name} goes on as {client['login']}")
+    if session.tab:
+        session.tab.picture(f"goes-on-{session.name}")
+    return Session(session.name, session.tab, client)
 
 
 @journey("sessions.count", limit=290)
@@ -179,26 +200,13 @@ def other_sessions(home):
     me.moved(mine, server)
     os.kill(server_pid, 0)  # It would fail if the program were gone.
 
-    def goes_on(session, request):
-        """The session in its pane with the other login. Its new client is told to read a file that holds the last request."""
-        def found():
-            its = [c for c in home.clients() if c["session"] == session.id]
-            return its[0] if len(its) == 1 and its[0]["pid"] != session.pid else None
-        client = until(found, lambda: f"{session.name} doesn't go on: {session.tab.text()[-300:]}", 90)
-        told = until(lambda: [call["prompt"] for call in home.calls("prompt") if call["pid"] == client["pid"]], f"{session.name} isn't told to go on", 30)[0]
-        file = re.search(r"/[^`\s]+/handoff-\w+\.json", told)
-        home.check(file and request in Path(file[0]).read_text(), f"“{request}” doesn't reach the client that goes on with {session.name}. It is told: {told[:500]}")
-        home.check(client["login"] == "bea@example.com", f"{session.name} goes on as {client['login']}")
-        session.tab.picture(f"goes-on-{session.name}")
-        return Session(session.name, session.tab, client)
     me.has(full)
-    bea = home.login("claude", "bea@example.com", ".claude-bea")
-    home.vapor("harness", "add", "--id", "claude:bea", "--label", "Bea", "--email", "bea@example.com", "--provider", "claude", "--config-dir", str(bea))
-    full = goes_on(full, "Fix the upload")
+    second_login(home)
+    full = goes_on(home, full, "Fix the upload")
     # The next prompt of this one meets the same limit. It goes on, too, and still has no automatic approvals.
     mine.tab.type("Paint the wall")
     mine.tab.key("enter")
-    mine = goes_on(mine, "Paint the wall")
+    mine = goes_on(home, mine, "Paint the wall")
     until(lambda: me.client(mine)["state"] == "idle", "“mine” doesn't end its turn", 30)
     home.tell(mine.id, "steps", steps=[["run", "rm -rf dist", "Remove the old files"], ["say", "The files are gone."], ["wait"]])
     screen.sees("rm -rf dist", "Allow once")
@@ -274,6 +282,18 @@ def questions(home):
     screen.sees("Which size?")
     until(lambda: not me.feed()["needs"], "a question whose time is over stays in the queue", within=max(1, end - time.time()) + 40)
     screen.misses("Which size?")
+
+    # Two programs of one session ask the same. The person sees one question, and both get the answer.
+    lamp = "vapor ask 'Which lamp?' --choice brass --choice glass"
+    home.tell(buyer.id, "steps", steps=[["shell", f"{lamp} >first & {lamp}; wait; cat first"], ["say", "The lamp is ordered."], ["wait"]])
+    screen.sees("Which lamp?", "glass")
+    time.sleep(3)  # The second one has asked by then.
+    home.check(len(me.feed()["needs"]) == 1, f"one question of two programs, and the queue has {[n['text'] for n in me.feed()['needs']]}")
+    screen.tap("glass")
+    screen.misses("Which lamp?")
+    code, words = until(lambda: ended(home, buyer)[1:], "the answer didn't reach both programs")[0]
+    home.check(code == 0 and re.findall('"value": "(.*?)"', words) == ["glass"] * 2 and len(set(re.findall('"id": "(.*?)"', words))) == 1,
+               f"the two `vapor ask` ended with {code}: {words}")
 
     home.tell(hanger.id, "steps", steps=[["ask", "Which handle?", ["brass", "steel"], ["--no-wait"]], ["say", "Asked for the handle."], ["wait"]])
     screen.sees("Which handle?")
@@ -513,6 +533,18 @@ def checkpoint(result, wake='{"kind": "manual"}'):
 print(json.dumps({"run_id": os.environ["VAPOR_TASK_ID"], "result": "%s", "goals": [], "next_wake": %s}))' | vapor mission checkpoint --json-stdin""" % (result, wake)
 
 
+def its_pass(home, name, brief, *flags):
+    """Makes a mission in 0.7.85 and starts its first session. Returns the client in it."""
+    door = home.root / "src/door"
+    if not door.exists():
+        door.mkdir(parents=True)
+        home.run("git", "init", "-q", door)
+    home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", "--every", str(DAY), *flags)
+    home.vapor("mission", "wake", name)
+    return until(lambda: next((call["pid"] for call in home.calls("prompt") if f"Mission: {brief}" in call["prompt"]), None),
+                 lambda: f"no session starts for “{name}”: {home.vapor('mission', 'passes', name)}", 60)
+
+
 def asks(question, *choices, result):
     """The same for a pass that needs the person's answer to go on."""
     return " ".join([f"vapor ask --no-wait '{question}'", *(f"--choice {choice}" for choice in choices), "|", checkpoint(result, 'json.load(sys.stdin)["mission_next_wake"]')])
@@ -530,16 +562,6 @@ def missions_at_work(home):
         "Mend the roof": [["work", 280, "Mending"]]})
     home.set("manager", [{"when": "crimson", "status": "The gate gets its colour.", "next_check": 3600, "done": False, "actions": []}])
     me = Person(home)
-    door = home.root / "src/door"
-    door.mkdir(parents=True)
-    home.run("git", "init", "-q", door)
-
-    def its_pass(name, brief):
-        """Starts the mission's first session. Returns the client in it."""
-        home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", "--every", str(DAY))
-        home.vapor("mission", "wake", name)
-        return until(lambda: next((call["pid"] for call in home.calls("prompt") if f"Mission: {brief}" in call["prompt"]), None),
-                     lambda: f"no session starts for “{name}”: {home.vapor('mission', 'passes', name)}", 60)
 
     def ran(pid):
         return [(call["code"], call["text"]) for call in home.calls("program ended") if call["pid"] == pid]
@@ -550,10 +572,10 @@ def missions_at_work(home):
     def lines(name, words):
         return [line for line in now_missions(me)[name][2]["log"] if words in json.dumps(line)]
     for name, brief in (("gate", "Paint the gate"), ("fence", "Build the fence")):
-        asker = its_pass(name, brief)
+        asker = its_pass(home, name, brief)
         code, words = until(lambda: ran(asker), f"“{name}” asks nothing", 30)[0]
         home.check(code == 0, f"the pass of “{name}” couldn't end: {words}")
-    page, roof = its_pass("page", "Write the page"), its_pass("roof", "Mend the roof")
+    page, roof = its_pass(home, "page", "Write the page"), its_pass(home, "roof", "Mend the roof")
 
     screen = me.update()
     found = now_missions(me)
@@ -597,6 +619,50 @@ def missions_at_work(home):
     passes = [call["prompt"][:40] for call in home.calls("prompt") if "Mission: " in call["prompt"]]
     home.check(len(passes) == 4, f"four missions had one session each, and these started: {passes}")
     screen.picture("missions-in-the-end")
+    me.all_well()
+
+
+@journey("limit.switch", limit=290)
+def spare_usage(home):
+    """A mission of 0.7.85 that may use only what would be left over has a session at work. The new version has no such limit, so the
+    mission waits for the person. Its session goes on with another login at its limit. Its old program asks the new daemon for that."""
+    home.approvals("off")
+    home.plan(**{"Sort the photos": [["work", 280, "Sorting"]]})
+    me = Person(home, clients=("claude",))
+    me.forecasts()
+    second_login(home)
+    pid = its_pass(home, "photos", "Sort the photos", "--spare-reserve", "1", "--within-reset", str(7 * DAY))
+    photos = Session("photos", None, next(c for c in home.clients() if c["pid"] == pid))
+    first = me.client(photos)["login"]
+    me.update()
+    state, line, mission = now_missions(me)["photos"]
+    home.check(state == "paused" and mission["workers"], f"“photos” is {state} with “{line}”, and its sessions are {mission['workers']}")
+    home.check(program(photos.wrapper) == me.old, "a session at work moved into the new program")
+    home.tell(photos.id, "steps", steps=[["limit", "five", 7200]])
+    goes_on(home, photos, "Sort the photos", {"ana@example.com": "bea@example.com", "bea@example.com": "ana@example.com"}[first])
+    home.check(program(photos.wrapper) == me.old, "a session at its limit moved into the new program")
+    me.all_well()
+
+
+@journey("missions.reserve", limit=200)
+def last_tenth(home):
+    """The last tenth of the last login is for managers while a mission is active. A session that still runs 0.7.85 doesn't know that,
+    so the new daemon keeps a message for it until another login has room. Then the session gets it once."""
+    me = Person(home, clients=("claude",), week=93)
+    home.vapor("mission", "create", "cake", "Order the cake", "--cwd", str(home.root / "work"), "--project", "work", "--at", str(int(time.time()) + 3 * DAY))
+    late = me.session("late", "Paint the door")  # It looks for a new program after a minute, so the rest happens within that.
+    me.update()
+    home.check(now_missions(me)["cake"][0] == "resting", f"the mission isn't active: {now_missions(me)['cake']}")
+    until(lambda: '"used": 9300' in json.dumps(me.get("/v1/accounts")), lambda: f"the login has more left: {me.get('/v1/accounts')}")
+    home.vapor("msg", "send", late.id, "Paint it blue", "--mode", "main")
+    home.check(not comes(lambda: prompts(home, late)[1:], 12), f"a message started a turn on the last tenth: {prompts(home, late)[1:]}")
+    home.check(program(late.wrapper) == me.old, "the session moved before this was over, so nothing is proven about its old program")
+    second_login(home)
+    until(lambda: prompts(home, late)[1:], "another login has room, and the message doesn't arrive", 60)
+    home.say(f"it arrived in version {program(late.wrapper)}:", prompts(home, late)[1])
+    time.sleep(5)
+    home.check(len(prompts(home, late)) == 2 and "Paint it blue" in prompts(home, late)[1], f"the message should arrive once: {prompts(home, late)}")
+    me.has(late)
     me.all_well()
 
 
