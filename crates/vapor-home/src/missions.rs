@@ -267,6 +267,11 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
     lines
 }
 
+/// A worker that isn't open, and why.
+fn waits(words: &str) -> Piece {
+    Piece::new(Tone::Dim, format!("○ {words}"))
+}
+
 fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
     let sessions = mission.workers.iter().filter_map(|id| home.session(id));
     sessions
@@ -276,9 +281,20 @@ fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
 
 /// The manager's line, or the start of the brief until there is one.
 fn status(mission: &Mission) -> String {
-    let lines = mission.status.lines().chain(mission.brief.lines());
-    let mut lines = lines.map(one_line);
+    let brief = brief(mission);
+    let mut lines = mission.status.lines().chain(brief.lines()).map(one_line);
     lines.find(|line| !line.is_empty()).unwrap_or_default()
+}
+
+/// The brief. The title of a new mission is its first line, which isn't here again.
+fn brief(mission: &Mission) -> String {
+    let brief = tiles::plain(&mission.brief);
+    let text = brief.trim_start();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let bare = |line: &str| one_line(line.trim_start_matches(['#', '-', '*', ' ', '\t']));
+    let again = bare(first) == bare(&mission.title);
+    let brief = if again { rest } else { text };
+    brief.to_owned()
 }
 
 fn one_line(text: &str) -> String {
@@ -425,7 +441,7 @@ impl Missions {
         }
         // Its first line stands above as long as the manager has said nothing.
         let known = usize::from(one_line(&mission.status).is_empty());
-        let brief = tiles::plain(&mission.brief);
+        let brief = brief(mission);
         let brief = brief.lines().filter(|line| !line.trim().is_empty());
         let brief = brief.skip(known).collect::<Vec<_>>().join("\n");
         let width = usize::from(cx.width).saturating_sub(2).min(LONGEST);
@@ -452,6 +468,9 @@ impl Missions {
             line.right
                 .push(Piece::new(Tone::Dim, age(cx.now, session.updated)));
             under(line);
+        }
+        for waiting in &mission.waiting {
+            under(Line::new(id, vec![waits(waiting)]));
         }
         // The newest entry often is the status, which stands above.
         let newest = mission.log.first().map(|entry| one_line(&entry.text));
@@ -639,10 +658,11 @@ impl Part for Missions {
         lines.extend(under(Tone::Title, name.collect()));
         lines.extend(tiles::in_rows(facts.into_iter().flatten(), width));
         lines.push(Line::blank());
-        let brief = tiles::plain(&mission.brief);
-        let brief = tiles::start(&brief, width, usize::from(cx.rows / 3));
-        lines.extend(under(Tone::Dim, brief));
-        lines.push(Line::blank());
+        let brief = tiles::start(&brief(mission), width, usize::from(cx.rows / 3));
+        if !brief.is_empty() {
+            lines.extend(under(Tone::Dim, brief));
+            lines.push(Line::blank());
+        }
         let status = tiles::plain(&mission.status);
         if !status.trim().is_empty() {
             lines.extend(under(Tone::Text, wrap(status.trim(), width, 0)));
@@ -662,11 +682,24 @@ impl Part for Missions {
             // What a worker does changes all the time, and nothing below it may move.
             lines.resize(from + usize::from(rows) + 2, Line::blank());
         }
+        for waiting in &mission.waiting {
+            lines.push(Line::new("", vec![waits(&cut(waiting, width))]));
+        }
+        if !mission.waiting.is_empty() {
+            lines.push(Line::blank());
+        }
         lines.extend(log(mission, cx));
         for line in &mut lines {
             line.key = key.into();
         }
         lines
+    }
+
+    fn looks_at(&self, key: &str, home: &Home) -> Vec<String> {
+        let mission = home.missions.iter().find(|m| m.id == key);
+        let workers = mission.map(|mission| open_workers(mission, home));
+        let workers = workers.unwrap_or_default().into_iter();
+        workers.map(|worker| worker.id.clone()).collect()
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
