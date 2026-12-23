@@ -432,6 +432,26 @@ async fn a_new_logins_links_come_with_the_next_look() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_change_that_was_interrupted_starts_again() {
+    let bed = Bed::new(RULES).await;
+    bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
+        .await;
+    let first = bed.home.path().join(".claude");
+    let sharing = Sharing::With(first.to_str().unwrap());
+    let id = AccountId("claude:work".into());
+    bed.state.set_sharing(&id, sharing).await.unwrap();
+    // The daemon ended after its first step.
+    let work = bed.home.path().join("work");
+    fs::create_dir(work.join("before-sharing")).unwrap();
+    fs::write(work.join(".vapor-sharing"), "").unwrap();
+    look(&bed.state).await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "First.");
+    assert_eq!(bed.read("work/before-sharing/CLAUDE.md"), "Work.");
+    assert!(!work.join(".vapor-sharing").exists());
+    assert!(!bed.page("claude:work").unwrap().waits);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failure_changes_nothing_and_says_why() {
     let bed = Bed::new(&[("CLAUDE.md", "First."), ("settings.json", "{not json")]).await;
     bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])

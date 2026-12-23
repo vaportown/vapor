@@ -39,6 +39,8 @@ pub use servers::only_in as own_servers;
 pub(crate) const BEFORE: &str = "before-sharing";
 /// Has what appeared in the login while it shared and stood in the way.
 const WHILE: &str = "while-sharing";
+/// There from the first step of a change to the last one.
+const UNDER_WAY: &str = ".vapor-sharing";
 const SKILLS: &str = "skills";
 const PLUGINS: &str = "plugins";
 
@@ -218,6 +220,12 @@ pub fn is_shared(folder: &Path) -> bool {
     is_folder(&folder.join(BEFORE))
 }
 
+/// Whether [`share`] or [`undo`] has done everything, as `shares` says. After one that was
+/// interrupted, the login has some of its files aside and others not, and either starts again.
+pub fn is_done(folder: &Path, shares: bool) -> bool {
+    is_shared(folder) == shares && !is_there(&folder.join(UNDER_WAY))
+}
+
 /// The folder with the files that gave way to shared ones while the login shared, if there are
 /// any.
 pub fn put_aside(folder: &Path) -> Option<PathBuf> {
@@ -234,14 +242,15 @@ pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()>
         return Ok(());
     }
     fs::read_dir(from)?;
-    let _lock = login.lock()?;
-    let made = make_folder(&folder.join(BEFORE));
-    let brought = made.and_then(|()| notes::bring(folder, from));
-    brought
-        .and_then(|()| login.link_all(true))
-        .inspect_err(|_| {
-            let _ = login.give_back();
-        })
+    login.change(|| {
+        let made = make_folder(&folder.join(BEFORE));
+        let brought = made.and_then(|()| notes::bring(folder, from));
+        brought
+            .and_then(|()| login.link_all(true))
+            .inspect_err(|_| {
+                let _ = login.give_back();
+            })
+    })
 }
 
 /// Links what the first login got since the last time. What the other login has of its own
@@ -249,14 +258,14 @@ pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()>
 /// adds in the first login would not count there any more.
 ///
 /// A session can ask for this long after the person separated the two logins, so nothing
-/// happens to a folder that doesn't share.
+/// happens to a folder that doesn't share. An interrupted change is for whoever began it.
 pub fn refresh(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
     let login = Login::new(client, folder, from);
     if login.is_same() || !from.is_dir() {
         return Ok(());
     }
     let _lock = login.lock()?;
-    match is_shared(login.folder) {
+    match is_done(login.folder, true) {
         true => login.link_all(false),
         false => Ok(()),
     }
@@ -268,8 +277,7 @@ pub fn undo(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> 
     if login.is_same() {
         return Ok(());
     }
-    let _lock = login.lock()?;
-    login.give_back()
+    login.change(|| login.give_back())
 }
 
 /// What the login in `folder` has of its own. A login that shares can have something, too, when
@@ -331,6 +339,20 @@ impl<'a> Login<'a> {
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
             }
         }
+    }
+
+    /// Carries out all of [`share`] or [`undo`]. The daemon can end in the middle, and then the
+    /// file that stays there says so.
+    fn change(&self, change: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let under_way = self.folder.join(UNDER_WAY);
+        private_file::open(&under_way, private_file::Create::OpenOrCreate)?;
+        let changed = change();
+        // Without the folder of its own things, the login has them all back.
+        if changed.is_ok() || !is_shared(self.folder) {
+            fs::remove_file(under_way)?;
+        }
+        changed
     }
 
     /// Everything in either folder that the logins can have in common, as paths below it.

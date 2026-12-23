@@ -535,6 +535,68 @@ fn a_login_keeps_its_own_things_when_its_notes_cannot_go_along() {
     assert_eq!(files(&two.second), before);
 }
 
+/// The daemon can end in the middle, and the computer can go off.
+#[test]
+fn a_change_that_was_interrupted_starts_again() {
+    let new = || {
+        let first: Files = &[
+            ("CLAUDE.md", "Ours"),
+            ("rules/a.md", "A"),
+            ("skills/review/SKILL.md", "Review"),
+        ];
+        let second: Files = &[
+            ("CLAUDE.md", "Mine"),
+            ("rules/b.md", "B"),
+            ("skills/mail/SKILL.md", "Mail"),
+        ];
+        Two::claude(first, second)
+    };
+    let whole = new();
+    let own = files(&whole.second);
+    whole.share().unwrap();
+    let kept = files(&whole.second.join(BEFORE));
+    assert_eq!(kept, own);
+
+    let steps = Login::new(whole.client, &whole.second, &whole.first).places();
+    for done in 0..=steps.len() {
+        for (undoes, shares) in [(false, true), (false, false), (true, true), (true, false)] {
+            let two = new();
+            if undoes {
+                two.share().unwrap();
+            }
+            let login = Login::new(two.client, &two.second, &two.first);
+            let ends = std::panic::AssertUnwindSafe(|| {
+                login.change(|| {
+                    make_folder(&two.second.join(BEFORE))?;
+                    for place in steps.iter().take(done) {
+                        match undoes {
+                            true => login.unlink(place)?,
+                            false => login.link(place, true)?,
+                        }
+                    }
+                    panic!("the daemon ends here")
+                })
+            });
+            std::panic::catch_unwind(ends).unwrap_err();
+            assert!(!is_done(&two.second, true) && !is_done(&two.second, false));
+            let left = files(&two.second);
+            two.refresh();
+            assert_eq!(files(&two.second), left, "a start leaves it alone");
+
+            if shares {
+                two.share().unwrap();
+                assert_eq!(two.links(), whole.links());
+                assert_eq!(files(&two.second.join(BEFORE)), kept);
+            } else {
+                two.undo();
+                assert_eq!(files(&two.second), own);
+            }
+            assert!(is_done(&two.second, shares));
+            assert!(!two.second.join(UNDER_WAY).exists());
+        }
+    }
+}
+
 #[test]
 fn starts_at_the_same_time_move_a_file_once() {
     for _ in 0..20 {

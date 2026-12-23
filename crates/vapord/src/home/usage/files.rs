@@ -196,7 +196,7 @@ fn arrange(state: &DaemonState, login: &AccountRecord, logins: &[AccountRecord])
     let shares = matches!(login.sharing(), Sharing::With(_));
     let failure = format!("{FAILED}{}", login.id.0);
     let done = match shares {
-        _ if sharing::is_shared(folder) == shares => Ok(()),
+        _ if sharing::is_done(folder, shares) => Ok(()),
         _ if login.active_sessions > 0 || !folder.is_dir() => return,
         true if !from.is_dir() => return,
         true => sharing::share(login.provider, folder, from),
@@ -242,7 +242,7 @@ fn uses(login: &AccountRecord, logins: &[AccountRecord], home: &Path) -> Option<
     (first.is_some() || !is_only).then(|| Uses {
         files,
         first,
-        waits: changes && sharing::is_shared(&folder) != (files == Files::Shared),
+        waits: changes && !sharing::is_done(&folder, files == Files::Shared),
     })
 }
 

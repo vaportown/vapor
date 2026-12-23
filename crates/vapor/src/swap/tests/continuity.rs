@@ -2870,7 +2870,7 @@ fn a_hidden_claude_gets_the_answer_about_imports_from_the_login_before() {
             Duration::from_secs(5),
             &SessionApproval::new(true),
             FolderAnswerer::new(true, Vec::new(), Instant::now(), pace.faster(20)),
-            || true,
+            |_, _| true,
         );
         assert_eq!(written.text(), keys.unwrap_or_default(), "{record}");
         assert!(match admission {
