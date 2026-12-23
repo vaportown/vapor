@@ -1,10 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The package registry is gone: there are no routes. The request types stay for
-//! `vapor-plugin-host`, which the old terminal still ships with.
-use crate::DaemonState;
-use axum::Router;
+//! The package registry is gone. The request types stay for `vapor-plugin-host`, which
+//! the old terminal still ships with.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -28,10 +26,6 @@ pub struct Request {
     pub database: Option<PathBuf>,
 }
 pub type Reply = Result<Value, (u16, String)>;
-
-pub(crate) fn routes() -> Router<DaemonState> {
-    Router::new()
-}
 
 pub fn valid_digest(s: &str) -> bool {
     s.len() == 64

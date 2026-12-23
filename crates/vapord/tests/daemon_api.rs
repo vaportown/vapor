@@ -34,7 +34,6 @@ use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
     RenewLeaseResponse, serve_tcp,
 };
-use vapord::plugins::PluginRegistry;
 use vapord::rex_client::{BlockProcess, RexClient, RexSpawnResult, locate_focus_target};
 use vapord::state::{DaemonState, FocusError};
 
@@ -661,7 +660,7 @@ fn account_fixture_home(test: &str) -> Option<PathBuf> {
         r#"#!/bin/sh
 case "$*" in
   "auth status --json")
-    [ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude" ] || exit 1
+    [ "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" = "$HOME/.claude" ] || exit 1
     : > "$HOME/fixture-status-read"
     echo '{"loggedIn":true}' ;;
   *"-p /usage")
@@ -2139,7 +2138,6 @@ fn switch_request(state: &DaemonState) -> AcquireLeaseRequest {
 #[tokio::test]
 async fn a_dispatched_session_can_register_the_replacement_without_a_receipt() {
     let (_dir, state) = state_with_project("register-switch", &Arc::new(MockRexClient::new()));
-    let state = state.with_plugins(PluginRegistry::from_manifests(Vec::new()));
     let mut request = switch_request(&state);
     let mut dispatch = dispatch_req("switch");
     dispatch.provider = Some(request.provider);
@@ -2192,7 +2190,6 @@ async fn a_dispatched_session_can_register_the_replacement_without_a_receipt() {
 #[tokio::test]
 async fn the_session_follows_the_committed_client_during_overlapping_leases() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_plugins(PluginRegistry::from_manifests(Vec::new()))
         .with_rex_client(Arc::new(MockRexClient::new()));
     let mut request = switch_request(&state);
     let register = |lease: &Lease| AdoptSessionRequest {
@@ -2908,7 +2905,6 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
     let state_path = home.join("pool.json");
     let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
         .with_home_dir(home.to_path_buf())
-        .with_plugins(PluginRegistry::default())
         .with_rex_client(Arc::new(MockRexClient::new()));
     let mut expected = Vec::new();
     for (prompt, provider, route) in [
@@ -3300,7 +3296,6 @@ async fn a_failed_wrapper_launch_settles_only_the_unattached_dispatched_task() {
 /// A record without what the namer can change between two reads of it.
 fn unnamed(mut task: TaskRecord) -> TaskRecord {
     task.updated_at_secs = 0;
-    task.facets.remove("session-art");
     task
 }
 
@@ -3614,7 +3609,6 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
                 // Rex is checking the pane with the old record in hand. Wait
                 // for the new topic to reach the list before it answers.
                 begun.await.unwrap();
-                state.set_auto_rename_interval_for_test(Duration::ZERO);
                 let mut updates = state.subscribe();
                 report_title(&state, "original", "Resume queue");
                 while state.get_task(&original.id).unwrap().title != "Resume queue" {
@@ -3700,12 +3694,11 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
 }
 
 async fn assert_resume_saved(state: &DaemonState, resumed: &TaskRecord) {
-    // The response already commits the launch. Only the automatic title, its
-    // update time, and the icon can change while the two reads are in flight.
+    // The response already commits the launch. Only the automatic title and its
+    // update time can change while the two reads are in flight.
     fn launch(mut task: TaskRecord) -> TaskRecord {
         task.title.clear();
         task.updated_at_secs = 0;
-        task.facets.remove("session-art");
         task
     }
 

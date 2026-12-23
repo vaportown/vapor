@@ -33,7 +33,6 @@ pub mod host_tty;
 mod http1;
 pub mod land_cli;
 mod launch_choice;
-mod media;
 pub mod mission;
 pub mod mission_checkpoint;
 pub mod msg_cli;

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use vapor_os::private_file;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, PoolSnapshot, ProviderKind};
-use vapor_providers::{claude_auth, codex_rpc, host_identity, import};
+use vapor_providers::{claude, claude_auth, codex_rpc, host_identity, import};
 
 /// A client answers in about a second. This only ends one that hangs.
 const READ_WITHIN: Duration = Duration::from_secs(20);
@@ -64,9 +64,8 @@ pub(crate) fn program(client: ProviderKind, home: &Path) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Place {
     pub(crate) client: ProviderKind,
-    /// The folder the client is told to use, or nothing for the one it uses by itself. On a
-    /// Mac, Claude Code stores a login under another name as soon as a folder is named, so
-    /// naming its usual folder would hide the login that `claude` made.
+    /// The folder with the login's files. Nothing for Antigravity, which has one login, and
+    /// for a Claude login that Vapor 0.7 saved without its folder.
     pub(crate) folder: Option<PathBuf>,
 }
 
@@ -100,7 +99,9 @@ impl Place {
     /// The place a client uses when nobody names a folder.
     pub(crate) fn own(client: ProviderKind, home: &Path) -> Self {
         let folder = match client {
-            ProviderKind::Claude => claude_auth::inherited_profile(),
+            ProviderKind::Claude => {
+                Some(claude_auth::inherited_profile().unwrap_or_else(|| home.join(".claude")))
+            }
             ProviderKind::Codex => Some(
                 std::env::var_os("CODEX_HOME")
                     .filter(|folder| !folder.is_empty())
@@ -120,6 +121,10 @@ impl Place {
                 folder: Some(dir.into()),
             },
             (ProviderKind::Codex, None) => Self::own(ProviderKind::Codex, home),
+            (ProviderKind::Claude, None) => Self {
+                client: row.provider,
+                folder: claude::login_folder(row),
+            },
             (client, _) => Self {
                 client,
                 folder: None,
@@ -165,8 +170,8 @@ impl Place {
         }
     }
 
-    /// Where the login's files are, whether or not the client is told so.
-    fn files(&self, home: &Path) -> PathBuf {
+    /// Where the login's files are, also when Vapor didn't save that.
+    pub(crate) fn files(&self, home: &Path) -> PathBuf {
         self.folder.clone().unwrap_or_else(|| {
             home.join(match self.client {
                 ProviderKind::Claude => ".claude",
@@ -191,7 +196,7 @@ impl Place {
         // A client that never ran has no login, and asking would make its first files.
         let started = files.is_dir()
             || (self.client == ProviderKind::Claude
-                && self.folder.is_none()
+                && claude_auth::same_folder(&files, &home.join(".claude"))
                 && home.join(".claude.json").is_file());
         if !started {
             return Reading::SignedOut;
@@ -244,7 +249,54 @@ pub(crate) fn rows(pool: PoolSnapshot, client: ProviderKind, home: &Path) -> Vec
 /// The address a saved login belongs to, as far as Vapor knows without asking the client.
 pub(crate) fn address(row: &AccountRecord) -> Option<String> {
     vapor_proto::ExclusiveSlotMeta::email_for(row)
-        .or_else(|| vapor_proto::login_address(&row.label).map(str::to_ascii_lowercase))
+        .or_else(|| claude_auth::address_in_name(&row.label).map(str::to_ascii_lowercase))
+}
+
+/// Saves the login in the folder that the person's shell names for Claude Code, and returns
+/// what changed. Only a command that the person runs can do this, because the daemon doesn't
+/// see their shell.
+pub(crate) async fn save_shell_folder(
+    client: &VaporClient,
+    home: &Path,
+) -> Result<Option<AccountRecord>, String> {
+    let (Some(folder), Some(program)) = (
+        claude_auth::inherited_profile(),
+        program(ProviderKind::Claude, home),
+    ) else {
+        return Ok(None);
+    };
+    let place = Place {
+        client: ProviderKind::Claude,
+        folder: Some(folder),
+    };
+    let mut rows = rows(client.snapshot().await?, ProviderKind::Claude, home);
+    let has_folder = |row: &AccountRecord| row.config_dir.as_deref().is_some_and(|d| !d.is_empty());
+    if rows
+        .iter()
+        .any(|row| has_folder(row) && Place::of(row, home).shares_files_with(&place, home))
+    {
+        return Ok(None);
+    }
+    let (asked, at) = (place.clone(), home.to_owned());
+    let reading = tokio::task::spawn_blocking(move || asked.read(&program, &at)).await;
+    let Ok(Reading::SignedIn(account)) = reading else {
+        return Ok(None);
+    };
+    // Vapor 0.7 saved no folder for this login, and its sessions used the shell's.
+    let theirs = |row: &AccountRecord| {
+        !has_folder(row)
+            && address(row).is_none_or(|address| address.eq_ignore_ascii_case(&account.email))
+    };
+    let new = record(&place, &account);
+    match rows.iter().position(theirs) {
+        Some(index) => {
+            let mut row = rows.swap_remove(index);
+            row.config_dir = new.config_dir;
+            client.upsert_account(&row).await?;
+            Ok(Some(row))
+        }
+        None => add(client, &new).await.map(Some),
+    }
 }
 
 /// The record of a new login. Its address is its name.

@@ -1,22 +1,16 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Running a child process within a deadline and an output limit, for landing and
-//! triggers. Lifecycle plugins are gone: the registry below finds and runs nothing,
-//! and is here until its callers are removed.
+//! Running a child process within a deadline and an output limit, for landing. Plugins are
+//! gone: the registry below finds and runs nothing, and is here until its callers go.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
-use vapor_proto::{PluginActionRequest, PluginActionResponse, PluginInfo, PoolEvent};
 
-const MAX_HOOK_OUTPUT_BYTES: u64 = 1024 * 1024;
 const HOOK_TERMINATE_GRACE: Duration = Duration::from_millis(50);
-/// The longest value a hook gets in one environment variable.
-const MAX_ENV_VALUE_BYTES: usize = 4096;
 
 /// The hook starts as this group's leader. Keep that child unreaped until all
 /// group signals have been sent, so the numeric group ID cannot be reused.
@@ -77,70 +71,13 @@ impl Drop for OwnedHookGroup {
     }
 }
 
-/// The parts of a plugin manifest that callers read. None is ever loaded.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginManifest {
-    pub name: String,
-    pub command: Vec<String>,
-}
-
-pub fn default_plugins_dir(home_dir: &Path) -> PathBuf {
-    home_dir.join(".config").join("vapor").join("plugins")
-}
-
 /// An empty registry.
 #[derive(Debug, Clone, Default)]
 pub struct PluginRegistry {}
 
 impl PluginRegistry {
-    pub fn load_from_dir(_plugins_dir: &Path) -> Self {
-        Self {}
-    }
-
-    pub fn from_manifests(_manifests: Vec<PluginManifest>) -> Self {
-        Self {}
-    }
-
-    pub fn set_daemon_url(&self, _url: impl Into<String>) {}
-
-    pub fn reload(&self) -> usize {
-        0
-    }
-
-    pub fn list_info(&self) -> Vec<PluginInfo> {
-        Vec::new()
-    }
-
-    pub fn capability_provider(&self, _capability: &str) -> Option<PluginManifest> {
-        None
-    }
-
     pub fn active_capability_plugin(&self, _capability: &str) -> Option<String> {
         None
-    }
-
-    pub fn dispatch_event(&self, _event: &PoolEvent) {}
-
-    pub fn has_subscriber(&self, _event_name: &str) -> bool {
-        false
-    }
-
-    pub fn dispatch_payload(
-        &self,
-        _event_name: &str,
-        _payload: String,
-        _env: Vec<(String, String)>,
-    ) {
-    }
-
-    pub async fn invoke_action(
-        &self,
-        capability: &str,
-        _request: &PluginActionRequest,
-    ) -> Result<(String, PluginActionResponse), String> {
-        Err(format!(
-            "no enabled hook plugin provides capability '{capability}'"
-        ))
     }
 
     pub async fn invoke_json_action<Req: Serialize, Resp: DeserializeOwned>(
@@ -151,67 +88,6 @@ impl PluginRegistry {
     ) -> Option<Result<(String, Resp), String>> {
         None
     }
-
-    pub fn record_failure(&self, _name: &str, _error: &str) {}
-
-    pub async fn invoke_raw_action(
-        &self,
-        _capability: &str,
-        _payload: String,
-        _env: Vec<(String, String)>,
-        _max_timeout: Option<Duration>,
-    ) -> Option<Result<(String, String), String>> {
-        None
-    }
-
-    pub async fn test_plugin(
-        &self,
-        _name: &str,
-        _sample_event: &PoolEvent,
-    ) -> Result<String, String> {
-        Err("Plugins were removed from Vapor.".into())
-    }
-}
-
-/// An environment value a hook can take: no NUL bytes, and bounded so a long prompt can
-/// never push the process past the system's argument limit.
-fn env_value(raw: &str) -> String {
-    let mut value: String = raw.chars().filter(|c| *c != '\0').collect();
-    if value.len() > MAX_ENV_VALUE_BYTES {
-        let mut end = MAX_ENV_VALUE_BYTES;
-        while !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        value.truncate(end);
-    }
-    value
-}
-
-/// A task's fields as flat environment variables, so a shell hook needs no JSON parser.
-pub fn task_env(task: &vapor_proto::TaskRecord) -> Vec<(String, String)> {
-    vec![
-        ("VAPOR_TASK_ID".to_string(), env_value(&task.id)),
-        ("VAPOR_TASK_TITLE".to_string(), env_value(&task.title)),
-        ("VAPOR_TASK_PROMPT".to_string(), env_value(&task.prompt)),
-        ("VAPOR_TASK_CWD".to_string(), env_value(&task.cwd)),
-        ("VAPOR_TASK_PROJECT".to_string(), env_value(&task.project)),
-        ("VAPOR_TASK_STATE".to_string(), wire_word(&task.state)),
-        ("VAPOR_TASK_PROVIDER".to_string(), wire_word(&task.provider)),
-        ("VAPOR_TASK_HEADLINE".to_string(), env_value(&task.headline)),
-    ]
-}
-
-/// The snake_case word a wire enum serializes as.
-pub fn wire_word<T: Serialize>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(ToString::to_string))
-        .unwrap_or_default()
-}
-
-/// Decode the chosen text before registered-value checks and display truncation.
-pub(crate) fn name_answer_text(_stdout: &str) -> Result<Option<String>, String> {
-    Ok(None)
 }
 
 pub(crate) struct ProcessOutput {
@@ -223,41 +99,9 @@ pub(crate) struct ProcessOutput {
     pub(crate) stderr_dropped: u64,
 }
 
-/// The program a manifest names. A relative path with a slash (`./namer.sh`) is taken from
-/// the plugin's own folder, so a plugin can be copied anywhere and still find its script; a
-/// bare name is looked up on `PATH`.
-pub(crate) fn resolve_program(program: &str, plugin_dir: Option<&Path>) -> PathBuf {
-    let path = Path::new(program);
-    match plugin_dir {
-        Some(dir) if path.is_relative() && program.contains('/') => dir.join(path),
-        _ => path.to_path_buf(),
-    }
-}
-
-pub(crate) async fn collect_bounded_output(
-    child: &mut Child,
-    stdin_payload: &str,
-    deadline: tokio::time::Instant,
-    name: &str,
-    max_stdout: u64,
-) -> Result<ProcessOutput, String> {
-    collect_output(
-        child,
-        stdin_payload,
-        deadline,
-        name,
-        Keep::Refuse(max_stdout),
-    )
-    .await
-    .map_err(Stopped::into_message)
-}
-
 /// What a process's output beyond its limit does.
 #[derive(Clone, Copy)]
 pub(crate) enum Keep {
-    /// More standard output than this many bytes, or standard error past
-    /// [`MAX_HOOK_OUTPUT_BYTES`], fails the process.
-    Refuse(u64),
     /// Each stream keeps its first this many bytes and counts the rest, which it
     /// reads and drops so the process never blocks on a full pipe.
     Truncate(u64),
@@ -272,19 +116,10 @@ pub(crate) enum Stopped {
     Failed(String),
 }
 
-impl Stopped {
-    pub(crate) fn into_message(self) -> String {
-        match self {
-            Self::TimedOut(message) | Self::Failed(message) => message,
-        }
-    }
-}
-
 /// Reads one stream within `keep`: the bytes kept and how many were dropped.
 pub(crate) async fn read_stream(
     stream: Option<impl tokio::io::AsyncRead + Unpin>,
     keep: Keep,
-    max: u64,
     what: &str,
 ) -> Result<(Vec<u8>, u64), String> {
     let mut buf = Vec::new();
@@ -292,7 +127,6 @@ pub(crate) async fn read_stream(
         return Ok((buf, 0));
     };
     let limit = match keep {
-        Keep::Refuse(_) => max,
         Keep::Truncate(n) => n,
         Keep::Tail(n) => return read_tail(stream, n as usize, what).await,
     };
@@ -304,20 +138,11 @@ pub(crate) async fn read_stream(
     if buf.len() as u64 <= limit {
         return Ok((buf, 0));
     }
-    match keep {
-        Keep::Refuse(_) => Err(if what == "stdout" {
-            format!("plugin stdout exceeds {} MiB", max / (1024 * 1024))
-        } else {
-            "plugin stderr exceeds 1 MiB".into()
-        }),
-        Keep::Truncate(_) | Keep::Tail(_) => {
-            buf.truncate(limit as usize);
-            let rest = tokio::io::copy(&mut taken.into_inner(), &mut tokio::io::sink())
-                .await
-                .map_err(|err| format!("failed reading {what}: {err}"))?;
-            Ok((buf, rest + 1))
-        }
-    }
+    buf.truncate(limit as usize);
+    let rest = tokio::io::copy(&mut taken.into_inner(), &mut tokio::io::sink())
+        .await
+        .map_err(|err| format!("failed reading {what}: {err}"))?;
+    Ok((buf, rest + 1))
 }
 
 /// Reads a stream to its end and keeps its last `keep` bytes, holding at most
@@ -369,10 +194,6 @@ pub(crate) async fn collect_output(
     let child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
-    let max_stdout = match keep {
-        Keep::Refuse(max) => max,
-        Keep::Truncate(_) | Keep::Tail(_) => MAX_HOOK_OUTPUT_BYTES,
-    };
 
     let io_and_wait = async {
         let write_stdin = async {
@@ -393,8 +214,8 @@ pub(crate) async fn collect_output(
 
         let ((), (stdout_bytes, stdout_dropped), (stderr_bytes, stderr_dropped)) = tokio::try_join!(
             write_stdin,
-            read_stream(child_stdout, keep, max_stdout, "stdout"),
-            read_stream(child_stderr, keep, MAX_HOOK_OUTPUT_BYTES, "stderr"),
+            read_stream(child_stdout, keep, "stdout"),
+            read_stream(child_stderr, keep, "stderr"),
         )?;
         // Do not reap while descendants can keep inherited pipes open. A pending
         // wait retains the leader; a completed wait disarms synchronously before
@@ -418,7 +239,7 @@ pub(crate) async fn collect_output(
     let result = match tokio::time::timeout_at(io_deadline, io_and_wait).await {
         Ok(result) => result.map_err(Stopped::Failed),
         Err(_) => Err(Stopped::TimedOut(format!(
-            "plugin '{}' timed out after {}ms",
+            "{} timed out after {}ms",
             name,
             timeout.as_millis()
         ))),
@@ -451,6 +272,8 @@ pub(crate) async fn collect_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::path::{Path, PathBuf};
     #[cfg(unix)]
     use std::process::Stdio;
     #[cfg(unix)]
@@ -506,18 +329,17 @@ mod tests {
             .spawn()
             .unwrap();
         assert!(child.id().is_some());
-        let result = collect_bounded_output(
+        let result = collect_output(
             &mut child,
             "{}",
             tokio::time::Instant::now() + Duration::from_millis(40),
             "blocked-router",
-            MAX_HOOK_OUTPUT_BYTES,
+            Keep::Truncate(1024),
         )
         .await;
         assert!(
-            matches!(result, Err(ref error) if error.contains("timed out")),
-            "unexpected hook result: {:?}",
-            result.as_ref().err()
+            matches!(result, Err(Stopped::TimedOut(_))),
+            "a process past its deadline must be reported as timed out"
         );
         assert!(
             child.try_wait().unwrap().is_some(),
@@ -631,19 +453,18 @@ with socket.socket(socket.AF_UNIX) as connection:
             let tmp = TempDir::new("d");
             let (mut child, mut connection, marker) =
                 spawn_descendant_fixture(&tmp, ignore_termination).await;
-            let result = collect_bounded_output(
+            let result = collect_output(
                 &mut child,
                 "{}",
                 tokio::time::Instant::now() + Duration::from_millis(40),
                 "descendant-router",
-                MAX_HOOK_OUTPUT_BYTES,
+                Keep::Truncate(1024),
             )
             .await;
             assert_descendant_stopped(&mut connection, &marker).await;
             assert!(
-                matches!(result, Err(ref error) if error.contains("timed out")),
-                "unexpected hook result: {:?}",
-                result.as_ref().err()
+                matches!(result, Err(Stopped::TimedOut(_))),
+                "a process past its deadline must be reported as timed out"
             );
             assert!(child.try_wait().unwrap().is_some());
         }
@@ -677,12 +498,12 @@ with socket.socket(socket.AF_UNIX) as connection:
 
         let tmp = TempDir::new("d");
         let (mut child, mut connection, marker) = spawn_descendant_fixture(&tmp, true).await;
-        let mut operation = Box::pin(collect_bounded_output(
+        let mut operation = Box::pin(collect_output(
             &mut child,
             "{}",
             tokio::time::Instant::now() + Duration::from_secs(30),
             "cancelled-router",
-            MAX_HOOK_OUTPUT_BYTES,
+            Keep::Truncate(1024),
         ));
         let pending =
             std::future::poll_fn(|cx| Poll::Ready(operation.as_mut().poll(cx).is_pending())).await;

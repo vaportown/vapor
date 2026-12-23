@@ -1413,6 +1413,10 @@ impl LivePty {
         }
         cmd.args(&spec.argv);
         cmd.cwd(&spec.cwd);
+        if provider == ProviderKind::Claude {
+            // The shell, or the session that this one starts in, can name another login's folder.
+            cmd.env_remove("CLAUDE_CONFIG_DIR");
+        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -3999,6 +4003,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut active,
                         &chunk,
                         self.config.answer_status_query,
+                        &mut approver,
                     );
                     context.titles.feed(&chunk);
 
@@ -5418,7 +5423,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &context.facts,
                     &active.modes,
                 ) {
-                    let written = active.send_keys_if(key, || selection.current());
+                    let written = active.send_keys_if(key, || {
+                        selection.current() && approver.person_key_current(Instant::now)
+                    });
                     approver.person_key_written(written);
                 }
                 if let Some((approval_id, prompt)) =
@@ -7126,7 +7133,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if !vapor_providers::host_identity::local_enrollment(account, install.as_ref(), &hostname) {
             return false;
         }
-        let profile = claude_profile_dir(account);
+        let profile = claude::login_folder(account);
         if let Some(dir) = profile.as_deref() {
             if !dir.is_dir() {
                 return false;
@@ -7541,7 +7548,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // would move, so the client is not asked about it.
         pty.login_lookup = (resumes && pty.copier.enabled()).then(|| LoginLookup {
             file: file_login,
-            client: claude_profile_dir(&pty.account).map(|profile| {
+            client: claude::login_folder(&pty.account).map(|profile| {
                 (
                     LoginKey {
                         account: pty.account.id.clone(),
@@ -9793,24 +9800,9 @@ fn default_handoff_dir() -> PathBuf {
 
 /// The email address a Claude harness's profile is signed in to, when it can be read.
 fn claude_login(account: &AccountRecord) -> Option<String> {
-    let dir = claude_profile_dir(account);
+    let dir = claude::login_folder(account);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     claude::signed_in_email(dir.as_deref(), home.as_deref())
-}
-
-/// The folder a Claude harness's profile is named by: its own, or `CLAUDE_CONFIG_DIR`.
-/// `None` for the client's default profile.
-fn claude_profile_dir(account: &AccountRecord) -> Option<PathBuf> {
-    account
-        .config_dir
-        .as_deref()
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-        })
 }
 
 fn claude_launch_skips_auth_check(extra_args: &[String]) -> bool {
@@ -10010,9 +10002,9 @@ pub(crate) fn provider_config_dir(
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
     match provider {
-        ProviderKind::Claude => own
-            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-            .or_else(|| home.map(|h| h.join(".claude"))),
+        ProviderKind::Claude => {
+            claude::login_folder(account).or_else(|| home.map(|h| h.join(".claude")))
+        }
         ProviderKind::Codex => own
             .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
             .or_else(|| home.map(|h| h.join(".codex"))),
@@ -12603,6 +12595,74 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_replaced_and_restored_in_one_read_needs_another_answer() {
+        use crate::approvals::{ApprovalMode, answers::Answers};
+        use vapor_notify::menu::Answer;
+        use vapor_vt::samples::{CLAUDE_COMMAND_APPROVAL as MENU, CLAUDE_WORKING};
+
+        for (chunk, replaced) in [
+            (format!("{CLAUDE_WORKING}{MENU}"), true),
+            (format!("{}{MENU}", different_menu(MENU)), true),
+            (
+                format!("\x1b[?2026h{CLAUDE_WORKING}\x1b[?2026l{MENU}"),
+                true,
+            ),
+            ("\x1b[5;2Htest\x1b[5;2Hecho".to_owned(), true),
+            // The terminal never displayed this work frame.
+            (
+                format!("\x1b[?2026h{CLAUDE_WORKING}{MENU}\x1b[?2026l"),
+                false,
+            ),
+        ] {
+            let (mut pty, _reader, written, pace) = idle_handoff_client();
+            let answers = Answers::default();
+            let reports = answers.subscribe();
+            let mut approver = Approver::new(ApprovalMode::Off, SessionId("s".into()), pace)
+                .with_answers(answers.clone());
+            let start = Instant::now();
+            pty.draw(MENU.as_bytes());
+            let pass = |pty: &mut LivePty, approver: &mut Approver, ms| {
+                let at = start + Duration::from_millis(ms);
+                terminal_step(approver, pty, at);
+                let view = ScreenView::read(pty);
+                let frame = pty.approval_frame(&view, at);
+                if let Some(key) =
+                    approver.person_key(at, frame, true, &SessionFacts::default(), &pty.modes)
+                {
+                    let sent = pty.send_keys_if(key, || {
+                        assert!(pty.writer.try_lock().is_err());
+                        approver.person_key_current(|| at)
+                    });
+                    approver.person_key_written(sent);
+                }
+            };
+            pass(&mut pty, &mut approver, 0);
+            pass(&mut pty, &mut approver, 50);
+            let first = reports.borrow().menu.as_ref().unwrap().id;
+            answers.give(Answer {
+                id: first,
+                allow: true,
+            });
+            pty.reads.fetch_add(1, Ordering::Release);
+            LimitTurns::default().absorb_output(&mut pty, chunk.as_bytes(), false, &mut approver);
+            pass(&mut pty, &mut approver, 60);
+            pass(&mut pty, &mut approver, 110);
+            let report = reports.borrow();
+            assert_eq!(
+                report.took.map(|t| (t.id, t.pressed)),
+                Some((first, !replaced))
+            );
+            if replaced {
+                assert_eq!(written.text(), "");
+                assert!(report.menu.as_ref().unwrap().id > first);
+            } else {
+                assert_eq!(written.text(), "\r");
+                assert!(report.menu.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn a_queued_frame_cannot_confirm_enter_by_showing_a_different_menu() {
         use crate::approvals::{ApprovalMode, ApproverStep};
         let (mut pty, _reader, _written, pace) = idle_handoff_client();
@@ -14284,6 +14344,87 @@ mod tests {
             .expect("session runs");
         let told = told.lock().unwrap().clone();
         (out.text(), told)
+    }
+
+    #[test]
+    fn a_claude_session_uses_its_logins_folder_and_never_an_inherited_one() {
+        const TEST: &str =
+            "swap::tests::a_claude_session_uses_its_logins_folder_and_never_an_inherited_one";
+        const CHILD: &str = "VAPOR_TEST_CLAUDE_FOLDER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // A person's shell can name their own folder. In a session, the variable names the
+            // folder of that session's login.
+            for session in [None, Some("claude:outer")] {
+                let home = tempfile::tempdir().unwrap();
+                let path = format!("{}:/usr/bin:/bin", home.path().display());
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env_clear()
+                    .envs([(CHILD, "1"), ("PATH", path.as_str())])
+                    .env("HOME", home.path())
+                    .env("CLAUDE_CONFIG_DIR", home.path().join("inherited"));
+                if let Some(id) = session {
+                    child.env("VAPOR_ACCOUNT_ID", id);
+                }
+                let ended = child.output().unwrap();
+                let said = String::from_utf8_lossy(&ended.stdout);
+                let failed = String::from_utf8_lossy(&ended.stderr);
+                assert!(
+                    ended.status.success() && said.contains("1 passed"),
+                    "{session:?}\n{said}\n{failed}"
+                );
+            }
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let [own, work, inherited] = [".claude", "work", "inherited"].map(|name| home.join(name));
+        for folder in [&own, &work, &inherited] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        // On a Mac, the login that `claude` makes in `~/.claude` is there only while no folder
+        // is named.
+        write_script(
+            &home.join("claude"),
+            r#"#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+    [ "$CLAUDE_CONFIG_DIR" != "$HOME/.claude" ] || { echo '{"loggedIn":false}'; exit 1; }
+    echo '{"loggedIn":true,"authMethod":"claude.ai","email":"ann@example.com"}'
+    exit 0
+fi
+printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
+"#,
+        );
+        let login = |folder: Option<&Path>| {
+            let mut account = claude_account("claude:a", &home, AccountReadiness::Ready);
+            account.config_dir = folder.map(|folder| folder.to_string_lossy().into_owned());
+            account
+        };
+        let used = |folder: Option<&Path>| {
+            let store = LocalPoolStore::in_memory();
+            store.upsert_account(login(folder)).unwrap();
+            let out = BufWriter::default();
+            let config = RunnerConfig::new(ProviderKind::Claude, home.to_string_lossy());
+            PtySessionRunner::new(config, store)
+                .run_with_writer(out.clone(), None)
+                .expect("session runs");
+            let text = out.text();
+            let folder = text.split("FOLDER:").nth(1).expect("the client started");
+            folder.split(':').next().unwrap().to_owned()
+        };
+        assert_eq!(used(Some(&work)), work.to_string_lossy());
+        assert_eq!(used(Some(&own)), "none");
+        // Vapor 0.7 could save a login without its folder. Its sessions use the shell's.
+        let in_a_session = std::env::var_os("VAPOR_ACCOUNT_ID").is_some();
+        let (expected, conversations) = match in_a_session {
+            true => ("none".to_owned(), &own),
+            false => (inherited.to_string_lossy().into_owned(), &inherited),
+        };
+        assert_eq!(used(None), expected);
+        assert_eq!(
+            provider_config_dir(&login(None), ProviderKind::Claude).as_ref(),
+            Some(conversations)
+        );
     }
 
     #[test]
