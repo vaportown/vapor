@@ -1,0 +1,48 @@
+# Use the same instructions on every login
+
+When a session moves to another login at a usage limit, it keeps your instructions, permission rules, skills, and MCP servers. The logins that you add in Vapor use the files of your first one. That is `~/.claude` for Claude Code and `~/.codex` for Codex.
+
+A login can also have files of its own, for example because you used it before you had Vapor. `vapor doctor` names what differs.
+
+```text
+⚠ claude:work has its own CLAUDE.md and 2 skills. A session that moves there works by other rules.
+  Open claude:work under Usage in Vapor, and choose Share or Keep separate.
+```
+
+## Share a login that has its own files
+
+Vapor asks under **Needs you** before it changes such a login. With **Keep**, the login keeps its files, and sessions move there as before. To change your mind later, open the login under **Usage** and choose **Share…**.
+
+After **Use them** or **Share**, Vapor waits until no session runs on that login. Then it takes three steps:
+
+1. It adds what Claude Code learned there about your projects to the first login. When a note has the same name and other text, Vapor keeps both.
+2. It moves the login's own files into the folder `before-sharing` beside them. It deletes nothing.
+3. It links to the files of the first login. A permission rule that you add on one login counts on all of them.
+
+To give every login a new rule or skill, add it to the folder of the first one. In a session on another login, `claude mcp add` adds a server to that login only. To have the server everywhere, run the command in a terminal where `CLAUDE_CONFIG_DIR` isn't set.
+
+## Keep a work login separate
+
+Your employer may pay for one login and have its own rules for it. Open that login under **Usage** and choose **Keep separate…**. It gets its own files back, and no session moves there or away.
+
+At a limit, Vapor can claim a free reset for its sessions. Otherwise they wait for that login. Only that login reviews their requests and writes their summaries. If it has no room, the requests wait for you.
+
+Vapor starts a session there only if you ask for it, or if the client has no other login. Choose **New session** on the login's page, or name its folder in the terminal.
+
+```sh
+CLAUDE_CONFIG_DIR=~/.claude-work vapor claude
+```
+
+The session runs in the terminal where you type the command. For Codex, set `CODEX_HOME`. `vapor harness ls` shows the folder of each login.
+
+## What the logins share
+
+| Client | Shared | Stays with each login |
+| --- | --- | --- |
+| Claude Code | `CLAUDE.md`, `settings.json`, `keybindings.json`, rules, skills, agents, commands, hooks, output styles, themes, workflows, plugins, MCP servers, and memory | Sign-ins, history, memory of subagents, and skills from claude.ai |
+| Codex | `AGENTS.md`, `config.toml` with its MCP servers, profiles, rules, skills, agents, prompts, hooks, and plugins | Sign-ins, history, and memories |
+| Antigravity | All of its files, because one login is active at a time | The sign-in |
+
+A server that needs a sign-in asks for it once on each login.
+
+A setting can belong to one login, such as an API key or another service. If either login has one in `settings.json` or `config.toml`, each keeps its own file, and `vapor doctor` names it. Write the permission rules that you need on both into both files.

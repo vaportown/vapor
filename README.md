@@ -46,6 +46,8 @@ After you add a login, review [what Vapor does by itself](docs/settings.md). Pre
 
 A login is one subscription set up on this machine. Commands call it a harness. Two logins of the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
 
+A login that you add uses the instructions, permission rules, tools, and memory of your first login of that client, so a session keeps them when it moves. You can [keep a work login separate](docs/logins.md).
+
 To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
 
 ```sh
@@ -76,7 +78,7 @@ To start Claude Code yourself, name it directly.
 vapor claude
 ```
 
-In a Rex pane, the session runs right there. In another terminal, it opens in a new tab in Rex, with the same folder and options. The tab has Rex's environment, so variables that you set in the other terminal don't come along. Add `--here` to run it in that terminal, for example over SSH. A command without a screen, such as `vapor claude -p`, runs where you type it.
+In a Rex pane, the session runs right there. In another terminal, it opens in a new tab in Rex, with the same folder and options. The tab has Rex's environment, so variables that you set in the other terminal don't come along. If `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names a [separate login](docs/logins.md), the session runs in that terminal, on that login. Add `--here` to run any session in that terminal, for example over SSH. A command without a screen, such as `vapor claude -p`, runs where you type it.
 
 `vapor claude --continue` opens the last conversation in this folder, whichever login has it. It runs with the model, effort, and ultracode setting that it last had.
 
@@ -94,7 +96,7 @@ Run `vapor codex --approvals off` to review requests yourself in one session. To
 
 ### At a usage limit
 
-By default, Vapor can claim a free reset or move the session to another login of the same client. If none has room, it tries another client. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. OpenCode sessions stay with the model you chose.
+By default, Vapor can claim a free reset or move the session to another login of the same client. If none has room, it tries another client. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. A session on a [separate login](docs/logins.md) stays there, too. OpenCode sessions stay with the model you chose.
 
 A Claude Code session opens the same conversation on its next Claude login. Vapor asks it to continue a turn that was cut off, then sends the messages that waited in the client. It types nothing after a finished answer. If the conversation doesn't open, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
 
