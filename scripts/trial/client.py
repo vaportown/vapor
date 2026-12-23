@@ -103,6 +103,9 @@ MODELS = {
     "agy": ["gemini-4-carbon", "gemini-4-neon", "gemini-helium"],
 }
 EFFORT = next((a.split("=", 1)[1].strip(chr(34)) for a in sys.argv if a.startswith("model_reasoning_effort=")), "high")
+# Claude Code writes both into its conversation: the level with each answer, and a row of its own when a turn starts with ultracode.
+LEVEL = next((b for a, b in zip(sys.argv, sys.argv[1:]) if a == "--effort"), "medium")
+ULTRACODE = any('"ultracode":true' in b.replace(" ", "") for a, b in zip(sys.argv, sys.argv[1:]) if a == "--settings")
 LEVELS = {"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
           "agy": ["low", "medium", "high", "xhigh"]}
 
@@ -460,6 +463,10 @@ class Client:
                 "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
                 "usage": {"input_tokens": 1200, "output_tokens": 180, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}
             rows = [self.owner(), row] if new else [row]
+            if who == "user" and ULTRACODE:
+                rows.insert(-1, self.row(type="attachment", attachment={"type": "ultra_effort_enter"}))
+            elif who != "user":
+                row.update({"perTurnEffort": LEVEL, **({} if limit else {"effort": LEVEL})})
             if limit:
                 row.update({"isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429, "apiError": "usage_limit_reached",
                             "message": {"model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": text}]}})
