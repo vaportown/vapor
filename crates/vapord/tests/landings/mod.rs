@@ -2863,6 +2863,7 @@ async fn an_accepted_cancel_waits_until_github_answers() {
 // stays the same. It is still the request that Vapor made for this session.
 #[tokio::test]
 async fn a_cancel_after_a_push_withdraws_the_merge_that_vapor_asked_for() {
+    let mut merges = Vec::new();
     for push_was_read in [false, true] {
         let mut world = World::new("cancel-after-push").await;
         world.session("w1").await;
@@ -2880,11 +2881,9 @@ async fn a_cancel_after_a_push_withdraws_the_merge_that_vapor_asked_for() {
         let path = format!("/v1/landings/{id}");
         world.call("DELETE", &path, None).await;
         world.tick().await;
-        assert!(
-            !auto_merge(&world),
-            "the cancelled pull request merges; push read first: {push_was_read}"
-        );
+        merges.push((push_was_read, auto_merge(&world)));
     }
+    assert_eq!(merges, [(false, false), (true, false)]);
 }
 
 // Version 0.7.85 left the merge to GitHub, which merged on the approval, whenever it

@@ -6942,48 +6942,26 @@ mod tests {
         assert!(!summary.contains("job/9002"), "{summary}");
     }
 
-    // GitHub names the event after the merge method: pull requests 782, 784, 786, and
-    // 794 of this repository each have one AutoSquashEnabledEvent and nothing else. A
-    // query for the merge type alone gets an empty list, and no cancel can ever prove
-    // that the request was Vapor's own.
+    // With a merge queue GitHub records an AutoMergeEnabledEvent for a squash too:
+    // n8n-io/n8n pull requests 48526, 48540, and 48567, and MetaMask/metamask-extension
+    // 48577, 48645, 48716, and 48742. The method belongs to the queue there, so GitHub
+    // ignores the one that Vapor asks for.
     #[test]
-    fn the_enable_event_is_asked_for_by_the_name_that_github_gives_it() {
-        for (method, item, kind) in [
-            (
-                MergeMethod::Squash,
-                "AUTO_SQUASH_ENABLED_EVENT",
-                "AutoSquashEnabledEvent",
-            ),
-            (
-                MergeMethod::Merge,
-                "AUTO_MERGE_ENABLED_EVENT",
-                "AutoMergeEnabledEvent",
-            ),
-            (
-                MergeMethod::Rebase,
-                "AUTO_REBASE_ENABLED_EVENT",
-                "AutoRebaseEnabledEvent",
-            ),
-        ] {
-            let query = &merge_args("PR_84", HEAD, method)[3];
-            assert!(
-                query.contains(item) && query.contains(kind),
-                "{method:?}: {query}"
+    fn a_squash_on_a_repository_with_a_merge_queue_can_be_recalled() {
+        let path = "/data/enablePullRequestAutoMerge/pullRequest";
+        for method in ["SQUASH", "MERGE"] {
+            let mut reply = github_merge_reply(MergeMethod::Squash, "2026-01-02T03:04:59Z");
+            let pr = reply.pointer_mut(path).unwrap();
+            pr["autoMergeRequest"]["mergeMethod"] = method.into();
+            pr["timelineItems"]["nodes"][0]["__typename"] = "AutoMergeEnabledEvent".into();
+            let pr = pr.clone();
+            assert_eq!(
+                merge_receipt(&reply, 20, HEAD, MergeMethod::Squash).as_deref(),
+                Some("event-1"),
+                "{method}"
             );
+            assert_eq!(merge_event(&pr, None).as_deref(), Some("event-1"));
         }
-    }
-
-    // vercel/next.js pull request 103623: enabledAt 18:17:04, createdAt 18:17:05. One
-    // squash request in eleven has such a pair.
-    #[test]
-    fn an_enable_event_written_a_second_later_is_still_the_receipt() {
-        let mut value: Value = serde_json::from_str(PR_OPEN).unwrap();
-        value["autoMergeRequest"] = serde_json::json!({"enabledAt":"2026-12-19T18:17:04Z"});
-        value["timelineItems"] =
-            serde_json::json!({"nodes":[{"id":"event-1","createdAt":"2026-12-19T18:17:05Z"}]});
-        let reply =
-            serde_json::json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":value}}});
-        assert_eq!(merge_receipt(&reply, 20, HEAD).as_deref(), Some("event-1"));
     }
 
     // rust-lang/rust-clippy pull request 18238: GitHub returns both runs of `changelog`
