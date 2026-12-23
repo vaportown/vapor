@@ -34,5 +34,3 @@ pub use naming::{
 };
 pub use ranking::{RankKey, is_five_hour_demoted, rank_accounts, rank_key};
 pub use rotation::InPlaceRotation;
-
-// A change in the crate that everything else needs, to time the check. It goes again.
