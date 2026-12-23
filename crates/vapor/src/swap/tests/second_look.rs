@@ -545,3 +545,197 @@ fn the_running_login_takes_priority_over_a_ready_spare() {
         assert_eq!(lease.map(|lease| lease.account_id), expected);
     }
 }
+
+/// Every moment of the installed clients at a limit, up to the byte where each was recorded:
+/// may Vapor type the sentence there?
+#[test]
+fn second_look_the_sentence_goes_into_each_recorded_wait_and_into_no_menu() {
+    #[derive(Debug, PartialEq)]
+    enum Now {
+        /// The editor is empty and the client waits.
+        Type,
+        /// A menu stands there. Vapor has to answer it first.
+        Menu,
+        /// Codex offers a smaller model over the refusal.
+        Offer,
+    }
+    use Now::{Menu, Offer, Type};
+    let claude = ProviderKind::Claude;
+    let codex = ProviderKind::Codex;
+    let agy = ProviderKind::Antigravity;
+    let mut wrong = Vec::new();
+    for (provider, scene, at, size, expected) in [
+        (claude, "claude-week-claimed", 5689, (40, 120), Menu),
+        (claude, "claude-week-claimed", 7404, (40, 120), Type),
+        (claude, "claude-week-auto", 4760, (40, 120), Type),
+        (claude, "claude-week-again", 6194, (40, 120), Type),
+        (claude, "claude-week-again", 13767, (40, 120), Menu),
+        (claude, "claude-credits-nothing", 5043, (40, 120), Menu),
+        (claude, "claude-credits-agents", 9211, (40, 120), Menu),
+        (claude, "claude-credits-workflow", 7218, (40, 120), Menu),
+        (claude, "claude-helpers-agents", 9302, (40, 120), Menu),
+        (claude, "claude-helpers-agents", 17869, (40, 120), Type),
+        (claude, "claude-helpers-workflow", 7352, (40, 120), Menu),
+        (claude, "claude-helpers-workflow", 9218, (40, 120), Type),
+        (
+            claude,
+            "claude-title-and-status-line",
+            6734,
+            (40, 120),
+            Type,
+        ),
+        (claude, "claude-copied-wide", 8327, (40, 120), Type),
+        (claude, "claude-copied-narrow", 9419, (24, 80), Type),
+        (claude, "claude-copied-cut", 9329, (24, 80), Type),
+        (claude, "claude-opus-limit", 3961, (40, 120), Menu),
+        (codex, "codex-limit", 21866, (40, 120), Offer),
+        (codex, "codex-limit", 24007, (40, 120), Type),
+        (codex, "codex-limit-keep-model", 23182, (40, 120), Type),
+        (codex, "codex-limit-keep-model", 24642, (40, 120), Type),
+        (codex, "codex-limit-no-offer", 21411, (40, 120), Type),
+        (codex, "codex-week-limit", 21499, (40, 120), Offer),
+        (codex, "codex-week-limit", 23520, (40, 120), Type),
+        (codex, "codex-helpers", 24941, (40, 120), Type),
+        (codex, "codex-helpers", 25141, (40, 120), Type),
+        (codex, "codex-choices-in-place", 27633, (40, 120), Type),
+        (agy, "agy-quota-pro", 10089, (40, 120), Type),
+        (agy, "agy-quota-ultra", 10264, (40, 120), Type),
+        (agy, "agy-quota", 10068, (40, 120), Type),
+        (agy, "agy-quota-typed", 10_039, (40, 120), Type),
+        (agy, "agy-third-party-week", 10_134, (40, 120), Type),
+        (agy, "agy-third-party-five", 10253, (40, 120), Type),
+    ] {
+        let folder = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../vapor-vt/tests/fixtures/limits"
+        );
+        let raw = fs::read(format!("{folder}/{scene}.raw")).unwrap();
+        let (mut client, _output, _written, _) = idle_handoff_client();
+        client.provider = provider;
+        client.account.provider = provider;
+        client.screen = VtScreen::new(size.0, size.1, SCREEN_SCROLLBACK);
+        for chunk in raw[..at].chunks(4096) {
+            client.draw(chunk);
+        }
+        let view = ScreenView::read(&client);
+        let found = match (client.can_continue(&view), client.codex_model_offer()) {
+            (true, false) => Type,
+            (false, true) => Offer,
+            (false, false) => Menu,
+            (true, true) => panic!("{scene} at {at}: both"),
+        };
+        if found != expected {
+            wrong.push(format!(
+                "{scene} at {at}: {found:?} instead of {expected:?}, read as {:?}, turn {:?}, report {:?}",
+                view.classification,
+                client.turn_activity(),
+                client.native_activity()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each recorded client draws the sentence where it drew mine. Then Enter has to follow.
+#[test]
+fn second_look_each_recorded_client_gets_the_sentence_and_enter() {
+    /// Draws what was typed as soon as it was typed.
+    struct Echo {
+        written: BufWriter,
+        reader: ScriptedReader,
+        frames: Vec<String>,
+    }
+    impl Write for Echo {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = self.written.write(bytes)?;
+            if self.written.text().contains(CONTINUE_PROMPT) {
+                for frame in std::mem::take(&mut self.frames) {
+                    let _ = self.reader.send(PtyEvent::Output(frame.into_bytes()));
+                }
+            }
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let end = 3 + CONTINUE_PROMPT.len();
+    let claude = |down: usize, row: usize| {
+        vec![format!(
+            "\x1b[?2026h\x1b[H\r\x1b[2C\x1b[{down}B{CONTINUE_PROMPT}\x1b[7m \x1b[27m\x1b[40;1H\x1b[{row};{end}H\x1b[?2026l"
+        )]
+    };
+    let codex = vec![
+        "\x1b[?2026h\x1b[39m\x1b[49m\x1b[0m\x1b[37;3H\x1b[?25h\x1b[?2026l".to_owned(),
+        format!(
+            "\x1b]7501;state=idle:app=codex\x1b\\\x1b[?2026h\x1b[?25l\x1b[37;3H{CONTINUE_PROMPT}\
+             \x1b[40;3H \x1b[40;5H   \x1b[40;9H      \x1b[40;16H \x1b[40;18H \x1b[40;20H   \
+             \x1b[40;24H         \x1b[39m\x1b[49m\x1b[0m\x1b[37;{end}H\x1b[?25h\x1b[?2026l"
+        ),
+    ];
+    let (first, rest) = CONTINUE_PROMPT.split_at(1);
+    let agy = vec![
+        format!("\x1b[?2026h{first}\x1b[?2026l"),
+        format!(
+            "\x1b[?2026h{rest}\n\n\r\x1b[96C\x1b[1K \x1b[2mG\x1b[m\x1b[2A\r\x1b[{}C\x1b[?2026l",
+            end - 1
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (provider, scene, at, frames) in [
+        (
+            ProviderKind::Claude,
+            "claude-week-claimed",
+            7404,
+            claude(35, 36),
+        ),
+        (
+            ProviderKind::Claude,
+            "claude-helpers-agents",
+            17869,
+            claude(31, 32),
+        ),
+        (ProviderKind::Codex, "codex-limit", 24007, codex.clone()),
+        (ProviderKind::Codex, "codex-week-limit", 23520, codex),
+        (ProviderKind::Antigravity, "agy-quota-pro", 10089, agy),
+    ] {
+        let folder = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../vapor-vt/tests/fixtures/limits"
+        );
+        let raw = fs::read(format!("{folder}/{scene}.raw")).unwrap();
+        let (mut client, reader, written, _) = idle_handoff_client();
+        client.provider = provider;
+        client.account.provider = provider;
+        client.screen = VtScreen::new(40, 120, SCREEN_SCROLLBACK);
+        for chunk in raw[..at].chunks(4096) {
+            client.draw(chunk);
+        }
+        client.writer = Arc::new(Mutex::new(Box::new(Echo {
+            written: written.clone(),
+            reader,
+            frames,
+        })));
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut config = RunnerConfig::new(provider, "/work");
+        config.pace.enter_delay = Duration::from_millis(1);
+        let sent = client
+            .continue_the_turn(&mut io::sink(), router.typing(), &config)
+            .unwrap();
+        let shows = client.shows_prompt(CONTINUE_PROMPT);
+        if !sent || !shows || !written.text().ends_with('\r') {
+            let rows = client.screen.visible_lines();
+            let rows: Vec<_> = rows.iter().filter(|row| !row.trim().is_empty()).collect();
+            wrong.push(format!(
+                "{scene}: sent {sent}, shows it {shows}, typed {:?}\n{}",
+                written.text(),
+                rows[rows.len().saturating_sub(9)..]
+                    .iter()
+                    .map(|row| row.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
