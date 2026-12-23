@@ -521,8 +521,20 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
     }
     assert_eq!(claim(), None);
     set(MissionAct::Resume);
+    let delivery = |session: &str, key: &str| db.mission_delivery(session, key, NOW).unwrap();
+    assert_eq!(delivery("worker", &key), Delivery::Unconfirmed);
     assert_eq!(claim(), Some((key.clone(), put.text.into())));
+    assert_eq!(delivery("worker", &key), Delivery::Claimed);
+    let expired = NOW + crate::landings::INBOX_CLAIM_SECS;
+    assert_eq!(
+        db.mission_delivery("worker", &key, expired).unwrap(),
+        Delivery::Unconfirmed
+    );
     assert!(db.inbox_settle("wrapper", &key, "sent", NOW).unwrap());
+    assert_eq!(delivery("worker", &key), Delivery::Delivered);
+    assert_eq!(delivery("other", &key), Delivery::Unconfirmed);
+    assert_eq!(delivery("worker", &next), Delivery::Unconfirmed);
+    assert_eq!(delivery("worker", "msg/1"), Delivery::Unconfirmed);
     assert_eq!(claim(), None);
 
     // An archive can close the worker and move the words to its next prompt.

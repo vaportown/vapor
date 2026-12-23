@@ -800,10 +800,19 @@ impl Week {
             }
             Do::Type { session, key, .. } => {
                 let (hears, next) = (self.chance(85), now + self.within(1, 100));
-                let session = self.sessions.get_mut(&session)?;
-                let idle = matches!(session.doing, Doing::Idle { .. });
-                if self.typed.insert(key) && idle && hears {
-                    session.next = Some(next);
+                let target = self.sessions.get_mut(&session)?;
+                let idle = matches!(target.doing, Doing::Idle { .. });
+                let workers = &mut self.missions[i].manager.workers;
+                let tell = workers
+                    .iter_mut()
+                    .find(|w| w.session.as_ref() == Some(&session))
+                    .and_then(|w| w.tell.as_mut())
+                    .expect("a saved instruction");
+                assert_eq!(tell.key, key);
+                assert!(!tell.delivered, "a confirmed instruction went out again");
+                if self.typed.insert(key) && idle && (hears || !self.faults) {
+                    tell.delivered = true;
+                    target.next = Some(next);
                 }
                 None
             }
@@ -1098,6 +1107,51 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     week.run(3).map_err(|why| say(&week, why))?;
     week.recovered().map_err(|why| say(&week, why))?;
     Ok(week.kinds)
+}
+
+// [missions.recover]
+#[test]
+fn a_follow_up_survives_an_unrelated_turn_and_finishes_only_once() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    let id = "m-0-w1";
+    week.asks(0, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.goes_on(id);
+    week.keeps()?;
+    week.asks(0, &tell("w1"));
+    week.look(0, |view| view.look())?;
+    let key = week.missions[0].manager.workers[0]
+        .tell
+        .as_ref()
+        .unwrap()
+        .key
+        .clone();
+    // The daemon stopped before queuing. The person starts a turn instead.
+    week.stops();
+    week.goes_on(id);
+    week.now = week.daemon;
+    week.keeps()?;
+    assert!(week.typed.is_empty());
+    week.goes_on(id);
+    week.keeps()?;
+    assert_eq!(week.typed, BTreeSet::from([key]));
+    // The wrapper delivers, the follow-up finishes, and Rex disappears
+    // before the next daemon sees any of them.
+    week.stops();
+    week.goes_on(id);
+    week.goes_on(id);
+    let session = week.sessions.get_mut(id).unwrap();
+    session.alive = false;
+    session.does(Doing::Closed(How::Lost), week.now, None);
+    week.now = week.daemon;
+    week.keeps()?;
+    let worker = &week.missions[0].manager.workers[0];
+    assert!(!worker.owes && worker.tell.is_none());
+    assert_eq!(worker.panes, 1);
+    Ok(())
 }
 
 #[test]

@@ -100,6 +100,14 @@ pub struct NewQuestion {
     pub choices: Vec<String>,
 }
 
+/// What the wrapper has acknowledged for one instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Unconfirmed,
+    Claimed,
+    Delivered,
+}
+
 /// A mission, as the manager reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Managed {
@@ -1014,6 +1022,34 @@ impl VaporStore {
         Ok(self.managed(Some(id))?.pop())
     }
 
+    /// Only the wrapper can confirm delivery. A queue entry or a claim alone
+    /// doesn't mean the text reached the client.
+    pub fn mission_delivery(
+        &self,
+        session: &str,
+        key: &str,
+        now: Secs,
+    ) -> Result<Delivery, String> {
+        self.read_missions(|conn| {
+            let rows = conn.query_cached(
+                "SELECT state,claimed_at FROM session_inbox WHERE id=?1 AND session=?2
+                 AND source='mission'",
+                &[key.into(), session.into()],
+            )?;
+            Ok(match rows.first() {
+                Some(row) if row.text(0) == "delivered" => Delivery::Delivered,
+                Some(row)
+                    if row.text(0) == "claimed"
+                        && now.saturating_sub(row.get_u64(1))
+                            < crate::landings::INBOX_CLAIM_SECS =>
+                {
+                    Delivery::Claimed
+                }
+                _ => Delivery::Unconfirmed,
+            })
+        })
+    }
+
     /// Managers whose workers may be using the same folder. A mission can still
     /// have a worker there even when we can't read its schedule or log.
     pub fn other_mission_managers(&self, mission: &MissionRecord) -> Result<Vec<String>, String> {
@@ -1187,6 +1223,7 @@ pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bo
             worker["stage"] == "open"
                 && worker["session"] == session
                 && worker["owes"].as_bool() == Some(true)
+                && worker["tell"]["delivered"] != true
                 && worker["tell"]["key"] == key
                 && worker["tell"]["at"].is_u64()
         })

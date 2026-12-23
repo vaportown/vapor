@@ -243,15 +243,21 @@ pub enum Why {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tell {
     pub text: String,
-    /// When it was typed.
+    /// When the current wait for delivery began.
     #[serde(default)]
     pub at: Option<Secs>,
     /// The key under which it was typed.
     #[serde(default)]
     pub key: String,
-    /// The worker's newest finished turn at that time.
+    /// The newest finished turn before delivery.
     #[serde(default)]
     pub after: Option<String>,
+    /// A live claim can still be settled. Recheck it on every read.
+    #[serde(skip)]
+    pub claimed: bool,
+    /// The wrapper confirmed receipt of this key in this session.
+    #[serde(default)]
+    pub delivered: bool,
 }
 
 /// What the program does about the mission's chat. The mission carries on without it.
@@ -574,7 +580,8 @@ impl Worker {
 
     /// Keeps what it was told for its next pane.
     fn keep_words(&mut self) {
-        let told = self.tell.take().map(|t| t.text);
+        // Resume a delivered instruction in its conversation without repeating it.
+        let told = self.tell.take().filter(|t| !t.delivered).map(|t| t.text);
         if self.ran {
             let words: Vec<String> = self.say.take().into_iter().chain(told).collect();
             self.say = Some(if words.is_empty() {
@@ -957,6 +964,8 @@ impl<'a> View<'a> {
                 }),
                 Stage::Open if may_type && worker.owes => {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
+                        && !tell.claimed
+                        && !tell.delivered
                         && tell.at.is_some_and(|at| !passed(now, at, TYPED))
                         && let Some(seen) = self.seen.sessions.get(session)
                         && matches!(seen.doing, Doing::Idle { .. })
@@ -1284,6 +1293,9 @@ impl<'a> Work<'a> {
                 None | Some(Doing::Opening) => return,
                 Some(_) => worker.stage = Stage::Open,
             },
+            // The result can arrive before the wrapper's acknowledgement.
+            // Keep the preceding turn as the boundary until the claim settles.
+            Stage::Open if worker.tell.as_ref().is_some_and(|t| t.claimed) => return,
             Stage::Open => {}
             Stage::Ended { why, closing } => {
                 let gone = matches!(doing, None | Some(Doing::Closed(_)));
@@ -1309,19 +1321,21 @@ impl<'a> Work<'a> {
             worker.ran = true;
             worker.say = None;
         }
+        if let Some(tell) = &mut worker.tell
+            && tell.delivered
+        {
+            // End the timeout and save the receipt in this step. The inbox
+            // retains it for only a week, and a worker can wait longer.
+            tell.at = None;
+            worker.owes = true;
+        }
         self.report(i, session);
         self.silence(i, session);
         self.landing(i, session);
         match &session.doing {
             Doing::Idle { .. } => self.tell(i, session),
-            Doing::Working => {
-                let tell = &mut self.step.manager.workers[i].tell;
-                if tell.as_ref().is_some_and(|t| t.at.is_some()) {
-                    *tell = None;
-                }
-            }
             Doing::Closed(how) => self.closed(i, how),
-            Doing::Opening | Doing::Asking | Doing::WaitingForUsage => {}
+            Doing::Opening | Doing::Working | Doing::Asking | Doing::WaitingForUsage => {}
         }
     }
 
@@ -1345,8 +1359,19 @@ impl<'a> Work<'a> {
         }
         worker.expect_result(self.view.mission.last_line);
         worker.reported = Some(turn.clone());
-        // Text that was typed since then is more work.
-        worker.owes = worker.tell.as_ref().is_some_and(|tell| tell.at.is_some());
+        // The worker may have finished and lost its pane between two looks.
+        // Settle the instruction before deciding whether to reopen the pane.
+        if worker
+            .tell
+            .as_ref()
+            .is_some_and(|tell| tell.delivered && tell.after.as_ref() != Some(turn))
+        {
+            worker.tell = None;
+        }
+        worker.owes = worker
+            .tell
+            .as_ref()
+            .is_some_and(|tell| tell.delivered || tell.at.is_some());
         if worker.failed >= WORKER_FAILURES {
             self.step
                 .withdraw
@@ -1375,7 +1400,7 @@ impl<'a> Work<'a> {
         // An idle one that never began owes its work too.
         let works = match session.doing {
             Doing::Working | Doing::Opening => true,
-            Doing::Idle { .. } => worker.owes && worker.tell.is_none(),
+            Doing::Idle { .. } => worker.owes && worker.tell.as_ref().is_none_or(|t| t.delivered),
             _ => false,
         };
         let silent = works && session.silent >= SILENT;
@@ -1411,9 +1436,17 @@ impl<'a> Work<'a> {
         let Some(tell) = &mut worker.tell else {
             return;
         };
+        if tell.delivered {
+            return;
+        }
         match tell.at {
-            // A turn ran since. The worker may have finished it between two looks.
-            Some(_) if tell.after != turn => worker.tell = None,
+            // A different turn ran before delivery. Keep the same inbox key and
+            // give the wrapper time to type at this new prompt.
+            Some(_) if turn.is_some() && tell.after != turn => {
+                tell.after = turn;
+                tell.at = Some(now);
+                worker.owes = true;
+            }
             // Text that started nothing waits, and leaves the folder to others.
             Some(at) if !ready && passed(now, at, TYPED) => worker.owes = false,
             _ if !ready => {}
@@ -1443,7 +1476,7 @@ impl<'a> Work<'a> {
             How::Person => Why::Closed,
             How::Group => Why::Group,
             How::LaunchFailed(why) => return self.failed(i, why),
-            How::Quit if owes => Why::Finished,
+            How::Quit if owes && worker.tell.as_ref().is_none_or(|t| t.delivered) => Why::Finished,
             // Nothing is lost when its work was done.
             _ if !owes && worker.tell.is_none() => Why::Finished,
             How::Crashed(why) => return self.failed(i, why),
@@ -1454,7 +1487,7 @@ impl<'a> Work<'a> {
                 return;
             }
         };
-        worker.tell = None;
+        (worker.tell, worker.owes) = (None, false);
         worker.stage = Stage::Ended {
             why,
             closing: false,
@@ -1982,8 +2015,8 @@ impl<'a> Work<'a> {
                     return Err("Text for a worker has 1 to 8,000 bytes.".into());
                 }
                 let worker = &mut self.step.manager.workers[i];
-                // Text that was typed but not taken goes in again with the new one.
-                let text = match worker.tell.take() {
+                // Only unconfirmed words belong in a new instruction.
+                let text = match worker.tell.take().filter(|t| !t.delivered) {
                     Some(old) => format!("{}\n{text}", old.text),
                     None => text.to_owned(),
                 };

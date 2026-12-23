@@ -811,6 +811,81 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     assert_eq!(bed.mission(&id).0.status_line, "w1 has it.");
 }
 
+// [missions.recover]
+#[test]
+fn only_the_workers_own_delivery_survives_a_restart_as_proof() {
+    use vapor_store::landings::InboxPut;
+
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.finish(&worker, "First page.");
+    bed.wait(30);
+    let tell = Act::Tell {
+        session: "w1".into(),
+        text: "Check the download.".into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+    // Stop between the decision and the inbox insert.
+    bed.desk.look(bed.clock()).unwrap();
+    let pending = bed.worker(&id).tell.unwrap();
+    let db = bed.db();
+    let put = InboxPut {
+        id: &pending.key,
+        session: &worker,
+        wrapper_session: "wrapper",
+        text: &pending.text,
+        source: "mission",
+    };
+    assert!(
+        db.inbox_put(
+            &InboxPut {
+                id: "msg/other",
+                source: "msg",
+                ..put
+            },
+            bed.now()
+        )
+        .unwrap()
+    );
+    assert!(
+        db.inbox_settle("wrapper", "msg/other", "sent", bed.now())
+            .unwrap()
+    );
+    drop(db);
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Working);
+    bed.restart();
+    bed.run();
+    bed.finish(&worker, "The person's other request.");
+    bed.wait(30);
+    assert_eq!(bed.worker(&id).tell.unwrap().key, pending.key);
+
+    let db = bed.db();
+    assert!(db.inbox_put(&put, bed.now()).unwrap());
+    assert_eq!(
+        db.inbox_claim("wrapper", bed.now()).unwrap().unwrap().0,
+        pending.key
+    );
+    assert!(
+        db.inbox_settle("wrapper", &pending.key, "sent", bed.now())
+            .unwrap()
+    );
+    drop(db);
+    // Both the answer and the wrapper's disappearance fall between observations.
+    bed.writes(&worker, &[], "The download works.");
+    bed.lose(&worker);
+    bed.restart();
+    bed.run();
+    let done = bed.worker(&id);
+    assert!(!done.owes && done.tell.is_none());
+    assert_eq!(bed.panes(), [worker]);
+    assert_eq!(
+        bed.log(&id, EntryKind::Result).last().unwrap(),
+        "The download works."
+    );
+}
+
 // [missions.stop]
 #[test]
 fn a_saved_message_is_checked_again_before_it_leaves_the_daemon() {

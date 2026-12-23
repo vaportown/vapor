@@ -145,6 +145,16 @@ impl Bed {
         self.view().todo()
     }
 
+    fn delivered(&mut self) {
+        let pending = self.todo();
+        let [Do::Type { key, .. }] = &pending[..] else {
+            panic!("expected one instruction");
+        };
+        let tell = self.manager.workers[0].tell.as_mut().unwrap();
+        assert_eq!(&tell.key, key);
+        tell.delivered = true;
+    }
+
     fn turn(&self) -> &Turn {
         self.manager.turn.as_ref().expect("a turn runs")
     }
@@ -1260,6 +1270,7 @@ fn a_result_read_before_the_worker_rests_needs_no_second_turn() {
     assert!(bed.manager.turn.is_none());
 
     bed.act(Author::Chat, tell("w1", "Next page.")).unwrap();
+    bed.delivered();
     bed.does(W1, Doing::Working);
     bed.look();
     bed.finishes(W1, "t2", "Next page done.");
@@ -1279,6 +1290,7 @@ fn a_follow_up_before_rest_starts_with_no_result_of_its_own() {
     bed.wait(REST);
     assert_eq!(bed.count(EntryKind::Result), 1);
     assert!(bed.worker("w1").owes);
+    bed.delivered();
     bed.does(W1, Doing::Working);
     bed.look();
     bed.finishes(W1, "t2", "Second.");
@@ -1397,21 +1409,71 @@ fn text_is_typed_and_otherwise_opens_the_conversation_again() {
 }
 
 #[test]
-fn typed_text_that_starts_a_turn_is_done() {
-    for finished in [false, true] {
+fn only_the_turn_after_delivery_finishes_an_instruction() {
+    for lost in [false, true] {
         let mut bed = Bed::checked();
         bed.hire();
         bed.finishes(W1, "t1", "Done.");
         bed.wait(20);
         bed.answer(bed.now + DAY, false, vec![tell("w1", "Now the next page.")]);
-        if finished {
-            bed.finishes(W1, "t2", "Done again.");
-        } else {
-            bed.does(W1, Doing::Working);
-        }
+        bed.delivered();
         bed.wait(300);
+        assert!(bed.todo().is_empty());
+        assert!(bed.worker("w1").owes);
+        bed.finishes(W1, "t2", "Done again.");
+        if lost {
+            bed.does(W1, Doing::Closed(How::Lost));
+        }
+        bed.wait(REST);
+        assert!(!bed.worker("w1").owes);
         assert_eq!((bed.worker("w1").tell.as_ref(), bed.todo()), (None, vec![]));
     }
+}
+
+// [missions.recover]
+#[test]
+fn a_persons_turn_cannot_take_an_instruction_that_never_reached_the_worker() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(REST);
+    bed.act(Author::Chat, tell("w1", "Next page.")).unwrap();
+    let pending = bed.todo();
+    assert!(matches!(pending[..], [Do::Type { .. }]));
+    bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+    bed.does(W1, Doing::Working);
+    bed.wait(TYPED + 1);
+    bed.finishes(W1, "manual", "Other work.");
+    bed.wait(REST);
+    assert_eq!(bed.todo(), pending);
+    bed.delivered();
+    bed.does(W1, Doing::Working);
+    bed.look();
+    bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+    bed.does(W1, Doing::Closed(How::Lost));
+    bed.look();
+    assert!(bed.worker("w1").owes);
+    assert_eq!(bed.worker("w1").say.as_deref(), Some(CARRY_ON));
+}
+
+#[test]
+fn a_result_can_reach_the_daemon_before_the_delivery_receipt() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "first", "Done.");
+    bed.wait(REST);
+    bed.act(Author::Chat, tell("w1", "Next page.")).unwrap();
+    bed.manager.workers[0].tell.as_mut().unwrap().claimed = true;
+    bed.finishes(W1, "next", "Done again.");
+    bed.wait(REST);
+    assert!(bed.todo().is_empty());
+    let tell = bed.manager.workers[0].tell.as_mut().unwrap();
+    assert_eq!(tell.after.as_deref(), Some("first"));
+    tell.claimed = false;
+    tell.delivered = true;
+    bed.look();
+    let worker = bed.worker("w1");
+    assert!(!worker.owes && worker.tell.is_none());
 }
 
 #[test]
@@ -2004,6 +2066,7 @@ fn a_saved_instruction_waits_for_resume_and_uses_the_same_key() {
     bed.look();
     assert_eq!(bed.todo(), pending);
 
+    bed.delivered();
     bed.set(Status::Paused);
     bed.finishes(W1, "t2", "Already done.");
     bed.wait(20);
