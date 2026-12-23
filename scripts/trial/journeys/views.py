@@ -10,7 +10,7 @@ from journeys import journey
 SIZES = (360, 93), (315, 87), (156, 82), (104, 39), (99, 82), (80, 40), (60, 40), (40, 50)
 # What opens a view, the words that must be in it at every size, and what goes back besides Esc
 VIEWS = {
-    "board": (lambda me: me.key("tab"), ("Claude", "Codex", "Antigravity", "Mission", "Effort", "Folder"), ()),
+    "models": (lambda me: me.key("tab"), ("MODELS", "Claude", "Codex", "Mission", "EFFORT"), ()),
     "names": (lambda me: me.type("Ask @s"), ("Sol", "Sonnet"), ("ctrl+u",)),
     "folder": (lambda me: me.type("Look into ~/"), ("~/",), ("ctrl+u",)),
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
@@ -27,11 +27,12 @@ DAY = {
 
 
 def still(me, columns):
-    """The words above the usage, without the times and who waits, which go on by themselves.
-    Beside the first column stands a preview, and it follows the highlight."""
+    """The words above the usage, without the times, who waits, and the release that the daemon
+    finds out, which go on by themselves. Beside the first column stands a preview, and it
+    follows the highlight."""
     rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▸❯]|\s", "", above)
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▸❯]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)

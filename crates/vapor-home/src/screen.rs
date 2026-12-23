@@ -15,8 +15,8 @@ use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, Line, Part, Piece, Then, Tiles, Tone,
-    Which, cut, wrap,
+    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, LIST, Line, Part, Piece, Then, Tiles,
+    Tone, Which, cut, wrap,
 };
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
@@ -775,8 +775,12 @@ impl Screen {
             self.prompt_rows = self.prompt_rows.saturating_sub(over).max(1);
             head = self.lines(Which::Prompt);
         }
-        let choice = head.iter().position(|l| l.key == CHOICE);
-        let board = choice.map_or_else(Vec::new, |at| head.split_off(at + 1));
+        // The heading of an open list, or what comes after the folder and the keys.
+        let list = head.iter().position(|l| l.key == LIST);
+        let after = || Some(head.iter().position(|l| l.key == CHOICE)? + 1);
+        let board = list
+            .or_else(after)
+            .map_or_else(Vec::new, |at| head.split_off(at));
         let has_board = !board.iter().all(layout::is_blank);
         if std::mem::replace(&mut self.board, has_board) != has_board {
             // The board starts at its top, and what stands there without it does, too.
@@ -791,6 +795,10 @@ impl Screen {
             .filter(|_| !has_board);
         if open.is_some() || self.first_run() {
             head.retain(|l| !layout::is_blank(l));
+            // In the lowest panes the list needs the row.
+            if self.rows < FOOT[1] {
+                head.retain(|l| l.key != HEAD);
+            }
             if narrow || self.first_run() || open == Some(Which::Setup) {
                 head.retain(|l| l.key != CHOICE);
             }
