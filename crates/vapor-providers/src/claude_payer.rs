@@ -21,12 +21,18 @@ const KEYS: [&str; 5] = [
 ];
 
 /// With one of these the person chose another service, which needs the key.
-const SERVICES: [&str; 4] = [
+const SERVICES: [&str; 7] = [
     "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
     "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
 ];
+
+/// It can hold a key, too.
+const HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
 
 /// The script that Claude Code reads before each command of the agent.
 const FILE: &str = "CLAUDE_ENV_FILE";
@@ -36,6 +42,11 @@ const KEPT: &str = "VAPOR_KEPT_";
 
 pub const NOTICE: &str =
     "A key or token in your shell doesn't pay for this session. Its login does.";
+
+/// The variables with which Claude Code signs in as somebody else, or asks another service.
+pub fn account_variables() -> impl Iterator<Item = &'static str> {
+    KEYS.into_iter().chain(SERVICES).chain([HEADERS])
+}
 
 /// The variables that `claude` starts without, where `var` reads the shell's.
 pub fn left_out(var: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {

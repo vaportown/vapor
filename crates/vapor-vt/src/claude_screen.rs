@@ -8,9 +8,9 @@
 //! folder question is the last block on the screen, and a live composer sits between two
 //! rules above the client's status rows. Text that is merely displayed has neither shape.
 //!
-//! [`crate::VtScreen`] keeps characters only: no ink (bold, dim) and no cursor shape. A
-//! reader that had them could check a little more. Each place where such a check is
-//! missing says so, and why the reading is still safe.
+//! [`crate::VtScreen`] keeps characters, and which of them are in dim ink: no other ink and no
+//! cursor shape. A reader that had them could check a little more. Each place where such a check
+//! is missing says so, and why the reading is still safe.
 
 use crate::rows::{
     above_title_rule, contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words,
@@ -573,7 +573,7 @@ impl crate::VtScreen {
         if !self.frame_complete() || !self.drawn_since_resize() {
             return None;
         }
-        let editor = composer(&self.visible_lines())?;
+        let editor = composer(&rows(self))?;
         editor.limit_notice.filter(|notice| {
             notice.using_credits()
                 || (!editor.working && (editor.empty || editor.placeholder == Some(self.cursor())))
@@ -585,7 +585,7 @@ impl crate::VtScreen {
     pub fn claude_rests_on_credits(&self) -> bool {
         self.frame_complete()
             && self.drawn_since_resize()
-            && composer(&self.visible_lines()).is_some_and(|editor| {
+            && composer(&rows(self)).is_some_and(|editor| {
                 !editor.working
                     && editor.limit_notice == Some(ClaudeLimitNotice::UsageCredits)
                     && (editor.empty || editor.placeholder == Some(self.cursor()))
@@ -600,7 +600,7 @@ impl crate::VtScreen {
         if !self.frame_complete() || !self.drawn_since_resize() {
             return None;
         }
-        let lines = self.visible_lines();
+        let lines = rows(self);
         let (top, bottom, _) = composer_bounds(&lines)?;
         if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside)
             || below_editor(&lines, bottom).1
@@ -907,22 +907,27 @@ fn inline_limit_notice(above: &[String]) -> Option<&[String]> {
     last_inline_limit(above, 4)
 }
 
-/// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
-/// connection, an overloaded or failed server). Like the welcome example, it stands in for
-/// an empty draft.
-const RESEND_HINT: &str = "Resend your message to try again";
+/// What Claude Code draws in its empty editor after a request fails. Another try can cure
+/// the first (a dropped connection, an overloaded or failed server). After the second the
+/// person has to fix something, such as the sign-in, and after the third the conversation
+/// holds too much for one request. The last is from earlier clients. Like the welcome
+/// example, each stands in for an empty draft.
+const FAILURE_HINTS: [&str; 4] = [
+    "Send a message to try again",
+    "Once fixed, send a message",
+    "Run /rewind to go back",
+    "Resend your message to try again",
+];
 
-/// One of Claude Code's own placeholders for an empty editor: the welcome example or the
-/// resend hint. Claude Code sets a no-break space after its mark; older clients drew a
+/// One of Claude Code's own placeholders for an empty editor: the welcome example or a
+/// failure hint. Claude Code sets a no-break space after its mark; older clients drew a
 /// plain one.
 ///
-/// Missing for lack of ink: the client draws its placeholder dim, and the grid does not
-/// keep that. It does keep the cursor, and the client holds its insertion point on the
-/// placeholder's first letter, where typing the same words would never leave it.
+/// This is for a client that draws without ink, such as one with `NO_COLOR`. [`rows`] leaves the
+/// client's words out by their dim ink, whatever they say. The client holds its insertion point on
+/// the placeholder's first letter, where typing the same words would never leave it.
 /// [`Composer::placeholder`] says where that is, and only a reader that knows the cursor
-/// counts the placeholder as an empty editor. The suggestion a finished turn leaves in the
-/// editor has free wording, so it cannot be told from a draft without ink and reads as a
-/// draft.
+/// counts the placeholder as an empty editor.
 fn placeholder(prompt: &str) -> bool {
     let Some(text) = prompt
         .strip_prefix('❯')
@@ -931,12 +936,37 @@ fn placeholder(prompt: &str) -> bool {
     else {
         return false;
     };
-    eq_norm_words(text, RESEND_HINT)
+    FAILURE_HINTS.iter().any(|hint| eq_norm_words(text, hint))
         || strip_prefix_norm(text, "Try \"")
             .and_then(|example| strip_suffix_norm(example, "\""))
             .is_some_and(|example| {
                 !example.is_empty() && !example.chars().any(|c| norm_char(c) == '"')
             })
+}
+
+/// The rows of the screen without the words that the client itself put into an empty editor: an
+/// example, or after a turn its suggestion for the next prompt. It draws them in dim ink on one
+/// row, which it cuts off at the edge, and keeps the cursor on the first letter. Typed or pasted
+/// text takes their place. Tab and the right arrow take them over, and then they have ordinary
+/// ink, as every draft has.
+pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
+    let mut lines = screen.visible_lines();
+    let (row, col) = screen.cursor();
+    let Some((top, bottom, _)) = composer_bounds(&lines) else {
+        return lines;
+    };
+    let cells = &screen.grid()[row];
+    let mark: String = cells[..col].iter().collect();
+    if row == top + 1
+        && matches!(mark.trim(), "❯" | ">")
+        && mark.ends_with(char::is_whitespace)
+        && cells[col] != ' '
+        && screen.dim_from(row, col)
+        && lines[row + 1..bottom].iter().all(|line| is_blank(line))
+    {
+        lines[row] = mark;
+    }
+    lines
 }
 
 /// The composer's rows: the rule above the draft, the rule under it, and the screen's last
@@ -1852,6 +1882,9 @@ mod tests {
         for (placeholder, column) in [
             ("❯\u{a0}Try \"fix lint errors\"", 2),
             ("❯ Try \"how does main.rs work?\"", 2),
+            ("❯\u{a0}Send a message to try again", 2),
+            ("❯\u{a0}Once fixed, send a message", 2),
+            ("❯\u{a0}Run /rewind to go back", 2),
             ("❯ Resend your message to try again", 2),
             (" ❯ Try \"fix lint errors\"", 3),
         ] {
@@ -1872,6 +1905,9 @@ mod tests {
             &["❯ Press up to edit queued messages"],
             &["❯ Try \"a\" and \"b\""],
             &["❯ Try this"],
+            &["❯ Send a message to try again tomorrow"],
+            &["❯ Once fixed, send a message to the group"],
+            &["❯ /rewind"],
             &["! ls -la"],
             &["# remember this"],
         ] {

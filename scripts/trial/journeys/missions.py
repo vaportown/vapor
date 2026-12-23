@@ -30,6 +30,7 @@ def from_brief_to_archive(home):
     worker = home.client("Fix the screen test", 200)
     model, effort = choice(worker["args"])
     home.check(worker["client"] == "codex" and "astra" in str(model) and effort == "max", f"the worker is {worker['client']} with {model} {effort}")
+    home.check(not home.client("You are the chat of a Vapor mission")["suggests"], "Claude Code still suggests prompts in the mission's chat")
     row = r"Keep the suite green .*?"
     home.check(comes(lambda: re.search(row + "working", me.text()), 20), "its row doesn't say that it works")
     me.picture("worker")
@@ -55,7 +56,7 @@ def from_brief_to_archive(home):
     home.check(len([r for r in home.calls("prompt") if "Fix the screen test" in r["prompt"]]) == 1, "the worker's brief was sent more than once")
 
 
-@journey("missions.limit", limit=400, new=True)
+@journey("missions.limit", limit=400)
 def at_its_limit(home):
     """A mission comes to its limit, and the person types a higher one. Later nobody can count what it used, and the person lets it go on.
     Vapor asks once each time, and no worker starts before the answer."""
@@ -74,8 +75,9 @@ def at_its_limit(home):
     me.tap("Mission")
     me.key("enter")
     me.sees("1 active", "Keep the suite green")
-    home.client("I read it first.", 200)
+    # The manager looks at a new mission after two minutes, but at once when the person changes it.
     home.vapor("mission", "edit", "Keep the suite green", "--limit", "2")
+    home.client("I read it first.", 200)
     me.sees("of its 2 fuel", "Raise the limit, wait, or pause?", within=60)
     me.picture("asks-at-its-limit")
     finish("Fix the screen test")

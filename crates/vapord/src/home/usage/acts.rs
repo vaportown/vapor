@@ -3,7 +3,7 @@
 
 //! What a person does with a login.
 
-use super::{No, Reply};
+use super::{No, Reply, files};
 use crate::events_v2::record_harness_changed;
 use crate::http::DEFAULT_HOLD_REASON;
 use crate::rex_link::{self, Closes, NewPane, OurGroup};
@@ -37,6 +37,8 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: LoginAct) -> Reply
             let client = model_cache::client(row.provider).name();
             sign_in(state, format!("Sign in to {client}"), id.0).await?;
         }
+        LoginAct::Share => files::change(state, id, true).await.map_err(unsaved)?,
+        LoginAct::KeepSeparate => files::change(state, id, false).await.map_err(unsaved)?,
         LoginAct::Remove { anyway } => remove(state, &id, anyway).await?,
     }
     Ok(HomeReply::Done)

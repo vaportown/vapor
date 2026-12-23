@@ -141,6 +141,7 @@ struct SavedCursor {
     wrap_pending: bool,
     drift: usize,
     lost: bool,
+    dim: bool,
 }
 
 /// What a row's cells don't say. Erasing the whole row, or scrolling it away, starts it anew.
@@ -156,6 +157,46 @@ struct RowState {
     /// The marks of its characters, and what else has no cell. Each has the column of the
     /// character that it follows, and they are in the order of the text.
     marks: Vec<(usize, char)>,
+    /// The columns from the first up to the second hold no letter that isn't in dim ink. Letters
+    /// elsewhere can be dim, too: only the last such part of a row is known. With two bytes for
+    /// each, this whole state has 32. The verifier takes minutes for a size like 48.
+    dim: (u16, u16),
+}
+
+impl RowState {
+    /// The part in dim ink. Without one it is empty.
+    fn dim(&self) -> Range<usize> {
+        usize::from(self.dim.0)..usize::from(self.dim.1)
+    }
+
+    fn set_dim(&mut self, part: Range<usize>) {
+        self.dim = match (u16::try_from(part.start), u16::try_from(part.end)) {
+            (Ok(start), Ok(end)) if start < end => (start, end),
+            _ => (0, 0),
+        };
+    }
+
+    /// Notes the ink of the letter that comes to `col`, and says whether a dim one stood there.
+    fn ink(&mut self, row: &[char], col: usize, dim: bool) -> bool {
+        let Range { start, end } = self.dim();
+        let was = start <= col && col < end;
+        if dim {
+            // Blank cells have no ink, so the part reaches over those before the letter.
+            let joins = start <= col && (col <= end || row[end..col].iter().all(|&c| c == ' '));
+            self.set_dim(if joins {
+                start..end.max(col + 1)
+            } else {
+                col..col + 1
+            });
+        } else if was {
+            self.set_dim(if col > start {
+                start..col
+            } else {
+                col + 1..end
+            });
+        }
+        was
+    }
 }
 
 /// The one of a terminal's two screens that isn't shown now.
@@ -197,6 +238,8 @@ pub struct VtScreen {
     wraps: bool,
     /// Whether a new character moves the rest of its row to the right (mode 4).
     inserts: bool,
+    /// Whether letters are drawn in dim ink now.
+    dim: bool,
     /// The main screen while `alternate`, and the alternate one otherwise. A program that
     /// draws the whole screen uses the alternate one, and the shell's rows come back after it.
     hidden: Option<Box<HiddenScreen>>,
@@ -247,6 +290,7 @@ impl VtScreen {
             margins: (0, rows - 1),
             wraps: true,
             inserts: false,
+            dim: false,
             hidden: None,
             alternate: false,
             state: ParserState::Ground,
@@ -303,7 +347,9 @@ impl VtScreen {
                 self.states.pop();
             } else {
                 let scrolled = readable(self.grid.remove(0), &self.states.remove(0));
-                self.push_scrollback(scrolled);
+                if self.hidden.is_none() {
+                    self.push_scrollback(scrolled);
+                }
                 self.cursor_row = self.cursor_row.saturating_sub(1);
             }
         }
@@ -356,6 +402,18 @@ impl VtScreen {
         self.resize_epoch != Some(self.screen_epoch)
     }
 
+    /// Whether the child has drawn every row anew since the terminal's size last changed.
+    #[must_use]
+    pub fn redrawn(&self) -> bool {
+        self.drawn_since_resize() && self.stale_rows() == 0
+    }
+
+    /// Whether the child draws on the alternate screen, which it draws anew for each size.
+    #[must_use]
+    pub const fn alternate(&self) -> bool {
+        self.alternate
+    }
+
     /// How many rows, from the top, reach to the last one that can still contain part of a
     /// menu from a different size.
     pub(crate) fn stale_rows(&self) -> usize {
@@ -368,6 +426,16 @@ impl VtScreen {
     pub(crate) fn uneven_rows(&self, rows: usize) -> usize {
         let last = self.states.iter().take(rows).rposition(|row| row.uneven);
         last.map_or(0, |last| last + 1)
+    }
+
+    /// Whether every letter of a row from `col` on is in dim ink. A row without one has none.
+    pub(crate) fn dim_from(&self, row: usize, col: usize) -> bool {
+        let Range { start, end } = self.states[row].dim();
+        let mut letters = (col..self.cols).filter(|&at| self.grid[row][at] != ' ');
+        letters
+            .next()
+            .is_some_and(|first| start <= first && first < end)
+            && letters.next_back().is_none_or(|last| last < end)
     }
 
     /// The screen epoch at the start of the current synchronized update (DEC
@@ -473,6 +541,8 @@ impl VtScreen {
             && !self.states[self.cursor_row].mixed
             && self.drift == 0
             && !self.lost
+            && !self.dim
+            && self.states[self.cursor_row].dim == (0, 0)
             && (0x20..=0x7e).contains(&first)
         {
             let row = &mut self.grid[self.cursor_row][self.cursor_col..];
@@ -861,6 +931,24 @@ impl VtScreen {
         }
     }
 
+    /// Of all that a program sets for its letters, only dim ink tells a reader something: a client
+    /// draws its own words in an empty editor with it.
+    fn set_ink(&mut self) {
+        let mut at = 0;
+        while at < self.csi.param_count.max(1) {
+            match self.csi.param(at) {
+                0 | 22 => self.dim = false,
+                2 => self.dim = true,
+                // A colour by its number (`5;n`) or its parts (`2;r;g;b`).
+                38 | 48 | 58 => at += if self.csi.param(at + 1) == 5 { 2 } else { 4 },
+                _ => {}
+            }
+            at += 1;
+        }
+        // The rest of a longer list wasn't kept.
+        self.dim &= self.csi.param_count < MAX_CSI_PARAMS;
+    }
+
     fn dispatch_plain_csi(&mut self, final_byte: u8) {
         let n = usize::from(self.csi.param(0).max(1));
         let (top, bottom) = self.margins;
@@ -937,6 +1025,7 @@ impl VtScreen {
             b's' if self.csi.param_count == 0 => self.save_cursor(),
             b'u' => self.restore_cursor(),
             b'h' | b'l' if self.csi.param(0) == 4 => self.inserts = final_byte == b'h',
+            b'm' => self.set_ink(),
             b'I' => self.go_to_tab(self.cursor_col / 8 + n),
             b'Z' => self.go_to_tab(self.cursor_col.div_ceil(8).saturating_sub(n)),
             b'b' => {
@@ -1003,6 +1092,7 @@ impl VtScreen {
             wrap_pending: self.wrap_pending,
             drift: self.drift,
             lost: self.lost,
+            dim: self.dim,
         };
     }
 
@@ -1011,6 +1101,7 @@ impl VtScreen {
         self.cursor_col = self.saved.col.min(self.cols - 1);
         self.wrap_pending = self.saved.wrap_pending && self.cursor_col + 1 == self.cols;
         (self.drift, self.lost) = (self.saved.drift, self.saved.lost);
+        self.dim = self.saved.dim;
     }
 
     /// What `CSI ! p` sets back. The text and the cursor stay.
@@ -1019,6 +1110,7 @@ impl VtScreen {
         self.margins = (0, self.rows - 1);
         self.wraps = true;
         self.inserts = false;
+        self.dim = false;
     }
 
     /// Shows the alternate screen or the main one. Both keep their rows and their saved
@@ -1094,6 +1186,9 @@ impl VtScreen {
     fn edit_row(&mut self, final_byte: u8, n: usize) {
         self.wrap_pending = false;
         let (row, col) = (self.cursor_row, self.cursor_col);
+        // What stood at the cursor and after it can be somewhere else now.
+        let Range { start, end } = self.states[row].dim();
+        self.states[row].set_dim(start..end.min(col));
         let n = n.min(self.cols - col);
         if final_byte == b'@' {
             self.states[row].uneven |= self.split(row, col);
@@ -1276,10 +1371,13 @@ impl VtScreen {
         let cells = self.cursor_col..self.cursor_col + text.len();
         let halves = self.split(row, cells.start) | self.split(row, cells.end);
         let mut changes = u64::from(self.drop_marks(row, &cells) | halves);
-        self.states[row].mixed |= text.len() > 1;
-        for (cell, ch) in self.grid[row][cells.clone()].iter_mut().zip(text) {
-            changes += u64::from(*cell != *ch);
-            *cell = *ch;
+        let (line, state) = (&mut self.grid[row], &mut self.states[row]);
+        state.mixed |= text.len() > 1;
+        for (at, &ch) in (cells.start..).zip(text) {
+            let was_dim = state.ink(line, at, self.dim);
+            let old = std::mem::replace(&mut line[at], ch);
+            // The same letter in ordinary ink: a person can have taken over the client's own words.
+            changes += u64::from(old != ch || (was_dim && !self.dim && ch != ' '));
         }
         self.screen_epoch = self.screen_epoch.saturating_add(changes);
         self.wrap_pending = cells.end == self.cols;
@@ -1564,6 +1662,35 @@ mod kani_proofs {
             "cursor reaches corner"
         );
         kani::cover!(final_byte == b'J' && p0 == 2, "full display erase command");
+
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    /// Any letter in any ink, in a row that can have a part in dim ink.
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_ink_of_a_letter_invariants() {
+        let rows = 1;
+        let cols = 3;
+        let max_scrollback = 0;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        let prev_epoch = screen.screen_epoch;
+        let whole = |(start, end): (u16, u16)| {
+            (start, end) == (0, 0) || (start < end && usize::from(end) <= cols)
+        };
+        let dim = (kani::any(), kani::any());
+        kani::assume(whole(dim));
+        screen.states[0].dim = dim;
+        let row: [char; 3] = kani::any();
+        screen.states[0].ink(&row, kani::any_where(|col| *col < cols), kani::any());
+        assert!(whole(screen.states[0].dim));
+        kani::cover!(
+            dim == (0, 1) && screen.states[0].dim == (0, 3),
+            "a letter joins the part over a blank"
+        );
 
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
@@ -2224,6 +2351,37 @@ mod tests {
         assert_eq!((s.rows(), s.cols()), (1, 1));
         s.feed(b"xyz\r\n\x1b[9;9H!");
         assert_eq!(s.cursor().0, 0);
+    }
+
+    #[test]
+    fn only_dim_ink_is_kept_of_all_that_a_program_sets_for_its_letters() {
+        for (ink, dim) in [
+            ("\x1b[2m", true),
+            ("\x1b[0;2m", true),
+            ("\x1b[2;38;5;248m", true),
+            ("\x1b[38;5;2m", false),
+            ("\x1b[38;2;2;2;2m", false),
+            ("\x1b[48;5;2;1m", false),
+            ("\x1b[2m\x1b[m", false),
+            ("\x1b[2m\x1b[0;1m", false),
+            ("\x1b[2m\x1b[22m", false),
+            ("\x1b[2m\x1b7\x1b[m\x1b8", true),
+            // How keys arrive, and a list that is longer than what the parser keeps.
+            ("\x1b[>4;2m", false),
+            ("\x1b[2;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;22m", false),
+        ] {
+            let mut screen = VtScreen::new(2, 20, 0);
+            screen.feed(format!("> {ink}made up").as_bytes());
+            assert_eq!(screen.dim_from(0, 2), dim, "{ink:?}");
+            assert!(!screen.dim_from(0, 0) && !screen.dim_from(1, 0));
+        }
+        // Spaces have no ink. A program can move over them, and one letter in between counts.
+        let mut screen = VtScreen::new(1, 20, 0);
+        screen.feed(b"\x1b[2mmade\x1b[8Gup\x1b[m");
+        assert!(screen.dim_from(0, 0));
+        let epoch = screen.screen_epoch();
+        screen.feed(b"\x1b[8Gu");
+        assert!(!screen.dim_from(0, 0) && screen.screen_epoch() > epoch);
     }
 
     #[test]

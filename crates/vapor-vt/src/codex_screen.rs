@@ -331,6 +331,37 @@ fn status_footer(text: &str, after_model: bool) -> bool {
         })
 }
 
+/// How many rows under the model go on with the folder's path. Codex breaks it after a slash or a
+/// hyphen, as often as it has to.
+fn path_rows(below: &[String], model: usize) -> usize {
+    let mut clauses = crate::rows::hint_clauses(strip_box_frame(&below[model]));
+    let mut above = clauses.nth(1).unwrap_or_default();
+    if !above.starts_with(['~', '/']) || clauses.next().is_some() {
+        return 0;
+    }
+    let is_part = |part: &str| {
+        let whole = part.strip_suffix('/').unwrap_or(part);
+        menu_option(part).is_none()
+            && !is_dialog_hint(part)
+            && whole
+                .split('/')
+                .all(|name| !matches!(name, "" | "." | ".."))
+            && whole
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+    };
+    let mut rows = 0;
+    for line in &below[model + 1..] {
+        let part = line.strip_prefix(INDENT).unwrap_or_default().trim_end();
+        if !above.ends_with(['/', '-']) || !is_part(part) {
+            break;
+        }
+        above = part;
+        rows += 1;
+    }
+    rows
+}
+
 /// A title or directory can wrap below the model even without the shortcut
 /// row. An isolated badge or ellipsis needs the rule and shortcuts as well.
 fn wrapped_model_footer(
@@ -340,11 +371,16 @@ fn wrapped_model_footer(
     columns: Option<usize>,
 ) -> bool {
     let Some(model) = model_at else { return false };
-    if model == 0 || index != model + 1 {
+    if model == 0 || index <= model {
+        return false;
+    }
+    let path = path_rows(below, model);
+    let last = model + path.max(1);
+    if index > last {
         return false;
     }
     let ruled = is_decorative(&below[model - 1]);
-    let next = below.get(index + 1);
+    let next = below.get(last + 1);
     if (!ruled && !is_blank(&below[model - 1]))
         || next.is_some_and(|line| {
             let row = strip_box_frame(line);
@@ -352,6 +388,9 @@ fn wrapped_model_footer(
         })
     {
         return false;
+    }
+    if path > 0 {
+        return true;
     }
     let Some(title) = below[index].strip_prefix(INDENT) else {
         return false;
@@ -378,35 +417,27 @@ fn wrapped_model_footer(
     if !path.starts_with(['~', '/']) {
         return false;
     }
-    if let Some(start) = clauses.next() {
-        // In a single pane a session title can wrap without a Main badge.
-        // Require a known hint below it and an actual word break at the
-        // right margin. An extra row under a short model is not a title.
-        if let (Some(width), Some(keys), Some(word)) =
-            (columns, next, title.split_whitespace().next())
-            && (shortcut_footer(keys.trim(), false) || draft_footer(keys.trim(), true))
-            && clauses.next().is_none()
-            && start != "Main"
-            && !title.contains(is_hint_separator)
-        {
-            let used = crate::rows::text_width(below[model].trim_end());
-            if used <= width && used + 1 + crate::rows::text_width(word) > width.saturating_sub(1) {
-                return true;
-            }
+    let Some(start) = clauses.next() else {
+        return false;
+    };
+    // In a single pane a session title can wrap without a Main badge.
+    // Require a known hint below it and an actual word break at the
+    // right margin. An extra row under a short model is not a title.
+    if let (Some(width), Some(keys), Some(word)) = (columns, next, title.split_whitespace().next())
+        && (shortcut_footer(keys.trim(), false) || draft_footer(keys.trim(), true))
+        && clauses.next().is_none()
+        && start != "Main"
+        && !title.contains(is_hint_separator)
+    {
+        let used = crate::rows::text_width(below[model].trim_end());
+        if used <= width && used + 1 + crate::rows::text_width(word) > width.saturating_sub(1) {
+            return true;
         }
-        return title
-            .strip_suffix(" · Main [default]")
-            .or_else(|| title.strip_suffix(" · Main"))
-            .is_some_and(|prefix| !prefix.trim().is_empty());
     }
-    path.ends_with('/')
-        && !title.contains(char::is_whitespace)
-        && title
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | ".."))
-        && title
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+    title
+        .strip_suffix(" · Main [default]")
+        .or_else(|| title.strip_suffix(" · Main"))
+        .is_some_and(|prefix| !prefix.trim().is_empty())
 }
 
 /// The editor at the bottom of a Codex screen.
@@ -437,8 +468,8 @@ const PLACEHOLDERS: [&str; 3] = [
 
 /// One of the client's placeholders for an empty editor.
 ///
-/// A placeholder in other words reads as a draft: nothing but its dim ink, which the grid
-/// does not keep, tells the two apart.
+/// A placeholder in other words reads as a draft: nothing but its dim ink, which this reader
+/// doesn't look at, tells the two apart.
 fn empty_prompt(prompt: &str) -> bool {
     let Some(rest) = prompt.strip_prefix(PROMPTS) else {
         return false;
@@ -2810,6 +2841,10 @@ mod tests {
             path.replace("demo/core", "../"),
             path.replace("demo/core", "› yes"),
             path.replace("projects/", "projects"),
+            path.replace("demo/core", "demo/\n  my notes"),
+            path.replace("demo/core", "demo/core\n  more"),
+            path.replace("demo/core", "demo-\n  › yes"),
+            path.replace("demo/core", "demo-\n  yes"),
             format!("{path}\n  Enter to confirm"),
             format!("{title}\n  1. Allow"),
         ] {

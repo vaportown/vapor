@@ -167,12 +167,43 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     assert_eq!(starts(&[&paid], &as_is), paid_id);
     let one_client = |config: &mut RunnerConfig| config.allow_cross_provider = false;
     assert_eq!(starts(&[&paid, &elsewhere], &one_client), paid_id);
+    // No worker runs on a separate login.
+    let mut separate = free.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
+    assert_eq!(starts(&[&paid, &separate], &as_is), paid_id);
     // The mission named it.
     let named = |config: &mut RunnerConfig| config.first_login = Some(paid.id.clone());
     assert_eq!(starts(&[&paid, &full], &named), paid_id);
-    // What the person starts goes there as before.
+    // The person names it, or has no other login that is signed in, or none of the client.
     let person = |config: &mut RunnerConfig| config.worker = false;
-    assert_eq!(starts(&[&paid, &full], &person), paid_id);
+    let stands_in = |config: &mut RunnerConfig| {
+        person(config);
+        named(config);
+    };
+    let chosen = |config: &mut RunnerConfig| {
+        stands_in(config);
+        config.pin_initial_provider = true;
+    };
+    let typed = |config: &mut RunnerConfig| {
+        person(config);
+        config.pin_initial_provider = true;
+        config.allow_cross_provider = false;
+    };
+    let mut out = full.clone();
+    out.readiness = AccountReadiness::SignedOut;
+    assert_eq!(starts(&[&paid, &full], &person), None);
+    assert_eq!(starts(&[&paid, &full], &typed), None);
+    assert_eq!(starts(&[&paid, &full], &stands_in), None, "Vapor chose it");
+    assert_eq!(starts(&[&paid, &full], &chosen), paid_id);
+    assert_eq!(starts(&[&paid, &elsewhere], &typed), paid_id);
+    assert_eq!(starts(&[&paid, &out], &typed), paid_id);
+    let session = runner(&[&paid, &full], &person);
+    let says = session.lease_and_spawn().err().unwrap();
+    let paid_too = "so Vapor leaves it to you. To use it, choose this login for a new session";
+    assert!(
+        says.contains("codex:paid shows") && says.contains(paid_too),
+        "{says}"
+    );
 
     // At a limit, every session waits. The person can still switch it by hand.
     let moves = |change: &dyn Fn(&mut RunnerConfig)| {
@@ -186,18 +217,28 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     assert_eq!(moves(&as_is), None);
     assert_eq!(moves(&person), None);
     // It says why, and names the other one, too.
-    let session = runner(&[&paid, &full], &person);
-    let mut request = asks(&session.config);
-    request.exclude_accounts.push(full.id.clone());
-    let mut before = availability::Snapshot::default();
-    let lease = session.acquire(request, Some((&full.id, &mut before, false)));
-    assert!(lease.unwrap().is_none());
-    let says = session.park_at_limit(&full, false, 0, &before).waits.says;
-    let says = says.unwrap();
-    let paid = "codex:paid shows no limits and can be billed per token, so Vapor leaves it to you.";
+    let says = |other: &AccountRecord| {
+        let session = runner(&[other, &full], &person);
+        let mut request = asks(&session.config);
+        request.exclude_accounts.push(full.id.clone());
+        let mut before = availability::Snapshot::default();
+        let lease = session.acquire(request, Some((&full.id, &mut before, false)));
+        assert!(lease.unwrap().is_none());
+        let parked = session.park_at_limit(&full, false, 0, &before);
+        parked.waits.says.unwrap()
+    };
+    let back = "codex:full is back";
+    let leaves =
+        "codex:paid shows no limits and can be billed per token, so Vapor leaves it to you.";
+    let said = says(&paid);
+    assert!(said.starts_with(back) && said.ends_with(leaves), "{said}");
+    // No session comes to a separate one, so it isn't a choice here.
+    let mut separate = paid.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
+    let said = says(&separate);
     assert!(
-        says.starts_with("codex:full is back") && says.ends_with(paid),
-        "{says}"
+        said.starts_with(back) && !said.contains("codex:paid"),
+        "{said}"
     );
 }
 
@@ -258,9 +299,11 @@ fn a_worker_opens_again_on_a_subscription_that_came_later() {
     assert_eq!(opens(&plan, &["codex:plan"], true), "codex:paid");
     let mut out = plan.clone();
     out.readiness = AccountReadiness::SignedOut;
+    let mut separate = plan.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
     let mut elsewhere = login("claude:plan", Some(0));
     elsewhere.provider = ProviderKind::Claude;
-    for other in [out, elsewhere, login("codex:small", Some(0))] {
+    for other in [out, separate, elsewhere, login("codex:small", Some(0))] {
         assert_eq!(opens(&other, &[], true), "codex:paid");
     }
 }
@@ -333,9 +376,8 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
     let found = Some("codex:free".to_owned());
     assert_eq!(gets(free.clone(), true, true), found);
     assert_eq!(gets(small.clone(), false, true), None);
-    // The person may use it.
-    let found = Some("codex:paid".to_owned());
-    assert_eq!(gets(paid.clone(), false, true), found);
+    // The person can name it.
+    assert_eq!(gets(paid.clone(), false, true), None);
     // A move only goes where the list shows room, so it finds the new login when it looks again.
     for joins in [paid, free, small] {
         assert_eq!(gets(joins, true, false), None);

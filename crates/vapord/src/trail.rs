@@ -340,7 +340,8 @@ pub(crate) async fn advise(
     let executable = executable();
     let mut seen = std::collections::BTreeSet::new();
     let mut keys = Vec::new();
-    for account in vapor_core::rank_accounts(accounts, now) {
+    let ranked = vapor_core::rank_accounts(accounts, now);
+    for account in vapor_core::ranking::for_new_work(ranked) {
         if account.provider != kind
             || !local_enrollment(account, host)
             || !vapor_core::ranking::is_account_eligible(

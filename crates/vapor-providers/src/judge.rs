@@ -329,23 +329,19 @@ const MAX_STANDBY_AGE: Duration = Duration::from_secs(300);
 /// Credentials and switches in Vapor's own environment that would make a client sign in
 /// as someone other than the chosen harness, or bill an API account instead of its
 /// subscription. A judge never inherits them; only the harness's own settings apply.
-pub const API_KEY_VARS: [&str; 15] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-    "CLAUDE_CONFIG_DIR",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_GENAI_API_KEY",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-];
+pub(crate) fn account_variables() -> impl Iterator<Item = &'static str> {
+    let others = [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
+    ];
+    crate::claude_payer::account_variables().chain(others)
+}
 
 type Preparation<W> = Box<dyn FnOnce() -> Option<W> + Send>;
 type OnReady<W> = Box<dyn Fn(&W) + Send>;
@@ -742,16 +738,19 @@ impl StandbySlot<StandbyWorker> {
 
 /// The harness a judge runs on for `provider`: a ready one enrolled on this host, other
 /// than `session` when there is another. `local` says whether a harness is enrolled here.
+/// What a session on a separate login shows stays there, so no other one judges it.
 fn judge_harnesses<'a>(
     provider: ProviderKind,
     accounts: &'a [AccountRecord],
     session: Option<&'a AccountId>,
     local: &'a impl Fn(&AccountRecord) -> bool,
 ) -> impl Iterator<Item = &'a AccountRecord> {
+    let own = session.and_then(|id| accounts.iter().find(|account| account.id == *id));
     let ready = move |account: &&AccountRecord| {
         account.provider == provider
             && matches!(account.readiness, AccountReadiness::Ready)
             && local(account)
+            && account.takes_session_from(own)
     };
     let eligible = accounts.iter().filter(ready);
     eligible
@@ -1573,7 +1572,7 @@ fn spawn_standby_with(
     let new = || {
         let mut command = Command::new(program.as_deref().unwrap_or(Path::new(&spec.program)));
         command.current_dir(work);
-        for key in API_KEY_VARS {
+        for key in account_variables() {
             command.env_remove(key);
         }
         for (key, value) in &spec.env {
@@ -2498,7 +2497,7 @@ fn isolated_command(
         command.args(args);
     }
     command.current_dir(&work);
-    for key in API_KEY_VARS {
+    for key in account_variables() {
         command.env_remove(key);
     }
     // The harness's own settings, such as its `CLAUDE_CONFIG_DIR`, apply on top.
@@ -4293,6 +4292,28 @@ mod tests {
         assert_eq!(alone.id.0, "claude:work");
     }
 
+    #[test]
+    fn what_a_separate_login_shows_is_judged_there_and_nothing_else_is() {
+        let mut work = account("claude:work", ProviderKind::Claude);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let accounts = [
+            work,
+            account("claude:home", ProviderKind::Claude),
+            account("antigravity:home", ProviderKind::Antigravity),
+        ];
+        let here = |_: &AccountRecord| true;
+        let judges = |own: &str, client| {
+            let own = AccountId(own.into());
+            let judges = judge_harnesses(client, &accounts, Some(&own), &here);
+            judges.map(|judge| judge.id.0.clone()).collect::<Vec<_>>()
+        };
+        let (claude, agy) = (ProviderKind::Claude, ProviderKind::Antigravity);
+        assert_eq!(judges("claude:work", claude), ["claude:work"]);
+        assert!(judges("claude:work", agy).is_empty());
+        assert_eq!(judges("claude:home", claude), ["claude:home"]);
+        assert_eq!(judges("claude:home", agy), ["antigravity:home"]);
+    }
+
     // Regression: a judge could run on a harness pinned to another host, whose login is
     // not on this one.
     #[test]
@@ -5054,10 +5075,13 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_PROFILE",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_MANTLE",
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
         ] {
-            assert!(API_KEY_VARS.contains(&key), "{key}");
+            assert!(account_variables().any(|name| name == key), "{key}");
         }
     }
 

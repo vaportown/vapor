@@ -120,6 +120,24 @@ pub(super) struct Snapshot {
     pub(super) out: Vec<AccountId>,
 }
 
+/// The logins that the person keeps apart from this session. `own` is the login where it runs or
+/// its conversation is, `None` for a new session.
+pub(super) fn apart<'a>(
+    logins: &'a [AccountRecord],
+    own: Option<&'a AccountRecord>,
+    config: &RunnerConfig,
+) -> impl Iterator<Item = &'a AccountId> {
+    // The person can separate a login while a session runs there.
+    let latest = |own: &'a AccountRecord| {
+        let same = logins.iter().find(|login| login.id == own.id);
+        same.unwrap_or(own)
+    };
+    let own = own.map(latest);
+    let is_apart = ranking::kept_apart(logins, own, config.provider, &config.host_id, &[]);
+    let apart = logins.iter().filter(move |login| is_apart(login));
+    apart.map(|login| &login.id)
+}
+
 pub(super) fn reserved(login: &AccountRecord) -> bool {
     let kept = login.facets.get(vapor_providers::at_limit::RESERVE);
     kept.and_then(serde_json::Value::as_bool) == Some(true)
@@ -178,19 +196,29 @@ impl Snapshot {
     }
 
     /// Whether this login is left to the person, because it is billed per token. Nothing goes
-    /// there by itself while another login could take it, not even a full one. One that nobody
-    /// has read yet counts as a subscription, and the daemon reads it before the session goes
-    /// there. A worker waits for that, because nobody presses Enter for what it costs.
-    pub(super) fn person_only(&self, config: &RunnerConfig, login: &AccountRecord) -> bool {
+    /// there by itself while one of the others that `count` could take it, not even a full one.
+    /// One that nobody has read yet counts as a subscription, and the daemon reads it before the
+    /// session goes there. A worker waits for that, because nobody presses Enter for what it
+    /// costs.
+    pub(super) fn person_only(
+        &self,
+        config: &RunnerConfig,
+        login: &AccountRecord,
+        count: impl Fn(&AccountRecord) -> bool,
+    ) -> bool {
         let could = |other: &&AccountRecord| {
             let pin = other.pinned_host.as_ref();
             pin.is_none_or(|pin| pin == &config.host_id)
                 && (other.provider == config.provider
                     || config.allow_cross_provider && !self.same_client)
+                && count(other)
         };
         ranking::per_token(login)
             && (config.worker || !ranking::unread(login))
-            && !self.accounts.iter().filter(could).all(ranking::per_token)
+            && !ranking::for_new_work(&self.accounts)
+                .into_iter()
+                .filter(could)
+                .all(ranking::per_token)
     }
 
     // Use the pool reading that prompted this decision, both while watching
@@ -209,6 +237,12 @@ impl Snapshot {
         });
         limited.keys().cloned().collect()
     }
+}
+
+/// Why Vapor uses none of its own accord that costs money.
+pub(super) fn left_to_the_person(login: &AccountRecord) -> String {
+    let name = label(login.display_name());
+    format!("{name} shows no limits and can be billed per token, so Vapor leaves it to you.")
 }
 
 // The account list omits the policy. The local daemon saves its effective
@@ -257,6 +291,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let could = |login: &AccountRecord| {
             let pin = login.pinned_host.as_ref();
             login.provider == own.provider
+                && login.takes_session_from(Some(own))
                 && pin.is_none_or(|pin| pin == &self.config.host_id)
                 && !tried.contains(&login.id)
                 && !ranking::per_token(login)
@@ -299,7 +334,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || self.config.first_login.is_some()
             || self.config.worker
             || self.config.started.is_some()
-            || req.provider == ProviderKind::Claude
+            || req.provider != ProviderKind::Antigravity
             || req.allow_cross_provider;
         if needs_list {
             let pool = if initial { None } else { self.policy_file() };
@@ -352,16 +387,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The person can still choose one that costs money.
         let paid = before.accounts.iter().find(|login| {
             anywhere
-                && before.person_only(&self.config, login)
+                && before.person_only(&self.config, login, |_| true)
                 && before.allows_switch(&self.config, login.provider != active.provider)
+                && login.takes_session_from(Some(active))
                 && ranking::is_account_eligible(login, &self.config.host_id, &[], images, now)
         });
-        let paid = paid.map(|login| {
-            let name = name(&login.id);
-            format!(
-                "{name} shows no limits and can be billed per token, so Vapor leaves it to you."
-            )
-        });
+        let paid = paid.map(left_to_the_person);
         let says: Vec<_> = says.into_iter().chain(paid).collect();
         let until = until.map(|at| Duration::from_secs(at.saturating_sub(now)));
         let waits = Waits {
@@ -1172,6 +1203,35 @@ mod tests {
                 assert!(runner.own_ready(Instant::now()), "{provider:?}");
             }
         }
+    }
+
+    // [limit.wait] [usage.same-files]
+    #[test]
+    fn a_session_beside_a_separate_login_waits_for_its_own() {
+        let runner = runner();
+        let now = now_secs();
+        let [mut work, home, other] = ["a", "b", "c"].map(account);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let mut pool = Snapshot {
+            accounts: vec![work, home, other],
+            at: now,
+            ..Default::default()
+        };
+        let goes = |pool: &Snapshot, from: &str| {
+            let from = AccountId(from.into());
+            let question = runner.question(&from, ProviderKind::Codex, pool, false);
+            question.answer(|_| false, false).step
+        };
+        let c = AccountId("c".into());
+        assert_eq!(goes(&pool, "a"), Step::Wait(None));
+        assert_eq!(goes(&pool, "b"), Step::Move(c.clone()));
+        // It also waits only for the end of a limit where it can go.
+        pool.accounts[2].readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 90),
+            reason: "weekly".into(),
+        };
+        assert_eq!(goes(&pool, "a"), Step::Wait(None));
+        assert_eq!(goes(&pool, "b"), Step::Wait(Some((c, now + 90))));
     }
 
     #[test]

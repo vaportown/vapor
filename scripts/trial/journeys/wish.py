@@ -26,7 +26,7 @@ def on_record(home):
         return next((json.loads(facets).get("vapor.choice", {}) for facets, in db.execute("SELECT facets_json FROM core_tasks")), {})
 
 
-@journey("limit.other-client", "sessions.options", "sessions.reopen", limit=300, new=True)
+@journey("limit.other-client", "sessions.options", "sessions.reopen", limit=300)
 def there_and_back(home):
     """Opus runs at max with Ultra in auto mode. At its limit the session goes on in Codex. The person sets another level there, closes the
     session, and opens it again. When Codex is used up, the session comes home to Claude, which has room again."""
