@@ -737,6 +737,11 @@ fn a_request_offers_other_words_or_a_way_to_dismiss_it() {
     // Nobody can choose from options that the request doesn't let them choose.
     let no_choice = CHOICE.replace("\"choose\"", "\"open\"");
     assert_eq!(labels(&offers(&no_choice)), ["Dismiss"]);
+    // An answer that only a phone may give isn't offered here.
+    let phone = TEXT.replace("\"Reply\"", "\"Reply\", \"surfaces\": [\"phone\"]");
+    assert_eq!(labels(&offers(&phone)), ["Dismiss"]);
+    let both = phone.replace("[\"phone\"]", "[\"phone\", \"terminal\"]");
+    assert_eq!(offers(&both), wire::Reply::Text);
     let mut other = content("Go?", None, TEXT);
     other.request = Some(Request::open_only());
     assert_eq!(reply(&other), wire::Reply::Pane);
@@ -784,6 +789,19 @@ fn an_answer_that_vapor_knows_is_called_what_it_does() {
     let mut ours = content("Go?", None, renew);
     ours.origin.signal = "daemon".into();
     assert_eq!(labels(&reply(&ours)), ["Renew sign-in", "Dismiss"]);
+}
+
+// [queue.unsure]
+#[test]
+fn a_question_about_a_limit_stays_when_every_login_is_empty() {
+    let mut limit = content("Usage limit reached.", Some("s1"), CHOICE);
+    (limit.need, limit.origin.how) = (Asks::Limit, How::Detected);
+    assert!(waits(&limit), "it goes on by itself");
+    let mut asks = limit.clone();
+    asks.origin.how = How::Declared;
+    assert!(!waits(&asks), "an agent waits for the answer");
+    limit.body = Some(format!("It stays here. {}", vapor_proto::KEPT_BY_TEXT));
+    assert!(!waits(&limit), "it was told to stay with its client");
 }
 
 // [queue.next]

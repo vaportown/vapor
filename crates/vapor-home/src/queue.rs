@@ -1717,7 +1717,11 @@ impl Part for Queue {
         self.hear(home, &under(cx));
         let needs = &home.needs;
         self.ends = needs.iter().filter_map(|need| need.until).collect();
-        self.later.retain(|v| needs.iter().any(|n| is(n, v)));
+        // Once the daemon has them last too, its order counts, with what other screens put off.
+        let here = |need: &&Need| self.later.iter().any(|v| is(need, v));
+        let last: Vec<_> = needs.iter().rev().take_while(here).map(version).collect();
+        self.later
+            .retain(|v| !last.contains(v) && needs.iter().any(|n| is(n, v)));
         self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
         let is_of = |need: &Need, rows: &str| {
             let width = rows.strip_prefix(&key(need));
