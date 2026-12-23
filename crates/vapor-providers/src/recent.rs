@@ -284,6 +284,12 @@ fn printed(moment: &mut Moment, text: &str, code: i64) {
     }
 }
 
+/// The step started, but its proposed changes may have landed only in part.
+fn stopped(moment: &mut Moment) {
+    (moment.added, moment.removed) = (None, None);
+    came_back(moment, "Stopped while it ran", LineKind::Plain);
+}
+
 /// Keep the proposal and its outcome. The client's instructions to the model
 /// and the lines of a proposed edit don't belong in the preview.
 fn unsuccessful(moment: &mut Moment, refused: bool) {

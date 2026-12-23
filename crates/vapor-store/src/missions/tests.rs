@@ -778,10 +778,7 @@ fn invalid_bytes_in_a_manager_do_not_stop_other_missions() {
     .unwrap();
     let found = db.managed_mission(&bad.id).unwrap().unwrap();
     assert!(found.manager.is_empty());
-    assert!(
-        db.pause_unreadable_manager(&found, "Can't read it.", NOW)
-            .unwrap()
-    );
+    assert_eq!(found.mission, bad);
     assert_eq!(db.list_missions(None, 1).unwrap().len(), 2);
     assert_eq!(db.managed_mission(&good.id).unwrap().unwrap().mission, good);
     assert_eq!(db.other_mission_managers(&good).unwrap()[0].manager, "");
@@ -797,40 +794,25 @@ fn invalid_bytes_in_a_manager_do_not_stop_other_missions() {
 }
 
 #[test]
-fn a_late_pause_cannot_undo_a_repair_or_an_archive() {
+fn a_read_warning_cannot_change_a_pause_or_reopen_a_dismissed_notice() {
     let db = store();
     let id = start(&db, "a").id;
-    let replace = |json: &str| {
-        db.write_missions(|conn| {
-            conn.execute(
-                "UPDATE missions SET manager=?1 WHERE id=?2",
-                &[json.into(), id.as_str().into()],
-            )
-        })
-        .unwrap();
-    };
-    replace("{");
-    let broken = db.managed_mission(&id).unwrap().unwrap();
-    replace("{}");
-    assert!(
-        !db.pause_unreadable_manager(&broken, "Can't read it.", NOW)
-            .unwrap()
-    );
-    assert_eq!(
-        db.mission_record(&id).unwrap().unwrap().status,
-        Status::Active
-    );
-    replace("{");
-    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
-    let archived = db.managed_mission(&id).unwrap().unwrap();
-    assert!(
-        !db.pause_unreadable_manager(&archived, "Can't read it.", NOW)
-            .unwrap()
-    );
-    assert_eq!(
-        db.mission_record(&id).unwrap().unwrap().status,
-        Status::Archived
-    );
+    let paused = db.set_mission(HOST, &id, MissionAct::Pause, NOW).unwrap();
+    let problems = BTreeMap::from([(id.clone(), "Vapor can't read this log.".to_string())]);
+    let check = |now, problems| db.mission_read_warnings(HOST, now, problems).unwrap();
+    assert!(check(NOW, &problems));
+    assert!(!check(NOW + 599, &problems));
+    assert!(check(NOW + 600, &problems));
+    let warning = db.needs_you().unwrap().pop().unwrap();
+    assert_eq!(warning.content.refs.mission.as_deref(), Some(id.as_str()));
+    db.write_missions(|conn| {
+        notifications::clear_in(conn, &by_vapor(HOST, NOW + 601), &warning.key)
+    })
+    .unwrap();
+    assert!(!check(NOW + 1200, &problems));
+    assert_eq!(db.needs_you_count().unwrap(), 0);
+    assert!(check(NOW + 1201, &BTreeMap::new()));
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), paused);
 }
 
 #[test]
@@ -854,9 +836,13 @@ fn an_unreadable_mission_row_does_not_hide_its_neighbors() {
         conn.exec_batch("PRAGMA ignore_check_constraints=OFF")
     })
     .unwrap();
-    let managed = db.managed_missions().unwrap();
+    let mut problems = BTreeMap::new();
+    let managed = db.managed_with_problems(&mut problems).unwrap();
     assert_eq!(managed.len(), 1);
     assert_eq!(managed[0].mission, good);
+    assert_eq!(problems.len(), 2);
+    assert!(problems[&bad.id].contains("next check"));
+    assert!(problems[&newer.id].contains("status"));
     assert_eq!(db.other_mission_managers(&good).unwrap().len(), 2);
     let list = db.list_missions(None, 12).unwrap();
     assert_eq!(list.len(), 3);
