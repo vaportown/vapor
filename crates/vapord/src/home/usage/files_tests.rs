@@ -93,7 +93,6 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
         ("CLAUDE.md", "Work."),
         ("skills/review/SKILL.md", "Work."),
         ("skills/plan/SKILL.md", "Work."),
-        ("projects/-work/memory/MEMORY.md", "Work."),
     ];
     bed.add("claude:work", Some("work"), own).await;
     for _ in 0..2 {
@@ -103,9 +102,7 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
         let question = "Claude work has its own instructions. Use those of Claude first?\n\
                         A session that moves there works by other rules. Claude work has its own \
                         CLAUDE.md and 2 skills. With “Use them”, Vapor puts these aside in the \
-                        folder before-sharing and deletes nothing. What Claude learned there about \
-                        your projects stays there too, and sessions use what it learned on Claude \
-                        first.";
+                        folder before-sharing and deletes nothing.";
         assert_eq!(asked[0], question);
         assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
         assert_eq!(bed.uses("claude:work").await, "undecided");
@@ -115,13 +112,66 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
     assert_eq!(bed.uses("claude:work").await, ".claude");
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");
     for (file, text) in own {
-        let place = if file.starts_with("projects") {
-            ""
-        } else {
-            "before-sharing/"
-        };
-        assert_eq!(bed.read(&format!("work/{place}{file}")), *text);
+        assert_eq!(bed.read(&format!("work/before-sharing/{file}")), *text);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_is_asked_about_a_login_with_notes_that_no_other_login_has() {
+    const NOTES: &str = "projects/-work/memory/MEMORY.md";
+    let bed = Bed::new(RULES).await;
+    bed.add(
+        "claude:work",
+        Some("work"),
+        &[("CLAUDE.md", "Work."), (NOTES, "Learned.")],
+    )
+    .await;
+    look(&bed.state).await;
+    assert!(bed.asked().is_empty());
+    decide(&bed.state, ProviderKind::Claude, true).await;
+    assert_eq!(bed.uses("claude:work").await, "undecided");
+    assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
+
+    let first = bed.home.path().join(".claude").join(NOTES);
+    fs::create_dir_all(first.parent().unwrap()).unwrap();
+    fs::write(first, "Learned.").unwrap();
+    look(&bed.state).await;
+    assert_eq!(bed.asked().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_changes_for_a_login_while_a_session_runs_there() {
+    let bed = Bed::new(RULES).await;
+    let made = ".config/vapor/profiles/claude/1";
+    bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
+        .await;
+    bed.add("claude:made", Some(made), &[]).await;
+    let mut leases = Vec::new();
+    for others in [
+        ["claude:first", "claude:made"],
+        ["claude:first", "claude:work"],
+    ] {
+        let request = serde_json::from_value(serde_json::json!({
+            "session_id": others[1], "host_id": bed.state.host_id(), "provider": "claude",
+            "tier": "standard", "exclude_accounts": others, "allow_model_fallback": false,
+            "allow_cross_provider": false, "has_queued_images": false, "ttl_secs": 3600,
+        }));
+        let lease = bed.state.acquire_lease(request.unwrap()).await.unwrap();
+        leases.push(lease.unwrap().token);
+    }
+    look(&bed.state).await;
+    assert!(bed.asked().is_empty());
+    decide(&bed.state, ProviderKind::Claude, true).await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
+    assert_eq!(bed.uses("claude:made").await, "undecided");
+    assert!(!bed.home.path().join(made).join("CLAUDE.md").exists());
+
+    for lease in leases {
+        bed.state.release_lease(lease).await.unwrap();
+    }
+    look(&bed.state).await;
+    assert_eq!(bed.asked().len(), 1);
+    assert_eq!(bed.read(&format!("{made}/CLAUDE.md")), "First.");
 }
 
 #[tokio::test(start_paused = true)]

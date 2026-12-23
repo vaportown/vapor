@@ -23,7 +23,9 @@ const ASKED: &str = "login-files:";
 const FAILED: &str = "login-files-failed:";
 const CLIENTS: [ProviderKind; 2] = [ProviderKind::Claude, ProviderKind::Codex];
 
-/// The logins of a client that nobody has decided about.
+/// The logins of a client that nobody has decided about. One is left out while a session runs
+/// there, whose settings would change in the middle of its work, or while Claude Code knows
+/// something there that no other login would read.
 #[derive(Default)]
 struct Open {
     /// The folder whose files they could use.
@@ -144,7 +146,8 @@ fn failed(login: &AccountRecord, logins: &[AccountRecord], error: &io::Error) ->
 
 /// A login shares from the moment it is added, and its links can come later.
 fn mend(logins: &[AccountRecord], client: ProviderKind) {
-    for login in logins.iter().filter(|login| login.provider == client) {
+    let idle = |login: &&AccountRecord| login.provider == client && login.active_sessions == 0;
+    for login in logins.iter().filter(idle) {
         let (Sharing::With(from), Some(folder)) = (login.sharing(), &login.config_dir) else {
             continue;
         };
@@ -167,14 +170,20 @@ fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
         from,
         ..Open::default()
     };
-    let undecided =
-        |login: &&AccountRecord| login.provider == client && login.sharing() == Sharing::Undecided;
+    let undecided = |login: &&AccountRecord| {
+        login.provider == client
+            && login.sharing() == Sharing::Undecided
+            && login.active_sessions == 0
+    };
     for login in logins.iter().filter(undecided) {
         let folder = sharing::folder(login, home).filter(|folder| folder.is_dir());
         let Some(folder) = folder.filter(|folder| !same_folder(folder, &open.from)) else {
             continue;
         };
         let own = sharing::own(client, &folder, &open.from);
+        if own.memory {
+            continue;
+        }
         if own.is_empty() && sharing::made_by_vapor(&folder, home) {
             open.alike.push(login.clone());
         } else if !sharing::own(client, &open.from, &folder).is_empty() {
@@ -240,12 +249,6 @@ fn question(open: &Open, logins: &[AccountRecord], home: &Path) -> Option<Conten
             " With “Use them”, Vapor puts these aside in the folder before-sharing and deletes \
              nothing.",
         );
-    }
-    if open.ask.iter().any(|(_, own)| own.memory) {
-        body.push_str(&format!(
-            " What {client} learned there about your projects stays there too, and sessions use \
-             what it learned on {giver}.",
-        ));
     }
     let login = one.then_some(&first.id);
     let mut content = item(login, title, body, Some("Use them"));
