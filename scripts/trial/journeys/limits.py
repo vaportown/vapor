@@ -337,6 +337,7 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     home.meter(client, **claimed)
     home.act(do="login", id=login, act="read_again")
     if client == "agy":
+        me.size(90, 60)  # Beside a preview, the row of a request that waits its turn has no room for all of this.
         me.sees("Antigravity (local) has room again. Take it off hold?")
         me.picture("room-again")
         me.tap("Take it off hold?")  # The item opens, with its first answer highlighted.

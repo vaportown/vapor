@@ -7,6 +7,7 @@
 //! What it does comes first. While nobody knows that, its folder and its branch stand there. At
 //! rest it says what it did last.
 
+use crate::ends;
 use crate::fit::{self, Token};
 use crate::tiles::{doing, folder};
 use crate::view::{CellWidth, Cx, Line, Tone};
@@ -166,8 +167,8 @@ pub(crate) fn changing(change: &Changing, home: &Home) -> String {
     match change {
         Changing::Login(id) => {
             let login = home.usage.logins.iter().find(|login| login.id == *id);
-            let name = login.map(|login| &*login.name);
-            format!("Switching to {}", name.unwrap_or("another login"))
+            let name = login.map(|login| format!("{} {}", login.client.name(), ends::code(login)));
+            format!("Moving to {}", name.as_deref().unwrap_or("another login"))
         }
         Changing::Compacting => "Compacting its conversation".into(),
         Changing::Reopening => "Reopening".into(),

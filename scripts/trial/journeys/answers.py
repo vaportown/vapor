@@ -128,6 +128,7 @@ def long_command(home):
     rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 9))
     home.plan(**{"Clean the parts": [["run", rows, "Remove every part"], ["say", "The parts are gone."]]})
     me = home.screen()
+    me.size(80, 30)  # From 92 columns on, the preview shows all of it at once.
     home.start_session("Clean the parts", "opus")
     me.sees("Show all")
     me.picture("cut")
