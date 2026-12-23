@@ -401,6 +401,7 @@ fn a_session_in_auto_mode_never_gets_a_client_that_may_do_more() {
     assert_eq!(session.next(Codex, false, ""), CODEX_AUTO);
 }
 
+// [approvals.person]
 /// Claude Code's auto mode allows by itself what is routine, so what it asks isn't. Vapor's
 /// review goes on in the other modes, and on a login that has no auto mode.
 #[test]
@@ -681,6 +682,7 @@ fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() 
     }
 }
 
+// [sessions.options]
 /// Antigravity has one choice of a model for all sessions, and `/model` in any of them changes
 /// it. So each session goes on with the model of its own last answers, whether Vapor saw them
 /// arrive or finds them in the record later. The turn that Vapor runs once on Opus at Gemini's
@@ -851,6 +853,9 @@ fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
     config.extra_args = words("--continue");
     let mut runner = PtySessionRunner::new(config, store);
     assert_eq!(runner.name_what_continues(), Ok(None));
+    assert_eq!(runner.opens_it_alone(), Ok(()));
+    runner.open_in = Some(Box::new(|id| (id == CONVERSATION).then(String::new)));
+    assert!(runner.opens_it_alone().is_err(), "a session has it open");
     runner.remember_what_it_resumes();
     let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
     assert_eq!(given(Claude, &argv), "claude-opus-5-6 max with ultracode");
@@ -955,6 +960,8 @@ impl Walk {
             "claude:old",
             "codex:one",
             "codex:two",
+            "agy:one",
+            "agy:two",
         ] {
             let (kind, own) = stop(name);
             let login = login(Path::new(&config.cwd), kind, own);
@@ -998,7 +1005,9 @@ impl Walk {
             if again.is_some() {
                 self.opens_again(&login);
             }
-            let spec = self.runner.build_spawn_spec(&login, again.is_some());
+            // Vapor looks for the file of an Antigravity conversation in the real home folder.
+            let first = again.is_some() && kind != ProviderKind::Antigravity;
+            let spec = self.runner.build_spawn_spec(&login, first);
             let mut argv = spec.unwrap().argv;
             assert_eq!(given(kind, &argv), *expected, "stop {at}: {name}");
             let profile = PathBuf::from(login.config_dir.as_deref().unwrap());
@@ -1007,8 +1016,11 @@ impl Walk {
                 ProviderKind::Claude => {
                     vapor_providers::claude::conversation_path(&profile, &cwd, CONVERSATION)
                 }
-                _ => profile.join(format!(
+                ProviderKind::Codex => profile.join(format!(
                     "sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl"
+                )),
+                ProviderKind::Antigravity => profile.join(format!(
+                    "brain/{CONVERSATION}/.system_generated/logs/transcript.jsonl"
                 )),
             };
             fs::create_dir_all(record.parent().unwrap()).unwrap();
@@ -1062,6 +1074,51 @@ impl Walk {
     }
 }
 
+/// Claude Code asks about each folder of `--add-dir` that its login doesn't trust, at every
+/// start. Seen in 2.1.357, also for a folder that the person had allowed in the conversation.
+#[test]
+fn a_folder_goes_along_only_to_a_login_that_trusts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let app = dir.join("app");
+    for folder in ["app/docs", "known/library", "new"] {
+        fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let claude = login(&app, ProviderKind::Claude, "one");
+    let profile = PathBuf::from(claude.config_dir.as_deref().unwrap());
+    fs::create_dir_all(&profile).unwrap();
+    let known = dir.join("known").to_string_lossy().into_owned();
+    let trusts = serde_json::json!({"projects": {known: {"hasTrustDialogAccepted": true}}});
+    fs::write(profile.join(".claude.json"), trusts.to_string()).unwrap();
+    for (typed, goes_along) in [
+        ("--add-dir ../known/library docs", None),
+        ("--add-dir=docs", None),
+        ("--add-dir ../new", Some("")),
+        ("--add-dir=../new", Some("")),
+        ("--add-dir=../not-there", Some("")),
+        (
+            "--add-dir ../new ../known/library",
+            Some("--add-dir ../known/library"),
+        ),
+    ] {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, app.to_string_lossy());
+        config.extra_args = words(&format!("--ide {typed} --verbose"));
+        let runner = Walk::runner(config, &Arc::default());
+        let start = |first| {
+            let start = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
+            let argv = start.0.argv.join(" ");
+            let (_, after) = argv.split_once("--ide").unwrap();
+            let (folders, _) = after.split_once(" --verbose").unwrap();
+            (folders.trim().to_owned(), start.2)
+        };
+        // The person sees what the first client asks.
+        assert_eq!(start(true), (typed.to_owned(), None));
+        let notice = goes_along.map(|_| super::mode::LEFT_OUT);
+        let folders = goes_along.unwrap_or(typed).to_owned();
+        assert_eq!(start(false), (folders, notice), "{typed}");
+    }
+}
+
 /// What a client writes down for one thing that happens.
 fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
     use serde_json::json;
@@ -1082,6 +1139,19 @@ fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
         (ProviderKind::Codex, ["picks", model, effort]) => vec![json!({"type": "event_msg",
             "payload": {"type": "thread_settings_applied", "thread_id": CONVERSATION,
                 "thread_settings": {"model": model, "reasoning_effort": effort}}})],
+        // Vapor's own words have an Opus answer them once.
+        (ProviderKind::Antigravity, [how @ ("runs" | "once"), model]) => {
+            let words = if *how == "once" {
+                CONTINUE_PROMPT
+            } else {
+                "Go on."
+            };
+            let content = format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>");
+            vec![
+                json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": content}),
+                json!({"type": "PLANNER_RESPONSE", "source": "MODEL", "model": model}),
+            ]
+        }
         (ProviderKind::Claude, ["runs", model, effort]) => vec![json!({"type": "assistant",
             "effort": effort, "message": {"role": "assistant", "model": model}})],
         (ProviderKind::Claude, ["/effort", "ultracode"]) => command(
@@ -1322,6 +1392,76 @@ fn a_model_by_name_goes_up_and_an_exact_release_stays() {
     Walk::starts(ProviderKind::Claude, typed).goes(&[exact, old, exact]);
 }
 
+/// In Antigravity each level is a model of its own, and only the answers name it.
+#[test]
+fn what_the_person_picks_in_antigravity_goes_along() {
+    use vapor_proto::home::{Effort, Family};
+    let neon = "gemini-4-neon-xhigh xhigh";
+    for stops in [
+        &[
+            ("agy:one", neon, "runs gemini-4-neon-xhigh"),
+            ("agy:two", neon, "runs gemini-4-neon-medium"),
+            ("again agy:two", "gemini-4-neon-medium medium", ""),
+            ("claude:one", "claude-opus-5-6 medium without", ""),
+            ("agy:one", "gemini-4-neon-medium medium", ""),
+        ][..],
+        &[
+            (
+                "agy:one",
+                neon,
+                "runs gemini-4-neon-xhigh; runs claude-opus-5-5-high",
+            ),
+            (
+                "agy:two",
+                "claude-opus-5-5-high high",
+                "runs claude-opus-5-5-high",
+            ),
+            ("again agy:two", "claude-opus-5-5-high high", ""),
+        ],
+        // Nobody chose what Vapor runs once.
+        &[
+            (
+                "agy:one",
+                neon,
+                "runs gemini-4-neon-xhigh; once claude-opus-5-5-high",
+            ),
+            ("again agy:one", neon, "once claude-opus-5-5-high"),
+            ("agy:two", neon, "runs gemini-4-neon-xhigh"),
+            // The deepest level of each.
+            ("claude:one", "claude-opus-5-6 max without", ""),
+        ],
+    ] {
+        let start = start(Family::Neon, Effort::Xhigh, false);
+        Walk::starts(ProviderKind::Antigravity, start).goes(stops);
+    }
+    // Away from home, another level keeps the model, and another model is the new home.
+    let opus = || start(Family::Opus, Effort::Xhigh, false);
+    let claude = (
+        "claude:one",
+        "claude-opus-5-6 xhigh without",
+        "runs claude-opus-5-6 xhigh",
+    );
+    Walk::starts(ProviderKind::Claude, opus()).goes(&[
+        claude,
+        (
+            "agy:one",
+            neon,
+            "runs gemini-4-neon-xhigh; once claude-opus-5-5-high",
+        ),
+        claude,
+        (
+            "agy:one",
+            neon,
+            "runs gemini-4-neon-xhigh; runs gemini-4-neon-high",
+        ),
+        ("claude:two", "claude-opus-5-6 high without", ""),
+    ]);
+    Walk::by_hand(ProviderKind::Antigravity, "").goes(&[
+        ("agy:one", "? ?", "runs gemini-4-hydrogen-tiered-xhigh"),
+        ("again agy:one", "gemini-4-hydrogen-tiered-xhigh xhigh", ""),
+    ]);
+}
+
 /// Nobody knows what a login has that never answered. The client says it in its first turn.
 #[test]
 fn a_login_that_never_answered_lowers_nothing_for_the_next_one() {
@@ -1379,6 +1519,7 @@ fn a_session_that_opens_away_from_home_still_has_its_home() {
     ]);
 }
 
+// [sessions.options]
 /// The person closes a session anywhere and opens it again, perhaps a week later. It runs what
 /// they chose last, whatever the last login made of that.
 #[test]

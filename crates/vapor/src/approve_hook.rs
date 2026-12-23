@@ -372,6 +372,7 @@ mod tests {
         assert_eq!(req.reason.as_deref(), Some("Run workspace tests"));
     }
 
+    // [approvals.person]
     #[test]
     fn only_the_person_answers_in_plan_mode_and_auto_mode() {
         for (mode, judged) in [

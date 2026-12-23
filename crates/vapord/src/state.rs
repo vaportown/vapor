@@ -1191,6 +1191,12 @@ impl DaemonState {
         self.inner.tasks.write().unwrap()
     }
 
+    /// Whether somebody may read the session table now. Nobody may while a change waits for it.
+    #[cfg(test)]
+    pub(crate) fn tasks_can_be_read(&self) -> bool {
+        self.inner.tasks.try_read().is_ok()
+    }
+
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
         self.event_log()
             .order
@@ -4242,6 +4248,8 @@ impl DaemonState {
             self.probe_before_cross_provider(&req).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
+        let closed = crate::missions::closed_to(self, &req.session_id).await;
+        req.exclude_accounts.extend(closed);
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();

@@ -22,26 +22,26 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "FSL-1.1-MIT"
 homepage = "https://vapor.town"
 repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
-vapor-proto = { version = "0.8.0", path = "crates/vapor-proto" }
-vapor-events = { version = "0.8.0", path = "crates/vapor-events" }
-vapor-notify = { version = "0.8.0", path = "crates/vapor-notify" }
-vapor-core = { version = "0.8.0", path = "crates/vapor-core" }
-vapor-vt = { version = "0.8.0", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.8.0", path = "crates/vapor-providers" }
-vapor-store = { version = "0.8.0", path = "crates/vapor-store" }
-vapor-search = { version = "0.8.0", path = "crates/vapor-search" }
-vapor-home = { version = "0.8.0", path = "crates/vapor-home" }
-vapor-os = { version = "0.8.0", path = "crates/vapor-os" }
-vapor-tls = { version = "0.8.0", path = "crates/vapor-tls" }
-vapor-telemetry = { version = "0.8.0", path = "crates/vapor-telemetry" }
-vapor-update = { version = "0.8.0", path = "crates/vapor-update" }
+vapor-proto = { version = "0.8.1", path = "crates/vapor-proto" }
+vapor-events = { version = "0.8.1", path = "crates/vapor-events" }
+vapor-notify = { version = "0.8.1", path = "crates/vapor-notify" }
+vapor-core = { version = "0.8.1", path = "crates/vapor-core" }
+vapor-vt = { version = "0.8.1", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.8.1", path = "crates/vapor-providers" }
+vapor-store = { version = "0.8.1", path = "crates/vapor-store" }
+vapor-search = { version = "0.8.1", path = "crates/vapor-search" }
+vapor-home = { version = "0.8.1", path = "crates/vapor-home" }
+vapor-os = { version = "0.8.1", path = "crates/vapor-os" }
+vapor-tls = { version = "0.8.1", path = "crates/vapor-tls" }
+vapor-telemetry = { version = "0.8.1", path = "crates/vapor-telemetry" }
+vapor-update = { version = "0.8.1", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
@@ -215,4 +215,9 @@ strip = "symbols"
 opt-level = 2
 
 [profile.release.package.vapor-vt]
+opt-level = "s"
+
+# With "z", a key in a full prompt took 5.6 to 8.1 ms in the static builds, and with "s" 3.7
+# to 5.0 ms. The programs grow by 0.23 to 0.38 MiB.
+[profile.release.package.vapor-home]
 opt-level = "s"

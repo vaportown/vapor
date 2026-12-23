@@ -933,14 +933,26 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
         (105, 5),
         (164, 5),
         (165, 6),
+        (660, 7),
+        (720, 8),
     ] {
         tick(&mut pty, at);
         assert_eq!(written.text(), "\r".repeat(count), "at {at}");
+        // After a minute in the editor the session asks for the person, and Vapor goes on.
+        let asks = pty.blocked_handoff.as_ref().map(|it| it.message.as_str());
+        let waits = crate::autopilot::TEXT_WAITS;
+        assert_eq!(asks, (at >= 121).then_some(waits), "at {at}");
     }
-    router.forward(b"x");
-    assert!(tick(&mut pty, 225) == keeper::Update::Notice);
+    pty.draw(CLAUDE_FOLDER_QUESTION.as_bytes());
+    tick(&mut pty, 721);
+    assert!(pty.blocked_handoff.is_none(), "the question comes first");
+    pty.draw(draft.as_bytes());
+    tick(&mut pty, 722);
     assert!(pty.blocked_handoff.is_some());
-    assert_eq!(written.text(), format!("{}x", "\r".repeat(6)));
+    router.forward(b"x");
+    assert!(tick(&mut pty, 780) == keeper::Update::Notice);
+    assert!(pty.blocked_handoff.is_some());
+    assert_eq!(written.text(), format!("{}x", "\r".repeat(8)));
     // The message behind that text still waits.
     assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
 }

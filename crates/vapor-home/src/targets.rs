@@ -142,7 +142,8 @@ impl Targets {
         }
     }
 
-    pub(crate) fn prepare(&mut self, frame: &Frame, by_daemon: bool) {
+    /// Returns what it knew about the frame before this one.
+    pub(crate) fn prepare(&mut self, frame: &Frame, by_daemon: bool) -> Self {
         let target = frame.target().unwrap_or(0);
         let place = |row: &Row| (row.margins.from, row.y);
         let (x, y) = frame.rows.get(target).map_or((0, 0), place);
@@ -184,12 +185,25 @@ impl Targets {
                 came,
             });
         }
-        *self = Self {
+        let next = Self {
             rows,
             pending: true,
             target,
             whole: frame.whole,
         };
+        std::mem::replace(self, next)
+    }
+
+    /// The row says and does the same as that row of an earlier frame, and so do the words that
+    /// it is about.
+    pub fn same(&self, row: usize, was: &Self, at: usize) -> bool {
+        let does = |s: &Seen| (s.nth, s.tap.clone(), s.words.clone());
+        let asks = |all: &Self, row| {
+            let words = all.item(row).filter(|s| s.asks);
+            words.map(does).collect::<Vec<_>>()
+        };
+        self.rows.get(row).map(does) == was.rows.get(at).map(does)
+            && asks(self, row) == asks(was, at)
     }
 
     /// The rows of the list that an answer is about and that have been in view for a moment,

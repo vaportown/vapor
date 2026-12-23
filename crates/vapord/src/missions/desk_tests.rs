@@ -7,6 +7,7 @@
 use super::*;
 use crate::home::actions::lost_pane;
 use crate::missions::bench::{git, task};
+use crate::missions::closed_to;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::process::Command;
@@ -544,6 +545,7 @@ impl Bed {
         let week = vapor_core::missions::Week {
             days,
             at_least: false,
+            unsure: false,
             utc_offset: 0,
         };
         self.desk.state.used().set(id, week);
@@ -1192,6 +1194,12 @@ fn a_mission_at_its_limit_waits_until_the_person_raises_it() {
     let asked = bed.asks().expect("an item");
     assert_eq!(asked.mission.as_deref(), Some(id.as_str()));
     assert!(asked.text.contains("used 512 of its 500 fuel"), "{asked:?}");
+    // `10,5` could mean two numbers.
+    let typed = vapor_proto::home::Given::Text("10,5".into());
+    let (item, seen) = (asked.id.clone(), asked.seen.clone());
+    let refused = crate::home::needs::answer(&bed.desk.state, item, seen, typed);
+    let refused = bed.stand.tokio.block_on(refused).unwrap_err();
+    assert!(refused.1.contains("a whole number of fuel"), "{refused:?}");
     let vapor_proto::home::Reply::One { answers } = asked.reply else {
         panic!("{asked:?}");
     };
@@ -1218,6 +1226,66 @@ fn a_mission_at_its_limit_waits_until_the_person_raises_it() {
     assert_eq!(bed.mission(&id).0.limit, Some(1_000));
     assert_eq!(bed.panes(), [format!("{id}-w1"), format!("{id}-w2")]);
     assert_eq!(bed.asks(), None);
+}
+
+// [missions.limit] The mission may have reached its limit right before the daemon stopped.
+#[test]
+fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    let wrapper = Some(SessionId("wrapper".into()));
+    bed.stand.change(&session, |t| t.session_id = wrapper);
+    let limit = vapor_proto::missions::Edit {
+        limit: Some(vapor_proto::missions::Limit::Fuel(500)),
+        ..Default::default()
+    };
+    let db = bed.db();
+    db.edit_mission(&id, &limit, Author::Person, None, bed.now())
+        .unwrap();
+    let (mission, manager) = bed.mission(&id);
+    let (key, text) = (format!("mission/{id}/9"), "Check the download.");
+    let mut manager = serde_json::to_value(&manager).unwrap();
+    manager["workers"][0]["owes"] = true.into();
+    manager["workers"][0]["tell"] = json!({"key": key, "at": bed.now(), "text": text});
+    let step = MissionStep {
+        id: id.clone(),
+        revision: mission.revision,
+        manager: manager.to_string(),
+        busy: true,
+        status: mission.status,
+        status_line: mission.status_line,
+        done: false,
+        check_at: mission.check_at,
+        run_at: None,
+        read_to: mission.last_line,
+        lines: Vec::new(),
+        messages: Vec::new(),
+        asks: Vec::new(),
+        withdraw: Vec::new(),
+        limit: None,
+    };
+    let state = &bed.desk.state;
+    assert!(
+        db.step_mission(&state.host_id().0, &step, bed.now())
+            .unwrap()
+    );
+    let put = vapor_store::landings::InboxPut {
+        id: &key,
+        session: &session,
+        wrapper_session: "wrapper",
+        text,
+        source: "mission",
+    };
+    assert!(db.inbox_put(&put, bed.now()).unwrap());
+    let claims = || {
+        let idle = vapor_proto::SessionDeliveryState::IdlePrompt;
+        let claimed = state.claim_session_message("wrapper", idle, true).unwrap();
+        claimed.map(|message| message.text)
+    };
+    assert_eq!(claims(), None);
+    bed.uses(&id, 499);
+    assert_eq!(claims().as_deref(), Some(text));
 }
 
 // [missions.limit]
@@ -2185,6 +2253,7 @@ fn ready(family: Family, level: Effort) -> ModelRow {
     }
 }
 
+// [missions.any-client]
 #[test]
 fn a_worker_looks_on_every_client_before_accepting_less() {
     let opus = Started::new(Family::Opus, Some(Effort::Max));
@@ -2242,6 +2311,112 @@ fn a_mission_names_a_login_billed_per_token() {
         let first = task.facets.get(FIRST_LOGIN);
         assert_eq!(first, named.then(|| json!(login)).as_ref());
     }
+}
+
+// The person can change the list while a worker waits.
+#[test]
+fn a_worker_never_starts_on_a_model_that_isnt_allowed_any_more() {
+    let opus = Started::new(Family::Opus, Some(Effort::Max));
+    let mut astra = ready(Family::Astra, Effort::Max);
+    astra.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
+    let rows = [ready(Family::Opus, Effort::Max), astra];
+    let pick =
+        |allowed: &[Family]| available_worker(&opus, Quality::Best, &opus, &rows, allowed).family;
+    // It waits for Astra, although Opus has room.
+    assert_eq!(pick(&[Family::Astra]), Family::Astra);
+    assert_eq!(pick(&[Family::Astra, Family::Opus]), Family::Opus);
+    assert_eq!(pick(&[]), Family::Opus);
+}
+
+// [missions.any-client]
+#[test]
+fn a_worker_moves_only_to_a_client_with_a_model_that_its_mission_allows() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    let wrapper = SessionId("wrapper".into());
+    let its = wrapper.clone();
+    bed.stand.change(&session, |t| t.session_id = Some(its));
+    let state = bed.stand.state.clone();
+    let login = |id: &str, provider| {
+        let window = vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(1_000),
+            resets_at_secs: Some(DaemonState::now_secs() + 90_000),
+            window_secs: 604_800,
+        };
+        let usage = vapor_proto::UsageSnapshot {
+            observed_at_secs: DaemonState::now_secs(),
+            weekly: Some(window),
+            ..Default::default()
+        };
+        AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(usage),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    };
+    let full = AccountId("claude:full".into());
+    for row in [
+        login(&full.0, ProviderKind::Claude),
+        login("codex:work", ProviderKind::Codex),
+    ] {
+        let saved = bed.stand.tokio.block_on(state.upsert_account(row));
+        saved.unwrap();
+    }
+    // The worker is on one client, and its wrapper asks for a login of one.
+    let moves = |from, provider| {
+        bed.stand.change(&session, |t| t.provider = from);
+        let request = vapor_proto::AcquireLeaseRequest {
+            session_id: wrapper.clone(),
+            host_id: state.host_id().clone(),
+            provider,
+            tier: vapor_proto::ModelTier::Standard,
+            exclude_accounts: vec![full.clone()],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let tokio = &bed.stand.tokio;
+        let lease = tokio.block_on(state.acquire_lease(request)).unwrap()?;
+        tokio.block_on(state.release_lease(lease.token)).unwrap();
+        Some(lease.account_id.0)
+    };
+    let allow = |models: &[Family]| {
+        let edit = vapor_proto::missions::Edit {
+            models: Some(models.to_vec()),
+            ..Default::default()
+        };
+        let db = bed.db();
+        db.edit_mission(&id, &edit, Author::Person, None, bed.now())
+            .unwrap();
+    };
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    let there = Some("codex:work".to_owned());
+    assert_eq!(moves(claude, claude), there);
+    allow(&[Family::Opus]);
+    assert_eq!(moves(claude, claude), None);
+    // Some wrappers ask for the other client by its name.
+    assert_eq!(moves(claude, codex), None);
+    // Where it is, it can go on, whatever the list says.
+    assert_eq!(moves(codex, codex), there);
+    allow(&[Family::Opus, Family::Astra]);
+    assert_eq!(moves(claude, claude), there);
+    // It goes back only to a model that is allowed.
+    let closed = || bed.stand.tokio.block_on(closed_to(&state, &wrapper));
+    bed.stand.change(&session, |t| t.provider = codex);
+    assert!(closed().is_empty());
+    allow(&[Family::Astra]);
+    assert_eq!(closed(), [full]);
 }
 
 #[test]

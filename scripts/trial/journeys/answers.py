@@ -160,10 +160,8 @@ def cut_off(home):
     home.front("part-80.o")
 
 
-@journey("approvals.judge", "approvals.person", limit=150, classic=True)
-def judged(home):
-    """With the settings that Vapor comes with, a judge allows the tests, and nobody asks it about a file with secrets."""
-    for client in ("claude", "codex"):
+def tests_judged(home, *clients):
+    for client in clients:
         home.login(client)
     home.begin()
     home.set("judge", [{"when": "make check", "decision": "approve", "rationale": "It runs the tests of this folder."}])
@@ -171,21 +169,34 @@ def judged(home):
     home.plan(**{"Run the tests": [["work", 2], ["run", "make check", "See whether they pass"], ["say", "All of them pass."]],
                  "Read the keys": [["run", "cat ~/.aws/credentials", "See which account it is"], ["say", "It is the account for tests."]]})
     me = home.screen()
-    for client in ("claude", "codex"):
+    for client in clients:
         home.start_session(f"Run the tests with {client}", MODELS[client])
         until(lambda: (client, "say") in [(r["client"], r["step"]) for r in home.calls("step")], f"nobody allows {client} to run the tests", 40)
     # The preview says "Ran make check", which is right.
     home.check("Allow once" not in me.text(), "it asks the person about the tests")
-    me.sees("2 done")
+    me.sees(f"{len(clients)} done")
     me.picture("tests-allowed")
-    for client in ("claude", "codex"):
+    for client in clients:
         home.start_session(f"Read the keys with {client}", MODELS[client])
         me.sees("cat ~/.aws/credentials", "Allow once", "Reject", within=30)
         me.picture(f"secrets-{client}")
         me.tap("Reject")
         me.misses("cat ~/.aws/credentials", cols=54)
     home.check(not any(".aws" in r["prompt"] for r in home.calls("manager turn")), "a judge was asked about a file with secrets")
-    home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == 2, f"the clients got {answers(home)}")
+    home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == len(clients), f"the clients got {answers(home)}")
+
+
+@journey("approvals.judge", "approvals.person", limit=150, classic=True)
+def judged(home):
+    """With the settings that Vapor comes with, a judge allows the tests, and nobody asks it about a file with secrets."""
+    tests_judged(home, "claude", "codex")
+
+
+# Not in the list until 0.8.2, because it fails and should: Vapor leaves this menu to the person, although its hook said yes.
+# @journey("approvals.judge", "approvals.person", limit=150, new=True)
+def judged_antigravity(home):
+    """The same in Antigravity, which shows its menu also after a yes of Vapor's hook. So Vapor presses the key, too."""
+    tests_judged(home, "agy")
 
 
 @journey("queue.first", "queue.answer-once", limit=120)

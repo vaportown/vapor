@@ -121,15 +121,9 @@ impl Hands for Real {
         const CLIENTS: [ProviderKind; 2] = [ProviderKind::Claude, ProviderKind::Codex];
         let clients = CLIENTS.into_iter().filter(|c| installed(*c));
         let clients: Vec<_> = clients.collect();
-        let ask = |avoid: &[AccountId]| {
-            let room = manager_room(&self.0, &clients, avoid, repairs);
-            self.1.block_on(room)
-        };
-        let mut room = ask(manager.avoid());
-        if matches!(room, ManagerRoom::Reserve(_)) && !manager.may_use_reserve(now) {
-            // A login that failed before may have more than its reserve.
-            room = ask(&[]);
-        }
+        let reserve = manager.may_use_reserve(now);
+        let room = manager_room(&self.0, &clients, manager.avoid(), reserve, repairs);
+        let room = self.1.block_on(room);
         let logins = self.logins();
         let login = |id: AccountId| {
             let known = logins.iter().find(|login| login.id == id)?;
