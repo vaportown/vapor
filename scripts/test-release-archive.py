@@ -119,8 +119,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-", dir="/tmp") as tempora
                 ("test-install-release-choice.py",),
                 ("test-install-concurrency.py", "scripts/install.sh", extracted),
             ])
+        # A release build takes long, so one run shows every suite that fails.
+        failed = []
         for script, *arguments in suites:
-            subprocess.run([sys.executable, "-B", f"scripts/{script}", *arguments], check=True, timeout=120)
+            try:
+                subprocess.run([sys.executable, "-B", f"scripts/{script}", *arguments], check=True, timeout=120)
+            except subprocess.SubprocessError as error:
+                failed.append(f"{script}: {type(error).__name__}")
+        assert not failed, failed
     sock = root / "smoke.sock"
     daemon = subprocess.Popen([
         str(extracted / "vapord"), "--socket", str(sock),
