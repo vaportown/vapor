@@ -219,11 +219,11 @@ fn only_unread_output_can_defer_an_approval_key_before_the_write() {
 }
 
 #[test]
-fn a_delayed_writer_rechecks_the_reminder_before_both_paste_and_enter() {
+fn a_delayed_writer_checks_again_before_both_paste_and_enter() {
     let (pty, _reader, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
     let input = router.input_generation();
-    for bytes in [crate::checkpoint_reminder::MESSAGE.as_bytes(), b"\r"] {
+    for bytes in [b"Go on".as_slice(), b"\r"] {
         let checked = std::cell::Cell::new(false);
         let sent = pty
             .send_turn_while(bytes, &router, input, || {

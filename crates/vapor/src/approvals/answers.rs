@@ -570,9 +570,7 @@ mod tests {
             self.records.append(&mut step.records);
 
             let untouched = menu_start == typed;
-            let key = self
-                .approver
-                .person_key(now, frame, untouched, &self.facts, &modes);
+            let key = self.approver.person_key(now, frame, untouched, &modes);
             if let Some(menu) = self.answers.0.borrow().menu.as_deref()
                 && !self.offered.contains_key(&menu.id)
             {
@@ -772,13 +770,6 @@ mod tests {
         world.draw(Screen::OtherDialog);
         world.pass(Glitch::None);
         assert_eq!(world.offer(), None);
-
-        // A mission's private reply can be part of the request.
-        let mut world = World::new(ApprovalMode::Off, 0);
-        world.facts.private_mailbox = true;
-        world.draw(asks(whole));
-        world.finish();
-        assert_eq!(world.offer(), None);
     }
 
     #[test]
@@ -885,7 +876,6 @@ mod tests {
             at,
             ApprovalFrame::Visible(request, Duration::from_secs(1)),
             true,
-            &world.facts,
             &TermModes::default(),
         );
         assert_eq!(key, Some(ENTER));
