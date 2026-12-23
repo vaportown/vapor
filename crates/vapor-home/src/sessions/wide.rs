@@ -9,7 +9,7 @@
 use super::{GONE, Item, NONE, OUTSIDE, Section, Sessions, Show, open, rows};
 use crate::find::Marked;
 use crate::tiles;
-use crate::view::{Code, Cx, Did, Group, Key, Line, Part, Piece, Tap, Tiles, Tone};
+use crate::view::{Code, Cx, Did, Group, Key, Line, Piece, Tap, Tiles, Tone};
 use std::cmp::Reverse;
 use vapor_core::find::{At, Text};
 use vapor_proto::home::{Chapter, Home, Session};
@@ -45,21 +45,14 @@ impl Sessions {
             last: !sections.is_empty(),
             ..Group::default()
         });
+        let field = self.open.then(|| self.field_rows(home, cx));
+        let field = field.into_iter().flatten().map(|(_, line)| line);
         Tiles {
-            head: self.top(home, cx),
+            field: field.collect(),
             groups: sections.iter().map(|s| self.group(s)).chain(last).collect(),
             at,
             low: sections.is_empty() || self.searches() || self.show == Show::Closed,
         }
-    }
-
-    /// The heading, and the search while it is open.
-    fn top(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let head = self.head(home, cx).into_iter();
-        let head = head.flat_map(|head| head.rows(cx.width, false, cx.focused));
-        let field = self.open.then(|| self.field_rows(home, cx));
-        let field = field.into_iter().flatten().map(|(_, line)| line);
-        head.chain(field).collect()
     }
 
     fn group(&self, section: &Section) -> Group {
