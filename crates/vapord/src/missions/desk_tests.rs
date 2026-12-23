@@ -1756,7 +1756,11 @@ fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_whe
         .filter(|line| line.contains("Git ignores"))
         .collect();
     assert_eq!(kept.len(), 1, "{notes:?}");
-    assert!(kept[0].contains(copy.to_str().unwrap()) && kept[0].contains("build"));
+    // Joining Git's empty prefix at the repository root gives the worker's
+    // folder a trailing slash. The directory listing used for cleanup has none.
+    let worktree: PathBuf = copy.components().collect();
+    assert!(kept[0].contains(&format!("{worktree:?}")), "{kept:?}");
+    assert!(kept[0].contains("Git ignores \"build/"), "{kept:?}");
     std::fs::remove_file(report).unwrap();
     std::fs::remove_dir(build).unwrap();
     bed.wait(600);
