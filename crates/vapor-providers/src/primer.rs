@@ -152,7 +152,10 @@ pub fn launch_options(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     let mut i = 0;
     while let Some(option) = options.get(i) {
         let value = options.get(i + 1);
-        let is_own = own.iter().any(|(f, v)| option == f && value == Some(v));
+        let is_own = own.iter().any(|(f, v)| option == f && value == Some(v))
+            || kind == ProviderKind::Codex
+                && option == flag
+                && value.is_some_and(|v| v.starts_with(crate::codex::DECLINED_MODELS));
         let words = match is_own {
             true => 2,
             false => crate::sharing::added_words(kind, &options[i..]),

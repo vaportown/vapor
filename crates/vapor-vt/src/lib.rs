@@ -13,6 +13,7 @@ mod dialog;
 pub mod folder_question;
 mod menu_end;
 pub mod osc7501;
+mod resume_question;
 mod rows;
 pub mod samples;
 pub mod screen;
@@ -38,9 +39,9 @@ pub use classify::{
 };
 pub use claude_screen::{ClaudeLimitNotice, claude_limit_in_history};
 pub use codex_screen::{
-    CodexEditor, codex_dialog_visible, codex_editor, codex_limit_in_history, codex_logo_frame,
-    codex_model_change_lines, codex_model_offer, codex_recap_card_lines, codex_reply_ambiguous,
-    codex_working_session,
+    CodexEditor, codex_dialog_visible, codex_editor, codex_holds_messages, codex_limit_in_history,
+    codex_logo_frame, codex_model_change_lines, codex_model_offer, codex_recap_card_lines,
+    codex_reply_ambiguous, codex_working_session,
 };
 pub use dialog::{ClientDialog, client_dialog_lines};
 pub use folder_question::{
@@ -52,5 +53,6 @@ pub use osc7501::{
     BlockedKind, CAPABILITY_REPLY, ProgramStatus, StatusFrame, StatusReport, VAPOR_APP_NAME,
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,
 };
+pub use resume_question::{ResumeQuestion, read_resume_question};
 pub use screen::VtScreen;
 pub use terminal_input::{InputJoiner, TerminalInput, terminal_inputs};

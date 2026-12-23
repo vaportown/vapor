@@ -39,6 +39,14 @@ def moved(home, first, client, within=45):
     return new
 
 
+def drawn_as_recorded(home):
+    """The screen that takes the whole terminal draws the second question about the copy by moving rows. Vapor lost it that way once, and
+    a journey in which everything is written again would prove nothing."""
+    told, whole = home.calls("terminal"), [r for r in home.calls("screen") if r["whole"]]
+    home.say("Rex told where its cursor is:", told[-1]["columns"] if told else None, "it knows frames:", told and told[-1]["framed"])
+    home.check(not whole or home.calls("moves rows"), "no client moved a row, so nothing is proven about its second question")
+
+
 @journey("limit.switch", "limit.safe", limit=150)
 def other_login(home):
     home.login("claude")
@@ -46,7 +54,7 @@ def other_login(home):
     me, first = begin(home, ("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com"))
     new = moved(home, first, "claude")
     home.check(new["account"] != first["account"], "it has the same login as before")
-    home.front("Continued on", "Done.", picture="continued")
+    home.front("Copied to ben@example.com", "Done.", picture="continued")  # Vapor's own line stands on the screen behind Claude's.
     me.sees("1 done")
     me.picture("after")
     with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
@@ -83,10 +91,10 @@ def nobody_has_room(home, client, model):
     me = home.screen()
     home.start_session("Fix the upload", model)
     first = home.client("Fix the upload")
-    until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
+    until(lambda: home.client(first["pid"])["state"] == "limit", "it reaches no limit")
     me.sees("Fix the upload", "limit")
     me.picture("waits")
-    home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”", finding=37)
+    home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”")
     me.tap("Fix the upload")
     home.front("automatically at" if client == "claude" else "try again at", picture="waits")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "it doesn't go on after the reset", 150)
@@ -97,10 +105,10 @@ def nobody_has_room(home, client, model):
     home.check(not comes(lambda: len(home.calls("prompt")) > 2, 6), "it was told to go on more than once")
 
 
-def claudes(home, *names, trusts=None, **first):
+def claudes(home, *names, trusts=None, more={}, **first):
     """Several logins of Claude Code. The person added all but the first one to Vapor by hand, and trusted folders only there."""
     home.login("claude", trusts=trusts, **first)
-    folders = [home.login("claude", f"{name}@example.com", f".claude-{name}", trusts=trusts and []) for name in names]
+    folders = [home.login("claude", f"{name}@example.com", f".claude-{name}", trusts=trusts and [], **more) for name in names]
     home.begin()
     for name, folder in zip(names, folders):
         home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(folder), "--email", f"{name}@example.com")
@@ -113,11 +121,10 @@ def recorded(home):
     return {row["vapor.native_session"]["id"] for row in rows if "vapor.native_session" in row}
 
 
-@journey("limit.switch", "limit.safe", limit=200, new=True)
+@journey("limit.switch", "limit.safe", limit=200, new=True, classic=True)
 def four_panes(home):
     """Four sessions reach the week's limit of their login together, which showed 7% before. Two have helpers that are refused one after
     the other, and two a shell that runs on. Nobody touches a key, and each session goes on once, in a copy of its own conversation."""
-    home.set("reports", True)
     claudes(home, "ben", week=7, week_resets=108, out_of_credits=True)
     parts = [[f"Check part {n}", 8 + 3 * n] for n in range(1, 7)]
     ends = [["say", "It is done."]]
@@ -149,6 +156,7 @@ def four_panes(home):
     copied = {r["pid"]: r["old"] for r in home.calls("copied")}
     for session, c in new.items():
         home.check(copied.get(c["pid"]) == old[session]["id"], f"“{old[session]['first']}” goes on with another conversation")
+    drawn_as_recorded(home)
     until(lambda: recorded(home) == {c["id"] for c in new.values()}, lambda: "Vapor has the old conversations on record", 20)
     me.sees("4 done", within=40)
     me.picture("after")
@@ -156,11 +164,11 @@ def four_panes(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
 
 
-@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True)
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True, classic=True)
 def copied_twice(home):
     """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing. The closed session comes back
-    with the newest copy, from the list and by the ID that the conversation began with."""
-    claudes(home, "ben", "cem", week_resets=60)
+    with the newest copy, from the list and by the ID that the conversation began with. Two logins belong to an organization with a name."""
+    claudes(home, "ben", "cem", week_resets=60, more={"organization": "Example & Sons"})
     home.plan(**{"Fix the upload": [["work", 1], ["say", "Step 1 is done."], ["work", 1], ["limit", "week", 60 * 3600]],
                  "ontinu": [["work", 4], ["say", "Step 2 is done."], ["work", 1], ["limit", "week", 90 * 3600]]})
     me = home.screen()
@@ -168,15 +176,16 @@ def copied_twice(home):
     first = home.client("Fix the upload")
     second = moved(home, first, "claude")
     until(lambda: home.calls("prompt")[1:], "nobody tells it to go on")
-    second = home.client(str(second["pid"]))  # Its new ID comes with the copy.
+    second = home.client(second["pid"])  # Its new ID comes with the copy.
     home.plan(ontinu=[["work", 2], ["say", "Step 3 is done."]])
     last = moved(home, second, "claude")
     me.sees("1 done", within=40)
-    last = home.client(str(last["pid"]))
+    last = home.client(last["pid"])
     home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
     home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
     home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
     home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
+    drawn_as_recorded(home)
 
     def words():
         """What the newest copy has of the work, in its order."""
@@ -198,22 +207,23 @@ def copied_twice(home):
     home.front("Step 3 is done.", picture="again")
     home.app.type("/exit")
     home.app.key("enter")
-    until(lambda: not home.clients(), "the session doesn't end")
+    until(lambda: all(task["state"] == "exited" for task in json.loads(home.ask("/v1/tasks"))), "the session doesn't end")
     home.app.open("by-id", ["vapor", "sessions", "resume", first["id"]], home.root / "work")
     by_id = until(lambda: next(iter(home.clients()), None), lambda: f"the first ID opens nothing: {home.app.text()[-300:]}", 30)
     home.check(by_id["id"] == last["id"], f"the first ID opens {by_id['id']}, and {last['id']} is the newest")
 
 
-@journey("limit.switch", limit=200, new=True)
+@journey("limit.switch", limit=200, new=True, classic=True)
 def worktree(home):
-    """One session works in a worktree, and one in a folder inside the repository. The other login has never seen this repository, so
-    Claude asks whether to trust it. The person has said yes on the first login, so nobody is asked again."""
-    work = home.root / "work"
-    for command in ("init", "commit --allow-empty --message Start", "worktree add ../upload"):
-        done = home.run("git", "-c", "user.name=Ana", "-c", "user.email=ana@example.com", *command.split(), folder=work)
-        home.check(done.returncode == 0, f"git {command}: {done.stderr}")
-    claudes(home, "ben", trusts=["work"], week_resets=60)
-    names = {"Fix the upload": "upload", "Name the page": "work/site"}
+    """One session works in a worktree, and one in a folder inside another repository. The other login has never seen them, so Claude
+    asks whether to trust each repository. The person has said yes on the first login, so nobody is asked again."""
+    for repository, commands in {"work": ["worktree add ../upload"], "site": []}.items():
+        (home.root / repository / "pages").mkdir(parents=True, exist_ok=True)
+        for command in ("init", "commit --allow-empty --message Start", *commands):
+            done = home.run("git", "-c", "user.name=Ana", "-c", "user.email=ana@example.com", *command.split(), folder=home.root / repository)
+            home.check(done.returncode == 0, f"git {command}: {done.stderr}")
+    claudes(home, "ben", trusts=["work", "site"], week_resets=60)
+    names = {"Fix the upload": "upload", "Name the page": "site/pages"}
     home.plan(**{name: [["work", 4], ["limit", "week", 60 * 3600]] for name in names})
     me = home.screen()
     for name, folder in names.items():
@@ -222,7 +232,7 @@ def worktree(home):
     home.check(not home.calls("chose"), "Claude asks about a repository that this login trusts")
     goes_on = comes(lambda: len(home.calls("prompt")) == 4, 60)
     me.picture("after")
-    home.check(goes_on, f"not both go on: {[(c['login'], c['state'], str(c['said'])[-90:]) for c in home.clients()]}", finding=81)
+    home.check(goes_on, f"not both go on: {[(c['login'], c['state'], str(c['said'])[-90:]) for c in home.clients()]}")
     if goes_on:
         yes = [r for r in home.calls("chose") if r["choice"] == "Yes, I trust this repository"]
         home.check(len(yes) == 2, f"{len(yes)} of 2 say yes to the repository")
@@ -255,8 +265,8 @@ def draft(home):
     home.set("slow", 4)
     until(lambda: any(r["pid"] != first["pid"] and "developer_instructions" in str(r["args"]) for r in home.calls("called")), "no other client starts", 45)
     home.app.type("and look at")
-    until(lambda: home.client(str(first["pid"]))["typed"], "the draft doesn't arrive in the session", 20)
-    home.check(home.client(str(first["pid"]))["typed"] == "and look at", "the draft isn't whole")
+    until(lambda: home.client(first["pid"])["typed"], "the draft doesn't arrive in the session", 20)
+    home.check(home.client(first["pid"])["typed"] == "and look at", "the draft isn't whole")
     home.front("and look at", picture="draft")
     until(lambda: len(home.clients()) == 1, "the replacement still runs")
 
