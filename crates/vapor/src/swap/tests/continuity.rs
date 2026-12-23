@@ -1438,6 +1438,27 @@ fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
     assert!(!pty.client_carry().only_opened);
 }
 
+/// Codex keeps the refusal with the turn that it ended, and shows it again when it opens the
+/// conversation. Each login would seem to be full.
+#[test]
+fn an_old_refusal_in_a_codex_conversation_is_history() {
+    let (mut pty, _reader, _written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    let state = |pty: &LivePty| {
+        let view = ScreenView::read(pty);
+        let limited = is_limit_state(view.classification).is_some();
+        (limited, view.at_empty_prompt)
+    };
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert_eq!(state(&pty), (true, false), "a client that opened nothing");
+    pty.opening_history = Some(0);
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert_eq!(state(&pty), (false, true));
+    pty.enters_written.set(1);
+    assert_eq!(state(&pty), (true, false));
+}
+
 #[test]
 fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
     let dir = tempfile::tempdir().unwrap();
