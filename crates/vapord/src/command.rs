@@ -254,23 +254,10 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         return Err("non-loopback listeners require VAPOR_AUTH_TOKEN or --auth-token".to_string());
     }
 
-    let state_file = cfg.state.clone();
     let mut state =
         DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
             .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
     state.local_health(vapor_store::local_health::Development::local());
-
-    let plugins_dir = crate::plugins::default_plugins_dir(&home);
-    let working = std::env::current_dir().ok();
-    crate::plugin_host::set_protected_folders(crate::plugin_host::daemon_folders(
-        &home,
-        working.as_deref(),
-        state_file.as_deref(),
-        cfg.socket.as_deref(),
-        &plugins_dir,
-        state.database_path().as_deref(),
-    ));
-    crate::plugin_host::set_local_directory(plugins_dir);
 
     // Before anything is bound or served: see `shutdown`.
     let stop = shutdown::signals();
@@ -333,12 +320,6 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         (local_addr.to_string() != DEFAULT_LISTEN).then(|| format!("http://{local_addr}"))
     });
 
-    // Plugins are told where to reach this daemon, whichever address it listens on.
-    state.plugins().set_daemon_url(
-        custom_daemon_url
-            .clone()
-            .unwrap_or_else(|| format!("http://{DEFAULT_LISTEN}")),
-    );
     if let Some(url) = custom_daemon_url {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
     }

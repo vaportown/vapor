@@ -8,8 +8,7 @@ use vapor_proto::UsageSnapshot;
 use vapor_providers::codex_rpc::{ClaimRequester, CodexClaimOutcome};
 
 async fn fixture(path: Option<PathBuf>) -> (DaemonState, AccountRecord, u64) {
-    let state = DaemonState::new(Default::default(), path, None)
-        .with_plugins(PluginRegistry::from_manifests(Vec::new()));
+    let state = DaemonState::new(Default::default(), path, None);
     let account: AccountRecord = serde_json::from_value(serde_json::json!({
         "id":"codex:fixture", "provider":"codex", "label":"Fixture", "readiness":"ready",
         "active_sessions":0, "active_frontier_sessions":0, "supports_images":true,

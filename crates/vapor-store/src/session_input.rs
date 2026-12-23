@@ -83,22 +83,11 @@ impl VaporStore {
     }
 
     pub fn queue_input(&self, send: &SendInput, now: u64) -> Result<Receipt> {
-        self.queue_input_with_predecessors(send, now)
-            .map(|(receipt, _)| receipt)
-    }
-
-    /// Return earlier pending IDs only on a fresh enqueue. The active
-    /// wrapper can retain consent for this bounded queue without keeping
-    /// any prompt text or changing consent when a caller replays a send.
-    pub fn queue_input_with_predecessors(
-        &self,
-        send: &SendInput,
-        now: u64,
-    ) -> Result<(Receipt, Option<Vec<String>>)> {
         if send.timing == Timing::Steer || send.steer_turn.is_some() {
             return Err(Refusal::Unavailable);
         }
-        self.record_input(send, now, false, None)
+        self.record_input(send, now, false)
+            .map(|(receipt, _)| receipt)
     }
 
     /// Reserve exactly one delivery attempt. Only the digest and receipt
@@ -112,39 +101,16 @@ impl VaporStore {
         if send.timing != Timing::Steer || !send.steer_turn.as_deref().is_some_and(request_id) {
             return Err(Refusal::Unavailable);
         }
-        self.record_input(send, now, allowed, None)
-            .map(|(receipt, fresh)| (receipt, fresh.is_some()))
+        self.record_input(send, now, allowed)
     }
 
-    /// A phone's queued text stays in the enrolled wrapper's grant, never in
-    /// the database. Older or local-only readers reject the empty placeholder.
-    /// Binding the digest to this grant prevents a known local ID from becoming
-    /// a phone receipt (or the reverse).
-    pub fn reserve_paired_input(
-        &self,
-        send: &SendInput,
-        grant: &str,
-        now: u64,
-        allow_steer: bool,
-    ) -> Result<(Receipt, Option<Vec<String>>)> {
-        if !vapor_proto::session_views::opaque_id(grant, "i-")
-            || match send.timing {
-                Timing::Steer => !send.steer_turn.as_deref().is_some_and(request_id),
-                _ => send.steer_turn.is_some(),
-            }
-        {
-            return Err(Refusal::Unavailable);
-        }
-        self.record_input(send, now, allow_steer, Some(grant))
-    }
-
+    /// Returns the receipt, and whether this call took a correction for delivery.
     fn record_input(
         &self,
         send: &SendInput,
         now: u64,
         allow_steer: bool,
-        grant: Option<&str>,
-    ) -> Result<(Receipt, Option<Vec<String>>)> {
+    ) -> Result<(Receipt, bool)> {
         let subject = &send.target.subject;
         let host = subject.host_id.as_str();
         let id = send.request_id.as_str();
@@ -157,18 +123,14 @@ impl VaporStore {
         {
             return Err(Refusal::Unavailable);
         }
-        let (body, material) = match grant {
-            Some(grant) => ("", encoded(&("paired-session-input-v1", grant, send))?),
-            None => (send.text.as_str(), encoded(send)?),
-        };
-        let digest = format!("{:x}", Sha256::digest(material));
+        let digest = format!("{:x}", Sha256::digest(encoded(send)?));
         self.selection_tx(host, |tx, _| {
             expire(tx, now)?;
             let rows = tx.query_cached(
                 "SELECT digest,phase FROM _vapor_session_input WHERE host=?1 AND request=?2",
                 &[host.into(), id.into()],
             )?;
-            let mut previous = None;
+            let mut taken = false;
             let phase = if let Some(row) = rows.first() {
                 if row.get_string(0) != digest {
                     return Err(Refusal::Conflict);
@@ -182,7 +144,7 @@ impl VaporStore {
                     &[host.into(), id.into(), encoded(subject)?.as_str().into(), encoded(&send.target)?.as_str().into(),
                       digest.as_str().into(), now.into(), phase.into()],
                 )?;
-                previous = allow_steer.then(Vec::new);
+                taken = allow_steer;
                 phase_of(phase)?
             } else {
                 let key = encoded(subject)?;
@@ -202,18 +164,17 @@ impl VaporStore {
                 {
                     return Err(Refusal::Conflict);
                 }
-                previous = Some(waiting.iter().map(|row| row.get_string(0)).collect());
                 tx.execute_cached(
                     "INSERT INTO _vapor_session_input(host,request,subject,target,digest,expires,phase,body)
                     VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
                     &[
                         host.into(), id.into(), key.as_str().into(), target.as_str().into(),
-                        digest.as_str().into(), (now + ttl).into(), body.into(),
+                        digest.as_str().into(), (now + ttl).into(), send.text.as_str().into(),
                     ],
                 )?;
                 Phase::Queued
             };
-            Ok((Receipt { request_id: id.into(), phase }, previous))
+            Ok((Receipt { request_id: id.into(), phase }, taken))
         })
     }
 
@@ -257,19 +218,6 @@ impl VaporStore {
         now: u64,
         check: &TextCheck<'_>,
     ) -> Result<Option<ClaimedInput>> {
-        self.claim_input_with_paired(target, binding, now, check, &|_| None)
-    }
-
-    /// The wrapper must reauthorize each private draft directly before this
-    /// handoff. A lost or revoked grant cannot be reconstructed from a receipt.
-    pub fn claim_input_with_paired(
-        &self,
-        target: &Target,
-        binding: &SelectionBinding,
-        now: u64,
-        check: &TextCheck<'_>,
-        resolve: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Option<ClaimedInput>> {
         let host = target.subject.host_id.as_str();
         self.selection_tx(host, |tx, _| {
             expire(tx, now)?;
@@ -283,10 +231,8 @@ impl VaporStore {
             // Reject inaccessible quotes without losing the next eligible turn.
             for row in rows {
                 let id = row.get_string(0);
-                let mut text = row.get_string(1);
-                if text.is_empty() {
-                    text = resolve(&id).unwrap_or_default();
-                }
+                // A turn that an older Vapor queued for a phone has no text here.
+                let text = row.get_string(1);
                 if !valid_text(&text)
                     || !request_id(&id)
                     || !check(&text)?
@@ -412,46 +358,28 @@ mod tests {
     }
 
     #[test]
-    fn a_private_placeholder_neither_discloses_the_draft_nor_grants_a_local_replay() {
+    fn a_turn_without_text_from_an_older_vapor_is_refused() {
         let db = VaporStore::open_in_memory("host").unwrap();
         let send = input();
-        let grant = format!("i-{}", "1".repeat(32));
-        let other = format!("i-{}", "2".repeat(32));
-        let (queued, first) = db.reserve_paired_input(&send, &grant, 10, false).unwrap();
-        assert_eq!(queued.phase, Phase::Queued);
-        assert!(first.is_some());
-        assert!(
-            db.reserve_paired_input(&send, &grant, 11, false)
-                .unwrap()
-                .1
-                .is_none()
-        );
-        assert!(db.reserve_paired_input(&send, &other, 11, false).is_err());
-        assert!(db.queue_input(&send, 11).is_err());
+        db.queue_input(&send, 10).unwrap();
         {
             let guard = db.inner.lock().unwrap();
-            let rows = guard
+            guard
                 .conn
-                .query("SELECT body FROM _vapor_session_input", &[])
+                .exec_batch("UPDATE _vapor_session_input SET body=''")
                 .unwrap();
-            assert_eq!(rows[0].get_string(0), "");
         }
         assert!(
             db.claim_input(&send.target, &receiver(), 12, &|_| Ok(true))
                 .unwrap()
                 .is_none()
         );
+        let key = InputKey {
+            subject: send.target.subject,
+            request_id: send.request_id,
+        };
         assert_eq!(
-            db.input_status(
-                &InputKey {
-                    subject: send.target.subject,
-                    request_id: send.request_id
-                },
-                12,
-                false
-            )
-            .unwrap()
-            .phase,
+            db.input_status(&key, 12, false).unwrap().phase,
             Phase::Refused
         );
     }

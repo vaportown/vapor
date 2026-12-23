@@ -24,7 +24,6 @@ use vapor_events::{
     StreamFrame, Timestamp, reconcile,
 };
 use vapor_proto::{AccountId, PoolEvent};
-use vapor_store::triggers::TriggerRetention;
 use vapor_store::{Deadline, EventFilter, SystemClock, WaitClock};
 
 use crate::state::DaemonState;
@@ -565,8 +564,7 @@ pub async fn reconcile_at_start(state: &DaemonState) -> Result<usize, String> {
 }
 
 /// Runs retention at start and then every hour, on a blocking thread and in
-/// bounded batches, so no async worker and no publisher waits on a large delete:
-/// the event log's, then finished trigger firings and stored trigger commands.
+/// bounded batches, so no async worker and no publisher waits on a large delete.
 pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
     crate::spawn_background(async move {
         let mut tick = tokio::time::interval(RETENTION_INTERVAL);
@@ -589,7 +587,6 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                 state.event_log().keep_sessions(&records);
             }
             let closing = state.event_log().closing.subscribe();
-            let file_state = state.clone();
             let pruned = crate::blocking::run(move || {
                 // Shutdown does not wait for a long run: it stops between batches.
                 let stop = || *closing.borrow();
@@ -598,8 +595,6 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                 [
                     db.prune_events_until(Retention::DEFAULT, at, &stop)
                         .map_err(|e| format!("event retention failed: {e}")),
-                    db.prune_triggers_until(TriggerRetention::DEFAULT, at, &stop)
-                        .map_err(|e| format!("trigger retention failed: {e}")),
                     // A wrapper repeats a report within seconds; its id is kept as long
                     // as the log keeps events, and never while the log holds its event.
                     db.prune_event_ids_until(
@@ -609,9 +604,6 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                         &stop,
                     )
                     .map_err(|e| format!("report id retention failed: {e}")),
-                    crate::files::maintenance(&file_state)
-                        .map(|()| 0)
-                        .map_err(|e| format!("file retention failed: {e}")),
                     crate::notifications_v2::prune_text(&db, at, &stop)
                         .map_err(|e| format!("notification retention failed: {e}")),
                 ]
@@ -871,20 +863,10 @@ pub(crate) fn routes(
             .merge(
                 crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
             )
-            .merge(
-                crate::session_views::management(guard.state.clone())
-                    .merge(crate::selection_effects::routes())
-                    .layer(axum::Extension(guard.clone())),
-            )
     } else {
         routes
     };
-    let routes = routes.layer(middleware::from_fn_with_state(guard.clone(), page_guard));
-    if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        routes.merge(crate::files::routes(guard, rule))
-    } else {
-        routes
-    }
+    routes.layer(middleware::from_fn_with_state(guard, page_guard))
 }
 
 /// Puts `routes` behind the page guard: a request from a web page is refused,
@@ -968,7 +950,6 @@ async fn meta(
         },
     );
     for name in [
-        vapor_triggers::TRIGGERS_FEATURE,
         vapor_events::REPORTS_FEATURE,
         vapor_notify::NOTIFICATIONS_FEATURE,
     ] {
@@ -977,49 +958,17 @@ async fn meta(
             levels: Vec::new(),
         });
     }
-    if rule == HostRule::Relay && state.database_path().is_some() {
-        meta.features.push(vapor_events::Feature {
-            name: crate::files::capture::FEATURE.into(),
-            levels: Vec::new(),
-        });
-    }
     if rule != HostRule::Remote {
-        meta.features.push(vapor_events::Feature {
-            name: vapor_proto::dispatch::WRITING_FEATURE.into(),
-            levels: Vec::new(),
-        });
         meta.features.push(vapor_events::Feature {
             name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),
             levels: Vec::new(),
         });
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        if vapor_os::import_file::directory::SUPPORTED {
-            meta.features.push(vapor_events::Feature {
-                name: vapor_files::preview::DIRECTORY_FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
         meta.features.push(vapor_events::Feature {
             name: vapor_store::notifications::paired::wire::DECISIONS_FEATURE.into(),
             levels: Vec::new(),
         });
-        if cfg!(feature = "paired-session-input") {
-            meta.features.push(vapor_events::Feature {
-                name: vapor_proto::session_input::paired::FEATURE.into(),
-                levels: Vec::new(),
-            });
-            meta.features.push(vapor_events::Feature {
-                name: crate::session_views::WHILE_SHARED_FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
-        if state.database_path().is_some() {
-            meta.features.push(vapor_events::Feature {
-                name: crate::files::PREVIEW_FEATURE.into(),
-                levels: Vec::new(),
-            });
-        }
         if enrollment {
             meta.features.push(vapor_events::Feature {
                 name: vapor_proto::session_approval::ENROLL_FEATURE.into(),
@@ -1027,19 +976,13 @@ async fn meta(
             });
         }
         for name in [
-            vapor_proto::selection_effects::FEATURE,
-            vapor_proto::selection_effects::FUEL_FEATURE,
             vapor_proto::session_approval::FEATURE,
             vapor_proto::session_input::FEATURE,
             vapor_proto::session_input::STEER_FEATURE,
             vapor_providers::rex_recovery::FEATURE,
             vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
             vapor_proto::dispatch::PROVIDER_RECEIPTS_FEATURE,
-            vapor_proto::session_views::READ_FEATURE,
-            vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             vapor_proto::forum_claim::FEATURE,
-            vapor_proto::fuel_views::READ_FEATURE,
-            "local-field-fuel-marks-v1",
             vapor_notify::LOCAL_ANSWER_FEATURE,
             "local-forum-quotes-v1",
             "local-forum-quotes-origin-session-v1",
@@ -1055,10 +998,6 @@ async fn meta(
             "routing-review-v1",
             vapor_proto::rex_grid::FEATURE,
             vapor_proto::rex_grid::MOVE_FEATURE,
-            vapor_proto::panel::FEATURE,
-            "notes-v1",
-            "notes-library-v1",
-            "links-v1",
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
             let levels = if name == vapor_proto::session_approval::FEATURE {
@@ -1079,12 +1018,6 @@ async fn meta(
     for name in ["account-discovery", "update", "confirmed-session-archive"] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
-            levels: Vec::new(),
-        });
-    }
-    if state.connections_on() {
-        meta.features.push(vapor_events::Feature {
-            name: crate::connections::CONNECTIONS_FEATURE.to_owned(),
             levels: Vec::new(),
         });
     }

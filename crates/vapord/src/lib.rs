@@ -25,7 +25,6 @@ pub mod inbox;
 pub mod landing;
 mod mission_shadow;
 mod missions;
-mod panel;
 mod presence;
 mod prompt_history;
 mod routing_preview;
@@ -110,7 +109,6 @@ mod triggers_v2;
 mod untracked;
 pub mod update;
 mod workspace_http;
-mod writing_links;
 #[cfg(target_os = "macos")]
 pub use workspace_http::index_local_embeddings;
 

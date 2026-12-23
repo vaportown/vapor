@@ -183,8 +183,7 @@ mod tests {
     }
 
     async fn fixture() -> (DaemonState, AcquireLeaseRequest, AccountId) {
-        let state = DaemonState::new(Default::default(), None, None)
-            .with_plugins(PluginRegistry::from_manifests(Vec::new()));
+        let state = DaemonState::new(Default::default(), None, None);
         let mut req = AcquireLeaseRequest {
             session_id: SessionId("test".into()),
             host_id: state.host_id().clone(),

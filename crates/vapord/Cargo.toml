@@ -21,8 +21,6 @@ tokio-rustls.workspace = true
 webpki-roots.workspace = true
 base64.workspace = true
 vapor-store.workspace = true
-vapor-library.workspace = true
-vapor-files.workspace = true
 ring.workspace = true
 vapor-search.workspace = true
 vapor-proto = { workspace = true }
@@ -57,6 +55,7 @@ vapor-vt.workspace = true
 vapor-test-support = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
+vapor-files.workspace = true
 vapor-store = { workspace = true, features = ["test-template"] }
 # Every workspace test build keeps connections in memory and cannot open a platform
 # secret store (the feature reaches every crate built for `cargo test --workspace`).

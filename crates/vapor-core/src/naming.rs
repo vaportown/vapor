@@ -253,7 +253,21 @@ mod tests {
             builtin_session_name(&signals).as_deref(),
             Some("Fix the router")
         );
+        // A folder says as little about the work as the client's own name.
+        signals.terminal_title = Some("\u{2839} vapor".into());
+        assert_eq!(
+            builtin_session_name(&signals).as_deref(),
+            Some("Fix the router")
+        );
         signals.prompt = "vapor".into();
         assert_eq!(builtin_session_name(&signals), None);
+        signals.prompt = "a b c d e f g h i j k l m n".into();
+        assert_eq!(
+            builtin_session_name(&signals).as_deref(),
+            Some("a b c d e f g h i j k l")
+        );
+        signals.prompt.clear();
+        signals.terminal_title = Some("\u{25d0} Ok reply".into());
+        assert_eq!(builtin_session_name(&signals).as_deref(), Some("Ok reply"));
     }
 }
