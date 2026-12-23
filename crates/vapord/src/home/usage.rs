@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use vapor_core::missions::manager_model;
 use vapor_core::ranking::{
-    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, rank_key, reserve_holders,
+    account_limit_until, for_new_work, leaves_reserve, lifts_at, limit_is_a_guess, rank_key,
+    reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{
@@ -388,14 +389,16 @@ fn room_for_manager(
     repairs: u32,
     now: u64,
 ) -> ManagerRoom {
+    // A mission reads what its sessions did, and none of them runs on a separate login.
+    let rows = for_new_work(rows);
     let runs = |row: &&AccountRecord| {
         let client = model_cache::client(row.provider);
         crate::trail::local_enrollment(row, host) && manager_model(client, repairs).is_some()
     };
     // Nobody presses Enter for a manager's turn. So it costs money only where the person has
     // no other login for it, not even one that is signed out.
-    let only = rows.iter().filter(runs).all(per_token);
-    let rows = || rows.iter().filter(|row| only || !per_token(row));
+    let only = rows.iter().copied().filter(runs).all(per_token);
+    let rows = || rows.iter().copied().filter(|row| only || !per_token(row));
     let room = |row: &AccountRecord| {
         let client = model_cache::client(row.provider);
         manager_model(client, repairs)
@@ -621,6 +624,16 @@ mod tests {
         assert_eq!(room(&all[..1], &[]), reserve("tenth"));
         // What is left in the last hour before a reset would expire.
         assert_eq!(room(&[login("soon", 200, 3_600)], &[]), free("soon"));
+    }
+
+    #[test]
+    fn a_mission_runs_on_a_separate_login_only_where_its_client_has_no_other() {
+        let mut work = login("work", 9_000, 90_000);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let free = |id: &str| ManagerRoom::Free(AccountId(id.into()));
+        let home = login("home", 5_000, 300_000);
+        assert_eq!(room(&[work.clone(), home], &[]), free("home"));
+        assert_eq!(room(&[work], &[]), free("work"));
     }
 
     // [missions.wait] The client has just refused a turn on this login, whatever its last

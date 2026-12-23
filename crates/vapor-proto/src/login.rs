@@ -159,13 +159,16 @@ impl AccountRecord {
         }
     }
 
+    pub fn is_separate(&self) -> bool {
+        self.sharing() == Sharing::Separate
+    }
+
     /// Whether a session may come here by itself. `own` is the login it runs on or ran on last,
     /// `None` for a new session. The person can always choose a separate login.
     pub fn takes_session_from(&self, own: Option<&AccountRecord>) -> bool {
-        let separate = |login: &AccountRecord| login.sharing() == Sharing::Separate;
         match own {
             Some(own) if own.id == self.id => true,
-            own => !separate(self) && !own.is_some_and(separate),
+            own => !self.is_separate() && !own.is_some_and(AccountRecord::is_separate),
         }
     }
 }

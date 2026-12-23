@@ -242,7 +242,8 @@ pub struct Model {
     /// The model's newest release, when only logins without room offer that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest: Option<String>,
-    /// The logins that can run it, in the order in which Vapor would take them.
+    /// The logins that can run it, in the order in which Vapor would take them. Beside
+    /// [`Room::NoLogin`], the separate ones that have it, and a start has to name one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
     /// Only the levels that would change the order above.

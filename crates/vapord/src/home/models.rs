@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
 use vapor_core::ranking::{
-    RESERVE, RESERVE_ENDS_SECS, leaves_reserve, lifts_at, limit_is_a_guess, rank_key,
+    RESERVE, RESERVE_ENDS_SECS, for_new_work, leaves_reserve, lifts_at, limit_is_a_guess, rank_key,
 };
 use vapor_core::strength;
 use vapor_proto::dispatch::Started;
@@ -57,7 +57,8 @@ pub(super) struct Reset {
 
 /// The board combines logins, but a waiting session may be tied to just one.
 /// Keep the login with each offer and read its meters once for all waiting sessions.
-pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
+/// The second list names the separate logins.
+pub(super) fn resets(state: &DaemonState) -> (Vec<Reset>, Vec<AccountId>) {
     let shelf = Shelf::read(state);
     let mut offers = Vec::new();
     for login in &shelf.logins {
@@ -82,7 +83,9 @@ pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
             });
         }
     }
-    offers
+    let separate = shelf.logins.iter().filter(|login| login.is_separate());
+    let separate = separate.map(|login| login.id.clone()).collect();
+    (offers, separate)
 }
 
 /// Whether some login can start this model at once, or the one login that the person chose. If
@@ -118,7 +121,7 @@ pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) ->
 /// What this machine's logins offer.
 struct Shelf {
     lists: Lists,
-    /// In the order in which sessions take them.
+    /// In the order in which sessions take them, the separate ones too.
     logins: Vec<AccountRecord>,
     choices: Choices,
     opencode: Vec<Offer>,
@@ -200,7 +203,8 @@ impl Shelf {
     /// level that one of them offers for it.
     fn model(&self, family: Family) -> Option<Model> {
         let mine = |login: &&AccountRecord| model_cache::client(login.provider) == family.client();
-        let logins = self.logins.iter().filter(mine);
+        let open = for_new_work(&self.logins);
+        let logins = open.iter().copied().filter(mine);
         let offer = |login: &AccountRecord| {
             let offer = self.lists.offer(&login.id, family)?;
             Some((self.room(login, family), offer))
@@ -208,6 +212,19 @@ impl Shelf {
         let mut offers: Vec<_> = logins.clone().filter_map(offer).collect();
         if let Some(offer) = self.opencode.iter().find(|o| o.family == family) {
             offers.push((Room::Ready, offer.clone()));
+        }
+        // Where only separate logins have the model, a start has to name one of them.
+        let mut by_name = Vec::new();
+        if offers.is_empty() {
+            for login in self.logins.iter().filter(mine) {
+                let Some((room, offer)) = offer(login) else {
+                    continue;
+                };
+                if room != Room::NoLogin {
+                    by_name.push(login.id.0.clone());
+                }
+                offers.push((Room::NoLogin, offer));
+            }
         }
         offers.sort_by_key(|(room, offer)| (back(*room), Reverse(version(offer))));
 
@@ -239,7 +256,7 @@ impl Shelf {
                 .collect::<Vec<_>>()
         };
         let usual = choice::fit(&efforts, choice::usual(&self.choices, family));
-        let order = ranked(usual);
+        let mut order = ranked(usual);
         let mut by_effort = Vec::new();
         if order.len() > 1 {
             // The switches of Codex stand among its levels, and a login may lack them too.
@@ -252,6 +269,7 @@ impl Shelf {
                 }
             }
         }
+        order.extend(by_name);
         // Claude Code has it as a setting beside the level, for every model with this one.
         if family.client() == Client::Claude && efforts.contains(&Effort::Xhigh) {
             efforts.push(Effort::Ultra);

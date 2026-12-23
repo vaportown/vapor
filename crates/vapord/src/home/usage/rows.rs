@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use vapor_core::codes::codes;
 use vapor_core::ranking::{
-    HELD_UNTIL, LIMIT_SEEN, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
-    reserve_holders,
+    HELD_UNTIL, LIMIT_SEEN, account_limit_until, for_new_work, leaves_reserve, lifts_at,
+    operator_hold, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
 use vapor_proto::home::{Change, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Uses, Window};
@@ -68,6 +68,8 @@ impl Facts {
             let name = row.last_email().unwrap_or(&row.label);
             (client(row.provider), row.id.0.as_str(), name)
         }));
+        // The forecast is about the logins among which sessions move.
+        let together: BTreeSet<_> = for_new_work(&self.rows).iter().map(|row| &row.id).collect();
         let mut counted = BTreeSet::<&str>::new();
         let mut meters = Vec::new();
         let mut listed = Vec::new();
@@ -78,7 +80,8 @@ impl Facts {
             let usable = !matches!(state, LoginState::SignedOut | LoginState::OnHold { .. })
                 && !duplicate_readiness(&row.readiness)
                 && !row.same_login_as().any(|id| counted.contains(id));
-            if usable {
+            let is_shared = together.contains(&row.id);
+            if usable && is_shared {
                 counted.insert(row.id.0.as_str());
             }
             let (resets, itself) = self.resets(row, now);
@@ -148,7 +151,9 @@ impl Facts {
                 state,
             };
             listed.push(((back, rank_key(row, now)), login));
-            meters.push(meter);
+            if is_shared {
+                meters.push(meter);
+            }
         }
         listed.sort_by(|(a, _), (b, _)| a.cmp(b));
         let logins: Vec<_> = listed.into_iter().map(|(_, login)| login).collect();
@@ -444,6 +449,35 @@ mod tests {
                 expires: NOW + 20 * HOUR,
                 several: false,
             }
+        );
+    }
+
+    // [usage.forecast]
+    #[test]
+    fn the_forecast_leaves_out_a_login_that_no_session_moves_to() {
+        let separate = |mut login: AccountRecord| {
+            login.set_sharing(vapor_proto::Sharing::Separate);
+            login
+        };
+        let claude = |id, left| row(id, ProviderKind::Claude, left, DAY);
+        let work = separate(claude("work", 9_000));
+        let left = |rows: &[AccountRecord]| match read(rows, false).outlook {
+            Outlook::TooSoon { left } => left,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(left(&[work.clone(), claude("home", 5_000)]), 50);
+        // Every new Claude session goes there, because no other login is left for one.
+        assert_eq!(
+            left(&[work, row("codex", ProviderKind::Codex, 5_000, DAY)]),
+            70
+        );
+
+        // A mission's manager can't go on with the separate login.
+        let rows = [separate(claude("work", 1_000)), claude("home", 900)];
+        let states = states(&rows, true).into_iter().map(|(_, state)| state);
+        assert_eq!(
+            states.collect::<Vec<_>>(),
+            [LoginState::Kept, LoginState::Ready]
         );
     }
 
