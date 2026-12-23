@@ -3,7 +3,6 @@
 
 //! Starts sessions and brings their panes forward.
 
-use super::sessions::is_here;
 use super::{No, Reply, models};
 use crate::rex_link::{self, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
@@ -20,7 +19,7 @@ pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
 use vapor_proto::{
-    LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET, TaskOrigin, TaskRecord,
+    HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET, TaskOrigin, TaskRecord,
     TaskState, is_conversation_id,
 };
 use vapor_providers::host_identity::local_enrollment;
@@ -149,9 +148,13 @@ fn successor(state: &DaemonState, task: &TaskRecord) -> Option<TaskRecord> {
     holder(state, conversation).filter(|holder| ended(holder).is_none())
 }
 
-/// The session that runs a conversation, or else the one that ran it last.
-fn holder(state: &DaemonState, conversation: &str) -> Option<TaskRecord> {
-    let holds = |task: &&TaskRecord| is_here(state, task) && runs_conversation(task, conversation);
+/// The session on this machine with this ID, or with the conversation that has it. One that
+/// runs comes before one that ended.
+fn holder(state: &DaemonState, id: &str) -> Option<TaskRecord> {
+    let here = |host: &HostId| host == state.host_id();
+    let holds = |task: &&TaskRecord| {
+        task.host_id.as_ref().is_none_or(here) && (task.id == id || runs_conversation(task, id))
+    };
     let last = state.with_tasks(|tasks| {
         let held = tasks.records().filter(holds);
         held.max_by_key(|task| (ended(task).is_none(), task.updated_at_secs))
@@ -425,8 +428,7 @@ pub(crate) async fn reopen(
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
 /// outside Vapor. None: nobody knows it.
 pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
-    let known = state.get_task(id).filter(|task| is_here(state, task));
-    if let Some(task) = known.or_else(|| holder(state, id)) {
+    if let Some(task) = holder(state, id) {
         let opened = reopen(state, &task.id, &rex_link::random(), None).await;
         return opened.map(Some);
     }
