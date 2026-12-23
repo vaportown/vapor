@@ -185,9 +185,9 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             .map(|id| (id.clone(), state.auto_claim_after(id)))
             .collect();
         Facts {
+            trouble: state.login_trouble(&rows),
             rows,
             cooldowns,
-            trouble: state.usage_trouble().all(),
             banked,
             journal,
             changed: changes(state),
