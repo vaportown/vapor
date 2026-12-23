@@ -602,7 +602,9 @@ fn codex_http_status(info: &Value) -> Option<&Value> {
 /// that first.
 fn codex_words(error: &Value) -> &str {
     let words = error["message"].as_str().unwrap_or_default().trim();
-    words.strip_prefix("\0").unwrap_or(words)
+    words
+        .strip_prefix("Error running remote compact task: ")
+        .unwrap_or(words)
 }
 
 /// Whether a Codex turn's error names a failure that asking again can get past: the
