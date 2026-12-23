@@ -6,7 +6,8 @@
 //! `vapor land` registers a pull request for the session that pushed it. The
 //! supervisor reads the forge on the schedule [`vapor_core::landing`] sets, hands
 //! each read to its `step`, carries out the effects `step` returns, and stores the
-//! state. Every decision is `step`'s: this module only observes and carries out.
+//! state. The daemon ends watches from older versions on unsupported hosts
+//! before reading the forge.
 //!
 //! The forge is read through [`Forge`]. [`GhForge`] runs the `gh` command with its
 //! arguments as an argument list, never through a shell, and changes the forge in
@@ -200,8 +201,12 @@ pub trait Forge: Send + Sync {
 /// An error for a URL on a host Vapor does not watch, such as one stored by an
 /// earlier release, so that it is never read as a repository on `github.com`.
 fn ghe_host_for_url(url: &str) -> Result<Option<String>, String> {
+    // Stored URLs are canonical. A nested project on another forge can
+    // start with a GitHub-shaped path and still name a different request.
     let parsed = vapor_core::forge::parse_change_request_url(url, None)
-        .map_err(|_| "Vapor watches pull requests on GitHub only".to_owned())?;
+        .ok()
+        .filter(|parsed| parsed.url == url)
+        .ok_or_else(|| "Vapor watches pull requests on GitHub only".to_owned())?;
     Ok((!parsed.host.eq_ignore_ascii_case("github.com")).then_some(parsed.host))
 }
 
@@ -2485,6 +2490,11 @@ impl DaemonState {
             notes.wake.notify_one();
             self.landing_record(&db, &find()?)
         };
+        if ghe_host_for_url(&row.url).is_err() {
+            // Report the end of an old watch even when cancellation
+            // reaches the daemon before the supervisor's first tick.
+            return later();
+        }
         let Some(held) = notes.hold(id) else {
             return later();
         };
@@ -3246,6 +3256,54 @@ impl DaemonState {
         Ok(pending)
     }
 
+    /// An upgrade can leave a watch that this daemon cannot read or recall.
+    /// Keep any queued commit on record and never contact a different forge.
+    async fn end_unsupported_watch(
+        &self,
+        db: &VaporStore,
+        id: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        let Some((row, readers)) = self.landing_with_readers(db, id)? else {
+            return Ok(());
+        };
+        let mut state =
+            serde_json::from_str::<LandingState>(&row.state_json).unwrap_or_else(|_| {
+                LandingState::new(&row.repo, row.pr, &row.url, row.merge, row.created)
+            });
+        let merged = phase_of(&row) == LandingPhase::Advisory;
+        state.phase = if merged {
+            LandingPhase::Merged
+        } else {
+            LandingPhase::Abandoned
+        };
+        state.required_ready = false;
+        state.merge = row.merge;
+        state.merge_queued = row.merge_sha.is_some();
+        let warning = if state.merge_queued && !merged {
+            if row.cancel_requested.is_some() {
+                state.recall = Some(MergeRecall::Failed);
+            }
+            ", but a queued merge may still go through"
+        } else {
+            ""
+        };
+        let label = &pr_labels(&row.repo, row.pr)[0];
+        state.detail =
+            format!("Vapor stopped watching {label} because it now supports only GitHub{warning}.");
+        // This upgrade notice stays true even if a new watch replaces the
+        // row before the session reads it. Reuse its key if saving fails.
+        let key = format!("landing-ended/{id}");
+        if !self.message_landing(&row, &key, &state.detail, &readers)? {
+            state.detail = format!("{}; {UNDELIVERED}", state.detail.trim_end_matches('.'));
+        }
+        self.publish_landing(&row, &state).await;
+        self.save_landing(db, &row, &state, now, 0, &[])?;
+        self.landing_notes().forget(id);
+        self.landing_notes().bump_changed();
+        Ok(())
+    }
+
     /// Reads the forge for one due landing, steps it, carries out the effects,
     /// then stores it. Times count from `now`, the tick's start, plus what the
     /// tick has taken since `started`.
@@ -3265,6 +3323,9 @@ impl DaemonState {
         else {
             return Ok(());
         };
+        if ghe_host_for_url(&due.url).is_err() {
+            return self.end_unsupported_watch(db, id, now).await;
+        }
         // A stored cancel skips the checks. Recall does its own fresh read.
         let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
@@ -3491,7 +3552,11 @@ impl DaemonState {
         let notes = self.landing_notes();
         notes.advance_clock(now);
         self.flush_expired_waiters(&db, now)?;
-        if now.saturating_sub(notes.swept.load(Ordering::Relaxed)) >= SWEEP_SECS {
+        let swept = notes.swept.load(Ordering::Relaxed);
+        if swept == 0 {
+            db.landing_wake_where(host, now, |url| ghe_host_for_url(url).is_err())?;
+        }
+        if swept == 0 || now.saturating_sub(swept) >= SWEEP_SECS {
             notes.swept.store(now, Ordering::Relaxed);
             if let Err(err) = self.prune_landings(&db, now).await {
                 eprintln!("vapord: could not prune ended landings: {}", brief(&err));
@@ -3929,6 +3994,9 @@ mod tests {
             );
         }
         assert!(ghe_host_for_url("https://gitlab.com/team/api/-/merge_requests/7").is_err());
+        assert!(
+            ghe_host_for_url("https://git.example/team/api/pull/7/-/merge_requests/8").is_err()
+        );
     }
 
     #[test]

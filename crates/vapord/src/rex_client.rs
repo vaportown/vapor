@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Runs the `rex` program for what doesn't go over the open connection in `rex_link`: the
-//! recovery of sessions that Rex lost, and what the old screen does to a pane.
+//! Runs the `rex` program for what doesn't go over the open connection in `rex_link`: a look at
+//! the pane of a session that was lost, and what the old screen does to a pane.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -10,9 +10,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use vapor_core::{RoutePlacement, RoutePlan};
 use vapor_proto::FocusTaskResponse;
-use vapor_providers::rex_recovery::{Replacement, View};
+use vapor_providers::rex_recovery::View;
 
 /// Default macOS Rex.app helper binary path.
 const MACOS_REX_APP_BINARY: &str =
@@ -20,11 +19,6 @@ const MACOS_REX_APP_BINARY: &str =
 
 /// What the daemon asks of the `rex` program. A test puts its own in place.
 pub trait RexClient: Send + Sync {
-    /// Whether the program is there, before a session's single-use file is spent on it.
-    fn check_launch_available(&self) -> Result<(), String> {
-        Ok(())
-    }
-
     /// The `rex` program. A stand-in that runs inside a test has none.
     fn program(&self) -> Option<PathBuf> {
         None
@@ -45,17 +39,6 @@ pub trait RexClient: Send + Sync {
     /// The server generation and exact pane must come from one connection.
     fn recovery_view(&self, _block: &str) -> Option<View> {
         None
-    }
-
-    /// Opens the tab that brings back a session that Rex lost. The new tab runs
-    /// `vapor rex restore <reference>`.
-    fn open_recovery_tab(
-        &self,
-        _plan: &RoutePlan,
-        _reference: &str,
-        _source: &Replacement,
-    ) -> Result<(), String> {
-        Err("Rex cannot open a recovery tab.".into())
     }
 
     /// Makes Rex show a task: its session's tab becomes the active one and its block takes
@@ -146,18 +129,6 @@ fn rex_no_answer_error(err: &str) -> bool {
     err.contains(NO_ANSWER) || err.contains("request timed out after")
 }
 
-/// Whether Rex may have acted although its answer never came.
-fn answer_lost(err: &str) -> bool {
-    let cut = [
-        "connection closed",
-        "connection reset",
-        "decoding control frame",
-        "unexpected EOF",
-        "broken pipe",
-    ];
-    rex_no_answer_error(err) || cut.iter().any(|words| err.contains(words))
-}
-
 /// Whether `rex` said no server is running. With `--autostart=false` it starts none, so
 /// nothing is open in Rex.
 fn rex_not_running_error(err: &str) -> bool {
@@ -167,29 +138,6 @@ fn rex_not_running_error(err: &str) -> bool {
 /// Shows a session in Rex in one `rex do` call: finds where its pane is now, focuses it,
 /// and asks the Rex app to show its session and tab. See the script for the steps.
 const FOCUS_SCRIPT: &str = include_str!("rex_focus.lua");
-
-// Check the server generation and replay over the same Rex connection.
-const GUARDED_LAUNCH_SCRIPT: &str = r#"
-local args = rex.args
-local status = rex.call("server.status")
-if not status or status.instance_id ~= args.instance or (status.api_revision or 0) < 26 then
-  return { error = "the Rex server changed" }
-end
-local reply = rex.call("target.resolve", { kinds = { "block" }, queries = { args.source } })
-local found = reply and reply.results and reply.results[1]
-local target = found and found.target
-if args.request.session_id then
-  if not target or target.block_id ~= args.source or target.session_id ~= args.request.session_id then
-    return { error = "the original Rex pane moved or closed" }
-  end
-  local attached, attach_error = rex.call("session.attach", { session_id = args.request.session_id })
-  if not attached then return { error = attach_error } end
-elseif not found or found.status ~= "not_found" then
-  return { error = "the original Rex layout may be available" }
-end
-local result, call_error = rex.call(args.method, args.request)
-return { result = result, error = call_error }
-"#;
 
 /// What [`FOCUS_SCRIPT`] prints.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -356,13 +304,6 @@ impl CliRexClient {
 }
 
 impl RexClient for CliRexClient {
-    fn check_launch_available(&self) -> Result<(), String> {
-        if !is_executable_file(&self.resolve_binary()?) {
-            return Err("Waiting for the Rex executable".into());
-        }
-        Ok(())
-    }
-
     fn program(&self) -> Option<PathBuf> {
         self.resolve_binary().ok()
     }
@@ -376,56 +317,7 @@ impl RexClient for CliRexClient {
     }
 
     fn recovery_view(&self, block: &str) -> Option<View> {
-        View::inspect(&self.resolve_binary().ok()?, block, None)
-    }
-
-    fn open_recovery_tab(
-        &self,
-        plan: &RoutePlan,
-        reference: &str,
-        source: &Replacement,
-    ) -> Result<(), String> {
-        if !vapor_providers::trail::uuid(reference) {
-            return Err("Rex could not confirm the recovery tab.".into());
-        }
-        let command = self.vapor_command(&["rex", "restore", reference]);
-        let layout = json!({"block": {
-            "flavor": "com.superlogical.terminal.shell",
-            "label": plan.pane_label,
-            "options": {"cwd": plan.cwd, "command": command, "exit": {"on_completion": false}},
-        }});
-        // The key makes it safe to ask for the same tab twice.
-        let (method, request) = match &plan.placement {
-            RoutePlacement::NewSession => (
-                "session.create",
-                json!({"label": plan.session_label, "idempotency_key": reference,
-                       "initial_windows": [{"window_label": plan.window_label, "layout": layout}]}),
-            ),
-            RoutePlacement::NewWindow { session_id } => (
-                "session.new_window",
-                json!({"session_id": session_id, "window_label": plan.window_label,
-                       "focus": false, "layout": layout, "idempotency_key": reference}),
-            ),
-        };
-        // Inspection already identified this server. Each call checks that on the very
-        // connection that creates the tab, because a restarted server has forgotten the key.
-        let args = json!({
-            "instance": source.server.instance_id, "source": source.block,
-            "method": method, "request": request,
-        })
-        .to_string();
-        let ask = || {
-            let answer =
-                self.query_rex(&["do", "-e", GUARDED_LAUNCH_SCRIPT, "--args", &args, "--json"])?;
-            let answer: Value = serde_json::from_str(&answer)
-                .map_err(|_| format!("Rex {NO_ANSWER} with a valid receipt"))?;
-            match answer["error"].as_str() {
-                Some(why) => Err(why.to_owned()),
-                None if answer["result"].is_object() => Ok(()),
-                None => Err(format!("Rex {NO_ANSWER} with a pane ID")),
-            }
-        };
-        ask().or_else(|why| if answer_lost(&why) { ask() } else { Err(why) })
+        View::inspect(&self.resolve_binary().ok()?, block)
     }
 
     fn block_root_pid(&self, session: &str, block: &str) -> Result<Option<u32>, String> {
@@ -581,7 +473,6 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_providers::rex_recovery::Server;
 
     #[test]
     fn only_the_focus_scripts_own_answer_is_read() {
@@ -875,80 +766,5 @@ exec sleep 30
             .success();
         assert!(!alive, "rex process {pid} outlived its deadline");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Rex may open the tab and lose the answer. Only then is the same request, with the same
-    /// key, sent again. A refusal stays one, and a server that restarted has forgotten the key.
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
-    fn a_recovery_tab_is_asked_for_again_only_after_a_lost_answer() {
-        let key = "01a25af8-0000-7000-8000-000000000000";
-        let source = Replacement {
-            server: Server {
-                host_id: "local".into(),
-                instance_id: "server-a".into(),
-            },
-            session: None,
-            block: "block:old".into(),
-            previous: None,
-            title: "Recovered".into(),
-        };
-        let plan = RoutePlan {
-            project: "vapor".into(),
-            cwd: "/src/vapor".into(),
-            session_label: "Recovered".into(),
-            window_label: "Recovered".into(),
-            pane_label: "Recovered".into(),
-            placement: RoutePlacement::NewSession,
-        };
-        let opened = r#"{"result":{"session_id":"s"}}"#;
-        let refused = "the original Rex layout may be available";
-        let restarted = "the Rex server changed";
-        let error = |why: &str| json!({ "error": why }).to_string();
-        for (label, answers, outcome) in [
-            ("opened", vec![opened.into()], Ok(())),
-            ("lost", vec![String::new(), opened.into()], Ok(())),
-            ("refused", vec![error(refused)], Err(refused)),
-            (
-                "restarted",
-                vec![String::new(), error(restarted)],
-                Err(restarted),
-            ),
-        ] {
-            let (dir, bin) = fake_rex(
-                label,
-                r#"#!/bin/sh
-echo asked >> "{dir}/asked"
-n=$(($(wc -l < "{dir}/asked")))
-printf '%s' "$5" > "{dir}/request-$n"
-[ -s "{dir}/answer-$n" ] || { echo 'connection closed' >&2; exit 1; }
-cat "{dir}/answer-$n"
-"#,
-            );
-            for (n, answer) in answers.iter().enumerate() {
-                std::fs::write(dir.join(format!("answer-{}", n + 1)), answer).unwrap();
-            }
-            let client = CliRexClient::with_binary(bin);
-            let answer = client.open_recovery_tab(&plan, key, &source);
-            assert_eq!(answer, outcome.map_err(str::to_owned), "{label}");
-
-            let requests: Vec<Value> = (1..=answers.len())
-                .map(|n| std::fs::read(dir.join(format!("request-{n}"))).unwrap())
-                .map(|raw| serde_json::from_slice(&raw).unwrap())
-                .collect();
-            let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
-            assert_eq!(asked.lines().count(), answers.len(), "{label}");
-            for request in &requests {
-                assert_eq!(request, &requests[0], "{label}");
-                assert_eq!(request["instance"], "server-a");
-                assert_eq!(request["source"], "block:old");
-                assert_eq!(request["request"]["idempotency_key"], key);
-                let layout = &request["request"]["initial_windows"][0]["layout"];
-                let command = layout["block"]["options"]["command"].as_array().unwrap();
-                assert!(command.ends_with(&["rex", "restore", key].map(Value::from)));
-            }
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 }

@@ -235,11 +235,29 @@ pub(crate) fn short(path: &str, me: Option<&str>) -> String {
 
 /// The end of a path in at most `width` cells, because its last folder says the most.
 fn tail(path: &str, width: usize) -> String {
-    if path.width() <= width {
-        return path.into();
+    tail_by(path, width, CellWidth::width)
+}
+
+fn tail_by(path: &str, width: usize, mut cells: impl FnMut(&str) -> usize) -> String {
+    let mut end = path.len();
+    let mut room = width;
+    let mut suffix = None;
+    // Count each folder with its slash. Only the whole path can use the ellipsis cell.
+    let starts = path.rmatch_indices('/').map(|(at, _)| at);
+    for at in starts.chain([0]) {
+        let Some(left) = room.checked_sub(cells(&path[at..end])) else {
+            break;
+        };
+        if at == 0 {
+            return path.into();
+        }
+        if left > 0 && at + 1 < path.len() {
+            suffix = Some(&path[at..]);
+        }
+        room = left;
+        end = at;
     }
-    let mut ends = path.match_indices('/').map(|(i, _)| &path[i..]);
-    match ends.find(|end| end.width() < width && end.len() > 1) {
+    match suffix {
         Some(end) => format!("…{end}"),
         None => cut(last(path), width),
     }
@@ -1040,6 +1058,32 @@ pub(crate) mod tests {
         assert_eq!(tail("~/src/vapor/lanes/prompt", 15), "…/lanes/prompt");
         assert_eq!(tail("~/src/vapor/lanes/prompt", 5), "prom…");
         assert_eq!(tail("~/src/api", 0), "");
+        assert_eq!(tail("/src/鍵/e\u{301}", 6), "…/鍵/e\u{301}");
+        assert_eq!(tail("/src/api/", 3), "api");
+    }
+
+    #[test]
+    fn a_long_path_measures_each_folder_at_most_once() {
+        let path = "/a".repeat(50_000);
+        let mut scanned = 0;
+        let shown = tail_by(&path, 75, |part| {
+            scanned += part.len();
+            // One more folder than the 37 that fit is enough to stop.
+            assert!(scanned <= 76);
+            part.width()
+        });
+        assert_eq!(shown, format!("…{}", "/a".repeat(37)));
+
+        let mut folders = Folders::open();
+        folders.paste(&path);
+        let home = sample();
+        for width in [40, 60, 80] {
+            let lines = folders.lines(&home, &Cx { width, ..CX }, None);
+            let row = lines.iter().find(|line| line.key == "folder 0").unwrap();
+            let end = "/a".repeat(usize::from(width / 2 - 1));
+            assert_eq!(row.text().trim(), format!("…{end}"));
+        }
+        assert_eq!(folders.chosen(&home, None).as_deref(), Some(path.as_str()));
     }
 
     /// Local makes a fourth model in OpenCode's row, and every width has a place for it.
