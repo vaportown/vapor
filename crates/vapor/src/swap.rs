@@ -16774,7 +16774,16 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let (frame, hold) = match provider {
             ProviderKind::Codex => (
                 vapor_vt::samples::CODEX_USAGE_LIMIT,
-                format!("exec 3>>'{}'", rollout.display()),
+                // It records the turn that the limit cuts off, as Codex does.
+                format!(
+                    "exec 3>>'{}'\n\
+                     now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\n\
+                     for payload in '\"task_started\"' '\"user_message\",\"message\":\"Build it.\"' \
+                     '\"task_complete\",\"last_agent_message\":null,\"error\":{{\"codex_error_info\":\"usage_limit_exceeded\"}}'; do\n\
+                     printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"turn_id\":\"one\",\"type\":%s}}}}\\n' \"$now\" \"$payload\" >&3\n\
+                     done",
+                    rollout.display()
+                ),
             ),
             _ => (vapor_vt::samples::CLAUDE_LIMIT_MENU, String::new()),
         };
@@ -16790,6 +16799,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                  case \" $* \" in *' resume '*|*' --resume '*)\n\
                  printf \"\\033[2J\\033[HContinuing after reset\\r\\n\"; exit 0;; esac\n\
                  {hold}\n\
+                 stty -echo -icanon\n\
                  printf '%s' \"$(< '{limit}')\"\n\
                  while read -r -n 1; do :; done\n",
                 starts = starts.display(),
