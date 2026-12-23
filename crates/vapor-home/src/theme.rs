@@ -132,12 +132,33 @@ pub struct Theme {
     /// Unknown until the terminal answers. Everything is readable without them.
     pub colors: Option<Colors>,
     pub depth: Depth,
+    /// The terminal said that it shows pictures.
+    pub pictures: bool,
+    /// Things may move by themselves.
+    pub motion: bool,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            colors: None,
+            depth: Depth::Full,
+            pictures: false,
+            motion: false,
+        }
+    }
 }
 
 impl Theme {
     /// The colors, when shades of them can be shown.
     pub fn shades(&self) -> Option<Colors> {
         self.colors.filter(|_| self.depth == Depth::Full)
+    }
+
+    /// The colors for pictures, when there are any. Shapes take the colors of the text
+    /// around them, so nothing is drawn before those are known.
+    pub fn art(&self) -> Option<Colors> {
+        self.shades().filter(|_| self.pictures)
     }
 
     pub fn look(&self, tone: Tone) -> Look {
@@ -239,10 +260,7 @@ mod tests {
 
     #[test]
     fn everything_is_readable_before_the_colors_are_known_and_without_color() {
-        let unknown = Theme {
-            colors: None,
-            depth: Depth::Full,
-        };
+        let unknown = Theme::default();
         assert!(unknown.look(Tone::Dim).faint);
         assert!(unknown.look(Tone::On).swap);
         let none = Theme {
@@ -251,6 +269,7 @@ mod tests {
                 paper: Rgb([255; 3]),
             }),
             depth: Depth::None,
+            ..Theme::default()
         };
         for tone in [Tone::Dim, Tone::On, Tone::Low, Tone::Match, Tone::NeedsYou] {
             let look = none.look(tone);

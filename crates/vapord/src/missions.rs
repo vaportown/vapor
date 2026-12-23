@@ -476,7 +476,6 @@ async fn ask(
             DaemonState::now_secs(),
         )
         .map_err(conflict)?;
-    state.sync_wake().notify_one();
     Ok(Json(question))
 }
 
