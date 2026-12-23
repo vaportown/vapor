@@ -92,9 +92,18 @@ impl Word {
     /// These letters are the whole name.
     pub(crate) fn is(&self, letters: &str) -> bool {
         let letters = letters.to_lowercase();
-        // Claude Code calls it ultracode, and people who know it from there type that.
-        let theirs = *self == Self::Effort(Effort::Ultra) && letters == "ultracode";
-        theirs || self.text().to_lowercase() == letters
+        self.theirs() == Some(&*letters) || self.text().to_lowercase() == letters
+    }
+
+    /// A name begins with these letters, which are lowercase.
+    fn begins(&self, letters: &str) -> bool {
+        let name = self.text().to_lowercase();
+        name.starts_with(letters) || self.theirs().is_some_and(|n| n.starts_with(letters))
+    }
+
+    /// Claude Code calls it ultracode, and people who know it from there type that.
+    fn theirs(&self) -> Option<&'static str> {
+        (*self == Self::Effort(Effort::Ultra)).then_some("ultracode")
     }
 }
 
@@ -124,7 +133,7 @@ pub(crate) fn matches(letters: &str, home: &Home) -> Vec<Word> {
     let start = letters.to_lowercase();
     let again = recent(home).into_iter().map(Word::Again);
     let mut found: Vec<Word> = again.filter(|_| start.is_empty()).collect();
-    found.extend(known(home).filter(|w| w.text().to_lowercase().starts_with(&start)));
+    found.extend(known(home).filter(|w| w.begins(&start)));
     // A whole name comes before a longer one that begins with it.
     found.sort_by_key(|w| !w.is(letters));
     found
@@ -210,6 +219,7 @@ mod tests {
             ("SON", "Sonnet"),
             ("t", "Terra"),
             ("u", "Ultra"),
+            ("ultrac", "Ultra"),
             ("ultracode", "Ultra"),
             ("x", "xhigh"),
             ("codex", "Codex"),
