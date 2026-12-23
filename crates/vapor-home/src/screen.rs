@@ -8,7 +8,7 @@
 
 use crate::columns::{Columns, HIGH, Height, Wall};
 use crate::keys::Input;
-use crate::layout::{self, Cut, Frame, Region, Scroll, Stack};
+use crate::layout::{self, Frame, Region, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
@@ -137,8 +137,9 @@ pub struct Screen {
     /// anything.
     known: bool,
     focus: Which,
-    /// The part that had the screen in the last frame.
+    /// The part that had the screen in the last frame, or the models to choose from.
     open: Option<Which>,
+    board: bool,
     /// The Rex block that shows this screen.
     block: Option<String>,
     cols: u16,
@@ -215,6 +216,7 @@ impl Screen {
             home: home.unwrap_or_else(Home::empty),
             focus: Which::Prompt,
             open: None,
+            board: false,
             block,
             cols: 80,
             rows: 24,
@@ -276,6 +278,7 @@ impl Screen {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         // Text has other rows on another width, so the place where the person read is gone.
         self.scroll.free &= cols == self.cols;
+        self.scroll.tapped = None;
         self.tiles.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
         self.keep_focus();
@@ -407,7 +410,7 @@ impl Screen {
 
     fn measure(&mut self) {
         self.columns = if self.first_run() {
-            Columns::one(self.cols)
+            Columns::first(self.cols)
         } else {
             Columns::of(self.cols)
         };
@@ -447,6 +450,10 @@ impl Screen {
         let choice = head.iter().position(|l| l.key == CHOICE);
         let board = choice.map_or_else(Vec::new, |at| head.split_off(at + 1));
         let has_board = !board.iter().all(layout::is_blank);
+        if std::mem::replace(&mut self.board, has_board) != has_board {
+            // The board starts at its top, and what stands there without it does, too.
+            self.scroll = Scroll::default();
+        }
         let open = open.filter(|_| !has_board);
         if open.is_some() || self.first_run() {
             head.retain(|l| !layout::is_blank(l));
@@ -494,10 +501,18 @@ impl Screen {
         self.frame.cols = self.cols;
         self.wall();
         self.beside();
+        self.tell_in_view();
         self.targets.note(&self.frame, self.ms, self.by_daemon);
         self.by_daemon = false;
         self.want();
         &self.frame
+    }
+
+    /// Tells the parts which words that ask for an answer someone can have read.
+    fn tell_in_view(&mut self) {
+        for (which, key, nth) in self.targets.in_view(self.ms) {
+            self.parts[which as usize].was_in_view(key, nth);
+        }
     }
 
     /// Gives the closed parts of a large pane the rows that their short forms leave free, and
@@ -757,6 +772,7 @@ impl Screen {
         self.ms = ms;
         // Keys that arrive together each act on what the one before them did.
         self.frame();
+        self.tell_in_view();
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
         self.elsewhere = matches!(input, Input::Focus(false));
         if !self.elsewhere {
@@ -770,7 +786,7 @@ impl Screen {
             Input::Wheel { by, col } => {
                 self.still_until = ms + HOLD;
                 let scroll = self.scroll_of(self.columns.region(col));
-                scroll.free = true;
+                (scroll.free, scroll.tapped) = (true, None);
                 scroll.offset = scroll.offset.saturating_add_signed(isize::from(by));
             }
             // What the terminal says about itself is for the painter.
@@ -818,7 +834,7 @@ impl Screen {
         self.pressed = enter.then_some(self.ms);
         self.still_until = self.ms + HOLD;
         self.touched = true;
-        let free = [&mut self.scroll, &mut self.tiles.scroll].map(|s| std::mem::take(&mut s.free));
+        let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
         if enter && (again || hidden || !self.can_enter(free != [false; 2])) {
             return;
         }
@@ -927,8 +943,7 @@ impl Screen {
     fn can_enter(&self, scrolled: bool) -> bool {
         let target = self.frame.target().map(|i| self.frame.rows[i].cut);
         self.focus == Which::Prompt
-            || target.is_some_and(|cut| !scrolled || cut == Cut::default())
-                && self.targets.steady(self.ms)
+            || target.is_some_and(|cut| !(scrolled && cut.hides())) && self.targets.steady(self.ms)
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {
@@ -944,8 +959,8 @@ impl Screen {
         self.touched = true;
         self.pressed = None;
         self.quitting = false;
-        self.scroll.free = false;
-        self.tiles.scroll.free = false;
+        self.scroll.follow();
+        self.tiles.scroll.follow();
         self.side.pointed = None;
         self.hush();
         let mut cx = self.cx(self.focus);
@@ -980,6 +995,12 @@ impl Screen {
         }
         let row = &self.frame.rows[hit.row];
         let (region, above, whole) = (row.region, row.cut.above, row.tap.clone());
+        let lists = region == Region::Main && hit.which != Which::Prompt && !row.key.is_empty();
+        let mut item = self.frame.rows.iter().filter(|r| r.item() == row.item());
+        let tapped = item.next().filter(|_| lists).map(|first| {
+            let y = usize::from(first.y) + self.scroll.offset;
+            (row.which, row.key.clone(), y)
+        });
         // Until all words of a request have been in the preview, a tap on an answer only brings
         // them there, as one on the row does.
         let read = self.targets.has_read(hit.row, self.ms);
@@ -988,12 +1009,13 @@ impl Screen {
         };
         let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
-        scroll.free = true;
+        (scroll.free, scroll.tapped) = (true, None);
         if let Some(offset) = above.filter(|_| hit.which != Which::Prompt) {
             // The tap may be about words that are out of view. They come into view first.
             scroll.offset = offset;
             return;
         }
+        scroll.tapped = tapped;
         if region != Region::Side {
             // A finger doesn't point before it taps.
             self.side.pointed = None;

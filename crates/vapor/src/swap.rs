@@ -1018,9 +1018,6 @@ pub struct RunnerConfig {
     pub host_id: HostId,
     pub cwd: String,
     pub model: Option<String>,
-    /// Nothing sets these two. They go when `rex/recovery/recorder.rs` stops reading them.
-    pub mission_run_id: Option<String>,
-    pub private_mailbox: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
     /// Resume this conversation at the first launch.
@@ -1092,8 +1089,6 @@ impl RunnerConfig {
             host_id: HostId(host),
             cwd: cwd.into(),
             model: None,
-            mission_run_id: None,
-            private_mailbox: false,
             extra_args: Vec::new(),
             initial_prompt: None,
             resume: None,
@@ -1492,6 +1487,7 @@ impl LivePty {
             program: self.cwd_program.0.clone(),
             cwd: self.cwd.clone(),
             home: self.cwd_program.1.clone(),
+            config_dir: self.account.config_dir.clone(),
             started_at_ms: unix_ms(self.started_at),
             model: self.launch.model.clone(),
             explicit_id: self.launch.explicit_id.clone(),
@@ -1577,7 +1573,6 @@ impl LivePty {
                 .and_then(|(pid, profile)| {
                     Some(crate::trail::NativeSource {
                         harness: account.id.0.clone(),
-                        mission_run_id: None,
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
                         kind: provider,
@@ -1602,7 +1597,6 @@ impl LivePty {
                     .zip(profile)
                     .map(|(pid, profile)| crate::trail::NativeSource {
                         harness: account.id.0.clone(),
-                        mission_run_id: None,
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(&profile)
                             .unwrap_or_default(),
@@ -3540,7 +3534,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         &self,
         handed: &handover::Handover,
     ) -> Result<(vapor_proto::Lease, LivePty), String> {
-        let account = self.find_account(&handed.account_id)?;
+        // The client runs whether or not Vapor can say which login it has.
+        let account = self
+            .find_account(&handed.account_id)
+            .unwrap_or_else(|_| handed.login());
         self.limited.replace(handed.limited.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
@@ -3563,6 +3560,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The new screen model starts blank. A size change makes the client draw it all.
         pty.force_redraw(self.size.get());
         Ok((handed.lease.clone(), pty))
+    }
+
+    /// This program itself, once Vapor lists the login that it didn't know when it took the
+    /// session over. As it takes the session over again, it finds the client's records.
+    fn login_is_back(&self, login: &AccountRecord) -> Option<PathBuf> {
+        if login.config_dir.as_deref() != Some(handover::UNKNOWN_FOLDER) {
+            return None;
+        }
+        self.find_account(&login.id).ok()?;
+        std::env::current_exe().ok()
     }
 
     fn lease_and_spawn(&self) -> Result<(vapor_proto::Lease, LivePty), String> {
@@ -5035,6 +5042,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     vapor_os::pty_handover::master_fd(active.master.as_ref()),
                     active.child.process_id(),
                 ) && let Some(program) = handover::target(env!("CARGO_PKG_VERSION"))
+                    .or_else(|| self.login_is_back(&active.account))
                     && active.drain_before_key(&mut host_out, self.config.answer_status_query)?
                     && active.output_current()
                 {
@@ -15057,6 +15065,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         }
     }
 
+    /// What Vapor itself puts before the options of every Codex launch.
+    fn own_codex_options() -> Vec<String> {
+        let mut own = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        own.extend(vapor_providers::codex::NO_UPDATE_QUESTION.map(String::from));
+        own
+    }
+
     #[test]
     fn codex_launch_defaults_to_native_auto_review_and_preserves_explicit_permissions() {
         use crate::approvals::ApprovalMode;
@@ -15078,12 +15093,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             config.primer = false;
             config.extra_args = args.iter().map(ToString::to_string).collect();
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-            (
-                runner.build_spawn_spec(&account, true).unwrap().argv,
-                runner
-                    .build_spawn_spec(&account, false)
-                    .map(|spec| spec.argv),
-            )
+            // Codex would ask about updates at a move, too.
+            let options = |initial| {
+                let argv = runner.build_spawn_spec(&account, initial)?.argv;
+                assert_eq!(argv[..2], vapor_providers::codex::NO_UPDATE_QUESTION);
+                Ok::<_, String>(argv[2..].to_vec())
+            };
+            (options(true).unwrap(), options(false))
         };
         let launch = |args: &[&str], mode, requested| {
             let (initial, replacement) = build(args, mode, requested);
@@ -16712,8 +16728,8 @@ esac
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
-        // The original options and the primer follow the user to the replacement account.
-        let mut options = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        // The original options and Vapor's own follow the user to the replacement account.
+        let mut options = own_codex_options();
         options.extend(reviewed);
         assert_eq!(
             argvs[0].1,
@@ -16959,8 +16975,7 @@ esac
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2);
-        let mut expected_replacement =
-            vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        let mut expected_replacement = own_codex_options();
         expected_replacement.extend(flags);
         let mut expected_initial = expected_replacement.clone();
         expected_initial.extend(["--".to_string(), "Read /tmp/old-handoff.md".to_string()]);
@@ -17274,26 +17289,14 @@ esac
         assert_eq!(argvs.len(), 2);
         assert_eq!(argvs[0].0, "codex:a");
         assert_eq!(argvs[1].0, "codex:b");
-        assert_eq!(
-            argvs[0].1,
-            vec![
-                "-c".to_string(),
-                vapor_providers::primer::codex_setting(),
-                "-m".to_string(),
-                "gpt-6.3-astra".to_string(),
-                "resume".to_string(),
-                "01a279d3-f01c-70c3-b379-18f73d546c51".to_string(),
-            ]
-        );
-        assert_eq!(
-            argvs[1].1,
-            vec![
-                "-c".to_string(),
-                vapor_providers::primer::codex_setting(),
-                "-m".to_string(),
-                "gpt-6.3-astra".to_string(),
-            ]
-        );
+        let mut options = own_codex_options();
+        options.extend(["-m".to_string(), "gpt-6.3-astra".to_string()]);
+        assert_eq!(argvs[1].1, options);
+        options.extend([
+            "resume".to_string(),
+            "01a279d3-f01c-70c3-b379-18f73d546c51".to_string(),
+        ]);
+        assert_eq!(argvs[0].1, options);
     }
 
     /// What a session that could not move off a limit says to the person: the limit, what

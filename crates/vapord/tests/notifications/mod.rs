@@ -3,8 +3,8 @@
 
 //! Notification records over the daemon's own HTTP: an agent asks with its session
 //! token and cannot answer; the person answers once and a second answer is refused
-//! with the first; an answer from a page, through a name that resolved to loopback,
-//! or through Cloud Relay changes nothing; and the count is one query.
+//! with the first; an answer from a page or through a name that resolved to loopback
+//! changes nothing; and the count is one query.
 //!
 //! These run inside the `daemon_api` test binary, as the trigger tests do.
 

@@ -11,9 +11,7 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
-mod app_database;
 pub mod profile;
-pub use app_database::{app_test_parent, open_app_record, prepare_app_database};
 
 #[cfg(unix)]
 mod copy_tree;

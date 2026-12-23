@@ -71,6 +71,11 @@ impl Record {
         read.map(|()| std::mem::take(&mut self.shelf.changed))
     }
 
+    /// Whether the next look goes further back. What it finds stands before these moments.
+    pub fn more(&self) -> bool {
+        self.tail.more()
+    }
+
     /// The newest moments, oldest first.
     pub fn moments(&self) -> impl Iterator<Item = &Moment> {
         let done = self.shelf.entries.iter().filter(|entry| !entry.open);

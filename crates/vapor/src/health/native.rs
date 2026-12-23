@@ -150,7 +150,6 @@ mod tests {
             cwd: "/work".into(),
             kind: ProviderKind::Codex,
             explicit_id: None,
-            mission_run_id: None,
         };
         let mut binding = TrailLeaseBinding {
             provider: source.kind,

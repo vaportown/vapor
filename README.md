@@ -50,7 +50,7 @@ A harness is a client profile Vapor can use to start a session. Two profiles sig
 
 Open a Rex pane in your project folder and run `vapor`. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. In the Rex screen, press Tab to choose a client, model, and effort. Check the folder under the prompt before pressing Enter. Rex keeps the order of your groups, tabs, and panes.
 
-- **Needs you** shows the first request. Read it before sending an answer. If Vapor cannot identify the choices, open the pane. You can also [answer a question from another terminal](docs/notifications.md).
+- **Needs you** shows the first request, and as many as fit in a large window. From 100 columns on, point at one to see its whole text in a preview. Read it before sending an answer. If Vapor cannot identify the choices, open the pane. You can also [answer a question from another terminal](docs/notifications.md).
 - **Sessions** lets you return to a pane or [search titles and chapter summaries](docs/prompt-history.md).
 - **Missions** lets you follow a [standing brief](docs/missions.md), pause work, and return to the mission's chat.
 - **Usage** shows remaining capacity and resets. Run `vapor harness health` to compare logins.
@@ -65,7 +65,7 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 
 Run `vapor update --check` to inspect the available release. Run `vapor update` to review the update or `vapor update --rollback` to return to a retained version. Your sessions keep running while `vapord` restarts. If a package manager owns the installation, follow the instructions it reports.
 
-Vapor turns off Antigravity's own updater in its sessions. While you are signed in, `vapord` runs `agy update` in the background, at most every six hours. `vapor doctor` tells you if the last update failed.
+In its sessions, Vapor turns off Antigravity's own updater and Codex's question about updates. While you are signed in, `vapord` runs `agy update` and `codex update` in the background, at most every six hours. It updates only the copies that their own installers made. If you installed Codex another way, or chose a release, run `codex update` yourself. `vapor doctor` tells you if the last update failed.
 
 ## Build from source
 

@@ -415,6 +415,11 @@ pub trait Part {
         false
     }
 
+    /// A row with [`Line::asks`] has been in view for a moment: the nth of the rows with this
+    /// key, counted from 0. The loop says so before the next key or tap, and more than once.
+    /// What the part draws must not depend on it.
+    fn was_in_view(&mut self, _key: &str, _nth: usize) {}
+
     /// The daemon's state changed. Keep the highlight on the same item if it is still there.
     fn changed(&mut self, _home: &Home, _cx: &Cx) {}
 

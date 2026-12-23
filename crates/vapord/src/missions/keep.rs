@@ -199,11 +199,12 @@ pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Cop
          left into the mission's log. The manager reads it and decides what happens next:\n\n\
          \x20   vapor mission log --result \"TEXT\"\n\
          \x20   vapor mission log --problem \"TEXT\"\n\n\
-         Put a long report into a file, and name the file in the log. `vapor mission show` has \
-         the brief of the whole mission and its log. Nobody watches this session, so don't wait \
-         here for an answer. Ask the person with `vapor ask --no-wait \"QUESTION\"`, and go on \
-         with what doesn't depend on it. Vapor Forum and checkpoints are gone. If the work \
-         below names them, use the log.\n\n\
+         Put a long report into a file, name the file in the log, and say there what matters in \
+         it, because not every manager can open files. `vapor mission show` has the brief of the \
+         whole mission and its log. Nobody watches this session, so don't wait here for an \
+         answer. Ask the person with `vapor ask --no-wait \"QUESTION\"`, and go on with what \
+         doesn't depend on it. Vapor Forum and checkpoints are gone. If the work below names \
+         them, use the log.\n\n\
          Your work:\n\n{brief}",
         name = worker.name,
         title = mission.title,
