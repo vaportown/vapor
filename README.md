@@ -48,7 +48,7 @@ A harness is a client profile Vapor can use to start a session. Two profiles sig
 
 Open a Rex pane in your project folder and run `vapor`. In the Rex screen, press Tab to choose a client, model, and effort. Check the folder under the prompt before pressing Enter. Rex keeps the order of your groups, tabs, and panes.
 
-- **Needs you** shows the first request. Read it before sending an answer. If Vapor cannot identify the choices, open the pane. You can also [answer a question from another terminal](docs/notifications.md).
+- **Needs you** shows the first request, and as many as fit in a large window. From 100 columns on, point at one to see its whole text in a preview. Read it before sending an answer. If Vapor cannot identify the choices, open the pane. You can also [answer a question from another terminal](docs/notifications.md).
 - **Sessions** lets you return to a pane or [search titles and chapter summaries](docs/prompt-history.md).
 - **Missions** lets you follow a [standing brief](docs/missions.md), pause work, and return to the mission's chat.
 - **Usage** shows remaining capacity and resets. Run `vapor harness health` to compare logins.
