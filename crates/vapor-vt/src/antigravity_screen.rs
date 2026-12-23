@@ -96,18 +96,20 @@ pub(crate) fn gemini_editor(lines: &[String]) -> Option<String> {
     {
         return None;
     }
-    editor_refusal(lines)
+    let rows = read_composer_rows(lines, false)?;
+    // A changed footer cannot restore the third-party allowance for an Opus retry.
+    if rows.limit?.third_party_only() {
+        return None;
+    }
+    quota_id(rows.before)
 }
 
 /// A changed refusal can cancel a pending retry before the footer is drawn.
 /// Only a visible Gemini footer can authorize typing or submitting a retry.
 pub(crate) fn editor_refusal(lines: &[String]) -> Option<String> {
     let rows = read_composer_rows(lines, false)?;
-    match rows.state {
-        Composer::UsageLimit => quota_id(rows.before),
-        Composer::Draft if quota_refusal(rows.before) => quota_id(rows.before),
-        _ => None,
-    }
+    rows.limit?;
+    quota_id(rows.before)
 }
 
 /// The folder question as `agy` draws it.
@@ -308,62 +310,137 @@ fn rule(row: &str) -> bool {
     row.chars().take(12).count() == 12 && row.chars().all(|c| c == '─')
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Individual,
+    ThirdParty,
+    Model,
+}
+
+/// What Antigravity refused and how long it says to wait from the first sight of this ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AntigravityLimit {
+    scope: Scope,
+    pub reset_after_secs: Option<u64>,
+}
+
+impl AntigravityLimit {
+    #[must_use]
+    pub fn third_party_only(self) -> bool {
+        self.scope == Scope::ThirdParty
+    }
+
+    #[must_use]
+    pub fn model_only(self) -> bool {
+        self.scope == Scope::Model
+    }
+}
+
+const PRO_LIMIT: AntigravityLimit = AntigravityLimit {
+    scope: Scope::Individual,
+    reset_after_secs: None,
+};
+
+impl crate::VtScreen {
+    /// Read the current refusal. A draft, a working turn, or a partial redraw hides it.
+    #[must_use]
+    pub fn antigravity_limit(&self) -> Option<AntigravityLimit> {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        let lines = self.visible_lines();
+        match composer_rows(&lines) {
+            Some(rows) => rows.limit,
+            None => pro_picker(&lines).then_some(PRO_LIMIT),
+        }
+    }
+}
+
 /// The CLI writes the refusal at the left margin, then its error ID and one blank
 /// row above the editor. An answer quoting the warning is indented. The service
 /// can leave the transcript at the last successful tool call.
-fn quota_refusal(before: &[String]) -> bool {
-    matches_quota(before, None)
-}
-
-fn matches_quota(before: &[String], picker_reset: Option<&str>) -> bool {
+fn quota_refusal(before: &[String], picker_reset: Option<&str>) -> Option<AntigravityLimit> {
     let [body @ .., gap] = before else {
-        return false;
+        return None;
     };
     if !gap.trim().is_empty() {
-        return false;
+        return None;
     }
     // Allow word wrapping in the notice and a split ID in a narrow pane.
     let rows = &body[body.len().saturating_sub(12)..];
-    let Some(start) = rows.iter().rposition(|row| row.starts_with("⚠ ")) else {
-        return false;
-    };
+    let start = rows.iter().rposition(|row| row.starts_with("⚠ "))?;
     let block = &rows[start..];
     if block
         .iter()
         .any(|row| row.is_empty() || row.starts_with(char::is_whitespace))
     {
-        return false;
+        return None;
     }
-    let Some(id) = block.iter().position(|row| row.starts_with(ID_LABEL)) else {
-        return false;
-    };
-    error_id(&block[id..])
-        && ((picker_reset.is_none() && individual_quota(&block[..id]))
-            || pro_quota(&block[..id], picker_reset))
+    let id = block.iter().position(|row| row.starts_with(ID_LABEL))?;
+    if !error_id(&block[id..]) {
+        return None;
+    }
+    let notice = &block[..id];
+    if pro_quota(notice, picker_reset) {
+        return Some(PRO_LIMIT);
+    }
+    picker_reset.is_none().then(|| usage_limit(notice))?
 }
 
-fn individual_quota(rows: &[String]) -> bool {
+fn usage_limit(rows: &[String]) -> Option<AntigravityLimit> {
     let mut words = rows.iter().flat_map(|line| line.split_whitespace());
-    let Some(mut time) = words.next_back().and_then(|word| word.strip_suffix('.')) else {
-        return false;
-    };
-    if time.is_empty()
-        || !eq_norm_words_iter(
-            words,
-            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in",
-        )
-    {
-        return false;
+    if eq_norm_words_iter(
+        words.clone(),
+        "⚠ You have exhausted your quota on this model.",
+    ) {
+        return Some(AntigravityLimit {
+            scope: Scope::Model,
+            reset_after_secs: None,
+        });
     }
-    for unit in ['h', 'm', 's'] {
+    let time = words.next_back()?.strip_suffix('.')?;
+    let seconds = reset_seconds(time)?;
+    let scope = [
+        (
+            Scope::Individual,
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in",
+        ),
+        (
+            Scope::ThirdParty,
+            "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in",
+        ),
+        (
+            Scope::ThirdParty,
+            "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in",
+        ),
+        (
+            Scope::Model,
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(scope, text)| eq_norm_words_iter(words.clone(), text).then_some(scope))?;
+    Some(AntigravityLimit {
+        scope,
+        reset_after_secs: Some(seconds),
+    })
+}
+
+fn reset_seconds(mut time: &str) -> Option<u64> {
+    if time.is_empty() {
+        return None;
+    }
+    let mut seconds = 0u64;
+    for (unit, factor) in [('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)] {
         if let Some((digits, rest)) = time.split_once(unit) {
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
+            seconds = seconds.checked_add(digits.parse::<u64>().ok()?.checked_mul(factor)?)?;
             time = rest;
         }
     }
-    time.is_empty()
+    time.is_empty().then_some(seconds)
 }
 
 /// The notice omits the year, so February can have 29 days. The date
@@ -494,7 +571,7 @@ fn pro_picker(lines: &[String]) -> bool {
         && rule(top.trim())
         && input.trim() == ">"
         && top.trim() == bottom.trim()
-        && matches_quota(before, Some(reset))
+        && quota_refusal(before, Some(reset)).is_some()
 }
 
 const ID_LABEL: &str = "Error ID:";
@@ -537,6 +614,7 @@ fn error_id(rows: &[String]) -> bool {
 
 pub(crate) struct ComposerRows<'a> {
     pub state: Composer,
+    limit: Option<AntigravityLimit>,
     pub input: &'a [String],
     pub width: usize,
     before: &'a [String],
@@ -569,6 +647,7 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
     let top = start + top;
     let with_rows = |state| ComposerRows {
         state,
+        limit: None,
         input,
         width: end.trim_end().chars().count(),
         before: &lines[..top],
@@ -596,16 +675,22 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
             Composer::WorkingDraft
         }));
     }
-    if !is_empty {
-        return Some(with_rows(Composer::Draft));
+    if is_empty && !shown_footer && require_idle_footer {
+        return None;
     }
-    (shown_footer || !require_idle_footer).then(|| {
-        with_rows(if quota_refusal(&lines[..top]) {
-            Composer::UsageLimit
-        } else {
-            Composer::Empty
-        })
-    })
+    let mut rows = with_rows(if is_empty {
+        Composer::Empty
+    } else {
+        Composer::Draft
+    });
+    // Only a retry already in progress can consult the notice above a draft.
+    if is_empty || !require_idle_footer {
+        rows.limit = quota_refusal(rows.before, None);
+        if is_empty && rows.limit.is_some() {
+            rows.state = Composer::UsageLimit;
+        }
+    }
+    Some(rows)
 }
 
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
@@ -624,6 +709,58 @@ mod tests {
 
     fn screen(rows: &[&str]) -> Vec<String> {
         rows.iter().map(|row| (*row).to_string()).collect()
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn reset_delays_keep_every_unit(days in 0u64..7, hours in 0u64..24, minutes in 0u64..60, seconds in 0u64..60) {
+            let time = format!("{days}d{hours}h{minutes}m{seconds}s");
+            let total = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+            proptest::prop_assert_eq!(reset_seconds(&time), Some(total));
+        }
+    }
+
+    #[test]
+    fn a_third_party_limit_survives_wrapping_but_cannot_authorize_an_opus_retry() {
+        let rows = screen(&[
+            "⚠ 5-hour third-party usage limit reached.",
+            "Switch to Gemini models or wait for your",
+            "limit to reset. Resets in 1h3s.",
+            "Error ID: 11111111-2222-4333-8444-",
+            "555555555555-1234",
+            "",
+            RULE,
+            ">",
+            RULE,
+            FOOTER,
+        ]);
+        assert_eq!(composer(&rows), Some(Composer::UsageLimit));
+        assert_eq!(gemini_editor(&rows), None);
+        assert_eq!(
+            composer_rows(&rows)
+                .unwrap()
+                .limit
+                .unwrap()
+                .reset_after_secs,
+            Some(3603)
+        );
+        for (index, replacement) in [
+            (2, "limit to reset. Resets in 3s1h."),
+            (2, "limit to reset. Resets in 18446744073709551615h."),
+            (4, "555555555555-"),
+            (5, "Another turn"),
+            (7, "> unfinished"),
+            (9, WORKING),
+        ] {
+            let mut changed = rows.clone();
+            changed[index] = replacement.into();
+            assert_ne!(
+                composer(&changed),
+                Some(Composer::UsageLimit),
+                "{replacement}"
+            );
+            assert!(composer_rows(&changed).unwrap().limit.is_none());
+        }
     }
 
     fn question() -> Vec<&'static str> {
