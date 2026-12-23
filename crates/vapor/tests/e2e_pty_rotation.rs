@@ -5170,29 +5170,41 @@ perl -0777 -MIO::Select -e '
         let (root, below, _) = repository(&dir);
         let (git, later) = (root.join(".git"), root.join("later"));
         fs::rename(&git, &later).unwrap();
-        let pressed = dir.join("pressed");
         let (first, second) = (dir.join("first"), dir.join("second"));
-        for (script, frame, keys) in [
-            (
-                &first,
+        let (missed, pressed) = (dir.join("missed.fifo"), dir.join("pressed"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&missed)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // The first client stays at its limit until the move was missed.
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+                 IFS= read -r ack < '{}' || exit 2\nexit 0\n",
                 frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU),
-                dir.join("typed"),
+                missed.display()
             ),
-            (
-                &second,
+        );
+        // The second leaves its file before it asks, and every key it gets goes in there.
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n: >> '{pressed}'\ncat '{}'\n\
+                 dd bs=64 count=1 2>/dev/null >> '{pressed}'\nexit 0\n",
                 frame_file(&dir, "question", &claude_repository_question(&root, None)),
-                pressed.clone(),
+                pressed = pressed.display()
             ),
-        ] {
-            write_executable_script(
-                script,
-                &format!(
-                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 70\ncat '{frame}'\n\
-                     dd bs=64 count=1 of='{}' 2>/dev/null\nexit 0\n",
-                    keys.display()
-                ),
-            );
-        }
+        );
+        let ack = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&missed)
+            .unwrap();
+
         let store = LocalPoolStore::in_memory();
         for (id, label) in [("claude:a", "Account A"), ("claude:b", "Account B")] {
             let profile = dir.join(id.replace(':', "-"));
@@ -5205,12 +5217,9 @@ perl -0777 -MIO::Select -e '
         config.session_id = SessionId("e2e-trust-later".to_string());
         config.pace = fast_pace();
         config.cols = 200;
-        config.admission_timeout = Duration::from_secs(2);
-        config.primer = false;
         config.handoff_dir = dir.join("handoffs");
-        let (events, sink) = event_log();
         let screen = SharedBuf::default();
-        PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |account, mut spec| {
                 let script = if account.id.0 == "claude:a" {
                     &first
@@ -5220,19 +5229,24 @@ perl -0777 -MIO::Select -e '
                 spec.program = script.to_string_lossy().into_owned();
                 spec
             })
-            // The limit is reported before another login is asked for.
-            .with_event_callback(move |event| {
-                if matches!(event, PoolEvent::LimitHit { .. }) {
+            .with_event_callback(move |event| match event {
+                // The limit is reported before another login is asked for.
+                PoolEvent::LimitHit { .. } => {
                     let _ = fs::rename(&later, &git);
                 }
-                sink(event);
+                PoolEvent::SwitchMissed(_) => (&ack).write_all(b"missed\n").unwrap(),
+                _ => {}
             })
             .run_with_writer(screen.clone(), None)
             .unwrap();
-        assert!(root.join(".git").is_dir(), "{:?}", events.lock().unwrap());
-        // It exists only if the second client ran.
-        let pressed = fs::read(pressed).unwrap();
-        assert!(pressed.is_empty(), "{pressed:?}\n{}", screen.as_string());
+        let screen = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert!(
+            root.join(".git").is_dir(),
+            "no limit was reported:\n{screen}"
+        );
+        let pressed = fs::read(pressed).expect("the second client asked");
+        assert!(pressed.is_empty(), "{pressed:?}\n{screen}");
     }
 
     fn answers_the_replacements_question(dir: &Path, cwd: &str, question: &str) {
