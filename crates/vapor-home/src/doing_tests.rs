@@ -108,7 +108,8 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
     ];
     for (change, words) in [
         (Changing::Compacting, "Compacting its conversation"),
-        (Changing::Login("claude-b".into()), "Switching to Claude B"),
+        (Changing::Login("claude-b".into()), "Moving to Claude clb"),
+        (Changing::Login("gone".into()), "Moving to another login"),
     ] {
         home.live = vec![Now {
             id: session.id.clone(),

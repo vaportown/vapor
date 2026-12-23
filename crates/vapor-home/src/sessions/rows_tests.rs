@@ -277,13 +277,29 @@ fn a_group_folds_from_any_of_its_sessions_and_unfolds_again() {
     assert!(part.turned.contains("in api"));
     part.tap(&name(&part), &home, &with(40));
     assert!(part.turned.is_empty());
+}
 
-    // One group alone has no name, so nothing could unfold it.
+// [sessions.rex-order] [screen.rows]
+#[test]
+fn one_group_alone_has_its_name_where_nothing_else_needs_the_row() {
     let mut home = busy();
-    home.sessions
-        .retain(|session| group_name(&busy(), session) == "api");
+    let of_api = |session: &Session| group_name(&busy(), session) == "api";
+    home.sessions.retain(of_api);
+    home.recently_closed = 0;
+    let mut part = Sessions::default();
+    // Its four sessions have two rows each.
+    for (room, rows) in [(8, 8), (9, 9), (40, 9)] {
+        let list = draw(&part, &home, room);
+        assert_eq!(list.lines().count(), rows, "{list}");
+        assert_eq!(list.starts_with(" api  4 sessions\n"), room > 8, "{list}");
+    }
+    // In a lower pane nothing would say that it is folded, so it never folds.
+    assert_eq!(part.lines(&home, &with(40))[0].tap, None);
     press(&mut part, &home, 40, Code::Left);
-    assert!(draw(&part, &home, 40).contains("Split billing"));
+    part.turned.insert("in api".into());
+    let list = draw(&part, &home, 40);
+    assert!(list.starts_with(" api  4 sessions\n"), "{list}");
+    assert!(list.contains("Split billing"), "{list}");
 }
 
 // [screen.tap]

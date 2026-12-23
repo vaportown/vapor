@@ -337,7 +337,8 @@ def requests(home):
         session = sessions[("claude", "codex", "agy").index(client)]
         got = until(lambda: answers(home, session), f"the answer in the pane didn't reach {client}")
         home.check(len(got) == 1 and got[0].startswith("Yes") == (client != "codex"), f"{client} got {got}")
-        until(lambda: screen.text().count("approve a command") <= 2 * left, lambda: f"answered, and the screen still says {screen.text()[:400]}")
+        # In the first column, the queue and the row of the session say it. The preview beside it says it, too.
+        until(lambda: screen.text(54).count("approve a command") <= 2 * left, lambda: f"answered, and the screen still says {screen.text(54)[:400]}")
 
     me.moved(*sessions)
     before = {s.name: len(answers(home, s)) for s in sessions}
