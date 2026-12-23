@@ -157,10 +157,8 @@ mod tests {
         let asked = list(&rex);
         assert_eq!(runs(&asked), ["group", "open", "focus"]);
         let open = &asked[1];
-        assert_eq!(
-            [&open["folder"], &open["title"], &open["closes"]],
-            [&json!(folder), "", "never"]
-        );
+        let pane = json!([open["folder"], open["title"], open["closes"]]);
+        assert_eq!(pane, json!([folder, "", "never"]));
         assert_eq!(asked[2]["show"], true);
         // The words don't travel through Rex.
         let file = file(&rex);
