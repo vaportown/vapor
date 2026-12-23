@@ -110,7 +110,7 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
             .body
             .as_deref()
             .unwrap()
-            .contains("`vapor harness renew claude:work`")
+            .contains("`vapor harness login claude:work`")
     );
     assert_eq!(record.content.refs.harness.as_deref(), Some("claude:work"));
 
@@ -196,13 +196,76 @@ async fn an_automatic_renewal_that_cannot_start_falls_back_to_the_record() {
             .body
             .as_deref()
             .unwrap()
-            .starts_with("Vapor renews only a Claude profile")
+            .starts_with("Vapor can't renew this sign-in by itself. Run `vapor harness login")
     );
     state
         .note_claude_logins(vec![(id.clone(), Some(now + DAY))])
         .await;
     assert!(!lock(&state.claude_logins().renewing).contains(&id));
     assert_eq!(records(&state, false).len(), 1);
+}
+
+/// Vapor 0.7.84 saved `config_dir: null` for `vapor harness add --provider claude`, also when
+/// the shell's `CLAUDE_CONFIG_DIR` named another folder.
+#[tokio::test]
+async fn a_login_saved_without_a_folder_gets_one_only_with_proof_and_is_saved_as_it_was() {
+    let home = tempfile::tempdir().unwrap();
+    let own = home.path().join(".claude");
+    std::fs::create_dir(&own).unwrap();
+    let pool = home.path().join("pool.json");
+    let id = AccountId("claude:old".into());
+    let load = || {
+        let policy = RoutingPolicy::default();
+        let host = vapor_proto::HostId("local".into());
+        DaemonState::load_for_host(policy, Some(pool.clone()), None, host)
+            .unwrap()
+            .with_home_dir(home.path().to_owned())
+    };
+    let folder_of = |state: DaemonState| {
+        let id = id.clone();
+        async move {
+            state.find_claude_folder().await;
+            let rows = state.accounts().await;
+            rows.into_iter().find(|row| row.id == id).unwrap()
+        }
+    };
+    let mut old = claude_row(&id.0, None);
+    old.label = "ann@example.com (local)".into();
+    load().upsert_account(old.clone()).await.unwrap();
+    let saved = || {
+        let rows = crate::state::load_snapshot(&pool).unwrap().accounts;
+        rows.into_iter().find(|row| row.id == id).unwrap()
+    };
+    assert_eq!(saved().config_dir, None);
+
+    // Nobody, or somebody else, is signed in there: the login may be in the shell's folder.
+    assert_eq!(folder_of(load()).await.config_dir, None);
+    let settings = |address: &str| {
+        let account = serde_json::json!({"oauthAccount": {"emailAddress": address}});
+        std::fs::write(home.path().join(".claude.json"), account.to_string()).unwrap();
+    };
+    settings("bob@example.com");
+    assert_eq!(folder_of(load()).await.config_dir, None);
+
+    settings("Ann@example.com");
+    let state = load();
+    let row = folder_of(state.clone()).await;
+    assert_eq!(row.config_dir.as_deref(), own.to_str());
+    assert!(
+        local_profile(&state, &row).await.is_some(),
+        "it can be renewed"
+    );
+    // Vapor 0.7.84 starts this login from the file only while it has no folder there.
+    state.hold_account(&id, "later".into()).await.unwrap();
+    let held = saved();
+    assert!(matches!(held.readiness, AccountReadiness::Held { .. }));
+    assert_eq!(held.config_dir, None);
+
+    // Another login of the same folder keeps it for itself.
+    let mut other = claude_row("claude:work", Some(&own));
+    other.label = "bob@example.com".into();
+    load().upsert_account(other).await.unwrap();
+    assert_eq!(folder_of(load()).await.config_dir, None);
 }
 
 #[tokio::test]
