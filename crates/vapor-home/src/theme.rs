@@ -193,6 +193,12 @@ impl Theme {
         }
     }
 
+    /// The red ground of an item that the preview is about. It gets stronger instead of gray,
+    /// because red always means that only the person can get something going again.
+    pub fn alarm_shown(&self) -> Paper {
+        self.paper_of(|c| c.paper.toward(c.alarm(), 0.16))
+    }
+
     fn paper_of(&self, shade: impl Fn(Colors) -> Rgb) -> Paper {
         let own = self.shades();
         let fill = own
@@ -423,7 +429,7 @@ mod tests {
             // The same on each shade.
             let theme = Theme { colors: Some(colors), ..Theme::default() };
             let grounds = [Ground::Soft, Ground::Alarm].map(|g| theme.ground(g).unwrap());
-            for on in grounds.into_iter().chain([theme.shown()]) {
+            for on in grounds.into_iter().chain([theme.shown(), theme.alarm_shown()]) {
                 let paper = on.inks.unwrap().colors.paper;
                 let same = [Tone::Dim, Tone::Quiet, Tone::NeedsYou, Tone::Added, Tone::Removed];
                 for tone in same {
