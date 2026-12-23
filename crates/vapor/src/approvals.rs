@@ -1947,18 +1947,22 @@ mod tests {
         }
     }
 
-    // Regression: a command the client both word-wrapped and cut inside a word was read
-    // only one way, which missed the force push.
+    // Only a mix of joins reveals the force push. The first break splits "push",
+    // and the second separates the remote from the forced refspec.
+    const WRAPPED_PUSH: &str =
+        "git -C crates/vapor-core/src pu\nsh origin\n+feature:refs/heads/main";
+    const JOINED_PUSH: &str = "git -C crates/vapor-core/src push origin +feature:refs/heads/main";
+
     #[test]
     fn a_floor_request_seen_in_any_reading_goes_to_the_person() {
         let mut rig = Rig::new(ApprovalMode::Auto);
-        let mut wrapped = request("git push origin\n+feature:refs/heads/ma\nin", 0);
+        let mut wrapped = request(WRAPPED_PUSH, 0);
         let alone = rig.at(0, Some(&wrapped), None);
         assert!(alone.judge.is_some(), "the lines alone hide the push");
         let mut rig = Rig::new(ApprovalMode::Auto);
-        wrapped.readings = vec!["git push origin +feature:refs/heads/main".into()];
+        wrapped.readings = vec![JOINED_PUSH.into()];
         let step = rig.at(0, Some(&wrapped), None);
-        assert!(step.judge.is_none());
+        assert!(step.judge.is_none() && step.keys.is_none());
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
     }
 
@@ -4215,13 +4219,13 @@ mod tests {
         for during_review in [false, true] {
             for new_reading in [true, false] {
                 let mut rig = Rig::new(ApprovalMode::Auto);
-                let mut wrapped = request("git push origin\n+feature:refs/heads/ma\nin", 0);
+                let mut wrapped = request(WRAPPED_PUSH, 0);
                 let id = rig.at(0, Some(&wrapped), None).judge.unwrap().0;
                 if !during_review {
                     approve(&mut rig, &id);
                 }
                 if new_reading {
-                    wrapped.readings = vec!["git push origin +feature:refs/heads/main".into()];
+                    wrapped.readings = vec![JOINED_PUSH.into()];
                 } else {
                     wrapped.approve_once = 1;
                 }
@@ -5247,6 +5251,8 @@ mod tests {
         for line in [
             "git push --force-with-lease origin topic",
             "git push origin +topic",
+            // Seeing the plus is enough even when the destination wraps.
+            "git push origin\n+feature:refs/heads/ma\nin",
             "git push origin :refs/tags/v1",
         ] {
             let mut rig = Rig::new(ApprovalMode::Auto);
