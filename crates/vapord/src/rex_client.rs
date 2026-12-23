@@ -1456,7 +1456,11 @@ pub fn resolve_vapor_binary() -> String {
 
 /// The environment travels inside the command, because a pane gets a login shell's.
 fn wrapper(id: &str, client: &str, daemon_url: Option<&str>) -> Vec<String> {
-    let mut command = vec!["/usr/bin/env".into(), format!("VAPOR_TASK_ID={id}")];
+    let mut command = vec!["/usr/bin/env".into()];
+    // OpenCode spends the person's money, so it refuses to start inside a session.
+    if client != "opencode" {
+        command.push(format!("VAPOR_TASK_ID={id}"));
+    }
     command.extend(daemon_url.map(|url| format!("VAPOR_DAEMON_URL={url}")));
     command.extend([resolve_vapor_binary(), client.into()]);
     command.extend(["--task".into(), id.into()]);
