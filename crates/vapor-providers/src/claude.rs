@@ -32,20 +32,43 @@ impl ClaudeAdapter {
     }
 }
 
-/// Converts a working directory path into Claude Code's `projects/<cwd-slug>` directory name.
-///
-/// Matches Claude Code's path sanitization: ASCII alphanumerics and `-` are preserved,
-/// and all other characters (such as `/`, `_`, `.`, and spaces) become `-`.
+/// The name of a folder's own place in Claude Code's `projects/`: its path, with `-` for
+/// everything except ASCII letters, digits, and `-` itself.
 pub fn slug_for_cwd(cwd: &str) -> String {
-    cwd.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
+    const LONGEST: usize = 200;
+    let mut name = String::with_capacity(cwd.len());
+    for c in cwd.chars() {
+        match c {
+            // A Mac can write an accent, or each part of a Korean syllable, as a character of
+            // its own. Claude Code first joins it with the one before.
+            '\u{300}'..='\u{36f}'
+            | '\u{3099}'..='\u{309a}'
+            | '\u{1161}'..='\u{1175}'
+            | '\u{11a8}'..='\u{11c2}' => {
+                name.pop();
+                name.push('-');
             }
-        })
-        .collect()
+            c if c.is_ascii_alphanumeric() => name.push(c),
+            // An emoji counts as two characters there.
+            c => name.extend(std::iter::repeat_n('-', c.len_utf16())),
+        }
+    }
+    if name.len() > LONGEST {
+        // The end of a long name is a number made from the whole path, with 36 digits.
+        let number = cwd.encode_utf16().fold(0_i32, |number, unit| {
+            number.wrapping_mul(31).wrapping_add(unit.into())
+        });
+        let mut rest = number.unsigned_abs();
+        let mut end = Vec::new();
+        while rest > 0 {
+            end.extend(char::from_digit(rest % 36, 36));
+            rest /= 36;
+        }
+        name.truncate(LONGEST);
+        name.push('-');
+        name.extend(end.iter().rev());
+    }
+    name
 }
 
 /// Finds the most recently modified regular `.jsonl` transcript inside
@@ -1571,54 +1594,11 @@ pub(crate) fn extract_text_content(content: &Value) -> Option<String> {
 /// settings. Leaving the setting off for it put a replacement session on 2026-12-07 in
 /// front of the workflow question after a rotation, with nobody there to answer.
 fn add_workflow_setting(argv: &mut Vec<String>, account: &AccountRecord, cwd: &str) {
-    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
-    let options = &argv[..end];
-    let settings = options
-        .iter()
-        .rposition(|a| a == "--settings" || a.starts_with("--settings="));
-    let profile = login_folder(account)
+    let login = login_folder(account)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
-    let mut sources = Vec::new();
-    if let Some(dir) = profile {
-        sources.push(dir.join("settings.json"));
-    }
-    for dir in Path::new(cwd).ancestors() {
-        sources.push(dir.join(".claude/settings.json"));
-        sources.push(dir.join(".claude/settings.local.json"));
-        if dir.join(".git").exists() {
-            break;
-        }
-    }
-    if sources.into_iter().any(owns_workflow_setting) {
-        return;
-    }
-    if let Some(index) = settings {
-        let (value, prefix) = if options[index] == "--settings" {
-            (index + 1, "")
-        } else {
-            (index, "--settings=")
-        };
-        let Some(raw) = options.get(value).and_then(|s| s.strip_prefix(prefix)) else {
-            return;
-        };
-        let Ok(mut config) =
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
-        else {
-            return;
-        };
-        if config.contains_key("skipWorkflowUsageWarning") {
-            return;
-        }
-        config.insert("skipWorkflowUsageWarning".into(), true.into());
-        argv[value] = format!("{prefix}{}", serde_json::Value::Object(config));
-    } else {
-        argv.splice(
-            end..end,
-            [
-                "--settings".into(),
-                crate::mission_routing::WORKFLOW_CONSENT.into(),
-            ],
-        );
+    let mut files = crate::claude_settings::files(login, Path::new(cwd)).into_iter();
+    if !files.any(owns_workflow_setting) {
+        crate::claude_settings::put(argv, "skipWorkflowUsageWarning", true.into());
     }
 }
 
@@ -3092,13 +3072,24 @@ mod tests {
         assert!(!dst.exists());
     }
 
+    /// Claude Code 2.1.357 names its folders this way.
     #[test]
-    fn slug_for_cwd_sanitizes_path_separators_and_symbols() {
-        assert_eq!(slug_for_cwd("/Users/dev/src/vapor"), "-Users-dev-src-vapor");
-        assert_eq!(
-            slug_for_cwd("/Users/dev/my_repo.v2/sub dir"),
-            "-Users-dev-my-repo-v2-sub-dir"
-        );
+    fn a_project_has_the_name_that_claude_code_gives_it() {
+        for (path, name) in [
+            ("/Users/dev/src/vapor", "-Users-dev-src-vapor"),
+            ("/work/my_repo.v2/a dir", "-work-my-repo-v2-a-dir"),
+            ("/work/U\u{308}bung", "-work--bung"),
+            ("/work/\u{1112}\u{1161}\u{11ab}", "-work--"),
+            ("/work/\u{65e5}\u{672c}", "-work---"),
+            ("/work/a \u{1f98a}x", "-work-a---x"),
+        ] {
+            assert_eq!(slug_for_cwd(path), name, "{path}");
+        }
+        let long = |letter: &str, count: usize| "/work/".to_owned() + &letter.repeat(count);
+        let name = |letter: &str| "-work-".to_owned() + &letter.repeat(194);
+        assert_eq!(slug_for_cwd(&long("a", 194)), name("a"));
+        assert_eq!(slug_for_cwd(&long("a", 195)), name("a") + "-9suycy");
+        assert_eq!(slug_for_cwd(&long("b", 300)), name("b") + "-gc8lu9");
     }
 
     #[test]

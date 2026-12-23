@@ -9,6 +9,8 @@ use tempfile::TempDir;
 use vapor_core::SpawnSpec;
 use vapor_os::private_file::link;
 
+use crate::claude;
+
 const MEMORY: &str = "projects/-work/memory/MEMORY.md";
 
 /// Two logins of a client with made-up files.
@@ -16,7 +18,7 @@ struct Two {
     client: ProviderKind,
     first: PathBuf,
     second: PathBuf,
-    _folder: TempDir,
+    folder: TempDir,
 }
 
 type Files<'a> = &'a [(&'a str, &'a str)];
@@ -28,7 +30,7 @@ impl Two {
             client,
             first: folder.path().join("first"),
             second: folder.path().join("second"),
-            _folder: folder,
+            folder,
         };
         write(&two.first, first);
         write(&two.second, second);
@@ -66,15 +68,27 @@ impl Two {
             _ => "/opt/bin/claude",
         };
         let first = self.first.to_str().unwrap();
-        self.start_as(Sharing::With(first), program, words)
+        self.start_as(Sharing::With(first), program, "no folder", words)
     }
 
-    fn start_as(&self, sharing: Sharing, program: &str, words: &[&str]) -> SpawnSpec {
+    /// The same for Claude Code in a folder beside the two logins.
+    fn start_in(&self, project: &str, words: &[&str]) -> SpawnSpec {
+        let first = self.first.to_str().unwrap();
+        self.start_as(Sharing::With(first), "claude", project, words)
+    }
+
+    fn start_as(
+        &self,
+        sharing: Sharing,
+        program: &str,
+        project: &str,
+        words: &[&str],
+    ) -> SpawnSpec {
         let mut spec = SpawnSpec {
             program: program.into(),
             argv: words.iter().map(|word| word.to_string()).collect(),
             env: Vec::new(),
-            cwd: "/work".into(),
+            cwd: self.folder.path().join(project).display().to_string(),
             initial_prompt_via_queue: false,
         };
         apply(&login(self.client, Some(&self.second), sharing), &mut spec);
@@ -666,6 +680,179 @@ fn a_start_takes_the_servers_and_plugins_of_the_first_login_along() {
     );
 }
 
+/// What Claude Code reads for a session in `project`.
+fn seen(login: &Path, project: &Path, spec: &SpawnSpec) -> [String; 5] {
+    let memory = spec.argv.iter().find_map(|word| {
+        let settings: serde_json::Value = serde_json::from_str(word).ok()?;
+        Some(PathBuf::from(
+            settings.get("autoMemoryDirectory")?.as_str()?,
+        ))
+    });
+    let memory = memory.unwrap_or_else(|| {
+        let project = claude::slug_for_cwd(project.to_str().unwrap());
+        login.join("projects").join(project).join("memory")
+    });
+    let more = (spec.argv.iter()).filter_map(|word| word.strip_prefix("--mcp-config="));
+    let servers: BTreeMap<String, String> = std::iter::once(login.join(".claude.json"))
+        .chain(more.map(PathBuf::from))
+        .flat_map(|file| {
+            let file: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            let servers = file["mcpServers"].as_object().cloned().unwrap_or_default();
+            servers
+                .into_iter()
+                .map(|(name, server)| (name, server.to_string()))
+        })
+        .collect();
+    [
+        read(login, "CLAUDE.md"),
+        read(login, "settings.json"),
+        read(login, "skills/review/SKILL.md"),
+        read(&memory, "MEMORY.md"),
+        format!("{servers:?}"),
+    ]
+}
+
+/// A session that moved to a login with a folder of its own went on with that folder's older
+/// instructions and without its memory.
+#[test]
+fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
+    let own = [
+        (".claude.json", r#"{"oauthAccount": "second"}"#),
+        (".credentials.json", "second"),
+        ("history.jsonl", "second"),
+    ];
+    let two = Two::claude(
+        &[
+            ("CLAUDE.md", "New."),
+            (
+                "settings.json",
+                r#"{"permissions": {"deny": ["Bash(rm:*)"]}}"#,
+            ),
+            ("skills/review/SKILL.md", "New."),
+            (
+                ".claude.json",
+                r#"{"oauthAccount": "first", "mcpServers": {"notes": {"env": {"KEY": "secret"}}}}"#,
+            ),
+            (".credentials.json", "first"),
+            ("history.jsonl", "first"),
+        ],
+        &[
+            ("CLAUDE.md", "Old."),
+            ("settings.json", "{}"),
+            ("skills/review/SKILL.md", "Old."),
+        ],
+    );
+    write(&two.second, &own);
+    let project = two.folder.path().canonicalize().unwrap().join("work");
+    let memory = claude::slug_for_cwd(project.to_str().unwrap());
+    let memory = format!("projects/{memory}/memory/MEMORY.md");
+    write(&project, &[(".git/HEAD", "")]);
+    write(&two.first, &[(&memory, "New.")]);
+    write(&two.second, &[(&memory, "Old.")]);
+
+    let words = ["--resume", "11111111-2222-3333-4444-555555555555"];
+    let first = two.start_as(Sharing::Undecided, "claude", "work", &words);
+    let before = seen(&two.first, &project, &first);
+    assert_ne!(seen(&two.second, &project, &first), before);
+    two.share().unwrap();
+    let moved = two.start_in("work", &words);
+    assert_eq!(seen(&two.second, &project, &moved), before);
+    // Who the person is there, and what they did there, stays apart.
+    for (place, text) in own {
+        assert_eq!(read(&two.second, place), text);
+    }
+    assert_eq!(read(&two.second, &memory), "Old.");
+}
+
+#[test]
+fn all_worktrees_of_a_repository_have_one_memory() {
+    let two = Two::claude(&[], &[]);
+    let root = two.folder.path().canonicalize().unwrap();
+    let at = root.display();
+    let tree = format!("gitdir: {at}/app/.git/worktrees/tree\n");
+    write(
+        &root,
+        &[
+            ("app/deep/er/file", ""),
+            (
+                "app/.git/worktrees/tree/gitdir",
+                &format!("{at}/tree/.git\n"),
+            ),
+            ("app/.git/worktrees/tree/commondir", "../..\n"),
+            ("tree/.git", &tree),
+            ("tree/deep/file", ""),
+            ("copy/.git", &tree),
+            ("app/.git/modules/part/HEAD", ""),
+            ("app/part/.git", "gitdir: ../.git/modules/part\n"),
+            ("only.git/worktrees/one/gitdir", &format!("{at}/one/.git\n")),
+            ("only.git/worktrees/one/commondir", "../..\n"),
+            (
+                "one/.git",
+                &format!("gitdir: {at}/only.git/worktrees/one\n"),
+            ),
+            ("notes/deep/file", ""),
+        ],
+    );
+    link(&root.join("app"), &root.join("other")).unwrap();
+    let login = Login::new(two.client, &two.second, &two.first);
+    // Claude Code 2.1.357 does the same with each of these.
+    for (folder, project) in [
+        ("app", "app"),
+        ("app/deep/er", "app"),
+        ("other/deep", "app"),
+        ("tree/deep", "app"),
+        ("copy", "copy"),
+        ("app/part", "app/part"),
+        ("one", "only.git"),
+        ("notes/deep", "notes/deep"),
+    ] {
+        let project = claude::slug_for_cwd(root.join(project).to_str().unwrap());
+        let memory = two.first.join("projects").join(project).join("memory");
+        let found = launch::memory(&login, &root.join(folder));
+        assert_eq!(found.unwrap(), memory.to_str().unwrap(), "{folder}");
+    }
+    assert_eq!(launch::memory(&login, &root.join("no folder")), None);
+}
+
+#[test]
+fn a_memory_folder_that_the_person_chose_stays() {
+    let chosen = r#"{"autoMemoryDirectory": "/memory"}"#;
+    let added = |files: Files, words: &[&str]| {
+        let two = Two::claude(&[("settings.json", "{}")], &[]);
+        write(two.folder.path(), files);
+        write(
+            two.folder.path(),
+            &[("app/.git/HEAD", ""), ("app/deep/file", "")],
+        );
+        two.share().unwrap();
+        let start = two.start_in("app/deep", words).argv;
+        start.iter().any(|word| word.contains("/projects/"))
+    };
+    assert!(added(&[], &[]));
+    assert!(added(
+        &[("app/.claude/settings.json", "{}")],
+        &["--settings", "{}"]
+    ));
+    // Above the repository it is no setting of the project.
+    assert!(added(&[(".claude/settings.json", chosen)], &[]));
+    for place in [
+        "first/settings.json",
+        "app/.claude/settings.json",
+        "app/deep/.claude/settings.local.json",
+    ] {
+        assert!(!added(&[(place, chosen)], &[]), "{place}");
+    }
+    assert!(!added(&[("app/.claude/settings.json", "{not json")], &[]));
+    // Both logins have their own settings here, because the first one's name an account.
+    let own = [
+        ("first/settings.json", r#"{"apiKeyHelper": "key"}"#),
+        ("second/settings.json", chosen),
+    ];
+    assert!(added(&own[..1], &[]));
+    assert!(!added(&own, &[]));
+    assert!(!added(&[], &["--settings", chosen]));
+}
+
 #[test]
 fn a_start_leaves_out_servers_that_would_end_it() {
     let good = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
@@ -728,12 +915,12 @@ fn a_start_on_any_other_login_stays_the_same() {
     let two = Two::claude(&[(".claude.json", servers), ("settings.json", "{}")], &[]);
     two.share().unwrap();
     for sharing in [Sharing::Undecided, Sharing::Kept, Sharing::Separate] {
-        let spec = two.start_as(sharing, "claude", &["--continue"]);
+        let spec = two.start_as(sharing, "claude", "", &["--continue"]);
         assert_eq!((spec.argv.len(), spec.env.len()), (1, 0));
     }
     // A script that starts the client can refuse the option. It hands the variable on.
     let first = two.first.to_str().unwrap();
-    let spec = two.start_as(Sharing::With(first), "/work/start", &["--continue"]);
+    let spec = two.start_as(Sharing::With(first), "/work/start", "", &["--continue"]);
     assert_eq!((spec.argv.len(), spec.env.len()), (1, 1));
 }
 

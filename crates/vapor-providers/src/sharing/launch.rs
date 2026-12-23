@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! What a link can't carry into another login goes along with each start of its client: the
-//! person's servers, where the plugins are, and which hooks they trust.
+//! person's servers, the project's memory, where the plugins are, and which hooks they trust.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +11,7 @@ use serde::de::IgnoredAny;
 use vapor_core::SpawnSpec;
 
 use super::*;
+use crate::{claude, claude_settings};
 
 /// With the file in the same word. Claude Code takes each word after a separate option as one
 /// more file, also the person's prompt.
@@ -26,6 +27,7 @@ const COMPANY: [&str; 3] = [
     "/etc/claude-code",
     "/Library/Managed Preferences",
 ];
+const MEMORY: &str = "autoMemoryDirectory";
 /// With this, Claude Code ends at the option for servers.
 const NO_SERVERS: &[u8] = b"disableSideloadFlags";
 
@@ -51,6 +53,9 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
     let words: Vec<String> = match login.client {
         ProviderKind::Claude => {
             let servers = servers(&login, options, &COMPANY.map(Path::new));
+            if let Some(memory) = memory(&login, Path::new(&spec.cwd)) {
+                claude_settings::put(&mut spec.argv, MEMORY, memory.into());
+            }
             servers.into_iter().collect()
         }
         _ => {
@@ -112,6 +117,58 @@ fn servers(login: &Login, options: &[String], company: &[&Path]) -> Option<Strin
     let reader = io::BufReader::new(File::open(&file).ok()?);
     let settings: Settings = serde_json::from_reader(reader).ok()?;
     (!settings.servers.is_empty()).then_some(format!("{SERVERS}{}", file.to_str()?))
+}
+
+/// Where Claude Code keeps what it learned about the project of `cwd` in the first login. A link
+/// can't do this: there Claude Code asks before each file that it writes.
+pub(super) fn memory(login: &Login, cwd: &Path) -> Option<String> {
+    let has_place = |file: PathBuf| match fs::read(file) {
+        Ok(text) => serde_json::from_slice::<BTreeMap<String, IgnoredAny>>(&text)
+            .ok()
+            .is_none_or(|settings| settings.contains_key(MEMORY)),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    };
+    // The person can choose the place, for all projects or for this one.
+    let mut files = claude_settings::files(Some(login.from.to_owned()), cwd);
+    files.push(login.folder.join("settings.json"));
+    if files.into_iter().any(has_place) {
+        return None;
+    }
+    let project = claude::slug_for_cwd(project(cwd)?.to_str()?);
+    let memory = login.from.join("projects").join(project).join("memory");
+    memory.to_str().map(str::to_owned)
+}
+
+/// The folder that a project's memory is named after: the main folder of its repository, so
+/// that all worktrees have the same memory. Without a repository it is the folder itself.
+fn project(cwd: &Path) -> Option<PathBuf> {
+    let cwd = cwd.canonicalize().ok()?;
+    let top = cwd.ancestors().find(|folder| folder.join(".git").exists());
+    let Some(top) = top else {
+        return Some(cwd);
+    };
+    Some(main_folder(top).unwrap_or(top.to_owned()))
+}
+
+/// The main folder of the repository, if this one is a worktree of it.
+fn main_folder(worktree: &Path) -> Option<PathBuf> {
+    let link = worktree.join(".git");
+    let text = fs::read_to_string(&link).ok()?;
+    let own = worktree.join(text.trim().strip_prefix("gitdir:")?.trim());
+    let named_in = |file: &str| {
+        let path = fs::read_to_string(own.join(file)).ok()?;
+        own.join(path.trim()).canonicalize().ok()
+    };
+    // Somebody can copy a worktree. The copy names the same repository, which doesn't know it.
+    if named_in("gitdir")? != link {
+        return None;
+    }
+    let shared = named_in("commondir")?;
+    match shared.ends_with(".git") {
+        true => shared.parent().map(Path::to_owned),
+        // A repository that has only worktrees.
+        false => Some(shared),
+    }
 }
 
 /// Whether a company's settings can make Claude Code end at the option for servers.

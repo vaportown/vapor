@@ -16450,10 +16450,12 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
     #[test]
     fn what_a_login_shares_keeps_the_metering_and_the_conversation_id() {
+        use crate::trail::{launch_options_without_vapor_flags, local_subscription};
         use vapor_proto::Sharing;
         let dir = tempfile::tempdir().unwrap();
-        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
-        for folder in [&first, &second] {
+        let [first, second, project] =
+            ["first", "second", "project"].map(|name| dir.path().join(name));
+        for folder in [&first, &second, &project] {
             std::fs::create_dir(folder).unwrap();
         }
         let hook = format!("{}/hooks.json:stop:0:0", first.display());
@@ -16467,19 +16469,26 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         ] {
             let client = login.provider;
             let start = |login: &AccountRecord| {
-                let config = RunnerConfig::new(client, "/fixture/project");
+                let config = RunnerConfig::new(client, project.to_string_lossy());
                 let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-                let argv = runner.build_spawn_spec(login, true).unwrap().argv;
-                let options = crate::trail::launch_options_without_vapor_flags(client, &argv);
-                let options: Vec<_> = options.into_iter().map(str::to_owned).collect();
-                (argv.len(), options)
+                runner.build_spawn_spec(login, true).unwrap()
             };
-            let (words, options) = start(&login);
+            let alone = start(&login);
             vapor_providers::sharing::share(client, &second, &first).unwrap();
             login.set_sharing(Sharing::With(first.to_str().unwrap()));
-            let (more, same) = start(&login);
-            assert!(more > words, "{client:?}");
-            assert_eq!(same, options);
+            let shared = start(&login);
+            assert!(shared.argv.len() > alone.argv.len(), "{client:?}");
+            assert_eq!(
+                local_subscription(&shared, client),
+                local_subscription(&alone, client)
+            );
+            if client == ProviderKind::Claude {
+                let memory = |word: &String| word.contains("autoMemoryDirectory");
+                assert!(shared.argv.iter().any(memory));
+                let options = launch_options_without_vapor_flags(client, &shared.argv);
+                let options: Vec<_> = options.into_iter().map(str::to_owned).collect();
+                assert!(vapor_providers::trail::new_claude_id(&options).is_some());
+            }
         }
     }
 
