@@ -1279,6 +1279,34 @@ mod tests {
         }
     }
 
+    /// As recorded with Antigravity CLI 1.6.3 at 120 columns.
+    #[test]
+    fn refusals_about_one_model_are_read_with_their_ids() {
+        let id = "0d370265-b835-4f15-9961-ece82dcae5ca-3";
+        let rule = "─".repeat(120);
+        for notice in [
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ You have exhausted your quota on this model.",
+        ] {
+            let frame = format!(
+                "> Go on with the next one.\r\n\r\n{notice}\r\nError ID: {id}\r\n\r\n\
+                 {rule}\r\n>\r\n{rule}\r\n? for shortcuts   Gemini 3.8 Flash · high"
+            );
+            let screen = feed_screen(40, 120, &frame);
+            assert_eq!(
+                classify_antigravity(&screen),
+                AntigravityState::UsageLimitRefusal,
+                "{notice}"
+            );
+            assert_eq!(
+                antigravity_limit_id(&screen).as_deref(),
+                Some(id),
+                "{notice}"
+            );
+            assert!(antigravity_limit_started(&screen, None), "{notice}");
+        }
+    }
+
     #[test]
     fn only_a_visible_gemini_footer_can_select_the_other_allowance() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
@@ -1593,6 +1621,45 @@ mod tests {
             HINT,
         ]));
         assert!(offers_paid_usage_lines(&long));
+    }
+
+    /// While Claude waits for its reset, its editor has the keyboard. The row under it says
+    /// "esc to cancel" about the wait, and the rows above it are conversation: a past
+    /// request, a list in a reply, and the client's own earlier refusal.
+    #[test]
+    fn words_above_the_editor_of_a_waiting_session_are_no_paid_choices() {
+        const RULE: &str = "────────────────────────────────────────────────────────────";
+        for said in [
+            &["❯ Upgrade the dependencies and run the tests."][..],
+            &[
+                "⏺ Next steps:",
+                "  1. Upgrade the parser",
+                "  2. Fix the billing page",
+            ],
+            &[
+                "❯ Go on.",
+                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
+                "     /usage-credits to finish what you’re working on.",
+            ],
+        ] {
+            let rows: Vec<String> = said
+                .iter()
+                .chain(&[
+                    "",
+                    "∷ Usage limit reached · set to continue automatically at 1:45pm",
+                    "",
+                    RULE,
+                    "❯ ",
+                    RULE,
+                    "  ⚠ Usage limit reached · limit resets 1:45pm",
+                    "    Continuing automatically at 1:45pm · esc to cancel · /usage-credits to continue now",
+                    "",
+                    "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+                ])
+                .map(|row| (*row).to_string())
+                .collect();
+            assert!(!offers_paid_usage_lines(&rows), "{said:?}");
+        }
     }
 
     #[test]

@@ -1775,6 +1775,26 @@ mod tests {
         assert!(!open_reading.usage.earned_reset_available);
     }
 
+    #[test]
+    fn a_reset_that_codex_only_counts_is_still_there() {
+        // Codex looks the details up on its own. When that fails, it answers with the count.
+        let payload = json!({
+            "ordinaryUsageAllowed": false,
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 10080,
+                    "resetsAt": 1_797_131_621u64
+                },
+                "secondary": null,
+                "rateLimitReachedType": "rate_limit_reached"
+            },
+            "rateLimitResetCredits": {"availableCount": 2, "credits": null}
+        });
+        let reading = parse_rate_limits_response(&payload, 1_796_538_905).unwrap();
+        assert!(reading.usage.earned_reset_available);
+    }
+
     #[cfg(unix)]
     fn write_mock_codex(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
@@ -2576,6 +2596,38 @@ for line in sys.stdin:
             [ClaimResetStatus::NotClaimed, ClaimResetStatus::Restored]
         );
         assert_eq!(consumes(&count), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unattended_claim_keeps_the_credit_when_the_limit_ends_within_the_hour() {
+        let dir = test_dir();
+        let journal = dir.join("codex-resets.json");
+        let count = dir.join("consumed");
+        let observed = 1_764_870_000u64;
+        let bin = flapping_codex(&dir, &count, observed + 600, observed + 18_000, false);
+        let claim = |by: ClaimRequester| {
+            claim_codex_reset_sync(
+                bin.to_str().unwrap(),
+                None,
+                "codex:a",
+                &journal,
+                observed,
+                Duration::from_secs(5),
+                by,
+            )
+            .expect("claim runs")
+        };
+        assert_eq!(
+            claim(ClaimRequester::Unattended).status,
+            ClaimResetStatus::NotClaimed
+        );
+        assert_eq!(consumes(&count), 0);
+        // A person who asks still redeems it.
+        assert_eq!(
+            claim(ClaimRequester::Person).status,
+            ClaimResetStatus::Restored
+        );
     }
 
     fn window(used: u16, resets: Option<u64>) -> Option<QuotaWindow> {

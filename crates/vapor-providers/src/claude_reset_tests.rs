@@ -441,6 +441,20 @@ fn a_press_needs_a_profile_that_is_signed_in_to_the_logins_organization() {
     }
 }
 
+// Each member of an organization has limits and resets of their own.
+#[test]
+fn two_logins_of_one_organization_each_use_their_own_profile() {
+    let (scene, mut browser) = (Scene::new(), Fake::new(&[CARD, ROW]));
+    browser.profiles = vec![("claude:a", Some(ORG)), ("claude:b", Some(ORG))];
+    for login in ["claude:a", "claude:b"] {
+        let mut visit = scene.visit(&browser, now());
+        visit.login = login;
+        assert_eq!(visit.look(), Ok(vec![known(ends())]));
+        let own = [format!("account {login}"), format!("usage {login}")];
+        assert_eq!(browser.log(), own, "{login}");
+    }
+}
+
 #[test]
 fn vapor_presses_once_for_an_offer() {
     use ClaimRequester::{Person, Unattended};

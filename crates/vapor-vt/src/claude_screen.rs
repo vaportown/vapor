@@ -1706,6 +1706,52 @@ mod tests {
     }
 
     #[test]
+    fn a_free_reset_among_the_choices_doesnt_hide_the_limit_menu() {
+        // Claude Code 2.1.357 adds its free resets to the choices.
+        let state = |choices: &[&str]| {
+            let mut rows = vec!["  What do you want to do?", ""];
+            rows.extend_from_slice(choices);
+            rows.extend_from_slice(&["", "  enter to confirm · esc to cancel"]);
+            crate::classify_claude_code_lines(&screen(&rows))
+        };
+        let stop = "  ❯ 1. Stop and wait for limit to reset";
+        let wait = "    2. Wait here, then continue automatically at Dec 26 at 1:45pm";
+        let limit = crate::ClaudeCodeState::LimitDialog;
+        assert_eq!(
+            state(&[stop, wait, "    3. Switch to usage credits"]),
+            limit
+        );
+        let without_wait = [
+            stop,
+            "    2. Use a weekly reset (1 left, until Jan 3)",
+            "    3. Switch to usage credits",
+        ];
+        let every_choice = [
+            stop,
+            wait,
+            "    3. Switch to Opus",
+            "    4. Use a weekly reset (1 left, until Jan 3)",
+            "    5. Switch to usage credits",
+            "    6. Upgrade your plan",
+        ];
+        for choices in [&without_wait[..], &every_choice[..]] {
+            assert_eq!(state(choices), limit, "{choices:?}");
+        }
+    }
+
+    #[test]
+    fn the_question_about_the_monthly_spend_limit_sells_usage() {
+        // Claude Code 2.1.357 asks this when paid usage reaches the limit for the month.
+        let rows = screen(&[
+            "  ❯ 1. Wait for limit to reset",
+            "    2. Adjust monthly spend limit: remove limit",
+            "",
+            "  enter to confirm · esc to cancel",
+        ]);
+        assert!(crate::offers_paid_usage_lines(&rows));
+    }
+
+    #[test]
     fn claude_code_21345_lowercase_limit_menu_is_recognized() {
         // Regression: Claude Code 2.1.345 lowercased the footer hint to
         // `enter to confirm · esc to cancel`, so the limit menu was not recognized
@@ -1860,6 +1906,36 @@ mod tests {
         assert_eq!(limited_model(&[]), None);
     }
 
+    /// As recorded with Claude Code 2.1.357: the block above the choices holds only the
+    /// question, and the refusal that names the model is a row of the conversation.
+    #[test]
+    fn the_model_is_read_from_the_refusal_above_the_limit_menu() {
+        let menu = |refusal: &str| {
+            limited_model(&screen(&[
+                "❯ Now do the long task.",
+                refusal,
+                "",
+                "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  What do you want to do?",
+                "",
+                "  ❯ 1. Stop and wait for limit to reset",
+                "    2. Wait here, then continue automatically at Dec 25 at 1:46pm",
+                "    3. Switch to usage credits",
+                "",
+                "  enter to confirm · esc to cancel",
+            ]))
+        };
+        assert_eq!(
+            menu("  ⎿  You've hit your Opus limit · resets Dec 25 at 1:46pm (UTC)"),
+            Some(LimitedModel::Named("Opus".to_string()))
+        );
+        // A limit on the whole login names no model.
+        assert_eq!(
+            menu("  ⎿  You've hit your weekly limit · resets Dec 25 at 1:46pm (UTC)"),
+            None
+        );
+    }
+
     #[test]
     fn the_older_limit_menu_has_the_clients_own_numbered_choices() {
         let asked = |rows: &[&str]| legacy_limit_menu(&screen(rows));
@@ -1903,6 +1979,83 @@ mod tests {
             &[],
         ] {
             assert!(!asked(rows), "{rows:?}");
+        }
+    }
+
+    /// Assembled from rows recorded with Claude Code 2.1.357: background agents go on after
+    /// the refusal, and the client says so under it.
+    #[test]
+    fn a_refusal_above_a_row_about_background_agents_stops_the_session() {
+        let rows = screen(&[
+            "❯ Now do the long task.",
+            "  ⎿  You've hit your weekly limit · resets Dec 26 at 2:02pm (UTC)",
+            "",
+            "✻ Waiting for 1 background agent to finish",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+        ]);
+        assert_eq!(
+            crate::classify_claude_code_lines(&rows),
+            crate::ClaudeCodeState::ClientResetWait
+        );
+    }
+
+    /// Refusals that name no reset time, joined from the program text of Claude Code
+    /// 2.1.357. They aren't recorded.
+    #[test]
+    fn refusals_without_a_reset_time_stop_the_session() {
+        for words in [
+            "You've hit your org's monthly spend limit · contact your admin to increase it",
+            "You've hit your channel's monthly spend limit.",
+            "You're out of usage credits. /model to switch models.",
+        ] {
+            let refusal = format!("  ⎿  {words}");
+            let rows = screen(&[
+                "❯ ship the patch",
+                &refusal,
+                "",
+                RULE,
+                "❯ ",
+                RULE,
+                "  ? for shortcuts",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                crate::ClaudeCodeState::ClientResetWait,
+                "{words}"
+            );
+        }
+    }
+
+    /// The menu of a login that can't wait here. The second labels are in the program text of
+    /// Claude Code 2.1.357, and the frame is the recorded one. The two together aren't
+    /// recorded.
+    #[test]
+    fn a_limit_menu_without_the_choice_to_wait_here_is_a_limit_menu() {
+        for second in [
+            "    2. Ask your admin for more usage",
+            "    2. Add funds to continue with usage credits",
+        ] {
+            let rows = screen(&[
+                "❯ Now do the long task.",
+                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
+                "",
+                "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  What do you want to do?",
+                "",
+                "  ❯ 1. Stop and wait for limit to reset",
+                second,
+                "",
+                "  enter to confirm · esc to cancel",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&rows),
+                crate::ClaudeCodeState::LimitDialog,
+                "{second}"
+            );
         }
     }
 

@@ -51,4 +51,19 @@ mod tests {
         assert_eq!(running.model.as_deref(), Some("gpt-6-sol"));
         assert_eq!(running.effort.as_deref(), Some("xhigh"));
     }
+
+    /// Codex 0.179 goes on with its reserve model by itself while an allowance is used up,
+    /// and comes back to the chosen model later.
+    #[test]
+    fn a_turn_on_the_reserve_model_is_nobodys_choice() {
+        let mut running = Running::default();
+        for line in [
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"ultra"}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-reserve","effort":"medium"}}"#,
+        ] {
+            note(&mut running, line);
+        }
+        assert_eq!(running.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(running.effort.as_deref(), Some("ultra"));
+    }
 }

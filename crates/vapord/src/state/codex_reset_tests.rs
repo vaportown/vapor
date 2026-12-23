@@ -499,6 +499,82 @@ async fn a_confirmed_claim_and_a_reported_limit_enter_the_quota_history() {
     assert_eq!(history.summaries[0].limits_reached, 1);
 }
 
+// Two sessions stop at one limit, and the second one reports it after the first one's claim
+// was confirmed.
+#[tokio::test]
+async fn a_late_report_of_the_old_limit_doesnt_close_the_new_week() {
+    use vapor_proto::{BasisPoints, QuotaWindow};
+    let now = DaemonState::now_secs();
+    let week = |used: u16, observed_at_secs: u64, resets: u64| UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    let (state, account, _) = fixture(None).await;
+    let id = &account.id;
+    let full = week(10_000, now - 60, now + 86_400);
+    state
+        .ledger()
+        .write()
+        .await
+        .update_account_usage(id, full)
+        .unwrap();
+    state.note_login_limit(id).await;
+    let (row, revision) = {
+        let ledger = state.ledger().read().await;
+        let row = ledger.get_account(id).cloned().unwrap();
+        (row, ledger.account_revision(id).unwrap())
+    };
+    let mut outcome = confirmed();
+    outcome.updated_usage = Some(week(0, now, now + 604_800));
+    let response = state
+        .finish_codex_reset(row, revision, Ok(outcome))
+        .await
+        .unwrap();
+    assert_eq!(response.status, ClaimResetStatus::Restored);
+    state.note_login_limit(id).await;
+    let after = state.account(id).await.unwrap();
+    assert_eq!(after.readiness, AccountReadiness::Ready);
+}
+
+// Claude's offers become a question for a login that Vapor doesn't use.
+#[tokio::test]
+async fn a_codex_reset_on_a_login_that_vapor_doesnt_use_is_asked_about() {
+    use vapor_proto::{BasisPoints, QuotaWindow};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut account, _) = fixture(Some(dir.path().join("pool.json"))).await;
+    let id = account.id.clone();
+    let now = DaemonState::now_secs();
+    account.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: Some(now + 3 * 86_400),
+            window_secs: 604_800,
+        }),
+        earned_reset_available: true,
+        ..Default::default()
+    });
+    state.upsert_account(account).await.unwrap();
+    let hold = state.hold_account(&id, "travel".into());
+    hold.await.unwrap();
+    let revision = state.ledger().read().await.account_revision(&id).unwrap();
+    let banked = crate::home::usage::Banked {
+        ends: vec![None],
+        by_vapor: true,
+    };
+    state.usage_notes().bank(&id, banked);
+    state
+        .auto_claim_resets(&[(id, revision)], "never-started")
+        .await;
+    let items = crate::home::needs::read(&state);
+    assert_eq!(items.len(), 1, "{items:?}");
+}
+
 // A write the history drops as a repeat, such as a reset found again after a restart,
 // records no second `harness.limit.reset`.
 #[tokio::test]

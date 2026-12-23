@@ -620,6 +620,29 @@ mod tests {
         assert_eq!(room(&[second, paused], &[]), empty(Some(NOW + 900)));
     }
 
+    // [missions.wait] A login with room can have used up the week of the manager's own model.
+    #[test]
+    fn a_manager_leaves_out_a_login_whose_week_of_its_model_is_full() {
+        let mut full = login("claude:full", 6_000, 90_000);
+        full.provider = ProviderKind::Claude;
+        let opus = vapor_proto::QuotaGroup {
+            name: "opus".into(),
+            models: vec!["opus".into()],
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(NOW + 200_000),
+                window_secs: 604_800,
+            }),
+        };
+        full.usage.as_mut().unwrap().groups.push(opus);
+        let later = login("codex:later", 5_000, 300_000);
+        let free = ManagerRoom::Free(later.id.clone());
+        assert_eq!(room(&[full.clone(), later], &[]), free);
+        let until = Some(NOW + 200_000);
+        assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
+    }
+
     /// A session of Claude Code that may move to another client asks for a login.
     pub(super) fn request(state: &DaemonState) -> AcquireLeaseRequest {
         AcquireLeaseRequest {

@@ -3062,6 +3062,32 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         }
     }
 
+    // `/limit-reset` in Claude Code says that "your weekly reset day stays". Use that falls
+    // within one week is a reset, as in the quota history.
+    #[test]
+    fn a_reset_that_keeps_the_end_of_the_week_ends_the_limit() {
+        let now = 1_800_000_000;
+        let (noted, ends) = (now - 30, now + 3 * 86_400);
+        let week = |at, used| UsageSnapshot {
+            observed_at_secs: at,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(ends),
+                window_secs: WEEKLY_WINDOW_SECS,
+            }),
+            ..Default::default()
+        };
+        let mut ledger = vapor_core::lease::PoolLedger::new();
+        let mut row = sample_account("a", "a", ProviderKind::Claude);
+        let id = row.id.clone();
+        row.usage = Some(week(noted - 60, 10_000));
+        ledger.upsert_account(row);
+        let limited = ledger.note_account_limit(&id, ends, noted).unwrap();
+        let rounding = 10_001 - vapor_core::quota_history::RESET_DROP;
+        assert!(!session_window_renewed(&limited, &week(now, rounding), now));
+        assert!(session_window_renewed(&limited, &week(now, 200), now));
+    }
+
     #[test]
     fn stale_codex_session_limit_clears_only_on_different_open_window() {
         let stale_codex_session_limit = |readiness: &AccountReadiness,
@@ -4349,5 +4375,111 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
         }
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A session said that Fable's week is used up. Everything else has room, so the login
+    /// goes on for the other models, whatever its plan is, also without a folder of its own,
+    /// and while a reset is on offer.
+    #[tokio::test]
+    async fn a_refusal_by_one_model_never_closes_the_whole_login() {
+        const TEST: &str = "probe::tests::a_refusal_by_one_model_never_closes_the_whole_login";
+        const CHILD: &str = "VAPORD_TEST_ONE_MODEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let bin = home.path().join("claude");
+            vapor_test_support::write_executable(
+                &bin,
+                r#"#!/bin/sh
+cd "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" || exit 2
+[ "$1" != auth ] || exec cat status.json
+exec cat usage.json
+"#,
+                0o755,
+            );
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .envs([(CHILD, "1"), ("PATH", "/usr/bin:/bin")])
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            let failed = String::from_utf8_lossy(&ended.stderr);
+            assert!(
+                ended.status.success() && said.contains("1 passed"),
+                "{said}\n{failed}"
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let now = crate::state::DaemonState::now_secs();
+        let week_end = now / 3_600 * 3_600 + 4 * 86_400;
+        let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let day = days[(week_end / 86_400 + 4) as usize % 7];
+        let hour = week_end / 3_600 % 24;
+        let half = if hour < 12 { "am" } else { "pm" };
+        let resets = format!("resets {day} at {}:00{half} (UTC)", (hour + 11) % 12 + 1);
+        let report = serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": false, "num_turns": 0,
+            "total_cost_usd": 0, "duration_api_ms": 0, "modelUsage": {},
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+            "result": format!(
+                "You are currently using your subscription to power your Claude Code usage\n\n\
+                 Current week (all models): 54% used · {resets}\n\
+                 Current week (fable): 100% used · {resets}"
+            ),
+        });
+        let state = crate::state::DaemonState::new(Default::default(), None, None);
+        for (name, folder, plan, offer) in [
+            ("known", "known", "max_20x", false),
+            ("without-a-folder", ".claude", "max_20x", false),
+            ("smaller-plan", "smaller", "max_5x", false),
+            ("reset-on-offer", "offer", "max_20x", true),
+        ] {
+            let folder = home.join(folder);
+            fs::create_dir(&folder).unwrap();
+            let status = serde_json::json!({
+                "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                "orgId": "test", "accountId": name, "subscriptionType": "max", "planTier": plan,
+            });
+            let settings = serde_json::json!({
+                "cachedGrowthBookFeatures": {"tengu_cedar_ember": {"enabled": offer}},
+            });
+            fs::write(folder.join("status.json"), status.to_string()).unwrap();
+            fs::write(folder.join("usage.json"), report.to_string()).unwrap();
+            fs::write(folder.join(".claude.json"), settings.to_string()).unwrap();
+            let mut row = sample_account(name, name, ProviderKind::Claude);
+            if name != "without-a-folder" {
+                row.config_dir = Some(folder.to_str().unwrap().into());
+            }
+            let id = row.id.clone();
+            state.upsert_account(row).await.unwrap();
+            let mut ledger = state.ledger().write().await;
+            ledger.note_account_limit(&id, week_end, now - 10).unwrap();
+        }
+        let bin = home.join("claude");
+        let pass = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "missing-agy",
+                bin.to_str().unwrap(),
+                "missing-codex",
+            )
+            .await
+            .unwrap();
+        let mut closed = Vec::new();
+        for row in &pass.accounts {
+            let usage = row.usage.as_ref().expect(&row.id.0);
+            assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints(5_400));
+            assert_eq!(usage.groups[0].weekly.as_ref().unwrap().used.0, 10_000);
+            if row.readiness != AccountReadiness::Ready {
+                closed.push(row.id.0.as_str());
+            }
+        }
+        assert!(
+            closed.is_empty(),
+            "only Fable is used up, but these logins are closed for every model: {closed:?}"
+        );
     }
 }

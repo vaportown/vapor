@@ -483,6 +483,66 @@ async fn a_limit_in_a_session_uses_a_reset_if_the_week_is_what_ran_out() {
     }
 }
 
+// Claude can give everybody a reset between two looks.
+#[tokio::test(start_paused = true)]
+async fn a_limit_in_a_session_finds_a_reset_that_is_newer_than_the_last_look() {
+    let scene = Scene::new(3_800).await;
+    scene.change(|account| account.offers.clear());
+    scene.pass().await;
+    scene.change(|account| {
+        account.offers.push(row(scene.ends));
+        account.used = BasisPoints(10_000);
+    });
+    scene.state.note_login_limit(&scene.id).await;
+    scene.rest().await;
+    assert_eq!(scene.presses(), 1);
+}
+
+// The service can stop between the note and the press, for example for an update.
+#[tokio::test(start_paused = true)]
+async fn the_person_hears_of_a_claim_that_was_cut_off() {
+    let scene = Scene::new(10_000).await;
+    let note = serde_json::json!({"entries": [{
+        "idempotency_key": "claude:work:1", "account_id": "claude:work",
+        "claim_url": USAGE_PAGE, "status": "submitted",
+        "recorded_at_secs": DaemonState::now_secs(), "ends": scene.ends,
+    }]});
+    std::fs::write(scene.state.reset_journal(), note.to_string()).unwrap();
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items().len()), (0, 1));
+}
+
+// Vapor Browser is signed in to another account.
+#[tokio::test(start_paused = true)]
+async fn a_login_that_vapor_cant_look_at_is_said_at_the_limit() {
+    let scene = Scene::new(9_900).await;
+    let meter = Arc::clone(&scene.account);
+    let other = "99999999-8888-4777-8666-555555555555";
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || (other.into(), reading(&lock(&meter))));
+    scene.pass().await;
+    let items = scene.items();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0].0.contains("claude.ai"), "{items:?}");
+}
+
+// A restart of the service forgets what is only in memory.
+#[tokio::test(start_paused = true)]
+async fn a_dismissed_question_stays_away_after_a_restart() {
+    let scene = Scene::new(10_000).await;
+    let hold = scene.state.hold_account(&scene.id, "travel".into());
+    hold.await.unwrap();
+    scene.pass().await;
+    assert_eq!(scene.items().len(), 1);
+    scene.answer("dismiss").await;
+    lock(&scene.state.resets().logins).clear();
+    scene.pass().await;
+    assert_eq!(scene.items(), vec![]);
+}
+
 // [limit.wait] An open session meter says nothing about the week.
 #[tokio::test(start_paused = true)]
 async fn only_a_verified_current_week_can_clear_the_limit() {

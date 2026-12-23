@@ -518,6 +518,160 @@ mod tests {
         assert!(!unknown.renewed(&other, now));
     }
 
+    // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.
+    #[test]
+    fn a_rested_login_without_a_date_is_back_after_its_reset() {
+        let now = 1_800_000_000;
+        let refusal = now - 120;
+        let meter = |(used, reset): (u16, Option<u64>), window_secs| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: reset,
+                window_secs,
+            })
+        };
+        let reading = |at, five_hours, week| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: meter(five_hours, 18_000),
+            weekly: meter(week, 604_800),
+            ..Default::default()
+        };
+        let (soon, days) = (Some(now + 3_600), Some(now + 300_000));
+        for (refused, renewed) in [
+            // The five hours were full, and the week goes on.
+            (
+                reading(refusal, (10_000, soon), (4_000, days)),
+                reading(now, (0, None), (4_000, days)),
+            ),
+            // The week was full, and a claimed reset empties both.
+            (
+                reading(refusal, (6_000, soon), (10_000, days)),
+                reading(now, (0, None), (0, None)),
+            ),
+        ] {
+            let mut runner = runner();
+            runner.config.provider = ProviderKind::Claude;
+            let mut current = account("claude:a");
+            current.provider = ProviderKind::Claude;
+            let mut other = account("claude:b");
+            other.provider = ProviderKind::Claude;
+            other.usage = Some(refused.clone());
+            runner.note_limited(&other, refusal);
+            let mut watch = Watch::new(&runner, &current, false, &Snapshot::default());
+            let mut poll = |usage: UsageSnapshot| {
+                let mut row = other.clone();
+                row.usage = Some(usage);
+                let (tx, rx) = mpsc::channel();
+                tx.send(Snapshot {
+                    accounts: vec![row],
+                    at: now,
+                    same_client: false,
+                    ..Default::default()
+                })
+                .unwrap();
+                watch.pending = Some(rx);
+                watch.changed(Instant::now(), &runner, &current)
+            };
+            // A reading from before the refusal proves nothing, and neither does a full meter.
+            assert!(!poll(UsageSnapshot {
+                observed_at_secs: refusal,
+                ..renewed.clone()
+            }));
+            assert!(!poll(UsageSnapshot {
+                observed_at_secs: now,
+                ..refused
+            }));
+            assert!(poll(renewed));
+            assert!(runner.limited.borrow().is_empty());
+        }
+    }
+
+    // [limit.wait] A login with room can have used up the week of the session's own model.
+    #[test]
+    fn an_early_reset_of_the_sessions_own_model_wakes_it() {
+        let now = 1_800_000_000;
+        let mut runner = runner();
+        runner.config.provider = ProviderKind::Claude;
+        let opus = vapor_proto::dispatch::Started {
+            family: vapor_proto::home::Family::Opus,
+            effort: None,
+        };
+        runner.config.started = Some(("/home".into(), opus));
+        let mut current = account("claude:a");
+        current.provider = ProviderKind::Claude;
+        let pool = |used, reset| {
+            let mut other = account("claude:b");
+            other.provider = ProviderKind::Claude;
+            let week = QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(reset),
+                window_secs: 604_800,
+            };
+            other.usage = Some(UsageSnapshot {
+                observed_at_secs: now,
+                groups: vec![vapor_proto::QuotaGroup {
+                    name: "opus".into(),
+                    models: vec!["opus".into()],
+                    five_hour: None,
+                    weekly: Some(week),
+                }],
+                ..Default::default()
+            });
+            Snapshot {
+                accounts: vec![other],
+                at: now,
+                same_client: false,
+                ..Default::default()
+            }
+        };
+        let full = pool(10_000, now + 300_000);
+        let mut watch = Watch::new(&runner, &current, false, &full);
+        let (tx, rx) = mpsc::channel();
+        tx.send(pool(0, now + 604_800)).unwrap();
+        watch.pending = Some(rx);
+        assert!(watch.changed(Instant::now(), &runner, &current));
+    }
+
+    // [limit.wait] After a free reset, Claude Code names no reset time for the unused
+    // five-hour limit. Its own `/limit-reset` says that "your weekly reset day stays".
+    #[test]
+    fn a_login_is_back_in_the_walk_after_its_free_reset() {
+        let now = 1_800_000_000;
+        let (refused, claimed) = (now - 7_200, now - 3_600);
+        let week_ends = now + 3 * 86_400;
+        let window = |(used, resets_at_secs), window_secs| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs,
+                window_secs,
+            })
+        };
+        let reading = |at, five_hour, weekly| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: window(five_hour, 18_000),
+            weekly: window(weekly, 604_800),
+            ..Default::default()
+        };
+        let full = (10_000, Some(week_ends));
+        let back = |five_hour, weekly| {
+            let runner = runner();
+            let mut login = account("claude:b");
+            login.provider = ProviderKind::Claude;
+            login.usage = Some(reading(refused - 60, (4_000, Some(now + 3_600)), full));
+            runner.note_limited(&login, refused);
+            login.usage = Some(reading(now - 60, five_hour, weekly));
+            let pool = Snapshot {
+                accounts: vec![login],
+                at: now,
+                ..Default::default()
+            };
+            pool.still_limited(&runner).is_empty()
+        };
+        let unused = back((0, None), (100, Some(claimed + 604_800)));
+        let same_end = back((300, Some(now + 14_400)), (100, Some(week_ends)));
+        assert_eq!((unused, same_end), (true, true));
+    }
+
     #[test]
     fn only_a_usable_alternative_can_wake_a_parked_session() {
         let mut runner = runner();

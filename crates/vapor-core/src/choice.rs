@@ -197,6 +197,14 @@ mod tests {
     }
 
     #[test]
+    fn a_client_without_a_saved_model_starts_with_its_best_one() {
+        let choices = Home::empty().choices;
+        assert_eq!(first_model(&choices, Client::Claude), Family::Opus);
+        assert_eq!(first_model(&choices, Client::Codex), Family::Astra);
+        assert_eq!(first_model(&choices, Client::Antigravity), Family::Neon);
+    }
+
+    #[test]
     fn a_start_puts_its_choice_and_its_folder_first() {
         let mut choices = Home::empty().choices;
         let in_folder = |choice: Choice, folder: &str| Choice {

@@ -641,6 +641,35 @@ fn a_worker_runs_on_any_client() {
     }
 }
 
+// A manager decides alone, so it takes nothing weaker than the person's own model.
+#[test]
+fn a_manager_hires_nothing_weaker_than_the_persons_model() {
+    for (model, allowed) in [
+        (Family::Opus, true),
+        (Family::Astra, true),
+        (Family::Neon, true),
+        (Family::Fable, false),
+        (Family::Sonnet, false),
+        (Family::Sol, false),
+        (Family::Terra, false),
+        (Family::Helium, false),
+    ] {
+        let mut bed = Bed::new();
+        assert_eq!(bed.seen.usual, Family::Opus);
+        assert!(bed.mission.models.is_empty());
+        bed.wait(120);
+        let start = Act::Start {
+            client: model.client(),
+            model,
+            effort: None,
+            brief: "Fix it.".into(),
+        };
+        bed.answer(T0 + DAY, false, vec![start]);
+        let hired = bed.manager.workers.len();
+        assert_eq!(hired, usize::from(allowed), "{model:?}");
+    }
+}
+
 #[test]
 fn an_answer_acts_in_one_step() {
     let mut bed = Bed::new();
@@ -1835,6 +1864,19 @@ fn after_two_repairs_a_better_model_looks() {
     assert_eq!(bed.turn().model, Family::Opus);
     bed.answer(bed.now + HOUR, false, Vec::new());
     assert_eq!(bed.manager.repairs, 0);
+}
+
+#[test]
+fn a_manager_thinks_with_opus_or_astra_only() {
+    for (client, best) in [
+        (Client::Claude, Family::Opus),
+        (Client::Codex, Family::Astra),
+    ] {
+        for repairs in 0..4 {
+            let model = manager_model(client, repairs);
+            assert_eq!(model, Some(best), "after {repairs} repairs");
+        }
+    }
 }
 
 #[test]

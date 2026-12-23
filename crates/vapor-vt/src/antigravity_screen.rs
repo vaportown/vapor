@@ -919,6 +919,30 @@ mod tests {
         }
     }
 
+    /// The refusals Antigravity CLI 1.6.3 drew at a used-up quota. The first two are the
+    /// service's words, the last the client's own.
+    #[test]
+    fn every_recorded_quota_refusal_is_a_usage_limit() {
+        for notice in [
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 40s.",
+            "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
+            "⚠ You have exhausted your quota on this model.",
+        ] {
+            let rows = screen(&[
+                "> Go on with the next one.",
+                "",
+                notice,
+                "Error ID: 0d370265-b835-4f15-9961-ece82dcae5ca-3",
+                "",
+                RULE,
+                ">",
+                RULE,
+                "? for shortcuts                             Gemini 3.8 Flash · high",
+            ]);
+            assert_eq!(composer(&rows), Some(Composer::UsageLimit), "{notice}");
+        }
+    }
+
     #[test]
     fn the_footer_names_the_mode_or_a_known_model() {
         for row in [

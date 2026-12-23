@@ -721,6 +721,30 @@ fn codex_failures_that_asking_again_can_get_past() {
     );
 }
 
+/// Error codes of Codex 0.179 (`CodexErrorInfo` in its protocol) beside
+/// `usage_limit_exceeded` and `server_overloaded`. Codex tries again by itself after the last
+/// two, and records them when its own tries are used up.
+#[test]
+fn codex_spend_limits_and_short_refusals_are_told_apart() {
+    for info in [
+        "api_key_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
+        "gateway_spend_limit_exceeded",
+    ] {
+        let rows = [started(9_000), failed(5_000, json!(info))];
+        assert_eq!(
+            kind(codex_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{info}"
+        );
+    }
+    for info in ["rate_limit_exceeded", "policy_capacity_unavailable"] {
+        let rows = [started(9_000), failed(5_000, json!(info))];
+        assert_eq!(codex_recent(&rows), Some(1), "{info}");
+    }
+}
+
 #[test]
 fn codex_summaries_name_the_cause_and_its_status() {
     let summary = |info: Value| {
@@ -1728,6 +1752,49 @@ fn a_claude_failure_is_reported_only_while_nothing_has_followed_it() {
     // A tail that begins after the turn's first message still holds the failure.
     let cut = format!("d\":true}}\n{}", lines(&quiet[1..]));
     assert_eq!(claude_turn_failure(&cut).unwrap().id, reported.id);
+}
+
+/// While a limit stands, the client writes rows of its own: the notice of its wait, results
+/// of background work that it holds in its queue, and the entry of its limit menu. None of
+/// them says that the login has room again.
+#[test]
+fn a_claude_usage_limit_stands_while_only_the_client_writes() {
+    for (what, after) in [
+        (
+            "the notice of the client's own wait",
+            vec![claude(
+                4_900,
+                json!({"type":"system","subtype":"informational",
+                       "content":"Usage limit reached \u{b7} set to continue automatically at 6pm"}),
+            )],
+        ),
+        (
+            "a background result held in the queue",
+            vec![
+                turn_note(4_000, "turn_duration"),
+                claude(
+                    3_000,
+                    json!({"type":"queue-operation","operation":"enqueue",
+                           "content":"<task-notification>\n<status>completed</status>\n</task-notification>"}),
+                ),
+            ],
+        ),
+        (
+            "the entry of the limit menu",
+            vec![claude(
+                3_000,
+                json!({"type":"system","subtype":"local_command",
+                       "content":"<command-name>/rate-limit-options</command-name>"}),
+            )],
+        ),
+    ] {
+        let rows = [vec![prompt(20_000), usage_limit()], after].concat();
+        assert_eq!(
+            kind(claude_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{what}"
+        );
+    }
 }
 
 #[test]

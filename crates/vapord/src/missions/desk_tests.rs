@@ -1849,6 +1849,27 @@ fn a_worker_waits_for_a_login_and_starts_by_itself() {
     assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
 }
 
+// A manager that names no level leaves it to the person's own one.
+#[test]
+fn a_worker_without_a_level_runs_at_the_persons_level() {
+    use vapor_proto::home::{Choice, Target};
+
+    let bed = Bed::new();
+    let best = Choice {
+        target: Target::Model(Family::Opus),
+        effort: Some(Effort::Max),
+        folder: None,
+    };
+    let saved = crate::home::models::set_default(&bed.stand.state, best);
+    bed.stand.tokio.block_on(saved).unwrap();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    let task = bed.stand.state.get_task(&session).unwrap();
+    let started = Started::of(&task).unwrap();
+    let want = (Family::Opus, Some(Effort::Max));
+    assert_eq!((started.family, started.effort), want);
+}
+
 #[test]
 fn the_end_of_a_turn_counts_although_no_daemon_heard_of_it() {
     let bed = Bed::new();

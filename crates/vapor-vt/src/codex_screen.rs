@@ -2129,6 +2129,60 @@ mod tests {
         assert_eq!(read(&lines(NOTICE)), Reading::Unknown);
     }
 
+    /// The other refusals of Codex 0.179 at a used-up allowance: one model's own limit, a
+    /// workspace without credits, and a spend cap.
+    #[test]
+    fn every_refusal_at_a_used_up_allowance_is_a_usage_limit() {
+        for editor in [RULED, PLAIN] {
+            for notice in [
+                "■ You’ve hit your usage limit for GPT-6.3-Astra. Switch to another model now, or try again at 3:13 PM.",
+                "■ You're out of credits. Your workspace is out of credits. Add credits to continue using Codex.",
+                "■ Usage limit reached. You've reached your usage limit. Increase your limits to continue using codex.",
+                "■ Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+                "■ You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
+            ] {
+                assert_eq!(above(notice, editor), Reading::UsageLimit, "{notice}");
+            }
+        }
+    }
+
+    /// The service can put a banner of its own between the refusal and the editor, with or
+    /// without choices (snapshots of Codex 0.179).
+    #[test]
+    fn a_service_banner_under_the_refusal_does_not_hide_it() {
+        for banner in [
+            "  Usage limit reached\n  Your included usage is depleted.\n  Choose an action to continue.\n\n› 1. Open usage settings\n  2. View usage\n\n  Press a number to choose · esc to dismiss · type to continue",
+            "  Usage limit reached\n  You can change models or request more usage.",
+        ] {
+            for editor in [RULED, PLAIN] {
+                let shown = format!("{NOTICE}\n\n{banner}");
+                assert_eq!(above(&shown, editor), Reading::UsageLimit, "{shown}");
+            }
+        }
+    }
+
+    /// The footer on the client's reserve model, whose name has no "gpt-" in it.
+    #[test]
+    fn an_empty_editor_on_the_reserve_model_holds_no_draft() {
+        for editor in [
+            RULED.replace("GPT-6.2-Astra high", "Luna Reserve default"),
+            PLAIN.replace("GPT-6.2-Astra ultra", "Luna Reserve default"),
+        ] {
+            let rows = lines(&editor);
+            assert!(!shows_draft(&rows), "{editor}");
+            assert_eq!(read(&rows), Reading::Idle, "{editor}");
+        }
+    }
+
+    /// The meter names its reset when it has one, as recorded with Codex 0.179.0.
+    #[test]
+    fn a_meter_that_names_its_reset_is_a_meter() {
+        let meter = "                      ⚠ 5h limit: 7% left · resets at 3:21 PM · /status";
+        assert!(quota_meter(meter));
+        let shown = format!("{NOTICE}\n\n{meter}");
+        assert_eq!(above(&shown, RULED), Reading::UsageLimit);
+    }
+
     #[test]
     fn only_a_pinned_weekly_meter_can_sit_between_the_refusal_and_editor() {
         for editor in [RULED, PLAIN] {
