@@ -8,9 +8,9 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## The screen
 
-- The screen shows the prompt, what needs you, sessions, missions, and usage, in that order, and leaves out a row that has nothing to say. `[screen.rows]`
+- The screen shows the prompt, what needs you, sessions, missions, and usage, in that order, leaves out a row that has nothing to say, and in a wider window adds a preview and the sessions at the right. `[screen.rows]`
 - Letters and pasted text go to the text cursor, which starts in the prompt. `[screen.letters]`
-- A click or a tap can do everything that a key can do on a row. `[screen.tap]`
+- A click or a tap can do everything that a key can do on a row, and pointing at a row changes only the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice under it, and the answers fit at 40, 60, and 80 columns. `[screen.widths]`
 - The first frame appears within 50 ms, a key press shows within 8 ms, and an unchanged screen writes nothing. `[screen.fast]`

@@ -7,9 +7,6 @@ use super::{CONNECT_TIMEOUT, DaemonEndpoint, actor_io_timeout, http_request_asyn
 /// older hosts by returning the error without a separate health request.
 pub(crate) async fn check() -> Result<Vec<u8>, String> {
     let endpoint = super::local_endpoint()?;
-    if endpoint.is_tls() {
-        return Err("Run this check on the session’s host.".into());
-    }
     let access = super::session_access::for_delivery(&endpoint).await?;
     request(&endpoint, access.as_str()).await
 }

@@ -40,11 +40,6 @@ fn session_label(task: &TaskRecord) -> String {
     }
 }
 
-/// Arranging panes is gone. `http.rs` still merges its route.
-pub(crate) fn routes() -> axum::Router<DaemonState> {
-    axum::Router::new()
-}
-
 /// What Vapor calls a session's pane.
 pub(crate) fn pane_label(task: &TaskRecord) -> String {
     let words = vapor_search::history::scrub(&session_label(task));

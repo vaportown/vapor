@@ -14,20 +14,19 @@ use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
 use crate::pictures;
 use crate::prompt::Prompt;
-use crate::saved::{self, Saved, SavedLook};
+use crate::saved::{Saved, SavedLook};
 use crate::screen::{self, Effect, Screen};
 use crate::theme::{Colors, Depth, Rgb, Theme};
 use crate::view::Which;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
-use vapor_proto::home::{Secs, TypedIn};
+use vapor_proto::home::{HomeReply, HomeRequest, Refusal, Secs, TypedIn};
 
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +53,8 @@ pub struct Options {
     pub setup: Option<Arc<dyn Computer>>,
     /// The folder where the person typed `vapor`, for the next prompt.
     pub folder: Option<String>,
+    /// Shared with the socket reader so a stopped terminal also stops the feed.
+    pub feed: Option<FeedLimit>,
 }
 
 impl Default for Options {
@@ -67,6 +68,7 @@ impl Default for Options {
             motion: true,
             setup: None,
             folder: None,
+            feed: None,
         }
     }
 }
@@ -95,6 +97,7 @@ impl Options {
             terminal: format!("{program} {term}"),
             setup: None,
             folder: None,
+            feed: None,
         }
     }
 }
@@ -153,7 +156,7 @@ const ASK_COLORS: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
 /// An Esc on its own is the Esc key when nothing follows it for this long.
 const ESC: u64 = 30;
 /// The end of pasted text got lost when nothing follows for this long.
-const PASTE: u64 = 1_000;
+const PASTE: u64 = 10_000;
 /// Input that arrives together is drawn together, but never later than this.
 const TOGETHER: u64 = 8;
 /// How long the screen may differ from what is kept on disk.
@@ -168,6 +171,45 @@ fn drive_by(
     clock: &dyn Clock,
     host: &mut dyn Host,
     link: &dyn Link,
+    options: &Options,
+) -> io::Result<Ended> {
+    thread::scope(|scope| drive_loop(scope, clock, host, link, options))
+}
+
+struct Save {
+    screen: Saved,
+    start: Option<(u64, HomeRequest)>,
+}
+
+/// One writer orders regular saves, starts, and the last save on exit. A newer draft
+/// can replace an older one, but a start must reach disk before it reaches the daemon.
+fn keep(path: PathBuf, saves: Receiver<Save>, link: &dyn Link, replies: Sender<FromDaemon>) {
+    while let Ok(mut save) = saves.recv() {
+        while save.start.is_none()
+            && let Ok(newer) = saves.try_recv()
+        {
+            save = newer;
+        }
+        let written = save.screen.write(&path);
+        if let Some((number, request)) = save.start {
+            if written.is_ok() {
+                link.ask(number, request, replies.clone());
+            } else {
+                let reply = HomeReply::Refused {
+                    why: Refusal::Failed,
+                    say: "Vapor couldn't save the prompt, so it didn't send it.".into(),
+                };
+                let _ = replies.send(FromDaemon::Reply(number, reply));
+            }
+        }
+    }
+}
+
+fn drive_loop<'a>(
+    scope: &'a thread::Scope<'a, '_>,
+    clock: &dyn Clock,
+    host: &mut dyn Host,
+    link: &'a dyn Link,
     options: &Options,
 ) -> io::Result<Ended> {
     raise_priority();
@@ -208,14 +250,17 @@ fn drive_by(
         host.write(pictures::ASK.as_bytes())?;
     }
     host.listen(into.clone());
-    let mut feed = Feed {
-        opened: Arc::default(),
-        into: into.clone(),
-    };
+    let mut feed = Feed::new(into.clone(), options.feed.clone().unwrap_or_default());
     feed.open(link);
     let (replies, answered) = channel();
-    forward(answered, into, 0, None);
-    let keeper = options.saved.clone().map(saved::keep);
+    forward(answered, into, None);
+    let keeper = options.saved.clone().map(|path| {
+        let (into, saves) = channel();
+        let replies = replies.clone();
+        scope.spawn(move || keep(path, saves, link, replies));
+        into
+    });
+    let mut starting = None;
 
     let mut parser = Parser::default();
     let mut parser_due = None;
@@ -235,17 +280,25 @@ fn drive_by(
             match heard {
                 Event::Bytes(bytes) => {
                     parser.feed(&bytes, &mut inputs);
-                    parser_due = parser
-                        .waiting()
-                        .then(|| ms + if parser.pasting() { PASTE } else { ESC });
+                    parser_due = parser.waiting().then(|| {
+                        ms + if parser.wait_for_paste(&bytes) {
+                            PASTE
+                        } else {
+                            ESC
+                        }
+                    });
                 }
                 Event::Resized => {
                     rows = resize(host, &mut screen, &mut painter)?;
                     // In Rex this may be another device that took over, with other colors.
                     host.write(ASK_COLORS.as_bytes())?;
                 }
-                Event::Daemon(opened, _) if opened != 0 && opened != feed.newest() => {}
+                Event::Daemon(opened, _) if !feed.accept(opened) => {}
                 Event::Daemon(_, from) => {
+                    if matches!(&from, FromDaemon::Reply(number, _) if starting == Some(*number)) {
+                        starting = None;
+                        keep_due = Some(ms);
+                    }
                     screen.daemon(from, ms);
                     keep_due = keep_due.or(Some(ms + KEEP));
                 }
@@ -261,8 +314,8 @@ fn drive_by(
                     Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
                     Input::Pictures => own.pictures = options.pictures,
                     input => {
-                        // Where the pointer is doesn't matter for the next start.
-                        if !matches!(input, Input::Point { .. }) {
+                        // Where the pointer or the person is doesn't matter for the next start.
+                        if !matches!(input, Input::Point { .. } | Input::Focus(_)) {
                             keep_due = keep_due.or(Some(ms + KEEP));
                         }
                         screen.input(input, ms);
@@ -282,19 +335,35 @@ fn drive_by(
             parser_due = None;
             parser.settle(&mut inputs);
             for input in inputs {
+                keep_due = keep_due.or(Some(ms + KEEP));
                 screen.input(input, ms);
             }
         }
         screen.settle(ms);
         let mut started = false;
         loop {
+            // What is on screen can call for something, too.
+            screen.frame();
             let effects = screen.effects();
             if effects.is_empty() {
                 break;
             }
             for effect in effects {
                 match effect {
-                    Effect::Ask(number, request) => link.ask(number, request, replies.clone()),
+                    Effect::Ask(number, request) => {
+                        if let Some(into) = &keeper
+                            && matches!(request, HomeRequest::Start { .. })
+                        {
+                            starting = Some(number);
+                            keep_due = None;
+                            let _ = into.send(Save {
+                                screen: screen.save(own.look(options)),
+                                start: Some((number, request)),
+                            });
+                        } else {
+                            link.ask(number, request, replies.clone());
+                        }
+                    }
                     Effect::Reopen => feed.open(link),
                     Effect::Edit(part, text) => {
                         let text = host.edit(&text);
@@ -308,6 +377,15 @@ fn drive_by(
                 }
             }
         }
+        if keep_due.is_some_and(|due| ms >= due) {
+            keep_due = None;
+            if let Some(into) = &keeper {
+                let _ = into.send(Save {
+                    screen: screen.save(own.look(options)),
+                    start: None,
+                });
+            }
+        }
         let mut bytes = painter.draw(screen.frame(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);
@@ -317,18 +395,14 @@ fn drive_by(
         {
             break gone(e)?;
         }
-        if keep_due.is_some_and(|due| ms >= due) {
-            keep_due = None;
-            if let Some((into, _)) = &keeper {
-                let _ = into.send(screen.save(own.look(options)));
-            }
-        }
+        feed.drawn(link, &screen);
     };
     let _ = host.write(painter.close().as_bytes());
-    if let Some((into, thread)) = keeper {
-        let _ = into.send(screen.save(own.look(options)));
-        drop(into);
-        let _ = thread.join();
+    if let Some(into) = keeper {
+        let _ = into.send(Save {
+            screen: screen.save(own.look(options)),
+            start: None,
+        });
     }
     Ok(ended)
 }
@@ -421,39 +495,119 @@ impl Clock for Real {
     }
 }
 
-/// The daemon's feed. When a change went missing it is opened again, and what the earlier
-/// one still sends doesn't count.
+/// At twenty updates per second this also covers the pause after a key.
+const BACKLOG: u64 = 12;
+
+#[derive(Debug, Default)]
+struct Progress {
+    opened: u64,
+    drawn: u64,
+    full: bool,
+}
+
+/// The socket and the forwarding thread count the same messages. Neither can get
+/// more than one backlog ahead of the last frame, even if the other thread stops.
+#[derive(Clone, Debug, Default)]
+pub struct FeedLimit(Arc<Mutex<Progress>>);
+
+impl FeedLimit {
+    pub fn reader(&self) -> FeedReader {
+        FeedReader {
+            limit: self.clone(),
+            opened: self.0.lock().unwrap().opened,
+            sent: 0,
+        }
+    }
+}
+
+pub struct FeedReader {
+    limit: FeedLimit,
+    opened: u64,
+    sent: u64,
+}
+
+impl FeedReader {
+    /// Stop reading on overflow. The screen will ask for a new snapshot when it catches up.
+    pub fn admit(&mut self) -> bool {
+        let mut progress = self.limit.0.lock().unwrap();
+        if progress.opened != self.opened {
+            return false;
+        }
+        if self.sent >= progress.drawn + BACKLOG {
+            progress.full = true;
+            return false;
+        }
+        self.sent += 1;
+        true
+    }
+}
+
 struct Feed {
-    opened: Arc<AtomicU64>,
+    limit: FeedLimit,
+    opened: u64,
+    seen: u64,
     into: Sender<Event>,
 }
 
 impl Feed {
-    fn newest(&self) -> u64 {
-        self.opened.load(SeqCst)
+    fn new(into: Sender<Event>, limit: FeedLimit) -> Self {
+        Self {
+            into,
+            limit,
+            opened: 0,
+            seen: 0,
+        }
     }
 
     fn open(&mut self, link: &dyn Link) {
-        let number = self.opened.fetch_add(1, SeqCst) + 1;
+        self.opened += 1;
+        self.seen = 0;
+        *self.limit.0.lock().unwrap() = Progress {
+            opened: self.opened,
+            ..Progress::default()
+        };
         let (into, from) = channel();
         link.listen(into);
-        forward(from, self.into.clone(), number, Some(self.opened.clone()));
+        forward(from, self.into.clone(), Some(self.limit.reader()));
+    }
+
+    fn accept(&mut self, opened: u64) -> bool {
+        if opened == 0 {
+            return true; // Replies are independent of the feed.
+        }
+        if opened != self.opened {
+            return false;
+        }
+        self.seen += 1;
+        true
+    }
+
+    fn drawn(&mut self, link: &dyn Link, screen: &Screen) {
+        // Changes deferred while the person types still count against the limit.
+        if screen.wake_at().is_some() {
+            return;
+        }
+        let mut progress = self.limit.0.lock().unwrap();
+        if !progress.full {
+            progress.drawn = self.seen;
+        } else if self.seen == progress.drawn + BACKLOG {
+            // Drain this opening before another one can fill the queue.
+            drop(progress);
+            self.open(link);
+        }
     }
 }
 
 /// Passes the daemon's messages into the loop's one channel. It ends with the loop, or when
 /// a newer feed took its place.
-fn forward(
-    from: Receiver<FromDaemon>,
-    into: Sender<Event>,
-    number: u64,
-    newest: Option<Arc<AtomicU64>>,
-) {
+fn forward(from: Receiver<FromDaemon>, into: Sender<Event>, mut reader: Option<FeedReader>) {
     thread::spawn(move || {
         raise_priority();
+        let number = reader.as_ref().map_or(0, |r| r.opened);
         for message in from {
-            let old = newest.as_ref().is_some_and(|n| n.load(SeqCst) != number);
-            if old || into.send(Event::Daemon(number, message)).is_err() {
+            if reader.as_mut().is_some_and(|r| !r.admit())
+                || into.send(Event::Daemon(number, message)).is_err()
+            {
                 return;
             }
         }
@@ -463,10 +617,10 @@ fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt;
     use crate::sample;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
-    use std::sync::Mutex;
     use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeReply, HomeRequest};
     use vapor_vt::VtScreen;
 
@@ -507,14 +661,39 @@ mod tests {
     }
 
     /// Hands every feed that is opened to a test.
-    struct Feeds(Mutex<Sender<Sender<FromDaemon>>>);
+    struct Feeds {
+        opened: Sender<Sender<FromDaemon>>,
+        requests: Mutex<Vec<HomeRequest>>,
+        saved: Option<PathBuf>,
+    }
+
+    impl Feeds {
+        fn new(opened: Sender<Sender<FromDaemon>>) -> Self {
+            Self {
+                opened,
+                requests: Mutex::default(),
+                saved: None,
+            }
+        }
+    }
 
     impl Link for Feeds {
         fn listen(&self, into: Sender<FromDaemon>) {
-            self.0.lock().unwrap().send(into).unwrap();
+            self.opened.send(into).unwrap();
         }
 
-        fn ask(&self, _number: u64, _request: HomeRequest, _into: Sender<FromDaemon>) {}
+        fn ask(&self, _number: u64, request: HomeRequest, _into: Sender<FromDaemon>) {
+            if let Some(path) = &self.saved
+                && matches!(request, HomeRequest::Start { .. })
+            {
+                let saved = Saved::read(path).unwrap();
+                assert_eq!(
+                    prompt::resume(&saved.parts["prompt"]),
+                    Some(request.clone())
+                );
+            }
+            self.requests.lock().unwrap().push(request);
+        }
     }
 
     struct Show {
@@ -533,7 +712,7 @@ mod tests {
                 written,
                 gone: false,
             };
-            drive(&mut paper, &Feeds(Mutex::new(feed)), &options)
+            drive(&mut paper, &Feeds::new(feed), &options)
         });
         Show {
             input: input.recv().unwrap(),
@@ -556,6 +735,124 @@ mod tests {
             version,
             ..HomeChange::default()
         })))
+    }
+
+    #[test]
+    fn a_full_feed_keeps_replies_and_reopens_once_the_screen_can_draw() {
+        let (into, events) = channel();
+        let (opened, feeds) = channel();
+        let link = Feeds::new(opened);
+        let mut feed = Feed::new(into.clone(), FeedLimit::default());
+        feed.open(&link);
+        let first = feeds.try_recv().unwrap();
+        let mut reader = feed.limit.reader();
+        let mut screen = Screen::new(screen::parts(), None, None);
+        screen.input(Input::Paste("typing".into()), 100);
+        for version in 1..=BACKLOG {
+            assert!(reader.admit());
+            first.send(change(version)).unwrap();
+        }
+        assert!(!reader.admit());
+        drop(first);
+        let (answers, from) = channel();
+        forward(from, into, None);
+        answers.send(FromDaemon::Reply(7, HomeReply::Done)).unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(20)).unwrap();
+        let mut replied = false;
+        for _ in 0..=BACKLOG {
+            match next() {
+                Event::Daemon(0, FromDaemon::Reply(7, HomeReply::Done)) => replied = feed.accept(0),
+                Event::Daemon(1, event @ FromDaemon::Event(_)) if feed.accept(1) => {
+                    screen.daemon(event, 101)
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(replied);
+        assert_eq!(feed.seen, BACKLOG);
+        feed.drawn(&link, &screen);
+        assert!(feeds.try_recv().is_err(), "changes still wait behind a key");
+        screen.settle(1_000);
+        feed.drawn(&link, &screen);
+        let new = feeds.try_recv().unwrap();
+        assert!(!reader.admit(), "the previous feed is closed");
+        assert!(!feed.accept(1));
+        // A terminal that keeps up can read past the limit without another opening.
+        let mut reader = feed.limit.reader();
+        for version in 1..=2 * BACKLOG {
+            assert!(reader.admit());
+            new.send(change(version)).unwrap();
+            let Event::Daemon(opened, _) = next() else {
+                panic!("expected a feed event")
+            };
+            assert!(feed.accept(opened));
+            feed.drawn(&link, &screen);
+        }
+        assert!(feeds.try_recv().is_err());
+    }
+
+    // One simulated minute at the daemon's 50 ms pace. Every session changes every time.
+    const UPDATES: u64 = 60 * 20;
+
+    fn unread_minute(limited: bool) -> Receiver<FromDaemon> {
+        let (into, unread) = channel();
+        let mut reader = FeedLimit::default().reader();
+        let mut session = sample::busy().sessions.remove(0);
+        session.state = vapor_proto::home::SessionState::Working;
+        session.summary = "x".repeat(1024);
+        let mut change = HomeChange {
+            sessions: (0..40)
+                .map(|i| {
+                    session.id = format!("session-{i}");
+                    session.clone()
+                })
+                .collect(),
+            ..HomeChange::default()
+        };
+        for version in 1..=UPDATES {
+            change.version = version;
+            for session in &mut change.sessions {
+                session.updated = version;
+            }
+            if !limited || reader.admit() {
+                let event = HomeEvent::Change(Box::new(change.clone()));
+                into.send(FromDaemon::Event(event)).unwrap();
+            }
+        }
+        unread
+    }
+
+    #[test]
+    fn forty_busy_sessions_cannot_fill_a_minute_of_unread_updates() {
+        let mut bytes = 0;
+        for message in unread_minute(true) {
+            let FromDaemon::Event(HomeEvent::Change(change)) = message else {
+                panic!("expected a change");
+            };
+            bytes += change
+                .sessions
+                .iter()
+                .map(|s| s.summary.len())
+                .sum::<usize>();
+        }
+        assert_eq!(bytes, 12 * 40 * 1024);
+    }
+
+    #[test]
+    #[ignore = "Measures process memory in the lane's release build"]
+    fn memory_for_a_minute_of_unread_updates() {
+        let memory = || vapor_os::process::footprint_bytes(std::process::id()).unwrap();
+        for (name, limited, expected) in [("bounded", true, BACKLOG), ("original", false, UPDATES)]
+        {
+            let before = memory();
+            let unread = unread_minute(limited);
+            let after = memory();
+            assert_eq!(unread.into_iter().count() as u64, expected);
+            println!(
+                "PERF_METRIC home_unread_{name}_bytes={}",
+                after.saturating_sub(before)
+            );
+        }
     }
 
     #[test]
@@ -610,7 +907,9 @@ mod tests {
 
         let look = |options: &Options| {
             let kept = Saved::read(options.saved.as_ref().unwrap()).unwrap();
-            assert_eq!(kept.home, Some(sample::busy()));
+            let mut home = sample::busy();
+            home.recent.clear();
+            assert_eq!(kept.home, Some(home));
             let look = kept.look.unwrap();
             let colors = Some(Colors {
                 ink: Rgb([0x11, 0x22, 0x33]),
@@ -661,6 +960,7 @@ mod tests {
         shown: String,
         written: Vec<String>,
         wakes: u32,
+        requests: Vec<HomeRequest>,
     }
 
     /// Runs the screen from a full minute until `end`.
@@ -682,7 +982,8 @@ mod tests {
             events: RefCell::new(events.into()),
             end,
         };
-        let feeds = Feeds(Mutex::new(feed));
+        let mut feeds = Feeds::new(feed);
+        feeds.saved = options.saved.clone();
         let ended = drive_by(&clock, &mut paper, &feeds, options);
         assert_eq!(ended.unwrap(), Ended::HungUp);
         drop(paper);
@@ -695,6 +996,119 @@ mod tests {
             shown: terminal.visible_lines().join("\n"),
             written,
             wakes: clock.wakes.get(),
+            requests: feeds.requests.into_inner().unwrap(),
+        }
+    }
+
+    // [prompt.start-once]
+    #[test]
+    fn the_start_is_on_disk_before_dispatch_and_replays_without_another_enter() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("screen.json");
+        let options = Options {
+            saved: Some(path.clone()),
+            ..Options::default()
+        };
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        let draft = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home))),
+            (500, Event::Bytes(b"finish this".into())),
+        ];
+        assert!(play_with(&options, draft, 501).requests.is_empty());
+        let first = play_with(&options, vec![(500, Event::Bytes(b"\r".into()))], 501);
+        assert!(
+            matches!(first.requests.as_slice(), [HomeRequest::Start { prompt, .. }] if prompt == "finish this")
+        );
+
+        let second = play_with(&options, vec![], 500);
+        assert!(second.shown.contains("Starting"), "{}", second.shown);
+        assert_eq!(second.requests, first.requests);
+        let reply = FromDaemon::Reply(1, HomeReply::Started { id: "s1".into() });
+        let third = play_with(&options, vec![(100, Event::Daemon(0, reply))], 501);
+        assert_eq!(third.requests, first.requests);
+        let saved = Saved::read(&path).unwrap();
+        assert!(!saved.parts["prompt"].to_string().contains("finish this"));
+        assert!(
+            play_with(&options, vec![(500, Event::Bytes(b"\r".into()))], 501)
+                .requests
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failed_write_sends_nothing_and_returns_the_words() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("screen.json");
+        std::fs::create_dir(&path).unwrap();
+        let (into, saves) = channel();
+        let (replies, answered) = channel();
+        let link = Feeds::new(channel().0);
+        let mut screen = Screen::new(screen::parts(), None, None);
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        screen.input(Input::Paste("try again".into()), 500);
+        screen.input(
+            Input::Key(crate::view::Key::plain(crate::view::Code::Enter)),
+            600,
+        );
+        let Some(Effect::Ask(number, request)) = screen.effects().pop() else {
+            panic!("missing start");
+        };
+        into.send(Save {
+            screen: screen.save(None),
+            start: Some((number, request)),
+        })
+        .unwrap();
+        drop(into);
+        keep(path, saves, &link, replies);
+        assert!(link.requests.into_inner().unwrap().is_empty());
+        screen.daemon(answered.try_recv().unwrap(), 700);
+        let saved = screen.save(None);
+        assert_eq!(saved.parts["prompt"]["field"]["text"], "try again");
+        assert!(prompt::resume(&saved.parts["prompt"]).is_none());
+    }
+
+    // [screen.letters]
+    #[test]
+    fn only_enter_after_a_slow_paste_starts_work() {
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        let mut events = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home))),
+            (500, Event::Bytes(b"\x1b[20".into())),
+            (4_500, Event::Bytes(b"0~one\x1b".into())),
+            (14_499, Event::Bytes(b"[31m".into())),
+        ];
+        let mut at = 14_499;
+        for byte in "\r\ntwo\r鍵\x1b[201~".bytes() {
+            at += 4_000;
+            events.push((at, Event::Bytes(vec![byte])));
+        }
+        events.push((at + 500, Event::Bytes(b"\r".into())));
+        let played = play(events, at + 501);
+        assert!(matches!(
+            played.requests.as_slice(),
+            [HomeRequest::Start { prompt, .. }] if prompt == "one[31m\ntwo\n鍵"
+        ));
+    }
+
+    #[test]
+    fn silence_or_escape_recovers_an_unfinished_paste_without_sending_it() {
+        for (end, wait) in [("", 10_001), ("\x1b", 50), ("\x1b[27u", 50)] {
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (500, Event::Bytes(b"\x1b[200~violet\rindigo".into())),
+                (600, Event::Bytes(end.into())),
+                (600 + wait, Event::Bytes(b"\x7f".into())),
+            ];
+            let played = play(events, 700 + wait);
+            assert!(played.requests.is_empty());
+            let shown = played.shown;
+            assert!(
+                shown.contains("violet") && shown.contains("indig"),
+                "{shown}"
+            );
+            assert!(!shown.contains("indigo"), "{shown}");
         }
     }
 
@@ -766,7 +1180,7 @@ mod tests {
         assert_eq!((start.wakes, hour.wakes), (0, 60));
     }
 
-    // [screen.pointer]
+    // [screen.fast]
     #[test]
     fn a_pointer_that_moves_over_one_column_writes_nothing() {
         let moves = (0..100).map(|n| {
@@ -787,7 +1201,7 @@ mod tests {
             written,
             gone: true,
         };
-        let ended = drive(&mut paper, &Feeds(Mutex::new(feed)), &Options::default());
+        let ended = drive(&mut paper, &Feeds::new(feed), &Options::default());
         assert_eq!(ended.unwrap(), Ended::HungUp);
     }
 }

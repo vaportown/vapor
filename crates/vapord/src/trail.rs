@@ -12,6 +12,42 @@ use vapor_proto::{AccountRecord, ProviderKind, QuotaWindow};
 use vapor_providers::claude_usage::SummaryWindows;
 use vapor_providers::trail::{account_key, claude_plan, executable_path, provider};
 
+/// The ID that Trail gives a conversation. A session keeps its own when the conversation
+/// changes.
+pub(crate) fn trail_session_id(provider: &str, native: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !matches!(provider, "claude" | "codex" | "antigravity")
+        || !vapor_proto::is_conversation_id(native)
+    {
+        return None;
+    }
+    let hash = format!("{:x}", Sha256::digest(format!("{provider}:{native}")));
+    Some(format!("{provider}:{}", &hash[..24]))
+}
+
+#[test]
+fn a_conversation_has_the_id_that_trail_gives_it() {
+    let native = "11111111-1111-1111-1111-111111111111";
+    for (provider, native, id) in [
+        ("codex", native, Some("codex:22635b11502532f4bbc60355")),
+        ("claude", native, Some("claude:82ad9c90e8efc1122ff0194a")),
+        (
+            "antigravity",
+            native,
+            Some("antigravity:ae0a806e592265ccb592c316"),
+        ),
+        (
+            "codex",
+            "22222222-2222-2222-2222-222222222222",
+            Some("codex:be091036101ef54cb90cfb22"),
+        ),
+        ("other", native, None),
+        ("codex", "bad", None),
+    ] {
+        assert_eq!(trail_session_id(provider, native).as_deref(), id);
+    }
+}
+
 /// Only for excerpts from a verified exchange. Preserve the original reply
 /// and the summary helper input, even when a terminal cannot show the media.
 pub(crate) fn prefer_attachment_caption(sid: &str, reply: &str, has_attachments: bool) -> bool {
