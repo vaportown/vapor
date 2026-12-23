@@ -29,7 +29,7 @@ for _, listener in ipairs(server.listeners or {}) do
     socket = (listener.addresses or {})[1]
   end
 end
-say({ up = { socket = socket } })
+say({ up = { socket = socket, started = server.started_at } })
 
 -- Where each pane of a layer starts, so that Vapor lists a tab's panes in reading order.
 local function corners(node, at)
