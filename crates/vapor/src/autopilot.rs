@@ -95,6 +95,9 @@ pub struct Pace {
     /// painted, and a busy machine can need seconds for that. Background work says the same for
     /// as long as it runs, and never paints over the refusal.
     pub limit_background_grace: Duration,
+    /// After this long without a key, the person has left the pane. Until then a limit is
+    /// theirs to answer, and their session waits for no other one.
+    pub person_left: Duration,
 }
 
 impl Default for Pace {
@@ -118,6 +121,7 @@ impl Default for Pace {
             rewalk_unknown: Duration::from_secs(30 * 60),
             rewalk_ceiling: Duration::from_secs(6 * 3600),
             limit_background_grace: Duration::from_secs(5),
+            person_left: Duration::from_secs(60),
         }
     }
 }
@@ -162,6 +166,7 @@ impl Pace {
             rewalk_unknown: self.rewalk_unknown / factor,
             rewalk_ceiling: self.rewalk_ceiling / factor,
             limit_background_grace: self.limit_background_grace / factor,
+            person_left: self.person_left / factor,
         }
     }
 }

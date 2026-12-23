@@ -6,6 +6,13 @@
 use crate::claude::{Placement, place_file};
 use crate::conversation::read_first_json_record;
 use std::path::{Path, PathBuf};
+use vapor_proto::is_conversation_id;
+
+/// Whether a Codex command line opens a conversation that has begun, and asks it for nothing.
+#[must_use]
+pub fn only_opens(args: &[String]) -> bool {
+    matches!(args, [.., command, id] if command == "resume" && is_conversation_id(id))
+}
 
 /// Every file of conversation `id` below `sessions/<year>/<month>/<day>` in `profile`.
 /// `None` when that folder is a link, or a folder in it can't be read.
@@ -130,6 +137,24 @@ mod tests {
         );
         fs::create_dir(&b).unwrap();
         (root, a, b)
+    }
+
+    #[test]
+    fn a_command_that_only_opens_a_conversation_asks_for_nothing() {
+        let line = |words: &str| {
+            let words = words.replace("ID", ID);
+            only_opens(&words.split(' ').map(str::to_owned).collect::<Vec<_>>())
+        };
+        assert!(line("--model gpt-6.3-astra -c a=b resume ID"));
+        for other in [
+            "resume ID continue",
+            "resume --last",
+            "resume name",
+            "ID",
+            "fork ID",
+        ] {
+            assert!(!line(other), "{other}");
+        }
     }
 
     // [move.same-client]
