@@ -1862,6 +1862,16 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             "{}",
                             label(&format!("Resumed `{id}`{new} ({})", task.title))
                         );
+                        let known = task.facets.get(vapor_proto::NATIVE_SESSION_FACET);
+                        let open = known.and_then(|known| known["id"].as_str());
+                        if let Some(open) = open.filter(|open| *open != id)
+                            && vapor_proto::is_conversation_id(&id)
+                        {
+                            println!(
+                                "This conversation went on in a copy. Vapor opened `{}`, the one with the newest message.",
+                                terminal_safe(open)
+                            );
+                        }
                     }
                     Err(err) => {
                         failed += 1;
