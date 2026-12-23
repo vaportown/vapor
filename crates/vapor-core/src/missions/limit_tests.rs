@@ -432,6 +432,20 @@ fn a_mission_waits_for_the_first_count_after_a_restart() {
     bed.wait(HOUR);
     assert!(bed.holds());
     assert_eq!((bed.todo(), bed.asks.len()), (Vec::new(), 1));
+    // The prices can be missing for long, and then the person's word still counts.
+    bed.sets(Some(400));
+    assert!(bed.holds());
+    bed.chooses("Raise it to 1,000");
+    assert_eq!((bed.mission.limit, bed.holds()), (Some(1_000), false));
+
+    // So does the day that the question named.
+    let mut bed = Bed::full();
+    let until = bed.manager.limit.full.unwrap().until;
+    bed.seen.week = None;
+    bed.wait(until - bed.now - 1);
+    assert!(bed.holds());
+    bed.wait(1);
+    assert!(!bed.holds());
 
     let mut bed = Bed::limited();
     bed.seen.week = None;

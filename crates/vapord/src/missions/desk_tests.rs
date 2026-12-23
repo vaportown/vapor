@@ -2186,6 +2186,7 @@ fn ready(family: Family, level: Effort) -> ModelRow {
     }
 }
 
+// [missions.any-client]
 #[test]
 fn a_worker_looks_on_every_client_before_accepting_less() {
     let opus = Started::new(Family::Opus, Some(Effort::Max));
@@ -2260,6 +2261,7 @@ fn a_worker_never_starts_on_a_model_that_isnt_allowed_any_more() {
     assert_eq!(pick(&[]), Family::Opus);
 }
 
+// [missions.any-client]
 #[test]
 fn a_worker_moves_only_to_a_client_with_a_model_that_its_mission_allows() {
     let bed = Bed::new();
