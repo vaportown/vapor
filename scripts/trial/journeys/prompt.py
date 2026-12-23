@@ -16,7 +16,7 @@ def models(home):
     for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
         prompt = f"Write a {client} note"
         me.type(prompt)
-        me.sees(prompt, "Claude · Opus 5.6 · max")  # The choice of the last one was for that one alone.
+        me.sees(prompt, "Claude · Opus", "· max")  # The choice of the last one was for that one alone.
         me.key("tab")
         me.sees("MODELS", "Claude", "Codex", "Mission", "EFFORT")
         me.picture(f"models-{client}")

@@ -27,11 +27,12 @@ DAY = {
 
 
 def still(me, columns):
-    """The words above the usage, without the times and who waits, which go on by themselves.
-    Beside the first column stands a preview, and it follows the highlight."""
+    """The words above the usage, without the times, who waits, and the release that the daemon
+    finds out, which go on by themselves. Beside the first column stands a preview, and it
+    follows the highlight."""
     rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▸❯]|\s", "", above)
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▸❯]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
