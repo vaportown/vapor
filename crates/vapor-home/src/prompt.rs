@@ -1184,6 +1184,10 @@ impl Part for Prompt {
         did
     }
 
+    fn awaits_text(&self) -> bool {
+        self.field.is_empty() && !matches!(self.under, Under::Folders(..))
+    }
+
     /// The letters were the start of a sentence, so the last one never chose anything.
     fn take_back(&mut self, _asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
         if let Some(before) = self.taken.pop() {
@@ -1418,7 +1422,7 @@ mod tests {
     use crate::layout::{Margins, Scroll, Stack, What};
     use crate::picker::tests::sample;
     use crate::sample::{NOW, first_run};
-    use crate::view::{CHOICE, CellWidth};
+    use crate::view::{CHOICE, CellWidth, Mark};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
@@ -1476,6 +1480,7 @@ mod tests {
                     focused: true,
                     now: NOW,
                     utc_offset: 0,
+                    pictures: false,
                     room: None,
                     tall: false,
                     tiles: false,
@@ -1637,6 +1642,9 @@ mod tests {
             for row in frame.rows.iter().skip_while(|row| row.spots.is_empty()) {
                 let mut cells = vec![' '; usize::from(cols)];
                 for spot in &row.spots {
+                    if spot.what == What::Mark(Mark::Vapor) {
+                        cells[usize::from(spot.x)] = '≋';
+                    }
                     let What::Words(text, tone) = &spot.what else {
                         continue;
                     };
