@@ -1424,7 +1424,7 @@ pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bo
             && get(conn, id)?.chat.as_deref() == Some(session));
     }
     // A mission at its limit gives no more work, also none that was queued before.
-    if manager["limit"]["full"].is_object() {
+    if manager["limit"]["full"].is_string() {
         return Ok(false);
     }
     Ok(manager["workers"].as_array().is_some_and(|workers| {

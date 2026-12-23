@@ -410,7 +410,7 @@ fn room_for_manager(
             let closed = last && !may_use_reserve;
             (
                 closed,
-                failed.map_or(0, |at| at + 1),
+                usize::from(failed.is_some()),
                 last,
                 rank_key(row, now),
             )

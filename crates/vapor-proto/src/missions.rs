@@ -298,7 +298,7 @@ impl Limit {
             false => true,
         };
         let fuel = words.replace(',', "").parse().ok();
-        fuel.filter(|fuel| clear && !first.is_empty() && digits(first) && *fuel > 0)
+        fuel.filter(|fuel| clear || *fuel > 0)
     }
 
     /// What a mission's log says when somebody sets this limit.

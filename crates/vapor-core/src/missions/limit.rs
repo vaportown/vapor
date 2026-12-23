@@ -47,7 +47,7 @@ impl Week {
     pub(super) fn until(&self, limit: u32) -> Option<Secs> {
         let mut days = (0..=self.days.len()).rev();
         // A part of a fuel isn't a whole one yet.
-        let below = days.find(|&n| self.newest(n) < u128::from(limit) * FUEL)?;
+        let below = days.find(|&n| whole(self.newest(n)) < limit)?;
         Some(self.days.get(below)?.1)
     }
 
@@ -208,7 +208,7 @@ pub(super) fn more(limit: u32, used: u32) -> u32 {
 impl View<'_> {
     /// Nobody has counted since Vapor started, so the mission may be at its limit.
     pub(super) fn uncounted(&self) -> bool {
-        self.mission.limit.is_some() && self.seen.week.is_none()
+        self.mission.limit.is_some() && self.seen.week.is_none() && self.now == 0
     }
 
     /// A session asks for more than the person allows. Only the person can say yes.
@@ -309,7 +309,7 @@ impl Work<'_> {
             match reply {
                 Reply::Pause if self.active() => self.step.status = Status::Paused,
                 // Somebody has set another limit since, and that one counts.
-                _ if entry.seq < edited => {}
+                _ if entry.seq < edited.min(1) => {}
                 Reply::Raise(new) if new.raises(limit) => limit = new.fuel(),
                 Reply::Set(new) if limit.is_some() => limit = Some(new),
                 Reply::Wait => self.step.manager.limit.waits_at = limit,
