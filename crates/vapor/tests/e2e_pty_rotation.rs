@@ -12258,9 +12258,9 @@ sleep 30
     }
 
     /// `vapor codex resume <id>` starts on the login that has the conversation, although another
-    /// one comes first. At each limit the next login opens the same conversation. Codex shows
-    /// the old refusal there again, and that isn't a new one. Nobody could answer a question about
-    /// a newer model or about the folder there.
+    /// one comes first. The conversation began in another folder. At each limit the next login
+    /// opens the same conversation. Codex shows the old refusal there again, and that isn't a new
+    /// one. Nobody could answer a question about a newer model or about the folder there.
     fn real_pty_codex_goes_on_in_the_same_conversation_on_each_login() {
         const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
         let dir = unique_temp_dir("codex-same-conversation");
@@ -12281,9 +12281,9 @@ sleep 30
         let begun = dir.join("codex-b").join(&file);
         fs::create_dir_all(begun.parent().unwrap()).unwrap();
         let meta = serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
-            "payload":{"id":ID,"cwd":cwd,"source":"cli","model_provider":"openai"}});
+            "payload":{"id":ID,"cwd":"/work/export","source":"cli","model_provider":"openai"}});
         let settings = serde_json::json!({"timestamp":"2026-12-22T12:00:01.000Z","type":"turn_context",
-            "payload":{"turn_id":"old","cwd":cwd,"model":"gpt-6.3-astra","effort":"high"}});
+            "payload":{"turn_id":"old","cwd":"/work/export","model":"gpt-6.3-astra","effort":"high"}});
         fs::write(&begun, format!("{meta}\n{settings}\n")).unwrap();
         let client = dir.join("client");
         write_executable_script(

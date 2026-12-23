@@ -324,7 +324,7 @@ impl NativeSource {
             };
             if let Some(id) = id.filter(|s| uuid(s)) {
                 if self.kind == ProviderKind::Codex
-                    && !codex_rollout_matches(&path, id, &self.cwd, require_openai_provider)
+                    && !codex_rollout_matches(&path, id, require_openai_provider)
                 {
                     continue;
                 }
@@ -364,16 +364,11 @@ pub(crate) fn antigravity_transcript_id<'a>(
     .then_some(id)
 }
 
-pub(crate) fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {
-    codex_rollout_matches(path, id, cwd, true)
+pub(crate) fn codex_subscription_rollout(path: &std::path::Path, id: &str) -> bool {
+    codex_rollout_matches(path, id, true)
 }
 
-fn codex_rollout_matches(
-    path: &std::path::Path,
-    id: &str,
-    cwd: &str,
-    require_openai_provider: bool,
-) -> bool {
+fn codex_rollout_matches(path: &std::path::Path, id: &str, require_openai_provider: bool) -> bool {
     use std::io::{BufRead, BufReader, Read};
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -389,7 +384,7 @@ fn codex_rollout_matches(
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
         return false;
     };
-    vapor_providers::conversation::primary_codex_source(&value, cwd)
+    vapor_providers::conversation::is_primary_codex_record(&value)
         && value["payload"]["id"] == id
         && (!require_openai_provider || value["payload"]["model_provider"] == "openai")
 }
@@ -1348,7 +1343,8 @@ mod tests {
         }
         assert!(client.wait().unwrap().success());
         std::fs::remove_dir_all(profile).unwrap();
-        assert_eq!(observations, [false, false, false, true]);
+        // `codex --cd`, `--worktree`, and `resume` work in another folder.
+        assert_eq!(observations, [false, false, true, true]);
     }
 
     #[test]
@@ -1371,10 +1367,10 @@ mod tests {
             serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"custom"}})
         )
         .unwrap();
-        assert!(!codex_subscription_rollout(&path, id, "/"));
+        assert!(!codex_subscription_rollout(&path, id));
         std::fs::write(&path, serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai"}}).to_string()).unwrap();
-        assert!(codex_subscription_rollout(&path, id, "/"));
-        assert!(!codex_subscription_rollout(&path, "another-id", "/"));
+        assert!(codex_subscription_rollout(&path, id));
+        assert!(!codex_subscription_rollout(&path, "another-id"));
         drop(f);
         std::fs::remove_file(&path).unwrap();
     }

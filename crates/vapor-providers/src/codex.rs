@@ -1064,7 +1064,7 @@ pub fn build_session_handoff(
 
     if let Some(path) = source.path {
         // Another conversation never stands in for this one.
-        let found = crate::conversation::is_root_codex_rollout_for_cwd(path, cwd)
+        let found = crate::conversation::is_primary_codex_rollout(path)
             .then(|| Some((capture_watermark(path).ok()?, read_public_turns(path).ok()?)))
             .flatten();
         if let Some((mark, turns)) = found {
@@ -2411,20 +2411,25 @@ mod tests {
         assert!(missing.recent_turns.is_empty());
         assert!(missing.staged_transcript_path.is_none());
 
-        for bad in [&side_chat, &subagent, &other] {
-            let bundle = build_handoff_with_rollout(
+        let explicit = |file: &PathBuf| {
+            build_handoff_with_rollout(
                 &SessionId("explicit".into()),
                 "/work/demo",
                 &src,
                 &dst,
                 "limit",
                 &handoff_dir,
-                Some(bad),
+                Some(file),
             )
-            .unwrap();
+            .unwrap()
+        };
+        for bad in [&side_chat, &subagent] {
+            let bundle = explicit(bad);
             assert!(bundle.recent_turns.is_empty() && bundle.active_prompt.is_none());
             assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
         }
+        // The client had this one open, and works in another folder than Vapor started it in.
+        assert_eq!(explicit(&other).recent_turns[0].text, "unrelated repo work");
         let second = fs::read_to_string(&primary)
             .unwrap()
             .replace("primary release verification", "a second root");

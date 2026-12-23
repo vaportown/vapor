@@ -71,7 +71,7 @@ use vapor_providers::completed_turn::{
     AntigravityLimitSnapshot, CompletedTurn, codex_completed_turn, poll_completed_turn,
     read_limit_tail, read_turn_tail,
 };
-use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
+use vapor_providers::conversation::is_primary_codex_rollout;
 use vapor_providers::interrupted::CONTINUE_PROMPT;
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure,
@@ -6578,7 +6578,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // A final repaint invalidates the live probe. The client can
                 // exit before its next probe sees the open file.
                 .or_else(|| failures.closed_codex_path())
-                .filter(|path| is_root_codex_rollout_for_cwd(path, &self.config.cwd))
                 .map(|path| path.to_string_lossy().into_owned())
         } else {
             discover_latest_transcript(&active.account, active.provider, &self.config.cwd)
@@ -8945,24 +8944,18 @@ fn session_folders_in(cwd: &str, home: Option<&Path>) -> SessionFolders {
     own
 }
 
-/// Finds the unique root conversation file held open for writing by `pid` or its descendants.
-fn child_open_conversation(
-    pid: u32,
-    provider: ProviderKind,
-    cwd: &str,
-    profile: Option<&Path>,
-) -> Option<PathBuf> {
+/// Finds the unique root conversation file that the Codex client `pid`, or a program below it,
+/// holds open for writing.
+fn child_open_conversation(pid: u32, profile: Option<&Path>) -> Option<PathBuf> {
     // A retry shares the first query's budget on the terminal thread.
     let deadline = Instant::now() + Duration::from_millis(250);
     let files = tree_writer_scan(pid, deadline);
-    conversation_from_scan(provider, cwd, profile, files, || {
+    conversation_from_scan(profile, files, || {
         tree_writer_scan(pid, deadline).into_files()
     })
 }
 
 fn conversation_from_scan(
-    provider: ProviderKind,
-    cwd: &str,
     profile: Option<&Path>,
     files: WriterScan,
     retry: impl FnOnce() -> Option<Vec<PathBuf>>,
@@ -8972,12 +8965,11 @@ fn conversation_from_scan(
     // observations or a complete sample, even if a later scan would differ.
     let files = match files {
         WriterScan::Complete(files) => files,
-        WriterScan::Incomplete if provider == ProviderKind::Codex => retry()?,
-        WriterScan::Incomplete | WriterScan::Changed => return None,
+        WriterScan::Incomplete => retry()?,
+        WriterScan::Changed => return None,
     };
-    let path = owned_conversation(files, provider, cwd)?;
-    if provider == ProviderKind::Codex
-        && let Some(profile) = profile
+    let path = owned_conversation(files)?;
+    if let Some(profile) = profile
         && !path.starts_with(profile.join("sessions").canonicalize().ok()?)
     {
         return None;
@@ -8985,9 +8977,7 @@ fn conversation_from_scan(
     Some(path)
 }
 
-fn owned_conversation(files: Vec<PathBuf>, provider: ProviderKind, cwd: &str) -> Option<PathBuf> {
-    let expected_claude_slug =
-        (provider == ProviderKind::Claude).then(|| claude::slug_for_cwd(cwd));
+fn owned_conversation(files: Vec<PathBuf>) -> Option<PathBuf> {
     let mut selected = None;
     let mut seen = std::collections::BTreeSet::new();
 
@@ -9008,28 +8998,11 @@ fn owned_conversation(files: Vec<PathBuf>, provider: ProviderKind, cwd: &str) ->
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let keep = match provider {
-            ProviderKind::Codex => {
-                stem.starts_with("rollout-")
-                    && path
-                        .ancestors()
-                        .any(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("sessions"))
-                    && is_root_codex_rollout_for_cwd(&path, cwd)
-            }
-            ProviderKind::Claude => {
-                let slug = expected_claude_slug.as_deref().unwrap_or_default();
-                path.parent()
-                    .and_then(|dir| {
-                        let project = dir.file_name()?.to_str()?;
-                        let parent = dir.parent()?.file_name()?.to_str()?;
-                        Some(parent == "projects" && project == slug)
-                    })
-                    .unwrap_or(false)
-            }
-            // Antigravity also needs the account's brain directory and
-            // distinguishes a missing log from conflicting observations.
-            ProviderKind::Antigravity => false,
-        };
+        let keep = stem.starts_with("rollout-")
+            && path
+                .ancestors()
+                .any(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("sessions"))
+            && is_primary_codex_rollout(&path);
         // One process may serve two primary conversations. Neither the latest
         // write nor the name of the file proves which owns the visible editor.
         if keep && selected.replace(path).is_some() {
@@ -9495,12 +9468,7 @@ impl FailureReader {
     }
 
     fn current_writer(&self) -> Option<PathBuf> {
-        child_open_conversation(
-            self.child_pid?,
-            self.provider,
-            &self.cwd,
-            self.config_dir.as_deref(),
-        )
+        child_open_conversation(self.child_pid?, self.config_dir.as_deref())
     }
 
     // An earned reset can finish the session before another idle probe. Keep
@@ -9558,18 +9526,12 @@ impl FailureReader {
         self.probed_output = Some(output);
         self.probe_finished = Some(Instant::now());
         let (tx, result) = mpsc::sync_channel(1);
-        let cwd = self.cwd.clone();
         let profile = self.config_dir.clone();
         let wake = self.wake_tx.clone();
         std::thread::Builder::new()
             .name("vapor-rollout".into())
             .spawn(move || {
-                let _ = tx.send(child_open_conversation(
-                    pid,
-                    ProviderKind::Codex,
-                    &cwd,
-                    profile.as_deref(),
-                ));
+                let _ = tx.send(child_open_conversation(pid, profile.as_deref()));
                 let _ = wake.send(PtyEvent::Wake);
             })
             .ok()?;
@@ -9905,14 +9867,7 @@ impl FailureReader {
         if self.provider == ProviderKind::Codex
             && self
                 .child_pid
-                .and_then(|pid| {
-                    child_open_conversation(
-                        pid,
-                        self.provider,
-                        &self.cwd,
-                        self.config_dir.as_deref(),
-                    )
-                })
+                .and_then(|pid| child_open_conversation(pid, self.config_dir.as_deref()))
                 .as_deref()
                 != Some(path)
         {
@@ -18797,12 +18752,11 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let dir = unique_temp_dir("codex-writer");
         let sessions = dir.join("sessions");
         fs::create_dir_all(&sessions).unwrap();
-        let cwd = dir.to_str().unwrap();
         let first = sessions.join("rollout-1.jsonl");
         let second = sessions.join("rollout-2.jsonl");
         for (file, id) in [(&first, "client"), (&second, "sibling")] {
             let meta = serde_json::json!({"type":"session_meta","payload":{
-                "id":id, "cwd":cwd, "source":"cli", "thread_source":"user"
+                "id":id, "cwd":"/elsewhere", "source":"cli", "thread_source":"user"
             }});
             fs::write(file, format!("{meta}\n")).unwrap();
         }
@@ -18811,13 +18765,9 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         // A second stable read of one writer cannot settle a conflict
         // between two observations of the original tree.
         assert_eq!(
-            conversation_from_scan(
-                ProviderKind::Codex,
-                cwd,
-                Some(&dir),
-                WriterScan::Changed,
-                || panic!("conflicting observations must end this probe"),
-            ),
+            conversation_from_scan(Some(&dir), WriterScan::Changed, || {
+                panic!("conflicting observations must end this probe")
+            }),
             None
         );
         for (scans, expected) in [
@@ -18835,12 +18785,11 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 .next()
                 .unwrap()
                 .map_or(WriterScan::Incomplete, WriterScan::Complete);
-            let result =
-                conversation_from_scan(ProviderKind::Codex, cwd, Some(&dir), first, || {
-                    scans
-                        .next()
-                        .expect("must accept the result of a complete scan")
-                });
+            let result = conversation_from_scan(Some(&dir), first, || {
+                scans
+                    .next()
+                    .expect("must accept the result of a complete scan")
+            });
             assert_eq!(result, expected);
             assert_eq!(scans.len(), 0);
         }
