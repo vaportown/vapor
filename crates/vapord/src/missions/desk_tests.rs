@@ -42,6 +42,8 @@ struct World {
     used_up: bool,
     /// The logins, and when an empty one resets.
     logins: Vec<(&'static str, Option<Secs>)>,
+    /// A change since the last choice of login.
+    readiness: Option<AccountReadiness>,
     /// The login of every turn that ran.
     turns: Vec<String>,
     /// The sessions whose pane Vapor cleared.
@@ -110,6 +112,7 @@ impl Hands for Stand {
     }
 
     fn logins(&self) -> Vec<AccountRecord> {
+        let world = self.world();
         let record = |(id, _): &(&str, _)| AccountRecord {
             facets: Default::default(),
             id: AccountId((*id).into()),
@@ -118,13 +121,12 @@ impl Hands for Stand {
             host_id: None,
             pinned_host: None,
             config_dir: None,
-            readiness: AccountReadiness::Ready,
+            readiness: world.readiness.clone().unwrap_or(AccountReadiness::Ready),
             usage: None,
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
         };
-        let world = self.world();
         let known = world.logins.iter().map(record);
         known.chain(world.real.clone()).collect()
     }
@@ -617,6 +619,69 @@ fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     assert!(!bed.worker(&id).owes);
     assert_eq!(bed.worker(&id).failed, 0);
     assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
+}
+
+#[test]
+fn a_queued_manager_chooses_again_without_spending_a_turn() {
+    for removed in [false, true] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        let queued = bed.mission(&id).1.turn.unwrap();
+        assert_eq!(queued.login.0, "claude:a");
+
+        // Another turn used the rest of this login, or the person removed it.
+        if removed {
+            bed.stand.world().logins.remove(0);
+        } else {
+            bed.stand.empty(&queued.login);
+        }
+        let news = bed.desk.carry_out(think, bed.clock());
+        bed.desk.hear(news, bed.clock());
+        assert!(bed.turns().is_empty());
+        let manager = bed.mission(&id).1;
+        assert!(manager.began.is_empty());
+        assert_eq!(manager.started_through, 0);
+        assert_eq!(manager.trouble.failed, 0);
+
+        bed.wait(5);
+        assert_eq!(bed.turns(), ["claude:b"]);
+        let manager = bed.mission(&id).1;
+        assert_eq!(manager.began, [bed.now()]);
+        assert_eq!(manager.started_through, queued.read);
+    }
+}
+
+#[test]
+fn a_hold_or_sign_out_after_login_selection_stops_the_client() {
+    for readiness in [
+        AccountReadiness::Held {
+            reason: "On hold.".into(),
+        },
+        AccountReadiness::SignedOut,
+    ] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        bed.stand.world().readiness = Some(readiness);
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        let news = bed.desk.carry_out(think, bed.clock());
+        bed.desk.hear(news, bed.clock());
+        assert!(bed.turns().is_empty());
+        assert!(bed.mission(&id).1.began.is_empty());
+        bed.stand.world().readiness = None;
+        bed.wait(5);
+        assert_eq!(bed.turns(), ["claude:a"]);
+    }
 }
 
 #[test]
