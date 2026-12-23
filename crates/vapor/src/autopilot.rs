@@ -1721,7 +1721,7 @@ impl Continuation {
             && self.pending_enter.is_none()
             && draft_shown(self.prompt)
         {
-            self.pending_enter = self.entered.take().map(|(_, at, id)| (now, at, id));
+            self.entered = None;
         }
         if let Some((due, typed_ms, expected)) = &self.pending_enter {
             // Enter submits whatever the composer holds and answers whatever has focus. It
@@ -1737,7 +1737,6 @@ impl Continuation {
                 || !clear_to_submit
                 || working
                 || now.saturating_duration_since(*due) >= self.pace.answer_grace
-                    && !draft_shown(self.prompt)
             {
                 self.withheld();
                 return ContinueAction::Nothing;

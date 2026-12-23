@@ -6012,9 +6012,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
                     match sent {
                         Some(Ok(true)) if bytes == b"\r" => continuation.submitted(seen),
-                        Some(Ok(true)) => {
-                            followup.watch(CONTINUE_PROMPT, router.typing().generation);
-                        }
+                        Some(Ok(true)) => {}
                         Some(Ok(false)) | None => continuation.refused(),
                         // Part of the text can be in the editor.
                         Some(Err(_)) => continuation.withheld(),
