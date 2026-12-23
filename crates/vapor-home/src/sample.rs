@@ -109,7 +109,8 @@ pub fn evening() -> Home {
     };
     let usage = &mut home.usage;
     usage.outlook = depleted(on(1, 6));
-    usage.clients[0].outlook = depleted(on(1, 15));
+    // The work of the empty ones goes there first.
+    usage.clients[0].outlook = depleted(on(0, 22));
     usage.clients[0].next = Some("codex-ben".into());
     usage.clients[1].outlook = Outlook::Spare {
         percent: 94,

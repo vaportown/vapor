@@ -635,11 +635,11 @@ fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
     for (width, words) in [
         (
             95,
-            "Codex empty ~Fri 3pm · Antigravity 94% left · Claude back Mon 1pm",
+            "Codex empty ~10pm · Antigravity 94% left · Claude back Mon 1pm",
         ),
-        (76, "Codex ~Fri 3pm · Antigravity 94% · Claude back Mon 1pm"),
-        (50, "Cdx ~Fri · Agy 94% · Cld back Mon"),
-        (45, "Cdx ~Fri · Agy 94% · Cld 0%"),
+        (76, "Codex ~10pm · Antigravity 94% · Claude back Mon 1pm"),
+        (50, "Cdx ~10p · Agy 94% · Cld back Mon"),
+        (45, "Cdx ~10p · Agy 94% · Cld 0%"),
     ] {
         assert_eq!(heading(&part, &home, width), format!("◔ Usage  {words}"));
     }
