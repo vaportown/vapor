@@ -37,7 +37,8 @@ fn main_repository(top: &Path) -> Option<PathBuf> {
     let shared = shared.canonicalize().ok()?;
     let back = own.join(path_in(&own.join("gitdir"))?);
     let listed = own.canonicalize().ok()?.parent()? == shared.join("worktrees");
-    if !listed || back.canonicalize().ok()? != link.canonicalize().ok()? {
+    // The folders count. A `.git` can be a link to the `.git` of a true worktree.
+    if !listed || back.canonicalize().ok()? != top.canonicalize().ok()?.join(".git") {
         return None;
     }
     if shared.file_name()? == ".git" {
@@ -220,6 +221,21 @@ mod tests {
             fs::write(borrowed.join(".git"), text).unwrap();
             assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
         }
+    }
+
+    #[test]
+    fn a_link_to_the_git_file_of_a_worktree_borrows_nothing() {
+        let (_dir, at) = place("linked");
+        let (repo, tree) = (at.join("repo"), at.join("tree"));
+        link(&repo.join(".git"), &tree);
+        let borrowed = at.join("borrowed");
+        fs::create_dir_all(&borrowed).unwrap();
+        std::os::unix::fs::symlink(tree.join(".git"), borrowed.join(".git")).unwrap();
+        assert_eq!(repository_roots(&borrowed), from_ref(&borrowed));
+        // The worktree itself, reached through a link to its folder, keeps its repository.
+        let door = at.join("door");
+        std::os::unix::fs::symlink(&tree, &door).unwrap();
+        assert_eq!(repository_roots(&door), [door.clone(), repo]);
     }
 
     #[test]

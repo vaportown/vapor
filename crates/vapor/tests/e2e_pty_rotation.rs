@@ -5163,6 +5163,78 @@ perl -0777 -MIO::Select -e '
         answers_the_replacements_question(&dir, &tree.to_string_lossy(), &question);
     }
 
+    /// The session began in a plain folder, and a repository appeared around it since. The
+    /// session never worked in that one, so its root is for the person.
+    fn real_pty_a_move_leaves_a_repository_that_appeared_after_the_start() {
+        let dir = unique_temp_dir("trust-later");
+        let (root, below, _) = repository(&dir);
+        let (git, later) = (root.join(".git"), root.join("later"));
+        fs::rename(&git, &later).unwrap();
+        let pressed = dir.join("pressed");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        for (script, frame, keys) in [
+            (
+                &first,
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU),
+                dir.join("typed"),
+            ),
+            (
+                &second,
+                frame_file(&dir, "question", &claude_repository_question(&root, None)),
+                pressed.clone(),
+            ),
+        ] {
+            write_executable_script(
+                script,
+                &format!(
+                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 70\ncat '{frame}'\n\
+                     dd bs=64 count=1 of='{}' 2>/dev/null\nexit 0\n",
+                    keys.display()
+                ),
+            );
+        }
+        let store = LocalPoolStore::in_memory();
+        for (id, label) in [("claude:a", "Account A"), ("claude:b", "Account B")] {
+            let profile = dir.join(id.replace(':', "-"));
+            fs::create_dir_all(&profile).unwrap();
+            store
+                .upsert_account(make_claude_account(id, label, &profile))
+                .unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Claude, below.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-trust-later".to_string());
+        config.pace = fast_pace();
+        config.cols = 200;
+        config.admission_timeout = Duration::from_secs(2);
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "claude:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            // The limit is reported before another login is asked for.
+            .with_event_callback(move |event| {
+                if matches!(event, PoolEvent::LimitHit { .. }) {
+                    let _ = fs::rename(&later, &git);
+                }
+                sink(event);
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        assert!(root.join(".git").is_dir(), "{:?}", events.lock().unwrap());
+        // It exists only if the second client ran.
+        let pressed = fs::read(pressed).unwrap();
+        assert!(pressed.is_empty(), "{pressed:?}\n{}", screen.as_string());
+    }
+
     fn answers_the_replacements_question(dir: &Path, cwd: &str, question: &str) {
         let cfg_a = dir.join("cfg-a");
         let cfg_b = dir.join("cfg-b");
@@ -12677,6 +12749,7 @@ exit 8
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_a_move_below_the_root_answers_for_the_repository,
         real_pty_a_move_in_a_worktree_answers_for_the_main_repository,
+        real_pty_a_move_leaves_a_repository_that_appeared_after_the_start,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
         real_pty_rotation_reports_a_codex_refusal_after_enter,
         real_pty_resizes_the_attached_replacement_for_a_full_redraw,

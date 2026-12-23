@@ -700,6 +700,9 @@ struct LivePty {
     stop_screen: Cell<Option<Instant>>,
     /// The client refused a turn, and no complete frame has shown another at work since.
     refused: Cell<bool>,
+    /// The client showed its editor, a turn, or a limit, which come only after its question
+    /// about the folder. A blank or half-drawn screen says nothing about that.
+    past_launch: Cell<bool>,
     /// How long a refusal must stand beside reported work before it is taken for the limit.
     limit_background_grace: Duration,
     reported: Option<ReportedStatuses>,
@@ -1166,6 +1169,7 @@ impl LivePty {
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
             refused: Cell::new(false),
+            past_launch: Cell::new(false),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -2687,6 +2691,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// The conversation the last spawn spec placed for its launch to resume.
     placed: RefCell<Option<claude::Placement>>,
     pending_carries: RefCell<Vec<claude::StagedTreeCopy>>,
+    /// What a launch question may name, read before the first client starts.
+    own_folders: RefCell<SessionFolders>,
     transport: Arc<T>,
     releases: RefCell<Vec<JoinHandle<()>>>,
     // The login list read after acquiring a replacement also locates Claude's copies.
@@ -2752,8 +2758,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             rows: config.rows.max(1),
             cols: config.cols.max(1),
         };
+        let own_folders = RefCell::new(session_folders(&config.cwd));
         Self {
             config,
+            own_folders,
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
             tried: RefCell::new(None),
@@ -3625,7 +3633,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
-        let own = session_folders(active.provider, &self.config.cwd);
+        self.own_folders.borrow_mut().from_start = !adopted;
+        let own = self.own_folders.borrow().clone();
         let asks = self.config.auto_approve_folder && !adopted;
         let mut answerer = FolderAnswerer::new(asks, own.folders, active.started, self.config.pace)
             .for_repositories(own.roots)
@@ -6517,7 +6526,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         provider: ProviderKind,
         roots: Vec<String>,
     ) -> Option<mpsc::Receiver<Vec<String>>> {
-        if roots.is_empty() {
+        // Antigravity asks about the folder only.
+        if roots.is_empty() || provider == ProviderKind::Antigravity {
             return None;
         }
         let transport = Arc::clone(&self.transport);
@@ -6549,13 +6559,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Some(trusted)
     }
 
-    /// `worked` says that the session's client got past its own launch question, so the
-    /// person has let one work in this folder.
+    /// `worked` says that the session's client got past its own launch question, so one was
+    /// let to work in this folder.
     fn admit_replacement(&self, rep: &mut LivePty, worked: bool) -> AdmissionResult {
-        let mut own = session_folders(rep.provider, &self.config.cwd);
-        if worked {
-            own.roots.append(&mut own.other_roots);
-        }
+        let own = self.own_folders.borrow().clone().for_next_client(worked);
         wait_for_replacement_admission(
             rep,
             self.config.admission_timeout,
@@ -6981,8 +6988,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     };
 
-                    let worked = ScreenView::read(active).folder_question.is_none();
-                    let admission = self.admit_replacement(&mut rep, worked);
+                    let admission = self.admit_replacement(&mut rep, active.past_launch.get());
                     if matches!(admission, AdmissionResult::Limited(_)) {
                         self.note_limited(&rep.account, now_secs());
                     }
@@ -8680,6 +8686,11 @@ impl ScreenView {
                 && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
             mode: mode::on_screen(pty.provider, &lines),
         };
+        if view.folder_question.is_none()
+            && (screen_status(classification).is_some() || is_limit_state(classification).is_some())
+        {
+            pty.past_launch.set(true);
+        }
         let known = view.approval.is_some()
             || view.folder_question.is_some()
             || view.account_copy.is_some()
@@ -8727,46 +8738,48 @@ fn folder_request(question: &FolderQuestion) -> String {
 }
 
 /// What a launch question about a session's folder may name.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SessionFolders {
     /// The folder in every spelling a client may print: as given and resolved.
     folders: Vec<String>,
-    /// Roots of repositories that may be answered for because of the folder alone.
+    /// The folder once more, for a client that calls it a repository.
     roots: Vec<String>,
     /// Roots that need a reason: the session worked in the folder before, or the person
     /// trusts the root on another login.
     other_roots: Vec<String>,
+    /// Whether this was read when the session began. One that an update of Vapor took over
+    /// began earlier, so its work is no reason to answer for a root.
+    from_start: bool,
+}
+
+impl SessionFolders {
+    /// Where one client of the session `worked`, the next may answer for the repositories
+    /// that were there when the session began.
+    fn for_next_client(mut self, worked: bool) -> Self {
+        if worked && self.from_start {
+            self.roots.append(&mut self.other_roots);
+        }
+        self
+    }
 }
 
 /// What a launch question may name; see [`session_folders_in`].
-fn session_folders(provider: ProviderKind, cwd: &str) -> SessionFolders {
+fn session_folders(cwd: &str) -> SessionFolders {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    session_folders_in(provider, cwd, home.as_deref())
+    session_folders_in(cwd, home.as_deref())
 }
 
 /// The session's folder, and the repositories it belongs to. In a subfolder and in a
 /// worktree, Claude Code and Codex save their answer for the repository's root. The home
 /// folder, a folder above it, and the filesystem root are never such a root: a home folder
 /// kept in git is not a project, and answering for it would answer for everything.
-fn session_folders_in(provider: ProviderKind, cwd: &str, home: Option<&Path>) -> SessionFolders {
+fn session_folders_in(cwd: &str, home: Option<&Path>) -> SessionFolders {
     let add = |list: &mut Vec<String>, path: &Path| {
         let text = path.to_string_lossy().into_owned();
         if !list.contains(&text) {
             list.push(text);
         }
     };
-    let given = PathBuf::from(cwd);
-    let resolved = std::fs::canonicalize(&given).ok();
-    let mut own = SessionFolders {
-        folders: vec![cwd.to_string()],
-        ..SessionFolders::default()
-    };
-    if let Some(resolved) = &resolved {
-        add(&mut own.folders, resolved);
-    }
-    if provider == ProviderKind::Antigravity {
-        return own;
-    }
     let home = home.map(|home| std::fs::canonicalize(home).unwrap_or_else(|_| home.into()));
     // The home folder, anything above it, and the filesystem root.
     let too_wide = |root: &Path| {
@@ -8776,23 +8789,29 @@ fn session_folders_in(provider: ProviderKind, cwd: &str, home: Option<&Path>) ->
                     || std::fs::canonicalize(root).is_ok_and(|real| home.starts_with(real))
             })
     };
-    for base in std::iter::once(&given).chain(resolved.as_ref()) {
-        let roots = vapor_providers::folder_trust::repository_roots(base);
-        for (at, root) in roots.iter().enumerate() {
-            if too_wide(root) {
+    let given = PathBuf::from(cwd);
+    let resolved = std::fs::canonicalize(&given).ok();
+    let mut own = SessionFolders {
+        folders: vec![cwd.to_string()],
+        from_start: true,
+        ..SessionFolders::default()
+    };
+    if let Some(resolved) = &resolved {
+        add(&mut own.folders, resolved);
+    }
+    // It can become a repository while the session runs.
+    if !too_wide(&given) {
+        own.roots.clone_from(&own.folders);
+    }
+    for base in std::iter::once(&given).chain(&resolved) {
+        for root in vapor_providers::folder_trust::repository_roots(base) {
+            if too_wide(&root) {
                 continue;
             }
-            // Codex may be answered for the nearest repository, and every client for a
-            // root that is the session's own folder.
-            let alone = at == 0 && (provider == ProviderKind::Codex || root == base);
-            let list = if alone {
-                &mut own.roots
-            } else {
-                &mut own.other_roots
-            };
-            add(list, root);
-            if let Ok(real) = std::fs::canonicalize(root) {
-                add(list, &real);
+            for root in std::iter::once(root.clone()).chain(std::fs::canonicalize(&root)) {
+                if !own.folders.iter().any(|folder| Path::new(folder) == root) {
+                    add(&mut own.other_roots, &root);
+                }
             }
         }
     }
@@ -12394,36 +12413,36 @@ mod tests {
         fs::create_dir_all(&below).unwrap();
         fs::create_dir_all(repo.join(".git")).unwrap();
         let text = |path: &Path| path.to_string_lossy().into_owned();
-        let folders = |provider, cwd: &Path| session_folders_in(provider, &text(cwd), Some(&home));
+        let folders = |cwd: &Path| session_folders_in(&text(cwd), Some(&home));
+        // Its own folder may be called a repository, which it can also become later.
         let only = |cwd: &Path| SessionFolders {
             folders: vec![text(cwd)],
-            ..SessionFolders::default()
+            roots: vec![text(cwd)],
+            other_roots: Vec::new(),
+            from_start: true,
+        };
+        let with = |cwd: &Path, roots: &[&Path]| SessionFolders {
+            other_roots: roots.iter().map(|root| text(root)).collect(),
+            ..only(cwd)
         };
 
-        // Antigravity asks about the folder itself, never about a parent.
-        assert_eq!(folders(ProviderKind::Antigravity, &below), only(&below));
-        // Claude Code asks about the repository. The folder alone doesn't answer for it.
-        assert_eq!(
-            folders(ProviderKind::Claude, &below),
-            SessionFolders {
-                other_roots: vec![text(&repo)],
-                ..only(&below)
-            }
-        );
-        // Codex saves its answer for the repository the folder belongs to.
-        let codex = SessionFolders {
-            roots: vec![text(&repo)],
+        // The folder alone is no reason to answer for the repository around it, whichever
+        // client asks. Work in it since the session began is one.
+        let around = folders(&below);
+        assert_eq!(around, with(&below, &[&repo]));
+        assert_eq!(around.clone().for_next_client(false), around);
+        let taken_over = SessionFolders {
+            from_start: false,
+            ..around.clone()
+        };
+        assert_eq!(taken_over.clone().for_next_client(true), taken_over);
+        let worked = SessionFolders {
+            roots: vec![text(&below), text(&repo)],
             ..only(&below)
         };
-        assert_eq!(folders(ProviderKind::Codex, &below), codex);
+        assert_eq!(around.for_next_client(true), worked);
         // The root of a repository is the session's own folder.
-        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
-            let at_root = SessionFolders {
-                roots: vec![text(&repo)],
-                ..only(&repo)
-            };
-            assert_eq!(folders(provider, &repo), at_root, "{provider:?}");
-        }
+        assert_eq!(folders(&repo), only(&repo));
 
         // A worktree beside the repository belongs to the repository's root too.
         let entry = repo.join(".git").join("worktrees").join("tree");
@@ -12434,46 +12453,26 @@ mod tests {
         fs::write(entry.join("gitdir"), text(&tree.join(".git"))).unwrap();
         fs::write(tree.join(".git"), format!("gitdir: {}\n", text(&entry))).unwrap();
         let inside = tree.join("crates");
-        assert_eq!(
-            folders(ProviderKind::Claude, &inside),
-            SessionFolders {
-                other_roots: vec![text(&tree), text(&repo)],
-                ..only(&inside)
-            }
-        );
-        assert_eq!(
-            folders(ProviderKind::Codex, &inside),
-            SessionFolders {
-                roots: vec![text(&tree)],
-                other_roots: vec![text(&repo)],
-                ..only(&inside)
-            }
-        );
+        assert_eq!(folders(&inside), with(&inside, &[&tree, &repo]));
+        assert_eq!(folders(&tree), with(&tree, &[&repo]));
 
         // A home folder kept in git is not a project: a session started somewhere inside
         // it never answers for all of it.
         fs::create_dir_all(home.join(".git")).unwrap();
         let downloads = home.join("Downloads").join("unpacked");
         fs::create_dir_all(&downloads).unwrap();
-        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
-            assert_eq!(
-                folders(provider, &downloads),
-                only(&downloads),
-                "{provider:?}"
-            );
-        }
+        assert_eq!(folders(&downloads), only(&downloads));
         // Nor is anything above the home folder, however it came to hold a `.git`.
         fs::remove_dir_all(home.join(".git")).unwrap();
         fs::create_dir_all(top.join(".git")).unwrap();
-        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
-            assert_eq!(
-                folders(provider, &downloads),
-                only(&downloads),
-                "{provider:?}"
-            );
-        }
-        // Started in the home folder itself, that is the session's own folder.
-        assert_eq!(folders(ProviderKind::Codex, &home), only(&home));
+        assert_eq!(folders(&downloads), only(&downloads));
+        // Started in the home folder itself, that is the session's own folder, but no
+        // repository to answer for.
+        let at_home = SessionFolders {
+            roots: Vec::new(),
+            ..only(&home)
+        };
+        assert_eq!(folders(&home), at_home);
         let _ = fs::remove_dir_all(&top);
     }
 
@@ -13027,6 +13026,7 @@ mod tests {
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
             refused: Cell::new(false),
+            past_launch: Cell::new(false),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,

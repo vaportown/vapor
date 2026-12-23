@@ -98,7 +98,8 @@ impl FolderQuestion {
     /// `repositories` the roots the session may answer for. A question that names a root and
     /// no folder is about a folder below that root, so it has to be above the session's own.
     /// A trailing slash is ignored. Claude Code and Antigravity names are compared exactly;
-    /// Codex names are compared without whitespace and may be shortened in the middle.
+    /// Codex names are compared without whitespace. A folder's may be shortened in the
+    /// middle, a root's not.
     #[must_use]
     pub fn names_only<S: AsRef<str>>(&self, folders: &[S], repositories: &[S]) -> Option<bool> {
         if self.folder.is_none() && self.repository.is_none() {
@@ -123,6 +124,7 @@ impl FolderQuestion {
             repositories
                 .iter()
                 .any(|root| shows(name, root) && (self.folder.is_some() || holds_the_session(root)))
+                && !name.contains('…')
         });
         Some(own && covered)
     }
@@ -297,6 +299,23 @@ mod tests {
         );
         assert_eq!(
             question.names_only(&["/work/app/pkg"], &["/work/other"]),
+            Some(false)
+        );
+        // One that Codex shortened could be another repository's. Its own folder the session
+        // knows.
+        question.folder = Some("/work/…/app/pkg".into());
+        assert_eq!(
+            question.names_only(&["/work/code/app/pkg"], &["/work/code/app"]),
+            Some(false)
+        );
+        question.repository = Some("/work/code/app".into());
+        assert_eq!(
+            question.names_only(&["/work/code/app/pkg"], &["/work/code/app"]),
+            Some(true)
+        );
+        question.repository = Some("/work/…/app".into());
+        assert_eq!(
+            question.names_only(&["/work/code/app/pkg"], &["/work/code/app"]),
             Some(false)
         );
         // Codex shows a name without its whitespace.
