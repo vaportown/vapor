@@ -8,7 +8,7 @@ use crate::grid::{Grid, Safe};
 use crate::layout::{Frame, Region, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
-use crate::theme::{ACCENT, Depth, Look, Paper, Rgb, Theme};
+use crate::theme::{ACCENT, Look, Paint, Paper, Rgb, Theme};
 use crate::view::{Card, CellWidth, Form, Ground, Tone};
 use std::fmt::Write;
 use std::ops::Range;
@@ -43,14 +43,14 @@ impl Canvas {
             cursor: None,
             follows: frame.previews,
         };
+        let papers = Papers::new(theme);
+        let line = papers.own.line();
         for (x, rows) in &frame.thumbs {
             for y in rows.clone() {
-                canvas
-                    .grid
-                    .put_in(*x..x.saturating_add(1), y, &Safe::new("▕"), theme.edge());
+                let sign = Safe::new("▕");
+                canvas.grid.put_in(*x..x.saturating_add(1), y, &sign, line);
             }
         }
-        let papers = Papers::new(theme);
         let main = frame.main();
         // The mark stands beside every row of a tile, because a tile is one thing.
         let tile = main.map(|i| &frame.rows[i]);
@@ -58,10 +58,9 @@ impl Canvas {
         for (i, row) in frame.rows.iter().enumerate() {
             let y = row.y;
             let (own, ground) = papers.of(row);
-            let line = papers.own.line();
             canvas.card(row, line);
             if row.form == Form::Rule {
-                canvas.rule(row, if row.lit { theme.mark() } else { theme.edge() });
+                canvas.rule(row, if row.lit { papers.own.mark() } else { line });
             }
             let title = row.form == Form::Title;
             if let Some(look) = own.fill() {
@@ -82,7 +81,8 @@ impl Canvas {
                 canvas.cursor = row.cursor.map(|x| (x, y)).or(canvas.cursor);
                 // A corner in the color of the mark keeps the card closed.
                 let corner = signs(row.card).filter(|_| row.card.is_line());
-                Some((start, corner.map_or('▎', |[first, _]| first), theme.mark()))
+                let sign = corner.map_or('▎', |[first, _]| first);
+                Some((start, sign, papers.own.mark()))
             } else if row.marked {
                 let inside = u16::from(row.card != Card::None);
                 Some((start + inside, '▸', papers.own.look(Tone::Text)))
@@ -175,21 +175,30 @@ impl Canvas {
                 } else {
                     put(0, text, look);
                 }
-                let Some(colors) = art else { return };
-                if *tone == Tone::On && is_pill(text) && spot.width > 2 {
+                if art.is_none() {
+                    return;
+                }
+                if *tone == Tone::On
+                    && let Some(Paint::Rgb(color)) = look.paper
+                    && is_pill(text)
+                    && spot.width > 2
+                {
                     // Round ends take the place of the space on both sides.
                     for (offset, right) in [(0, false), (spot.width - 1, true)] {
                         put(offset, &Safe::new(" "), paper.plain());
-                        let color = colors.ink;
                         show(spot.x + offset, Picture::Cap { right, color });
                     }
                 }
                 let word = text.as_str().trim_start();
-                if *tone == Tone::Working && word.trim_end() == "●" && motion {
+                if *tone == Tone::Working
+                    && let Some(Paint::Rgb(color)) = look.ink
+                    && word.trim_end() == "●"
+                    && motion
+                {
                     let before = &text.as_str()[..text.as_str().len() - word.len()];
                     let dot = spot.x + before.width() as u16;
                     if let Some(x) = dot.checked_sub(1) {
-                        show(x, Picture::Glow { color: colors.ink });
+                        show(x, Picture::Glow { color });
                     }
                 }
             }
@@ -313,8 +322,7 @@ impl Painter {
     fn wipe(&mut self, (cols, rows): (u16, u16), out: &mut String) -> Canvas {
         out.push_str("\x1b[0m\x1b[2J\x1b[?25l");
         out.push_str(CLICKS);
-        if self.theme.depth == Depth::Full {
-            let Rgb([r, g, b]) = ACCENT;
+        if let Some(Paint::Rgb(Rgb([r, g, b]))) = self.theme.paper().mark().ink {
             let _ = write!(out, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x07");
         }
         self.clear_pictures(out);
@@ -431,7 +439,7 @@ mod tests {
     use super::*;
     use crate::layout::{Scroll, Stack};
     use crate::pictures::tests::Wall;
-    use crate::theme::Colors;
+    use crate::theme::{Colors, Depth};
     use crate::view::{Card, Line, Piece, Which};
     use vapor_proto::home::Client;
 
@@ -663,7 +671,7 @@ mod tests {
             }
             let canvas = Canvas::new(&frame, 7, &theme());
             let runs = canvas.grid.runs();
-            let marks = runs.iter().filter(|run| run.look == theme().mark());
+            let marks = runs.iter().filter(|run| run.look == theme().paper().mark());
             let marks: Vec<_> = marks.map(|run| run.text.clone()).collect();
             let rows = canvas.grid.text();
             let starts = rows
