@@ -399,10 +399,10 @@ impl Desk {
     /// those of other missions in the same folder.
     fn folder(&self, mission: &MissionRecord, clock: Clock) -> Folder {
         let folder = Path::new(&mission.folder);
-        match lock(&self.eyes).has_commit(folder, clock) {
-            Some(true) => return Folder::Own,
-            Some(false) => {}
-            None => return Folder::Shared { taken: true },
+        // While Git fails, nobody knows which of the two it is. Making the worker's copy fails,
+        // too, and the log says why.
+        if lock(&self.eyes).has_commit(folder, clock) != Some(false) {
+            return Folder::Own;
         }
         let Ok(all) = self.db().and_then(|db| db.managed_missions()) else {
             return Folder::Shared { taken: true };
