@@ -329,7 +329,8 @@ impl LivePty {
         }
         let frame = self.handoff_frame();
         let same = |pty: &Self| pty.handoff_frame() == frame;
-        self.ask_settings(host, answer_query, |s| s.handoff, same)
+        let allowed = self.ask_settings(host, answer_query, |s| s.handoff, same)?;
+        Ok(Some(allowed == Some(true)))
     }
 
     /// Whether the person leaves switching on. The move began with it on, so only their choice
@@ -338,8 +339,10 @@ impl LivePty {
         &mut self,
         host: &mut impl std::io::Write,
     ) -> Result<bool, String> {
-        let allowed = self.ask_settings(host, false, |s| s.switch_logins, |_| true)?;
-        Ok(allowed != Some(false))
+        let frame = self.handoff_frame();
+        let same = |pty: &Self| pty.handoff_frame() == frame;
+        let allowed = self.ask_settings(host, false, |s| s.switch_logins, same)?;
+        Ok(allowed == Some(true))
     }
 
     /// Keeps forwarding redraws while the settings worker answers.
