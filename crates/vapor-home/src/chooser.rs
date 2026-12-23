@@ -418,12 +418,14 @@ impl Chooser {
             word(tone, name, &Hit::Ultra)
         });
 
-        let does: &[(&str, Hit)] = match (ultra, cx.narrow()) {
-            _ if steps.is_empty() => &[],
-            (true, false) => &[("U ultra", Hit::Ultra), ("⇧⇥ cycle", Hit::Raise)],
-            _ => &[("⇧⇥ cycle", Hit::Raise)],
-        };
-        let mut lines = vec![Line::heading("efforts", "Effort").right(ends::keys(does))];
+        let mut does = Vec::new();
+        if ultra && !cx.narrow() {
+            does.push(("U ultra", Hit::Ultra));
+        }
+        if !steps.is_empty() {
+            does.push(("⇧⇥ cycle", Hit::Raise));
+        }
+        let mut lines = vec![Line::heading("efforts", "Effort").right(ends::keys(&does))];
         let mut row = Line {
             marked: self.at == At::Level,
             ..Line::new("effort", words)
@@ -455,7 +457,7 @@ fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
         WIDE.. => (format!("Enter {does}"), "Ctrl+S default"),
         _ => (format!("↵ {does}"), "⌃S default"),
     };
-    let mut words = ends::keys(&[(&enter, Hit::Start), (save, Hit::MakeDefault)]);
+    let mut words = ends::keys(&[(enter.as_str(), Hit::Start), (save, Hit::MakeDefault)]);
     if !cx.narrow() {
         words.insert(0, Piece::new(Tone::Dim, "arrows · "));
     }

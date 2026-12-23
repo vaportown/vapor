@@ -12,8 +12,8 @@ use crate::ends;
 use crate::names::{self, Word};
 use crate::picker::{self, Folders, Hit, Pick, around};
 use crate::view::{
-    CHOICE, CellWidth, Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone,
-    Which, cut, wrap,
+    CHOICE, Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut,
+    wrap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1083,6 +1083,7 @@ mod tests {
     use crate::layout::{Margins, Scroll, Stack, What};
     use crate::picker::tests::sample;
     use crate::sample::{NOW, first_run};
+    use crate::view::CellWidth;
     use proptest::prelude::*;
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, Refusal, Room};

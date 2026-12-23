@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
 use vapor_core::strength;
-use vapor_core::usage_outlook::{back, client_left, when};
+use vapor_core::usage_outlook::{back, when};
 use vapor_proto::home::{
-    Choice, Client, Effort, Family, Home, Login, LoginState, Model, ModelRow, Room, Target, Window,
+    Choice, Client, Effort, Family, Home, Login, LoginState, Model, Room, Target, Window,
 };
 
 /// How many earlier choices the list of models offers.
