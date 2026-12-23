@@ -21,11 +21,6 @@ impl DaemonState {
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {
         crate::spawn_background(keep::keep(self.clone()))
     }
-
-    /// Whether this daemon records a registered type of event.
-    pub(crate) fn records_event_type(&self, name: &str) -> bool {
-        vapor_events::lookup(name).is_some_and(|(_, spec)| spec.emitted)
-    }
 }
 
 // ---- What other files still call for the Missions before 0.8. They have no passes any more. ----

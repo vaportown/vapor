@@ -7,8 +7,6 @@ pub(crate) mod archive;
 mod browser_needs;
 #[cfg(test)]
 mod codex_reset_tests;
-mod confirmed_focus;
-pub(crate) use confirmed_focus::ConfirmedFocus;
 mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
@@ -23,32 +21,29 @@ mod summary_capacity_tests;
 #[cfg(test)]
 mod trail_lease_tests;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
 use vapor_core::{
     DEFAULT_MAX_PANES_PER_WINDOW, NameSignals, PoolLedger, RemoveAccountError, RexSessionInfo,
-    RouteOverride, RoutePlacement, RoutePlan, RoutingConfig, RoutingPolicy, apply_route_override,
-    builtin_session_name, extract_at_project, make_pane_slug, resolve_dispatch_with_config,
-    tidy_title,
+    RoutePlacement, RoutePlan, RoutingConfig, RoutingPolicy, builtin_session_name,
+    extract_at_project, make_pane_slug, resolve_dispatch_with_config,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
     AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse,
     FocusTaskResponse, HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken,
-    NameTaskOutput, PluginActionRequest, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo,
-    ProviderKind, TaskOrigin, TaskRecord, TaskState,
+    PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
 
-use crate::plugins::{PluginRegistry, default_plugins_dir, name_answer_text, task_env, wire_word};
+use crate::plugins::PluginRegistry;
 use crate::rex_client::{BlockProcess, CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
@@ -119,12 +114,6 @@ const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How long a `name_task` plugin may take. Naming never holds anything up, so this is
 /// generous enough for a plugin that asks a model. A timeout preserves an established name.
 const NAME_TASK_PLUGIN_TIMEOUT: Duration = Duration::from_secs(10);
-/// The least time between two automatic renames of one task. A title that changes sooner
-/// waits, and the newest one is applied when the time is up.
-const AUTO_RENAME_INTERVAL: Duration = Duration::from_secs(5);
-/// A task first heard of this long after it was created was not just created (it was loaded
-/// from disk after a restart).
-const CREATED_WINDOW_SECS: u64 = 10;
 /// The most finished panes checked for reuse on one dispatch.
 const MAX_REUSE_CHECKS: usize = 8;
 const MAX_SCANNED_PROJECTS: usize = 200;
@@ -229,11 +218,6 @@ fn local_host_id() -> HostId {
     HostId(local_hostname())
 }
 
-fn default_plugin_registry() -> Arc<PluginRegistry> {
-    let dir = default_plugins_dir(&default_home_dir());
-    Arc::new(PluginRegistry::load_from_dir(&dir))
-}
-
 /// Error returned by [`DaemonState::remove_account`].
 #[derive(Debug)]
 pub enum RemoveAccountStateError {
@@ -255,9 +239,8 @@ pub(crate) struct Keyed {
     pub(crate) id: String,
     pub(crate) facets: BTreeMap<String, serde_json::Value>,
     pub(crate) record: RecordKeyed,
-    /// Launch exactly where the request says (its cwd and provider): no routing rule or
-    /// `route_dispatch` plugin may move it. A resumed conversation lives in one folder
-    /// and runs on one client.
+    /// Launch exactly where the request says (its cwd and provider): no routing rule may
+    /// move it. A resumed conversation lives in one folder and runs on one client.
     pub(crate) fixed_route: bool,
 }
 
@@ -278,7 +261,6 @@ struct RoutedLaunch {
         vapor_store::session_views::DispatchKey,
         vapor_proto::dispatch::ReceiptAction,
     )>,
-    attached_file: Option<vapor_files::FileId>,
 }
 
 /// Error returned by [`DaemonState::dispatch_task`].
@@ -325,7 +307,29 @@ impl std::error::Error for FocusError {}
 enum FocusSelection {
     Session,
     Pane,
-    Confirmed(Box<ConfirmedFocus>),
+}
+
+impl FocusSelection {
+    fn execute(
+        &self,
+        owner: &DaemonState,
+        task: &TaskRecord,
+    ) -> Result<FocusTaskResponse, FocusError> {
+        let rex = &owner.inner.rex_client;
+        match self {
+            Self::Session => rex
+                .focus_block(
+                    &task.rex_session,
+                    task.rex_window.as_deref(),
+                    task.rex_block.as_deref(),
+                )
+                .map_err(FocusError::Failed),
+            Self::Pane => {
+                let block = task.rex_block.as_deref().ok_or(FocusError::Changed)?;
+                rex.focus_exact_block(block).map_err(FocusError::Failed)
+            }
+        }
+    }
 }
 
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
@@ -334,122 +338,13 @@ pub struct DaemonState {
     inner: Arc<DaemonStateInner>,
 }
 
-/// What the daemon remembers about a task's name while it runs. Not persisted: after a
-/// restart the wrapper's next title report fills it in again.
-#[derive(Debug, Clone, Default)]
-struct NamingNote {
-    /// The window title the client last set, as the wrapper reported it.
-    terminal_title: Option<String>,
-    last_auto_rename: Option<Instant>,
-    /// A rename is already waiting for [`AUTO_RENAME_INTERVAL`] to pass.
-    flush_scheduled: bool,
-    /// Most recent automatic evaluation, including a newer terminal-title signal.
-    auto_generation: u64,
-    art_generation: u64,
-    /// At most one delayed redaction retry for this task. New signals update its work.
-    name_retry: Option<PendingNameRetry>,
-}
-
-#[derive(Debug, Clone)]
-struct PendingNameRetry {
-    timer: Arc<()>,
-    epoch: u64,
-    reason: &'static str,
-}
-
-impl NamingNote {
-    /// Return a new timer only if no existing timer can run this evaluation.
-    fn queue_retry(&mut self, epoch: u64, reason: &'static str) -> Option<Arc<()>> {
-        if self.auto_generation != epoch {
-            return None;
-        }
-        if let Some(pending) = &mut self.name_retry {
-            pending.epoch = epoch;
-            pending.reason = reason;
-            return None;
-        }
-        let timer = Arc::new(());
-        self.name_retry = Some(PendingNameRetry {
-            timer: timer.clone(),
-            epoch,
-            reason,
-        });
-        Some(timer)
-    }
-
-    fn take_retry(&mut self, timer: &Arc<()>) -> Option<&'static str> {
-        // Removing a task drops its note. An older timer cannot take a new task's work.
-        let pending = self
-            .name_retry
-            .take_if(|pending| Arc::ptr_eq(&pending.timer, timer))?;
-        (pending.epoch == self.auto_generation).then_some(pending.reason)
-    }
-}
-
-/// How a task last looked to plugins, to tell what changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SeenTask {
-    state: TaskState,
-    needs_you: bool,
-    title: String,
-}
-
-impl SeenTask {
-    fn of(task: &TaskRecord) -> Self {
-        Self {
-            state: task.state,
-            needs_you: task.attention.is_some(),
-            title: task.title.clone(),
-        }
-    }
-}
-
-/// The `task_lifecycle` transitions between how a task last looked and how it looks now.
-/// `previous` is `None` for a task not seen before; it counts as created only when
-/// `just_created` (a task loaded from disk is not new).
-fn lifecycle_transitions(
-    previous: Option<&SeenTask>,
-    task: &TaskRecord,
-    just_created: bool,
-) -> Vec<&'static str> {
-    let Some(previous) = previous else {
-        return if just_created {
-            vec!["created"]
-        } else {
-            Vec::new()
-        };
-    };
-    let mut transitions = Vec::new();
-    if previous.title != task.title {
-        transitions.push("renamed");
-    }
-    if previous.state != task.state {
-        transitions.push("state_changed");
-        match task.state {
-            TaskState::Idle => transitions.push("idle"),
-            TaskState::Exited | TaskState::Failed
-                if !matches!(previous.state, TaskState::Exited | TaskState::Failed) =>
-            {
-                transitions.push("exited");
-            }
-            _ => {}
-        }
-    }
-    if task.attention.is_some() && !previous.needs_you {
-        transitions.push("needs_you");
-    }
-    transitions
-}
-
 struct RuntimeNotes {
     /// Wakes the feed of every open screen.
     home: crate::home::Signal,
     home_kept: crate::home::sessions::Kept,
     health: health::Health,
-    file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     summary_checks: crate::prompt_history::summary_policy::automatic::check::Checks,
-    writing_choices: crate::writing_links::Choices,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
     limit_persist_pending: std::sync::atomic::AtomicBool,
@@ -470,10 +365,6 @@ struct RuntimeNotes {
     database: StdMutex<Option<VaporStore>>,
     /// `search.db` beside `vapor.db`, opened on first use.
     search: std::sync::OnceLock<Arc<vapor_search::SearchHandle>>,
-    naming: StdMutex<HashMap<String, NamingNote>>,
-    seen: StdMutex<HashMap<String, SeenTask>>,
-    /// The least time between two automatic renames of one task, in milliseconds.
-    auto_rename_interval_ms: AtomicU64,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
@@ -483,11 +374,8 @@ struct RuntimeNotes {
     reset_checks: Arc<reset_checks::Checks>,
     browser_reset_lock: Mutex<()>,
     event_log: crate::events_v2::EventLogNotes,
-    triggers: crate::triggers_v2::TriggerNotes,
     tokens: crate::tokens::TokenNotes,
     notifications: crate::notifications_v2::NotificationNotes,
-    presence: crate::presence::PresenceNotes,
-    attention: crate::attention::AttentionNotes,
     browser: browser_needs::BrowserNeeds,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
@@ -513,8 +401,18 @@ struct RuntimeNotes {
     focus_requests: AtomicU64,
     /// The `routing.scoped` switch and what it last read.
     scoped: crate::scoped_settings::ScopedNotes,
-    /// The `connections` switch and the secret store once it is opened.
-    connections: crate::connections::ConnectionNotes,
+}
+
+pub(crate) struct NoTriggers {
+    pub(crate) runs: NoRuns,
+}
+
+pub(crate) struct NoRuns;
+
+impl NoRuns {
+    pub(crate) fn running(&self) -> usize {
+        0
+    }
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -544,10 +442,8 @@ impl Default for RuntimeNotes {
             native_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
             conversation_resume_lock: Mutex::default(),
-            file_upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             chapter_reads: Default::default(),
             summary_checks: Default::default(),
-            writing_choices: Default::default(),
             limit_persist_pending: std::sync::atomic::AtomicBool::new(false),
             applying_reports: tokio::sync::Mutex::new(()),
             local_leases: LocalLeases::default(),
@@ -558,9 +454,6 @@ impl Default for RuntimeNotes {
             missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
             mission_meter: tokio::sync::Notify::new(),
-            naming: StdMutex::default(),
-            seen: StdMutex::default(),
-            auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
             #[cfg(test)]
             skip_auto_name: false.into(),
             panes: Default::default(),
@@ -572,11 +465,8 @@ impl Default for RuntimeNotes {
             reset_checks: Arc::default(),
             browser_reset_lock: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
-            triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
             notifications: crate::notifications_v2::NotificationNotes::default(),
-            presence: crate::presence::PresenceNotes::default(),
-            attention: crate::attention::AttentionNotes::default(),
             browser: browser_needs::BrowserNeeds::default(),
             reports: StdMutex::default(),
             approval_order: StdMutex::default(),
@@ -590,19 +480,8 @@ impl Default for RuntimeNotes {
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
             scoped: crate::scoped_settings::ScopedNotes::from_env(),
-            connections: crate::connections::ConnectionNotes::from_env(),
         }
     }
-}
-
-/// Input of the `name_task` capability.
-#[derive(Serialize, Deserialize)]
-struct NameTaskPluginRequest<'a> {
-    action: Cow<'a, str>,
-    /// A session starts, reports a terminal title, or finishes a turn.
-    reason: Cow<'a, str>,
-    task: Cow<'a, TaskRecord>,
-    signals: Cow<'a, NameSignals>,
 }
 
 /// The name a task falls back to when nothing better is known: its prompt's slug, or its
@@ -616,6 +495,22 @@ fn base_title(task: &TaskRecord) -> String {
         return folder.unwrap_or_else(|| task.cwd.clone());
     }
     make_pane_slug(extract_at_project(&task.prompt).1)
+}
+
+/// A better name for a session that still has its first title: what its client wrote on the
+/// terminal, or the start of its prompt. A session that has a name keeps it.
+fn first_name(task: &TaskRecord, terminal_title: Option<&str>) -> Option<String> {
+    if !task.title.trim().is_empty() && task.title != base_title(task) {
+        return None;
+    }
+    builtin_session_name(&NameSignals {
+        terminal_title: terminal_title.map(str::to_owned),
+        // Rex shows the title, and a prompt may begin with a key or a password.
+        prompt: vapor_search::history::scrub(&task.prompt),
+        cwd: task.cwd.clone(),
+        ..NameSignals::default()
+    })
+    .filter(|title| *title != task.title)
 }
 
 /// Check one project against its canonical directory without listing any others.
@@ -683,24 +578,6 @@ fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
     state_path.map(|p| p.with_file_name("tasks.json"))
 }
 
-fn sanitize_bucket_label(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut prev_dash = false;
-    for c in input.chars() {
-        if out.len() >= 64 {
-            break;
-        }
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-            prev_dash = false;
-        } else if matches!(c, '-' | '_' | '.' | ' ') && !out.is_empty() && !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    out.trim_end_matches('-').to_string()
-}
-
 fn window_in_bucket_family(window: &vapor_core::RexWindowInfo, base_window: &str) -> bool {
     let Some(label) = window.label.as_deref() else {
         return false;
@@ -725,7 +602,7 @@ impl DaemonState {
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let tasks_path = derive_tasks_path(state_path.as_deref());
-        let state = Self {
+        Self {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::default(),
                 ledger: Arc::new(RwLock::new(PoolLedger::new())),
@@ -735,7 +612,7 @@ impl DaemonState {
                 state_path,
                 tasks_path,
                 reset_hook,
-                plugins: default_plugin_registry(),
+                plugins: Arc::default(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
                 host_id: local_host_id(),
@@ -744,9 +621,7 @@ impl DaemonState {
                 dispatch_lock: Arc::new(Mutex::default()),
                 probe_lock: Arc::default(),
             }),
-        };
-        state.wake_on_freed_sessions();
-        state
+        }
     }
 
     /// The approval requests reported for the session with record or wrapper id `id`,
@@ -886,15 +761,6 @@ impl DaemonState {
     pub(crate) fn reload_tasks(&self) {
         let db = self.vapor_store().unwrap();
         *self.inner.tasks.write().unwrap() = TaskStore::from_database(&db).unwrap();
-        self.wake_on_freed_sessions();
-    }
-
-    /// Has the session table wake the trigger evaluator when a session a trigger
-    /// started stops running.
-    fn wake_on_freed_sessions(&self) {
-        if let Ok(mut tasks) = self.inner.tasks.write() {
-            tasks.set_wake(Arc::clone(&self.triggers().runs.freed));
-        }
     }
 
     /// A new daemon in this test process that opens the same database as `self`,
@@ -984,7 +850,7 @@ impl DaemonState {
                 state_path,
                 tasks_path,
                 reset_hook,
-                plugins: default_plugin_registry(),
+                plugins: Arc::default(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
                 host_id,
@@ -1003,32 +869,7 @@ impl DaemonState {
                 .map_err(|_| io::Error::other("task store poisoned"))? =
                 TaskStore::from_database(&db)?;
         }
-        state.wake_on_freed_sessions();
         Ok(state)
-    }
-
-    /// Replaces the active `PluginRegistry` on this `DaemonState`.
-    pub fn with_plugins(self, plugins: PluginRegistry) -> Self {
-        Self {
-            inner: Arc::new(DaemonStateInner {
-                runtime: Arc::clone(&self.inner.runtime),
-                ledger: Arc::clone(&self.inner.ledger),
-                tasks: Arc::clone(&self.inner.tasks),
-                policy: self.inner.policy.clone(),
-                events: self.inner.events.clone(),
-                state_path: self.inner.state_path.clone(),
-                tasks_path: self.inner.tasks_path.clone(),
-                reset_hook: self.inner.reset_hook.clone(),
-                plugins: Arc::new(plugins),
-                rex_client: Arc::clone(&self.inner.rex_client),
-                home_dir: self.inner.home_dir.clone(),
-                host_id: self.inner.host_id.clone(),
-                persist_lock: Arc::clone(&self.inner.persist_lock),
-                tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
-                dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
-                probe_lock: Arc::clone(&self.inner.probe_lock),
-            }),
-        }
     }
 
     /// Replaces the active `RexClient` implementation (e.g., injecting a mock in tests).
@@ -1103,10 +944,6 @@ impl DaemonState {
         }
     }
 
-    pub(crate) fn writing_choices(&self) -> &crate::writing_links::Choices {
-        &self.inner.runtime.writing_choices
-    }
-
     /// Returns this daemon's local `HostId`.
     pub fn host_id(&self) -> &HostId {
         &self.inner.host_id
@@ -1159,9 +996,10 @@ impl DaemonState {
         &self.inner.runtime.chapter_reads
     }
 
-    /// All listeners for this daemon share one bound on concurrent blocking file writers.
-    pub(crate) fn file_upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
-        Arc::clone(&self.inner.runtime.file_upload_slots)
+    /// `update.rs` still adds up the runs of triggers, which are gone. This goes with
+    /// that call.
+    pub(crate) fn triggers(&self) -> NoTriggers {
+        NoTriggers { runs: NoRuns }
     }
 
     /// The landing supervisor's in-memory notes.
@@ -1208,11 +1046,6 @@ impl DaemonState {
         true
     }
 
-    /// The trigger evaluator's in-memory notes.
-    pub(crate) fn triggers(&self) -> &crate::triggers_v2::TriggerNotes {
-        &self.inner.runtime.triggers
-    }
-
     /// The wrapper and session tokens this daemon issued.
     pub(crate) fn tokens(&self) -> &crate::tokens::TokenNotes {
         &self.inner.runtime.tokens
@@ -1233,16 +1066,6 @@ impl DaemonState {
         &self.inner.runtime.notifications
     }
 
-    /// The latest presence reading of the person at this host.
-    pub(crate) fn presence(&self) -> &crate::presence::PresenceNotes {
-        &self.inner.runtime.presence
-    }
-
-    /// The line of programs that want the person's attention at this host.
-    pub(crate) fn attention(&self) -> &crate::attention::AttentionNotes {
-        &self.inner.runtime.attention
-    }
-
     /// The lock one wrapper report holds while it is checked and applied.
     pub(crate) fn report_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.inner
@@ -1261,7 +1084,7 @@ impl DaemonState {
     }
 
     /// Broadcasts `event` on the live event channel, updates any linked task record,
-    /// and fans it out to subscribed plugins.
+    /// and wakes every open screen.
     pub fn emit_event(&self, event: PoolEvent) {
         self.emit_event_as(event, vapor_events::Origin::INTERNAL);
     }
@@ -1301,7 +1124,6 @@ impl DaemonState {
             vapor_events::Origin::INTERNAL,
             record,
             Some(id),
-            true,
             &deadline,
         )
     }
@@ -1460,26 +1282,13 @@ impl DaemonState {
             self.event_log().note_wait("order");
             self.publish_order()
         });
-        // One deadline for the lookup and the append together. It starts after the
-        // wait on the session table above for the same reason.
+        // The append's deadline starts after the wait on the session table above for the
+        // same reason.
         let deadline = self.event_log().deadline();
-        // The origin the event is recorded with, which the change it causes follows:
-        // a started session's events lead back to the firing that started it.
-        let origin =
-            crate::events_v2::effective_origin(self, &event, origin, record.as_deref(), &deadline);
         let seq = if host_local {
-            crate::events_v2::record_with(
-                self,
-                &event,
-                origin,
-                record.as_deref(),
-                id,
-                false,
-                &deadline,
-            )
+            crate::events_v2::record_with(self, &event, origin, record.as_deref(), id, &deadline)
         } else {
-            // The origin is resolved, so the log does not look it up a second time.
-            self.broadcast_with(event, origin, record.as_deref(), id, false, &deadline)
+            self.broadcast_with(event, origin, record.as_deref(), id, &deadline)
         };
         drop(order);
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
@@ -1504,8 +1313,6 @@ impl DaemonState {
                 if let Ok(mut store) = self.inner.tasks.write() {
                     store.remove(&task.id);
                 }
-                // The row goes away, but plugins still hear that the session ended.
-                self.note_lifecycle(&task);
                 self.publish_removal(&task.id, caused);
             } else {
                 self.publish_session(&task.id, caused);
@@ -1522,16 +1329,14 @@ impl DaemonState {
         Ok((seq, record))
     }
 
-    /// Sends an event to plugins and live subscribers, and tells `task_lifecycle` plugins
-    /// what changed about a task.
+    /// Sends an event to live subscribers.
     fn publish(&self, event: PoolEvent) {
         self.publish_as(event, vapor_events::Origin::INTERNAL, None, None);
     }
 
     /// [`Self::publish`], recording the event in the log first, so the log holds it
     /// before any reader is told. Returns its position in the log, if it has one.
-    /// The broadcast itself is unchanged: v1 subscribers and plugins receive the same
-    /// `PoolEvent` they always have. Never call it holding the session table's lock.
+    /// Never call it holding the session table's lock.
     ///
     /// A session update or removal is published under the publish order lock (see
     /// [`crate::events_v2::EventLogNotes`]). The daemon's own session changes go through
@@ -1580,7 +1385,7 @@ impl DaemonState {
         id: Option<&str>,
     ) -> Option<u64> {
         let deadline = self.event_log().deadline();
-        self.broadcast_with(event, origin, session, id, true, &deadline)
+        self.broadcast_with(event, origin, session, id, &deadline)
     }
 
     fn broadcast_with(
@@ -1589,27 +1394,13 @@ impl DaemonState {
         origin: vapor_events::Origin,
         session: Option<&str>,
         id: Option<&str>,
-        resolve: bool,
         deadline: &vapor_store::Deadline,
     ) -> Option<u64> {
-        let seq =
-            crate::events_v2::record_with(self, &event, origin, session, id, resolve, deadline);
-        match &event {
-            PoolEvent::TaskUpdated(task) => {
-                crate::home::sessions::note(self, task);
-                self.note_lifecycle(task);
-            }
-            PoolEvent::TaskRemoved { task_id } => {
-                if let Ok(mut seen) = self.inner.runtime.seen.lock() {
-                    seen.remove(task_id);
-                }
-                if let Ok(mut naming) = self.inner.runtime.naming.lock() {
-                    naming.remove(task_id);
-                }
-            }
-            _ => {}
+        let seq = crate::events_v2::record_with(self, &event, origin, session, id, deadline);
+        if let PoolEvent::TaskUpdated(task) = &event {
+            crate::home::sessions::note(self, task);
+            self.name_session(task, None);
         }
-        self.inner.plugins.dispatch_event(&event);
         let _ = self.inner.events.send(event);
         crate::home::touch(self);
         seq
@@ -1664,466 +1455,32 @@ impl DaemonState {
             .0
     }
 
-    /// Works out what changed about `task` since plugins last saw it and sends each change
-    /// as a `task_lifecycle` event. Fire and forget: nothing waits on a plugin.
-    fn note_lifecycle(&self, task: &TaskRecord) {
-        let previous = match self.inner.runtime.seen.lock() {
-            Ok(mut seen) => seen.insert(task.id.clone(), SeenTask::of(task)),
-            Err(_) => return,
-        };
-        let just_created =
-            Self::now_secs().saturating_sub(task.created_at_secs) <= CREATED_WINDOW_SECS;
-        let transitions = lifecycle_transitions(previous.as_ref(), task, just_created);
-        if transitions.is_empty() {
-            return;
-        }
-        // Ask on creation and turn completion. Restoration and remote updates never schedule
-        // model work for another host's session.
-        if transitions.iter().any(|t| matches!(*t, "created" | "idle"))
-            && task.host_id.as_ref().is_none_or(|id| id == self.host_id())
-            && (!task.prompt.trim().is_empty()
-                || self
-                    .inner
-                    .plugins
-                    .active_capability_plugin("name_task")
-                    .is_some())
-        {
-            let reason = if transitions.contains(&"created") {
-                "created"
-            } else {
-                "idle"
-            };
-            self.schedule_auto_name(task.id.clone(), reason, Duration::ZERO);
-        }
-        if !self.inner.plugins.has_subscriber("task_lifecycle") {
-            return;
-        }
-        let terminal_title = self.terminal_title_of(&task.id);
-        for transition in transitions {
-            let payload = serde_json::json!({
-                "event": "task_lifecycle",
-                "transition": transition,
-                "task": task,
-                "previous_state": previous.as_ref().map(|seen| seen.state),
-                "previous_title": previous.as_ref().map(|seen| seen.title.as_str()),
-                "terminal_title": terminal_title,
-            });
-            let mut env = task_env(task);
-            env.push(("VAPOR_TRANSITION".to_string(), transition.to_string()));
-            env.push((
-                "VAPOR_TERMINAL_TITLE".to_string(),
-                terminal_title.clone().unwrap_or_default(),
-            ));
-            self.inner
-                .plugins
-                .dispatch_payload("task_lifecycle", payload.to_string(), env);
-        }
-    }
-
-    pub(crate) fn terminal_title_of(&self, task_id: &str) -> Option<String> {
-        self.inner
-            .runtime
-            .naming
-            .lock()
-            .ok()?
-            .get(task_id)?
-            .terminal_title
-            .clone()
-    }
-
-    /// Keep reporting the live window title to extensions. The built-in
-    /// namer can replace the launch placeholder only once.
+    /// The client wrote a title on its terminal. It names a session that has no name yet.
     fn observe_terminal_title(&self, session_id: &vapor_proto::SessionId, title: &str) {
-        let Some(task) = self.newest_wrapper_task(&session_id.0, |_| true) else {
-            return;
-        };
-        let title = title.trim();
-        let changed = match self.inner.runtime.naming.lock() {
-            Ok(mut naming) => {
-                let note = naming.entry(task.id.clone()).or_default();
-                let new = (!title.is_empty()).then(|| title.to_string());
-                let changed = note.terminal_title != new;
-                note.terminal_title = new;
-                changed
-            }
-            Err(_) => false,
-        };
-        if changed {
-            self.schedule_auto_name(task.id, "terminal_title", Duration::ZERO);
+        if let Some(task) = self.newest_wrapper_task(&session_id.0, |_| true) {
+            self.name_session(&task, Some(title));
         }
     }
 
-    /// Names `task_id` automatically after `delay`, off the caller's path.
-    fn schedule_auto_name(&self, task_id: String, reason: &'static str, delay: Duration) {
+    /// Names a session on this host that still has its first title. The change runs on its
+    /// own, because this is called while an event goes out.
+    fn name_session(&self, task: &TaskRecord, terminal_title: Option<&str>) {
         #[cfg(test)]
         if self.inner.runtime.skip_auto_name.load(Ordering::Relaxed) {
             return;
         }
-        if tokio::runtime::Handle::try_current().is_err() {
-            return;
-        }
-        let state = self.clone();
-        spawn_background(async move {
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-                if let Ok(mut naming) = state.inner.runtime.naming.lock()
-                    && let Some(note) = naming.get_mut(&task_id)
-                {
-                    note.flush_scheduled = false;
-                }
-            }
-            state.auto_name_task(&task_id, reason, None).await;
-        });
-    }
-
-    /// Give the helper a checked copy. Keep the underlying session and its identity
-    /// intact. Check the answer against the current registrations after the await.
-    async fn propose_task_name(
-        &self,
-        task: &TaskRecord,
-        reason: &str,
-        established: bool,
-    ) -> io::Result<NameTaskOutput> {
-        let signals = NameSignals {
-            terminal_title: self.terminal_title_of(&task.id),
-            prompt: task.prompt.clone(),
-            cwd: task.cwd.clone(),
-            headline: task.headline.clone(),
-            state: wire_word(&task.state),
-        };
-        let mut request = NameTaskPluginRequest {
-            action: Cow::Borrowed("name_task"),
-            reason: Cow::Borrowed(reason),
-            task: Cow::Borrowed(task),
-            signals: Cow::Borrowed(&signals),
-        };
-        let context = if self.connections_on() {
-            let checked = self
-                .checked_name_data(serde_json::to_value(&request)?)
-                .await?;
-            request = serde_json::from_value(checked.clone()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "The name request could not be checked.",
-                )
-            })?;
-            Some(checked)
-        } else {
-            None
-        };
-        let answer = self
-            .name_from_helpers(&request, context, established)
-            .await?;
-        if self.connections_on() {
-            let data = self
-                .checked_name_data(serde_json::to_value(answer)?)
-                .await?;
-            return Ok(serde_json::from_value(data)?);
-        }
-        Ok(answer)
-    }
-
-    async fn checked_tidy_name(&self, raw: String) -> io::Result<Option<String>> {
-        let raw = self.checked_name_text(raw).await?;
-        match tidy_title(&raw) {
-            Some(clean) if clean != raw => self.checked_name_text(clean).await.map(Some),
-            other => Ok(other),
-        }
-    }
-
-    async fn name_from_helpers(
-        &self,
-        request: &NameTaskPluginRequest<'_>,
-        checked_context: Option<serde_json::Value>,
-        established: bool,
-    ) -> io::Result<NameTaskOutput> {
-        let task = request.task.as_ref();
-        let signals = request.signals.as_ref();
-        let reason = request.reason.as_ref();
-        let normalized = task.title.is_empty() || task.title == base_title(task);
-        let native = signals
-            .terminal_title
-            .as_deref()
-            .and_then(|title| vapor_core::clean_terminal_title(title, &signals.cwd));
-        // A failed or empty hook never opts a named session back into
-        // automatic naming. Decide this from the original task, before
-        // redaction can turn two different titles into the same text.
-        let fallback = || {
-            if established {
-                None
-            } else if normalized {
-                builtin_session_name(signals)
-            } else {
-                native.clone()
-            }
-        };
-        // Preserve the checked field order in the actual hook input.
-        let payload = match &checked_context {
-            Some(context) => serde_json::to_string(context),
-            None => serde_json::to_string(request),
-        };
-        if let Ok(payload) = payload {
-            let mut env = task_env(task);
-            env.push((
-                "VAPOR_TERMINAL_TITLE".to_string(),
-                signals.terminal_title.clone().unwrap_or_default(),
-            ));
-            env.push(("VAPOR_NAME_REASON".to_string(), reason.to_string()));
-            if self.connections_on() {
-                // Environment conversion removes NULs and limits byte length.
-                // Check the actual strings that will be given to the hook.
-                let fields: BTreeMap<_, _> = env.into_iter().collect();
-                let checked = self
-                    .checked_name_data(serde_json::to_value(fields)?)
-                    .await?;
-                env = serde_json::from_value::<BTreeMap<String, String>>(checked)?
-                    .into_iter()
-                    .collect();
-            }
-            match self
-                .inner
-                .plugins
-                .invoke_raw_action("name_task", payload, env, Some(NAME_TASK_PLUGIN_TIMEOUT))
-                .await
-            {
-                Some(Ok((plugin, stdout))) => match name_answer_text(&stdout) {
-                    Ok(raw) => {
-                        let title = match raw {
-                            Some(raw) => self.checked_tidy_name(raw).await?,
-                            None => None,
-                        };
-                        return Ok(NameTaskOutput {
-                            title,
-                            ..Default::default()
-                        });
-                    }
-                    Err(err) => {
-                        let err = format!("plugin '{plugin}' gave an unusable name: {err}");
-                        self.inner.plugins.record_failure(&plugin, &err);
-                        eprintln!(
-                            "vapord: {err}. {}",
-                            crate::plugin_host::name_fallback_message(established)
-                        );
-                    }
-                },
-                Some(Err(err)) => {
-                    eprintln!(
-                        "vapord: name_task plugin failed ({err}). {}",
-                        crate::plugin_host::name_fallback_message(established)
-                    );
-                }
-                None => {}
-            }
-        }
-        if let Ok(db) = self.vapor_store()
-            && let Some(context) = checked_context.or_else(|| serde_json::to_value(request).ok())
-        {
-            let result = crate::blocking::run(move || {
-                let mut answer =
-                    crate::plugin_host::plugin_name(&db, context, established)?.unwrap_or_default();
-                // The generator persists its own bytes before publishing metadata. For an
-                // existing plugin-supplied reference, accept only an available PNG.
-                if answer.use_local_icon
-                    || answer
-                        .facets
-                        .get("session-art")
-                        .and_then(|art| art["icon_sha256"].as_str())
-                        .is_some_and(|sha| {
-                            !db.get_blob(sha)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|b| b.mime == "image/png")
-                        })
-                {
-                    answer.facets.remove("session-art");
-                }
-                Ok::<_, String>(answer)
-            })
-            .await;
-            let result = result.map_err(|e| e.to_string()).and_then(|r| r);
-            if let Err(cause) = &result {
-                crate::plugin_host::warn_name_fallback(cause, established);
-            }
-            if let Ok(mut answer) = result {
-                if answer.use_local_title
-                    && !established
-                    && !signals.prompt.trim().is_empty()
-                    && native.is_none()
-                    && normalized
-                {
-                    let socket = self.effective_home_dir().join(".local/state/vapor/ml.sock");
-                    if let Some(raw) =
-                        crate::workspace_http::ml_title_text(self, &socket, &signals.prompt).await?
-                    {
-                        let checked = self.checked_name_text(raw).await?;
-                        let unquoted = checked.trim().trim_matches('"');
-                        if !unquoted.chars().any(char::is_control)
-                            && let Some(title) = self.checked_tidy_name(unquoted.to_owned()).await?
-                        {
-                            answer.title = Some(title);
-                        }
-                    }
-                }
-                answer.title = answer.title.or_else(fallback);
-                return Ok(answer);
-            }
-        }
-        Ok(NameTaskOutput {
-            title: fallback(),
-            ..Default::default()
-        })
-    }
-
-    fn defer_auto_name(&self, task_id: &str, reason: &'static str, epoch: u64, delay: Duration) {
-        let timer = {
-            let mut notes = self
-                .inner
-                .runtime
-                .naming
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(note) = notes.get_mut(task_id) else {
-                return;
-            };
-            let Some(timer) = note.queue_retry(epoch, reason) else {
-                return;
-            };
-            timer
-        };
-
-        let state = self.clone();
-        let task_id = task_id.to_owned();
-        spawn_background(async move {
-            tokio::time::sleep(delay).await;
-            let next_delay = (delay * 2).min(Duration::from_secs(60));
-            state
-                .auto_name_task(&task_id, reason, Some((timer, next_delay)))
-                .await;
-        });
-    }
-
-    /// A task starts with the launch slug or the adopted terminal's folder.
-    /// Once named, the task itself records the choice across restarts. A
-    /// person-installed naming hook still receives its documented events.
-    async fn auto_name_task(
-        &self,
-        task_id: &str,
-        mut reason: &'static str,
-        retry: Option<(Arc<()>, Duration)>,
-    ) {
-        let Some(task) = self.get_task(task_id) else {
-            return;
-        };
-        let epoch = {
-            let Ok(mut notes) = self.inner.runtime.naming.lock() else {
-                return;
-            };
-            let note = notes.entry(task_id.to_owned()).or_default();
-            if let Some((timer, _)) = &retry {
-                let Some(latest_reason) = note.take_retry(timer) else {
-                    return;
-                };
-                reason = latest_reason;
-            }
-            if retry.is_none()
-                && let Some(last) = note.last_auto_rename
-            {
-                let interval = Duration::from_millis(
-                    self.inner
-                        .runtime
-                        .auto_rename_interval_ms
-                        .load(Ordering::Relaxed),
-                );
-                let wait = interval.saturating_sub(last.elapsed());
-                if !wait.is_zero() {
-                    if !note.flush_scheduled {
-                        note.flush_scheduled = true;
-                        self.schedule_auto_name(task_id.to_owned(), reason, wait);
-                    }
-                    return;
-                }
-            }
-            note.auto_generation = note.auto_generation.wrapping_add(1);
-            note.auto_generation
-        };
-        let established = !task.title.trim().is_empty() && task.title != base_title(&task);
-        if established
-            && task.facets.contains_key("session-art")
-            && self
-                .inner
-                .plugins
-                .active_capability_plugin("name_task")
-                .is_none()
-            && {
-                let state = self.clone();
-                !crate::blocking::run(move || {
-                    state
-                        .vapor_store()
-                        .is_ok_and(|db| crate::plugin_host::has_name_extension(&db))
-                })
-                .await
-                .unwrap_or(false)
-            }
+        if task
+            .host_id
+            .as_ref()
+            .is_some_and(|host| host != self.host_id())
+            || tokio::runtime::Handle::try_current().is_err()
         {
             return;
         }
-        let answer = match self.propose_task_name(&task, reason, established).await {
-            Ok(answer) => answer,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let delay = retry.map_or(Duration::from_secs(1), |(_, delay)| delay);
-                self.defer_auto_name(task_id, reason, epoch, delay);
-                return;
-            }
-            Err(_) => return,
-        };
-        let renamed = {
-            let Ok(mut store) = self.inner.tasks.write() else {
-                return;
-            };
-            let Some(mut current) = store.get(task_id) else {
-                return;
-            };
-            let Ok(mut notes) = self.inner.runtime.naming.lock() else {
-                return;
-            };
-            let Some(note) = notes.get_mut(task_id) else {
-                return;
-            };
-            if note.auto_generation != epoch || current.title != task.title {
-                return;
-            }
-            let changed_title = answer
-                .title
-                .as_ref()
-                .is_some_and(|title| title != &current.title);
-            let changed_facets = answer
-                .facets
-                .iter()
-                .any(|(key, value)| current.facets.get(key) != Some(value));
-            let owns_art = answer.facets.contains_key("session-art");
-            let generate_art = !owns_art && !current.facets.contains_key("session-art");
-            if !changed_title && !changed_facets && !generate_art {
-                return;
-            }
-            if let Some(title) = answer.title {
-                current.title = title;
-            }
-            current.facets.extend(answer.facets);
-            current.updated_at_secs = Self::now_secs();
-            note.last_auto_rename = Some(Instant::now());
-            drop(notes);
-            let changed = changed_title || changed_facets;
-            if changed {
-                store.upsert(current.clone());
-            }
-            (current, generate_art, changed_title, changed)
-        };
-        let (renamed, generate_art, title_changed, changed) = renamed;
-        if changed && !self.publish_if_present(renamed.clone()) {
-            return;
+        if let Some(title) = first_name(task, terminal_title) {
+            let (state, id, old) = (self.clone(), task.id.clone(), task.title.clone());
+            spawn_background(async move { state.retitle(&id, &old, title).await });
         }
-        self.after_rename(renamed, generate_art, title_changed)
-            .await;
     }
 
     /// Gives a session a new title, unless its title changed after `old` was read.
@@ -2139,82 +1496,12 @@ impl DaemonState {
             tasks.upsert(task.clone());
             task
         };
-        self.publish_if_present(task.clone());
-        self.after_rename(task, false, true).await;
-        true
-    }
-
-    /// Persists a renamed task, relabels its Rex pane and refreshes requested art.
-    async fn after_rename(&self, task: TaskRecord, generate_art: bool, title_changed: bool) {
-        let generation = generate_art.then(|| {
-            let mut notes = self
-                .inner
-                .runtime
-                .naming
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let note = notes.entry(task.id.clone()).or_default();
-            note.art_generation = note.art_generation.wrapping_add(1);
-            note.art_generation
-        });
+        self.publish_if_present(task);
+        self.inner.runtime.panes.wake.notify_one();
         if let Err(err) = self.persist_tasks().await {
-            eprintln!("vapord: failed to persist vapor.db after a rename: {err}");
+            eprintln!("vapord: could not save a session's new title: {err}");
         }
-        if title_changed {
-            self.inner.runtime.panes.wake.notify_one();
-        }
-        if let Some(generation) = generation {
-            let state = self.clone();
-            spawn_background(async move {
-                state.update_art(task, generation).await;
-            });
-        }
-    }
-
-    async fn update_art(&self, task: TaskRecord, generation: u64) {
-        let Ok(db) = self.vapor_store() else { return };
-        let render_db = db.clone();
-        let id = task.id.clone();
-        let Ok(Ok(art)) = crate::blocking::run(move || {
-            crate::plugin_host::generate_procedural_art(&render_db, id, 128, None)
-        })
-        .await
-        else {
-            return;
-        };
-        let state = self.clone();
-        let committed =
-            crate::blocking::run(move || state.commit_art(&db, &task, generation, art)).await;
-        if matches!(committed, Ok(Some(())))
-            && let Err(error) = self.persist_tasks().await
-        {
-            eprintln!("vapord: session art persistence failed: {error}");
-        }
-    }
-
-    fn commit_art(
-        &self,
-        db: &vapor_store::VaporStore,
-        task: &TaskRecord,
-        generation: u64,
-        art: crate::plugin_host::GeneratedArt,
-    ) -> Option<()> {
-        // Use the cache-before-SQLite lock order of persist_tasks and merge_remote_tasks.
-        let mut tasks = self.inner.tasks.write().ok()?;
-        let mut current = tasks.get(&task.id)?;
-        let notes = self.inner.runtime.naming.lock().ok()?;
-        if notes.get(&task.id)?.art_generation != generation
-            || current.facets.get("session-art") != task.facets.get("session-art")
-        {
-            return None;
-        }
-        let facet = art.store(db, current.facets.get("session-art")).ok()?;
-        current.facets.insert("session-art".into(), facet);
-        tasks.upsert(current.clone());
-        drop(notes);
-        drop(tasks);
-        self.publish_if_present(current);
-        Some(())
+        true
     }
 
     /// A regular launch may draw from its bucket family. A panel may draw
@@ -2328,12 +1615,6 @@ impl DaemonState {
         ) {
             let _ = rex.close_block(session_id, anchor_block_id);
         }
-    }
-
-    /// Scans the plugins folder again and returns the plugins now loaded.
-    pub fn reload_plugins(&self) -> Vec<PluginInfo> {
-        self.inner.plugins.reload();
-        self.inner.plugins.list_info()
     }
 
     /// Resolve one project without scanning the catalog, reading plugin facets, or
@@ -2474,14 +1755,12 @@ impl DaemonState {
     pub(crate) async fn dispatch_routed(
         &self,
         req: vapor_proto::dispatch::RoutedDispatchRequest,
-        attached_file: Option<vapor_files::FileId>,
     ) -> Result<(DispatchResponse, bool), DispatchError> {
         let key = vapor_store::session_views::DispatchKey::for_request(&req)
             .map_err(DispatchError::Failed)?;
         let route = RoutedLaunch {
             choice: req.route.choice,
             receipt: key.clone().zip(req.receipt.map(|r| r.action)),
-            attached_file,
         };
         let dispatch = DispatchRequest {
             prompt: req.prompt,
@@ -2643,13 +1922,12 @@ impl DaemonState {
 
         // Serialize the receipt check, first reservation, and launch with pane placement.
         let mut overflow_tabs = self.inner.dispatch_lock.lock().await;
-        let (selection, receipt, attached_file) = match route {
+        let (selection, receipt) = match route {
             Some(r) => (
                 (r.choice != vapor_proto::dispatch::ModelChoice::Auto).then_some(r.choice),
                 r.receipt,
-                r.attached_file,
             ),
-            None => (None, None, None),
+            None => (None, None),
         };
         if let Some((key, action)) = &receipt {
             use vapor_store::session_views::DispatchLookup;
@@ -2812,114 +2090,10 @@ impl DaemonState {
             );
         }
 
-        if self.connections_on() {
-            let source = resolved.intent.pane_label_input(prompt_body).to_owned();
-            let checked = self
-                .checked_name_text(source)
-                .await
-                .map_err(|error| DispatchError::Failed(error.to_string()))?;
-            resolved.plan.pane_label = resolved.intent.set_checked_pane_input(&checked).to_owned();
-        }
         let mut plan = resolved.plan;
         let mut provider = req.provider.unwrap_or(resolved.provider);
-        let mut provider_pinned = resolved.provider_pinned;
+        let provider_pinned = resolved.provider_pinned;
 
-        if mission.is_none()
-            && !fixed_route
-            && self
-                .inner
-                .plugins
-                .active_capability_plugin("route_dispatch")
-                .is_some()
-        {
-            let accounts = self.snapshot().await.accounts;
-            let plugin_req = RouteDispatchPluginRequest {
-                action: "route_dispatch",
-                prompt,
-                explicit_project: req.project.as_deref(),
-                explicit_cwd: validated_cwd,
-                provider,
-                known_projects: &known_projects,
-                rex_sessions: &rex_sessions,
-                accounts: &accounts,
-                default_plan: &plan,
-            };
-            match self
-                .inner
-                .plugins
-                .invoke_json_action::<_, RouteOverride>(
-                    "route_dispatch",
-                    &plugin_req,
-                    Some(ROUTE_DISPATCH_PLUGIN_TIMEOUT),
-                )
-                .await
-            {
-                Some(Ok((plugin_name, mut resp))) => {
-                    if let Some(ref override_cwd) = resp.cwd
-                        && !Path::new(override_cwd.trim()).is_dir()
-                    {
-                        eprintln!(
-                            "vapord: route_dispatch plugin '{plugin_name}' returned unavailable cwd; ignoring cwd override"
-                        );
-                        resp.cwd = None;
-                    }
-                    if let Some(label) = resp.pane_label.take() {
-                        resp.pane_label = Some(
-                            self.checked_name_text(label)
-                                .await
-                                .map_err(|error| DispatchError::Failed(error.to_string()))?,
-                        );
-                    }
-                    if resp.pins_placement() {
-                        beside = None;
-                    }
-                    let base_intent = resolved.intent.clone();
-                    let target_bucket = resp
-                        .window_label
-                        .as_deref()
-                        .map(sanitize_bucket_label)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| base_intent.window_label().to_string());
-                    plan = apply_route_override(
-                        base_intent.clone(),
-                        &resp,
-                        &rex_sessions,
-                        resolved.max_panes_per_window,
-                    );
-                    if beside.is_none()
-                        && let RoutePlacement::NewWindow { ref session_id } = plan.placement.clone()
-                        && self
-                            .mark_reusable_slots(
-                                &mut rex_sessions,
-                                session_id,
-                                &target_bucket,
-                                None,
-                                &mut owners_before_split,
-                            )
-                            .await
-                    {
-                        plan = apply_route_override(
-                            base_intent,
-                            &resp,
-                            &rex_sessions,
-                            resolved.max_panes_per_window,
-                        );
-                    }
-                    if req.provider.is_none()
-                        && let Some(override_provider) = resp.provider
-                    {
-                        provider = override_provider;
-                        provider_pinned = true;
-                    }
-                }
-                Some(Err(err)) => {
-                    eprintln!(
-                        "vapord: route_dispatch plugin failed (failing open to default_plan): {err}"
-                    );
-                }
-                None => {}
-            }
-        }
         let overflow = beside.and_then(|block| overflow_tabs.get(block).map(String::as_str));
         if let Some(block) = beside
             && let Some((session, window)) = panel::place(&mut plan, &rex_sessions, block, overflow)
@@ -2961,11 +2135,6 @@ impl DaemonState {
                 ));
             }
         }
-        // Formatting or an override can assemble a fresh match across punctuation.
-        plan.pane_label = self
-            .checked_name_text(plan.pane_label)
-            .await
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
         let now = Self::now_secs();
         let task_id = match (mission, keyed) {
             (Some((run, _, _)), _) => run.id.clone(),
@@ -3066,19 +2235,6 @@ impl DaemonState {
             origin: TaskOrigin::Dispatch,
             facets,
         };
-
-        if let Some(file_id) = attached_file {
-            crate::files::capture::grant_to_session(self.clone(), file_id, task_id.clone())
-                .await
-                .map_err(|(_, body)| {
-                    DispatchError::Failed(
-                        body["error"]
-                            .as_str()
-                            .unwrap_or("could not grant attached file to session")
-                            .to_owned(),
-                    )
-                })?;
-        }
 
         if let Some((run, _, _)) = mission {
             let claimed = self
@@ -3257,59 +2413,6 @@ impl DaemonState {
                 Err(DispatchError::Failed(err))
             }
         }
-    }
-
-    /// The sessions on this host that triggers started and that still run (listed,
-    /// and neither exited nor failed), as the firing that started each, by trigger.
-    pub(crate) fn trigger_sessions(&self) -> std::collections::HashMap<String, Vec<String>> {
-        self.inner
-            .tasks
-            .read()
-            .map(|store| store.started_by_triggers(&self.inner.host_id))
-            .unwrap_or_default()
-    }
-
-    /// Marks failed each session a trigger started on this host whose record has
-    /// been launching, with no session attached, for `deadline_secs` since it was
-    /// written or since this daemon started at `born_secs`, whichever is later, so
-    /// it stops holding its trigger. Returns when the next such record falls due,
-    /// in seconds. A late attach makes a failed record work again.
-    pub(crate) fn expire_trigger_launches(
-        &self,
-        now_secs: u64,
-        born_secs: u64,
-        deadline_secs: u64,
-    ) -> Option<u64> {
-        let db = self.vapor_store().ok()?;
-        let mut next: Option<u64> = None;
-        let mut expired = Vec::new();
-        {
-            let mut tasks = self.inner.tasks.write().ok()?;
-            for mut task in tasks.started_launching(&self.inner.host_id) {
-                let due = task
-                    .created_at_secs
-                    .max(born_secs)
-                    .saturating_add(deadline_secs);
-                if due > now_secs {
-                    next = Some(next.map_or(due, |n| n.min(due)));
-                    continue;
-                }
-                task.state = TaskState::Failed;
-                task.headline = crate::trigger_runs::LAUNCH_EXPIRED.into();
-                task.updated_at_secs = now_secs;
-                if let Err(err) = db.upsert_task(&task) {
-                    eprintln!("vapord: could not mark session {} failed: {err}", task.id);
-                    next = Some(now_secs.saturating_add(1));
-                    continue;
-                }
-                tasks.refresh_synced(&task.id.clone(), Some(task.clone()));
-                expired.push(task);
-            }
-        }
-        for task in expired {
-            self.publish_if_present(task);
-        }
-        next
     }
 
     /// Lists all tracked tasks ordered most-recently-updated first.
@@ -3539,41 +2642,32 @@ impl DaemonState {
             .await
             .filter(|(provider, _)| *provider == req.provider)
             .map(|(_, tier)| tier);
-        let (task, invalidated) = loop {
-            let title = self
-                .inner
-                .tasks
-                .read()
-                .map_err(|_| io::Error::other("task store lock poisoned"))?
-                .adoption_title(&req);
-            let checked = self.checked_name_text(title.clone()).await?;
+        let (task, invalidated) = {
             let mut store = self
                 .inner
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            // A rename or re-adoption while checking must keep its current title.
-            if store.adoption_title(&req) == title {
-                if req.host_id.as_ref().is_none_or(|h| h == self.host_id())
-                    && !store.controlling_panes.is_empty()
-                {
-                    let prior = store.id_for_session(&req.session_id.0);
-                    store.allow_pane_registration(req.rex_block.as_deref(), prior.as_deref())?;
-                }
-                let task = store.adopt_with_title(
-                    &req,
-                    Some(self.inner.host_id.clone()),
-                    active_tier,
-                    now,
-                    checked,
-                );
-                let invalidated = self
-                    .inner
-                    .runtime
-                    .browser
-                    .registration(&task, self.host_id());
-                break (task, invalidated);
+            if req.host_id.as_ref().is_none_or(|h| h == self.host_id())
+                && !store.controlling_panes.is_empty()
+            {
+                let prior = store.id_for_session(&req.session_id.0);
+                store.allow_pane_registration(req.rex_block.as_deref(), prior.as_deref())?;
             }
+            let title = store.adoption_title(&req);
+            let task = store.adopt_with_title(
+                &req,
+                Some(self.inner.host_id.clone()),
+                active_tier,
+                now,
+                title,
+            );
+            let invalidated = self
+                .inner
+                .runtime
+                .browser
+                .registration(&task, self.host_id());
+            (task, invalidated)
         };
         if invalidated {
             let state = self.clone();
@@ -3660,8 +2754,8 @@ impl DaemonState {
     ) -> Result<FocusTaskResponse, FocusError> {
         let notes = &self.inner.runtime;
         let mut recent = notes.focus_turn.lock().await;
-        let guarded = !matches!(selection, FocusSelection::Session);
-        if matches!(selection, FocusSelection::Pane) {
+        let guarded = matches!(selection, FocusSelection::Pane);
+        if guarded {
             let store = self.inner.tasks.read().map_err(|_| FocusError::Changed)?;
             if store
                 .current_pane_owner(&task, self.host_id())
@@ -3670,8 +2764,7 @@ impl DaemonState {
                 return Err(FocusError::Changed);
             }
         }
-        if !matches!(selection, FocusSelection::Confirmed(_))
-            && let Some(shown) = recent.as_ref()
+        if let Some(shown) = recent.as_ref()
             && shown.task == task.id
             && (!guarded
                 || (shown.response.focused_block && shown.response.rex_block == task.rex_block))
@@ -4441,16 +3534,6 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Returns the active plugin registry.
-    pub fn plugins(&self) -> &Arc<PluginRegistry> {
-        &self.inner.plugins
-    }
-
-    /// Lists all discovered plugins as public `PluginInfo` summaries.
-    pub fn list_plugins(&self) -> Vec<PluginInfo> {
-        self.inner.plugins.list_info()
-    }
-
     /// Returns active declarative routing config summary and routing capability plugins.
     pub fn routing_status(&self) -> RoutingStatus {
         let home = self.effective_home_dir();
@@ -4464,12 +3547,6 @@ impl DaemonState {
                 .plugins
                 .active_capability_plugin("route_dispatch"),
         }
-    }
-
-    /// Invokes a named hook plugin once with a sample `PoolEvent::Snapshot` payload.
-    pub async fn test_plugin(&self, name: &str) -> Result<String, String> {
-        let sample = PoolEvent::Snapshot(self.snapshot().await);
-        self.inner.plugins.test_plugin(name, &sample).await
     }
 
     /// Returns the configured persistence file path, if any.
@@ -5050,10 +4127,6 @@ impl DaemonState {
 
     pub(crate) fn hook_judge_standby(&self) -> &StdMutex<vapor_providers::judge::JudgeStandby> {
         &self.inner.runtime.hook_judge_standby
-    }
-
-    pub(crate) fn runtime_connections(&self) -> &crate::connections::ConnectionNotes {
-        &self.inner.runtime.connections
     }
 
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
@@ -6100,48 +5173,8 @@ impl DaemonState {
         (before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))
     }
 
-    async fn plugin_reset_usage(
-        &self,
-        account: &AccountRecord,
-    ) -> Option<vapor_proto::UsageSnapshot> {
-        if account.provider == ProviderKind::Claude {
-            return self
-                .claude_reset_reading(account)
-                .await
-                .map(|(_, usage)| usage);
-        }
-        let accounts: Vec<_> = self
-            .inner
-            .ledger
-            .read()
-            .await
-            .accounts()
-            .filter(|row| crate::trail::local_enrollment(row, self.host_id()))
-            .cloned()
-            .collect();
-        let targets = BTreeSet::from([account.id.clone()]);
-        let (readings, _) = crate::probe::probe_observations(
-            &accounts,
-            &self.effective_home_dir(),
-            Self::now_secs(),
-            &crate::probe::resolve_agy_bin(),
-            "claude",
-            "codex",
-            crate::probe::ProbeScope {
-                collect_identity: true,
-                rotation: Some(&targets),
-            },
-        )
-        .await;
-        readings
-            .into_iter()
-            .find(|reading| reading.native && reading.identity.is_some())?
-            .account
-            .usage
-    }
-
-    /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
-    /// configured capability plugin (`claim_reset:<provider>`).
+    /// Claims an earned reset for `account_id`: over Codex's own interface, or on Claude's
+    /// website through Vapor Browser.
     pub async fn claim_reset(
         &self,
         account_id: &AccountId,
@@ -6194,104 +5227,6 @@ impl DaemonState {
                 source: "pool".into(),
             });
         };
-        let capability = format!("claim_reset:{}", account.provider.as_str());
-        let has_runnable_plugin = self
-            .inner
-            .plugins
-            .capability_provider(&capability)
-            .is_some_and(|manifest| {
-                manifest
-                    .command
-                    .first()
-                    .is_some_and(|bin| !bin.starts_with('/') || Path::new(bin).exists())
-            });
-
-        if has_runnable_plugin
-            && let Some(manifest) = self.inner.plugins.capability_provider(&capability)
-        {
-            use vapor_providers::reset_eligibility::{KEEP_RESET_REASON, ResetEligibility};
-            let plugin_name = manifest.name.clone();
-            let usage = self.plugin_reset_usage(&account).await;
-            let now = Self::now_secs();
-            let deadline = usage.as_ref().map_or(0, |usage| {
-                ResetEligibility::from_native(usage, now).both_base_windows_until()
-            });
-            if self.inner.ledger.read().await.account_revision(account_id) != Some(revision)
-                || deadline <= Self::now_secs()
-            {
-                return Ok(ClaimResetResponse {
-                    account_id: account.id,
-                    provider: account.provider,
-                    status: ClaimResetStatus::NotClaimed,
-                    reason: Some(KEEP_RESET_REASON.into()),
-                    reason_code: None,
-                    claim_url: None,
-                    source: format!("plugin:{plugin_name}"),
-                });
-            }
-            let windows = usage.as_ref().expect("verified usage");
-            let reset_at = |window: Option<&vapor_proto::QuotaWindow>| {
-                window
-                    .and_then(|window| window.resets_at_secs)
-                    .expect("verified quota window")
-            };
-            let five_hour = reset_at(windows.five_hour.as_ref());
-            let weekly = reset_at(windows.weekly.as_ref());
-            let request = PluginActionRequest::ClaimReset {
-                idempotency_key: format!("claim-{}-{five_hour}-{weekly}", account.id.0),
-                account: AccountRecord {
-                    usage,
-                    ..account.clone()
-                },
-                claim_url: None,
-            };
-
-            let max_wait = Duration::from_secs(deadline.saturating_sub(Self::now_secs()));
-            let result = tokio::time::timeout(
-                max_wait,
-                self.inner.plugins.invoke_action(&capability, &request),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err("Reset outcome is uncertain. Refresh usage before asking again.".into())
-            });
-            match result {
-                Ok((resolved_name, resp)) => {
-                    if resp.status == ClaimResetStatus::Submitted {
-                        crate::probe::invalidate_claude_reset_cache(&account.id.0);
-                        let state = self.clone();
-                        spawn_background(async move {
-                            if let Err(err) = state.probe_local_usage().await {
-                                eprintln!(
-                                    "vapord: follow-up probe after claim_reset failed: {err}"
-                                );
-                            }
-                        });
-                    }
-                    return Ok(ClaimResetResponse {
-                        account_id: account.id,
-                        provider: account.provider,
-                        status: resp.status,
-                        reason: resp.reason,
-                        reason_code: None,
-                        claim_url: resp.claim_url,
-                        source: format!("plugin:{resolved_name}"),
-                    });
-                }
-                Err(err) => {
-                    return Ok(ClaimResetResponse {
-                        account_id: account.id,
-                        provider: account.provider,
-                        status: ClaimResetStatus::NotClaimed,
-                        reason: Some(err),
-                        reason_code: None,
-                        claim_url: None,
-                        source: format!("plugin:{plugin_name}"),
-                    });
-                }
-            }
-        }
-
         if account.provider == ProviderKind::Claude {
             let browser_url = vapor_providers::claude_reset::resolve_browser_url();
             let browser_token = vapor_providers::claude_reset::resolve_browser_token();
@@ -6629,7 +5564,6 @@ impl DaemonState {
                 origin,
                 session,
                 None,
-                true,
                 &deadline,
             );
         }
@@ -6659,22 +5593,13 @@ impl DaemonState {
         .await
     }
 
-    /// Keep short-lived launch fixtures from starting a detached naming helper.
+    /// Keeps the first title, for tests that compare a session's whole record.
     #[cfg(test)]
     pub(crate) fn skip_auto_name_for_test(&self) {
         self.inner
             .runtime
             .skip_auto_name
             .store(true, Ordering::Relaxed);
-    }
-
-    /// Shortens the pause between automatic renames, so tests need not wait for it.
-    #[doc(hidden)]
-    pub fn set_auto_rename_interval_for_test(&self, interval: Duration) {
-        self.inner
-            .runtime
-            .auto_rename_interval_ms
-            .store(interval.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Makes a task look as if it was last heard from `secs_ago` seconds ago.
@@ -7149,23 +6074,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_name_retry_coalesces_new_signals_and_cannot_outlive_a_newer_signal_or_task() {
-        let mut note = NamingNote::default();
-        let timer = note.queue_retry(0, "created").unwrap();
-        note.auto_generation = 1;
-        assert!(note.queue_retry(1, "terminal_title").is_none());
-        // A late failure from the first request must not replace the newer reason.
-        assert!(note.queue_retry(0, "created").is_none());
-        assert_eq!(note.take_retry(&timer), Some("terminal_title"));
-
-        let old = note.queue_retry(1, "idle").unwrap();
-        note.auto_generation = 2;
-        assert_eq!(note.take_retry(&old), None);
-
-        let mut replacement = NamingNote::default();
-        let current = replacement.queue_retry(0, "created").unwrap();
-        assert_eq!(replacement.take_retry(&old), None);
-        assert_eq!(replacement.take_retry(&current), Some("created"));
+    fn a_session_is_named_once_and_never_after_a_key() {
+        let named = |title: &str, prompt: &str, signal: Option<&str>| {
+            let task: TaskRecord = serde_json::from_value(serde_json::json!({
+                "id":"one", "title":title, "prompt":prompt, "provider":"codex",
+                "cwd":"/work/fixture", "project":"example", "rex_session":"",
+                "rex_block":"block:one", "session_id":"one", "pid":1, "state":"working",
+                "headline":"", "created_at_secs":1, "updated_at_secs":1, "origin":"terminal"
+            }))
+            .unwrap();
+            first_name(&task, signal)
+        };
+        // The client's own name and the folder say nothing about the work.
+        assert_eq!(named("fixture", "", Some("Claude Code")), None);
+        assert_eq!(named("fixture", "", Some("fixture")), None);
+        let topic = "Improve menu scrolling";
+        assert_eq!(named("fixture", "", Some(topic)).as_deref(), Some(topic));
+        for later in ["Read handoff and resume", "Recap harness handoff"] {
+            assert_eq!(named(topic, "", Some(later)), None);
+        }
+        let prompt = named("fixture", "Fix the router\nThen test it.", None);
+        assert_eq!(prompt.as_deref(), Some("Fix the router"));
+        let key = format!("ghp_{}", "a1B2".repeat(9));
+        let hidden = named("fixture", &format!("{key} opens the fixture"), None).unwrap();
+        assert!(!hidden.contains(&key), "{hidden}");
     }
 
     async fn metered_mission_account(state: &DaemonState, id: &str, now: u64) -> AccountRecord {
@@ -8076,8 +7008,7 @@ mod tests {
             HostId("local".into()),
         )
         .unwrap()
-        .with_home_dir(home.clone())
-        .with_plugins(PluginRegistry::from_manifests(Vec::new()));
+        .with_home_dir(home.clone());
 
         // Probe reporting 100% transitions `antigravity:local` Ready -> Limited, and a
         // subsequent probe reporting 20% restores Ready.

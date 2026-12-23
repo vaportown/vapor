@@ -142,7 +142,7 @@ fn append(
         event,
         &state.host_id().0,
         Origin::INTERNAL,
-        crate::triggers_v2::now(),
+        crate::events_v2::now(),
     )
     .map_err(|_| Error::BAD_REQUEST)?;
     record.id = event_id(receipt.phase);
