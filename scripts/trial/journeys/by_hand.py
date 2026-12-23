@@ -93,7 +93,7 @@ def begin(home, *clients):
     return me, Wrong()
 
 
-@journey("sessions.count", "sessions.rex-order", "sessions.open", "sessions.reopen", "sessions.rex-untouched", limit=300)
+@journey("sessions.by-hand", "sessions.count", "sessions.rex-order", "sessions.open", "sessions.reopen", "sessions.rex-untouched", limit=300)
 def own_panes(home):
     """A session of each client, in tabs of the person's own. Each ends in its shell, and comes back from the list."""
     sessions = {"claude": ("Books", "Sort the shelves"), "codex": ("Garden", "Weigh the parcels"), "agy": ("Books", "Water the beds")}
@@ -203,7 +203,7 @@ def second_window(home):
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
 
-@journey("sessions.count", "sessions.open", limit=200)
+@journey("sessions.by-hand", "sessions.count", "sessions.open", limit=200)
 def another_terminal(home):
     """In a terminal that isn't Rex's, the same commands open in Rex. With `--here` they stay there."""
     home.plan(**{"Sort the shelves": [["work", 1], ["say", "They are sorted."]], "Weigh the parcels": [["work", 1], ["say", "They are light."]]})
@@ -248,7 +248,7 @@ def another_terminal(home):
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
 
-@journey("sessions.open", limit=200)
+@journey("sessions.by-hand", "sessions.open", limit=200)
 def rex_is_closed(home):
     """Somebody types a command in a terminal of its own while Rex is closed. Rex's app shows the session as soon as it opens."""
     home.plan(**{"Sort the shelves": [["work", 1], ["say", "They are sorted."]]})
