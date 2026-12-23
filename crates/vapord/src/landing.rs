@@ -12,7 +12,7 @@
 //! The forge is read through [`Forge`]. [`GhForge`] runs the `gh` command with its
 //! arguments as an argument list, never through a shell, and changes the forge in
 //! two ways. A merge names the expected head commit. A cancellation checks
-//! the head and the event that enabled auto-merge before withdrawing it.
+//! the event that enabled auto-merge before withdrawing it.
 //!
 //! A message to a session is one of a few fixed sentences. It names a check by
 //! [`sanitize_check_name`], a pull request by its number, a commit by seven hex
@@ -38,9 +38,9 @@ use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
-    MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, RERUN_INCOMPLETE, RERUN_PASSED,
-    RERUN_PENDING, ReviewBlock, facet, job_ref, judge_lines, message_key, next_poll_secs,
-    sanitize_check_name, split_message_key, step, valid_repo, valid_sha,
+    MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, RECALL_LIMIT_SECS, RERUN_INCOMPLETE,
+    RERUN_PASSED, RERUN_PENDING, RETRY_SECS, ReviewBlock, facet, job_ref, judge_lines, message_key,
+    next_poll_secs, sanitize_check_name, split_message_key, step, valid_repo, valid_sha,
 };
 use vapor_proto::{
     LANDING_FACET, LandRequest, LandResponse, LandingPhase, LandingRecord, MergeMethod,
@@ -67,8 +67,6 @@ const MAX_POLLS: usize = 4;
 const DUE_LIMIT: usize = 32;
 /// How long the supervisor sleeps with no landing due sooner. A registration wakes it.
 const IDLE_SECS: u64 = 600;
-/// How long a landing waits after the daemon failed to carry out or store a step.
-const RETRY_SECS: u64 = 30;
 /// How much JSON one `gh` call may print.
 const MAX_JSON: u64 = 1024 * 1024;
 /// How much of a log's end is read from `gh`.
@@ -684,12 +682,11 @@ fn merge_method_flag(method: MergeMethod) -> &'static str {
 const AUTO_MERGE_FIELDS: &str = r#"
   number state isDraft headRefOid
   labels(first:100) { totalCount nodes { name } }
-  autoMergeRequest { enabledAt mergeMethod }
+  autoMergeRequest { enabledAt }
   timelineItems(last:1, itemTypes:[
     AUTO_MERGE_ENABLED_EVENT, AUTO_SQUASH_ENABLED_EVENT, AUTO_REBASE_ENABLED_EVENT
   ]) {
     nodes {
-      __typename
       ... on AutoMergeEnabledEvent { id createdAt }
       ... on AutoSquashEnabledEvent { id createdAt }
       ... on AutoRebaseEnabledEvent { id createdAt }
@@ -716,27 +713,20 @@ fn merge_args(id: &str, sha: &str, method: MergeMethod) -> Vec<String> {
     ]
 }
 
-fn merge_event(value: &Value, expected: Option<MergeMethod>) -> Option<String> {
+fn merge_event(value: &Value) -> Option<String> {
     use crate::forge_client::parse_rfc3339_secs;
 
     let request = &value["autoMergeRequest"];
-    let method = MergeMethod::parse(request["mergeMethod"].as_str()?)?;
-    if expected.is_some_and(|asked| asked != method) {
-        return None;
-    }
+    // A merge queue can override the method and use the generic enable
+    // event even for a squash. Only the event ID identifies the request.
     let [event] = value["timelineItems"]["nodes"].as_array()?.as_slice() else {
         return None;
-    };
-    let kind = match method {
-        MergeMethod::Merge => "AutoMergeEnabledEvent",
-        MergeMethod::Squash => "AutoSquashEnabledEvent",
-        MergeMethod::Rebase => "AutoRebaseEnabledEvent",
     };
     // GitHub can record the timeline event a second after enabling the
     // request. The event ID must still match exactly on the recall read.
     let enabled = parse_rfc3339_secs(request["enabledAt"].as_str()?)?;
     let created = parse_rfc3339_secs(event["createdAt"].as_str()?)?;
-    if event["__typename"].as_str()? != kind || created.abs_diff(enabled) > 3 {
+    if created.abs_diff(enabled) > 3 {
         return None;
     }
     event["id"]
@@ -745,12 +735,12 @@ fn merge_event(value: &Value, expected: Option<MergeMethod>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn merge_receipt(reply: &Value, pr: u64, sha: &str, method: MergeMethod) -> Option<String> {
+fn merge_receipt(reply: &Value, pr: u64, sha: &str) -> Option<String> {
     let value = &reply["data"]["enablePullRequestAutoMerge"]["pullRequest"];
     if !reply["errors"].is_null() || !parse_view(value, pr).ok()?.still_queued(sha) {
         return None;
     }
-    merge_event(value, Some(method))
+    merge_event(value)
 }
 
 /// Both an immediate merge and a fallback stay pinned to `sha`.
@@ -880,7 +870,7 @@ impl GhForge {
                 .map_err(MergeFailure::Unanswered)?;
             if out.status.success() {
                 let reply = json(&out.stdout, "a merge reply").map_err(MergeFailure::Unanswered)?;
-                return Ok(merge_receipt(&reply, pr, sha, method));
+                return Ok(merge_receipt(&reply, pr, sha));
             }
             if !should_fallback_direct_merge(&out.stderr) {
                 return Err(MergeFailure::Refused(gh_failure(&out)));
@@ -1035,7 +1025,7 @@ impl Forge for GhForge {
                 return Err("GitHub could not verify the auto-merge request.".into());
             }
             let value = &reply["data"]["repository"]["pullRequest"];
-            Ok((parse_view(value, pr)?, merge_event(value, None)))
+            Ok((parse_view(value, pr)?, merge_event(value)))
         })
     }
 
@@ -1604,29 +1594,16 @@ fn record(row: &LandingRow) -> LandingRecord {
     }
 }
 
-/// Read before any write, even when cancellation interrupted a poll. The
-/// forge can report a merge on a different commit, which still ends the watch.
-async fn recall(forge: &dyn Forge, row: &LandingRow) -> Observation {
-    verify_recall(forge, row)
-        .await
-        .unwrap_or(Observation::Recall(MergeRecall::Failed))
-}
-
-/// A watch that stays open can retry an unreadable or still pending
-/// withdrawal. A different request is never ours to retry.
+/// Read before every attempt. A push can leave the request in place, and
+/// someone can replace it between retries without changing the commit.
 async fn verify_recall(forge: &dyn Forge, row: &LandingRow) -> Result<Observation, String> {
     let (url, repo, pr) = (row.url.as_str(), row.repo.as_str(), row.pr);
     let (before, current) = forge.merge_status(url, repo, pr).await?;
     let view = if before.auto_merge && before.state != PrState::Merged {
-        let Some(sha) = row.merge_sha.as_deref() else {
-            return Ok(Observation::Recall(MergeRecall::Failed));
-        };
-        if before.still_queued(sha) && row.merge_event.is_some() && current.is_none() {
+        if row.merge_event.is_some() && current.is_none() {
             return Err("GitHub did not identify the current auto-merge request.".into());
         }
-        if !valid_sha(sha)
-            || !before.can_recall(sha, row.merge_event.as_deref(), current.as_deref())
-        {
+        if !before.can_recall(row.merge_event.as_deref(), current.as_deref()) {
             return Ok(Observation::Recall(MergeRecall::Failed));
         }
         // GitHub's disable call takes no expected head or event. Make no
@@ -3263,6 +3240,85 @@ impl DaemonState {
         }
     }
 
+    /// Cancellation, expiry, and the last requester leaving all keep the
+    /// receipt until GitHub answers. An error schedules the ordinary retry.
+    async fn recall(
+        &self,
+        forge: &dyn Forge,
+        row: &LandingRow,
+        now: u64,
+    ) -> Result<Observation, String> {
+        let error = match verify_recall(forge, row).await {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
+        let db = self.vapor_store().map_err(|e| e.to_string())?;
+        let Some(started) = row.recall_started else {
+            db.landing_recall_started(&row.id, now)?;
+            return Err(error);
+        };
+        if now.saturating_sub(started) < RECALL_LIMIT_SECS {
+            return Err(error);
+        }
+        self.warn_recall_timeout(&db, &row.id, started)?;
+        Ok(Observation::Recall(MergeRecall::Failed))
+    }
+
+    fn warn_recall_timeout(&self, db: &VaporStore, id: &str, started: u64) -> Result<(), String> {
+        use vapor_notify::{
+            AnswerPath, Content, How, Need, Origin, Request, RequestAction, Urgency,
+        };
+        use vapor_store::notifications::{Write, fresh_id};
+
+        let Some((row, readers)) = self.landing_with_readers(db, id)? else {
+            return Ok(());
+        };
+        let key = format!("landing-recall/{id}/{started}");
+        let label = &pr_labels(&row.repo, row.pr)[0];
+        let title = format!("Pull request {label} may still merge.");
+        let body = "Vapor could not confirm cancellation within an hour. To stop the merge, open the pull request on GitHub and choose Disable auto-merge. If it is in a merge queue, remove it from the queue.";
+        if self.message_landing(&row, &key, &format!("{title} {body}"), &readers)? {
+            return Ok(());
+        }
+
+        // No conversation can receive the warning. Keep it in the person's
+        // queue even after the landing itself disappears.
+        let write = Write {
+            host: &self.host_id().0,
+            request_id: None,
+            writer: "",
+            trust: vapor_events::Trust::Internal,
+            now: crate::notifications_v2::now(),
+        };
+        let warning = Content {
+            need: Need::Error,
+            origin: Origin {
+                how: How::Declared,
+                signal: "daemon".into(),
+            },
+            urgency: Urgency::Active,
+            title,
+            body: Some(body.into()),
+            detail: None,
+            request: Some(Request {
+                answer: None,
+                actions: vec![RequestAction {
+                    id: "dismiss".into(),
+                    label: "Dismiss".into(),
+                    surfaces: Vec::new(),
+                }],
+                answer_path: AnswerPath::Mailbox,
+                expires: None,
+            }),
+            group: None,
+            refs: Default::default(),
+        };
+        db.open_notification(write, &fresh_id()?, &key, warning)?
+            .map_err(|refusal| format!("Cannot record the merge warning: {refusal:?}"))?;
+        crate::notifications_v2::note_written(self, db);
+        Ok(())
+    }
+
     /// Record the attempt before the call and the enable event only after
     /// GitHub answers. An interrupted call can leave a pending merge but
     /// cannot prove who enabled it.
@@ -3336,7 +3392,7 @@ impl DaemonState {
                     pending.push(PendingNotify { kind, key, text });
                 }
                 Effect::RecallMerge => {
-                    let outcome = recall(forge, row).await;
+                    let outcome = self.recall(forge, row, now).await?;
                     effects.extend(step(state, outcome, now));
                 }
                 Effect::Stop => {}
@@ -3420,7 +3476,7 @@ impl DaemonState {
         // also has to withdraw its request before it stops polling.
         let expiring = now.saturating_sub(due.created) > vapor_core::landing::MAX_AGE_SECS;
         if (!due.merge || expiring) && due.merge_sha.is_some() && due.cancel_requested.is_none() {
-            verify_recall(forge, &due).await?;
+            self.recall(forge, &due, now).await?;
             // Forget the receipt and leave the merging phase together, so
             // even a crash before the next read allows a fresh merge request.
             if let Ok(mut state) = serde_json::from_str::<LandingState>(&due.state_json) {
@@ -3457,10 +3513,8 @@ impl DaemonState {
         // Invalidate ownership before any subsequent effect or publication.
         // An unavailable poll gives no evidence either way.
         if let Observation::Poll { pr, .. } = &seen
-            && row
-                .merge_sha
-                .as_deref()
-                .is_some_and(|sha| !pr.still_queued(sha))
+            && row.merge_sha.is_some()
+            && (!pr.auto_merge || pr.state == PrState::Merged)
             && row.cancel_requested.is_none()
         {
             db.landing_merge_sha(id, None)?;
@@ -3478,7 +3532,7 @@ impl DaemonState {
             // A state this build cannot read is never acted on: the landing ends.
             // A cancel still keeps its promise about the merge the landing queued.
             if row.cancel_requested.is_some() && row.merge_sha.is_some() {
-                let outcome = recall(forge, &row).await;
+                let outcome = self.recall(forge, &row, at).await?;
                 eprintln!(
                     "vapord: landing {}#{}: cancelled with a state this build cannot read; its merge: {outcome:?}",
                     row.repo, row.pr,
@@ -4293,7 +4347,7 @@ mod tests {
         );
     }
 
-    // GitHub emits only the event for the selected method. An itemTypes
+    // Without a merge queue GitHub emits only the method's event. An itemTypes
     // filter that misses it returns no nodes, even for a successful mutation.
     fn github_merge_pr(query: &str, method: MergeMethod, created: &str) -> Value {
         let (item, kind) = match method {
@@ -4303,8 +4357,7 @@ mod tests {
         };
         let mut nodes = Vec::new();
         if query.contains(item) {
-            assert!(query.contains("autoMergeRequest { enabledAt mergeMethod }"));
-            assert!(query.contains("__typename"));
+            assert!(query.contains("autoMergeRequest { enabledAt }"));
             assert!(query.contains(&format!("... on {kind} {{ id createdAt }}")));
             nodes.push(serde_json::json!({"__typename":kind,"id":"event-1","createdAt":created}));
         }
@@ -4322,20 +4375,39 @@ mod tests {
         serde_json::json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":pr}}})
     }
 
+    // A queue can use the generic event and override the requested method.
+    #[test]
+    fn a_squash_on_a_repository_with_a_merge_queue_can_be_recalled() {
+        let path = "/data/enablePullRequestAutoMerge/pullRequest";
+        for method in ["SQUASH", "MERGE"] {
+            let mut reply = github_merge_reply(MergeMethod::Squash, "2026-01-02T03:04:59Z");
+            let pr = reply.pointer_mut(path).unwrap();
+            pr["autoMergeRequest"]["mergeMethod"] = method.into();
+            pr["timelineItems"]["nodes"][0]["__typename"] = "AutoMergeEnabledEvent".into();
+            let pr = pr.clone();
+            assert_eq!(
+                merge_receipt(&reply, 20, HEAD).as_deref(),
+                Some("event-1"),
+                "{method}"
+            );
+            assert_eq!(merge_event(&pr).as_deref(), Some("event-1"));
+        }
+    }
+
     #[test]
     fn each_merge_method_can_be_recalled_when_its_event_arrives_a_second_later() {
         for method in [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase] {
             let reply = github_merge_reply(method, "2026-01-02T03:05:00Z");
-            let saved = merge_receipt(&reply, 20, HEAD, method);
+            let saved = merge_receipt(&reply, 20, HEAD);
             assert_eq!(saved.as_deref(), Some("event-1"), "{method:?}");
 
             let pr = github_merge_pr(AUTO_MERGE_FIELDS, method, "2026-01-02T03:05:00Z");
-            let current = merge_event(&pr, None);
-            assert!(parse_view(&pr, 20).unwrap().can_recall(
-                HEAD,
-                saved.as_deref(),
-                current.as_deref()
-            ));
+            let current = merge_event(&pr);
+            assert!(
+                parse_view(&pr, 20)
+                    .unwrap()
+                    .can_recall(saved.as_deref(), current.as_deref())
+            );
         }
     }
 
@@ -4343,11 +4415,10 @@ mod tests {
     fn only_the_enable_event_for_the_requested_head_can_authorize_recall() {
         let method = MergeMethod::Squash;
         let mut reply = github_merge_reply(method, "2026-01-02T03:04:59Z");
-        let receipt = |reply: &Value| merge_receipt(reply, 20, HEAD, method);
+        let receipt = |reply: &Value| merge_receipt(reply, 20, HEAD);
         assert_eq!(receipt(&reply).as_deref(), Some("event-1"));
-        assert_eq!(merge_receipt(&reply, 21, HEAD, method), None);
-        assert_eq!(merge_receipt(&reply, 20, SHA_NEXT, method), None);
-        assert_eq!(merge_receipt(&reply, 20, HEAD, MergeMethod::Rebase), None);
+        assert_eq!(merge_receipt(&reply, 21, HEAD), None);
+        assert_eq!(merge_receipt(&reply, 20, SHA_NEXT), None);
         reply["errors"] = serde_json::json!([{"message":"incomplete"}]);
         assert_eq!(receipt(&reply), None);
         reply["errors"] = Value::Null;
@@ -4358,10 +4429,10 @@ mod tests {
         }
         let event = reply.pointer_mut(path).unwrap();
         event["createdAt"] = "2026-01-02T03:04:59Z".into();
-        event["__typename"] = "AutoRebaseEnabledEvent".into();
+        event["id"] = Value::Null;
         assert_eq!(receipt(&reply), None);
         let missing = github_merge_pr("AUTO_MERGE_ENABLED_EVENT", method, "2026-01-02T03:04:59Z");
-        assert_eq!(merge_event(&missing, None), None);
+        assert_eq!(merge_event(&missing), None);
     }
 
     #[tokio::test]

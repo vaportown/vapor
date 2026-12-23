@@ -31,7 +31,9 @@ Use `vapor land --cancel` to stop watching in this session. Other callers keep t
 
 When the last caller who requested a merge stops watching, Vapor asks GitHub to withdraw its auto-merge and checks the result. Other sessions can keep watching the checks. Vapor remembers a pending withdrawal across a restart. A registration that was waiting for GitHub when you cancelled cannot restart the watch.
 
-Vapor withdraws auto-merge only if the current commit and the GitHub event that enabled it match the reply Vapor saved. If the reply is missing or the request changed, check the pull request on GitHub. GitHub can still accept a change between the check and the withdrawal.
+Vapor checks the ID of the GitHub event that enabled auto-merge. It withdraws its own request even after another push. If someone turned auto-merge off and on again, Vapor leaves the new request alone. If Vapor has no record of the event, check the pull request on GitHub. GitHub can still accept a change between the check and the withdrawal.
+
+If GitHub doesn’t confirm the withdrawal, Vapor retries every 30 seconds for up to an hour. Then it warns the sessions still watching, or you if none remain. The pull request may still merge. To stop it, choose **Disable auto-merge** on GitHub or remove the pull request from the merge queue.
 
 To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
 
