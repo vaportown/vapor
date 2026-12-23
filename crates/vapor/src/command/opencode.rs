@@ -274,13 +274,6 @@ fn root() -> Result<PathBuf, String> {
     Ok(root)
 }
 
-pub(super) fn available() -> bool {
-    io::stdin().is_terminal()
-        && io::stdout().is_terminal()
-        && io::stderr().is_terminal()
-        && install::release().is_ok()
-}
-
 fn profile(root: &Path, installing: bool) -> Result<Option<Profile>, String> {
     let release = install::release()?;
     let paths = std::env::var_os("PATH").unwrap_or_default();
@@ -497,18 +490,6 @@ async fn connected(
                 continue;
             }
         };
-    }
-}
-
-pub(super) async fn prepare_tui() -> Option<Running> {
-    eprintln!("Starting OpenCode closes this workspace.\nCancel to keep your draft.");
-    match personal(Action::Start(None), None).await {
-        Ok(running) => running,
-        Err(message) => {
-            eprintln!("{message}");
-            let _ = ask("Press Enter to return to Vapor.");
-            None
-        }
     }
 }
 

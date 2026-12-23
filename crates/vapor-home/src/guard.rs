@@ -17,13 +17,14 @@ use vapor_os::private_file;
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{Ear, Heard, Size, Stop, Terminal};
 
-/// A second screen, no wrapping, clicks and the wheel, pasted text in brackets, a word when
-/// the terminal turns light or dark, keys that can be told apart, a thin cursor, and a title.
-pub(crate) const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?2031h\x1b[>1u\
-    \x1b[5 q\x1b[22;0t\x1b]2;Vapor\x07";
+/// A second screen, no wrapping, clicks and the wheel, a word when the person goes to another
+/// window, pasted text in brackets, a word when the terminal turns light or dark, keys that
+/// can be told apart, a thin cursor, and a title.
+pub(crate) const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[?2004h\
+    \x1b[?2031h\x1b[>1u\x1b[5 q\x1b[22;0t\x1b]2;Vapor\x07";
 /// The same, backwards, and what the painter turns on.
 const LEAVE: &str = "\x1b[23;0t\x1b[0 q\x1b]112\x07\x1b[<u\x1b[?2031l\
-    \x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l";
+    \x1b[?2004l\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l";
 
 /// The terminal this program runs in.
 pub struct Tty {

@@ -116,10 +116,6 @@ impl Daemon {
     fn local() -> Result<Self, String> {
         crate::client::require_person_context("This screen").map_err(|_| INSIDE.to_owned())?;
         let at = crate::client::local_endpoint()?;
-        if at.is_tls() {
-            let say = "This screen reads only the daemon on this computer, without TLS.";
-            return Err(say.into());
-        }
         // Only the managed service is ours to start.
         let managed = DaemonEndpoint::parse(DEFAULT_DAEMON_URL).is_ok_and(|default| default == at);
         Ok(Self {
@@ -217,8 +213,6 @@ impl Link for Daemon {
     fn ask(&self, number: u64, request: HomeRequest, into: Sender<FromDaemon>) {
         let daemon = self.clone();
         std::thread::spawn(move || {
-            // Sent once, whatever happens: a second answer could approve the next
-            // request, and a second start could run the work twice.
             let reply = runtime()
                 .and_then(|runtime| runtime.block_on(daemon.act(&request)))
                 .unwrap_or_else(|say| HomeReply::Refused {
@@ -365,30 +359,52 @@ impl Daemon {
     async fn act(&self, request: &HomeRequest) -> Result<HomeReply, String> {
         const UNSURE: &str =
             "Vapor didn't answer. It may still have happened, so look before you try again.";
-        let token = (self.token)()?;
         let json = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         let target = format!("POST {}", wire::ACT);
+        // Only starts carry a key the daemon remembers across a restart.
         let exchange = async {
-            let (status, body) =
-                self.send(&target, &token, Some(&json))
-                    .await
-                    .map_err(|failed| match failed {
-                        Failed::Connect => "The daemon isn't running, so nothing was sent.",
-                        Failed::Lost => UNSURE,
-                    })?;
-            if status != 200 {
-                return Err(format!("The daemon refused this with error {status}."));
+            let retries = if matches!(request, HomeRequest::Start { .. }) {
+                self.tries
+            } else {
+                0
+            };
+            let mut wait = FIRST_WAIT;
+            let mut why = "The daemon isn't running, so nothing was sent.";
+            for attempt in 0..=retries {
+                // The first retry is immediate. Later ones give the daemon time to start.
+                if attempt > 1 {
+                    tokio::time::sleep(wait).await;
+                    wait = next_wait(wait);
+                }
+                let token = (self.token)()?;
+                match self.post(&target, &token, &json).await {
+                    Ok(reply) => return Ok(reply),
+                    Err(Failed::Lost) => why = UNSURE,
+                    Err(Failed::Connect) => {}
+                }
             }
-            let mut reply = Vec::new();
-            body.take(self.line_limit)
-                .read_to_end(&mut reply)
-                .await
-                .map_err(|_| UNSURE)?;
-            serde_json::from_slice(&reply).map_err(|_| UNSURE.to_owned())
+            Err(why.to_owned())
         };
         tokio::time::timeout(self.reply_within, exchange)
             .await
             .map_err(|_| UNSURE)?
+    }
+
+    /// A refusal is an answer. Only a broken connection can lead to another attempt.
+    async fn post(&self, target: &str, token: &str, json: &[u8]) -> Result<HomeReply, Failed> {
+        let (status, body) = self.send(target, token, Some(json)).await?;
+        if status != 200 {
+            return Ok(HomeReply::Refused {
+                why: Refusal::Failed,
+                say: format!("The daemon refused this with error {status}."),
+            });
+        }
+        let mut reply = Vec::new();
+        body.take(self.line_limit)
+            .read_to_end(&mut reply)
+            .await
+            .map_err(|_| Failed::Lost)?;
+        serde_json::from_slice(&reply).map_err(|_| Failed::Lost)
     }
 
     /// Sends one request and reads the response's head.

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::layout::{Scroll, Stack, What};
+use crate::view::Which;
 use proptest::prelude::*;
 use vapor_proto::home::{
     Client, Effort, Family, Group, LineKind, LogKind, LogLine, Moment, MomentKind, MomentLine,
@@ -147,6 +149,7 @@ fn press(part: &mut Missions, home: &Home, codes: &[Code]) -> Did {
     did
 }
 
+// [missions.list]
 #[test]
 fn the_list_follows_rex_and_says_how_each_mission_goes() {
     let home = home();
@@ -242,18 +245,21 @@ fn right_on_the_count_goes_to_the_sessions_when_they_stand_beside_it() {
     assert!(part.open());
 }
 
+// [missions.list]
 #[test]
-fn right_shows_workers_the_log_and_what_can_be_done() {
+fn right_shows_the_brief_workers_the_log_and_what_can_be_done() {
     let home = home();
     let mut part = Missions::default();
     press(&mut part, &home, &[Code::Enter, Code::Right]);
     let shown = draw(&part, &home, 76);
-    let ship: Vec<_> = shown.lines().skip(2).take(8).collect();
+    let ship: Vec<_> = shown.lines().skip(2).take(10).collect();
     assert_eq!(
         ship,
         [
             ">● Ship 0.8  1 worker",
             "   The parser is merged. One worker is fixing two screen tests.  check in 20m",
+            "   Ship the new version.",
+            "   More.",
             "   ● Fix the two failing screen tests  Sol high  2m",
             "   4m   Manager   Started w1 for the screen tests.",
             "   2h   Worker 0  The build failed.",
@@ -276,6 +282,18 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
     press(&mut part, &home, &[Code::Down]);
     assert!(draw(&part, &home, 76).contains(">○ Docs"));
     assert!(!draw(&part, &home, 76).contains("Pause"));
+    // The manager of this one has said nothing yet.
+    press(&mut part, &home, &[Code::Right]);
+    let shown = draw(&part, &home, 76);
+    let docs: Vec<_> = shown.lines().skip_while(|row| *row != ">○ Docs").collect();
+    assert_eq!(
+        docs[1..4],
+        [
+            "   Ship the new version.  check Thu 10am",
+            "   More.",
+            "    Open    Pause    Archive",
+        ]
+    );
 }
 
 /// What `ship-w1` did last: a command that printed this many lines.
@@ -405,6 +423,50 @@ fn every_word_of_the_preview_fits() {
 }
 
 #[test]
+fn a_long_title_is_whole_in_the_preview() {
+    let mut home = home();
+    home.missions[3].title = "Move billing to its own service without a minute of rest".into();
+    let shown = text(&Missions::default().preview("ship", &home, &beside(48, 60)));
+    let rows: Vec<_> = shown.lines().take(3).collect();
+    assert_eq!(
+        rows,
+        [
+            " ● Move billing to its own service  check in 20m",
+            "   without a minute of rest",
+            "   /src/vapor   1 worker",
+        ]
+    );
+}
+
+#[test]
+fn the_words_of_the_log_stand_in_one_column_on_the_screen() {
+    let mut home = home();
+    // 11:00am, which is longer than 3:58pm.
+    home.missions[3].log[0].at = NOW - 7 * 3_600;
+    for width in [48, 72] {
+        let lines = Missions::default().preview("ship", &home, &beside(width, 60));
+        let stack = Stack {
+            parts: vec![(Which::Missions, lines)],
+            ..Stack::default()
+        };
+        let frame = stack.place(100, 60, &mut Scroll::default());
+        let words = |words: &str| {
+            let mut spots = frame.rows.iter().flat_map(|row| &row.spots);
+            let found = spots.find(|spot| match &spot.what {
+                What::Words(text, _) => text.as_str().starts_with(words),
+                _ => false,
+            });
+            found.map(|spot| spot.x)
+        };
+        let first = words("Started w1");
+        assert!(first.is_some());
+        for others in ["The build", "failed."] {
+            assert_eq!(words(others), first, "{others} in {width} cells");
+        }
+    }
+}
+
+#[test]
 fn a_report_that_is_the_status_shows_once() {
     let mut home = home();
     let mut part = Missions::default();
@@ -468,6 +530,7 @@ fn a_phone_shows_the_state_or_the_next_check() {
     assert!(shown.contains("◇ Docs  until Thu 10am\n"), "{shown}");
 }
 
+// [missions.chat]
 #[test]
 fn actions_name_the_mission_and_change_with_its_state() {
     let mut home = home();

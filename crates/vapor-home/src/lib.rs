@@ -11,6 +11,7 @@ pub mod link;
 pub mod view;
 
 // The screen: what it shows, and what each key does.
+pub mod columns;
 pub mod cursor;
 pub mod layout;
 pub mod screen;
