@@ -23,8 +23,8 @@ pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
 use vapor_proto::{
-    AccountRecord, HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET,
-    TaskOrigin, TaskRecord, TaskState, is_conversation_id,
+    AccountRecord, FIRST_LOGIN, HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind,
+    RESUME_FACET, TaskOrigin, TaskRecord, TaskState, is_conversation_id,
 };
 use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
@@ -46,6 +46,8 @@ pub(crate) struct NewSession {
     pub(crate) ultra: bool,
     /// An absolute path.
     pub(crate) folder: String,
+    /// The login to start on, and no other. Absent: the one that Vapor would take.
+    pub(crate) login: Option<String>,
     /// The mission it works for. It opens in the Missions group.
     pub(crate) mission: Option<(String, Role)>,
 }
@@ -163,6 +165,7 @@ pub(crate) async fn start(
         effort: choice.effort,
         ultra: choice.ultra,
         folder,
+        login: choice.login.clone(),
         mission: None,
     };
     let id = begin_from(state, new, from).await?;
@@ -197,6 +200,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             target: vapor_proto::home::Target::Model(family),
             effort: wanted.as_ref().and_then(|s| s.effort),
             ultra: wanted.is_some_and(|s| s.ultra == Some(true)),
+            login: first_login(&task),
             folder: Some(task.cwd),
         };
         return Ok(HomeReply::Draft {
@@ -308,7 +312,7 @@ async fn begin_from(
         if known.as_ref().is_some_and(done) {
             return Ok(id);
         }
-        let family = new.family;
+        let (family, login) = (new.family, new.login.clone());
         let mut task = record(&state, id, new)?;
         if let Some(from) = from {
             let mut original = state.get_task(&from).ok_or_else(unknown)?;
@@ -316,7 +320,7 @@ async fn begin_from(
             inherit_limits(&mut task, &original)?;
         }
         // A model that is used up or signed out must not start as another one.
-        models::launch(&state, family)?;
+        models::launch(&state, family, login.as_deref())?;
         rex_link::ready(&state).await?;
         let program = program?;
         if let Some(known) = known {
@@ -367,6 +371,9 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     let mut started = Started::new(new.family, effort);
     started.ultra = started.ultra.or(new.ultra.then_some(true));
     let mut facets = BTreeMap::from([(Started::FACET.to_owned(), json!(started))]);
+    if let Some(login) = new.login {
+        facets.insert(FIRST_LOGIN.into(), login.into());
+    }
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));
         if *role == Role::Worker {
@@ -382,6 +389,12 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     blank(
         state, id, provider, new.folder, new.prompt, new.title, facets,
     )
+}
+
+/// The login that the person chose for the session's start.
+fn first_login(task: &TaskRecord) -> Option<String> {
+    let login = task.facets.get(FIRST_LOGIN)?.as_str()?;
+    Some(login.to_owned())
 }
 
 fn saved_options(task: &TaskRecord) -> Option<&Value> {

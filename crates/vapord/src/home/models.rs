@@ -86,11 +86,15 @@ pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
     offers
 }
 
-/// Whether some login can start this model at once. If none can, the words say why, and
-/// nothing else starts in its place.
-pub(crate) fn launch(state: &DaemonState, family: Family) -> Result<(), No> {
+/// Whether some login can start this model at once, or the one login that the person chose. If
+/// none can, the words say why, and nothing else starts in its place.
+pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) -> Result<(), No> {
+    let shelf = Shelf::read(state);
+    if let Some(only) = only {
+        return shelf.starts_on(only, family);
+    }
     let name = family.name();
-    let model = Shelf::read(state).model(family);
+    let model = shelf.model(family);
     let (why, say) = match model.map_or(Room::NoLogin, |model| model.room) {
         Room::Ready => return Ok(()),
         Room::UsedUp { .. } => (Refusal::UsedUp, format!("No login has room for {name}.")),
@@ -140,6 +144,30 @@ impl Shelf {
             };
         }
         room
+    }
+
+    fn starts_on(&self, id: &str, family: Family) -> Result<(), No> {
+        let client = family.client();
+        let named = |login: &&AccountRecord| {
+            login.id.0 == id && model_cache::client(login.provider) == client
+        };
+        let Some(login) = self.logins.iter().find(named) else {
+            return Err(No::new(Refusal::Gone, "That login is gone."));
+        };
+        let (who, model) = (usage::items::name(login, &self.logins), family.name());
+        let (why, say) = match self.room(login, family) {
+            Room::NoLogin => (Refusal::SignedOut, format!("{who} is signed out.")),
+            _ if self.lists.offer(&login.id, family).is_none() => {
+                let say = format!("{who} doesn't offer {model}.");
+                (Refusal::SignedOut, say)
+            }
+            Room::UsedUp { .. } => {
+                let say = format!("{who} has no room for {model}.");
+                (Refusal::UsedUp, say)
+            }
+            Room::Ready => return Ok(()),
+        };
+        Err(No::new(why, say))
     }
 
     /// What a start of the family gets: the newest release that a login with room has, at any

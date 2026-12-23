@@ -2592,6 +2592,8 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> O
         said == Some(value)
     };
     config.pin_initial_provider = says("vapor.initial_provider", true);
+    let login = task.facets.get(vapor_proto::FIRST_LOGIN);
+    config.first_login = login.and_then(|id| Some(AccountId(id.as_str()?.to_owned())));
     config.native_auto_review = !says("vapor.native_auto_review", false);
     // The manager of a mission says what its sessions do next. A follow-up from somebody else
     // would come between.

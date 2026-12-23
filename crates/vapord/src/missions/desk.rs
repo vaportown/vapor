@@ -771,6 +771,7 @@ impl Desk {
             folder: copy.map_or(mission.folder.clone(), |copy| {
                 copy.folder.to_string_lossy().into_owned()
             }),
+            login: None,
             mission: Some((mission.id.clone(), Role::Worker)),
         })
     }

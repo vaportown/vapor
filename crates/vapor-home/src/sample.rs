@@ -204,6 +204,7 @@ pub fn quiet() -> Home {
         effort: Some(effort),
         ultra: false,
         folder: None,
+        login: None,
     })
     .collect();
     home

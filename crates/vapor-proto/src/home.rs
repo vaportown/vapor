@@ -187,6 +187,9 @@ pub struct Choice {
     /// An absolute path. Absent means the folder used last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// The login to start on, and no other. Absent means that Vapor chooses one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
 }
 
 /// Whether some login can run a model now.
@@ -981,6 +984,7 @@ impl Home {
                     effort: Some(Effort::Max),
                     ultra: false,
                     folder: None,
+                    login: None,
                 },
                 models: Vec::new(),
                 efforts: Vec::new(),
@@ -1401,6 +1405,7 @@ mod tests {
                 effort: None,
                 ultra: false,
                 folder: Some("/src/api".into()),
+                login: None,
             },
         };
         assert_eq!(

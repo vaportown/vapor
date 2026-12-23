@@ -111,6 +111,7 @@ fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
         effort: Some(effort),
         ultra: false,
         folder: Some(folder.into()),
+        login: None,
     }
 }
 
@@ -552,6 +553,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
             effort: None,
             ultra: false,
             folder: Some(folder.clone().into()),
+            login: None,
         },
     };
     let reply = carry_out(&place.1, start).await;

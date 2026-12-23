@@ -751,6 +751,7 @@ mod tests {
             effort,
             ultra: false,
             folder: None,
+            login: None,
         };
         let sonnet = start(Target::Model(Family::Sonnet), Some(Effort::Low));
         models::set_default(&state, sonnet).await.unwrap();
