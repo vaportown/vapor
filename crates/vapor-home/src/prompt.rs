@@ -2408,7 +2408,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         ));
     }
 
-    // [prompt.used-up]
+    // [prompt.models]
     #[test]
     fn a_used_up_model_says_when_it_returns_and_starts_nothing() {
         let mut t = drawing();
@@ -2430,7 +2430,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.line(), "No signed-in login offers Opus.");
     }
 
-    // [prompt.used-up]
+    // [prompt.models]
     #[test]
     fn the_choice_and_enter_explain_a_hold_and_keep_the_prompt() {
         for cols in [40, 60, 80] {
@@ -2565,6 +2565,7 @@ Claude A   1 session                    resets Mon 7pm   71%
 
     // ---- The last row ----
 
+    // [screen.foot]
     #[test]
     fn the_last_row_of_a_low_pane_has_the_folder_and_the_keys() {
         let mut t = Try::new();
@@ -2772,7 +2773,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.pick.choice(&t.home).folder.unwrap()
     }
 
-    // [prompt.choice] [prompt.mission]
+    // [prompt.choice] [prompt.names]
     #[test]
     fn a_missing_folder_reads_as_it_was_chosen_and_keeps_its_path_for_retry() {
         for (kind, typed, path) in [
@@ -3488,7 +3489,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         }
     }
 
-    // [prompt.names] [prompt.mission]
+    // [prompt.names]
     #[test]
     fn a_name_and_a_mission_brief_keep_their_text_across_setup() {
         for (typed, before) in [

@@ -254,7 +254,7 @@ fn a_named_conversation_opens_on_its_own_side_of_a_separate_login() {
     }
 }
 
-// [sessions.reopen] [move.same-client]
+// [sessions.reopen] [limit.switch]
 /// The conversation goes along. The daemon hears at once where it goes on, so the next
 /// reopening takes it from there. One that can't be copied opens where it is, although that
 /// login is full.
@@ -327,7 +327,7 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
     }
 }
 
-// [sessions.reopen] [move.same-client]
+// [sessions.reopen] [limit.switch]
 /// Claude Code copies a conversation for the login that opens it, and only the copy grows.
 /// Vapor 0.7.85 saved the ID from before. A branch that the person made isn't such a copy.
 #[test]

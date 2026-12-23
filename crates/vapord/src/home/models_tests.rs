@@ -609,6 +609,22 @@ async fn the_default_follows_the_logins_until_the_person_sets_one() {
     assert_eq!(default(&again), want);
 }
 
+// [prompt.default]
+#[tokio::test]
+async fn fable_is_the_default_only_where_nothing_else_is_there() {
+    let place = Place::new();
+    place
+        .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    let fable = ("claude:a", "fable", "claude-fable-5-5");
+    let opus = ("claude:a", "opus", "claude-opus-5-6");
+    let default = || choices(&place.1).default.target;
+    place.answers(&[fable, opus]);
+    assert_eq!(default(), Target::Model(Family::Opus));
+    place.answers(&[fable]);
+    assert_eq!(default(), Target::Model(Family::Fable));
+}
+
 #[tokio::test]
 async fn a_start_is_the_first_recent_choice_and_folder_after_a_restart() {
     let place = Place::new();
@@ -657,7 +673,7 @@ async fn the_screen_hears_in_which_folder_vapor_was_typed_also_without_rex() {
     assert_eq!(choices(&place.1).typed, now.typed);
 }
 
-// [prompt.mission]
+// [prompt.names]
 #[tokio::test(start_paused = true)]
 async fn a_prompt_for_a_mission_becomes_its_brief() {
     let place = Place::new();

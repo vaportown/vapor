@@ -617,18 +617,12 @@ impl<'a> Tank<'a> {
         self.left -= taken;
     }
 
-    /// The login must have used up a window that the reset covers. A reserve or a
-    /// session refusal alone never qualifies it.
+    /// The login must have used up its week. Five full hours, a reserve, or a session's refusal
+    /// alone never qualify it.
     fn credit(&self, t: u64) -> Option<u64> {
-        if t < self.claim_after {
-            return None;
-        }
         let wait = if self.slides { HOUR } else { DAY };
-        let full = |left: f64, reset: Option<u64>| {
-            left <= NOTHING && reset.is_some_and(|at| at > t.saturating_add(wait))
-        };
-        let short = self.slides && self.five.as_ref().is_some_and(|f| full(f.left, f.reset));
-        if !short && !full(self.left, self.reset) {
+        let lasts = self.reset.is_some_and(|at| at > t.saturating_add(wait));
+        if t < self.claim_after || self.left > NOTHING || !lasts {
             return None;
         }
         self.credits.iter().copied().find(|by| *by > t)
@@ -642,9 +636,7 @@ impl<'a> Tank<'a> {
         // Claude's week keeps the reset that it had.
         if self.slides {
             let next = t + self.period;
-            if self.left <= NOTHING {
-                self.claim_after = self.claim_after.max(next);
-            }
+            self.claim_after = self.claim_after.max(next);
             self.reset = Some(next);
         }
         self.left = self.full;

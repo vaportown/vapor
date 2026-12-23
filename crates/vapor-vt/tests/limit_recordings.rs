@@ -437,3 +437,85 @@ fn antigravitys_own_words_for_a_refusal_are_a_limit_too() {
         assert!(screen.antigravity_limit().is_none());
     }
 }
+
+/// An account without auto mode shows its model alone, and the keys leave the last row with
+/// the first letter.
+#[test]
+fn antigravity_is_read_without_a_mode_beside_its_model() {
+    let agy = ProviderKind::Antigravity;
+    let claude = include_bytes!("fixtures/limits/agy-claude-model.raw");
+    let quota = include_bytes!("fixtures/limits/agy-quota.raw");
+    let typed = include_bytes!("fixtures/limits/agy-quota-typed.raw");
+    let pro = include_bytes!("fixtures/limits/agy-quota-pro.raw");
+    for (bytes, at) in [(&claude[..], 4_817), (&quota[..], 4_808)] {
+        assert_eq!(
+            classify_antigravity(&replay(&bytes[..at])),
+            AntigravityState::WorkspaceTrustDialog,
+            "byte {at}"
+        );
+    }
+    let sentence = "Continue where you left off.";
+    for (bytes, at, text) in [
+        (&claude[..], 6_574, "Do the small task."),
+        (&quota[..], 10_157, sentence),
+        (&typed[..], 10_128, sentence),
+        (&pro[..], 10_178, sentence),
+    ] {
+        let screen = replay(&bytes[..at]);
+        assert!(shows_draft(agy, &screen), "byte {at}");
+        assert_eq!(
+            prompt_echo(agy, &screen, text),
+            Some(PromptEcho::Complete),
+            "byte {at}"
+        );
+    }
+}
+
+/// With every usage indicator on, the rule under the editor says how full the context is, and
+/// the quota follows the model.
+#[test]
+fn antigravitys_usage_indicators_do_not_hide_its_editor() {
+    let bytes = include_bytes!("fixtures/limits/agy-indicators.raw");
+    for (at, state) in [
+        (6_568, AntigravityState::EmptyInputBox),
+        (7_640, AntigravityState::Working),
+        (8_239, AntigravityState::EmptyInputBox),
+    ] {
+        assert_eq!(
+            classify_antigravity(&replay(&bytes[..at])),
+            state,
+            "byte {at}"
+        );
+    }
+    for at in [8_318, 8_381] {
+        assert_eq!(
+            prompt_echo(
+                ProviderKind::Antigravity,
+                &replay(&bytes[..at]),
+                "Do the small task."
+            ),
+            Some(PromptEcho::Complete),
+            "byte {at}"
+        );
+    }
+}
+
+/// With a message in its queue the client's last row names no key that stops the turn.
+#[test]
+fn antigravity_works_while_a_message_waits_in_its_queue() {
+    let agy = ProviderKind::Antigravity;
+    let bytes = include_bytes!("fixtures/limits/agy-queued.raw");
+    for (at, empty) in [(9_328, false), (10_370, true), (10_739, false)] {
+        let screen = replay(&bytes[..at]);
+        assert_eq!(
+            classify_antigravity(&screen),
+            AntigravityState::Working,
+            "byte {at}"
+        );
+        assert_eq!(has_empty_working_composer(agy, &screen), empty, "byte {at}");
+    }
+    assert_eq!(
+        prompt_echo_while_working(agy, &replay(bytes), "My draft."),
+        Some(PromptEcho::Complete)
+    );
+}
