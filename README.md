@@ -42,6 +42,8 @@ The default install directory is `~/.local/bin`. If your shell cannot find Vapor
 
 The installer opens Vapor and shows which clients are signed in. Press Enter to add those logins or sign in to a client. Adding a login starts a service that runs while you are logged in to the computer.
 
+After you add a login, review [what Vapor does by itself](docs/settings.md). Press Enter to keep the choices. To change them later, open **Settings** under **Usage** or run `vapor settings` outside an agent session.
+
 A login is one subscription set up on this machine. Commands call it a harness. Two logins of the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
 
 To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
@@ -76,17 +78,13 @@ Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/open
 
 ### Permission requests
 
-In a new session, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read the choices with certainty, open the pane. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
+With **Approve routine permissions** on, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read the choices with certainty, open the pane. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
 
-For example, run `vapor codex --approvals off` to review tool requests yourself. To make this the default, put the following in `~/.config/vapor/approvals.json`.
-
-```json
-{ "mode": "off" }
-```
+Run `vapor codex --approvals off` to review requests yourself in one session. To [turn off automatic approvals](docs/settings.md) across sessions, run `vapor settings approve-permissions off`.
 
 ### At a usage limit
 
-Vapor looks for another login of the same client. If none has room, it tries another client unless you reopened the conversation. When no eligible login has room, the session waits. OpenCode sessions stay with the model you chose.
+By default, Vapor can claim a free reset or move the session to another login of the same client. If none has room, it tries another client unless you reopened the conversation. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. OpenCode sessions stay with the model you chose.
 
 A switch can start a new conversation in the same pane. Review the handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
 

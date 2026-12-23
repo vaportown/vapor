@@ -10,28 +10,26 @@ USAGE:
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
-      Each command starts the client you named. Run `vapor harness ls` to check
-      which harnesses are ready. A running session can switch clients at a usage limit.
-      By default a wrapped session answers the client's launch question about working in
-      the folder it was started in, and retries a turn that died of a transient API error.
-      A Claude conversation resumed on another harness is copied to it when Claude asks,
-      and only to the login that harness's profile is signed in to.
-      The launch question is left to you once you have typed into the client, and the copy
-      question once you type while it is on screen. Switch the questions off with
-      --no-auto-approve or VAPOR_AUTO_APPROVE=0, retries with --no-auto-continue or
-      VAPOR_AUTO_CONTINUE=0, and automatic follow-ups with --no-auto-followup or
-      VAPOR_AUTO_FOLLOWUP=0.
-      At a usage limit the session moves to a harness with room, even one of another
-      provider. When none has room, it answers Claude's limit menu with its choice to wait
-      here. Vapor checks for new capacity while it waits for the next reset.
-      Each client also gets the primer, a short note on working in a Vapor session that
-      points the agent at `vapor guide`. Switch it off with --no-primer or VAPOR_PRIMER=0.
-      When the client asks permission to run a command, edit a file or fetch a page,
-      --approvals auto has a judge on one of your other harnesses decide, and allows it
-      once when the judge does; review asks you, with what the judge would do; off
-      asks you without a judge. Under --approvals auto, Vapor can also inspect a finished
-      response at an idle prompt and send a follow-up when reasonable requested work
-      remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
+      Run `vapor harness ls` to see which logins are ready. At a usage limit, Vapor
+      can claim a free reset or switch logins in the same pane. With switching off,
+      the session waits for its own login. With switching on, Vapor can copy a
+      Claude conversation to the new login. If you type while Claude asks about
+      the copy, Vapor leaves the answer to you.
+      With --approvals auto, rules or a model can allow a tool request once.
+      With --approvals review, you decide with the judge's advice. With
+      --approvals off, you decide alone. Both flags also stop follow-ups.
+      Set the mode in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
+      For one session, --no-auto-approve or VAPOR_AUTO_APPROVE=0 leaves permission,
+      folder, and copy questions to you. It also stops follow-ups.
+      Use --no-auto-continue or VAPOR_AUTO_CONTINUE=0 to stop retries and follow-ups.
+      To keep retries and skip follow-ups after a finished answer, use
+      --no-auto-followup or VAPOR_AUTO_FOLLOWUP=0.
+      Use --no-primer or VAPOR_PRIMER=0 to omit the note pointing to `vapor guide`.
+  vapor settings [<name> [<on|off>]] [--json]
+      See or change what Vapor does by itself. Run outside an agent session.
+      Read one setting with `vapor settings claim-resets`. To leave free resets
+      for you to claim, run `vapor settings claim-resets off`.
+      Changes apply to open sessions too. --json prints the whole list.
   vapor opencode [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.
       OpenRouter bills per request. You review tools in OpenCode.
@@ -92,8 +90,8 @@ USAGE:
   vapor harness renew <harness-id>
       Renew a Claude Code sign-in before it expires: Vapor runs `claude auth login`,
       opens the authorize page in the harness's Vapor Browser profile, and clicks
-      Authorize when the page shows the harness's own email. Vapor does this on its
-      own within 3 days of expiry, and opens a notification when it cannot. More:
+      Authorize when the page shows the harness's own email. With Renew sign-ins on,
+      Vapor tries this within 3 days of expiry. See
       https://github.com/vaportown/vapor/blob/main/docs/harness-sign-in.md
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
   vapor daemon start | restart [--force] | stop | uninstall | status
@@ -109,7 +107,7 @@ USAGE:
       With --continue, ask a client to finish a turn interrupted while it was working.
   vapor rex recovery off
       Revoke saved recoveries and stop recording new ones.
-  vapor doctor [--json]
+  vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it
   vapor telemetry [status | enable | disable | reset]
       Usage data and crash reports, on by default in release builds after a one-time

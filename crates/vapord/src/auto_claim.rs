@@ -7,7 +7,6 @@
 //! Reset credits are consumable, so every condition must hold on a native reading from
 //! this probe pass, and an attempt that may have spent a credit is never retried here.
 
-use std::sync::atomic::Ordering;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind};
 use vapor_providers::codex_rpc::ClaimRequester;
 
@@ -49,8 +48,7 @@ fn exhausted(row: &AccountRecord, now: u64) -> bool {
 impl DaemonState {
     /// The service may forbid claims. The person's choice can change between logins.
     pub(crate) fn claims_resets(&self) -> bool {
-        self.auto_claim_flag().load(Ordering::Relaxed)
-            && crate::settings::is_on(self, vapor_proto::settings::Setting::ClaimResets)
+        crate::settings::is_on(self, vapor_proto::settings::Setting::ClaimResets)
     }
 
     /// Claims for each natively observed account that qualifies. The caller holds the
@@ -356,6 +354,38 @@ done
         fs::remove_file(fixture.home.join("restored")).unwrap();
         fixture.probe(&state).await;
         fixture.probe(&fixture.state().await).await;
+        assert_eq!(fixture.consumed(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wrapper_cannot_spend_a_reset_that_the_person_kept() {
+        use vapor_proto::ClaimResetStatus;
+        use vapor_proto::settings::Setting::ClaimResets;
+        use vapor_providers::codex_rpc::ClaimRequester::{Person, Unattended};
+
+        let fixture = Fixture::new();
+        let state = fixture.state().await;
+        let row = fixture.account();
+        let revision = state
+            .ledger()
+            .read()
+            .await
+            .account_revision(&row.id)
+            .unwrap();
+        let bin = fixture.bin.to_str().unwrap();
+        let claim = |who| state.claim_codex_reset(row.clone(), revision, bin, who);
+        crate::settings::set(&state, [(ClaimResets, false)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            claim(Unattended).await.unwrap().status,
+            ClaimResetStatus::NotClaimed
+        );
+        assert_eq!(fixture.consumed(), 0);
+        assert_eq!(
+            claim(Person).await.unwrap().status,
+            ClaimResetStatus::Restored
+        );
         assert_eq!(fixture.consumed(), 1);
     }
 

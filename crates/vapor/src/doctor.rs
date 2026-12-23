@@ -19,6 +19,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use vapor_home::first_run::rex_trouble;
 use vapor_proto::home::Rex;
+use vapor_proto::settings::Saved;
 use vapor_proto::{AccountRecord, PoolSnapshot, ProviderKind};
 use vapor_providers::client_update::{self, Update};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
@@ -55,7 +56,7 @@ impl CheckStatus {
 /// One thing that `vapor doctor` looked at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
-    /// `daemon`, `rex`, `logins`, `codex`, `antigravity`, or `permissions`.
+    /// `daemon`, `rex`, `logins`, `codex`, `antigravity`, `permissions`, or `settings`.
     pub name: &'static str,
     pub status: CheckStatus,
     pub says: String,
@@ -110,6 +111,7 @@ pub async fn collect_doctor_report() -> DoctorReport {
     .await;
     let (settings, problems) = ApprovalSettings::load();
     checks.push(permissions(settings.mode, &problems));
+    checks.extend(settings_problem(&home));
     let worst = checks.iter().map(|check| check.status).max();
     DoctorReport {
         overall: worst.unwrap_or(CheckStatus::Ok),
@@ -364,6 +366,25 @@ fn login_check(row: &AccountRecord) -> Option<Check> {
     None
 }
 
+fn settings_problem(home: &Path) -> Option<Check> {
+    let path = home.join(Saved::FILE);
+    if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    // A parser error can quote the contents of the file.
+    if path.is_file()
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && Saved::read(Some(&text)).is_ok()
+    {
+        return None;
+    }
+    Some(Check::warn(
+        "settings",
+        format!("Vapor couldn't read ~/{}.", Saved::FILE),
+        "Check the file permissions, JSON, and setting values.",
+    ))
+}
+
 /// How a client's requests for permission are answered in sessions that Vapor starts.
 fn permissions(mode: ApprovalMode, problems: &[String]) -> Check {
     if let Some(problem) = problems.first() {
@@ -589,6 +610,23 @@ mod tests {
                  models.\n"
             )
         );
+    }
+
+    #[test]
+    fn doctor_names_unreadable_settings_without_quoting_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(Saved::FILE);
+        assert!(settings_problem(dir.path()).is_none());
+        std::fs::create_dir_all(&file).unwrap();
+        assert!(settings_problem(dir.path()).is_some());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, r#"{"claim-resets":"private value"}"#).unwrap();
+        let warning = settings_problem(dir.path()).unwrap();
+        assert_eq!(warning.status, CheckStatus::Warn);
+        assert!(warning.says.contains(Saved::FILE));
+        assert!(!says(&[warning]).contains("private value"));
+        std::fs::write(file, r#"{"claim-resets":false}"#).unwrap();
+        assert!(settings_problem(dir.path()).is_none());
     }
 
     #[test]
