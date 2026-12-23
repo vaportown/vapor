@@ -60,7 +60,7 @@ USAGE:
   vapor msg send|reply --help             Ask a question or reply to another session on this host
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
-  vapor mission --help                    Create and steer a project Mission
+  vapor mission --help                    Keep a piece of work going until it is done
   vapor search <query> [--project <name>]  Search session titles and summaries
   vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]])
@@ -97,6 +97,8 @@ USAGE:
   vapor harness unhold <harness-id>
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
+  vapor harness login <claude|codex|antigravity|harness-id>
+                                          Add a login, or sign in to one again
   vapor harness renew <harness-id>
       Renew a Claude Code sign-in before it expires: Vapor runs `claude auth login`,
       opens the authorize page in the harness's Vapor Browser profile, and clicks

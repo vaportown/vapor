@@ -147,12 +147,17 @@ impl Grid {
         for (y, (row, before)) in self.rows().zip(old.rows()).enumerate() {
             // The empty end of a row is erased in one go.
             let end = row.iter().rposition(|c| *c != BLANK).map_or(0, |x| x + 1);
+            // Terminals disagree about the width of a letter made of several code points, so
+            // what follows one that came or went is written again.
+            let mut again = false;
             for (x, (new, old)) in row.iter().zip(before).enumerate().take(end) {
-                if new != old {
+                if new != old || again {
+                    again |= [new, old].iter().any(|c| matches!(c.glyph, Glyph::Many(_)));
                     pen.write((x, y), new, out);
                 }
             }
-            if before[end..].iter().any(|c| *c != BLANK) {
+            let rest = &before[end..];
+            if rest.iter().any(|c| *c != BLANK) || (again && !rest.is_empty()) {
                 pen.go((end, y), out);
                 pen.dip(Look::default(), out);
                 out.push_str("\x1b[K");
@@ -372,6 +377,21 @@ pub(crate) mod tests {
         out.clear();
         Grid::new(20, 3).changes(&new, &mut out);
         assert_eq!(out, "\x1b[2;1H\x1b[K");
+    }
+
+    #[test]
+    fn a_letter_of_uncertain_width_takes_nothing_with_it() {
+        let row = |text: &str| {
+            let mut grid = Grid::new(20, 1);
+            grid.put(0, 0, &Safe::new(text), Look::default());
+            grid
+        };
+        let mut out = String::new();
+        row("👩‍🚀 up").changes(&row("ab up"), &mut out);
+        assert_eq!(out, "\x1b[1;1H👩‍🚀\x1b[1;3H up\x1b[K");
+        out.clear();
+        row("ab up").changes(&row("👩‍🚀 up"), &mut out);
+        assert_eq!(out, "\x1b[1;1Hab up\x1b[K");
     }
 
     fn any_look() -> impl Strategy<Value = Look> {

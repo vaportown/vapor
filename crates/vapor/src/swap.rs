@@ -1016,6 +1016,9 @@ pub struct RunnerConfig {
     pub initial_prompt: Option<String>,
     /// Resume this conversation at the first launch (Claude only).
     pub resume: Option<ResumeConversation>,
+    /// The model the session was started with, and the home folder that lists what
+    /// each login offers. Each launch names it for the login it got.
+    pub started: Option<(PathBuf, vapor_proto::dispatch::Started)>,
     pub handoff_dir: PathBuf,
     pub rows: u16,
     pub cols: u16,
@@ -1105,6 +1108,7 @@ impl RunnerConfig {
             extra_args: Vec::new(),
             initial_prompt: None,
             resume: None,
+            started: None,
             handoff_dir,
             rows: 24,
             cols: 80,
@@ -3630,6 +3634,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .map(|a| a.id)
                 .filter(|id| id != &item.account)
                 .collect();
+        } else if let Some(resume) = &self.config.resume
+            && self.config.provider != ProviderKind::Claude
+        {
+            // Only Claude can copy a conversation to another harness.
+            initial_req.allow_cross_provider = false;
+            initial_req.exclude_accounts = self
+                .transport
+                .list_accounts()?
+                .into_iter()
+                .map(|a| a.id)
+                .filter(|id| id != &resume.account)
+                .collect();
         }
         let initial_lease = self.acquire(initial_req, None)?.ok_or_else(|| {
             let mut accounts = self.transport.list_accounts().unwrap_or_default();
@@ -3896,7 +3912,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             )
             .with_judge_deadline(judge_deadline)
             .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
-            .with_oversight(oversight),
+            .with_oversight(oversight)
+            .with_answers(self.approval_control.answers.clone()),
         );
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
         approver.set_review_route(active.review_route);
@@ -5395,6 +5412,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.health
                             .review_stage(id, health::ReviewStage::AnswerWritten, written);
                     }
+                }
+                // The person can answer from Vapor's own screen, also while automatic
+                // approvals are off.
+                if let Some(key) = approver.person_key(
+                    Instant::now(),
+                    frame,
+                    selection.current(),
+                    &context.facts,
+                    &active.modes,
+                ) {
+                    let written = active.send_keys_if(key, || selection.current());
+                    approver.person_key_written(written);
                 }
                 if let Some((approval_id, prompt)) =
                     approver.dispatch_review(step.judge, visible && active.output_current())
@@ -7286,6 +7315,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<Option<vapor_proto::Lease>, String> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
 
+        // The session's model binds its own client: a login of it that doesn't offer the
+        // model can't take the session. Another client's login still can, at a limit.
+        if let Some((home, started)) = &self.config.started {
+            req.exclude_accounts.extend(
+                accounts
+                    .iter()
+                    .filter(|a| {
+                        a.provider == self.config.provider
+                            && vapor_providers::model_cache::offer(home, &a.id, started.family)
+                                .is_none()
+                    })
+                    .map(|a| a.id.clone()),
+            );
+        }
+
         // A Claude login whose all-model meter is full cannot take the session, whatever
         // the command line says. When the session leaves the choice of model to the client
         // (resuming a conversation by id, or falling back cross-provider to Claude), a login
@@ -7738,6 +7782,28 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ProviderKind::Antigravity => "--conversation",
             };
             extra.extend([command.into(), item.conversation.clone()]);
+        } else if let Some(resume) = &self.config.resume
+            // A later launch gets the conversation from the switch.
+            && include_initial_prompt
+            && account.provider != ProviderKind::Claude
+        {
+            // Say so here: a client given an unknown id can start a new conversation.
+            if !conversation_saved(account, &resume.id) {
+                return Err(format!(
+                    "This harness has no saved conversation {}, so nothing was started.",
+                    resume.id
+                ));
+            }
+            let command = match account.provider {
+                ProviderKind::Codex => "resume",
+                _ => "--conversation",
+            };
+            extra.extend([command.into(), resume.id.clone()]);
+        }
+        if !foreign && let Some((home, started)) = &self.config.started {
+            let offer = vapor_providers::model_cache::offer(home, &account.id, started.family)
+                .ok_or("This harness doesn't offer the session's model.")?;
+            extra.splice(0..0, offer.args(started.effort));
         }
         if include_initial_prompt
             && let Some(prompt) = self
@@ -9889,6 +9955,36 @@ fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
 }
 
 /// The directory a client keeps its conversations under for `account`.
+/// Whether a Codex or Antigravity harness holds the conversation `id`.
+fn conversation_saved(account: &AccountRecord, id: &str) -> bool {
+    fn holds(dir: &Path, depth: usize, suffix: &str) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    depth > 0 && holds(&entry.path(), depth - 1, suffix)
+                } else {
+                    entry.file_name().to_string_lossy().ends_with(suffix)
+                }
+            })
+        })
+    }
+    if account.provider == ProviderKind::Antigravity {
+        return account
+            .config_dir
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".gemini/antigravity-cli"))
+            })
+            .is_some_and(|dir| dir.join("conversations").join(format!("{id}.db")).is_file());
+    }
+    // sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl
+    provider_config_dir(account, account.provider)
+        .is_some_and(|dir| holds(&dir.join("sessions"), 3, &format!("-{id}.jsonl")))
+}
+
 pub(crate) fn provider_config_dir(
     account: &AccountRecord,
     provider: ProviderKind,
@@ -14351,6 +14447,81 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(fs::read_to_string(carried).unwrap(), "agent\n");
         assert!(source.exists(), "the original stays where it was");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_launch_names_the_model_the_session_was_started_with() {
+        use vapor_proto::{dispatch::Started, home::Family};
+        let dir = tempfile::tempdir().unwrap();
+        let account = codex_account("codex:a", "A", dir.path(), false);
+        let started = |family| {
+            let mut config = RunnerConfig::new(ProviderKind::Codex, "/fixture");
+            config.started = Some((
+                dir.path().to_path_buf(),
+                Started {
+                    family,
+                    effort: None,
+                },
+            ));
+            PtySessionRunner::new(config, LocalPoolStore::in_memory())
+        };
+        for initial in [true, false] {
+            let argv = started(Family::Terra)
+                .build_spawn_spec(&account, initial)
+                .unwrap()
+                .argv;
+            assert!(argv.iter().any(|a| a == "--model"), "{argv:?}");
+        }
+        // Another client after a switch starts on its own default.
+        let mut claude = codex_account("claude:b", "B", dir.path(), false);
+        claude.provider = ProviderKind::Claude;
+        let argv = started(Family::Terra)
+            .build_spawn_spec(&claude, false)
+            .unwrap()
+            .argv;
+        assert!(!argv.iter().any(|a| a == "--model"), "{argv:?}");
+        assert!(
+            started(Family::Opus)
+                .build_spawn_spec(&account, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_reopened_codex_or_antigravity_session_resumes_on_its_first_launch_only() {
+        let id = "0198f0aa-1111-7222-8333-444455556666";
+        for (provider, file, command) in [
+            (
+                ProviderKind::Codex,
+                format!("sessions/2026/12/22/rollout-2026-12-22T00-00-00-{id}.jsonl"),
+                "resume",
+            ),
+            (
+                ProviderKind::Antigravity,
+                format!("conversations/{id}.db"),
+                "--conversation",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let saved = dir.path().join(file);
+            std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+            let mut account = codex_account("login:a", "A", dir.path(), false);
+            account.provider = provider;
+            let mut config = RunnerConfig::new(provider, "/fixture");
+            config.resume = Some(ResumeConversation {
+                id: id.into(),
+                account: account.id.clone(),
+            });
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let missing = runner.build_spawn_spec(&account, true).unwrap_err();
+            assert!(missing.contains("no saved conversation"), "{missing}");
+
+            std::fs::write(&saved, "x").unwrap();
+            let first = runner.build_spawn_spec(&account, true).unwrap().argv;
+            assert!(first.windows(2).any(|w| w == [command, id]), "{first:?}");
+            let later = runner.build_spawn_spec(&account, false).unwrap().argv;
+            assert!(!later.iter().any(|a| a == id), "{later:?}");
+        }
     }
 
     #[test]

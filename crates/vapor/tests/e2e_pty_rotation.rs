@@ -7459,7 +7459,16 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         }
     }
 
+    fn real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room() {
+        check_cross_provider(true, CodexStartup::Ready, true);
+    }
+
     fn check_cross_provider_rotation(pin_initial_provider: bool, startup: CodexStartup) {
+        check_cross_provider(pin_initial_provider, startup, false);
+    }
+
+    /// With `named`, the session was started on Opus, as one from the prompt is.
+    fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, named: bool) {
         let dir = unique_temp_dir("cross-provider");
         let start = dir.join("redraw");
         let store = LocalPoolStore::in_memory();
@@ -7667,6 +7676,16 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         config.handoff_dir = dir.join("handoffs");
         config.model = Some("opus".to_string());
         config.extra_args = vec!["--permission-mode".to_string(), "plan".to_string()];
+        if named {
+            config.model = None;
+            config.started = Some((
+                dir.to_path_buf(),
+                vapor_proto::dispatch::Started {
+                    family: vapor_proto::home::Family::Opus,
+                    effort: None,
+                },
+            ));
+        }
         config.primer = false;
         let (a, b) = (
             script_a.to_string_lossy().into_owned(),
@@ -9825,6 +9844,7 @@ perl -0777 -e '
         real_pty_types_nothing_when_auto_continue_is_off,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
+        real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,

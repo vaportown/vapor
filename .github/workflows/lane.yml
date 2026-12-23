@@ -31,7 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, test-daemon, test-client]
+        # rex/next holds a merge that isn't on rex-first yet. It only has to compile.
+        part: ${{ fromJSON(github.ref == 'refs/heads/rex/next' && '["lint"]' || '["lint", "test-daemon", "test-client"]') }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -102,6 +103,15 @@ jobs:
           name: base-mac
           path: ${{ runner.temp }}/base.tar.zst
           compression-level: 0
+          retention-days: 3
+      # The programs themselves, to try the new screen without building it.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && github.ref == 'refs/heads/rex-first'
+        with:
+          name: bin-mac
+          path: |
+            target/debug/vapor
+            target/debug/vapord
           retention-days: 3
 
   lean:

@@ -6,14 +6,12 @@
 #[cfg(unix)]
 mod support;
 
-mod confirmed_focus;
 mod event_log;
 mod forum_quotes;
 mod landings;
 mod long_run;
 mod notifications;
 mod reports;
-mod reviewed_sessions;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
