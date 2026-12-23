@@ -67,14 +67,6 @@ impl OwnWait {
     }
 }
 
-fn full(account: &AccountRecord, now: u64) -> bool {
-    matches!(
-        account.readiness,
-        AccountReadiness::Limited { resets_at_secs, .. }
-            if resets_at_secs.is_none_or(|at| at > now)
-    ) || limit_lifts_at(account, now).is_some()
-}
-
 /// The id a Codex rollout names itself by, in its first line.
 fn rollout_id(path: &Path) -> Option<String> {
     let mut first = String::new();
@@ -116,6 +108,28 @@ pub(super) fn resume_args(provider: ProviderKind, options: Vec<String>, id: &str
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    fn own_login_full(&self, account: &AccountRecord, now: u64) -> bool {
+        match account.readiness {
+            AccountReadiness::Limited { resets_at_secs, .. } => {
+                return resets_at_secs.is_none_or(|at| at > now);
+            }
+            AccountReadiness::SignedOut | AccountReadiness::Held { .. } => return false,
+            AccountReadiness::Ready => {}
+        }
+        let provider = account.provider;
+        let running = self.used(provider).started(provider);
+        let Some(model) =
+            running.or_else(|| self.picked().filter(|_| provider == self.config.provider))
+        else {
+            // Until the client names its model, any of its meters might apply.
+            return limit_lifts_at(account, now).is_some();
+        };
+        matches!(
+            model_cache::room(account, model.family, now),
+            Room::UsedUp { .. }
+        )
+    }
+
     pub(super) fn wait_for_own_login(
         &self,
         account: &AccountRecord,
@@ -137,7 +151,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 account: account.id.clone(),
                 enters,
                 generation: waiting.generation,
-                wake: if full(account, now_secs()) {
+                wake: if self.own_login_full(account, now_secs()) {
                     Wake::NeedRoom
                 } else {
                     Wake::NeedLimit
@@ -150,7 +164,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     fn own_login_has_room(&self, account: &AccountRecord, now: u64) -> bool {
-        !full(account, now)
+        !self.own_login_full(account, now)
             && vapor_core::ranking::is_account_eligible(
                 account,
                 &self.config.host_id,
@@ -176,7 +190,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         let newer = wait.observe(own);
         let check = match wait.wake {
-            Wake::NeedLimit if full(own, now) => {
+            Wake::NeedLimit if self.own_login_full(own, now) => {
                 wait.wake = Wake::NeedRoom;
                 false
             }
@@ -275,10 +289,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(wait) = self.own_wait.borrow_mut().as_mut() {
             wait.observe(own);
         }
+        self.follow(&active.account, &conversation, u64::MAX);
         if !self.own_login_has_room(own, now_secs()) {
             return Ok(WalkOutcome::RetryOwn("This login is unavailable."));
         }
-        self.follow(&active.account, &conversation, u64::MAX);
         self.note_the_screen(active);
         self.launch_accounts.replace(Some(accounts));
         self.resume_here.replace(Some(conversation));
