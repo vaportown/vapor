@@ -979,7 +979,8 @@ async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
 }
 
 /// The copy that a session went on in after its record was written. Vapor 0.7.85 kept the ID
-/// from before the copy. One that another session has is that session's.
+/// from before the copy. One that no other session has comes first. If another session has them
+/// all, it goes on with this conversation.
 async fn went_on(state: &DaemonState, task: &TaskRecord) -> Option<String> {
     let claude = task.provider == ProviderKind::Claude;
     let (id, login) = conversation(task).filter(|_| claude)?;
@@ -988,15 +989,14 @@ async fn went_on(state: &DaemonState, task: &TaskRecord) -> Option<String> {
     let find = move || {
         let home = state.effective_home_dir();
         let copies = untracked::copied_for_login(&home, &logins, &login, &id);
-        let free = |copy: &String| holder(&state, copy).is_none_or(|task| task.id == session);
-        copies.into_iter().find(free)
+        let free = |copy: &&String| holder(&state, copy).is_none_or(|task| task.id == session);
+        copies.iter().find(free).or(copies.first()).cloned()
     };
     crate::blocking::run(find).await.ok()?
 }
 
-/// The conversation that `id`, which no session has, leads to, and the session that has that
-/// one. Claude Code opens the conversation of another login as a copy with its own ID, and the
-/// original stops growing.
+/// The conversation that `id` leads to, and the session that has that one. Claude Code opens
+/// the conversation of another login as a copy with its own ID, and the original stops growing.
 async fn newest(state: &DaemonState, id: &str) -> (String, Option<TaskRecord>) {
     let logins = logins_here(state).await;
     let (home, first) = (state.effective_home_dir(), id.to_owned());
@@ -1020,9 +1020,10 @@ async fn newest(state: &DaemonState, id: &str) -> (String, Option<TaskRecord>) {
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
 /// outside Vapor. None: nobody knows it.
 pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
-    // A session goes on with its own part. An ID that no session has leads to the newest one.
+    // A running session has the conversation open. One that ended can have kept an old ID.
     let (id, known) = match holder(state, id) {
-        None if is_conversation_id(id) => newest(state, id).await,
+        Some(task) if ended(&task).is_none() => (id.to_owned(), Some(task)),
+        _ if is_conversation_id(id) => newest(state, id).await,
         known => (id.to_owned(), known),
     };
     if let Some(task) = known {

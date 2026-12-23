@@ -1382,6 +1382,35 @@ async fn a_session_leaves_the_branch_of_another_one_alone() {
     }
 }
 
+/// Somebody types the ID of the morning. A session that ended then has it in its record, but the
+/// conversation went on in a copy on another login. A new pane opens the copy, unless a session
+/// has it open.
+#[tokio::test]
+async fn an_id_of_the_morning_leads_to_what_was_said_since() {
+    for running in [true, false] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        second_login(&state).await;
+        for login in ["a", "b"] {
+            written(&state, (login, CONVERSATION, "a", None, 0, &[8]));
+        }
+        let copy = ("b", SECOND, "b", Some(CONVERSATION), 1, &[8, 14][..]);
+        written(&state, copy);
+        let ended = TaskState::Exited;
+        recorded(&state, "morning", CONVERSATION, "claude:a", ended);
+        if running {
+            recorded(&state, "noon", SECOND, "claude:b", TaskState::Working);
+        }
+        let _rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        let opened = resume(&state, CONVERSATION).await.unwrap().unwrap();
+        assert_eq!(opened == "noon", running, "{opened}");
+        assert_ne!(opened, "morning");
+        let task = state.get_task(&opened).unwrap();
+        assert!(runs_conversation(&task, SECOND), "{opened}");
+    }
+}
+
 /// The person opened one conversation in two sessions. After a restart of Rex each one goes on
 /// with its own part, whichever Vapor saved the records.
 #[tokio::test]
