@@ -1,12 +1,13 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A request to suppress automatic system idle sleep for a local terminal's lifetime.
-//! The Mac app owns its own IOKit assertion. No platform here requests display power.
+//! A request to the system not to sleep only because nobody touches the computer. The display
+//! may turn off, and closing a laptop's lid puts it to sleep as always. The system drops the
+//! request when the program that made it ends in any way.
 
 use std::io;
 
-/// The platforms where the terminal is the desktop power-control surface.
+/// The platforms where the old terminal screen has its own switch for this.
 pub const TERMINAL_CONTROL: bool = cfg!(any(target_os = "linux", windows));
 
 pub struct IdleInhibitor(platform::Guard);
@@ -154,7 +155,68 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::io;
+    use std::process::{Child, Command, Stdio};
+
+    pub struct Guard(Child);
+
+    impl Guard {
+        pub fn acquire() -> io::Result<Self> {
+            Self::for_process(std::process::id())
+        }
+
+        /// `-i` holds off idle sleep, also on battery. `-w` ends the request together with
+        /// that process, so a crash can't keep the Mac awake.
+        fn for_process(pid: u32) -> io::Result<Self> {
+            Command::new("/usr/bin/caffeinate")
+                .args(["-i", "-w", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(Self)
+        }
+
+        pub fn is_held(&mut self) -> bool {
+            matches!(self.0.try_wait(), Ok(None))
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[test]
+        fn the_request_ends_with_its_guard_and_when_the_program_is_killed() {
+            let mut guard = Guard::acquire().unwrap();
+            assert!(guard.is_held());
+            let pid = guard.0.id();
+            drop(guard);
+            assert_eq!(crate::process::is_alive(pid), Some(false));
+
+            let mut program = Command::new("/bin/sleep").arg("600").spawn().unwrap();
+            let mut guard = Guard::for_process(program.id()).unwrap();
+            assert!(guard.is_held());
+            program.kill().unwrap();
+            program.wait().unwrap();
+            let (ended, end) = std::sync::mpsc::channel();
+            std::thread::spawn(move || ended.send(guard.0.wait().is_ok()));
+            assert_eq!(end.recv_timeout(Duration::from_secs(30)), Ok(true));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use std::io;
     pub struct Guard;

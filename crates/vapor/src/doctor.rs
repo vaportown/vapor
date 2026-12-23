@@ -398,7 +398,7 @@ mod tests {
             "nothing would start it after the next login"
         );
         assert_eq!(
-            step(Some("0.7.84"), true),
+            step(Some("0.0.1"), true),
             (CheckStatus::Warn, run("restart"))
         );
         assert_eq!(step(None, false), (CheckStatus::Error, run("install")));
