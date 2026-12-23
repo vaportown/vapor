@@ -3,107 +3,189 @@
 
 //! The logins as the screen lists them, and what the forecast knows about each.
 
-use std::collections::BTreeSet;
+use crate::auto_claim::unattended_allowed;
+use crate::http::DEFAULT_HOLD_REASON;
+use std::collections::{BTreeMap, BTreeSet};
 use vapor_core::ranking::{
     HELD_UNTIL, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
     reserve_holders,
 };
-use vapor_core::usage_outlook::{Meter, RECENT, USUAL, outlook, speed};
-use vapor_proto::home::{Family, Login, LoginState, Outlook, Secs, Window};
+use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
+use vapor_proto::home::{Change, Family, Login, LoginState, Secs, Usage, Window};
 use vapor_proto::{
-    AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
 };
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::duplicate_readiness;
 
-/// The forecast, and the rows in the order Vapor uses the logins. `reserve` is on while a
-/// mission is active.
-pub(super) fn read(rows: &[AccountRecord], reserve: bool, now: Secs) -> (Outlook, Vec<Login>) {
-    let holders = reserve_holders(rows, now);
-    let mut counted = BTreeSet::<&str>::new();
-    let mut meters = Vec::new();
-    let mut listed = Vec::new();
-    for row in rows {
-        let kept = reserve && !leaves_reserve(row, &holders, now);
-        let state = state(row, kept, now);
-        let meter = Meter {
-            id: row.id.0.clone(),
-            // Two harnesses of one login share its allowance.
-            usable: !matches!(state, LoginState::SignedOut | LoginState::OnHold { .. })
-                && !duplicate_readiness(&row.readiness)
-                && !row.same_login_as().any(|id| counted.contains(id)),
-            readings: reading(row).into_iter().collect(),
-            size: 1.0,
-            slides: row.provider == ProviderKind::Codex,
-            parked: state == LoginState::Parked,
-            credits: Vec::new(),
-            to_claim: 0,
-        };
-        if meter.usable {
-            counted.insert(row.id.0.as_str());
-        }
-        // Those with room first, then the empty ones as they reset.
-        let back = (state == LoginState::Empty).then(|| empty_until(row, now));
-        listed.push(((back, rank_key(row, now)), login(row, state, &meter, now)));
-        meters.push(meter);
-    }
-    listed.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let logins: Vec<_> = listed.into_iter().map(|(_, login)| login).collect();
-    let next = |login: &Login| {
-        let first =
-            |other: &Login| other.client == login.client && other.state == LoginState::Ready;
-        (
-            logins.iter().position(first).unwrap_or(usize::MAX),
-            login.client,
-        )
-    };
-    let mut grouped = logins.clone();
-    grouped.sort_by_key(next);
-    (outlook(&meters, now, reserve), grouped)
+/// What each login's limits read over the last week.
+pub(super) type History = BTreeMap<AccountId, Vec<UsageReading>>;
+
+/// What the rows are made of, apart from the history.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Facts {
+    /// This machine's logins.
+    pub rows: Vec<AccountRecord>,
+    /// Why a login's last reading failed.
+    pub trouble: BTreeMap<AccountId, String>,
+    /// When the resets that a Codex login has banked expire, where Codex says so.
+    pub banked: BTreeMap<AccountId, Vec<Option<Secs>>>,
+    /// What the person or a session did with a login last.
+    pub changed: BTreeMap<AccountId, Change>,
+    /// Vapor claims the banked resets by itself.
+    pub claims: bool,
+    /// A mission is active, and its manager's reserve is held back.
+    pub reserve: bool,
+    /// A session stays with its client at a limit.
+    pub same_client: bool,
 }
 
-fn login(row: &AccountRecord, state: LoginState, meter: &Meter, now: Secs) -> Login {
-    let tenths = |look| speed(meter, now, look).map(|speed| (speed * 10.0).round() as u32);
-    Login {
-        id: row.id.0.clone(),
-        client: client(row.provider),
-        name: row.display_name().to_owned(),
-        plan: row.login_plan().map(str::to_owned),
-        state,
-        windows: windows(row, now),
-        speed: tenths(RECENT),
-        usual_speed: tenths(USUAL),
-        sessions: row.active_sessions,
-        read: row.usage.as_ref().map(|usage| usage.observed_at_secs),
-        trouble: None,
-        to_claim: 0,
-        claim_by: None,
-        claims_itself: false,
-        sign_in_expires: None,
+impl Facts {
+    /// The forecast, and the rows in the order Vapor uses the logins.
+    pub(super) fn read(&self, history: &History, now: Secs) -> Usage {
+        let holders = reserve_holders(&self.rows, now);
+        let mut counted = BTreeSet::<&str>::new();
+        let mut meters = Vec::new();
+        let mut listed = Vec::new();
+        for row in &self.rows {
+            let kept = self.reserve && !leaves_reserve(row, &holders, now);
+            let state = state(row, kept, now);
+            // Two harnesses of one login share its allowance.
+            let usable = !matches!(state, LoginState::SignedOut | LoginState::OnHold { .. })
+                && !duplicate_readiness(&row.readiness)
+                && !row.same_login_as().any(|id| counted.contains(id));
+            if usable {
+                counted.insert(row.id.0.as_str());
+            }
+            let (resets, itself) = self.resets(row);
+            let known = history.get(&row.id).map(Vec::as_slice);
+            let meter = Meter {
+                id: row.id.0.clone(),
+                usable,
+                readings: readings(row, known.unwrap_or_default()),
+                size: 1.0,
+                slides: row.provider == ProviderKind::Codex,
+                parked: state == LoginState::Parked,
+                credits: resets
+                    .iter()
+                    .filter(|_| itself)
+                    .map(|by| by.unwrap_or(Secs::MAX))
+                    .collect(),
+                to_claim: if itself { 0 } else { count(&resets) },
+            };
+            // Those with room first, then the empty ones as they reset.
+            let back = (state == LoginState::Empty).then(|| empty_until(row, now));
+            let tenths = |look| speed(&meter, now, look).map(|speed| (speed * 10.0).round() as u32);
+            let login = Login {
+                id: row.id.0.clone(),
+                client: client(row.provider),
+                name: row.display_name().to_owned(),
+                plan: row.login_plan().map(str::to_owned),
+                windows: windows(row, now),
+                speed: tenths(RECENT),
+                usual_speed: tenths(USUAL),
+                sessions: row.active_sessions,
+                read: row.usage.as_ref().map(|usage| usage.observed_at_secs),
+                trouble: self.trouble(row, &state),
+                to_claim: count(&resets),
+                claim_by: resets.iter().flatten().min().copied(),
+                claims_itself: itself && !resets.is_empty(),
+                sign_in_expires: row
+                    .facets
+                    .get(crate::claude_login::FACET)
+                    .and_then(|facet| facet["expires_at_secs"].as_u64()),
+                changed: self.changed.get(&row.id).cloned(),
+                week: curves::week(&meter, now),
+                day: curves::day(&meter, now),
+                state,
+            };
+            listed.push(((back, rank_key(row, now)), login));
+            meters.push(meter);
+        }
+        listed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let logins: Vec<_> = listed.into_iter().map(|(_, login)| login).collect();
+        let next = |login: &Login| {
+            let first =
+                |other: &Login| other.client == login.client && other.state == LoginState::Ready;
+            let first = logins.iter().position(first).unwrap_or(usize::MAX);
+            (first, login.client)
+        };
+        let mut grouped = logins.clone();
+        grouped.sort_by_key(next);
+        Usage {
+            outlook: outlook(&meters, now, self.reserve),
+            logins: grouped,
+            curve: curves::all(&meters, now, self.reserve),
+            same_client: self.same_client,
+        }
     }
+
+    /// When each reset that this login can claim expires, and whether Vapor claims it by
+    /// itself.
+    fn resets(&self, row: &AccountRecord) -> (Vec<Option<Secs>>, bool) {
+        let offered = row.usage.as_ref().is_some_and(|u| u.earned_reset_available);
+        match row.provider {
+            ProviderKind::Codex => (
+                self.banked.get(&row.id).cloned().unwrap_or_default(),
+                self.claims && unattended_allowed(row),
+            ),
+            ProviderKind::Claude if offered => (vec![None], false),
+            _ => (Vec::new(), false),
+        }
+    }
+
+    fn trouble(&self, row: &AccountRecord, state: &LoginState) -> Option<String> {
+        if duplicate_readiness(&row.readiness) {
+            return Some("This login is set up twice, and Vapor uses the other one".into());
+        }
+        let unsure = *state == LoginState::Unknown && row.readiness != AccountReadiness::Ready;
+        let known = self.trouble.get(&row.id).cloned();
+        known.or_else(|| unsure.then(|| "Vapor couldn't tell who is signed in".into()))
+    }
+}
+
+fn count(resets: &[Option<Secs>]) -> u32 {
+    u32::try_from(resets.len()).unwrap_or(u32::MAX)
+}
+
+/// The history, with the reading that the ledger has when it is newer.
+fn readings(row: &AccountRecord, known: &[UsageReading]) -> Vec<UsageReading> {
+    let mut readings = known.to_vec();
+    if let Some(usage) = &row.usage
+        && let Some(weekly) = &usage.weekly
+        && known
+            .last()
+            .is_none_or(|last| last.to_secs < usage.observed_at_secs)
+    {
+        readings.push(UsageReading {
+            from_secs: usage.observed_at_secs,
+            to_secs: usage.observed_at_secs,
+            weekly: weekly.clone(),
+            five_hour: usage.five_hour.clone(),
+        });
+    }
+    readings
 }
 
 fn state(row: &AccountRecord, kept: bool, now: Secs) -> LoginState {
+    let on_hold = |until, reason: &str| LoginState::OnHold {
+        until,
+        // The person knows who held it.
+        reason: match reason {
+            DEFAULT_HOLD_REASON => String::new(),
+            reason => reason.to_owned(),
+        },
+    };
     match &row.readiness {
         AccountReadiness::SignedOut => return LoginState::SignedOut,
-        AccountReadiness::Held { reason } => {
-            let reason = reason.clone();
-            return LoginState::OnHold {
-                until: None,
-                reason,
-            };
-        }
+        AccountReadiness::Held { reason } => return on_hold(None, reason),
         AccountReadiness::Limited {
             resets_at_secs: until,
             reason,
         } if operator_hold(&row.readiness) => {
             let said = reason.strip_prefix(HELD_UNTIL).unwrap_or(reason);
-            let reason = said.split_once(": ").map_or(said, |(_, why)| why).into();
-            return LoginState::OnHold {
-                until: *until,
-                reason,
-            };
+            return on_hold(*until, said.split_once(": ").map_or(said, |(_, why)| why));
         }
         _ => {}
     }
@@ -124,16 +206,6 @@ fn state(row: &AccountRecord, kept: bool, now: Secs) -> LoginState {
 /// When the limit that this login reached lifts, or nothing while it has room.
 fn empty_until(row: &AccountRecord, now: Secs) -> Option<Secs> {
     account_limit_until(row, now).max(lifts_at(&row.readiness))
-}
-
-fn reading(row: &AccountRecord) -> Option<UsageReading> {
-    let usage = row.usage.as_ref()?;
-    Some(UsageReading {
-        from_secs: usage.observed_at_secs,
-        to_secs: usage.observed_at_secs,
-        weekly: usage.weekly.clone()?,
-        five_hour: usage.five_hour.clone(),
-    })
 }
 
 /// The limits that every model shares come first.
@@ -181,7 +253,8 @@ fn whole(used: BasisPoints) -> u8 {
 mod tests {
     use super::*;
     use vapor_core::ranking::hold_readiness;
-    use vapor_proto::{AccountId, QuotaGroup, UsageSnapshot};
+    use vapor_proto::home::Outlook;
+    use vapor_proto::{QuotaGroup, UsageSnapshot};
 
     const NOW: Secs = 1_800_000_000;
     const HOUR: Secs = 3_600;
@@ -217,9 +290,18 @@ mod tests {
         }
     }
 
+    fn read(rows: &[AccountRecord], reserve: bool) -> Usage {
+        let facts = Facts {
+            rows: rows.to_vec(),
+            reserve,
+            ..Default::default()
+        };
+        facts.read(&History::new(), NOW)
+    }
+
     fn states(rows: &[AccountRecord], reserve: bool) -> Vec<(String, LoginState)> {
-        let (_, logins) = read(rows, reserve, NOW);
-        logins.into_iter().map(|l| (l.id, l.state)).collect()
+        let logins = read(rows, reserve).logins.into_iter();
+        logins.map(|l| (l.id, l.state)).collect()
     }
 
     #[test]
@@ -255,6 +337,8 @@ mod tests {
             until,
             reason: "travel: Rome".into(),
         };
+        let mut from_here = ready.clone();
+        from_here.readiness = hold_readiness(DEFAULT_HOLD_REASON.into(), Some(NOW + HOUR));
         let mut limited = ready.clone();
         limited.readiness = AccountReadiness::Limited {
             resets_at_secs: Some(NOW + HOUR),
@@ -273,6 +357,14 @@ mod tests {
             (unread, false, LoginState::Unknown),
             (held(None), false, on_hold(None)),
             (held(Some(NOW + DAY)), false, on_hold(Some(NOW + DAY))),
+            (
+                from_here,
+                false,
+                LoginState::OnHold {
+                    until: Some(NOW + HOUR),
+                    reason: String::new(),
+                },
+            ),
             (limited, false, LoginState::Empty),
             (unverified, false, LoginState::Unknown),
             (parked, false, LoginState::Parked),
@@ -320,11 +412,125 @@ mod tests {
 
     #[test]
     fn the_screen_starts_with_help_only_when_no_login_is_set_up() {
-        let line = |rows: &[AccountRecord]| read(rows, false, NOW).0;
+        let line = |rows: &[AccountRecord]| read(rows, false).outlook;
         assert_eq!(line(&[]), Outlook::NotSetUp);
         let mut rows = [row("a", ProviderKind::Claude, 5_000, DAY)];
         assert_eq!(line(&rows), Outlook::TooSoon { left: 50 });
         rows[0].usage = None;
         assert_eq!(line(&rows), Outlook::NotRead);
+    }
+
+    #[test]
+    fn the_speed_comes_from_the_history_and_the_newest_reading() {
+        let row = row("a", ProviderKind::Claude, 4_800, 3 * DAY);
+        let was = |left, ago| UsageReading {
+            from_secs: NOW - ago,
+            to_secs: NOW - ago,
+            weekly: QuotaWindow {
+                resets_at_secs: Some(NOW + 3 * DAY),
+                ..window(left, 0)
+            },
+            five_hour: None,
+        };
+        let history = History::from([(
+            row.id.clone(),
+            vec![was(7_200, 24 * HOUR), was(6_000, 3 * HOUR)],
+        )]);
+        let facts = Facts {
+            rows: vec![row],
+            ..Default::default()
+        };
+        let Usage {
+            outlook,
+            logins,
+            curve,
+            ..
+        } = facts.read(&history, NOW);
+        // 12% in three hours, and 24% in the day that it has been read.
+        assert_eq!(
+            (logins[0].speed, logins[0].usual_speed),
+            (Some(40), Some(10))
+        );
+        let Outlook::Depleted { at, .. } = outlook else {
+            panic!("{outlook:?}");
+        };
+        // The only login and all of them have the same curve behind them.
+        let (week, all) = (logins[0].week.clone().unwrap(), curve.unwrap());
+        assert_eq!((week.past.len(), &week.past), (25, &all.past));
+        assert_eq!(week.ahead[..5], all.ahead[..5]);
+        let empty = curves::empty_at(&all).unwrap();
+        assert!(empty.abs_diff(at) <= HOUR, "{empty} {at}");
+    }
+
+    #[test]
+    fn a_banked_reset_counts_in_the_forecast_only_when_vapor_claims_it() {
+        let mut empty = row("a", ProviderKind::Codex, 0, 3 * DAY);
+        let banked = vec![Some(NOW + 20 * DAY), None];
+        let read = |row: &AccountRecord, claims| {
+            let facts = Facts {
+                rows: vec![row.clone()],
+                banked: BTreeMap::from([(row.id.clone(), banked.clone())]),
+                claims,
+                ..Default::default()
+            };
+            let mut usage = facts.read(&History::new(), NOW);
+            let login = usage.logins.remove(0);
+            let shown = (login.to_claim, login.claim_by, login.claims_itself);
+            (usage.outlook, shown)
+        };
+        let resets = Some(NOW + 3 * DAY);
+        let empty_for = |to_claim| Outlook::Empty { resets, to_claim };
+        let (outlook, shown) = read(&empty, true);
+        assert_eq!(shown, (2, Some(NOW + 20 * DAY), true));
+        assert_eq!(outlook, Outlook::TooSoon { left: 0 });
+        let (outlook, shown) = read(&empty, false);
+        assert_eq!(shown, (2, Some(NOW + 20 * DAY), false));
+        assert_eq!(outlook, empty_for(2));
+        // Nothing claims for a login that a person holds.
+        empty.readiness = hold_readiness("travel".into(), None);
+        assert_eq!(read(&empty, true).1, (2, Some(NOW + 20 * DAY), false));
+    }
+
+    #[test]
+    fn two_harnesses_of_one_login_count_once() {
+        let mut rows = [
+            row("a", ProviderKind::Codex, 6_000, DAY),
+            row("b", ProviderKind::Codex, 2_000, DAY),
+        ];
+        assert_eq!(read(&rows, false).outlook, Outlook::TooSoon { left: 40 });
+        for (row, other) in rows.iter_mut().zip(["b", "a"]) {
+            let login = serde_json::json!({"email": "a@example.test", "same_login_as": [other]});
+            row.facets.insert(vapor_proto::NATIVE_LOGIN.into(), login);
+        }
+        assert_eq!(read(&rows, false).outlook, Outlook::TooSoon { left: 60 });
+    }
+
+    #[test]
+    fn a_row_says_why_vapor_knows_too_little() {
+        let ready = row("a", ProviderKind::Claude, 5_000, DAY);
+        let mut unverified = ready.clone();
+        unverified.readiness = vapor_providers::claude_auth::unverified();
+        let mut twice = ready.clone();
+        twice.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Duplicate provider seat".into(),
+        };
+        let slow = "Claude Code took over 20 seconds";
+        let words = |row: &AccountRecord, trouble: &[&str]| {
+            let trouble = trouble.iter().map(|why| (row.id.clone(), why.to_string()));
+            let facts = Facts {
+                rows: vec![row.clone()],
+                trouble: trouble.collect(),
+                ..Default::default()
+            };
+            facts.read(&History::new(), NOW).logins.remove(0).trouble
+        };
+        assert_eq!(words(&ready, &[]), None);
+        assert_eq!(words(&ready, &[slow]).as_deref(), Some(slow));
+        assert_eq!(words(&unverified, &[slow]).as_deref(), Some(slow));
+        let who = Some("Vapor couldn't tell who is signed in");
+        assert_eq!(words(&unverified, &[]).as_deref(), who);
+        let other = Some("This login is set up twice, and Vapor uses the other one");
+        assert_eq!(words(&twice, &[slow]).as_deref(), other);
     }
 }

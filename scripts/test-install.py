@@ -37,7 +37,10 @@ def request(sock, method, path, payload=None):
     connection.sock.connect(str(sock))
     try:
         body = json.dumps(payload) if payload is not None else None
-        connection.request(method, path, body, {"Content-Type": "application/json"})
+        # The daemon keeps the person's token beside its state.
+        token = (Path(sock).parent / "local-token").read_text()
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+        connection.request(method, path, body, headers)
         response = connection.getresponse()
         data = response.read()
         assert response.status == 200, (response.status, data)
@@ -76,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         expected_names.add("vapor-plugin-host")
     sentinel = installed / ".vapor-install.user-owned"
     sentinel.write_text("foreign file must survive installer cleanup")
-    # The installer downloads twice per run. A Python curl costs an interpreter start
+    # The installer downloads three times per run. A Python curl costs an interpreter start
     # per download, so curl is a shell copy from the payload, and only a missing
     # archive starts Python to pack it. The test removes the packed archive whenever it
     # changes the payload, so every install verifies and extracts the current bytes.
@@ -107,6 +110,7 @@ done
 [ -n "$url" ] && [ -n "$out" ] || exit 2
 name="${url##*/}"
 case "$name" in
+    check\?product=vapor\&*) printf '%s\n' '{"blocked":[]}' > "$out"; exit 0 ;;
     *.tar.gz)
         [ -f "$TEST_INSTALL_PAYLOAD/$name" ] || "$TEST_INSTALL_TOOLS/package" "$TEST_INSTALL_PAYLOAD" "$name" || exit 22 ;;
     SHA256SUMS)

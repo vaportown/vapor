@@ -1374,7 +1374,7 @@ pub(crate) fn request_text(row: &Value) -> Option<String> {
     (turn.role == "user").then_some(turn.text)
 }
 
-fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
+pub(crate) fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     let msg = val.get("message").unwrap_or(val);
     // A worker's reply or Claude's own refusal is not the final answer.
     if !main_record(val)

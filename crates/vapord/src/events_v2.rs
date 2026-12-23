@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{RawQuery, Request, State};
+use axum::extract::{ConnectInfo, RawQuery, Request, State};
 use axum::http::header::{HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -26,6 +26,7 @@ use vapor_events::{
 use vapor_proto::{AccountId, PoolEvent};
 use vapor_store::{Deadline, EventFilter, SystemClock, WaitClock};
 
+use crate::http::Peer;
 use crate::state::DaemonState;
 use crate::tokens::Writer;
 
@@ -385,26 +386,64 @@ pub(crate) fn record_reset_claimed_by_person(
     state: &DaemonState,
     response: &vapor_proto::ClaimResetResponse,
 ) {
-    if let Some((subject, refs)) = harness_target(&response.account_id.0) {
-        let draft = Draft {
-            event_type: "harness.reset.claimed",
-            subject,
-            refs,
-            time: None,
-            data: serde_json::json!({
-                "by": "person",
-                "source": response.source,
-                "status": response.status,
-            }),
-        };
-        append_drafts(
-            state,
-            vec![draft],
-            Origin::INTERNAL,
-            Some(&state.event_log().deadline()),
-            None,
-        );
-    }
+    let data = serde_json::json!({
+        "by": "person",
+        "source": response.source,
+        "status": response.status,
+    });
+    record_harness(
+        state,
+        "harness.reset.claimed",
+        &response.account_id,
+        None,
+        data,
+    );
+}
+
+/// Records what the person or a session changed about a harness.
+pub(crate) fn record_harness_changed(
+    state: &DaemonState,
+    event_type: &'static str,
+    id: &AccountId,
+    by: &Writer,
+) {
+    let (session, data) = match by {
+        Writer::Person => (None, serde_json::json!({ "by": "person" })),
+        Writer::Wrapper { session } | Writer::Session { session } => (
+            state.task_id_for_session(session),
+            serde_json::json!({ "by": "session", "wrapper_session": session }),
+        ),
+    };
+    record_harness(state, event_type, id, session, data);
+    // The login's details show it.
+    state.usage_notes().read_changes_again();
+    crate::home::touch(state);
+}
+
+/// Records that a harness was removed from the pool.
+pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
+    record_harness(state, "harness.removed", id, None, serde_json::json!({}));
+}
+
+fn record_harness(
+    state: &DaemonState,
+    event_type: &'static str,
+    id: &AccountId,
+    session: Option<String>,
+    data: serde_json::Value,
+) {
+    let Some((subject, refs)) = harness_target(&id.0) else {
+        return;
+    };
+    let draft = Draft {
+        event_type,
+        subject,
+        refs: vapor_events::Refs { session, ..refs },
+        time: None,
+        data,
+    };
+    let deadline = state.event_log().deadline();
+    append_drafts(state, vec![draft], Origin::INTERNAL, Some(&deadline), None);
 }
 
 /// Records a `harness.limit.reset` event for each usage window reset in `marks`.
@@ -420,26 +459,6 @@ pub(crate) fn record_limit_resets(state: &DaemonState, marks: &[vapor_proto::Har
         Some(&state.event_log().deadline()),
         None,
     );
-}
-
-/// Records that a harness was removed from the pool.
-pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
-    if let Some((subject, refs)) = harness_target(&id.0) {
-        let draft = Draft {
-            event_type: "harness.removed",
-            subject,
-            refs,
-            time: None,
-            data: serde_json::json!({}),
-        };
-        append_drafts(
-            state,
-            vec![draft],
-            Origin::INTERNAL,
-            Some(&state.event_log().deadline()),
-            None,
-        );
-    }
 }
 
 /// Compares the harnesses and sessions the daemon loaded with the last state the
@@ -714,13 +733,33 @@ fn bearer_writer(
 }
 
 impl Guard {
-    pub(crate) fn authenticated_writer(&self, headers: &HeaderMap) -> Result<Writer, Refused> {
-        bearer_writer(
+    /// Who sent a request, by the token it carries.
+    pub(crate) fn authenticated_writer(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<Peer>,
+    ) -> Result<Writer, Refused> {
+        let writer = bearer_writer(
             headers,
             self.state.event_log().local_token().as_deref(),
             self.auth_token.as_deref().map(String::as_str),
             &|presented| self.state.tokens().resolve(presented),
-        )
+        )?;
+        self.in_its_session(&writer, peer)?;
+        Ok(writer)
+    }
+
+    /// Refuses a session's token from a program that doesn't run in that session.
+    fn in_its_session(&self, writer: &Writer, peer: Option<Peer>) -> Result<(), Refused> {
+        let (Writer::Wrapper { session } | Writer::Session { session }) = writer else {
+            return Ok(());
+        };
+        crate::connections::from_session(&self.state, peer, session).map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "a session's token works only in programs that run in this session",
+            )
+        })
     }
 
     pub(crate) fn new(state: DaemonState, rule: HostRule, token: Option<String>) -> Arc<Self> {
@@ -732,32 +771,35 @@ impl Guard {
     }
 }
 
-async fn page_guard(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> Response {
-    let token = guard.state.event_log().local_token();
-    let tokens = guard.state.tokens();
-    match refusal(
+async fn page_guard(State(guard): State<Arc<Guard>>, mut req: Request, next: Next) -> Response {
+    let refused = |(status, message): Refused| {
+        (status, Json(serde_json::json!({ "error": message }))).into_response()
+    };
+    let writer = match refusal(
         guard.rule,
         req.method(),
         req.headers(),
-        token.as_deref(),
+        guard.state.event_log().local_token().as_deref(),
         guard.auth_token.as_deref().map(String::as_str),
-        &|presented| tokens.resolve(presented),
+        &|presented| guard.state.tokens().resolve(presented),
     ) {
-        Err((status, message)) => {
-            (status, Json(serde_json::json!({ "error": message }))).into_response()
-        }
-        Ok(writer) => {
-            let mut req = req;
-            // Routes that act only for requests made on this host read the rule.
-            req.extensions_mut().insert(guard.rule);
-            // A write passed the token check. Routes take the writer from here,
-            // never from the body.
-            if let Some(writer) = writer {
-                req.extensions_mut().insert(writer);
-            }
-            next.run(req).await
-        }
+        Ok(writer) => writer,
+        Err(no) => return refused(no),
+    };
+    // Routes that act only for requests made on this host read the rule.
+    req.extensions_mut().insert(guard.rule);
+    // A write passed the token check. Routes take the writer from here,
+    // never from the body.
+    if let Some(writer) = writer {
+        let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|p| p.0);
+        let by = writer.clone();
+        match crate::blocking::run(move || guard.in_its_session(&by, peer)).await {
+            Ok(Ok(())) => req.extensions_mut().insert(writer),
+            Ok(Err(no)) => return refused(no),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
     }
+    next.run(req).await
 }
 
 /// The `/v2` routes, to nest under `/v2`. Every path below it, known or not, passes

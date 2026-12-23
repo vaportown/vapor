@@ -26,6 +26,8 @@ const CLIENTS: [(Client, ProviderKind); 3] = [
 const REX_PAGE: &str = "https://www.superlogical.com/rex";
 const SILENT: &str =
     "The service started, but Vapor's daemon doesn't answer. Run `vapor doctor` to see why.";
+const FOREGROUND: &str =
+    r#"Run `vapord --state "$HOME/.config/vapor/pool.json"` in another pane and leave it running."#;
 /// The daemon answers when Rex has opened the pane.
 const OPENS_WITHIN: Duration = Duration::from_secs(30);
 
@@ -129,16 +131,14 @@ impl ThisComputer {
         let client = VaporClient::from_env()?;
         let mut answers = client.health_info().await?.is_some();
         let Some(service) = &self.service else {
-            let start = "Vapor's daemon isn't running. Start `vapord` in a pane of its own.";
-            return answers.then_some(client).ok_or_else(|| start.into());
+            return answers
+                .then_some(client)
+                .ok_or_else(|| format!("Vapor's daemon isn't running. {FOREGROUND}"));
         };
         if !service.is_installed() {
             (service.install)().map_err(|why| {
                 let why = why.trim_end_matches('.');
-                format!(
-                    "Vapor couldn't install its service: {why}. It also works while `vapord` runs \
-                     in a pane of its own."
-                )
+                format!("Vapor couldn't install its service. {why}. {FOREGROUND}")
             })?;
         } else if !answers {
             (service.start)()?;
@@ -477,11 +477,8 @@ mod tests {
             let mut computer = computer(&home);
             let why = |computer: &ThisComputer| apart(|| computer.add(&[])).unwrap_err();
             fs::write(home.0.join("no-services"), "").unwrap();
-            assert_eq!(
-                why(&computer),
-                "Vapor couldn't install its service: There are no services here. It also works \
-                 while `vapord` runs in a pane of its own."
-            );
+            let failed = why(&computer);
+            assert!(failed.contains("There are no services here."), "{failed}");
             // The system starts it, and it ends at once.
             let service = computer.service.as_mut().unwrap();
             fs::write(&service.file, "").unwrap();
@@ -495,7 +492,11 @@ mod tests {
             // Nobody's service: whoever started that daemon starts it again.
             computer.service = None;
             let stopped = why(&computer);
-            assert!(stopped.contains("Start `vapord` in a pane"), "{stopped}");
+            let pool = crate::daemon::default_state_path(Path::new("$HOME"));
+            let command = format!(r#"`vapord --state "{}"`"#, pool.display());
+            for message in [failed, stopped] {
+                assert!(message.contains(&command), "{message}");
+            }
             assert!(looks(&computer).iter().all(|here| here.service));
             home.daemon_runs();
             assert_eq!(apart(|| computer.add(&[])), Ok(()));
@@ -566,6 +567,7 @@ mod tests {
     #[test]
     fn an_old_login_learns_the_folder_that_only_the_persons_shell_names() {
         alone_in_shell(&[("CLAUDE_CONFIG_DIR", "mine")], |home| async move {
+            home.daemon_runs();
             fs::create_dir(home.0.join("mine")).unwrap();
             fs::write(home.0.join("mine/named-login"), "ann@example.com/1").unwrap();
             let folder = |home: &Home| home.logins().remove(0).2;

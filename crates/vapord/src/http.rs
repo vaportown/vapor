@@ -21,18 +21,20 @@ use tokio::sync::broadcast::error::RecvError;
 use vapor_core::{RemoveAccountError, Renewal};
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
-    ClaimResetResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
-    HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken, PoolEvent,
-    PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord, TaskState,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
+    AttachTaskRequest, ClaimResetResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
+    FocusTaskResponse, HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
+    PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
+    TaskState,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
 
-use crate::events_v2::{Guard, HostRule};
+use crate::events_v2::{Guard, HostRule, record_harness_changed};
+use crate::logins::{By, ByThePerson};
 use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_HOLD_REASON: &str = "held by operator";
+pub(crate) const DEFAULT_HOLD_REASON: &str = "held by operator";
 
 /// Share the typed slice decoder with the CLI. Keep duplicate fields for
 /// Serde to reject and keep private payload fragments out of error replies.
@@ -109,7 +111,7 @@ pub(crate) fn local_person_refusal(
     headers: &HeaderMap,
     peer: Option<Peer>,
 ) -> Option<Response> {
-    match guard.authenticated_writer(headers) {
+    match guard.authenticated_writer(headers, peer) {
         Ok(crate::tokens::Writer::Person) => {}
         Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
         Err((status, _)) => return Some(status.into_response()),
@@ -162,21 +164,36 @@ fn scoped_router(
     } else {
         crate::model_dispatch::routes(state.clone(), rule, auth_token.clone())
     };
+    let mut login_changes = Router::new()
+        .route("/v1/accounts", post(upsert_account))
+        .route("/v1/accounts/new", post(add_harness))
+        .route("/v1/accounts/import", post(import_accounts))
+        .route("/v1/accounts/{id}", delete(remove_account))
+        .route("/v1/accounts/{id}/hold", post(hold_account))
+        .route("/v1/accounts/{id}/unhold", post(unhold_account));
+    if local {
+        login_changes = login_changes
+            .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
+            .route("/v1/accounts/{id}/activate", post(activate_account_slot));
+    }
+    let guard = Guard::new(state.clone(), rule, auth_token.clone());
     let mut protected = Router::new()
+        .merge(crate::events_v2::guarded(
+            login_changes,
+            state.clone(),
+            rule,
+            auth_token.clone(),
+        ))
         .route("/v1/snapshot", snapshot_route.clone())
         .route("/v1/pool/snapshot", snapshot_route)
         .route("/v1/pool/horizon", get(pool_horizon))
-        .route("/v1/accounts", post(upsert_account))
-        .route("/v1/accounts/new", post(add_harness))
         .route("/v1/accounts/health", get(account_health_report))
         .route("/v1/harnesses/health", get(account_health_report))
         .route("/v1/harnesses/resets", get(harness_quota_history))
-        .route("/v1/accounts/import", post(import_accounts))
-        .route("/v1/accounts/{id}", delete(remove_account))
-        .route("/v1/accounts/{id}/health", post(record_account_health))
-        .route("/v1/accounts/{id}/hold", post(hold_account))
-        .route("/v1/accounts/{id}/unhold", post(unhold_account))
-        .route("/v1/accounts/{id}/claim-reset", post(claim_reset))
+        .route(
+            "/v1/accounts/{id}/claim-reset",
+            post(claim_reset).layer(Extension(guard)),
+        )
         .route(
             "/v1/leases/acquire",
             post(acquire_lease).layer(axum::Extension(LeaseCaller(local))),
@@ -208,7 +225,10 @@ fn scoped_router(
             post(attach_task).layer(axum::Extension(rule)),
         )
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
-        .route("/v1/sessions/adopt", post(adopt_session))
+        .route(
+            "/v1/sessions/adopt",
+            post(adopt_session).layer(axum::Extension(rule)),
+        )
         .route("/v1/tasks/{id}/resume", post(resume_task))
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
@@ -237,8 +257,6 @@ fn scoped_router(
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
             .route("/v1/sessions/recover-rex", post(recover_rex))
             .route("/v1/search", get(crate::prompt_history::search))
-            .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
-            .route("/v1/accounts/{id}/activate", post(activate_account_slot))
             .route("/v1/trail/advice", get(trail_advice))
             .route("/v1/trail/leases/{token}", get(trail_lease_binding))
             .merge(crate::inbox::routes(
@@ -569,35 +587,50 @@ async fn local_snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> 
 
 async fn upsert_account(
     State(state): State<DaemonState>,
+    By(by): By,
     Json(account): Json<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    state
+    let before = state.account(&account.id).await.map(|row| row.readiness);
+    let saved = state
         .upsert_account(account)
         .await
-        .map(Json)
-        .map_err(internal_error)
+        .map_err(internal_error)?;
+    let signed_out = |readiness: &AccountReadiness| *readiness == AccountReadiness::SignedOut;
+    let change = match before {
+        None => Some("harness.added"),
+        Some(before) if signed_out(&before) && !signed_out(&saved.readiness) => {
+            Some("harness.signed_in")
+        }
+        Some(_) => None,
+    };
+    if let Some(change) = change {
+        record_harness_changed(&state, change, &saved.id, &by);
+    }
+    Ok(Json(saved))
 }
 
 // Older hosts must reject this operation rather than update the original ID.
 async fn add_harness(
     State(state): State<DaemonState>,
+    By(by): By,
     PrivateJson(account): PrivateJson<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    state
-        .save_account(account, true)
-        .await
-        .map(Json)
-        .map_err(internal_error)
+    let added = state.save_account(account, true).await;
+    let added = added.map_err(internal_error)?;
+    record_harness_changed(&state, "harness.added", &added.id, &by);
+    Ok(Json(added))
 }
 
 async fn import_accounts(
     State(state): State<DaemonState>,
+    By(by): By,
 ) -> Result<Json<ImportAccountsResponse>, (StatusCode, String)> {
-    state
-        .import_local_accounts()
-        .await
-        .map(Json)
-        .map_err(internal_error)
+    let found = state.import_local_accounts().await;
+    let found = found.map_err(internal_error)?;
+    for added in &found.imported {
+        record_harness_changed(&state, "harness.added", &added.id, &by);
+    }
+    Ok(Json(found))
 }
 
 /// Direct clients and relays may name the installation in the query or
@@ -626,7 +659,6 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
 
     async fn from_request(req: Request, state: &DaemonState) -> Result<Self, StatusCode> {
         let remove = req.method() == axum::http::Method::DELETE;
-        let claim = !remove && req.uri().path().ends_with("/claim-reset");
         let hold = !remove && req.uri().path().ends_with("/hold");
         // A vector preserves repeated keys, including percent-encoded aliases.
         let pairs = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(req.uri())
@@ -646,9 +678,8 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
         for (key, value) in pairs.0 {
             match key.as_str() {
                 "host_id" | "hostId" if command.host_id.is_none() => command.host_id = Some(value),
-                // Keep force parsing and requester identity in their respective handlers.
+                // Its handler reads the value.
                 "force" if remove && !saw_force => saw_force = true,
-                "by" | "session" if claim => {}
                 _ => return Err(StatusCode::BAD_REQUEST),
             }
         }
@@ -667,6 +698,7 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
 async fn hold_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    By(by): By,
     command: AccountCommand,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     let reason = command
@@ -682,7 +714,10 @@ async fn hold_account(
         .await
         .map_err(internal_error)?
     {
-        Some(acc) => Ok(Json(acc)),
+        Some(acc) => {
+            record_harness_changed(&state, "harness.held", &acc.id, &by);
+            Ok(Json(acc))
+        }
         None => Err((StatusCode::NOT_FOUND, format!("harness '{id}' not found"))),
     }
 }
@@ -690,6 +725,7 @@ async fn hold_account(
 async fn unhold_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    By(by): By,
     _command: AccountCommand,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     match state
@@ -697,7 +733,10 @@ async fn unhold_account(
         .await
         .map_err(internal_error)?
     {
-        Some(acc) => Ok(Json(acc)),
+        Some(acc) => {
+            record_harness_changed(&state, "harness.released", &acc.id, &by);
+            Ok(Json(acc))
+        }
         None => Err((StatusCode::NOT_FOUND, format!("harness '{id}' not found"))),
     }
 }
@@ -706,6 +745,7 @@ async fn remove_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
     RawQuery(raw_query): RawQuery,
+    _: ByThePerson,
     _command: AccountCommand,
 ) -> Response {
     let force = parse_force_query(raw_query.as_deref());
@@ -803,57 +843,16 @@ async fn local_probe_usage(
     Ok(Json(state.local_snapshot().await))
 }
 
-/// Who asked for a claim. A person's own command says so (`?by=person`); any other
-/// request, an older client's included, is unattended, which redeems at most one credit
-/// per limit window.
-#[derive(Debug, Default, serde::Deserialize)]
-struct ClaimResetQuery {
-    by: Option<String>,
-    /// The session a claim was asked from, if any.
-    session: Option<String>,
-}
-
-/// Who a claim is from, read the stricter way: a person's only when the request says
-/// `by=person` and nothing in it names a session (a `session` in the query, or a wrapper
-/// or session token this daemon issued). Anything else is unattended.
-///
-/// This guards against a faulty or repeated automatic claim. It does not authenticate a
-/// person: any program running as the user can ask for a claim, as it always could.
-fn claim_requester(by: Option<&str>, names_a_session: bool) -> ClaimRequester {
-    if by == Some("person") && !names_a_session {
-        ClaimRequester::Person
-    } else {
-        ClaimRequester::Unattended
-    }
-}
-
-/// Whether a request names a session: a `session` in its query, or a wrapper or session
-/// token this daemon issued.
-fn names_a_session(
-    state: &DaemonState,
-    query: &ClaimResetQuery,
-    headers: &axum::http::HeaderMap,
-) -> bool {
-    query.session.is_some()
-        || headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .and_then(|token| state.tokens().resolve(token.trim()))
-            .is_some_and(|writer| writer != crate::tokens::Writer::Person)
-}
-
 async fn claim_reset(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<ClaimResetQuery>,
-    headers: axum::http::HeaderMap,
+    Extension(guard): Extension<Arc<Guard>>,
+    headers: HeaderMap,
+    peer: crate::prompt_history::Origin,
     _command: AccountCommand,
 ) -> Result<Json<ClaimResetResponse>, (StatusCode, String)> {
-    let requester = claim_requester(
-        query.by.as_deref(),
-        names_a_session(&state, &query, &headers),
-    );
+    let peer = peer.map(|peer| peer.0.0);
+    let requester = crate::logins::claimer(&state, guard, headers, peer).await?;
     let response = state
         .claim_reset(&AccountId(id), requester)
         .await
@@ -869,8 +868,16 @@ async fn claim_reset(
 async fn renew_sign_in(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    By(by): By,
 ) -> Result<Json<vapor_proto::RenewSignInResponse>, (StatusCode, String)> {
-    crate::spawn_background(async move { state.renew_claude_sign_in(&AccountId(id)).await })
+    let renewal = crate::spawn_background(async move {
+        let renewal = state.renew_claude_sign_in(&AccountId(id)).await?;
+        if renewal.renewed {
+            record_harness_changed(&state, "harness.signed_in", &renewal.account_id, &by);
+        }
+        Ok::<_, io::Error>(renewal)
+    });
+    renewal
         .await
         .map_err(|e| internal_error(io::Error::other(e)))?
         .map(Json)
@@ -919,24 +926,10 @@ async fn pool_horizon(
     Json(state.pool_fuel_horizon(query.provider).await)
 }
 
-async fn record_account_health(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    Json(req): Json<vapor_proto::RecordHealthSignalRequest>,
-) -> Result<Json<vapor_proto::HarnessHealthSummary>, (StatusCode, String)> {
-    match state
-        .record_harness_health_signal(&AccountId(id), req)
-        .await
-        .map_err(internal_error)?
-    {
-        Some(summary) => Ok(Json(summary)),
-        None => Err((StatusCode::NOT_FOUND, "harness not found".into())),
-    }
-}
-
 async fn activate_account_slot(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    _: ByThePerson,
 ) -> Result<Json<vapor_proto::SwitchSlotResponse>, (StatusCode, String)> {
     crate::spawn_background(async move { state.switch_exclusive_slot(&AccountId(id), true).await })
         .await
@@ -1038,16 +1031,11 @@ async fn attach_task(
     Path(id): Path<String>,
     axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(req): PrivateJson<AttachTaskRequest>,
+    PrivateJson(mut req): PrivateJson<AttachTaskRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    if matches!(rule, HostRule::Remote | HostRule::Relay)
-        && req.host_id.as_ref() == Some(state.host_id())
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Register the wrapper on its own host.".into(),
-        ));
-    }
+    let sender = peer.as_ref().map(|peer| peer.0.0);
+    let wrapper = (&req.session_id, req.pid);
+    req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
     let task = state
         .attach_task(&id, req)
         .await
@@ -1093,9 +1081,13 @@ async fn recover_rex(
 
 async fn adopt_session(
     State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(req): PrivateJson<AdoptSessionRequest>,
+    PrivateJson(mut req): PrivateJson<AdoptSessionRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    let sender = peer.as_ref().map(|peer| peer.0.0);
+    let wrapper = (&req.session_id, req.pid);
+    req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
     let mut task = state.adopt_session(req).await.map_err(registration_error)?;
     crate::prompt_history::registration(&state, &task, peer).await;
     state.present_browser(&mut task);
@@ -1420,30 +1412,6 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
-    #[test]
-    fn only_a_claim_that_says_a_person_asked_and_names_no_session_is_a_persons() {
-        // An older client sends no `by`: its claims count as unattended.
-        assert_eq!(claim_requester(None, false), ClaimRequester::Unattended);
-        assert_eq!(claim_requester(Some(""), false), ClaimRequester::Unattended);
-        assert_eq!(
-            claim_requester(Some("session"), false),
-            ClaimRequester::Unattended
-        );
-        assert_eq!(
-            claim_requester(Some("Person"), false),
-            ClaimRequester::Unattended
-        );
-        assert_eq!(
-            claim_requester(Some("person"), false),
-            ClaimRequester::Person
-        );
-        // Anything that names a session wins over the mark.
-        assert_eq!(
-            claim_requester(Some("person"), true),
-            ClaimRequester::Unattended
-        );
-    }
-
     #[tokio::test]
     async fn rejected_session_and_mission_bodies_keep_their_text_private() {
         use axum::body::{Body, to_bytes};
@@ -1599,6 +1567,7 @@ mod tests {
         .unwrap();
         let Json(adopted) = adopt_session(
             State(state.clone()),
+            axum::Extension(HostRule::Socket),
             None,
             PrivateJson(AdoptSessionRequest {
                 pid: wrapper.pid,

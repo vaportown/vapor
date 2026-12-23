@@ -111,6 +111,41 @@ fn a_session_stands_where_rex_shows_its_pane() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_shows_its_login_and_the_branch_in_its_folder() {
+    let (state, folder) = (daemon(), tempfile::tempdir().unwrap());
+    let head = folder.path().join(".git/HEAD");
+    std::fs::create_dir(folder.path().join(".git")).unwrap();
+    // Reading a pipe waits until somebody writes, as a drive does that is slow to answer.
+    let pipe = std::process::Command::new("mkfifo").arg(&head).status();
+    assert!(pipe.unwrap().success());
+    let mut task = task("a");
+    task.cwd = folder.path().to_str().unwrap().into();
+    task.account_id = Some(AccountId("claude:work".into()));
+    put(&state, &task);
+    let mut changes = state.home_signal().subscribe();
+    let shown = || open(&state, None).1.remove(0);
+    for _ in 0..3 {
+        let session = shown();
+        assert_eq!(session.login.as_deref(), Some("claude:work"));
+        assert_eq!(session.branch, None);
+    }
+    std::fs::write(&head, "ref: refs/heads/fix-upload\n").unwrap();
+    changes.changed().await.unwrap();
+    assert_eq!(shown().branch.as_deref(), Some("fix-upload"));
+
+    // The session switches, and then reports something.
+    std::fs::remove_file(&head).unwrap();
+    std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    assert_eq!(shown().branch.as_deref(), Some("fix-upload"));
+    assert!(!changes.has_changed().unwrap());
+    note(&state, &task);
+    assert_eq!(shown().branch.as_deref(), Some("fix-upload"));
+    changes.changed().await.unwrap();
+    assert_eq!(shown().branch.as_deref(), Some("main"));
+}
+
 #[test]
 fn only_groups_with_a_session_are_listed_in_rexs_order() {
     let state = daemon();
@@ -699,6 +734,9 @@ fn login(client: Client, state: LoginState) -> Usage {
         claim_by: None,
         claims_itself: false,
         sign_in_expires: None,
+        changed: None,
+        week: None,
+        day: None,
     });
     usage
 }

@@ -244,6 +244,13 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     summary: summary.into(),
                     mission: None,
                     role: None,
+                    login: Some(login(family.client()).into()),
+                    branch: match (i, state) {
+                        (_, Closed) => None,
+                        (0, _) => Some("fix-upload-lock".into()),
+                        (1, _) => Some("rotate-keys".into()),
+                        _ => Some("main".into()),
+                    },
                 }
             },
         )
@@ -278,6 +285,8 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 summary: mission.status.clone(),
                 mission: Some(mission.id.clone()),
                 role: Some(role),
+                login: Some(login(Client::Claude).into()),
+                branch: Some("main".into()),
             });
         }
     }
@@ -475,6 +484,16 @@ fn missions() -> Vec<Mission> {
         .collect()
 }
 
+/// The login that the sessions of this client run on.
+fn login(client: Client) -> &'static str {
+    match client {
+        Client::Claude => "claude-b",
+        Client::Codex => "codex-a",
+        Client::Antigravity => "antigravity-a",
+        Client::OpenCode => "opencode",
+    }
+}
+
 fn logins() -> Vec<Login> {
     use Client::{Antigravity, Claude, Codex};
     let rows = [
@@ -563,6 +582,9 @@ fn logins() -> Vec<Login> {
                 claim_by: None,
                 claims_itself: false,
                 sign_in_expires: None,
+                changed: None,
+                week: None,
+                day: None,
             }
         })
         .collect()

@@ -67,13 +67,15 @@ async fn spawn_test_server(state: DaemonState) -> (SocketAddr, tokio::task::Join
         .await
         .expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
+    state.set_local_token("person".into());
     let handle = tokio::spawn(async move {
         let _ = serve_tcp(listener, state).await;
     });
     (addr, handle)
 }
 
-/// Minimal raw HTTP/1.1 client over `TcpStream` (no `reqwest` dependency needed).
+/// Minimal raw HTTP/1.1 client over `TcpStream` (no `reqwest` dependency needed), which sends
+/// the person's token.
 async fn http_request(
     addr: SocketAddr,
     method: &str,
@@ -81,22 +83,17 @@ async fn http_request(
     body: Option<&str>,
 ) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect to vapord");
-    let req = match body {
-        Some(payload) => format!(
-            "{method} {path} HTTP/1.1\r\n\
-             Host: {addr}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n\
-             {payload}",
-            payload.len()
-        ),
-        None => format!(
-            "{method} {path} HTTP/1.1\r\n\
-             Host: {addr}\r\n\
-             Connection: close\r\n\r\n"
-        ),
-    };
+    let payload = body.unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer person\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {payload}",
+        payload.len()
+    );
     stream.write_all(req.as_bytes()).await.expect("write req");
     stream.flush().await.expect("flush req");
 
@@ -945,7 +942,7 @@ async fn hold_unhold_and_claim_reset_require_the_addressed_host() {
         ("host_id=desk%FF", 400),
     ] {
         let mut statuses = Vec::new();
-        for action in ["hold?", "unhold?", "claim-reset?by=person&"] {
+        for action in ["hold?", "unhold?", "claim-reset?"] {
             let path = format!("/v1/accounts/antigravity:a/{action}{target}");
             statuses.push(http_request(addr, "POST", &path, None).await.0);
         }
@@ -958,18 +955,14 @@ async fn hold_unhold_and_claim_reset_require_the_addressed_host() {
         let path = format!("/v1/accounts/antigravity:a/{action}");
         assert_eq!(http_request(addr, "POST", &path, None).await.0, 200);
     }
-    for query in [
-        "",
-        "?host_id=desk:2&by=person",
-        "?by=person&session=&host_id=desk:2",
-    ] {
+    for query in ["", "?host_id=desk:2"] {
         let path = format!("/v1/accounts/antigravity:a/claim-reset{query}");
         let (status, body) = http_request(addr, "POST", &path, None).await;
         assert_eq!(status, 200, "{body}");
         let claim: ClaimResetResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(claim.status, ClaimResetStatus::Unavailable);
     }
-    for query in ["by=person&by=session", "session=&session=wrap"] {
+    for query in ["by=person", "session=wrap"] {
         let path = format!("/v1/accounts/antigravity:a/claim-reset?host_id=desk:2&{query}");
         assert_eq!(http_request(addr, "POST", &path, None).await.0, 400);
     }
@@ -1532,7 +1525,7 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     // 3. POST /v1/tasks/{id}/attach transitions the first to Working.
     let attach = AttachTaskRequest {
         native_session_id: None,
-        pid: 9876,
+        pid: std::process::id(),
         host_id: Some(state.host_id().clone()),
         session_id: SessionId("sess-task-1".into()),
         account_id: AccountId("claude:work".into()),
@@ -1548,7 +1541,7 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     assert_eq!(status, 200);
     let attached: TaskRecord = serde_json::from_str(&body).expect("parse attached");
     assert_eq!(attached.state, TaskState::Working);
-    assert_eq!(attached.pid, Some(9876));
+    assert_eq!(attached.pid, Some(std::process::id()));
     assert_eq!(attached.account_id, Some(AccountId("claude:work".into())));
     // The open screens hear of it.
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -1951,14 +1944,10 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     let mut gone = std::process::Command::new("true").spawn().expect("spawn");
     let dead_pid = gone.id();
     gone.wait().expect("wait");
-    let (status, _) = http_request(
-        addr,
-        "POST",
-        "/v1/sessions/adopt",
-        Some(&serde_json::to_string(&adopt("sess-term-2", dead_pid)).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200);
+    state
+        .adopt_session(adopt("sess-term-2", dead_pid))
+        .await
+        .unwrap();
     let _ = rx.recv().await;
     state.emit_event(PoolEvent::ApprovalUpdated(reviewing("sess-term-2")));
     assert!(matches!(rx.recv().await, Ok(PoolEvent::ApprovalUpdated(_))));
@@ -2962,25 +2951,10 @@ async fn harness_health_and_pool_horizon_endpoints_report_exclusive_slot_and_pre
     .await;
     assert_eq!(status, 200, "{body}");
 
-    let signal = vapor_proto::RecordHealthSignalRequest {
-        kind: vapor_proto::HarnessHealthEventKind::LatencyMs,
-        value: 1_800,
-        recorded_at_secs: Some(now),
-    };
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        "/v1/accounts/antigravity%3Aprimary/health",
-        Some(&serde_json::to_string(&signal).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-
     let (status, body) = http_request(addr, "GET", "/v1/accounts/health", None).await;
     assert_eq!(status, 200, "{body}");
     let report: vapor_proto::HealthComparisonReport = serde_json::from_str(&body).unwrap();
     assert_eq!(report.harnesses.len(), 1);
-    assert_eq!(report.harnesses[0].ttft_p50_ms, Some(1_800));
     assert_eq!(
         report.harnesses[0].slot_state,
         Some(vapor_proto::ExclusiveSlotState::Active)

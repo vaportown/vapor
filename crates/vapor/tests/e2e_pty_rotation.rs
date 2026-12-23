@@ -3343,9 +3343,19 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 spec.argv.clear();
                 spec
             })
+            .with_event_callback(move |event| {
+                if matches!(
+                    event,
+                    PoolEvent::LimitHit {
+                        resolved_by_reset: true,
+                        ..
+                    }
+                ) {
+                    writeln!(&reset, "restored").unwrap();
+                }
+            })
             .with_claim_reset_callback(move |account| {
                 counted.fetch_add(1, Ordering::SeqCst);
-                writeln!(&reset, "restored").unwrap();
                 Some(ClaimResetResponse {
                     account_id: account.id.clone(),
                     provider: account.provider,
@@ -6999,10 +7009,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         } else {
             String::new()
         };
-        // B never reaches an editor. When B's lease is released, A resumes
-        // work and signals C to show its editor. Keep both pipes open until
-        // the runner has disposed of C, without typing into any client.
+        // Resume A during C's admission. Progress during the earlier lease
+        // request would now cancel the switch before C even starts.
         let release = recover.then(|| signal_fifo(&dir.join("release")));
+        let _started = recover.then(|| signal_fifo(&dir.join("third-started")));
         let _resumed = recover.then(|| signal_fifo(&dir.join("resumed")));
         let c = dir.join("third");
         let after_limit = if recover {
@@ -7011,12 +7021,12 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 &c,
                 &format!(
                     "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
-                     IFS= read -r ack < resumed || exit 12\n: > third-input\ncat '{idle}'\n\
+                     printf 'ready\\n' > third-started\nIFS= read -r ack < resumed || exit 12\n: > third-input\ncat '{idle}'\n\
                      dd bs=1 count=1 of=third-input 2>/dev/null\nexit 13\n"
                 ),
             );
             format!(
-                "exec 3<release\nIFS= read -r first <&3 || exit 14\n\
+                "exec 3<release\nIFS= read -r first <&3 || exit 14\nIFS= read -r start < third-started || exit 15\n\
                  cat '{working}'\n\
                  printf 'ready\\n' > resumed\nIFS= read -r second <&3 || exit 16\nexit 0"
             )
@@ -7123,6 +7133,67 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert_eq!(outcome.active_account_id, AccountId("b".into()));
         assert_eq!(outcome.handoff_receipts.len(), 1);
         assert_eq!(host.as_string().matches("RECEIVED_HANDOFF").count(), 1);
+    }
+
+    // [limit.safe]
+    fn real_pty_a_missing_folder_keeps_the_original_client_in_charge() {
+        let dir = unique_temp_dir("missing-folder");
+        let project = dir.join("project");
+        fs::create_dir(&project).unwrap();
+        let store = LocalPoolStore::in_memory();
+        for id in ["codex:a", "codex:b"] {
+            let mut login = make_claude_account(id, id, &dir.join(id));
+            login.provider = ProviderKind::Codex;
+            store.upsert_account(login).unwrap();
+        }
+        let first = dir.join("original");
+        let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\n\
+                 IFS= read -r answer && test \"$answer\" = stay || exit 3\n"
+            ),
+        );
+        let second = dir.join("replacement");
+        write_executable_script(
+            &second,
+            &format!("#!/bin/sh\n: > '{}/started'\n", dir.display()),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Codex, project.to_string_lossy());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = fast_pace();
+        let home = dir.to_string_lossy().into_owned();
+        let screen = SharedBuf::default();
+        let (tx, rx) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: [("[vapor] The session folder", b"stay\r".as_slice())].into(),
+            tx,
+            signal: None,
+        };
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let path = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    // Lose the folder after selection, just before the replacement starts.
+                    fs::rename(&project, project.with_file_name("moved")).unwrap();
+                    &second
+                };
+                spec.program = path.to_string_lossy().into_owned();
+                spec.env.push(("HOME".into(), home.clone()));
+                spec
+            })
+            .run_with_writer(host, Some(rx))
+            .unwrap();
+        let output = screen.as_string();
+        assert!(!dir.join("started").exists(), "{output}");
+        assert_eq!(output.matches("[vapor] ").count(), 1, "{output}");
+        assert!(output.contains("session folder"), "{output}");
+        assert_eq!(outcome.exit_code, 0, "{output}");
+        assert_eq!(outcome.active_account_id.0, "codex:a");
+        assert!(outcome.handoff_receipts.is_empty());
     }
 
     // [limit.wait]
@@ -9855,6 +9926,7 @@ perl -0777 -e '
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
         real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
+        real_pty_a_missing_folder_keeps_the_original_client_in_charge,
         real_pty_moves_to_a_new_harness_before_the_reset_timer,
         real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
         real_pty_moves_to_a_new_harness_after_a_single_startup_exit,

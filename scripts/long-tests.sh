@@ -55,11 +55,7 @@ for step in "$@"; do
       cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test e2e_pty_rotation --quiet -- --ignored
       ;;
     daemon_api)
-      if [[ "${VAPOR_LONG_TEST_PACKAGES:-}" == --workspace ]]; then
-        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test daemon_api --quiet -- --ignored
-      else
-        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test daemon_api --quiet -- --ignored
-      fi
+      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test daemon_api --quiet -- --ignored
       ;;
     vapord_lib)
       # On larger Macs, launching 16 process fixtures together can exhaust
@@ -74,11 +70,7 @@ for step in "$@"; do
         echo "VAPORD_LONG_RUN is empty" >&2
         exit 1
       fi
-      if [[ "${VAPOR_LONG_TEST_PACKAGES:-}" == --workspace ]]; then
-        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
-      else
-        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
-      fi
+      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
       ;;
     *)
       echo "Unknown step $step. Choose pty, daemon_api, or vapord_lib." >&2

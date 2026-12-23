@@ -29,6 +29,7 @@ pub mod summaries;
 #[cfg(any(test, feature = "test-template"))]
 mod template;
 pub mod usage_readings;
+mod wrappers;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -40,7 +41,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{HlcStamp, TaskRecord};
 
-pub use events::{Deadline, EventFilter, SystemClock, WaitClock};
+pub use events::{Deadline, EventFilter, HarnessChange, SystemClock, WaitClock};
 pub use history::ChapterBinding;
 pub use scrub::{scrub_secrets, scrub_text_secrets};
 use sqlite_ffi::{SqlVal, SqliteConn};

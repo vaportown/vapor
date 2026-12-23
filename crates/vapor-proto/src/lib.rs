@@ -36,7 +36,7 @@ pub use pool_governor::{
     HEALTH_FACET, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
     HarnessQuotaHistory, HarnessQuotaMark, HarnessQuotaSummary, HealthComparisonReport,
     PoolFuelHorizon, ProviderConcurrency, QUOTA_HISTORY_RETENTION_SECS, QuotaMarkKind,
-    QuotaResetCause, QuotaWindowName, RecordHealthSignalRequest, SwitchSlotResponse, UsageReading,
+    QuotaResetCause, QuotaWindowName, SwitchSlotResponse, UsageReading,
 };
 
 use serde::{Deserialize, Serialize};
