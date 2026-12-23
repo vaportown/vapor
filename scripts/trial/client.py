@@ -974,7 +974,7 @@ class Client:
         return f"{'─' * (w - len(title) - 3)} {title} ─" if title else "─" * w
 
     def draft(self):
-        """A long paste is only a label in the real clients, unless `folds.json` says no. Nobody has measured how long it has to be in Antigravity."""
+        """A long paste is only a label in the real clients. `folds.json` can say from how many letters on. Nobody has measured that in Antigravity."""
         text = self.typed
         for n, paste in enumerate(self.pasted, 1):
             more = f" +{paste.count(chr(10))} lines" if "\n" in paste else ""
@@ -1380,7 +1380,9 @@ class Client:
             self.code = 0
         elif len(k) == 1 or k.startswith("paste:"):
             text = k[6:] if k.startswith("paste:") else k
-            if len(text) > (800 if NAME == "claude" else 1000) and read(f"{X}/folds.json", True):
+            most = read(f"{X}/folds.json", 800 if NAME == "claude" else 1000)
+            if most and len(text) > most:
+                note("label", letters=len(text))
                 self.pasted.append(text)
             self.typed += text
 

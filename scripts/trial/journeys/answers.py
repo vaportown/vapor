@@ -192,7 +192,7 @@ def judged(home):
     tests_judged(home, "claude", "codex")
 
 
-@journey("approvals.judge", "approvals.person", limit=150, new=True)
+@journey("approvals.judge", "approvals.person", limit=150)
 def judged_antigravity(home):
     """The same in Antigravity. Its menu comes whatever a hook says, so Vapor reads it and presses the key."""
     tests_judged(home, "agy")

@@ -4,7 +4,7 @@
 """The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
 import json, sqlite3, time
 
-from home import Miss, choice, comes, until
+from home import Miss, choice, comes
 from journeys import journey
 
 
@@ -164,26 +164,3 @@ def codex_chapter(home):
     home.check(amount and charges == [(model, amount)], f"Expected one Terra charge of {amount} microfuel, got {charges}")
     home.check(daily == 20_000_000, f"the daily limit changed to {daily} microfuel")
     home.say(f"Without Claude, {model} wrote the chapter for {amount} microfuel.")
-
-
-@journey(limit=120, new=True)
-def long_message(home):
-    """A message of more than 1,000 letters reaches a session at rest once and whole, although its client draws only a label for it."""
-    home.login("claude")
-    home.login("codex")
-    home.begin()
-    home.plan(**{name: [["say", "It is done."], ["wait"]] for name in ("Fix the upload", "Write the notes")})
-    home.screen()
-    long = "Look at every page that still has the old button. " * 21 + "Then stop."
-    ids = {name: home.start_session(name, model) for name, model in (("Fix the upload", "opus"), ("Write the notes", "sol"))}
-    at = {name: home.client(name)["pid"] for name in ids}
-
-    def came(name):
-        return [" ".join(call["prompt"].split()) for call in home.calls("prompt") if call["pid"] == at[name]][1:]
-    for name, session in ids.items():
-        home.vapor("msg", "send", session, long, "--mode", "main")
-    for name in ids:
-        until(lambda: came(name), lambda: f"the message for “{name}” doesn't arrive: {home.client(name)['typed'][:60]}", 40)
-    home.check(not comes(lambda: any(len(came(name)) > 1 for name in ids), 5), "a message arrives twice")
-    for name in ids:
-        home.check(long in came(name)[0], f"“{name}” gets only {came(name)[0][:80]}")

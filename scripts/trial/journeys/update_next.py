@@ -16,7 +16,7 @@ def versions(home):
     return dict(Counter(filter(None, map(program, processes(home.root)))))
 
 
-@journey("sessions.count", "queue.answer-once", limit=290, new=True)
+@journey("sessions.count", "queue.answer-once", limit=290)
 def sessions(home):
     """Sessions that work, ask, and are idle go on through the update, the way back, and a second update. Those at rest change to the new
     program by themselves. One of Vapor's screens stands open during the update."""
