@@ -134,6 +134,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let limited = self.limited.clone();
         let own_wait = self.own_wait.clone();
         let chosen = self.chosen.clone();
+        let held = self.held.clone();
         #[cfg(test)]
         let check = self.claude_auth_check.clone();
         move |reply| {
@@ -150,6 +151,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             worker.limited = limited;
             worker.own_wait = own_wait;
             worker.chosen = chosen;
+            worker.held = held;
             #[cfg(test)]
             {
                 worker.claude_auth_check = check;

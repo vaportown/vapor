@@ -43,35 +43,14 @@ use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 use crate::autopilot::{Pace, TermModes};
 use crate::session_approval::{Policy, ReviewRoute, SessionApproval};
 
-/// Codex's bounded native reviewer launch options.
-///
-/// The sandbox is set as a config override, not with `--sandbox`. Codex 0.179 refuses to
-/// fork a thread started with `--sandbox` ("The server did not confirm the requested fork
-/// permissions or directories"), so its side chats never open. The override gives the
-/// same workspace sandbox.
-pub(crate) const CODEX_AUTO_REVIEW_ARGS: [&str; 6] = [
-    "-c",
-    r#"sandbox_mode="workspace-write""#,
-    "--ask-for-approval",
-    "on-request",
-    "-c",
-    r#"approvals_reviewer="auto_review""#,
-];
+pub(crate) use vapor_providers::mode::{CLAUDE_AUTO_REVIEW_ARGS, CODEX_AUTO_REVIEW_ARGS};
 
-/// Claude Code's native automatic permission mode.
-pub(crate) const CLAUDE_AUTO_REVIEW_ARGS: [&str; 2] = ["--permission-mode", "auto"];
-
-/// Antigravity's native automatic execution mode.
-pub(crate) const ANTIGRAVITY_AUTO_REVIEW_ARGS: [&str; 2] = ["--mode", "auto"];
-
-/// Give a Codex session native automatic review within the workspace sandbox
-/// when the caller has left permissions to Vapor.
-pub(crate) fn default_codex_permissions(args: &mut Vec<String>) -> bool {
-    let explicit = args
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .enumerate()
-        .any(|(index, arg)| {
+/// Whether the person's options leave permissions to Vapor. Use the same decision before
+/// starting the watch and when building the client's arguments.
+pub(crate) fn leaves_permissions(provider: ProviderKind, args: &[String]) -> bool {
+    let mut own = args.iter().take_while(|arg| arg.as_str() != "--");
+    if provider == ProviderKind::Codex {
+        return !own.enumerate().any(|(index, arg)| {
             let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
             if matches!(
                 name,
@@ -81,6 +60,7 @@ pub(crate) fn default_codex_permissions(args: &mut Vec<String>) -> bool {
                     | "--approve-for-me"
                     | "--not-so-yolo"
                     | "--full-auto"
+                    | "--yolo"
                     | "--dangerously-bypass-approvals-and-sandbox"
             ) || ["-s", "-a", "-p"].iter().any(|flag| name.starts_with(flag))
             {
@@ -102,53 +82,21 @@ pub(crate) fn default_codex_permissions(args: &mut Vec<String>) -> bool {
                     )
                 })
         });
-    if !explicit {
-        args.splice(0..0, CODEX_AUTO_REVIEW_ARGS.map(str::to_owned));
     }
-    !explicit
-}
-
-/// The provider flags Vapor may add for a native hook. Use the same decision
-/// before starting the watch and when building the child's effective arguments.
-pub(crate) fn hook_defaults(provider: ProviderKind, args: &[String]) -> Option<[&'static str; 2]> {
-    let (defaults, overrides): (_, &[&str]) = match provider {
-        ProviderKind::Codex => return None,
-        ProviderKind::Claude => (
-            CLAUDE_AUTO_REVIEW_ARGS,
-            &[
-                "--permission-mode",
-                "--dangerously-skip-permissions",
-                "--allow-dangerously-skip-permissions",
-                "--safe-mode",
-                "--restricted",
-            ],
-        ),
-        ProviderKind::Antigravity => (
-            ANTIGRAVITY_AUTO_REVIEW_ARGS,
-            &["--mode", "--dangerously-skip-permissions"],
-        ),
+    let set: &[&str] = match provider {
+        ProviderKind::Claude => &[
+            "--permission-mode",
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--safe-mode",
+            "--restricted",
+        ],
+        _ => &["--mode", "--dangerously-skip-permissions"],
     };
-    let explicit = args
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
-            let name = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            overrides.contains(&name)
-        });
-    (!explicit).then_some(defaults)
-}
-
-/// Apply the provider's native automatic permission mode when the caller has
-/// left permissions to Vapor. Returns `true` when Vapor owns native auto-review.
-pub(crate) fn default_native_permissions(provider: ProviderKind, args: &mut Vec<String>) -> bool {
-    if provider == ProviderKind::Codex {
-        return default_codex_permissions(args);
-    }
-    let Some(defaults) = hook_defaults(provider, args) else {
-        return false;
-    };
-    args.splice(0..0, defaults.map(str::to_owned));
-    true
+    !own.any(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        set.contains(&name)
+    })
 }
 
 /// How long a request may stand on screen after Vapor stopped acting on it, or while Vapor
@@ -479,6 +427,8 @@ pub struct Approver {
     oversight: OversightLevel,
     /// Only the terminal route may judge a menu or send approval keys.
     route: ReviewRoute,
+    /// The session plans or reads, so whatever its client asks would end that.
+    only_reads: bool,
     /// Menus left to the person, who can answer them from Vapor's own screen.
     offers: answers::Offers,
 }
@@ -499,6 +449,7 @@ impl Approver {
             fast_allow: false,
             oversight: OversightLevel::Fast,
             route: ReviewRoute::Terminal,
+            only_reads: false,
             offers: answers::Offers::default(),
         }
     }
@@ -560,6 +511,11 @@ impl Approver {
 
     pub(crate) fn set_review_route(&mut self, route: ReviewRoute) {
         self.route = route;
+    }
+
+    /// Leaves every new request to the person while the session only plans or reads.
+    pub(crate) const fn set_only_reads(&mut self, only_reads: bool) {
+        self.only_reads = only_reads;
     }
 
     /// Leaves a request to the person when no verdict came within `deadline`.
@@ -733,6 +689,7 @@ impl Approver {
     pub const fn handles_requests(&self) -> bool {
         self.session_enabled
             && !matches!(self.mode, ApprovalMode::Off)
+            && !self.only_reads
             && matches!(self.route, ReviewRoute::Terminal)
     }
 
@@ -1535,6 +1492,12 @@ impl Approver {
                 record.rationale = Some(SESSION_DISABLED.into());
                 Some(ReviewCause::Disabled)
             }
+            _ if self.only_reads => {
+                record.rationale = Some(
+                    "This session only plans or reads. Choose an answer in the terminal.".into(),
+                );
+                Some(ReviewCause::FixedRule)
+            }
             _ if self.route == ReviewRoute::Person => {
                 record.rationale = Some(
                     "Vapor needs a local connection to review this request. Choose an answer in the terminal.".into(),
@@ -1936,9 +1899,8 @@ mod tests {
         // chats in every Vapor Codex session failed with "The server did not confirm the
         // requested fork permissions or directories". The config override keeps the
         // same workspace sandbox and lets the fork through.
-        let mut args = Vec::new();
-        assert!(default_codex_permissions(&mut args));
-        let options: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(leaves_permissions(ProviderKind::Codex, &[]));
+        let options = CODEX_AUTO_REVIEW_ARGS;
         assert!(
             !options
                 .iter()
@@ -1952,8 +1914,8 @@ mod tests {
             "{options:?}"
         );
         // A later launch that already carries the defaults keeps them as they are.
-        assert!(!default_codex_permissions(&mut args));
-        assert_eq!(args, CODEX_AUTO_REVIEW_ARGS);
+        let args = options.map(str::to_owned);
+        assert!(!leaves_permissions(ProviderKind::Codex, &args));
     }
 
     fn request(summary: &str, selected: usize) -> ApprovalRequest {
