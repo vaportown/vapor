@@ -110,6 +110,9 @@ pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
         AccountReadiness::Limited { .. } if limit_is_a_guess(login, now) => ends.push(None),
         AccountReadiness::Limited { resets_at_secs, .. } => ends.push(*resets_at_secs),
     }
+    if ends.is_empty() && claude_usage::model_refused(login, Some(family.name()), now) {
+        return Room::UsedUp { until: None };
+    }
     if ends.is_empty() {
         return Room::Ready;
     }
@@ -888,6 +891,17 @@ mod tests {
 
         let mut login = Place::new().login("a");
         assert_eq!(room(&login, Family::Fable, NOW), Room::Ready, "no reading");
+        let reason = claude_usage::model_limit_reason("Fable 5.2").unwrap();
+        assert!(claude_usage::note_model_refusal(
+            &mut login,
+            reason,
+            NOW - 1
+        ));
+        assert_eq!(room(&login, Family::Fable, NOW), until(None));
+        assert_eq!(room(&login, Family::Opus, NOW), Room::Ready);
+        assert_eq!(room(&login, Family::Fable, NOW + 900), Room::Ready);
+        login.usage = Some(usage(window(4_000, Some(NOW + 900)), Vec::new()));
+        assert_eq!(room(&login, Family::Fable, NOW), Room::Ready);
         let fable = group("fable", &["fable"], window(10_000, Some(NOW + 500)));
         login.usage = Some(usage(window(4_000, Some(NOW + 900)), vec![fable.clone()]));
         assert_eq!(room(&login, Family::Fable, NOW), until(Some(NOW + 500)));

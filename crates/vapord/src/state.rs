@@ -2345,36 +2345,65 @@ impl DaemonState {
         Ok(updated)
     }
 
-    /// Keeps the login of a session that showed a usage limit out of routing until its reset.
+    /// A wrapper can report a refusal only for its live lease.
     pub(crate) async fn note_limit_seen(
         &self,
         session_id: &vapor_proto::SessionId,
         account_id: &AccountId,
         provider: ProviderKind,
+        reason: &str,
     ) -> io::Result<()> {
-        let now = Self::now_secs();
-        let holds = self.inner.ledger.read().await.leases().any(|lease| {
-            &lease.session_id == session_id
-                && &lease.account_id == account_id
-                && lease.provider == provider
-                && lease.expires_at_secs > now
-        });
-        if holds {
-            self.note_login_limit(account_id).await;
-        }
+        self.note_refusal(account_id, Some((session_id, provider, reason)))
+            .await;
         Ok(())
     }
 
-    /// Keeps a login that showed a usage limit out of routing until the reset its meters
-    /// name. A provider limit never lifts an operator hold or restores a login.
     pub(crate) async fn note_login_limit(&self, account_id: &AccountId) {
+        self.note_refusal(account_id, None).await;
+    }
+
+    async fn note_refusal(
+        &self,
+        account_id: &AccountId,
+        report: Option<(&vapor_proto::SessionId, ProviderKind, &str)>,
+    ) {
+        use vapor_providers::claude_usage;
         let now = Self::now_secs();
-        let updated = {
+        let (updated, model_only) = {
             let mut ledger = self.inner.ledger.write().await;
-            let until = ledger
-                .get_account(account_id)
-                .map(|row| vapor_core::ranking::limit_seen_until(row, now));
-            until.and_then(|until| ledger.note_account_limit(account_id, until, now))
+            if let Some((session, provider, _)) = report
+                && !ledger.leases().any(|lease| {
+                    &lease.session_id == session
+                        && &lease.account_id == account_id
+                        && lease.provider == provider
+                        && lease.expires_at_secs > now
+                })
+            {
+                return;
+            }
+            let Some(mut row) = ledger.get_account(account_id).cloned() else {
+                return;
+            };
+            if row.provider == ProviderKind::Claude
+                && let Some((_, ProviderKind::Claude, reason)) = report
+                && claude_usage::note_model_refusal(&mut row, reason, now)
+            {
+                ledger.upsert_account(row.clone());
+                (Some(row), true)
+            } else {
+                if claude_usage::only_model_limit(&row, now) {
+                    // The meter already excludes the refused model.
+                    return;
+                }
+                // A model's reset is never the deadline for the whole login.
+                if row.provider == ProviderKind::Claude
+                    && let Some(usage) = &mut row.usage
+                {
+                    usage.groups.clear();
+                }
+                let until = vapor_core::ranking::limit_seen_until(&row, now);
+                (ledger.note_account_limit(account_id, until, now), false)
+            }
         };
         if let Some(stored) = updated {
             self.inner
@@ -2383,7 +2412,9 @@ impl DaemonState {
                 .store(true, Ordering::Release);
             self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored));
-            self.reset_at_limit(account_id);
+            if !model_only {
+                self.reset_at_limit(account_id);
+            }
         }
     }
 
@@ -2965,16 +2996,10 @@ impl DaemonState {
                     let renewed = renewed
                         && current.usage == before.usage
                         && current.readiness == before.readiness;
-                    // A limit seen in a Claude session that this pass's native meter puts
-                    // on some models alone returns the harness to routing.
-                    let clear_claude_model_limit = native_claude
+                    // An unconfirmed refusal lasts until Claude next reports room.
+                    let clear_claude_pause = native_claude
                         && current.readiness == before.readiness
-                        && crate::probe::claude_model_only_session_limit(
-                            current,
-                            &account,
-                            now,
-                            summary_windows,
-                        );
+                        && crate::probe::claude_session_can_resume(current, &account, now);
                     let clear_agy_third_party_limit = native_agy
                         && current.readiness == before.readiness
                         && crate::probe::antigravity_third_party_only_session_limit(
@@ -3010,11 +3035,7 @@ impl DaemonState {
                         let ready = AccountReadiness::Ready;
                         updated = ledger.observe_account_readiness(&account.id, ready);
                     }
-                    if renewed
-                        || clear_claude_model_limit
-                        || clear_agy_third_party_limit
-                        || renewed_agy
-                    {
+                    if renewed || clear_claude_pause || clear_agy_third_party_limit || renewed_agy {
                         updated = ledger.confirm_account_quota_reset(&account.id);
                         needs_seat_comparison |= native && updated.is_some() && several;
                     }
@@ -4866,12 +4887,8 @@ mod tests {
         dir
     }
 
-    // Regression: a session that hit Claude's Fable limit puts the harness in `Limited` on
-    // the limit report (never trusting a pre-limit meter), and lifts on the next native
-    // probe strictly after `limit_noted_at` when all-model windows have room and only some
-    // models are full.
     #[tokio::test]
-    async fn a_claude_session_limit_with_only_one_model_full_lifts_on_a_post_limit_probe() {
+    async fn a_claude_refusal_only_pauses_the_login_while_the_limit_is_unknown() {
         use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
         let now = DaemonState::now_secs();
         let window = |used, resets| QuotaWindow {
@@ -4918,19 +4935,58 @@ mod tests {
             .unwrap();
         assert_eq!(lease.account_id, id);
 
-        // 1. Even with a pre-limit meter showing only Fable full, `note_limit_seen` puts
-        // the harness in `Limited` (`LIMIT_SEEN`).
+        // Even before the first reading, the menu can name the model.
         state
-            .inner
-            .ledger
+            .note_limit_seen(
+                &session,
+                &id,
+                ProviderKind::Claude,
+                "Claude Opus limit reached",
+            )
+            .await
+            .unwrap();
+        let row = state.account(&id).await.unwrap();
+        assert_eq!(row.readiness, AccountReadiness::Ready);
+        assert!(vapor_providers::claude_usage::model_limit(
+            &row,
+            Some("opus"),
+            DaemonState::now_secs()
+        ));
+        assert!(!vapor_providers::claude_usage::model_limit(
+            &row,
+            Some("fable"),
+            DaemonState::now_secs()
+        ));
+
+        // A recent reading can also single out Fable on its own.
+        let report = || {
+            state.note_limit_seen(
+                &session,
+                &id,
+                ProviderKind::Claude,
+                "Claude usage limit reached",
+            )
+        };
+        state
+            .ledger()
             .write()
             .await
             .update_account_usage(&id, usage(now, 1_000, 5_400))
             .unwrap();
+        report().await.unwrap();
+        assert_eq!(
+            state.account(&id).await.unwrap().readiness,
+            AccountReadiness::Ready
+        );
+
+        // A stale model meter must not set a week-long deadline.
         state
-            .note_limit_seen(&session, &id, ProviderKind::Claude)
+            .ledger()
+            .write()
             .await
+            .update_account_usage(&id, usage(now - 3_600, 1_000, 5_400))
             .unwrap();
+        report().await.unwrap();
         let after_limit = state.account(&id).await.unwrap();
         assert!(
             matches!(
@@ -4941,7 +4997,10 @@ mod tests {
             after_limit.readiness
         );
 
-        // 2. A pre-limit or same-second meter (`observed_at_secs <= limit_noted_at`) and
+        assert!(
+            vapor_core::lease::account_quota_deadline(&after_limit, now).unwrap() <= now + 3_600
+        );
+        // A pre-limit or same-second meter (`observed_at_secs <= limit_noted_at`) and
         // meters where all-model `five_hour` or `weekly` is full stay `Limited`.
         let current = state
             .inner
@@ -4963,28 +5022,22 @@ mod tests {
             let mut fresh = after_limit.clone();
             fresh.usage = Some(usage(obs, fh, wk));
             assert!(
-                !crate::probe::claude_model_only_session_limit(
-                    &current,
-                    &fresh,
-                    noted_at + 1,
-                    None
-                ),
+                !crate::probe::claude_session_can_resume(&current, &fresh, noted_at + 1),
                 "unexpectedly lifted for obs={obs}, fh={fh}, wk={wk}"
             );
         }
 
-        // 3. A fresh post-limit native meter (`observed_at_secs > limit_noted_at`) with room
+        // A fresh post-limit native meter (`observed_at_secs > limit_noted_at`) with room
         // in both all-model windows lifts `Limited` -> `Ready`.
         let mut fresh_post_limit = after_limit.clone();
         fresh_post_limit.usage = Some(usage(noted_at + 1, 1_000, 5_400));
         {
             let mut ledger = state.inner.ledger.write().await;
             let current = ledger.get_account(&id).unwrap();
-            assert!(crate::probe::claude_model_only_session_limit(
+            assert!(crate::probe::claude_session_can_resume(
                 current,
                 &fresh_post_limit,
-                noted_at + 1,
-                None,
+                noted_at + 1
             ));
             ledger.confirm_account_quota_reset(&id).unwrap();
         }
