@@ -1286,7 +1286,6 @@ mod meter_limit_tests {
 }
 
 mod catalog;
-mod evidence;
 
 /// Whether a spawn names the same executable as the host's enrolled provider CLI.
 pub fn metered_program(kind: ProviderKind, program: &Path) -> bool {
