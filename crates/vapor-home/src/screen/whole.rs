@@ -11,6 +11,7 @@ use crate::motion;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
+use crate::view::Tap;
 use crate::voice::{State, Voice};
 use proptest::prelude::*;
 use serde_json::Value;
@@ -1841,9 +1842,13 @@ fn a_tap_is_about_what_stood_there_when_the_rows_move_in_that_moment() {
     };
     more.needs.insert(0, new);
     let (mut opened, mut moved, mut gone) = (0, 0, 0);
-    for (cols, rows) in [(54, 60), (156, 82), (219, 60)] {
+    // The last row is about the prompt, a request, or a session.
+    for (cols, rows, down) in [(54, 60, 0), (156, 82, 1), (219, 60, 0), (99, 60, 6)] {
         let day = || {
             let mut screen = on_a_day(busy.clone(), cols, rows);
+            for _ in 0..down {
+                press(&mut screen, Code::Down, 1_000);
+            }
             screen.frame();
             screen
         };
