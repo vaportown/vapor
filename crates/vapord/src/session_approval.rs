@@ -298,7 +298,7 @@ fn person_setting(
         .ok_or(Error::NOT_FOUND)?
 }
 
-fn peer_pid(state: &DaemonState, id: &str, peer: Option<Peer>) -> Result<u32, Error> {
+pub(crate) fn peer_pid(state: &DaemonState, id: &str, peer: Option<Peer>) -> Result<u32, Error> {
     Ok(match peer {
         Some(Peer::Process(pid)) => pid,
         Some(Peer::Tcp { server, client }) => {
