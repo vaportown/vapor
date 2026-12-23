@@ -62,6 +62,8 @@ pub fn allow(home: &Path, session: &str) -> io::Result<bool> {
         return Ok(false);
     };
     write_mark(&mut file, "")?;
+    // A program that the daemon starts at this moment has a copy of the open file.
+    file.unlock()?;
     Ok(true)
 }
 
@@ -567,7 +569,7 @@ mod tests {
         assert!(!allow(&home, session).unwrap());
         assert!(claim(&home, other, 12), "sessions don't share a claim");
         // Rex runs the same command again after a restart, and the session comes back.
-        drop(first);
+        first.unwrap().unlock().unwrap();
         assert!(hold(&home, session, 13).unwrap().is_some());
         // Its client ran, so this opening can't be called one that never started.
         assert!(!fence(&home, session));
@@ -593,7 +595,7 @@ mod tests {
     fn a_reopened_session_can_be_stopped_before_it_starts() {
         let home = temporary("again");
         let session = "docs-w1";
-        drop(hold(&home, session, 11).unwrap());
+        hold(&home, session, 11).unwrap().unwrap().unlock().unwrap();
         assert!(!fence(&home, session));
         assert!(allow(&home, session).unwrap());
         assert!(fence(&home, session));
@@ -615,7 +617,7 @@ mod tests {
     fn old_starts_are_removed_unless_their_wrapper_runs() {
         let home = temporary("sweep");
         let running = hold(&home, "running", 11).unwrap();
-        drop(hold(&home, "ended", 12).unwrap());
+        hold(&home, "ended", 12).unwrap().unwrap().unlock().unwrap();
         sweep(&home, Duration::from_secs(3600)).unwrap();
         assert!(starts(&home).join("ended").exists());
         sweep(&home, Duration::ZERO).unwrap();

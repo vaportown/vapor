@@ -25,8 +25,10 @@ pub const FIRST_CHECK_SECS: u64 = 120;
 /// How many workers a mission may have open at the same time, until somebody changes it.
 pub const MAX_WORKERS: u32 = 4;
 /// What the list says about a mission that came back from the archive.
-const RESUME: &str =
+const OPENED: &str =
     "It was archived, so it is paused. Resume it, and it goes on: vapor mission resume";
+/// A line that ends with this says why a mission is paused, so it goes when that is over.
+const RESUME: &str = "vapor mission resume";
 /// The most unread entries that one read returns.
 const UNREAD: i64 = 200;
 const MAX_TEXT: usize = 64 * 1024;
@@ -374,10 +376,13 @@ impl NewQuestion {
         } else {
             line
         };
-        let (kind, action, label) = if self.choices.is_empty() {
-            (AnswerKind::Text, "reply", "Reply")
+        // The person may always answer in their own words.
+        let mut actions = vec![("reply", "Reply"), ("dismiss", "Dismiss")];
+        let kind = if self.choices.is_empty() {
+            AnswerKind::Text
         } else {
-            (AnswerKind::Choice, "choose", "Choose")
+            actions.insert(0, ("choose", "Choose"));
+            AnswerKind::Choice
         };
         Content {
             kind: Kind::NeedsYou,
@@ -395,13 +400,14 @@ impl NewQuestion {
                     kind,
                     options: self.choices.clone(),
                 }),
-                actions: [(action, label), ("dismiss", "Dismiss")]
+                actions: actions
+                    .into_iter()
                     .map(|(id, label)| RequestAction {
                         id: id.into(),
                         label: label.into(),
                         surfaces: Vec::new(),
                     })
-                    .to_vec(),
+                    .collect(),
                 answer_path: AnswerPath::Mailbox,
                 answer_action: None,
                 purpose: None,
@@ -444,7 +450,24 @@ pub(crate) fn settled(
     if content.need != Some(Need::Question) || find(conn, id)?.is_none() {
         return Ok(());
     }
-    let (author, kind, answer) = match (end.reason, end.action.as_deref()) {
+    let Some((author, kind, answer)) = ending(end) else {
+        return Ok(());
+    };
+    let asked = content.body.as_ref().unwrap_or(&content.title);
+    let new = NewEntry {
+        author,
+        kind,
+        text: format!("{asked}\n\n{answer}"),
+        session: content.refs.session.clone(),
+        key: Some(question.id.clone()),
+    };
+    append(conn, id, &new, now.millis() / 1000).map(drop)
+}
+
+/// Who ended a question, and how the log says it. Absent when somebody took it back, because
+/// whoever did that knows why.
+fn ending(end: &Resolution) -> Option<(Author, EntryKind, String)> {
+    Some(match (end.reason, end.action.as_deref()) {
         (Reason::Answered, Some("dismiss")) => (
             Author::Person,
             EntryKind::Answer,
@@ -460,18 +483,8 @@ pub(crate) fn settled(
             EntryKind::Problem,
             "Nobody answered this question in time.".into(),
         ),
-        // Whoever took it back knows why.
-        _ => return Ok(()),
-    };
-    let asked = content.body.as_ref().unwrap_or(&content.title);
-    let new = NewEntry {
-        author,
-        kind,
-        text: format!("{asked}\n\n{answer}"),
-        session: content.refs.session.clone(),
-        key: Some(question.id.clone()),
-    };
-    append(conn, id, &new, now.millis() / 1000).map(drop)
+        _ => return None,
+    })
 }
 
 fn words(end: &Resolution) -> String {
@@ -723,9 +736,9 @@ impl VaporStore {
                 _ => return Ok(old),
             };
             let status_line = match (old.status, status) {
-                (Status::Archived, Status::Paused) => RESUME,
+                (Status::Archived, Status::Paused) => OPENED,
                 // Its next line comes from the manager.
-                (Status::Paused, Status::Active) if old.status_line == RESUME => "",
+                (Status::Paused, Status::Active) if old.status_line.ends_with(RESUME) => "",
                 _ => old.status_line.as_str(),
             };
             let run_at = match (old.run_at, old.every_secs) {
@@ -937,6 +950,9 @@ pub(crate) fn of_session(conn: &SqliteConn, session: &str) -> Result<Option<Stri
     )?;
     Ok(rows.first().and_then(|row| row.get_opt_string(0)))
 }
+
+#[path = "old.rs"]
+mod old;
 
 #[cfg(test)]
 #[path = "record_tests.rs"]

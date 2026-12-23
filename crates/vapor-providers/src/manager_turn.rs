@@ -133,6 +133,16 @@ const ANTIGRAVITY: &[&str] = &[
     "stream-json",
 ];
 
+/// Whether this client is on this computer.
+pub fn installed(provider: ProviderKind) -> bool {
+    executable(match provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "agy",
+    })
+    .is_some()
+}
+
 /// A turn to run.
 pub struct Job<'a> {
     pub login: &'a AccountRecord,

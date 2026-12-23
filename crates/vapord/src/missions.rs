@@ -3,6 +3,12 @@
 
 //! The installation that owns a Mission admits and reconciles its passes.
 use crate::{DaemonState, http::PrivateJson};
+mod desk;
+mod git;
+mod hands;
+mod keep;
+mod seen;
+pub(crate) use keep::Memory;
 mod capacity;
 pub(crate) mod forum_wake;
 mod live_fuel;

@@ -56,6 +56,17 @@ fn changed(state: &DaemonState) {
     state.mission_wake().notify_one();
 }
 
+/// Brings over the Missions from before 0.8, when the daemon opens its database. A failure
+/// leaves them where they are, and the next start tries again.
+pub(crate) fn move_old(state: &DaemonState, db: &VaporStore) {
+    let folder = state.database_path().map(|p| p.with_file_name("missions"));
+    let now = DaemonState::now_secs();
+    match db.move_old_missions(&state.host_id().0, folder.as_deref(), now) {
+        Ok(unread) => unread.iter().for_each(|line| eprintln!("vapord: {line}")),
+        Err(e) => eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}"),
+    }
+}
+
 // ---- What the screen shows ----
 
 pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) -> Vec<Mission> {
@@ -333,7 +344,8 @@ These commands act on this mission:
     vapor mission pause
 
 `vapor mission --help` has the rest. Results go in the mission's log, long reports go in a file \
-that the log names, and questions to the person go through `vapor ask`.\n\n";
+that the log names, and questions to the person go through `vapor ask`. Vapor Forum and \
+checkpoints are gone, also when a brief names them.\n\n";
 
 fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
     // A log begins with the brief, which comes last here.

@@ -369,7 +369,7 @@ mod tests {
         // Columns:           0         1         2         3
         //                    0123456789012345678901234567890123456789
         let (text, shown, on) = row(theme());
-        assert_eq!(text, format!("     ●  Opus  Fable{:14}━━╸───", ""));
+        assert_eq!(text, format!("     ●  Opus  Fable{:14}━━╾───", ""));
         assert_eq!((shown, on.as_str()), (vec![], " Opus "));
 
         let (text, shown, on) = row(with_pictures());

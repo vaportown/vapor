@@ -171,9 +171,11 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "mission",
-        description: "Create and steer a project Mission",
-        subcommands: &["list", "show"],
-        flags: &["--json-stdin", "-h", "--help"],
+        description: "Keep a piece of work going until it is done",
+        subcommands: &[
+            "list", "show", "log", "edit", "worker", "pause", "resume", "archive", "reopen",
+        ],
+        flags: &["-h", "--help"],
     },
     CommandSpec {
         name: "event",

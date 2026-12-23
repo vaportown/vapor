@@ -53,7 +53,7 @@ pub fn cells(left: u8, pace: Option<u8>, width: u16, theme: &Theme) -> Vec<(u16,
         let (glyph, look) = match half {
             _ if pace == Some(i) => ('┃', if half > 0 { fill } else { rest }),
             2.. => ('━', fill),
-            1 => ('╸', fill),
+            1 => ('╾', fill),
             0 => ('─', rest),
         };
         match out.last_mut() {
@@ -82,10 +82,10 @@ mod tests {
         assert_eq!(drawn(100, None, 8), "━━━━━━━━");
         assert_eq!(drawn(0, None, 8), "────────");
         assert_eq!(drawn(50, None, 8), "━━━━────");
-        assert_eq!(drawn(31, None, 8), "━━╸─────");
-        assert_eq!(drawn(1, None, 8), "╸───────", "a little is not nothing");
-        assert_eq!(drawn(99, None, 8), "━━━━━━━╸", "nearly full is not full");
-        assert_eq!(drawn(62, Some(40), 10), "━━━━┃━╸───");
+        assert_eq!(drawn(31, None, 8), "━━╾─────");
+        assert_eq!(drawn(1, None, 8), "╾───────", "a little is not nothing");
+        assert_eq!(drawn(99, None, 8), "━━━━━━━╾", "nearly full is not full");
+        assert_eq!(drawn(62, Some(40), 10), "━━━━┃━╾───");
         assert_eq!(drawn(10, Some(100), 8), "━──────┃");
         assert_eq!(drawn(40, Some(5), 0), "");
     }
