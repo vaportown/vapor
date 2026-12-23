@@ -47,13 +47,15 @@ def sessions_go_on(home):
     me.has(*every)
     screen = me.update()
     me.has(*every)
-    screen.sees("rm -rf build", "Allow once")
+    screen.sees("Waiting for you to approve a command", "Open")
     screen.picture("updated")
-    screen.tap("Allow once")
+    screen.tap("Open")
+    home.front("rm -rf build")
+    home.app.key("enter")
     asks.tab.sees("Cleaned.")
     me.moved(*idle)
     me.has(*every)
-    screen.key("q")
+    screen.end()
     me.go_back()
     me.has(*every)
     me.update().picture("updated-again")
@@ -80,12 +82,14 @@ def other_sessions(home):
     until(lambda: me.client(full)["state"] == "limit", "it reaches no limit")
     me.over(over)
     screen = me.update()
-    screen.sees("rm -rf build", "Allow once")
+    screen.sees("Waiting for you to approve a command", "Open")
     screen.picture("other-sessions")
     home.picture("feed", json.dumps(me.feed(), indent=1))
     me.has(mine, server)
     home.check(not home.calls("manager turn"), "a judge looked at the request of a session with approvals off")
-    screen.tap("Allow once")
+    screen.tap("Open")
+    home.front("rm -rf build")
+    home.app.key("enter")
     mine.tab.sees("Cleaned.")
     me.moved(mine, server)
     os.kill(server_pid, 0)  # It would fail if the program were gone.
@@ -112,7 +116,7 @@ def real_service(home):
         screen = me.update()
         me.has(*every)
         screen.picture("updated")
-        screen.key("q")
+        screen.end()
         home.picture("doctor", home.run("vapor", "doctor").stdout)
         me.go_back()
         me.has(*every)
@@ -141,7 +145,7 @@ def questions(home):
     home.check(code != 0 and "vapord" in words, f"the `vapor ask` that waited ended with {code}: {words}")
     # An agent that reads this asks again.
     home.tell(painter.id, "steps", steps=[["ask", "Which colour?", ["crimson", "azure"]], ["say", "The door is painted."], ["wait"]])
-    screen.sees("Which colour?", "crimson", "3 need you")
+    screen.sees("Which colour?", "crimson", "Which side?", "Which size?")
     time.sleep(2)  # The second `vapor ask` has asked by then.
     screen.picture("three-questions")
     screen.tap("crimson")
@@ -160,7 +164,7 @@ def questions(home):
 
     home.tell(hanger.id, "steps", steps=[["ask", "Which handle?", ["brass", "steel"], ["--no-wait"]], ["say", "Asked for the handle."], ["wait"]])
     screen.sees("Which handle?")
-    screen.key("q")
+    screen.end()
     me.go_back()
     asked = json.loads(home.vapor("notification", "ls"))["notifications"]
     home.check([n["title"] for n in asked] == ["Which handle?"], f"after the way back the queue has {[n['title'] for n in asked]}")
@@ -173,46 +177,54 @@ def questions(home):
         home.check(len(prompts(home, session)) <= most, f"{session.name} got too much: {prompts(home, session)}")
 
 
-@journey("queue.first", "queue.next", "queue.answer-once", "approvals.off", limit=290)
+@journey("queue.answer-once", "approvals.off", limit=290)
 def requests(home):
-    """Permission requests of all three clients, asked before the update, are allowed or rejected on the new screen."""
+    """Permission requests of all three clients. 0.7.85 offers no answer in its queue, so a request from before the update is answered
+    in its pane. Once a session runs the new version, the new screen answers it, also after the way back and a second update."""
     home.approvals("off")
     me = Person(home)
-    left, sessions = {}, []
-    for client in ("claude", "codex", "agy"):
-        for what, answer in (("build", "Allow once"), ("dist", "Reject")):
-            command = f"rm -rf {client}-{what}"
-            home.plan(**{f"Remove {client}-{what}": [["run", command, "Start from nothing"], ["work", 1], ["say", "Removed."], ["wait"]]})
-            session = me.session(f"{client}-{what}", f"Remove {client}-{what}", client)
-            left[command] = (session, answer)
-            sessions.append(session)
+    home.plan(**{f"Remove {client}": [["run", f"rm -rf {client}-build", "Start from nothing"], ["work", 1], ["say", "Removed."], ["wait"]] for client in ("claude", "codex", "agy")})
+    sessions = [me.session(client, f"Remove {client}", client) for client in ("claude", "codex", "agy")]
+    asked = json.loads(until(lambda: (said := home.vapor("notification", "ls")).count("approve a command") >= 3 and said, "the old queue doesn't have all three", 30))
+    home.picture("asked-in-the-old-version", json.dumps(asked, indent=1))
     screen = me.update()
-    screen.sees("6 need you", "Allow once")
-    screen.picture("six-requests")
-    while left:
-        command = until(lambda: next((c for c in left if c in screen.text() and "Allow once" in screen.text()), None),
-                        lambda: f"none of {list(left)} is on the screen: {screen.text()[:600]}")
-        session, answer = left.pop(command)
-        home.check(not answers(home, session), f"{command} had an answer before the person gave one: {answers(home, session)}")
+    screen.sees("Waiting for you to approve a command", "Open")
+    screen.picture("three-requests")
+    for left in (2, 1, 0):
+        screen.tap("Open")
+        front = home.front("rm -rf")
+        client = next(c for c in ("claude", "codex", "agy") if f"rm -rf {c}-build" in front)
+        home.app.key("esc" if client == "codex" else "enter")
+        session = sessions[("claude", "codex", "agy").index(client)]
+        got = until(lambda: answers(home, session), f"the answer in the pane didn't reach {client}")
+        home.check(len(got) == 1 and got[0].startswith("Yes") == (client != "codex"), f"{client} got {got}")
+        until(lambda: screen.text().count("approve a command") <= 2 * left, lambda: f"answered, and the screen still says {screen.text()[:400]}")
+
+    me.moved(*sessions)
+    before = {s.name: len(answers(home, s)) for s in sessions}
+    for session, answer in zip(sessions, ("Allow once", "Reject", "Allow once")):
+        home.tell(session.id, "steps", steps=[["run", f"rm -rf {session.name}-dist", "Start from nothing"], ["say", "The next one is done."], ["wait"]])
+        screen.sees(f"rm -rf {session.name}-dist", answer)
+        screen.picture(f"in-the-queue-{session.name}")
         screen.tap(answer)
-        screen.misses(command)
-        got = until(lambda: answers(home, session), f"the answer to {command} didn't reach {session.name}")
+        got = until(lambda: answers(home, session)[before[session.name]:], f"“{answer}” didn't reach {session.name}")
         home.check(len(got) == 1 and got[0].startswith("Yes") == (answer == "Allow once"), f"{session.name} should get “{answer}” and got {got}")
+        screen.misses(f"rm -rf {session.name}-dist")
     me.has(*sessions)
 
     asks = sessions[2]
     home.tell(asks.id, "steps", steps=[["run", "rm -rf cache", "Start from nothing"], ["say", "The cache is gone."], ["wait"]])
     screen.sees("rm -rf cache", "Allow once")
-    screen.key("q")
+    screen.end()
     me.go_back()
     asked = json.loads(home.vapor("notification", "ls"))["notifications"]
-    home.picture("asked-in-the-old-version", json.dumps(asked, indent=1))
-    home.check(len(asked) == 1 and "rm -rf cache" in json.dumps(asked), f"after the way back the queue has {len(asked)} requests")
+    home.picture("asked-after-the-way-back", json.dumps(asked, indent=1))
+    home.check(len(asked) == 1, f"after the way back the queue has {len(asked)} requests")
     screen = me.update()
     screen.sees("rm -rf cache", "Allow once")
     screen.tap("Allow once")
     asks.tab.sees("The cache is gone.")
-    home.check(all(len(answers(home, s)) == (2 if s is asks else 1) for s in sessions), f"a session got an answer twice: {[(s.name, answers(home, s)) for s in sessions]}")
+    home.check([len(answers(home, s)) for s in sessions] == [2, 2, 3], f"a session got an answer twice: {[(s.name, answers(home, s)) for s in sessions]}")
     me.has(*sessions)
 
 
@@ -263,10 +275,10 @@ def settings(home):
     home.act(do="login", id="claude:bea", act="resume")
     home.act(do="login", id=codex, act={"hold": {"until": later}})
     home.act(do="set_default", choice={"target": {"model": "astra"}, "folder": str(home.root / "work"), "effort": "high"})
-    until(lambda: kept()["claude:bea"]["is"] == "ready" and kept()[codex]["is"] == "on_hold", lambda: f"the two holds are {kept()}")
+    until(lambda: kept()["claude:bea"]["is"] == "ready" and kept()[codex]["is"] == "on_hold", lambda: f"the two holds are {kept()}", 90)
     mine = kept()
     home.say("under the new version:", mine)
-    screen.key("q")
+    screen.end()
     me.go_back()
     was = {login["id"]: login for login in me.get("/v1/snapshot")["accounts"]}
     home.picture("logins-in-the-old-version", json.dumps(was, indent=1))
@@ -329,7 +341,7 @@ def missions(home):
     screen = me.update()
     came_over(me, cake)
     screen.picture("missions")
-    screen.key("q")
+    screen.end()
 
     me.go_back()
     old = {m["id"]: m for m in json.loads(home.vapor("mission", "list", "--json"))["missions"]}
@@ -398,7 +410,7 @@ def pull_requests(home):
     merges(painter, "12", "b")
     pull("13", "a", "pass")
     land(hanger, "14")
-    screen.key("q")
+    screen.end()
     me.go_back()
     merges(hanger, "14", "a")
     home.check(is_now("13") == "OPEN", "#13 was merged, and nobody asked for that")

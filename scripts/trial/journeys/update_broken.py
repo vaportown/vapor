@@ -5,7 +5,7 @@
 database, the disk is full, or an old mission can't be read. Nothing is lost, and the next try works."""
 import contextlib, json, os, shutil, signal, sqlite3, subprocess, sys, time
 
-from home import MAC, Miss, until
+from home import MAC, Miss, comes, until
 from journeys import journey
 from journeys.update import came_over, now_missions, old_missions
 from update import INSTALLER, Person
@@ -157,7 +157,7 @@ def no_space(home):
             me.has(hello)
         me.install(me.new)
         with full(folder, left=64 << 10):
-            first_try(me, lambda: time.sleep(40))
+            first_try(me, lambda: comes(lambda: not home.screens[-1].text().endswith("Your sessions go on."), 100))
             home.say("the service's log:", home.log("vapord"))
         all_right(me, hello, cake)
 
@@ -196,10 +196,12 @@ def copy_put_back(home):
     def old_state():
         return {m["id"]: (m["status"], m["brief"]) for m in json.loads(home.vapor("mission", "list", "--json"))["missions"]}
     before = old_state()
+    me.act_old("/v1/history/auto-summaries", action="on", source="claude", daily_fuel=20, turn_fuel=1)
+    until((database(home).parent / "prompt-history/search.db").exists, "the old version doesn't begin its summaries", 60)
     done = home.run(home.env["SHELL"], "-c", COPY)
     home.say("the copy:", done.stdout, done.stderr)
     home.check(done.returncode == 0 and "\nok\n" in done.stdout, "the copy failed")
-    me.update().key("q")
+    me.update().end()
     home.act(do="mission", id="links", act="archive")
     done = home.run(home.env["SHELL"], "-c", BACK, timeout=120)
     home.say("the copy is put back:", done.stdout, done.stderr)
