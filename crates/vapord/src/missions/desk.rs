@@ -9,7 +9,7 @@
 use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
-use crate::home::actions::{NewSession, Settled, ended, session_id};
+use crate::home::actions::{NewSession, Settled, conversation, ended, session_id};
 use crate::home::{No, usage};
 use crate::state::DaemonState;
 use std::collections::{BTreeMap, HashSet};
@@ -190,7 +190,7 @@ impl Desk {
         });
         for managed in all {
             let id = &managed.mission.id;
-            let rests = |_| !self.changes(id, clock, |view| view.look());
+            let rests = |_| !self.changes(id, clock, |view| view.plan());
             if !(0..ROUNDS).any(rests) {
                 eprintln!("vapord: mission {id} doesn't come to rest");
             }
@@ -633,10 +633,19 @@ impl Desk {
         session: Option<&str>,
         copy: Option<git::Copy>,
     ) -> Result<String, No> {
-        let prompt = match (&worker.say, worker.ran) {
-            (Some(say), true) => say.clone(),
-            _ => super::keep::prompt(mission, worker, copy.as_ref()),
-        };
+        let mut prompt = super::keep::prompt(mission, worker, copy.as_ref());
+        if let Some(say) = worker.say.as_ref().filter(|_| worker.ran) {
+            let task = session.and_then(|id| self.state.get_task(id));
+            prompt = if task.is_some_and(|task| conversation(&task).is_some()) {
+                say.clone()
+            } else {
+                // OpenCode begins a new conversation in each pane.
+                format!(
+                    "{prompt}\n\nYou began this before, and Vapor can't bring that conversation \
+                     back. This came after it:\n\n{say}"
+                )
+            };
+        }
         if let Some(session) = session {
             return self.hands.reopen(session, &worker.key, Some(prompt));
         }
@@ -665,13 +674,13 @@ impl Desk {
         if managed.mission.status != Status::Active || stopped() {
             return None;
         }
-        let known = self.know(managed, clock)?;
+        let mut known = self.know(managed, clock)?;
         let turn = known.manager.turn.clone().filter(|t| t.id == turn)?;
         let dir = folder_of(&self.state).join("turns");
         let dir = dir.join(format!("{mission}-{}", turn.id));
         let outcome = self
-            .ready(&known, &turn, &dir, clock)
-            .map(|call| call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped));
+            .ready(&mut known, &turn, &dir, clock, stop)
+            .map(|call| call?.run(Duration::from_secs(vapor_core::missions::TURN), &stopped));
         let _ = std::fs::remove_dir_all(&dir);
         match outcome {
             Ok(outcome) => outcome,
@@ -680,14 +689,17 @@ impl Desk {
     }
 
     /// Writes down what a turn has to know, and gets a client ready to read it.
-    fn ready(&self, known: &Known, turn: &Turn, dir: &Path, clock: Clock) -> Result<Call, String> {
+    fn ready(
+        &self,
+        known: &mut Known,
+        turn: &Turn,
+        dir: &Path,
+        clock: Clock,
+        stop: &AtomicBool,
+    ) -> Result<Option<Call>, String> {
         let (mission, manager) = (&known.managed.mission, &known.manager);
         let db = self.db()?;
-        let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
-        let login = login.ok_or("Its login is gone.")?;
         let home = self.state.effective_home_dir();
-        let offer = model_cache::offer(&home, &turn.login, turn.model);
-        let offer = offer.ok_or_else(|| format!("This login has no {}.", turn.model.name()))?;
 
         let folder = Path::new(&mission.folder);
         let tasks: Vec<_> = manager
@@ -736,18 +748,38 @@ impl Desk {
         let failed = |e: std::io::Error| format!("Vapor couldn't write the turn's folder: {e}");
         vapor_os::private_file::create_dir(dir, true).map_err(failed)?;
         let prompt = facts.write(dir).map_err(failed)?;
+        let shape = facts.shape();
         let folders: Vec<_> = std::iter::once(folder)
             .chain(places.values().map(Path::new))
             .collect();
-        self.hands.client(&Job {
-            login: &login,
-            model: &offer.args(Some(Effort::High)),
-            dir,
-            folders: &folders,
-            prompt: &prompt,
-            shape: &facts.shape(),
-            home: &home,
-        })
+        // Other turns can use up the login while this one waits or reads Git.
+        // Save the charge against the same mission revision as the prompt.
+        known.seen.room = self.hands.room(manager, clock.now);
+        let Some(step) = known.view(clock).begin(turn.id) else {
+            return Ok(None);
+        };
+        let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
+        let Some(login) =
+            login.filter(|l| crate::trail::local_ready(l, self.state.host_id(), clock.now))
+        else {
+            return Ok(None);
+        };
+        let offer = model_cache::offer(&home, &turn.login, turn.model);
+        let offer = offer.ok_or_else(|| format!("This login has no {}.", turn.model.name()))?;
+        if stop.load(Ordering::Relaxed) || !self.store(known, step, clock)? {
+            return Ok(None);
+        }
+        self.hands
+            .client(&Job {
+                login: &login,
+                model: &offer.args(Some(Effort::High)),
+                dir,
+                folders: &folders,
+                prompt: &prompt,
+                shape: &shape,
+                home: &home,
+            })
+            .map(Some)
     }
 
     // ---- What came of it ----

@@ -426,6 +426,9 @@ fn read_usage_on(
     summary: bool,
 ) -> Result<CodexRateLimitsReading, String> {
     let before_val = client.call("account/read", json!({ "refreshToken": false }), deadline)?;
+    if before_val["account"].is_null() && before_val["requiresOpenaiAuth"] == true {
+        return Err(SIGNED_OUT.into());
+    }
     let before = parse_account_identity(&before_val);
     verify_chatgpt_account(&before)?;
 
@@ -580,6 +583,9 @@ pub fn onboarding_login(
 /// Starts the error for a request the helper answered with a JSON-RPC error.
 const REFUSAL: &str = "codex app-server `";
 
+/// The error, and the words for it, when nobody is signed in to this profile.
+pub const SIGNED_OUT: &str = "Codex is signed out";
+
 /// Sorts a failed request: `Ok` when the helper refused it, `Err` when no reply came.
 fn answered(error: String) -> Result<(), String> {
     if error.starts_with(REFUSAL) {
@@ -596,6 +602,7 @@ pub fn no_reading(error: &str) -> &'static str {
         ("failed to spawn", "Codex didn't start"),
         ("timed out", "Codex took too long to answer"),
         (REFUSAL, "Codex refused to show its limits"),
+        (SIGNED_OUT, SIGNED_OUT),
         ("codex app-server closed", "Codex stopped too early"),
     ]
     .into_iter()
@@ -1818,6 +1825,9 @@ done
             Duration::from_secs(20),
         );
         assert!(matches!(answer, Ok(None)));
+        let mock = signed_out.to_str().unwrap();
+        let read = probe_codex_usage_sync(mock, Some(&dir), 1, Duration::from_secs(20));
+        assert_eq!(no_reading(&read.unwrap_err()), SIGNED_OUT);
 
         // An error reply is an answer too, whichever request the helper refuses.
         for refused in ["initialize", "account/read"] {

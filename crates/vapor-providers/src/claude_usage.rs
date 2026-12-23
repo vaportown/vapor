@@ -64,12 +64,6 @@ const MAX_SUBPROCESS_STREAM_BYTES: usize = 2 * 1024 * 1024;
 /// Tolerance added to a quota window span when validating parsed reset timestamps (1 hour).
 const RESET_WINDOW_SLACK_SECS: u64 = 3_600;
 
-/// Minimum weekly utilization (98.00%) required for `earned_reset_available`.
-const EARNED_RESET_MIN_USED_BPS: u16 = 9_800;
-
-/// Minimum remaining time (> 24 hours) required for `earned_reset_available`.
-const EARNED_RESET_MIN_REMAINING_SECS: u64 = 86_400;
-
 /// Upper bound on `observed_at_secs` accepted by calendar arithmetic (~year 100,000 CE)
 /// so integer date conversions can never overflow even on arbitrary fuzzed inputs.
 const MAX_SUPPORTED_EPOCH_SECS: u64 = 3_000_000_000_000;
@@ -304,10 +298,6 @@ pub fn parse_claude_usage_json(
         return Err("Claude Code showed no limits".to_string());
     };
 
-    // `/usage` alone cannot confirm whether Anthropic is offering a free weekly reset
-    // on `claude.ai/settings/usage`. Never guess `earned_reset_available = true`;
-    // `vapord` verifies reset eligibility via `vapor-browser` only when
-    // `is_weekly_reset_candidate` is true.
     Ok(ClaudeUsageReport {
         summary_windows: summary_windows(&root, &candidates, &windows, observed_at_secs),
         reset_meter_verified: reset_meter_verified(&root, &candidates, &windows, observed_at_secs),
@@ -325,25 +315,6 @@ pub fn parse_claude_usage_json(
         },
         five_hour_limit_reset_offered: None,
     })
-}
-
-/// Returns `true` when a Claude usage snapshot is weekly-exhausted (>= 98% used
-/// with > 24 hours remaining), meaning it is a candidate for verifying a free
-/// reset offer on `https://claude.ai/settings/usage`.
-pub fn is_weekly_reset_candidate(snapshot: &UsageSnapshot, observed_at_secs: u64) -> bool {
-    snapshot.weekly.as_ref().is_some_and(|weekly| {
-        weekly.used.0 >= EARNED_RESET_MIN_USED_BPS
-            && weekly.resets_at_secs.is_some_and(|ts| {
-                ts.saturating_sub(observed_at_secs) > EARNED_RESET_MIN_REMAINING_SECS
-            })
-    })
-}
-
-/// Check the provider for a holiday offer in late December and early January.
-/// The date starts discovery. The signed-in Usage page must show the offer.
-pub fn holiday_reset_season(now_secs: u64) -> bool {
-    let (_, month, day) = civil_from_days((now_secs / 86_400) as i64);
-    (month == 12 && day >= 15) || (month == 1 && day <= 7)
 }
 
 /// Whether the client's settings for `config_dir` say that a reset of the five-hour limit is
@@ -1238,7 +1209,7 @@ fn split_date_and_time(core: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_12h_time(raw: &str) -> Option<u64> {
+pub(crate) fn parse_12h_time(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s.len() < 3 {
         return None;
@@ -1307,7 +1278,7 @@ fn parse_weekday(raw: &str) -> Option<u32> {
     }
 }
 
-fn parse_month_day(raw: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_month_day(raw: &str) -> Option<(u32, u32)> {
     let mut parts = raw.split_whitespace();
     let month_str = parts.next()?;
     let day_str = parts.next()?;
@@ -1346,7 +1317,7 @@ fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
-fn days_in_month(year: i64, month: u32) -> u32 {
+pub(crate) fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -1362,7 +1333,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 }
 
 /// Howard Hinnant's civil-to-days algorithm: days since 1970-01-01.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400) as u64;
@@ -1429,19 +1400,6 @@ mod tests {
             !read("Current week (all models): 100% used · resets Wed at 3pm (UTC)\n25% used")
                 .reset_meter_verified
         );
-    }
-
-    #[test]
-    fn holiday_discovery_spans_the_new_year() {
-        let in_season = |year, month, day| {
-            holiday_reset_season(days_from_civil(year, month, day) as u64 * 86_400)
-        };
-        for year in [2026, 2027, 2028] {
-            assert!(!in_season(year, 12, 14));
-            assert!(in_season(year, 12, 15));
-            assert!(in_season(year + 1, 1, 7));
-            assert!(!in_season(year + 1, 1, 8));
-        }
     }
 
     #[test]
@@ -2053,10 +2011,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_object_and_array_payloads_with_fable_and_earned_reset_thresholds() {
+    fn parses_an_array_payload_with_fable() {
         let obs = utc_ts(2026, 11, 24, 12, 0, 0);
-
-        // >= 98% AND > 24h left -> earned_reset_available = true.
         let array_payload = json!([
             {"type": "system", "subtype": "init"},
             {
@@ -2103,35 +2059,8 @@ mod tests {
                 window_secs: WEEKLY_WINDOW_SECS,
             })
         );
-        // `/usage` alone never guesses `earned_reset_available = true`; it only marks
-        // the snapshot as a weekly-exhausted candidate for browser verification.
+        // Only claude.ai shows a free reset of the week.
         assert!(!report.snapshot.earned_reset_available);
-        assert!(is_weekly_reset_candidate(&report.snapshot, obs));
-
-        // 98% used but < 24h left -> not a weekly reset candidate.
-        let soon_payload = json!({
-            "type": "result",
-            "num_turns": 0,
-            "total_cost_usd": 0,
-            "result": "Current session: 10% used · resets 3pm (UTC)\nCurrent week (all models): 98% used · resets Nov 25 at 11am (UTC)"
-        })
-        .to_string();
-        let soon_report = parse_claude_usage_json(&soon_payload, obs).expect("valid soon payload");
-        assert!(!soon_report.snapshot.earned_reset_available);
-        assert!(!is_weekly_reset_candidate(&soon_report.snapshot, obs));
-
-        // 97% used with > 24h left -> not a weekly reset candidate.
-        let below_pct_payload = json!({
-            "type": "result",
-            "num_turns": 0,
-            "total_cost_usd": 0,
-            "result": "Current session: 10% used · resets 3pm (UTC)\nCurrent week (all models): 97% used · resets Nov 28 at 2am (UTC)"
-        })
-        .to_string();
-        let below_pct_report =
-            parse_claude_usage_json(&below_pct_payload, obs).expect("valid 97% payload");
-        assert!(!below_pct_report.snapshot.earned_reset_available);
-        assert!(!is_weekly_reset_candidate(&below_pct_report.snapshot, obs));
     }
 
     #[test]
@@ -2250,7 +2179,6 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
 
         assert_eq!(report.five_hour_limit_reset_offered, Some(true));
         assert!(!report.snapshot.earned_reset_available);
-        assert!(is_weekly_reset_candidate(&report.snapshot, obs));
         assert_eq!(
             report.snapshot.five_hour.as_ref().map(|w| w.used),
             Some(BasisPoints(2_500))
