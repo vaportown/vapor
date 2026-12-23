@@ -397,7 +397,7 @@ mod unix_e2e {
     use vapor_proto::{
         AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ApprovalRecord, ApprovalState,
         AttentionKind, ClaimResetResponse, ClaimResetStatus, InboxMessage, InboxSettle, PoolEvent,
-        ProviderKind, SessionActivity, SessionId, SwapEpoch,
+        ProviderKind, SessionActivity, SessionId, SwapEpoch, SwitchMissedWhy,
     };
     use vapor_providers::claude::slug_for_cwd;
     use vapor_providers::interrupted::CONTINUE_PROMPT;
@@ -2891,7 +2891,9 @@ exit 8
         let screen = SharedBuf::default();
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let sent = std::sync::atomic::AtomicBool::new(false);
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
                 let script = if account.id.0 == "first" {
                     &first
@@ -2916,6 +2918,8 @@ exit 8
             Some(format!(
                 "{provider:?} started the next client {starts} times"
             ))
+        } else if !missed(&events.lock().unwrap()).is_empty() {
+            Some(format!("{provider:?} moved at once and reported a miss"))
         } else {
             None
         }
@@ -3012,7 +3016,9 @@ exit 8
             signal: None,
         };
         let pool = ChangingPool::new(store, dir.join("reported"), next);
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, pool)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
                 let script = if account.id.0 == "first" {
                     &first
@@ -3024,12 +3030,16 @@ exit 8
             })
             .run_with_writer(host, Some(rx))
             .unwrap();
-        (outcome.active_account_id.0 != "next").then(|| {
-            format!(
+        if outcome.active_account_id.0 != "next" {
+            return Some(format!(
                 "{provider:?} stayed on the full login for good:\n{}",
                 screen.as_string()
-            )
-        })
+            ));
+        }
+        let events = events.lock().unwrap();
+        let missed = missed(&events);
+        (missed != [("first", SwitchMissedWhy::NoRoom)])
+            .then(|| format!("{provider:?} waited once and reported {missed:?}"))
     }
 
     /// A session that waits for room goes on waiting while the mouse crosses its pane, turns
@@ -4104,9 +4114,15 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         );
         assert_eq!(outcome.active_account_id, AccountId("claude:a".to_string()));
         assert_eq!(*replacements.lock().unwrap(), 1, "captured:\n{captured}");
+        let events = events.lock().unwrap();
         assert_eq!(
-            needs_you_kinds(&events.lock().unwrap()).first(),
+            needs_you_kinds(&events).first(),
             Some(&AttentionKind::Limit),
+            "captured:\n{captured}"
+        );
+        assert_eq!(
+            missed(&events),
+            [("claude:a", SwitchMissedWhy::NotStarted)],
             "captured:\n{captured}"
         );
     }
@@ -4911,6 +4927,17 @@ perl -0777 -MIO::Select -e '
         let log = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&log);
         (log, move |event| sink.lock().unwrap().push(event))
+    }
+
+    /// The login at its limit and the reason, for each move that did not happen.
+    fn missed(events: &[PoolEvent]) -> Vec<(&str, SwitchMissedWhy)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SwitchMissed(miss) => Some((miss.account_id.0.as_str(), miss.why)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn needs_you_kinds(events: &[PoolEvent]) -> Vec<AttentionKind> {
@@ -7580,8 +7607,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         assert!(result.handoff_receipts.is_empty());
         assert_eq!(result.exit_code, 0, "captured:\n{}", host.as_string());
         // The session is no longer at work, and the person hears why it stays.
-        let told = needs_you_kinds(&events.lock().unwrap());
+        let events = events.lock().unwrap();
+        let told = needs_you_kinds(&events);
         assert_eq!(told.last(), Some(&AttentionKind::Limit), "{told:?}");
+        // A key before the whole menu stands takes the limit over before Vapor reports it.
+        assert_eq!(
+            missed(&events).last(),
+            (!split).then_some(&("claude:a", SwitchMissedWhy::Person))
+        );
     }
 
     /// Claude takes a digit as an answer without Enter. It leaves no draft behind, so the
@@ -7845,7 +7878,9 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             script_b.to_string_lossy().into_owned(),
         );
         let host_out = SharedBuf::default();
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "claude:a" {
                     a.clone()
@@ -7857,6 +7892,12 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             .run_with_writer(host_out.clone(), None)
             .expect("session should run");
         let captured = host_out.as_string();
+        // It looked for a login several times, and that is one limit.
+        assert_eq!(
+            missed(&events.lock().unwrap()),
+            [("claude:a", SwitchMissedWhy::NoRoom)],
+            "captured:\n{captured}"
+        );
         assert!(!captured.contains("BAD_KEY"), "captured:\n{captured}");
         assert!(captured.contains("CHOSE_WAIT"), "captured:\n{captured}");
         assert!(
@@ -11279,6 +11320,88 @@ printf '%s' "$line" > received
         }
     }
 
+    /// Codex keeps for each login which hooks the person trusts, so the next login asks about
+    /// them before its first prompt. Vapor never trusts a hook for the person. The session goes
+    /// on there without the question, or its one item names the login and the hooks.
+    fn real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question() {
+        // The words and the order of Codex 0.179's `startup_hooks_review.rs`.
+        const QUESTION: &str = concat!(
+            "\x1b[2J\x1b[H  Hooks need review\r\n  2 hooks are new or changed.\r\n",
+            "  Hooks can run outside the sandbox after you trust them.\r\n\r\n",
+            "› 1. Review hooks\r\n  2. Trust all and continue\r\n",
+            "  3. Continue without trusting (hooks won't run)\r\n\r\n",
+            "  enter confirm · esc skip"
+        );
+        let dir = unique_temp_dir("codex-hooks-question");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 70\ncat '{}'\n\
+                 dd bs=1 count=1 of=typed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 70\n\
+                 printf '\\033]7501;state=blocked:id=startup/hooks:kind=permission:app=codex\\007'\n\
+                 cat '{}'\ndd bs=64 count=1 of=pressed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "question", QUESTION)
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        for (id, label) in [("codex:a", "Codex A"), ("codex:b", "Codex B")] {
+            let profile = dir.join(id.replace(':', "-"));
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(id, label, &profile);
+            account.provider = ProviderKind::Codex;
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.admission_timeout = Duration::from_secs(2);
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let pressed = fs::read(dir.join("pressed")).unwrap_or_default();
+        assert!(pressed.is_empty(), "{pressed:?}");
+        let events = events.lock().unwrap();
+        let asked: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SessionStatus {
+                    activity: SessionActivity::NeedsYou,
+                    attention: Some(attention),
+                    ..
+                } => Some(attention.message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            asked.iter().any(|message| message
+                .contains("Codex B asks whether to trust its hooks.")
+                && message.contains(" To answer, run `CODEX_HOME=")),
+            "{asked:#?}\n{}",
+            screen.as_string()
+        );
+    }
+
     /// A reading of a Claude login: how much of its five hours and of its week is used.
     fn claude_reading(age_secs: u64, five_hour: u16, week: u16) -> vapor_proto::UsageSnapshot {
         let observed_at_secs = std::time::SystemTime::now()
@@ -11690,6 +11813,7 @@ exit 8
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
+        real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
         real_pty_a_moved_session_looks_for_its_login_again,

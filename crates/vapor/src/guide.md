@@ -46,6 +46,7 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 - `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out. `[redacted]` in a log stands for a password, key, or token that Vapor left out.
 - In a mission, write results to the log with `vapor mission log --result "<text>"`, and what went wrong with `--problem`. Put a long report in a file, name the file in the entry, and say there what matters in it, because not every manager can open files. `vapor mission log "<text>"` adds a note.
 - Ask the person with `vapor ask --no-wait "<question>"` and carry on with other work. The answer goes into the mission's log.
+- For a worker, use the mission's model or a stronger one. On another client, use its first model. Omit `--effort` to inherit the mission's level. Only the person can turn on Ultra in the mission chat. OpenCode requires an explicit entry in the mission's model list.
 - Workers only write to the log. A mission's chat changes the mission when the person asks: `vapor mission edit`, `worker start|tell|stop`, and `pause|resume|archive|reopen`. `vapor mission --help` gives the forms. To start a mission, the person runs `vapor` and chooses Mission beside the prompt.
 
 ## Usage, harnesses, and fuel

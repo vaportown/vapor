@@ -217,6 +217,12 @@ impl<'a> Current<'a> {
 fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String {
     use vapor_store::summaries::automatic::Fallback;
     let cents = policy.daily_microfuel / 1_000_000;
+    let unit = if cents == 1 { "cent" } else { "cents" };
+    if policy.source == "claude" {
+        return format!(
+            "Text of Claude Code sessions goes to Claude, at most {cents} {unit} a day."
+        );
+    }
     if cents == u64::from(vapor_proto::home::SUMMARY_FUEL) {
         if policy.fallbacks.is_empty() {
             return SummaryReaders::Claude.notice().into();
@@ -243,7 +249,6 @@ fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String 
             Fallback::Opencode => "local OpenCode",
         });
     }
-    let unit = if cents == 1 { "cent" } else { "cents" };
     format!("Session text goes to {readers}, at most {cents} {unit} a day.")
 }
 
@@ -648,7 +653,7 @@ mod tests {
         assert_eq!(policy(&state).revision(), custom.revision());
         assert_eq!(
             notice(&state),
-            "Session text goes to Claude, at most 10 cents a day."
+            "Text of Claude Code sessions goes to Claude, at most 10 cents a day."
         );
         use vapor_store::summaries::automatic::{Fallback, Settings};
         db.configure_summary_destinations(
@@ -688,6 +693,55 @@ mod tests {
             .unwrap();
         assert_eq!(after.vendors().len(), 3);
         assert_eq!(after.since, before.since);
+    }
+
+    /// Second look at digest. The setup of 0.7.75 to 0.7.85 had "Claude Code only" chosen
+    /// beforehand, with the limits of today. Whoever took it as it was then says yes to a sentence
+    /// that names three readers and leaves out no session.
+    #[tokio::test]
+    async fn second_look_the_usual_yes_of_an_older_release_gets_what_the_new_sentence_says() {
+        let dir = crate::TempDir::new("summary-older-yes");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let before = db.set_auto_summary(&host, "claude", 20, 2, 1).unwrap();
+        // An older screen can confirm the list without naming the other readers.
+        let old = Setting::FIRST_RUN.map(|setting| (setting, true));
+        set(&state, old.into(), true).await.unwrap();
+        let kept = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        assert_eq!(kept.revision(), before.revision());
+        assert!(!kept.allows_provider("codex") && !kept.allows_provider("antigravity"));
+
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting.answer(true, notice), true));
+        set(&state, choices.into(), true).await.unwrap();
+        let policy = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        let sessions = ["claude", "codex", "antigravity"].map(|of| policy.allows_provider(of));
+        assert_eq!((sessions, policy.vendors().len()), ([true; 3], 3));
+        assert_eq!(policy.revision(), before.revision() + 1);
+        assert_eq!(read(&state).row(SummarizeSessions).unwrap().says(), notice);
+        // The Claude Code sessions that already run still get their chapters.
+        assert_eq!(policy.since, 1);
+    }
+
+    /// Until that yes, the setting must not look as if it held for every session.
+    #[tokio::test]
+    async fn second_look_the_setting_says_that_only_claude_code_sessions_are_summarized() {
+        let dir = crate::TempDir::new("summary-claude-code-only");
+        let state = daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&state.host_id().0, "claude", 20, 2, 1)
+            .unwrap();
+        let settings = read(&state);
+        let note = settings.row(SummarizeSessions).unwrap().says();
+        assert_eq!(
+            note,
+            "Text of Claude Code sessions goes to Claude, at most 20 cents a day."
+        );
     }
 
     #[test]

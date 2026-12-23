@@ -59,8 +59,8 @@ fn is_shell_safe_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.')
 }
 
-/// Shell-quote an executable path for POSIX `sh -c` hook execution.
-fn shell_quote(path: &str) -> String {
+/// Shell-quote a path as one word for a POSIX shell.
+pub fn shell_quote(path: &str) -> String {
     if !path.is_empty() && path.bytes().all(is_shell_safe_char) {
         return path.to_owned();
     }
