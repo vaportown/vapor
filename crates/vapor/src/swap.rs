@@ -7673,6 +7673,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
+        // A worker starts on a login billed per token by its name, and opens again on its own.
+        let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
+            own_login.as_ref() != Some(&login.id)
+                && (now.person_only(&self.config, login) || self.runs_less_on(login, &lists))
+        };
         loop {
             if !current() {
                 return Ok(None);
@@ -7682,14 +7687,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             let mut request = req.clone();
-            // A worker starts on a login billed per token by its name, and opens again on its
-            // own.
-            let not_for_it = before.accounts.iter().filter(|login| {
-                own_login.as_ref() != Some(&login.id)
-                    && (before.person_only(&self.config, login) || self.runs_less_on(login, &lists))
-            });
-            let not_for_it = not_for_it.map(|login| login.id.clone());
-            request.exclude_accounts.extend(not_for_it);
+            let unfit = before.accounts.iter().filter(|l| not_for_it(before, l));
+            let unfit = unfit.map(|login| login.id.clone());
+            request.exclude_accounts.extend(unfit);
             if let Some(own) = &own {
                 let others = before.accounts.iter().map(|login| &login.id);
                 let others = others.filter(|id| *id != own).cloned();
@@ -7721,9 +7721,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.transport.release_lease(lease.token)?;
                 return Ok(None);
             }
+            // A login can join after the list was read. Nobody presses Enter for what a worker
+            // costs, so its login is looked at again in any case.
+            let unfit = || {
+                let mut listed = before.accounts.iter().map(|login| &login.id);
+                let known = listed.len() == 0 || listed.any(|id| *id == lease.account_id);
+                if known && !self.config.worker {
+                    return false;
+                }
+                before.again(self.transport.as_ref()).map_or(true, |now| {
+                    let mut logins = now.accounts.iter();
+                    logins.any(|l| l.id == lease.account_id && not_for_it(&now, l))
+                })
+            };
             // A new login can win between listing accounts and taking the lease.
             // Exclude it and try again, unless the pool ignored an exclusion.
-            if own.as_ref().is_some_and(|own| own != &lease.account_id) {
+            if own.as_ref().is_some_and(|own| own != &lease.account_id) || unfit() {
                 self.transport.release_lease(lease.token)?;
                 if excluded.contains(&lease.account_id) {
                     return Ok(None);
