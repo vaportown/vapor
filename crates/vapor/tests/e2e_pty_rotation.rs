@@ -8155,7 +8155,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             &script,
             &format!(
                 "#!/bin/sh\n[ \"$*\" = 'auth status --json' ] && exit 1\n\
-                 stty -icanon -echo min 1 time 0 || exit 2\nexec perl -e '{CLIENT}' '{cwd}'\n"
+                 stty raw -echo || exit 2\nexec perl -e '{CLIENT}' '{cwd}'\n"
             ),
         );
         let store = LocalPoolStore::in_memory();
