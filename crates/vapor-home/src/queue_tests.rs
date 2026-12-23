@@ -1711,10 +1711,10 @@ fn esc_waits_until_the_terminal_has_shown_how_to_close_the_answer() {
 fn esc_repeats_a_hidden_notice_before_dropping_the_words() {
     let mut screen = a_question_went_away((80, 30));
     screen.input(Input::Paste("\nb\nc\nd\nlast".into()), 4_000);
-    // A row for the prompt, one for the notice, and four for the answer.
-    screen.resize(80, 6);
+    // A row for the prompt, two for the headings, one for the notice, and four for the answer.
+    screen.resize(80, 8);
     assert!(in_queue(screen.frame(), NOTICE).is_some());
-    screen.resize(80, 5);
+    screen.resize(80, 7);
     assert!(in_queue(screen.frame(), NOTICE).is_none());
     assert!(in_queue(screen.frame(), "last").is_some());
     screen.input(pressed(Code::Esc), 5_000);

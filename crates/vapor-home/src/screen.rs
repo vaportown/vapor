@@ -635,10 +635,10 @@ impl Screen {
         let open = self.open_part();
         if open != self.open {
             self.list_at = open.and_then(|which| {
-                let first =
-                    self.frame.rows.iter().find(|r| {
-                        r.region == Region::Main && r.which == which && !r.spots.is_empty()
-                    });
+                let first = self.frame.rows.iter().find(|r| {
+                    let blank = r.spots.is_empty() && r.form == Form::Row;
+                    r.region == Region::Main && r.which == which && !blank
+                });
                 first.map(|r| usize::from(r.y))
             });
             self.open = open;
