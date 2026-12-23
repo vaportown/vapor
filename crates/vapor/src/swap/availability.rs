@@ -184,7 +184,8 @@ impl Watch {
             // a recovery. Keep the last successful snapshot until the next one.
             return result.is_ok_and(|sample| {
                 self.same_client = sample.same_client;
-                self.update(eligible(runner, current, self.images, &sample))
+                let own = runner.own_login_returned(current, &sample.accounts, sample.at);
+                self.update(eligible(runner, current, self.images, &sample)) || own
             });
         }
         if now >= self.next {
