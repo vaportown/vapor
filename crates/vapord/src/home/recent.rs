@@ -524,7 +524,7 @@ impl Seen {
         let record = self.record.as_mut()?;
         record.follow_rollout(|| self.place.as_ref()?.find(state));
         let moments = match record.read(tile && !opened) {
-            Ok(new) if tile && (new || opened) => record.moments().collect(),
+            Ok(new) if tile && (new || opened) => record.moments(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.record = None;
                 Vec::new()
