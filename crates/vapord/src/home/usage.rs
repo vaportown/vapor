@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn the_time_that_a_client_keeps_never_passes_that_of_all_logins() {
         let usage = |all, codex| {
-            let depleted = |quarters| Outlook::Depleted {
+            let depleted = |quarters: u64| Outlook::Depleted {
                 at: NOW + quarters * 900,
                 resets: None,
                 to_claim: 0,
