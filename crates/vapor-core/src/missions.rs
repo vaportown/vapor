@@ -529,10 +529,7 @@ impl Step {
     /// The program still has to look at this mission. Only an archived one whose panes are
     /// closed needs nothing more.
     pub fn busy(&self) -> bool {
-        self.status != Status::Archived
-            || !self.manager.archived
-            || self.manager.chat.closing
-            || self.manager.workers.iter().any(Worker::holds_place)
+        self.manager.busy(self.status)
     }
 }
 
@@ -592,6 +589,14 @@ impl Worker {
 }
 
 impl Manager {
+    /// Whether the last decision still needs the daemon to watch the mission.
+    pub fn busy(&self, status: Status) -> bool {
+        status != Status::Archived
+            || !self.archived
+            || self.chat.closing
+            || self.workers.iter().any(Worker::holds_place)
+    }
+
     /// Only a manager read in full may decide anything or release a folder.
     pub fn decode(json: &str) -> Result<Self, &'static str> {
         const WHY: &str = "Vapor can't read this mission's saved worker records. \
