@@ -83,15 +83,27 @@ impl Policy {
     }
 }
 
-pub(super) fn read(db: &SqliteConn, host: &str, epoch: u64) -> Result<Vec<Fallback>, String> {
-    db.query_cached(
-        "SELECT destinations FROM automatic_summary_fallbacks WHERE host=?1 AND epoch=?2",
-        &[host.into(), epoch.into()],
-    )?
-    .first()
-    .and_then(|row| serde_json::from_str::<Vec<Fallback>>(&row.get_string(0)).ok())
-    .filter(|list| !list.is_empty())
-    .ok_or_else(|| "Unreadable automatic summary destinations".into())
+pub(super) fn read(db: &SqliteConn, policy: &Policy) -> Result<Vec<Fallback>, String> {
+    // Some Claude-only grants predate this table. Only the exact list
+    // from the session notice may add readers to a plain "all" grant.
+    let plain = policy.source == "all";
+    if plain && !super::table(db, "automatic_summary_fallbacks")? {
+        return Ok(Vec::new());
+    }
+    let list = db
+        .query_cached(
+            "SELECT destinations FROM automatic_summary_fallbacks WHERE host=?1 AND epoch=?2",
+            &[policy.host_id.as_str().into(), policy.revision().into()],
+        )?
+        .first()
+        .and_then(|row| row.json::<Vec<Fallback>>(0).ok());
+    if plain {
+        return Ok(list
+            .filter(|readers| readers.as_slice() == Fallback::SESSION_WRITERS)
+            .unwrap_or_default());
+    }
+    list.filter(|readers| !readers.is_empty())
+        .ok_or_else(|| "Unreadable automatic summary destinations".into())
 }
 
 pub(super) fn write(db: &SqliteConn, host: &str, destinations: &[Fallback]) -> Result<(), String> {
@@ -182,6 +194,70 @@ mod tests {
         let pending = db.next_summary(host, 196).unwrap().unwrap();
         assert_eq!(pending.policy.since, 194);
         assert_eq!(pending.policy.revision(), 5);
+    }
+
+    /// 0.7.85 opens the list only for `routed`. With `all` it can still use
+    /// Claude and turn summaries off without having to understand Helium.
+    #[test]
+    fn second_look_an_older_release_can_still_read_the_setting() {
+        let host = "fixture";
+        for revision in [0, 1] {
+            let db = VaporStore::open_in_memory(host).unwrap();
+            if revision == 1 {
+                db.set_auto_summary(host, "all", 20, 2, 5).unwrap();
+            }
+            let policy = db
+                .configure_summary_destinations(
+                    host,
+                    settings(revision),
+                    Some(&Fallback::SESSION_WRITERS),
+                    10,
+                )
+                .unwrap();
+            assert_eq!(policy.fallbacks, Fallback::SESSION_WRITERS);
+            let inner = db.inner.lock().unwrap();
+            let rows = inner
+                .conn
+                .query_cached(
+                    "SELECT epoch,since,source,daily,per_turn,scope,model,effort,destinations
+                     FROM automatic_summaries
+                     JOIN automatic_summary_options USING(host,epoch)
+                     JOIN automatic_summary_fallbacks USING(host,epoch) WHERE host=?1",
+                    &[host.into()],
+                )
+                .unwrap();
+            let row = &rows[0];
+            assert_eq!(row.get_u64(0), revision + 1);
+            assert_eq!(row.get_u64(1), if revision == 1 { 5 } else { 10 });
+            assert_eq!(row.text(2), "all");
+            assert_eq!((row.get_u64(3), row.get_u64(4)), (20_000_000, 2_000_000));
+            assert_eq!(
+                (row.text(5), row.text(6), row.text(7)),
+                ("all", "sonnet", "low")
+            );
+            assert_eq!(row.text(8), r#"["codex","helium"]"#);
+        }
+    }
+
+    #[test]
+    fn only_the_current_session_reader_grant_can_expand_an_all_source() {
+        let host = "fixture";
+        let db = VaporStore::open_in_memory(host).unwrap();
+        db.configure_summary_destinations(host, settings(0), Some(&Fallback::SESSION_WRITERS), 10)
+            .unwrap();
+        let vendors = || db.auto_summary_status(host, 11).unwrap().vendors();
+        let change = |sql| db.inner.lock().unwrap().conn.exec_batch(sql).unwrap();
+        change("UPDATE automatic_summary_fallbacks SET epoch=0");
+        assert_eq!(vendors(), [ProviderKind::Claude]);
+        // An explicitly routed grant still requires its own matching list.
+        change("UPDATE automatic_summaries SET source='routed'");
+        assert!(db.auto_summary_status(host, 11).is_err());
+        change("UPDATE automatic_summaries SET source='all'");
+        change(r#"UPDATE automatic_summary_fallbacks SET epoch=1,destinations='["agy"]'"#);
+        assert_eq!(vendors(), [ProviderKind::Claude]);
+        change("DROP TABLE automatic_summary_fallbacks");
+        assert_eq!(vendors(), [ProviderKind::Claude]);
+        assert!(!db.set_auto_summary(host, "off", 0, 0, 12).unwrap().enabled);
     }
 
     #[test]
