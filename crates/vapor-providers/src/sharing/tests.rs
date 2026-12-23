@@ -640,10 +640,11 @@ fn the_persons_own_login_gives_the_files_unless_it_stands_alone() {
         left
     );
     // The person's folder is there after its login left Vapor.
-    assert_eq!(from(&[made.clone()]).unwrap(), ".claude");
+    let made = [made];
+    assert_eq!(from(&made).unwrap(), ".claude");
     assert_eq!(from(&[]).unwrap(), ".claude");
     assert_eq!(from(&[alone]), None, "nothing to share");
-    assert_eq!(source(&[made], ProviderKind::Codex, home), None);
+    assert_eq!(source(&made, ProviderKind::Codex, home), None);
 }
 
 /// Places of every kind, with a text that settings can have, too.
