@@ -26,14 +26,18 @@
 //! newer line of its landing supersedes, is settled untyped, and several merges
 //! are typed as one line.
 
+use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
-    routing::post,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
 use serde::Deserialize;
 use vapor_core::messaging::{
@@ -47,6 +51,7 @@ use vapor_store::landings::{InboxPut, LandingNotice};
 use vapor_store::shepherd::InboxMessageMeta;
 
 use crate::DaemonState;
+use crate::events_v2::Guard;
 
 static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -452,9 +457,38 @@ pub(crate) struct InboxClaimQuery {
     supports_btw: Option<bool>,
 }
 
+/// The inbox routes. Only the session itself and the person get past them.
+pub(crate) fn routes(state: DaemonState, guard: Arc<Guard>) -> Router<DaemonState> {
+    Router::new()
+        .route("/v1/sessions/{id}/inbox", get(claim).delete(reset))
+        .route("/v1/sessions/{id}/inbox/{message}", post(settle))
+        .layer(middleware::from_fn_with_state((state, guard), owner))
+}
+
+async fn owner(
+    State((state, guard)): State<(DaemonState, Arc<Guard>)>,
+    Path(path): Path<HashMap<String, String>>,
+    peer: crate::prompt_history::Origin,
+    request: Request,
+    next: Next,
+) -> Response {
+    let session = path.get("id").map_or("", String::as_str);
+    let peer = peer.map(|peer| peer.0.0);
+    match crate::connections::from_itself_or_the_person(
+        &state,
+        &guard,
+        request.headers(),
+        peer,
+        session,
+    ) {
+        Ok(()) => next.run(request).await,
+        Err(refused) => refused.into_response(),
+    }
+}
+
 /// `GET /v1/sessions/{id}/inbox`: claims the next deliverable message for wrapper
 /// session `id` respecting its reported readiness state, or `null` when none is due.
-pub(crate) async fn claim(
+async fn claim(
     State(state): State<DaemonState>,
     Path(session): Path<String>,
     Query(query): Query<InboxClaimQuery>,
@@ -535,7 +569,7 @@ pub(crate) async fn reply_message(
 
 /// `POST /v1/sessions/{id}/inbox/{message}`: records what became of a message the
 /// wrapper session `id` claimed. 404 when that session has no such message waiting.
-pub(crate) async fn settle(
+async fn settle(
     State(state): State<DaemonState>,
     Path((session, message)): Path<(String, String)>,
     Json(body): Json<InboxSettle>,
@@ -565,7 +599,7 @@ pub(crate) async fn settle(
 /// `DELETE /v1/sessions/{id}/inbox`: retires waiting inbox messages for wrapper
 /// session `id` and mutes its earlier landing registrations after an in-place
 /// conversation reset (`/new` or `/clear`).
-pub(crate) async fn reset(
+async fn reset(
     State(state): State<DaemonState>,
     Path(session): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {

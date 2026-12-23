@@ -27,7 +27,8 @@ pub(super) trait Hands: Send + Sync {
     fn begin(&self, new: NewSession) -> Result<String, No>;
     fn begin_chat(&self, mission: &str, key: &str) -> Result<String, No>;
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No>;
-    fn settle(&self, key: &str) -> Settled;
+    /// A session has the key of its first opening as its ID.
+    fn settle(&self, session: &str) -> Settled;
     fn close(&self, session: &str) -> Result<(), No>;
     /// Types into an idle session. The same key is typed once.
     fn say(&self, session: &str, key: &str, text: &str) -> Result<(), String>;
@@ -107,8 +108,8 @@ impl Hands for Real {
             .block_on(actions::reopen(&self.0, session, key, prompt))
     }
 
-    fn settle(&self, key: &str) -> Settled {
-        self.1.block_on(actions::settle(&self.0, key))
+    fn settle(&self, session: &str) -> Settled {
+        self.1.block_on(actions::settle(&self.0, session))
     }
 
     fn close(&self, session: &str) -> Result<(), No> {

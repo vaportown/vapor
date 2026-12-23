@@ -214,8 +214,17 @@ impl Theme {
 
     /// Lines that carry no words, such as the bracket that joins sessions in one tab.
     pub fn line(&self) -> Look {
+        self.gray(0.3)
+    }
+
+    /// The line at the edge of a longer list. Nobody has to notice it before they look for it.
+    pub fn edge(&self) -> Look {
+        self.gray(0.2)
+    }
+
+    fn gray(&self, part: f32) -> Look {
         match self.shades() {
-            Some(c) => ink(c.shade(0.3)),
+            Some(c) => ink(c.shade(part)),
             None => Look {
                 faint: true,
                 ..Look::default()

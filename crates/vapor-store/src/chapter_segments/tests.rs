@@ -10,18 +10,18 @@ use vapor_proto::{
 
 const HOST: &str = "local";
 const WRAPPER: &str = "wrapper";
-const FIRST: &str = "claude:82ad9c90e8efc1122ff0194a";
-const SECOND: &str = "codex:be091036101ef54cb90cfb22";
+const FIRST: &str = "claude:c1f47e6a1f5228eb80393333";
+const SECOND: &str = "codex:d77272415d61aab0cb4b3ca4";
 const BIRTH: &str = "same-process";
 
-fn select(db: &VaporStore, account: &str, provider: ProviderKind, digit: &str) -> TaskRecord {
+fn select(db: &VaporStore, account: &str, provider: ProviderKind, number: &str) -> TaskRecord {
     let mut t = crate::tests::sample_task("task", "Same title", 12);
     t.host_id = Some(HostId(HOST.into()));
     t.session_id = Some(SessionId(WRAPPER.into()));
     t.pid = Some(41);
     t.provider = provider;
     t.account_id = Some(AccountId(account.into()));
-    let id = native(digit);
+    let id = native(number);
     t.facets.insert(
         vapor_proto::NATIVE_SESSION_FACET.into(),
         serde_json::json!({
@@ -45,8 +45,8 @@ fn switch(db: &VaporStore, from: &str, to: &str, provider: ProviderKind, trust: 
     report(db, &event, trust);
 }
 
-fn native(digit: &str) -> String {
-    "00000000-0000-0000-0000-000000000000".replace('0', digit)
+fn native(number: &str) -> String {
+    format!("{number:0>8}-0000-0000-0000-000000000000")
 }
 
 /// The client on `account` copied one conversation to another.
@@ -243,8 +243,8 @@ fn a_session_that_opens_again_keeps_its_earlier_conversations() {
     assert_eq!(earlier(&db, FIRST), [SECOND]);
 
     // Somebody closed it. Now a new wrapper goes on with it, on a third login.
-    let go_on = |digit: &str| {
-        let mut row = select(&db, "c", ProviderKind::Claude, digit);
+    let go_on = |number: &str| {
+        let mut row = select(&db, "c", ProviderKind::Claude, number);
         (row.session_id, row.pid) = (Some(SessionId(LATER.into())), Some(42));
         db.upsert_task(&row).unwrap();
         let sid = trail(&row);
@@ -259,10 +259,10 @@ fn a_session_that_opens_again_keeps_its_earlier_conversations() {
 }
 
 #[test]
-fn only_the_four_most_recent_distinct_sources_survive() {
+fn only_the_most_recent_distinct_sources_survive() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let mut all = Vec::new();
-    for n in 1..=7 {
+    for n in 1..=LIMIT + 3 {
         if n > 1 {
             switch(
                 &db,

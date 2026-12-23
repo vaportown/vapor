@@ -36,7 +36,7 @@ pack() {
 report() { # name, exit code, log
   if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; else
     echo "$1: FAILED" >> "$out"
-    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|left:|right:' "$3" |
+    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|left:|right:|^[A-Za-z.]+(Error|Expired):' "$3" |
       grep -v '^error: aborting' | awk '!seen[$0]++' | cut -c1-300 | head -160 >> "$out" || true
   fi
 }
@@ -69,6 +69,8 @@ case "$1" in
     : > "$out"
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code
     step tests-mac cargo test --workspace --no-fail-fast
+    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor
+    step restart python3 scripts/test-daemon-restart.py target/debug
     speed ;;
   test-daemon)
     : > "$out"; which=("${daemon[@]/#/--package=}")

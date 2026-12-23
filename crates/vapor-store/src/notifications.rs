@@ -18,6 +18,12 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 // The same active/snoozed person requests counted by every surface, scoped by session for Archive.
 const NEEDS_PERSON: &str = "state <> 'resolved' AND kind = 'needs_you' AND urgency <> 'passive'";
 
+/// Leaves out requests that nobody can answer and that lead nowhere. The removed Files feature
+/// left them, one for each file that it held back. They stay open in the table, because 0.7.84
+/// gives such a file to sessions once its record is resolved, and it may hold a secret.
+const LEADS_SOMEWHERE: &str = "(kind <> 'needs_you' \
+    OR coalesce(request, session, mission, harness) IS NOT NULL)";
+
 const COLUMNS: &str = "id, key, kind, need, origin, signal, urgency, session, mission, harness, \
     title, body, detail, request, refs, grp, state, snoozed_until, resolution, count, \
     opened, updated";
@@ -717,7 +723,7 @@ impl VaporStore {
     /// Records, unresolved first by when they opened; with `all`, resolved ones too.
     pub fn notifications(&self, query: &ListQuery) -> Result<Vec<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut clauses = Vec::new();
+        let mut clauses = vec![LEADS_SOMEWHERE.to_owned()];
         let mut params = Vec::new();
         if query.needs_person {
             clauses.push(NEEDS_PERSON.to_owned());
@@ -728,17 +734,13 @@ impl VaporStore {
             params.push(SqlVal::from(session.as_str()));
             clauses.push(format!("session = ?{}", params.len()));
         }
-        let filter = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let filter = clauses.join(" AND ");
         params.push(int(query.limit.clamp(1, 1000) as u64));
         guard
             .conn
             .query(
                 &format!(
-                    "SELECT {COLUMNS} FROM notifications {filter} \
+                    "SELECT {COLUMNS} FROM notifications WHERE {filter} \
                      ORDER BY state = 'resolved', opened DESC, id LIMIT ?{}",
                     params.len()
                 ),
@@ -756,7 +758,9 @@ impl VaporStore {
         Ok(guard
             .conn
             .query(
-                &format!("SELECT COUNT(*) FROM notifications WHERE {NEEDS_PERSON}"),
+                &format!(
+                    "SELECT COUNT(*) FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE}"
+                ),
                 &[],
             )?
             .first()
@@ -1427,6 +1431,53 @@ mod tests {
                 .reason,
             Reason::Withdrawn
         );
+    }
+
+    #[test]
+    fn a_request_that_leads_nowhere_stays_open_and_no_list_or_count_has_it() {
+        let db = store();
+        // As 0.7.84 wrote it for a file that it held back.
+        let mut held = asked("s1");
+        held.need = Some(Need::Review);
+        held.origin = Origin {
+            how: How::Detected,
+            signal: "files.screen".into(),
+        };
+        (held.request, held.refs) = (None, Refs::default());
+        let open = |id: &str, key: &str, content: &Content| {
+            db.open_notification(w(t(0), None), id, key, content.clone())
+                .unwrap()
+                .unwrap();
+        };
+        // In the count, the person's list, the list of what is open, and the list of everything.
+        let seen = || {
+            let listed = |needs_person, all| {
+                let query = ListQuery {
+                    needs_person,
+                    all,
+                    limit: 50,
+                    ..ListQuery::default()
+                };
+                db.notifications(&query).unwrap().len()
+            };
+            let count = db.needs_you_count().unwrap() as usize;
+            let open = listed(false, false);
+            [count, listed(true, false), open, listed(false, true)]
+        };
+        open("ntf_file", "files.screen/f1", &held);
+        assert_eq!(seen(), [0; 4]);
+        let kept = db.unresolved_notification("files.screen/f1").unwrap();
+        assert!(kept.is_some(), "0.7.84 would give the file to sessions");
+        // Any of these is something to open, or a way to answer.
+        let mut others = [held.clone(), held.clone(), held.clone(), held];
+        others[0].refs.session = Some("s1".into());
+        others[1].refs.mission = Some("m1".into());
+        others[2].refs.harness = Some("claude:work".into());
+        others[3].request = asked("s1").request;
+        for (n, content) in (1..).zip(&others) {
+            open(&format!("ntf_{n}"), &format!("k/{n}"), content);
+            assert_eq!(seen(), [n; 4]);
+        }
     }
 
     #[test]

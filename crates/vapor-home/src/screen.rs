@@ -189,11 +189,22 @@ impl Screen {
         }
     }
 
-    /// The time on the wall, for ages and for the hour that a limit returns.
+    /// The time on the wall. The parts count in seconds with it, so the loop tells it before
+    /// anything else.
     pub fn clock(&mut self, now: Secs, utc_offset: i32) {
-        self.now = now;
-        self.utc_offset = utc_offset;
-        (self.by_daemon, self.stale) = (true, true);
+        if (now, utc_offset) != (self.now, self.utc_offset) {
+            (self.now, self.utc_offset) = (now, utc_offset);
+            (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
+    /// In how many seconds the rows change by themselves: at the next full minute, or before
+    /// that when a part says so.
+    pub fn changes_in(&self) -> Secs {
+        let parts = self.parts.iter();
+        let next = parts.filter_map(|part| part.changes_at(self.now));
+        let next = next.filter_map(|at| at.checked_sub(self.now).filter(|wait| *wait > 0));
+        next.fold(60 - self.now % 60, Secs::min)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
