@@ -4,6 +4,7 @@
 //! Keep a running client on its own login when sleep outlasts a lease.
 
 use super::*;
+use vapor_core::Renewal as Answer;
 use vapor_proto::Lease;
 
 const RETRY_SECS: u64 = 3;
@@ -14,7 +15,7 @@ const RETRY_SECS: u64 = 3;
 pub(super) struct Renewal {
     pub(super) lease: Lease,
     config_dir: Option<String>,
-    refused: bool,
+    answer: Option<Answer>,
     retry_at: Option<u64>,
 }
 
@@ -23,7 +24,7 @@ impl Renewal {
         Self {
             lease: lease.clone(),
             config_dir: account.config_dir.clone(),
-            refused: false,
+            answer: None,
             retry_at: None,
         }
     }
@@ -37,24 +38,33 @@ impl Renewal {
         now >= self.retry_at.unwrap_or(deadline)
     }
 
-    fn refresh(&mut self, transport: &impl PoolTransport, ttl: u64, now: u64) {
-        self.retry_at = Some(now.saturating_add(RETRY_SECS));
-        if !self.refused {
-            match transport.renew_lease(self.lease.token, ttl) {
-                Ok(true) => {
-                    self.lease.expires_at_secs = now.saturating_add(ttl);
-                    self.retry_at = None;
-                    return;
-                }
-                // A lost reply might hide a successful renewal. Only an explicit
-                // refusal lets us ask for another place.
-                Err(_) => return,
-                Ok(false) => self.refused = true,
-            }
+    fn record(&mut self, answer: Option<Answer>, ttl: u64, now: u64) {
+        self.answer = answer;
+        if matches!(answer, Some(Answer::Kept | Answer::Leave)) {
+            self.lease.expires_at_secs = now.saturating_add(ttl);
+            self.retry_at = None;
+        } else {
+            self.retry_at = Some(now.saturating_add(RETRY_SECS));
         }
-        if let Some(lease) = reacquire(transport, &self.lease, self.config_dir.as_deref(), ttl) {
+    }
+
+    fn refresh(&mut self, transport: &impl PoolTransport, ttl: u64, now: u64) {
+        let answer = if self.answer == Some(Answer::Lost) {
+            self.answer
+        } else {
+            transport
+                .renew_lease(self.lease.token, ttl)
+                .ok()
+                .map(|renewed| if renewed { Answer::Kept } else { Answer::Lost })
+        };
+        self.record(answer, ttl, now);
+        // A lost reply might hide a successful renewal. Only an explicit
+        // refusal lets us ask for another place.
+        if answer == Some(Answer::Lost)
+            && let Some(lease) = reacquire(transport, &self.lease, self.config_dir.as_deref(), ttl)
+        {
             self.lease = lease;
-            self.refused = false;
+            self.answer = None;
             self.retry_at = None;
         }
     }
@@ -173,4 +183,39 @@ fn reacquire(
         return None;
     }
     Some(lease)
+}
+
+#[test]
+fn leave_renews_the_lease_and_a_missing_reply_clears_the_reserve() {
+    let mut renewal = Renewal {
+        lease: Lease {
+            token: LeaseToken(7),
+            session_id: SessionId("session".into()),
+            host_id: HostId("local".into()),
+            account_id: AccountId("codex:a".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 0,
+            expires_at_secs: 300,
+        },
+        config_dir: None,
+        answer: None,
+        retry_at: None,
+    };
+    renewal.record(Some(Answer::Leave), 300, 100);
+    assert_eq!(renewal.answer, Some(Answer::Leave));
+    assert_eq!(renewal.lease.expires_at_secs, 400);
+    assert!(!renewal.due(199, 300));
+    assert!(renewal.due(200, 300));
+
+    renewal.record(None, 300, 200);
+    assert_eq!(renewal.answer, None);
+    assert_eq!(renewal.lease.expires_at_secs, 400);
+    assert!(!renewal.due(202, 300));
+    assert!(renewal.due(203, 300));
+
+    renewal.record(Some(Answer::Kept), 300, 203);
+    assert_eq!(renewal.answer, Some(Answer::Kept));
+    assert_eq!(renewal.lease.expires_at_secs, 503);
+    assert!(!renewal.due(204, 300));
 }
