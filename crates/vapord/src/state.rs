@@ -1703,7 +1703,17 @@ impl DaemonState {
         } else {
             FocusSelection::Session
         };
-        self.queue_focus(task, selection).await.map(Some)
+        let cut_off = crate::tasks::cut_off(&task);
+        let response = self.queue_focus(task, selection).await?;
+        if cut_off
+            && response.focused_block
+            && !response.needs_app_activate
+            && let Some(block) = &response.rex_block
+        {
+            self.change_session(id, |task| crate::tasks::seen(task, block))
+                .await;
+        }
+        Ok(Some(response))
     }
 
     async fn queue_focus(

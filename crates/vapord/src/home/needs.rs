@@ -131,6 +131,9 @@ fn need(
     if ended && row.has_question_deadline() {
         need.text.insert_str(0, "The session ended. ");
     }
+    if row.key == "rex/ended-sessions" {
+        describe_interruptions(state, &mut need.text);
+    }
     if let Some(session) = prompt(row) {
         let pid = task.and_then(|task| task.pid);
         match state.notifications().menus.shown(session, pid) {
@@ -144,6 +147,39 @@ fn need(
         }
     }
     Some(need)
+}
+
+/// Use the sessions in the offer. Until the daemon has reconnected to Rex
+/// after a restart, the marks on disk are all it knows about that offer.
+fn describe_interruptions(state: &DaemonState, text: &mut String) {
+    let guard = state.ended_with_rex().try_lock().ok();
+    let named = guard.as_deref().and_then(Option::as_ref);
+    let started = crate::rex_link::started(state);
+    let count = state.count_tasks(|task| {
+        if !crate::tasks::cut_off(task) || !lost::marked(task) {
+            return false;
+        }
+        if let Some(ids) = named {
+            return ids.contains(&task.id);
+        }
+        task.host_id.as_ref() == Some(state.host_id())
+            && mission_of(task).is_none()
+            && actions::lost_pane(task).is_some()
+            && actions::conversation(task).is_some()
+            && started.is_none_or(|at| {
+                task.session_id
+                    .as_ref()
+                    .and_then(|id| id.began())
+                    .is_some_and(|began| began <= at)
+            })
+    });
+    if count > 0 {
+        *text = text.trim_end_matches('.').to_owned();
+        if !text.starts_with("1 ") {
+            text.push_str(&format!(", {count} of them"));
+        }
+        text.push_str(" in the middle of work.");
+    }
 }
 
 /// The session whose client asks for permission in its own pane.

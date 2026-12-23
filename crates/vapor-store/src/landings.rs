@@ -34,7 +34,7 @@ pub const INBOX_COALESCED: &str = "coalesced";
 pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, merge_method, phase, head_sha, \
-    merge_sha, state_json, created, updated, next_poll, cancel_requested, merge_event, withdrawals, recall_started";
+    merge_sha, state_json, created, updated, next_poll, cancel_requested, merge_event, withdrawals, recall_started, recall_failures";
 
 /// Bring existing landing and inbox tables up to date without rebuilding them.
 /// Another process opening the same file may add it first, between the check and
@@ -44,6 +44,7 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
         "ALTER TABLE landings ADD COLUMN cancel_requested INTEGER",
         "ALTER TABLE landings ADD COLUMN merge_event TEXT DEFAULT NULL",
         "ALTER TABLE landings ADD COLUMN recall_started INTEGER DEFAULT NULL",
+        "ALTER TABLE landings ADD COLUMN recall_failures INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE landings ADD COLUMN merge_method TEXT NOT NULL DEFAULT 'squash'",
         // The message whose typed line carries this one's news: set while both
         // are claimed, so settling that message settles this one.
@@ -160,6 +161,7 @@ pub struct LandingRow {
     pub merge_event: Option<String>,
     /// The first failed attempt to withdraw the current request.
     pub recall_started: Option<u64>,
+    pub recall_failures: u64,
     /// The reducer's state.
     pub state_json: String,
     pub created: u64,
@@ -351,6 +353,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
         merge_event: row.get_opt_string(15),
         withdrawals: row.get_u64(16),
         recall_started: opt_u64(row, 17),
+        recall_failures: row.get_u64(18),
         sessions,
     })
 }
@@ -730,8 +733,8 @@ impl VaporStore {
                  next_poll = CASE WHEN ?6 IS NOT NULL AND NOT merge AND ?4 IS NOT NULL
                                   THEN ?7 ELSE ?6 END, updated = ?7,
                  merge_event = CASE WHEN merge_sha = ?4 THEN merge_event END,
-                 recall_started = CASE WHEN merge_sha = ?4 AND (NOT merge OR cancel_requested IS NOT NULL)
-                                       THEN recall_started END WHERE id = ?1",
+                 recall_started = CASE WHEN merge_sha IS ?4 THEN recall_started END,
+                 recall_failures = CASE WHEN merge_sha IS ?4 THEN recall_failures ELSE 0 END WHERE id = ?1",
                 &[
                     save.id.into(),
                     save.phase.into(),
@@ -903,7 +906,7 @@ impl VaporStore {
     pub fn landing_begin_merge(&self, id: &str, sha: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard.conn.execute(
-            "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL WHERE id = ?1
+            "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL, recall_failures = 0 WHERE id = ?1
             AND merge = 1 AND next_poll IS NOT NULL AND cancel_requested IS NULL",
             &[id.into(), sha.into()],
         )? != 0)
@@ -939,17 +942,18 @@ impl VaporStore {
     pub fn landing_merge_sha(&self, id: &str, merge_sha: Option<&str>) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let changed = guard.conn.execute(
-            "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL WHERE id = ?1",
+            "UPDATE landings SET merge_sha = ?2, merge_event = NULL, recall_started = NULL, recall_failures = 0 WHERE id = ?1",
             &[id.into(), opt_text(merge_sha)],
         )?;
         Ok(changed > 0)
     }
 
-    /// Keep one deadline across restarts and repeated cancellations.
-    pub fn landing_recall_started(&self, id: &str, now: u64) -> Result<(), String> {
+    /// Count only failed attempts, including those before a restart.
+    pub fn landing_recall_failed(&self, id: &str, now: u64) -> Result<(), String> {
         self.lock().conn.execute(
-            "UPDATE landings SET recall_started = ?2 WHERE id = ?1
-             AND recall_started IS NULL AND next_poll IS NOT NULL AND merge_sha IS NOT NULL",
+            "UPDATE landings SET recall_started = COALESCE(recall_started, ?2),
+             recall_failures = recall_failures + 1 WHERE id = ?1
+             AND next_poll IS NOT NULL",
             &[id.into(), now.into()],
         )?;
         Ok(())
