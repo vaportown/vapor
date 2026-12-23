@@ -82,7 +82,7 @@ def two_moves(home):
     home.start_session("Fix the upload", "opus", "max")
     left = ["ben", "cem"]
     for n in (1, 2):
-        to = until(lambda: next((name for name in left if re.fullmatch(rf"Switching to {name}(@example.com)?", under(me, "Fix the upload"))), None),
+        to = until(lambda: next((name for name in left if under(me, "Fix the upload") == f"Moving to Claude {name}"), None),
                    lambda: f"no move number {n}, but “{under(me, 'Fix the upload')}”", 60)
         home.say("moves to", to)
         me.picture(f"move-{n}")
