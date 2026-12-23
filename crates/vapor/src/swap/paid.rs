@@ -78,7 +78,7 @@ impl Paid {
                 (self.by, self.limited) = (By::Client, false);
             } else if lasts {
                 // A shorter rest lies between two steps, or before a message that waited.
-                self.agreed = self.by == By::Person && (self.limited || self.agreed && pays());
+                self.agreed = self.by == By::Person && self.agreed && pays();
                 self.again = if self.stopped && self.by == By::Vapor {
                     self.again + 1
                 } else {
