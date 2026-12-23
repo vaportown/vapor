@@ -2331,11 +2331,8 @@ dependencies = [
 name = "vapor-store"
 version = "0.7.84"
 dependencies = [
- "base64",
- "fips204",
  "http",
  "libmimalloc-sys",
- "miniz_oxide 0.9.1",
  "proptest",
  "ring",
  "serde",

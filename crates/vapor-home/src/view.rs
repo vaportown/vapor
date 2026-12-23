@@ -351,6 +351,12 @@ pub trait Part {
     /// The daemon's state changed. Keep the highlight on the same item if it is still there.
     fn changed(&mut self, _home: &Home, _cx: &Cx) {}
 
+    /// The next time after `now` at which the rows change by themselves. Every full minute
+    /// draws them again, so ages don't count.
+    fn changes_at(&self, _now: Secs) -> Option<Secs> {
+        None
+    }
+
     /// The answer to a [`Then::Ask`] from this part. A search that a newer one replaced gets
     /// no answer.
     fn reply(&mut self, _reply: HomeReply, _home: &Home, _cx: &Cx) -> Did {

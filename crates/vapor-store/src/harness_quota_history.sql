@@ -1,5 +1,4 @@
--- Host-local history of each harness's usage resets and reached limits, kept 400 days.
--- Additive only: nothing here feeds the replication outbox. Empty text stands for no
+-- When each login's limits were reached and reset, kept 400 days. Empty text stands for no
 -- window or group, so the unique index below drops a repeated write of the same row.
 CREATE TABLE IF NOT EXISTS harness_quota_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use vapor_proto::search::DataClass;
 use vapor_store::sqlite_ffi::{SqlVal, SqliteConn};
 
 const FILTER: &str = "d.kind IN ('chunk','turn') AND d.host=?1 AND (?2='' OR d.project=?2) AND d.at_ms>=?3 AND d.at_ms<?4";
@@ -570,9 +569,9 @@ fn apply_change(
             }
             remove_item(conn, &doc)?;
             let (form, class) = if kind == Kind::Prompt {
-                ("chunk", DataClass::Content)
+                ("chunk", "content")
             } else {
-                ("turn", DataClass::Derived)
+                ("turn", "derived")
             };
             for (ordinal, passage) in passages(&text).into_iter().enumerate() {
                 let passage_id = if ordinal == 0 {
@@ -607,7 +606,7 @@ struct Document<'a> {
     kind: &'a str,
     session: &'a str,
     host: &'a str,
-    class: DataClass,
+    class: &'a str,
     project: &'a str,
     at_ms: u64,
     title: &'a str,
@@ -629,13 +628,13 @@ fn insert(conn: &SqliteConn, doc: &Document) -> Result<(), String> {
             doc.kind.into(),
             doc.session.into(),
             doc.host.into(),
-            doc.class.as_str().into(),
+            doc.class.into(),
             doc.project.into(),
             doc.at_ms.into(),
             doc.title.into(),
             doc.text.into(),
             BASIS.into(),
-            SqlVal::from(doc.class == DataClass::Content && doc.kind == "chunk"),
+            SqlVal::from(doc.kind == "chunk"),
             doc.root.into(),
             doc.version.into(),
         ],

@@ -275,19 +275,19 @@ fn a_session_that_waits_says_when_usage_returns() {
 // ---- Chapters ----
 
 /// The ID that a client gives a conversation.
-pub(crate) fn native(number: u32) -> String {
+fn native(number: u32) -> String {
     format!("{number:08}-1111-1111-1111-111111111111")
 }
 
 /// A daemon whose conversations have summaries.
-pub(crate) struct Book {
-    pub(crate) state: DaemonState,
-    pub(crate) index: SearchIndex,
+struct Book {
+    state: DaemonState,
+    index: SearchIndex,
     _dir: tempfile::TempDir,
 }
 
 impl Book {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let pool = dir.path().join("pool.json");
         let state = DaemonState::new(RoutingPolicy::default(), Some(pool), None);
@@ -308,7 +308,7 @@ impl Book {
     }
 
     /// Registers a session the way its wrapper does, and returns the ID of its conversation.
-    pub(crate) async fn register(
+    async fn register(
         &self,
         task: &mut TaskRecord,
         (client, login): (ProviderKind, &str),
@@ -326,15 +326,24 @@ impl Book {
         conversation(task).unwrap()
     }
 
-    /// The wrapper of the session "a" reports something about it.
-    pub(crate) fn report(&self, event: &PoolEvent) {
-        let id = format!("report/wrapper/{}", event.event_name());
-        self.state.record_report(event, Some("a"), &id).unwrap();
+    /// The wrapper of the session "a" reports that it goes on with another login.
+    fn switch(&self, number: u32, from: &str, (client, login): (ProviderKind, &str)) {
+        let event = PoolEvent::HandoffCommitted(HandoffReceipt {
+            session_id: SessionId("wrapper".into()),
+            swap_epoch: SwapEpoch(1),
+            from_account: AccountId(from.into()),
+            to_account: AccountId(login.into()),
+            to_provider: client,
+            committed_at_secs: 3,
+            reason: None,
+        });
+        let id = format!("report/wrapper/{number}");
+        self.state.record_report(&event, Some("a"), &id).unwrap();
     }
 
     /// Writes the summary of a conversation's next turn, which started that many seconds in.
     /// `ends` gives the chapter before this turn its last title, and starts a new one.
-    pub(crate) fn write(&self, conversation: &str, turn: u64, title: &str, ends: Option<&str>) {
+    fn write(&self, conversation: &str, turn: u64, title: &str, ends: Option<&str>) {
         self.write_at(conversation, turn, turn, title, ends);
     }
 
@@ -413,12 +422,13 @@ fn a_chapter_is_read_from_the_database_once() {
 
 #[tokio::test]
 async fn a_session_keeps_its_chapters_when_it_moves_to_another_client() {
-    use ProviderKind::{Claude, Codex};
+    let claude = (ProviderKind::Claude, "claude:one");
+    let codex = (ProviderKind::Codex, "codex:one");
     let book = Book::new();
     let state = &book.state;
     let mut task = task("a");
     task.session_id = Some(SessionId("wrapper".into()));
-    let first = book.register(&mut task, (Claude, "claude:one"), 1).await;
+    let first = book.register(&mut task, claude, 1).await;
     book.write(&first, 1, "Find the race", None);
     book.write(&first, 2, "Fix it", Some("Found the race"));
     let shown = || {
@@ -434,97 +444,41 @@ async fn a_session_keeps_its_chapters_when_it_moves_to_another_client() {
     put(state, &task);
     assert_eq!(book.chapters(), of_claude);
 
-    book.report(&PoolEvent::HandoffCommitted(HandoffReceipt {
-        session_id: SessionId("wrapper".into()),
-        swap_epoch: SwapEpoch(1),
-        from_account: AccountId("claude:one".into()),
-        to_account: AccountId("codex:one".into()),
-        to_provider: Codex,
-        committed_at_secs: 3,
-        reason: None,
-    }));
-    let second = book.register(&mut task, (Codex, "codex:one"), 2).await;
+    book.switch(1, "claude:one", codex);
+    let second = book.register(&mut task, codex, 2).await;
     assert_eq!(shown(), (of_claude.to_vec(), "Turn 2 ended.".into()));
-    for turn in 1..=3 {
+    for turn in 1..=4 {
         book.write_at(&second, turn, 10 + turn, "Release it", None);
     }
-    let [one, two] = of_claude;
-    let all = vec![one, two, chapter(3, "Release it")];
-    assert_eq!(shown(), (all, "Turn 3 ended.".into()));
+    let mut all = of_claude.to_vec();
+    all.push(chapter(3, "Release it"));
+    assert_eq!(shown(), (all.clone(), "Turn 4 ended.".into()));
     // The first chapter of the next client doesn't rename the session.
     assert_eq!(better_title(state, None, "a"), None);
 
-    // The search finds what the first client did, also after the session was closed.
+    // Back at the first client, it goes on with the first conversation.
+    book.switch(2, "codex:one", claude);
+    let back = book.register(&mut task, claude, 1).await;
+    assert_eq!(back, first);
+    book.write_at(&first, 3, 20, "Test it", Some("Fix it"));
+    all.push(chapter(4, "Test it"));
+    assert_eq!(shown(), (all, "Turn 3 ended.".into()));
+
+    // The search finds what the other client did, also after the session was closed.
     let found = |words: &str, open_too: bool| -> Vec<_> {
         let (sessions, chapters) = matching(state, words, open_too);
         let ids = sessions.into_iter().map(|session| session.id);
         ids.zip([chapters.len()]).collect()
     };
-    let the_session = [("a".to_owned(), 3)];
-    assert_eq!(found("found race", true), the_session);
+    let the_session = [("a".to_owned(), 4)];
+    assert_eq!(found("release", true), the_session);
     task.state = TaskState::Exited;
     put(state, &task);
     state.persist_tasks().await.unwrap();
     // A daemon that has just started reads it all from the database.
     lock(&state.home_kept().past).clear();
-    assert_eq!(found("found race", false), the_session);
-    assert_eq!(chapters_of(state, &[task]).len(), 3);
-}
-
-#[test]
-fn a_chapter_that_a_copy_repeats_is_shown_once() {
-    let lane = |chapters: &[(&str, &[Secs])]| {
-        let turns = chapters.iter().flat_map(|(title, turns)| {
-            turns.iter().map(move |at| DigestTurn {
-                turn: 0,
-                exchange_id: String::new(),
-                source_revision: String::new(),
-                revision: 0,
-                previous_revision: 0,
-                starts_chapter: *at == turns[0],
-                started_at_secs: *at,
-                short_turn: format!("Turn at {at}."),
-                chapter_title: Some((*title).to_owned()),
-                chapter_so_far: String::new(),
-            })
-        });
-        Arc::new(Lane::of(turns.collect()))
-    };
-    let first = || lane(&[("Find", &[10, 20]), ("Fix", &[30])]);
-    for (lanes, titles, newest) in [
-        (vec![first()], vec!["Find", "Fix"], "Turn at 30."),
-        // The summaries of the copy have only begun.
-        (
-            vec![first(), lane(&[("Search", &[10])])],
-            vec!["Find", "Fix"],
-            "Turn at 30.",
-        ),
-        // The copy went on with the last chapter, and started another one.
-        (
-            vec![
-                first(),
-                lane(&[
-                    ("Search", &[10, 20]),
-                    ("Repair", &[30, 40]),
-                    ("Ship", &[50]),
-                ]),
-            ],
-            vec!["Find", "Repair", "Ship"],
-            "Turn at 50.",
-        ),
-        // The session came back to its first client.
-        (
-            vec![lane(&[("Test", &[25])]), first()],
-            vec!["Find", "Test", "Fix"],
-            "Turn at 30.",
-        ),
-        (vec![], vec![], ""),
-    ] {
-        let story = Story(lanes);
-        let chapters = story.chapters().into_iter();
-        let shown: Vec<_> = chapters.map(|chapter| &*chapter.title).collect();
-        assert_eq!((shown, story.newest()), (titles, newest));
-    }
+    assert_eq!(found("release", false), the_session);
+    assert_eq!(chapters_of(state, &[task]).len(), 4);
 }
 
 #[test]

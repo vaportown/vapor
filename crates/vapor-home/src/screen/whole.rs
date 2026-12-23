@@ -6,11 +6,13 @@
 
 use super::*;
 use crate::first_run::{FirstRun, Found, Here};
+use crate::layout::What;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
 use proptest::prelude::*;
 use serde_json::Value;
+use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
 use vapor_proto::home::{Client, Refusal, Rex};
 use vapor_vt::VtScreen;
@@ -229,6 +231,89 @@ fn the_prompt_the_choice_and_the_answers_fit() {
         for words in [prompt].iter().chain(&choice).chain(&answers) {
             assert!(text.contains(words), "{words} at {cols}\n{text}");
         }
+    }
+}
+
+/// Where a tap lands that means what the highlight is on: the chosen button of the item, or
+/// else its first words. In a text field, a tap moves the text cursor instead.
+fn finger(frame: &Frame) -> Option<(u16, u16)> {
+    let at = frame.target()?;
+    let target = &frame.rows[at];
+    let rows = frame.rows.iter().enumerate();
+    let item = rows.filter(|(_, row)| (row.which, &row.key) == (target.which, &target.key));
+    let mut spots = item.flat_map(|(y, row)| row.spots.iter().map(move |spot| (y, spot)));
+    let button = spots.find(|(_, spot)| matches!(spot.what, What::Words(_, Tone::On)));
+    let words = target.spots.iter().find(|spot| spot.tap.is_none());
+    let (y, spot) = button.or(words.map(|spot| (at, spot)))?;
+    let cell = (spot.x + spot.width / 2, y as u16);
+    target.cursor.is_none().then_some(cell)
+}
+
+// [screen.tap]
+#[test]
+fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
+    const ROWS: u16 = 40;
+    let mut home = sample::busy();
+    home.sessions.truncate(3);
+    home.missions.truncate(2);
+    let after = |keys: &[Code]| {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(80, ROWS);
+        let home = HomeEvent::All(Box::new(home.clone()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        screen.frame();
+        let mut ms = 1_000;
+        for code in keys {
+            screen.input(Input::Key(Key::plain(*code)), ms);
+            screen.frame();
+            ms += 1_000;
+        }
+        screen.effects();
+        (screen, ms)
+    };
+    let shown = |screen: &mut Screen| {
+        let frame = screen.frame();
+        let text = Canvas::new(frame, ROWS, &Theme::default()).grid.text();
+        (finger(frame), text)
+    };
+    let tap = |screen: &mut Screen, (col, row), ms| {
+        screen.input(Input::Tap { col, row }, ms);
+        (screen.effects(), shown(screen))
+    };
+    let mut paths = VecDeque::from([vec![Code::Down]]);
+    let (mut seen, mut tapped) = (HashSet::new(), HashSet::new());
+    while let Some(path) = paths.pop_front() {
+        let (mut by_key, ms) = after(&path);
+        let (which, before) = (by_key.focus, shown(&mut by_key));
+        if which == Which::Prompt || !seen.insert(before.clone()) {
+            continue;
+        }
+        let further = |code: Code| [&path[..], &[code]].concat();
+        paths.extend([further(Code::Down), further(Code::Right)]);
+        by_key.input(Input::Key(Key::plain(Code::Enter)), ms);
+        let (asked, key) = (by_key.effects(), shown(&mut by_key));
+        if asked.is_empty() && key != before {
+            paths.push_back(further(Code::Enter));
+        }
+        let Some(at) = before.0.filter(|_| !asked.is_empty() || key != before) else {
+            continue;
+        };
+        tapped.insert(which);
+        let (mut by_tap, _) = after(&path);
+        let (mut done, after) = tap(&mut by_tap, at, ms);
+        if asked.is_empty() {
+            let mut rows = key.1.lines().zip(after.1.lines());
+            let differs = rows.find(|(key, tap)| key != tap);
+            assert_eq!((&path, None, key.0), (&path, differs, after.0));
+        } else if let (Which::Missions, Some(at)) = (which, after.0.filter(|_| done.is_empty())) {
+            // The first tap on a mission shows more about it, and the second is an answer.
+            done = tap(&mut by_tap, at, ms + 1_000).0;
+        }
+        assert_eq!((&path, asked), (&path, done));
+    }
+    for which in [Which::Queue, Which::Sessions, Which::Missions] {
+        assert!(tapped.contains(&which), "{which:?} was never reached");
     }
 }
 

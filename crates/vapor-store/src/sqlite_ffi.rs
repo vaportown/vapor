@@ -190,43 +190,6 @@ pub(crate) fn sqlite_init() {
     });
 }
 
-/// Read a live database, including committed WAL frames, without creating or
-/// migrating it. Backup never attaches the independent session-view witness.
-pub fn open_for_backup(path: &Path) -> rusqlite::Result<Connection> {
-    sqlite_init();
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
-    Ok(db)
-}
-
-/// Open a fresh private target for SQLite Online Backup. Leave the page size
-/// and journal mode unset so SQLite can match a source with a different layout.
-pub fn create_backup_target(path: &Path) -> std::io::Result<Connection> {
-    use vapor_os::private_file::{self, Create};
-    sqlite_init();
-    let file = private_file::open(path, Create::New)?;
-    let target = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(std::io::Error::other)?;
-    if !private_file::owned_private_regular(&file)?
-        || !vapor_os::object_dir::same_file(&file, &std::fs::File::open(path)?)?
-    {
-        return Err(std::io::Error::other(
-            "expected a new private database file",
-        ));
-    }
-    Ok(target)
-}
-
 /// Opens a raw second connection to a store's file, for a test that needs one (another
 /// process's lock, or a write the store's API refuses). Test builds only.
 #[cfg(any(test, feature = "test-template"))]
@@ -367,21 +330,6 @@ impl SqliteConn {
     /// Its private reader must retire when either of its named files is replaced.
     pub(crate) fn view_files_current(&self) -> Result<bool, String> {
         vapor_os::sqlite_files_current(&self.0, &[c"main", c"view_witness"]).map_err(text)
-    }
-
-    pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>, String> {
-        self.0.unchecked_transaction().map_err(text)
-    }
-
-    pub fn read_column(
-        &self,
-        table: &str,
-        column: &str,
-        rowid: i64,
-    ) -> Result<rusqlite::blob::Blob<'_>, String> {
-        self.0
-            .blob_open(rusqlite::MAIN_DB, table, column, rowid, true)
-            .map_err(text)
     }
 
     /// Observation writers must never queue behind a lock held by the workload.
@@ -534,39 +482,19 @@ impl SqliteConn {
     pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<(), String> {
         self.0.busy_timeout(timeout).map_err(text)
     }
-    /// Runs a write; when it fails only because the search log's table was dropped
-    /// under the open store, puts the table back (or drops its triggers) and runs it
-    /// once more. Nothing has run when that error comes: it is raised as the
-    /// statement, with its triggers, is prepared.
-    fn write<T>(&self, run: impl Fn() -> rusqlite::Result<T>) -> Result<T, String> {
-        match run() {
-            Err(e) if crate::search_source::is_missing_log(&e.to_string()) => {
-                if crate::search_source::restore(self) {
-                    run().map_err(text)
-                } else {
-                    Err(text(e))
-                }
-            }
-            other => other.map_err(text),
-        }
-    }
-    /// Runs a batch as it is: a batch may have run some of its statements before one
-    /// fails, so it is never run again. It gets no search log repair, so no batch may
-    /// write `_vapor_vec_index` or a decision's status.
     pub fn exec_batch(&self, sql: &str) -> Result<(), String> {
         self.0.execute_batch(sql).map_err(text)
     }
     pub fn execute(&self, sql: &str, params: &[SqlVal]) -> Result<usize, String> {
-        self.write(|| self.0.execute(sql, params_from_iter(params)))
+        self.0.execute(sql, params_from_iter(params)).map_err(text)
     }
     /// `execute` through the connection's statement cache, for a statement a hot path
     /// runs again and again: one with triggers is costly to prepare.
     pub fn execute_cached(&self, sql: &str, params: &[SqlVal]) -> Result<usize, String> {
-        self.write(|| {
-            self.0
-                .prepare_cached(sql)
-                .and_then(|mut stmt| stmt.execute(params_from_iter(params)))
-        })
+        self.0
+            .prepare_cached(sql)
+            .and_then(|mut stmt| stmt.execute(params_from_iter(params)))
+            .map_err(text)
     }
     pub fn query(&self, sql: &str, params: &[SqlVal]) -> Result<Vec<SqlRow>, String> {
         self.query_with(sql, params, false)
