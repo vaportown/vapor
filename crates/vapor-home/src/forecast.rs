@@ -12,7 +12,7 @@
 use crate::view::{CellWidth, age};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
 use vapor_core::usage_outlook::{LATE, curves::empty_at};
-pub use vapor_core::usage_outlook::{about, day, short, until, when};
+pub use vapor_core::usage_outlook::{about, clock, day, short, until, when};
 use vapor_proto::home::{
     Curve, FIVE_HOURS, Family, Login, LoginState, Outlook, Secs, Usage, Window,
 };
