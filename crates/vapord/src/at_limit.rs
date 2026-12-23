@@ -5,14 +5,14 @@
 //! work there, and the free reset that Vapor may claim or is claiming.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::order::{FreeReset, has_room};
 use vapor_core::ranking;
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, Lease, LeaseToken, PoolSnapshot, ProviderKind,
-    SessionId, TaskState,
+    AccountId, AccountRecord, AcquireLeaseRequest, Lease, PoolSnapshot, ProviderKind, SessionId,
+    TaskState,
 };
 use vapor_providers::at_limit::{Notes, describe};
 use vapor_providers::codex_rpc::automatic_claim_blocked;
@@ -53,8 +53,7 @@ impl DaemonState {
 
     pub(crate) fn note_for_limits(&self, snapshot: &mut PoolSnapshot) {
         let now = snapshot.generated_at_secs;
-        let arriving = self.local_leases().arriving(now);
-        let at_work = at_work(&snapshot.leases, &self.resting(), &arriving);
+        let at_work = at_work(&snapshot.leases, &self.resting());
         let may_claim = self.claims_resets();
         for row in &mut snapshot.accounts {
             let notes = Notes {
@@ -82,8 +81,7 @@ impl DaemonState {
         saw: Option<u32>,
     ) -> Option<Lease> {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
-        let leases: Vec<_> = leases.cloned().collect();
-        let at_work = at_work(&leases, resting, &self.local_leases().arriving(now));
+        let at_work = at_work(&leases.cloned().collect::<Vec<_>>(), resting);
         // Below, each place leaves out all other logins. The pool would take that for the
         // person's choice of a separate login, so this looks at the request as it came.
         let (apart, rows): (Vec<_>, Vec<_>) = {
@@ -152,17 +150,11 @@ impl DaemonState {
 }
 
 /// The sessions in a turn on each login. One that has just come hasn't said what it does yet,
-/// and it came to work, also when it still waits at the limit of another login. One that moved
-/// says for a moment that it rests, until its handoff is typed.
-fn at_work(
-    leases: &[Lease],
-    resting: &Resting,
-    arriving: &BTreeSet<LeaseToken>,
-) -> BTreeMap<AccountId, u32> {
+/// and it came to work, also when it still waits at the limit of another login.
+fn at_work(leases: &[Lease], resting: &Resting) -> BTreeMap<AccountId, u32> {
     let rests = |lease: &Lease| {
         let on = resting.get(&lease.session_id);
-        !arriving.contains(&lease.token)
-            && on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
+        on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
     };
     let mut at_work = BTreeMap::new();
     for lease in leases.iter().filter(|lease| !rests(lease)) {
@@ -175,7 +167,7 @@ fn at_work(
 mod tests {
     use super::*;
     use crate::missions::bench::task;
-    use vapor_proto::ModelTier;
+    use vapor_proto::{LeaseToken, ModelTier};
 
     fn asks(state: &DaemonState, session: u32) -> AcquireLeaseRequest {
         AcquireLeaseRequest {
@@ -329,38 +321,6 @@ mod tests {
         put(&state, "codex:a", 90, 60).await;
         let lease = state.acquire_next(asks(&state, 9), true, false, Some(0));
         assert!(lease.await.unwrap().is_some());
-    }
-
-    // [limit.switch] The client that a session moved to shows an empty editor until its handoff
-    // is typed. Another session that looks in this moment must not take the same room.
-    #[tokio::test]
-    async fn a_session_that_has_just_moved_counts_before_it_says_that_it_works() {
-        let state = DaemonState::new(Default::default(), None, None);
-        put(&state, "codex:a", 14, 40).await;
-        let rests = |session: u32| {
-            let id = format!("session-{session}");
-            let mut task = task(&id);
-            (task.state, task.session_id) = (TaskState::Idle, Some(SessionId(id)));
-            task.account_id = Some(AccountId("codex:a".into()));
-            state.hold_tasks().upsert(task);
-        };
-        // One opens again and has nothing to do, so it takes no room, however new it is there.
-        let mut opens = asks(&state, 1);
-        opens.provider = ProviderKind::Codex;
-        assert!(state.acquire_lease(opens).await.unwrap().is_some());
-        rests(1);
-        let moves =
-            |session, saw| state.acquire_next(asks(&state, session), true, false, Some(saw));
-        let moved = moves(2, 0).await.unwrap().unwrap();
-        rests(2);
-        let row = state.local_snapshot().await.accounts.remove(0);
-        assert_eq!((row.active_sessions, Notes::of(&row).at_work), (2, 1));
-        assert!(moves(3, 0).await.unwrap().is_none());
-        assert!(moves(3, 1).await.unwrap().is_some());
-        // Later its own word counts.
-        let arriving = |secs| state.local_leases().arriving(moved.acquired_at_secs + secs);
-        assert!(arriving(29).contains(&moved.token));
-        assert!(arriving(30).is_empty());
     }
 
     // [limit.switch] An idle session takes nothing from a login that has room for one more.

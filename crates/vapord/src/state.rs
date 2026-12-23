@@ -4326,9 +4326,6 @@ impl DaemonState {
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);
-                if at_work.is_some() {
-                    self.local_leases().moved(lease.token);
-                }
             }
             // Keep attribution anchored to the profile and native payer at lease acquisition.
             if let Some(lease) = &acquired
