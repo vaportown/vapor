@@ -76,7 +76,12 @@ impl Eyes {
         login: impl Fn(&TaskRecord) -> Option<AccountRecord>,
         clock: Clock,
     ) -> SeenSession {
-        let file = self.file(task, home, login, clock);
+        let opencode = opencode(task);
+        let file = if opencode {
+            None
+        } else {
+            self.file(task, home, login, clock)
+        };
         let stamp = file.as_ref().and_then(|file| {
             let meta = file.metadata().ok()?;
             Some((meta.len(), meta.modified().ok()))
@@ -103,9 +108,12 @@ impl Eyes {
         let over = ended || matches!(doing, Doing::Idle { .. });
         let unheard = doing == Doing::Working && silent >= UNHEARD;
         let waits = !ended && silent < BACKGROUND;
-        if over && opencode(task) {
-            // Vapor can't read its conversations, so its rest stands for a finished turn.
-            noted.turn = Some((format!("rest/{}", noted.since), String::new()));
+        if opencode {
+            // An idle client can still fail. Without a transcript, only its own successful
+            // exit shows that it finished. A reopened session starts without that result.
+            let success =
+                task.state == TaskState::Exited && matches!(doing, Doing::Closed(How::Quit));
+            noted.turn = success.then(|| (format!("rest/{}", noted.since), String::new()));
         } else if (over || unheard)
             && let (Some(file), Some(stamp)) = (file, stamp)
         {
