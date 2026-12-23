@@ -52,10 +52,6 @@ impl Looks {
         eyes
     }
 
-    pub(super) fn set(&self, screen: Option<Peer>, sessions: Vec<String>) {
-        self.update(screen, sessions, None);
-    }
-
     /// A retry has the same number. Neither it nor a late request can undo a newer look.
     pub(super) fn update(
         &self,

@@ -124,6 +124,8 @@ struct Look {
     wanted: Vec<String>,
     /// What this feed was asked for.
     sent: Option<Vec<String>>,
+    /// A full refresh on the same feed may need to stop the previous look.
+    reset: bool,
     due: Option<u64>,
 }
 
@@ -831,7 +833,7 @@ impl Screen {
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
-            None => wanted.is_empty(),
+            None => wanted.is_empty() && !self.look.reset,
         };
         if same {
             self.look.due = None;
@@ -849,6 +851,7 @@ impl Screen {
         }
         let sessions = self.look.wanted.clone();
         self.look.sent = Some(sessions.clone());
+        self.look.reset = false;
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let ask = Effect::Ask(self.asked_so_far, HomeRequest::Look { sessions });
@@ -1242,7 +1245,7 @@ impl Screen {
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
-                self.look.sent = None;
+                self.look.reset |= self.look.sent.take().is_some_and(|ids| !ids.is_empty());
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(change) => {

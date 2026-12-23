@@ -49,6 +49,7 @@ pub(super) async fn open(
         let _ = closing.wait_for(|closing| *closing).await;
     };
     let feed = Feed::new(state, peer.map(|peer| peer.named_by(&headers)));
+    let id = feed.eyes.feed.clone();
     let lines = futures_util::stream::unfold(feed, |mut feed| async move {
         let mut line = serde_json::to_vec(&feed.next().await?).ok()?;
         line.push(b'\n');
@@ -58,6 +59,10 @@ pub(super) async fn open(
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
             (header::CACHE_CONTROL, "no-store"),
+            (
+                axum::http::HeaderName::from_static("x-vapor-feed"),
+                id.as_str(),
+            ),
         ],
         Body::from_stream(lines.take_until(stops)),
     )
