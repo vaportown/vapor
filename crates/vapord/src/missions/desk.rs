@@ -10,7 +10,7 @@ use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
 use crate::home::No;
-use crate::home::actions::{NewSession, Settled, ended};
+use crate::home::actions::{NewSession, Settled, ended, session_id};
 use crate::state::DaemonState;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -429,16 +429,22 @@ impl Desk {
     }
 
     fn act(&self, mission: &str, what: &Do, folder: &(String, Folder), clock: Clock) -> News {
-        if let Do::Open { session, .. } | Do::OpenChat { session, .. } = what
-            && session.as_ref().is_some_and(|id| self.ends(id, clock))
-        {
-            return News::Again;
-        }
         let news = |key: &str, pane| News::Pane {
             mission: mission.into(),
             key: key.into(),
             pane,
         };
+        if let Do::Open { key, session, .. } | Do::OpenChat { key, session } = what {
+            if session.as_ref().is_some_and(|id| self.ends(id, clock)) {
+                return News::Again;
+            }
+            let home = self.state.effective_home_dir();
+            let id = session.clone().unwrap_or_else(|| session_id(key));
+            if let Err(why) = mission_receipts::prepare(&home, &id) {
+                let why = format!("Vapor couldn't record the session start ({why})");
+                return news(key, Pane::Later(why));
+            }
+        }
         let asked = |key: &str, asked: Result<String, No>| match asked {
             Ok(session) => news(key, Pane::Asked(session)),
             // Nothing is wrong with this pane. Rex went away, and may come back.

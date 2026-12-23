@@ -263,7 +263,7 @@ pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String
 
 /// The wrapper keeps a file with the session's ID as its name, so another kind of key becomes
 /// a number.
-fn session_id(key: &str) -> String {
+pub(crate) fn session_id(key: &str) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
     if (1..=100).contains(&key.len()) && key.bytes().all(plain) {
         return key.to_owned();
