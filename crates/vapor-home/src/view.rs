@@ -17,7 +17,7 @@
 
 use crate::curve::Slice;
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, Session, SessionState};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,6 +107,14 @@ impl Piece {
             text: text.into(),
             tone,
             tap: Some(Tap(tap.into())),
+        }
+    }
+
+    pub fn session(session: &Session) -> Self {
+        if session.cut_off {
+            Self::new(Tone::NeedsYou, "Cut off ")
+        } else {
+            Self::state(session.state)
         }
     }
 

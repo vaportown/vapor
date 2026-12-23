@@ -198,12 +198,17 @@ impl Job<'_> {
                 }
             }
             ProviderKind::Codex => {
+                let mut args = Vec::from(crate::codex::NO_UPDATE_QUESTION.map(String::from));
+                args.extend(CODEX.iter().copied().map(String::from));
+                args.extend_from_slice(self.model);
+                crate::codex_options::helper(program, &mut args)?;
                 let shape = self.dir.join("answer.json");
                 std::fs::write(&shape, self.shape).map_err(|e| e.to_string())?;
-                command.args(crate::codex::NO_UPDATE_QUESTION).args(CODEX);
+                let (options, model) = args.split_at(args.len() - self.model.len());
+                command.args(options);
                 command.args(CODEX_OFF.iter().flat_map(|off| ["--disable", *off]));
                 command.arg("--output-schema").arg(shape);
-                command.args(self.model).arg("-");
+                command.args(model).arg("-");
             }
             // Its own way to fix the shape gets in the way of plain JSON, so it only gets the
             // words.

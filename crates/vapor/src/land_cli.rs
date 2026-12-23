@@ -13,7 +13,7 @@ use std::time::Duration;
 use vapor_core::forge::{
     FORGE_COVERAGE_MATRIX, canonical_change_request_url, parse_change_request_url,
 };
-use vapor_core::landing::valid_repo;
+use vapor_core::landing::{MERGE_QUEUE_WARNING, valid_repo};
 use vapor_proto::MergeMethod;
 
 const HELP: &str = "Watch a pushed change from a Vapor session or wait for its outcome.
@@ -487,7 +487,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(500);
 /// or the daemon stopped answering.
 async fn ended(client: &VaporClient, id: &str, mut left: Value) -> Value {
     let until = tokio::time::Instant::now() + CANCEL_WAIT;
-    while running(&left) && tokio::time::Instant::now() < until {
+    while running(&left) && !in_merge_queue(&left) && tokio::time::Instant::now() < until {
         tokio::time::sleep(CANCEL_POLL).await;
         let Ok((_, list)) = exchange(client, "GET", "/v1/landings", None).await else {
             break;
@@ -514,8 +514,18 @@ fn github_dot_com(row: &Value) -> bool {
         })
 }
 
+// The daemon can append a message delivery failure to the detail.
+fn in_merge_queue(left: &Value) -> bool {
+    left["detail"]
+        .as_str()
+        .is_some_and(|detail| detail.starts_with(MERGE_QUEUE_WARNING))
+}
+
 /// Report the follow-up read. A separate merge queue can outlive auto-merge.
 fn cancelled(left: &Value, merging: bool) -> String {
+    if in_merge_queue(left) {
+        return MERGE_QUEUE_WARNING.into();
+    }
     if left["session_only"] == true {
         let mut text = String::from(
             "This session stopped watching. Other callers still follow the pull request.",
@@ -530,7 +540,7 @@ fn cancelled(left: &Value, merging: bool) -> String {
         // Only a daemon that says it stored the cancel is said to have: one
         // from before that keeps it in memory and recalls no merge.
         let how = if left["cancelling"] == true {
-            "The cancel is stored. If GitHub doesn’t confirm the withdrawal, Vapor retries every 30 seconds for up to an hour, even after a restart. Check GitHub for a pending merge."
+            "The cancel is stored. If GitHub doesn’t confirm the withdrawal, Vapor retries every 30 seconds for up to 120 attempts, even after a restart. Check GitHub for a pending merge."
         } else {
             "vapord ends the landing when its call to GitHub ends."
         };
@@ -1270,8 +1280,14 @@ mod tests {
         );
         assert!(said.ends_with(verify), "{said}");
         assert!(
-            said.contains("every 30 seconds for up to an hour"),
+            said.contains("every 30 seconds for up to 120 attempts"),
             "{said}"
+        );
+        let mut queued = busy.clone();
+        queued["detail"] = MERGE_QUEUE_WARNING.into();
+        assert_eq!(
+            cancelled(&queued, true),
+            "GitHub's merge queue already has this pull request. Take it out of the queue there to stop the merge."
         );
         // A daemon from before the stored cancel is not said to have stored it.
         let older = json!({"repo": "a/b", "pr": 1, "url": "https://github.com/a/b/pull/1", "phase": "merging"});

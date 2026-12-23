@@ -128,6 +128,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The person can have picked another model in the client since the start.
         let kept = self.kept.clone();
         let limited = self.limited.clone();
+        let own_wait = self.own_wait.clone();
+        let chosen = self.chosen.clone();
         #[cfg(test)]
         let check = self.claude_auth_check.clone();
         move |reply| {
@@ -142,6 +144,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             worker.rex_recovery = recovery;
             worker.kept = kept;
             worker.limited = limited;
+            worker.own_wait = own_wait;
+            worker.chosen = chosen;
             #[cfg(test)]
             {
                 worker.claude_auth_check = check;
