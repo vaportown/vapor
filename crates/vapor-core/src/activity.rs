@@ -8,7 +8,8 @@
 //! known to take one, a URL shows its host, a path shows its file name, and an email address
 //! or anything shaped like a secret shows as `•••`. It reads at most 4 KiB, cut at a word.
 
-use crate::approval::{KEY_PREFIXES, redact_secrets};
+use crate::approval::KEY_PREFIXES;
+use crate::secrets::{MORE_KEY_PREFIXES, looks_random, redact_secrets};
 
 /// The longest line, in characters (Unicode scalar values), after redaction.
 const HEADLINE_LIMIT: usize = 140;
@@ -84,12 +85,6 @@ const SECRET_NAMES: &[&str] = &[
 /// Short names that mark a credential only as a whole part between `-` and `_`, so
 /// "monkey" and "keyboard" are not names.
 const SECRET_PARTS: &[&str] = &["auth", "key", "otp", "pass", "pin", "pw", "pwd", "sid"];
-
-/// Key prefixes beyond the approval module's.
-const MORE_KEY_PREFIXES: &[&str] = &[
-    "eyJ", "sk_test_", "rk_test_", "whsec_", "ASIA", "ya29.", "hf_", "xoxa-", "xapp-", "ghu_",
-    "ghr_", "pypi-",
-];
 
 // ---------------------------------------------------------------------------
 // Headline
@@ -1035,7 +1030,7 @@ fn redact_emails(text: &str) -> String {
 
 /// Spans shaped like secrets replaced by [`REDACTED`]: email addresses, values after credential names,
 /// well-known key prefixes, the word after `Bearer`, random-looking runs, and long blobs,
-/// then the approval module's own redaction.
+/// then what the filter for a model's text finds.
 fn redact(text: &str) -> String {
     let named = redact_named(&redact_emails(text));
     let runs = redact_runs(&named);
@@ -1241,53 +1236,20 @@ fn redact_named(text: &str) -> String {
     out
 }
 
-fn class_of_char(c: char) -> u8 {
-    if c.is_ascii_digit() {
-        0
-    } else if c.is_ascii_uppercase() {
-        1
-    } else {
-        2
-    }
-}
-
 fn secret_run(run: &str) -> bool {
-    // Random-looking: letters, capitals, and digits change places often. Count changes
-    // over the whole run and over every stretch of 24 characters, so a key glued to a
-    // path or a word shows its randomness.
-    let alnum: Vec<u8> = run
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(class_of_char)
-        .collect();
-    let n = alnum.len();
-    if n >= 16 {
-        let changes: Vec<usize> = alnum
-            .windows(2)
-            .map(|w| usize::from(w[0] != w[1]))
-            .collect();
-        let total: usize = changes.iter().sum();
-        let span = 23.min(changes.len());
-        let mut in_span: usize = changes[..span].iter().sum();
-        let mut busiest = in_span;
-        for i in span..changes.len() {
-            in_span = in_span + changes[i] - changes[i - span];
-            busiest = busiest.max(in_span);
-        }
-        if total * 3 >= n || busiest * 5 >= span * 2 {
-            return true;
-        }
+    if looks_random(run) {
+        return true;
     }
     run.split(['/', '.', '\\', '=', '+']).any(|part| {
         let part = part.trim_start_matches(['=', '+', '-', '_']);
         part.chars().filter(char::is_ascii_alphanumeric).count() >= 48
             || KEY_PREFIXES
                 .iter()
-                .chain(MORE_KEY_PREFIXES)
+                .chain(&MORE_KEY_PREFIXES)
                 .any(|p| part.starts_with(p) && part.len() > p.len() + 8)
     }) || KEY_PREFIXES
         .iter()
-        .chain(MORE_KEY_PREFIXES)
+        .chain(&MORE_KEY_PREFIXES)
         .any(|p| run.starts_with(p) && run.len() > p.len() + 8)
 }
 
