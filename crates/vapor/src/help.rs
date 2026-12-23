@@ -6,6 +6,12 @@
 ///
 pub fn help_text() -> String {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
+    // The documentation checker reads setting names from the usage lines.
+    let switches = crate::completions::switches()
+        .chunks(2)
+        .map(|names| format!("  vapor settings {} [<on|off>] [--json]", names.join("|")))
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
         "\
 vapor {VERSION} · subscription router and in-place PTY swap wrapper
@@ -35,11 +41,14 @@ USAGE:
       To keep retries and skip follow-ups after a finished answer, use
       --no-auto-followup or VAPOR_AUTO_FOLLOWUP=0.
       Use --no-primer or VAPOR_PRIMER=0 to omit the note pointing to `vapor guide`.
-  vapor settings [<name> [<on|off>]] [--json]
+  vapor settings [--json]
+  vapor settings model-quality [<best|balanced>] [--json]
+{switches}
       See or change what Vapor does by itself. Run outside an agent session.
       Read one setting with `vapor settings claim-resets`. To leave free resets
       for you to claim, run `vapor settings claim-resets off`.
-      Changes apply to open sessions too. --json prints the whole list.
+      Switches apply to open sessions too. Model quality sets the default for
+      new sessions. --json prints the whole list.
   vapor opencode [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.
       OpenRouter bills per request. You review tools in OpenCode.

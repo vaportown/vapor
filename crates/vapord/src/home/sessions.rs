@@ -165,7 +165,9 @@ fn matching_in(
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
             let (session, source) = (session(task, &panes), Source::of(task));
-            if !is_closed(&session) || can_reopen(task) {
+            // Older records can name a conversation to search without its login to reopen it.
+            let history = open_too && session.role.is_none() && source.conversation.is_some();
+            if !is_closed(&session) || history || can_reopen(task) {
                 rows.push((session, source));
             }
         }
