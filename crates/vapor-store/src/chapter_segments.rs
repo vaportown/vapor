@@ -7,6 +7,7 @@
 
 use crate::{SqliteConn, VaporStore, get_task_locked, history::chapter_binding_from};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{
     TaskRecord,
@@ -56,10 +57,11 @@ fn identity(host: &str, task: &TaskRecord) -> Option<(String, String)> {
     {
         return None;
     }
-    Some((
-        digest(account),
-        digest(format!("{}:{id}", task.provider.as_str())),
-    ))
+    Some((digest(account), conversation(task, id)))
+}
+
+fn conversation(task: &TaskRecord, id: &str) -> String {
+    digest(format!("{}:{id}", task.provider.as_str()))
 }
 
 fn receipt(db: &SqliteConn, host: &str, task: &str) -> Result<Option<Receipt>, String> {
@@ -83,37 +85,61 @@ fn receipt(db: &SqliteConn, host: &str, task: &str) -> Result<Option<Receipt>, S
 
 // Attach and adopt happen in the wrapper's own process. Its authenticated
 // lifecycle report must also name this exact change between registrations.
-fn switched(db: &SqliteConn, task: &TaskRecord, old: &Receipt) -> Result<bool, String> {
+fn moved(
+    db: &SqliteConn,
+    task: &TaskRecord,
+    old: &Receipt,
+    next: &Receipt,
+) -> Result<bool, String> {
     let (Some(wrapper), Some(host), Some(account)) =
         (&task.session_id, &task.host_id, &task.account_id)
     else {
         return Ok(false);
     };
-    let rows = db.query_cached(
-        "SELECT id,source,trust,host,data FROM events
-        WHERE session=?1 AND seq>?2 AND type='session.switch.committed'
-        ORDER BY seq LIMIT 2",
-        &[task.id.as_str().into(), old.after.into()],
-    )?;
-    let [row] = rows.as_slice() else {
-        return Ok(false);
+    let by = format!("report/{}/", wrapper.0);
+    let reports = |kind: &str| -> Result<Vec<Value>, String> {
+        let rows = db.query_cached(
+            "SELECT id,source,trust,host,data FROM events
+            WHERE session=?1 AND seq>?2 AND type=?3
+            ORDER BY seq DESC LIMIT 2",
+            &[task.id.as_str().into(), old.after.into(), kind.into()],
+        )?;
+        let data = rows.iter().map(|row| {
+            let trusted = row.get_string(0).starts_with(&by)
+                && row.get_string(1) == "daemon"
+                && row.get_string(2) == "internal"
+                && row.get_string(3) == host.0;
+            if !trusted {
+                return Ok(Value::Null);
+            }
+            let data: Value = row.json(4).map_err(|_| "invalid report")?;
+            Ok(data)
+        });
+        data.collect()
     };
-    if !row
-        .get_string(0)
-        .starts_with(&format!("report/{}/", wrapper.0))
-        || row.get_string(1) != "daemon"
-        || row.get_string(2) != "internal"
-        || row.get_string(3) != host.0
-    {
-        return Ok(false);
-    }
-    let data: serde_json::Value = row.json(4).map_err(|_| "invalid switch")?;
-    Ok(data["wrapper_session"] == wrapper.0
-        && data["to_provider"] == task.provider.as_str()
-        && data["to_harness"] == account.0
-        && data["from_harness"]
+    if let [switch] = reports("session.switch.committed")?.as_slice()
+        && switch["wrapper_session"] == wrapper.0
+        && switch["to_provider"] == task.provider.as_str()
+        && switch["to_harness"] == account.0
+        && switch["from_harness"]
             .as_str()
-            .is_some_and(|s| digest(s) == old.account))
+            .is_some_and(|s| digest(s) == old.account)
+    {
+        return Ok(true);
+    }
+    // The client makes a copy of the conversation for another login. The wrapper
+    // may find its ID only after it registered there with the original.
+    let names = |id: &Value, native: &str| {
+        id.as_str()
+            .is_some_and(|id| conversation(task, id) == native)
+    };
+    Ok(reports("session.native.copied")?.iter().any(|copy| {
+        copy["wrapper_session"] == wrapper.0
+            && copy["harness"] == account.0
+            && copy["outcome"] == "continued"
+            && names(&copy["from_id"], &old.native)
+            && names(&copy["to_id"], &next.native)
+    }))
 }
 
 impl VaporStore {
@@ -159,14 +185,16 @@ impl VaporStore {
                 earlier: vec![],
                 after: crate::events::head(db)?,
             };
-            if let Some(old) = receipt(db, host, &task.id)?
-                && old.scope == next.scope
-                && old.process == next.process
-            {
-                if old.account == next.account && old.native == next.native {
-                    return Ok(());
-                }
-                if switched(db, task, &old)? {
+            if let Some(old) = receipt(db, host, &task.id)? {
+                let same_visit = old.scope == next.scope && old.process == next.process;
+                if old.native == next.native {
+                    if same_visit && old.account == next.account {
+                        return Ok(());
+                    }
+                    // A closed session that opens again goes on with its conversation
+                    // in a new process. Another login can go on with it too.
+                    next.earlier = old.earlier;
+                } else if same_visit && moved(db, task, &old, &next)? {
                     next.earlier = old.earlier;
                     next.earlier.push(old.trail);
                     // If the wrapper returns to A after B, the current A already

@@ -1,0 +1,531 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What the setup on the screen learns from this computer and does there: which clients are
+//! installed, who is signed in to them, and a service that keeps the daemon running.
+//!
+//! The screen calls this on threads of its own, so everything here may wait.
+
+use super::logins::{self, Account, Place, Reading, Shell};
+use crate::client::VaporClient;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use vapor_home::first_run::{Computer, Found, Here, Program};
+use vapor_os::paths::Platform;
+use vapor_proto::ProviderKind;
+use vapor_proto::home::{self as wire, Client, HomeReply, HomeRequest, Rex};
+
+/// The clients that can have a login in Vapor, in the order of the list.
+const CLIENTS: [(Client, ProviderKind); 3] = [
+    (Client::Claude, ProviderKind::Claude),
+    (Client::Codex, ProviderKind::Codex),
+    (Client::Antigravity, ProviderKind::Antigravity),
+];
+const REX_PAGE: &str = "https://www.superlogical.com/rex";
+const SILENT: &str =
+    "The service started, but Vapor's daemon doesn't answer. Run `vapor doctor` to see why.";
+/// The daemon answers when Rex has opened the pane.
+const OPENS_WITHIN: Duration = Duration::from_secs(30);
+
+/// The computer that this program runs on. `managed` says that its daemon is the one that
+/// the system's service starts, and not another one that the person started.
+pub(crate) fn this_computer(managed: bool) -> Option<Arc<dyn Computer>> {
+    let home = vapor_os::paths::local_client_home()?;
+    // A container has no services. systemd itself looks for this folder to tell.
+    let has_services = !crate::systemd::applies() || Path::new("/run/systemd/system").is_dir();
+    let service = (managed && has_services).then(|| Service {
+        file: crate::doctor::service_file(&home),
+        install: crate::daemon::install_for_setup,
+        start: crate::daemon::start_for_setup,
+        // It answers within a second, unless the computer is very busy.
+        starts_within: Duration::from_secs(15),
+    });
+    Some(Arc::new(ThisComputer {
+        home,
+        service,
+        found: Mutex::default(),
+    }))
+}
+
+#[derive(Debug)]
+struct ThisComputer {
+    home: PathBuf,
+    /// Absent when the person runs the daemon another way.
+    service: Option<Service>,
+    /// The sign-ins that the last look found, for the button that adds them.
+    found: Mutex<Vec<(Client, Place, Account)>>,
+}
+
+#[derive(Debug)]
+struct Service {
+    file: PathBuf,
+    install: fn() -> Result<(), String>,
+    start: fn() -> Result<(), String>,
+    starts_within: Duration,
+}
+
+impl Service {
+    /// The system starts the daemon at each login. An install that stopped halfway doesn't
+    /// count.
+    fn is_installed(&self) -> bool {
+        let halfway =
+            || crate::systemd::applies() && crate::systemd::pending_install(&self.file).is_some();
+        self.file.is_file() && !halfway()
+    }
+}
+
+/// Waits for this on the current thread.
+fn wait<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Vapor couldn't start this: {error}"))?
+        .block_on(work)
+}
+
+impl ThisComputer {
+    /// Whether Vapor has a login. One that can't be read counts too: nobody new has any.
+    async fn has_login(&self) -> bool {
+        let Ok(client) = VaporClient::from_env() else {
+            return true;
+        };
+        let Ok(pool) = client.snapshot().await else {
+            return true;
+        };
+        CLIENTS
+            .iter()
+            .any(|(_, client)| !logins::rows(pool.clone(), *client, &self.home).is_empty())
+    }
+
+    /// Asks each client that is installed who is signed in, all at once.
+    fn ask(&self, programs: &[(Client, Place, Option<PathBuf>)]) -> Vec<(Client, Place, Reading)> {
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = programs
+                .iter()
+                .filter_map(|(client, place, program)| {
+                    let program = program.as_ref()?;
+                    let asking = scope.spawn(move || place.read(program, &self.home));
+                    Some((*client, place.clone(), asking))
+                })
+                .collect();
+            asked
+                .into_iter()
+                .map(|(client, place, asking)| {
+                    (client, place, asking.join().unwrap_or(Reading::Unknown))
+                })
+                .collect()
+        })
+    }
+
+    /// Makes sure that the daemon answers, and that the system starts it at the next login.
+    async fn daemon(&self) -> Result<VaporClient, String> {
+        // The person's token goes to it.
+        crate::client::local_endpoint()?;
+        let client = VaporClient::from_env()?;
+        let mut answers = client.health_info().await?.is_some();
+        let Some(service) = &self.service else {
+            let start = "Vapor's daemon isn't running. Start `vapord` in a pane of its own.";
+            return answers.then_some(client).ok_or_else(|| start.into());
+        };
+        if !service.is_installed() {
+            (service.install)().map_err(|why| {
+                let why = why.trim_end_matches('.');
+                format!(
+                    "Vapor couldn't install its service: {why}. It also works while `vapord` runs \
+                     in a pane of its own."
+                )
+            })?;
+        } else if !answers {
+            (service.start)()?;
+        }
+        let until = Instant::now() + service.starts_within;
+        while !answers {
+            if Instant::now() > until {
+                return Err(SILENT.into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            answers = client.health_info().await?.is_some();
+        }
+        Ok(client)
+    }
+}
+
+impl Computer for ThisComputer {
+    fn look(&self, report: &mut dyn FnMut(Here)) {
+        let programs = CLIENTS.map(|(client, kind)| {
+            let program = logins::program(kind, &self.home);
+            (client, Place::own(kind, &self.home), program)
+        });
+        let known = wait(async {
+            let rex = crate::doctor::ask_rex(crate::rex::find_rex_binary());
+            Ok(tokio::join!(rex, self.has_login()))
+        });
+        let (rex, login) = known.unwrap_or((None, true));
+        let mut here = Here {
+            // A Rex that gives no answer may still start. The daemon says how that ends.
+            rex: rex.unwrap_or(Rex::Connecting),
+            service: self.service.as_ref().is_none_or(Service::is_installed),
+            login,
+            clients: programs
+                .iter()
+                .map(|(client, _, program)| match program {
+                    Some(_) => (*client, Found::Asking),
+                    None => (*client, Found::NotInstalled),
+                })
+                .collect(),
+        };
+        report(here.clone());
+        if login {
+            // Only this program sees the folder that the person's shell names.
+            let _ = wait(async {
+                let client = VaporClient::from_env()?;
+                if let Some(Shell::Known(row)) = logins::shell_login(&client, &self.home).await? {
+                    client.upsert_account(&row).await?;
+                }
+                Ok(())
+            });
+            return;
+        }
+        let mut signed_in = Vec::new();
+        for (client, place, reading) in self.ask(&programs) {
+            let found = match reading {
+                Reading::SignedIn(account) => {
+                    signed_in.push((client, place, account));
+                    Found::SignedIn
+                }
+                Reading::SignedOut | Reading::Unknown => Found::SignedOut,
+            };
+            if let Some(row) = here.clients.iter_mut().find(|(row, _)| *row == client) {
+                row.1 = found;
+            }
+        }
+        *self.found.lock().unwrap_or_else(PoisonError::into_inner) = signed_in;
+        report(here);
+    }
+
+    fn add(&self, clients: &[Client]) -> Result<(), String> {
+        let found = self
+            .found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        wait(async {
+            let daemon = self.daemon().await?;
+            for (client, place, account) in &found {
+                if clients.contains(client) {
+                    logins::add(&daemon, &logins::record(place, account)).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn sign_in(&self, client: Client) -> Result<(), String> {
+        wait(async {
+            let daemon = self.daemon().await?;
+            let request = serde_json::to_vec(&HomeRequest::AddLogin { client })
+                .map_err(|error| error.to_string())?;
+            let token = crate::client::local_actor_token(None)?;
+            let (status, reply) = daemon
+                .v2_send(
+                    "POST",
+                    wire::ACT,
+                    Some(&request),
+                    Some(&token),
+                    OPENS_WITHIN,
+                )
+                .await?;
+            match serde_json::from_slice(&reply) {
+                Ok(HomeReply::Refused { say, .. }) => Err(say),
+                Ok(_) => Ok(()),
+                Err(_) if status == 404 => Err(
+                    "The running daemon is older than this screen. Run `vapor daemon restart`."
+                        .into(),
+                ),
+                Err(_) => Err(format!("The daemon refused this with error {status}.")),
+            }
+        })
+    }
+
+    fn show_page(&self, program: Program) -> Result<(), String> {
+        let page = match program {
+            Program::Rex => REX_PAGE,
+            Program::Client(client) => CLIENTS
+                .iter()
+                .find(|(known, _)| *known == client)
+                .map(|(_, kind)| logins::install_page(*kind))
+                .ok_or_else(|| format!("Vapor knows no page for {}.", client.name()))?,
+        };
+        // Rex opens it where the person is, also when this computer is far away.
+        let rex = crate::rex::find_rex_binary().filter(|_| crate::rex::is_inside_rex());
+        let (program, first) = match rex {
+            Some(rex) => (rex, Some("open")),
+            None if Platform::current() == Platform::MacOs => ("open".into(), None),
+            None => ("xdg-open".into(), None),
+        };
+        let opened = wait(async {
+            let mut opening = tokio::process::Command::new(program)
+                .args(first)
+                .arg(page)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|error| error.to_string())?;
+            // `xdg-open` can stay for as long as the browser does.
+            match tokio::time::timeout(Duration::from_secs(3), opening.wait()).await {
+                Ok(ended) => Ok(ended.is_ok_and(|ended| ended.success())),
+                Err(_) => Ok(true),
+            }
+        });
+        match opened {
+            Ok(true) => Ok(()),
+            _ => Err(format!("Open {page} in your browser.")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onboarding::stand_in::{Home, alone, alone_in_shell};
+    use std::{env, fs, thread};
+
+    /// The daemon needs the service, which these stand-ins install and start.
+    fn computer(home: &Home) -> ThisComputer {
+        fn home_folder() -> Home {
+            Home(env::var_os("HOME").unwrap().into())
+        }
+        ThisComputer {
+            home: home.0.clone(),
+            service: Some(Service {
+                file: home.0.join("service"),
+                install: || {
+                    let home = home_folder();
+                    home.note("install the service");
+                    if home.0.join("no-services").exists() {
+                        return Err("There are no services here.".into());
+                    }
+                    fs::write(home.0.join("service"), "").unwrap();
+                    home.daemon_runs();
+                    Ok(())
+                },
+                start: || {
+                    let home = home_folder();
+                    home.note("start the service");
+                    home.daemon_runs();
+                    Ok(())
+                },
+                starts_within: Duration::from_secs(20),
+            }),
+            found: Mutex::default(),
+        }
+    }
+
+    /// The screen's own threads have no runtime either.
+    fn apart<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+        thread::scope(|scope| scope.spawn(work).join().unwrap())
+    }
+
+    fn looks(computer: &ThisComputer) -> Vec<Here> {
+        apart(|| {
+            let mut looks = Vec::new();
+            computer.look(&mut |here| looks.push(here));
+            looks
+        })
+    }
+
+    #[test]
+    fn a_look_says_what_is_installed_first_and_then_who_is_signed_in() {
+        alone(|home| async move {
+            fs::remove_file(home.0.join("bin/agy")).unwrap();
+            home.uses_claude("ann@example.com/1");
+            let here = |claude, codex| Here {
+                rex: Rex::Connected,
+                service: false,
+                login: false,
+                clients: vec![
+                    (Client::Claude, claude),
+                    (Client::Codex, codex),
+                    (Client::Antigravity, Found::NotInstalled),
+                ],
+            };
+            let found = [
+                here(Found::Asking, Found::Asking),
+                here(Found::SignedIn, Found::SignedOut),
+            ];
+            assert_eq!(looks(&computer(&home)), found);
+
+            // With a login there is nothing to ask the clients, which takes a while.
+            let asked = home.calls("claude auth status");
+            assert!(asked > 0);
+            let place = Place::own(ProviderKind::Codex, &home.0);
+            let bob = Account {
+                email: "bob@example.com".into(),
+                subject: None,
+            };
+            let row = logins::record(&place, &bob);
+            home.store().upsert_account(row).unwrap();
+            let known = Here {
+                login: true,
+                ..here(Found::Asking, Found::Asking)
+            };
+            assert_eq!(looks(&computer(&home)), [known]);
+            assert_eq!(home.calls("claude auth status"), asked);
+        });
+    }
+
+    #[test]
+    fn adding_installs_the_service_once_and_saves_who_is_signed_in() {
+        alone(|home| async move {
+            home.uses_claude("ann@example.com/1");
+            fs::create_dir_all(home.0.join(".gemini/antigravity-cli")).unwrap();
+            fs::write(
+                home.0.join(".gemini/antigravity-cli/login"),
+                "bob@example.com",
+            )
+            .unwrap();
+            let computer = computer(&home);
+            looks(&computer);
+            let login = |id: &str, name: &str, folder: Option<&str>| {
+                (id.to_owned(), name.to_owned(), folder.map(str::to_owned))
+            };
+            let ann = login("claude:ann-example", "ann@example.com", Some(".claude"));
+            assert_eq!(apart(|| computer.add(&[Client::Claude])), Ok(()));
+            assert_eq!(
+                home.logins(),
+                std::slice::from_ref(&ann),
+                "only the client that was named"
+            );
+            assert_eq!(apart(|| computer.add(&[Client::Antigravity])), Ok(()));
+            let bob = login("agy:bob-example", "bob@example.com", None);
+            assert_eq!(home.logins(), [bob, ann]);
+            let active = vapor_proto::ExclusiveSlotMeta::from_record(&home.row("agy:bob-example"));
+            assert_eq!(
+                active.unwrap().state,
+                vapor_proto::ExclusiveSlotState::Active
+            );
+            assert_eq!(home.calls("install the service"), 1);
+            assert_eq!(home.calls("start the service"), 0);
+            assert!(
+                looks(&computer)
+                    .iter()
+                    .all(|here| here.service && here.login)
+            );
+
+            // It is there, and somebody stopped it.
+            fs::remove_file(home.0.join("running")).unwrap();
+            assert_eq!(apart(|| computer.add(&[])), Ok(()));
+            assert_eq!(home.calls("install the service"), 1);
+            assert_eq!(home.calls("start the service"), 1);
+        });
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_start_says_what_to_do() {
+        alone(|home| async move {
+            let mut computer = computer(&home);
+            let why = |computer: &ThisComputer| apart(|| computer.add(&[])).unwrap_err();
+            fs::write(home.0.join("no-services"), "").unwrap();
+            assert_eq!(
+                why(&computer),
+                "Vapor couldn't install its service: There are no services here. It also works \
+                 while `vapord` runs in a pane of its own."
+            );
+            // The system starts it, and it ends at once.
+            let service = computer.service.as_mut().unwrap();
+            fs::write(&service.file, "").unwrap();
+            service.start = || Ok(());
+            service.starts_within = Duration::ZERO;
+            let silent = why(&computer);
+            assert!(
+                silent.contains("doesn't answer. Run `vapor doctor`"),
+                "{silent}"
+            );
+            // Nobody's service: whoever started that daemon starts it again.
+            computer.service = None;
+            let stopped = why(&computer);
+            assert!(stopped.contains("Start `vapord` in a pane"), "{stopped}");
+            assert!(looks(&computer).iter().all(|here| here.service));
+            home.daemon_runs();
+            assert_eq!(apart(|| computer.add(&[])), Ok(()));
+        });
+    }
+
+    #[test]
+    fn a_service_that_cannot_start_names_the_command_that_installs_it() {
+        alone(|home| async move {
+            let why = || crate::daemon::start_for_setup().unwrap_err();
+            let install = "Run `vapor daemon install`.";
+            assert_eq!(why(), format!("Vapor's service isn't installed. {install}"));
+            // Somebody removed the package that this service came with.
+            let file = crate::doctor::service_file(&home.0);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "ExecStart=/gone/vapord\n").unwrap();
+            assert_eq!(
+                why(),
+                format!("Vapor's service starts /gone/vapord, which is gone. {install}")
+            );
+        });
+    }
+
+    #[test]
+    fn a_sign_in_opens_in_a_pane_as_soon_as_the_daemon_runs() {
+        alone(|home| async move {
+            let computer = computer(&home);
+            assert_eq!(apart(|| computer.sign_in(Client::Codex)), Ok(()));
+            assert_eq!(home.calls("install the service"), 1);
+            assert_eq!(home.calls(r#"{"do":"add_login","client":"codex"}"#), 1);
+            fs::write(home.0.join("refuse"), "Rex isn't running.").unwrap();
+            let refused = Err("Rex isn't running.".to_owned());
+            assert_eq!(apart(|| computer.sign_in(Client::Codex)), refused);
+        });
+    }
+
+    #[test]
+    fn a_page_opens_in_the_browser_or_is_named() {
+        alone(|home| async move {
+            let computer = computer(&home);
+            let codex = Program::Client(Client::Codex);
+            assert_eq!(apart(|| computer.show_page(Program::Rex)), Ok(()));
+            assert_eq!(apart(|| computer.show_page(codex)), Ok(()));
+            assert_eq!(home.calls(&format!("opened {REX_PAGE}")), 1);
+            let page = logins::install_page(ProviderKind::Codex);
+            assert_eq!(home.calls(&format!("opened {page}")), 1);
+            fs::write(home.0.join("no-browser"), "").unwrap();
+            let named = Err(format!("Open {page} in your browser."));
+            assert_eq!(apart(|| computer.show_page(codex)), named);
+        });
+    }
+
+    #[test]
+    fn an_old_login_learns_the_folder_that_only_the_persons_shell_names() {
+        alone_in_shell(&[("CLAUDE_CONFIG_DIR", "mine")], |home| async move {
+            fs::create_dir(home.0.join("mine")).unwrap();
+            fs::write(home.0.join("mine/named-login"), "ann@example.com/1").unwrap();
+            let folder = |home: &Home| home.logins().remove(0).2;
+            let old = |name: &str| {
+                let place = Place {
+                    client: ProviderKind::Claude,
+                    folder: None,
+                };
+                let account = Account {
+                    email: name.into(),
+                    subject: None,
+                };
+                let mut row = logins::record(&place, &account);
+                row.id.0 = "claude:old".into();
+                home.store().upsert_account(row).unwrap();
+            };
+            // Another account's login, so the one in the shell's folder is new. A look adds none.
+            old("bob@example.com");
+            looks(&computer(&home));
+            assert_eq!((home.logins().len(), folder(&home)), (1, None));
+            old("ann@example.com");
+            looks(&computer(&home));
+            assert_eq!(folder(&home).as_deref(), Some("mine"));
+        });
+    }
+}

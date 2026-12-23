@@ -45,7 +45,7 @@ printf '%s' "$ANSWER"
 
         staged = {"latest": latest, "rolloutPercent": 0}
         withdrawn = {"blocked": [installed]}
-        for method, hint in [("brew", "brew upgrade vapor"), ("npm", "npm update"),
+        for method, hint in [("brew", "brew uninstall vapor && curl"), ("npm", "npm update"),
                              ("pip", "pipx upgrade"), ("source", "cargo install")]:
             for answer, version, args in [
                 ({"latest": latest}, offered, []), (staged, offered, []),
