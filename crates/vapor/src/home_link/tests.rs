@@ -468,6 +468,41 @@ fn a_daemon_without_a_feed_for_it_restarts_the_screen_but_not_forever() {
     assert_eq!(next(&from), FromDaemon::Restart);
 }
 
+#[test]
+fn the_installed_release_takes_the_screen_over_once_after_an_update_and_after_the_way_back() {
+    let versions = ["0.8.0", "0.8.1", "0.8.2"].map(|version| Version::parse(version).unwrap());
+    let [old, new, _] = &versions;
+    for (installed, running, service, takes) in [
+        (new, old, Some(new), true),
+        // The service can still be the old one right after an update. The new screen replaces it.
+        (new, old, Some(old), true),
+        (new, old, None, true),
+        (old, new, Some(old), true),
+        // The release changed, and its service hasn't started yet or doesn't answer.
+        (old, new, Some(new), false),
+        (old, new, None, false),
+        (new, new, Some(old), false),
+    ] {
+        let said = takes_over(installed, running, service);
+        assert_eq!(said, takes, "{installed:?} {running:?} {service:?}");
+    }
+    // Whatever is installed and whatever answers, nobody hands the screen back.
+    for installed in &versions {
+        for running in &versions {
+            for service in versions.iter().map(Some).chain([None]) {
+                let after = |running| {
+                    if takes_over(installed, running, service) {
+                        installed
+                    } else {
+                        running
+                    }
+                };
+                assert_eq!(after(after(running)), after(running), "{service:?}");
+            }
+        }
+    }
+}
+
 fn later() -> HomeRequest {
     HomeRequest::Later { need: "n".into() }
 }
