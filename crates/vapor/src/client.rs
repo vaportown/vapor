@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use vapor_core::contracts::{PoolTransport, RoutingPolicy};
+use vapor_core::contracts::{PoolTransport, Renewal, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_os::secrets::Zeroizing;
 use vapor_proto::{
@@ -811,6 +811,13 @@ impl std::fmt::Debug for VaporClient {
 }
 
 #[derive(Debug, Serialize)]
+struct AcquireLeaseBody<'a> {
+    #[serde(flatten)]
+    lease: &'a AcquireLeaseRequest,
+    use_reserve: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct RenewLeaseBody {
     token: LeaseToken,
     ttl_secs: u64,
@@ -819,6 +826,8 @@ struct RenewLeaseBody {
 #[derive(Debug, Deserialize)]
 struct RenewLeaseResponse {
     renewed: bool,
+    #[serde(default)]
+    leave: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1497,6 +1506,48 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
             .acquire_lease(req.clone())
+    }
+
+    /// Asks the daemon for a lease. `use_reserve` lets this session use what is left for mission
+    /// managers. The local pool holds nothing back.
+    fn acquire(
+        &self,
+        req: AcquireLeaseRequest,
+        use_reserve: bool,
+    ) -> Result<Option<Lease>, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(&AcquireLeaseBody {
+                lease: &req,
+                use_reserve,
+            })
+            .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
+            match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
+                Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
+                        return Ok(None);
+                    }
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid lease JSON from vapord: {e}"));
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/leases/acquire returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.acquire_lease(req);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .acquire_lease(req)
     }
 
     /// Renews a lease (`POST /v1/leases/renew`), falling back locally.
@@ -3106,54 +3157,32 @@ impl PoolTransport for VaporClient {
     }
 
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        if let Some(ep) = &self.endpoint {
-            let body = serde_json::to_vec(&req)
-                .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
-            match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
-                Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
-                        return Ok(None);
-                    }
-                    return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid lease JSON from vapord: {e}"));
-                }
-                Ok(resp) => {
-                    return Err(format!(
-                        "vapord /v1/leases/acquire returned HTTP {}",
-                        resp.status
-                    ));
-                }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        return fb.acquire_lease(req);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        self.fallback
-            .as_ref()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .acquire_lease(req)
+        self.acquire(req, false)
+    }
+
+    fn acquire_reserve(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(req, true)
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+        Ok(self.renew_or_leave(token, ttl_secs)? != Renewal::Lost)
+    }
+
+    fn renew_or_leave(&self, token: LeaseToken, ttl_secs: u64) -> Result<Renewal, String> {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&RenewLeaseBody { token, ttl_secs })
                 .map_err(|e| format!("failed to serialize renew request: {e}"))?;
             match self.req_sync(ep, "POST", "/v1/leases/renew", Some(&body)) {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.is_empty() {
-                        return Ok(true);
-                    }
-                    if let Ok(parsed) = serde_json::from_slice::<RenewLeaseResponse>(&resp.body) {
-                        return Ok(parsed.renewed);
-                    }
-                    return serde_json::from_slice::<bool>(&resp.body)
-                        .map_err(|e| format!("invalid renew response from vapord: {e}"));
+                    let answer: RenewLeaseResponse = serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid renew response from vapord: {e}"))?;
+                    return Ok(match answer {
+                        RenewLeaseResponse { renewed: false, .. } => Renewal::Lost,
+                        RenewLeaseResponse { leave: true, .. } => Renewal::Leave,
+                        _ => Renewal::Kept,
+                    });
                 }
-                Ok(resp) if resp.status == 404 || resp.status == 409 => return Ok(false),
+                Ok(resp) if resp.status == 404 || resp.status == 409 => return Ok(Renewal::Lost),
                 Ok(resp) => {
                     return Err(format!(
                         "vapord /v1/leases/renew returned HTTP {}",
@@ -3162,7 +3191,7 @@ impl PoolTransport for VaporClient {
                 }
                 Err(err) => {
                     if let Some(fb) = &self.fallback {
-                        return fb.renew_lease(token, ttl_secs);
+                        return fb.renew_or_leave(token, ttl_secs);
                     }
                     return Err(err);
                 }
@@ -3171,7 +3200,7 @@ impl PoolTransport for VaporClient {
         self.fallback
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .renew_lease(token, ttl_secs)
+            .renew_or_leave(token, ttl_secs)
     }
 
     fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
@@ -4797,6 +4826,65 @@ exit 1
             store.acquire_lease(request).unwrap().unwrap().account_id,
             active.id
         );
+    }
+
+    /// What a client sends for one request, and what it makes of the daemon's `answer`.
+    async fn exchange<T: Send + 'static>(
+        answer: &str,
+        ask: impl FnOnce(VaporClient) -> T + Send + 'static,
+    ) -> (String, T) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&url, None).unwrap();
+        let asks = tokio::task::spawn_blocking(move || ask(client));
+        let mut daemon = accept_tcp_bounded(&listener).await;
+        let mut sent = Vec::new();
+        while !sent.ends_with(b"}") {
+            assert!(daemon.read_buf(&mut sent).await.unwrap() > 0);
+        }
+        let length = answer.len();
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+        daemon.write_all((head + answer).as_bytes()).await.unwrap();
+        drop(daemon);
+        (String::from_utf8(sent).unwrap(), asks.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_renewal_says_when_only_the_managers_reserve_is_left() {
+        for (answer, renewal) in [
+            // The daemon can be of an earlier version.
+            (r#"{"renewed":true}"#, Renewal::Kept),
+            (r#"{"renewed":true,"leave":false}"#, Renewal::Kept),
+            (r#"{"renewed":true,"leave":true}"#, Renewal::Leave),
+            (r#"{"renewed":false,"leave":false}"#, Renewal::Lost),
+        ] {
+            let renew = |client: VaporClient| client.renew_or_leave(LeaseToken(7), 60);
+            assert_eq!(exchange(answer, renew).await.1, Ok(renewal), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_person_can_let_a_session_use_the_managers_reserve() {
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("one".into()),
+            host_id: HostId("here".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let asks = request.clone();
+        let (sent, _) = exchange("null", |client| client.acquire_reserve(asks)).await;
+        assert!(sent.contains(r#""session_id":"one""#) && sent.contains(r#""use_reserve":true"#));
+        let (sent, _) = exchange("null", |client| {
+            PoolTransport::acquire_lease(&client, request)
+        })
+        .await;
+        assert!(sent.contains(r#""use_reserve":false"#));
     }
 
     #[test]

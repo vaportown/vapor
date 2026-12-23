@@ -143,7 +143,8 @@ async fn restart_requires_the_same_login_a_fresh_meter_and_a_live_wrapper() {
             .is_some()
     );
     state.persist_tasks().await.unwrap();
-    assert!(state.renew_lease(lease.token, 120).await.unwrap());
+    let renewal = state.renew_lease(lease.token, 120).await.unwrap();
+    assert_eq!(renewal, vapor_core::Renewal::Kept);
     state.persist().await.unwrap();
     drop(state);
     assert!(
