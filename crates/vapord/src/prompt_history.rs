@@ -134,43 +134,13 @@ async fn read(
         Ok(true) => {}
     }
     let host = state.host_id().0.clone();
-    query.q = match state.checked_name_text(history::scrub(&query.q)).await {
-        Ok(q) => q,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    query.q = history::scrub(&query.q);
     let page = crate::blocking::run(move || {
         SearchIndex::open_history(&path, false)?.history_page(&host, &query)
     })
     .await;
     match page {
-        Ok(Ok(mut page)) => {
-            // A protected value may have been registered after these rows were written.
-            if state.connections_on() {
-                for item in &mut page.items {
-                    let Ok(checked) = state
-                        .checked_name_text(std::mem::take(&mut item.excerpt))
-                        .await
-                    else {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    };
-                    item.excerpt = checked;
-                    if let Some(project) = &mut item.project {
-                        let Ok(checked) = state.checked_name_text(std::mem::take(project)).await
-                        else {
-                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                        };
-                        *project = checked;
-                    }
-                }
-                for project in &mut page.projects {
-                    let Ok(checked) = state.checked_name_text(std::mem::take(project)).await else {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    };
-                    *project = checked;
-                }
-            }
-            ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response()
-        }
+        Ok(Ok(page)) => ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response(),
         Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -202,26 +172,20 @@ async fn plan(
     process(&state, batch, false).await
 }
 
-async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) -> Response {
+async fn process(state: &DaemonState, batch: history::Batch, persist: bool) -> Response {
     if !history::valid_session(&batch.session_id) || batch.changes.len() > history::MAX_DOCS {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let texts = batch
+    let mut texts = batch
         .changes
-        .iter_mut()
+        .iter()
         .filter_map(|c| match c {
             history::Change::Upsert { text, .. } => Some(text),
             _ => None,
         })
-        .chain(batch.project.iter_mut());
-    for text in texts {
-        if text.len() > history::MAX_TEXT {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        *text = match state.checked_name_text(std::mem::take(text)).await {
-            Ok(value) => value,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+        .chain(&batch.project);
+    if texts.any(|text| text.len() > history::MAX_TEXT) {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let path = state.database_path().map(|p| history::path(&p));
     let host = state.host_id().0.clone();

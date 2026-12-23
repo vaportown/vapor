@@ -1,11 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Running a child process within a deadline and an output limit, for landing. Plugins are
-//! gone: the registry below finds and runs nothing, and is here until its callers go.
+//! Running a child process within a deadline and an output limit, for landing. It is
+//! named after the plugins that it first ran.
 
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
@@ -68,25 +66,6 @@ impl Drop for OwnedHookGroup {
             let _ = self.signal(nix::sys::signal::Signal::SIGTERM);
             let _ = self.force_stop();
         }
-    }
-}
-
-/// An empty registry.
-#[derive(Debug, Clone, Default)]
-pub struct PluginRegistry {}
-
-impl PluginRegistry {
-    pub fn active_capability_plugin(&self, _capability: &str) -> Option<String> {
-        None
-    }
-
-    pub async fn invoke_json_action<Req: Serialize, Resp: DeserializeOwned>(
-        &self,
-        _capability: &str,
-        _request: &Req,
-        _max_timeout: Option<Duration>,
-    ) -> Option<Result<(String, Resp), String>> {
-        None
     }
 }
 

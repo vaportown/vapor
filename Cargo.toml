@@ -111,14 +111,6 @@ opt-level = 2
 [profile.dev.package.ring]
 opt-level = 2
 
-# QuickJS-NG's C sources build with the same flags in every profile, the release
-# image's own: how deep a program can recurse within its C stack limit depends on the
-# optimisation level, and debug info would also add frame pointers. Unoptimized, a 256 KiB stack
-# held only about twenty levels of recursion. The engine's assertions stay compiled in.
-[profile.dev.package.rquickjs-sys]
-opt-level = "z"
-debug = false
-
 # Property tests spend most of their time in proptest's own random source and value
 # trees, which are not generic and so build at this crate's level. Every case count,
 # debug assertion and overflow check in the calling crates stays as it is.
@@ -199,9 +191,6 @@ opt-level = 1
 [profile.test.package.vapor-os]
 opt-level = 1
 
-[profile.test.package.vapor-app-core]
-opt-level = 1
-
 [profile.test.package.regex-automata]
 opt-level = 2
 
@@ -216,11 +205,6 @@ strip = "symbols"
 
 [profile.release.package.vapor-core]
 opt-level = 2
-
-# The same flags as dev, written out so both profiles pin them (see the dev entry).
-[profile.release.package.rquickjs-sys]
-opt-level = "z"
-debug = false
 
 [profile.release.package.vapor-vt]
 opt-level = "s"

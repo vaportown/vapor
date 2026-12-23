@@ -19,7 +19,6 @@ const MAX_PARTS: usize = 8192;
 const MAX_TEXT: usize = MAX_BYTES * 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "surface", derive(uniffi::Enum))]
 pub enum MarkdownKind {
     Paragraph,
     Heading,
@@ -31,7 +30,6 @@ pub enum MarkdownKind {
 }
 
 #[derive(Debug, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "surface", derive(uniffi::Record))]
 pub struct MarkdownRun {
     pub text: String,
     pub strong: bool,
@@ -43,7 +41,6 @@ pub struct MarkdownRun {
 }
 
 #[derive(Debug, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "surface", derive(uniffi::Record))]
 pub struct MarkdownCell {
     pub runs: Vec<MarkdownRun>,
 }
@@ -51,7 +48,6 @@ pub struct MarkdownCell {
 /// A leaf with its list and quote context. Source coordinates are half-open
 /// UTF-8 byte ranges. The start offset also identifies this block within the body.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "surface", derive(uniffi::Record))]
 pub struct MarkdownBlock {
     pub kind: MarkdownKind,
     pub start: u64,
@@ -83,7 +79,6 @@ impl MarkdownBlock {
     }
 }
 
-#[cfg_attr(feature = "surface", uniffi::export)]
 pub fn markdown_document(source: &str) -> Vec<MarkdownBlock> {
     let doc = if source.len() <= MAX_BYTES {
         parse(source).unwrap_or_default()
@@ -95,7 +90,6 @@ pub fn markdown_document(source: &str) -> Vec<MarkdownBlock> {
 
 /// Preserve Markdown punctuation while showing characters that would alter
 /// direction, command spelling, or the terminal state.
-#[cfg_attr(feature = "surface", uniffi::export)]
 pub fn markdown_source(source: &str) -> String {
     visible(source, true)
 }
