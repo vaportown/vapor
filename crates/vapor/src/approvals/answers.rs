@@ -269,6 +269,11 @@ impl Offers {
         Some(key)
     }
 
+    /// The person has answered, and the keys for it aren't pressed yet.
+    pub(super) const fn answering(&self) -> bool {
+        self.press.is_some()
+    }
+
     fn current(&mut self, now: impl FnOnce() -> Option<u64>) -> bool {
         let (Some(offered), Some(press)) = (&self.offered, &self.press) else {
             return false;

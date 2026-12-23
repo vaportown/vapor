@@ -26,6 +26,7 @@ mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
 mod doubt;
+mod look;
 use delivery::{RolloutValidation, TranscriptWatch};
 mod keeper;
 mod mode;
@@ -793,6 +794,7 @@ struct LivePty {
     /// When a client shrunk by [`LivePty::force_redraw`] gets its size back.
     redraw_restore: Option<Instant>,
     doubts: doubt::Doubts,
+    looks: look::Looks,
     paid: paid::Paid,
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
@@ -1251,6 +1253,7 @@ impl LivePty {
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
+            looks: Default::default(),
             paid: Default::default(),
             resumed: None,
             forks: false,
@@ -1289,6 +1292,7 @@ impl LivePty {
         if !self.screen.frame_complete()
             || !self.screen.drawn_since_resize()
             || !self.output_current()
+            || self.looks.awaited()
         {
             // During a synchronized update the terminal keeps showing the
             // previous frame. Preserve its age only if that grid was on
@@ -2170,8 +2174,7 @@ impl LivePty {
             }
             match self.rx.try_recv() {
                 Ok(PtyEvent::Output(chunk)) => {
-                    host.write_all(&chunk)
-                        .and_then(|()| host.flush())
+                    self.show(host, &chunk)
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
                     self.absorb_observing(&chunk, answer_query, &mut |pty| {
@@ -3904,6 +3907,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The host's own resize makes the client redraw; no nudge is owed.
                     active.redraw_restore = None;
                     approver.withdraw_offer();
+                    active.look_ends(last_resize_check);
                     active.resize(size);
                     if let Some(rep) = pending_pty.as_mut() {
                         rep.resize(size);
@@ -3951,9 +3955,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_input = None;
                         warning_selection = None;
                     }
-                    host_out
-                        .write_all(&chunk)
-                        .and_then(|()| host_out.flush())
+                    active
+                        .show(&mut host_out, &chunk)
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     client_reported = limit_turns.absorb_output(
                         &mut active,
@@ -4093,8 +4096,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let (rest, ended) = output_after_exit(&active.rx, wait);
                         output_ended = ended;
                         for chunk in rest {
-                            let _ = host_out.write_all(&chunk);
-                            let _ = host_out.flush();
+                            let _ = active.show(&mut host_out, &chunk);
                             active.absorb(&chunk, false);
                             context.titles.feed(&chunk);
                         }
@@ -4170,6 +4172,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .unwrap_or(1);
                     break code;
                 }
+            }
+
+            // A request that the pane has no room for is read on a larger screen.
+            let at = Instant::now();
+            let occasion = look::Occasion {
+                at,
+                size: self.size.get(),
+                answering: approver.answering(at),
+                keys: router.input_generation(),
+                input: router.selection().generation,
+                typing: router
+                    .selection()
+                    .since_last()
+                    .is_some_and(|ago| ago < look::APART),
+                person: &router.input,
+            };
+            if active
+                .look(&mut host_out, &view, occasion)
+                .map_err(|e| format!("failed to write host output: {e}"))?
+            {
+                view = ScreenView::read(&active);
             }
 
             let latest = active
@@ -5791,7 +5814,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut step,
                     );
                 }
-                let ready = approver.menu_takes_keys(now);
+                if view.remembered || active.looks.on() {
+                    approver.leave_long_edit(&mut step, stamp);
+                }
+                // A key needs the whole menu on the client's screen.
+                let ready = approver.menu_takes_keys(now) && !view.remembered;
                 let again = || approver.press_again(now, frame, active.last_output, &active.modes);
                 if let Some(key) = step.keys.or_else(again) {
                     let mode = if !ready {
@@ -5810,6 +5837,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     &mut approver,
                                 );
                             });
+                            if approver.written_answer().is_some() {
+                                active.looks.answered();
+                            }
                         }
                         Some(mode) => step.records.extend(approver.set_mode(mode, stamp)),
                         None => approver.key_deferred_for_output(),
@@ -5826,7 +5856,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             && selection.current()
                             && approver.person_key_current(continuous_millis)
                     });
-                    approver.person_key_written(written);
+                    if approver.person_key_written(written) {
+                        active.looks.answered();
+                    }
                 }
                 if let Some((approval_id, prompt)) =
                     approver.dispatch_review(step.judge, visible && active.output_current())
@@ -6669,6 +6701,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // on. The request on its last screen is settled by what that screen shows, when all
         // of the client's output arrived and the screen is whole.
         host_tty::wait_if_ending();
+        active.look_over(&mut host_out);
         if let Some(recorder) = recovery {
             recorder.finish(&mut host_out);
         }
@@ -9033,6 +9066,8 @@ struct ScreenView {
     recap_card: bool,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
+    /// The screen shows only a part of that request. The rest is from a look at all of it.
+    remembered: bool,
     /// Claude Code's question about a conversation another account started.
     account_copy: Option<AccountCopyQuestion>,
     /// The client waits at a menu or a form that no reader above can name.
@@ -9054,6 +9089,7 @@ impl Default for ScreenView {
             model_change: false,
             recap_card: false,
             approval: None,
+            remembered: false,
             account_copy: None,
             menu: false,
             at_empty_prompt: false,
@@ -9143,6 +9179,7 @@ impl ScreenView {
                 model_change: false,
                 recap_card: false,
                 approval: None,
+                remembered: false,
                 account_copy: None,
                 menu: false,
                 at_empty_prompt: false,
@@ -9171,6 +9208,8 @@ impl ScreenView {
             pty.refused.set(true);
         }
         let dialog = vapor_vt::client_dialog_lines(provider, &lines);
+        let approval = vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines);
+        let whole = approval.as_ref().and_then(|menu| pty.looks.whole(menu));
         let view = Self {
             classification,
             dialog,
@@ -9179,7 +9218,8 @@ impl ScreenView {
                 && vapor_vt::codex_model_change_lines(&lines),
             recap_card: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_recap_card_lines(&lines),
-            approval: vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines),
+            remembered: whole.is_some(),
+            approval: whole.or(approval),
             account_copy: (pty.provider == ProviderKind::Claude)
                 .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
@@ -11456,6 +11496,7 @@ mod tests {
     mod free_resets;
     mod inbox;
     mod limit_record;
+    mod look;
     mod renderer;
     mod reopen;
     mod replies;
@@ -13863,6 +13904,7 @@ mod tests {
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
+            looks: Default::default(),
             paid: Default::default(),
             resumed: None,
             forks: false,

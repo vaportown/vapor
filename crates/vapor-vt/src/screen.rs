@@ -303,7 +303,9 @@ impl VtScreen {
                 self.states.pop();
             } else {
                 let scrolled = readable(self.grid.remove(0), &self.states.remove(0));
-                self.push_scrollback(scrolled);
+                if self.hidden.is_none() {
+                    self.push_scrollback(scrolled);
+                }
                 self.cursor_row = self.cursor_row.saturating_sub(1);
             }
         }
@@ -354,6 +356,18 @@ impl VtScreen {
     #[must_use]
     pub fn drawn_since_resize(&self) -> bool {
         self.resize_epoch != Some(self.screen_epoch)
+    }
+
+    /// Whether the child has drawn every row anew since the terminal's size last changed.
+    #[must_use]
+    pub fn redrawn(&self) -> bool {
+        self.drawn_since_resize() && self.stale_rows() == 0
+    }
+
+    /// Whether the child draws on the alternate screen, which it draws anew for each size.
+    #[must_use]
+    pub const fn alternate(&self) -> bool {
+        self.alternate
     }
 
     /// How many rows, from the top, reach to the last one that can still contain part of a
