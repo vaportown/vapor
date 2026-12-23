@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Resume a synthetic provider reply after each edit. No process, credit, or journal is needed.
+//! Synthetic Codex replies and a full pass with a disposable app server.
 
 use super::*;
 use vapor_proto::UsageSnapshot;
@@ -444,6 +444,188 @@ async fn an_enrollment_issues_a_single_offer_without_an_extra_usage_observation(
     ));
 }
 
+// Two sessions stop at one limit, and the second one reports it after the first one's claim
+// was confirmed.
+#[tokio::test]
+async fn a_late_report_of_the_old_limit_doesnt_close_the_new_week() {
+    use vapor_proto::{BasisPoints, QuotaWindow};
+    let now = DaemonState::now_secs();
+    let week = |used: u16, observed_at_secs: u64, resets: u64| UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    let (state, account, _) = fixture(None).await;
+    let id = &account.id;
+    let full = week(10_000, now - 60, now + 86_400);
+    state
+        .ledger()
+        .write()
+        .await
+        .update_account_usage(id, full)
+        .unwrap();
+    state.note_login_limit(id).await;
+    let (row, revision) = {
+        let ledger = state.ledger().read().await;
+        let row = ledger.get_account(id).cloned().unwrap();
+        (row, ledger.account_revision(id).unwrap())
+    };
+    let mut outcome = confirmed();
+    outcome.updated_usage = Some(week(0, now, now + 604_800));
+    let response = state
+        .finish_codex_reset(row, revision, Ok(outcome))
+        .await
+        .unwrap();
+    assert_eq!(response.status, ClaimResetStatus::Restored);
+    state.note_login_limit(id).await;
+    let after = state.account(id).await.unwrap();
+    assert_eq!(after.readiness, AccountReadiness::Ready);
+}
+
+fn codex_lease() -> AcquireLeaseRequest {
+    AcquireLeaseRequest {
+        session_id: vapor_proto::SessionId("one".into()),
+        host_id: HostId("local".into()),
+        provider: ProviderKind::Codex,
+        tier: vapor_proto::ModelTier::Standard,
+        exclude_accounts: vec![],
+        allow_model_fallback: false,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 60,
+    }
+}
+
+#[tokio::test]
+async fn a_session_can_report_a_new_limit_immediately_after_a_codex_reset() {
+    use vapor_proto::{BasisPoints, QuotaMarkKind, QuotaWindow, QuotaWindowName};
+    let (state, account, _) = fixture(None).await;
+    let id = &account.id;
+    let now = DaemonState::now_secs();
+    let request = codex_lease();
+    let report = || state.note_limit_seen(&request.session_id, id, ProviderKind::Codex, "limit");
+    let week = |used| UsageSnapshot {
+        observed_at_secs: now,
+        weekly: Some(QuotaWindow {
+            used,
+            resets_at_secs: Some(now + 604_800),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    {
+        let mut ledger = state.ledger().write().await;
+        ledger.acquire(&request, now, &Default::default()).unwrap();
+        ledger
+            .update_account_usage(id, week(BasisPoints::FULL))
+            .unwrap();
+    }
+    report().await.unwrap();
+    let limited = state.account(id).await.unwrap();
+    let revision = state.ledger().read().await.account_revision(id).unwrap();
+    let mut outcome = confirmed();
+    outcome.updated_usage = Some(week(BasisPoints::ZERO));
+    let result = state
+        .finish_codex_reset(limited, revision, Ok(outcome))
+        .await
+        .unwrap();
+    assert_eq!(result.status, ClaimResetStatus::Restored);
+
+    let restored = state.account(id).await.unwrap();
+    assert_eq!(restored.readiness, AccountReadiness::Ready);
+    let history = state.quota_history(Some(id), 0).unwrap();
+    report().await.unwrap();
+    assert_eq!(state.account(id).await.unwrap(), restored);
+    assert_eq!(
+        state.quota_history(Some(id), 0).unwrap().marks,
+        history.marks
+    );
+
+    // A fresh meter can fill in the very same second, on the same lease.
+    let mut new = week(BasisPoints::ZERO);
+    let end = now + 1_800;
+    new.five_hour = Some(QuotaWindow {
+        used: BasisPoints::FULL,
+        resets_at_secs: Some(end),
+        window_secs: 18_000,
+    });
+    state
+        .ledger()
+        .write()
+        .await
+        .update_account_usage(id, new)
+        .unwrap();
+    report().await.unwrap();
+    assert!(matches!(
+        state.account(id).await.unwrap().readiness,
+        AccountReadiness::Limited { resets_at_secs: Some(at), .. } if at == end
+    ));
+    let after = state.quota_history(Some(id), 0).unwrap();
+    assert_eq!(after.marks.len(), history.marks.len() + 1);
+    assert!(
+        after
+            .marks
+            .iter()
+            .any(|m| m.kind == QuotaMarkKind::LimitReached
+                && m.window == Some(QuotaWindowName::FiveHour))
+    );
+}
+
+#[tokio::test]
+async fn a_codex_reset_only_covers_reports_from_the_old_leases_and_reading() {
+    let (state, account, revision) = fixture(None).await;
+    let id = &account.id;
+    let now = DaemonState::now_secs();
+    let request = codex_lease();
+    let mut ledger = state.ledger().write().await;
+    let reading = |observed_at_secs| UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints::ZERO,
+            resets_at_secs: Some(now + 604_800),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    ledger.update_account_usage(id, reading(now)).unwrap();
+    let lease = ledger.acquire(&request, now, &Default::default()).unwrap();
+    let notes = state.resets();
+    notes.codex_restored(&ledger, id, revision, now);
+    let covered = |ledger: &PoolLedger, at| {
+        notes.covers_codex_report(
+            ledger,
+            ledger.get_account(id).unwrap(),
+            Some(&request.session_id),
+            at,
+        )
+    };
+    assert!(covered(&ledger, now));
+    assert!(!covered(&ledger, now + 15));
+    let ledger_token = ledger
+        .acquire(&request, now, &Default::default())
+        .unwrap()
+        .token;
+    assert!(!covered(&ledger, now));
+    ledger.release(lease.token).unwrap();
+    assert!(!covered(&ledger, now));
+    notes.codex_restored(&ledger, id, revision, now);
+    assert!(covered(&ledger, now));
+    ledger.update_account_usage(id, reading(now + 1)).unwrap();
+    assert!(!covered(&ledger, now + 1));
+    notes.codex_restored(&ledger, id, revision, now + 1);
+    assert!(covered(&ledger, now + 1));
+    let reenrolled = ledger.get_account(id).unwrap().clone();
+    ledger.release(ledger_token).unwrap();
+    ledger.remove_account(id, false).unwrap();
+    ledger.upsert_account(reenrolled);
+    let row = ledger.get_account(id).unwrap();
+    assert!(!notes.covers_codex_report(&ledger, row, None, now + 1));
+}
+
 // A confirmed claim that empties a full week is kept as a claimed reset; a limit a
 // session reports names the window that was full.
 #[tokio::test]
@@ -499,46 +681,133 @@ async fn a_confirmed_claim_and_a_reported_limit_enter_the_quota_history() {
     assert_eq!(history.summaries[0].limits_reached, 1);
 }
 
-// Two sessions stop at one limit, and the second one reports it after the first one's claim
-// was confirmed.
+// The full probe must offer a banked Codex credit even without Vapor Browser.
+#[cfg(unix)]
 #[tokio::test]
-async fn a_late_report_of_the_old_limit_doesnt_close_the_new_week() {
-    use vapor_proto::{BasisPoints, QuotaWindow};
-    let now = DaemonState::now_secs();
-    let week = |used: u16, observed_at_secs: u64, resets: u64| UsageSnapshot {
-        observed_at_secs,
-        weekly: Some(QuotaWindow {
-            used: BasisPoints(used),
-            resets_at_secs: Some(resets),
-            window_secs: 604_800,
-        }),
-        ..Default::default()
-    };
-    let (state, account, _) = fixture(None).await;
-    let id = &account.id;
-    let full = week(10_000, now - 60, now + 86_400);
+async fn a_full_probe_asks_about_a_held_codex_login_without_spending_its_credit() {
+    use vapor_proto::home::{Given, Reply};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (state, mut row, _) = fixture(Some(home.join("pool.json"))).await;
+    let state = state.with_home_dir(home.to_owned());
+    let profile = home.join(".codex");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join("auth.json"), "{}\n").unwrap();
+    row.config_dir = Some(profile.to_string_lossy().into_owned());
+    let id = row.id.clone();
+    state.upsert_account(row).await.unwrap();
+    state.hold_account(&id, "travel".into()).await.unwrap();
+
+    let bin = home.join("codex");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) result='{}' ;;
+    *'"method":"account/read"'*) result='{"account":{"type":"chatgpt","email":"seat@example.test"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        result='{"ordinaryUsageAllowed":false,"rateLimits":{"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":END}},"rateLimitResetCredits":{"credits":[{"creditId":"free","status":"available","resetType":"codexRateLimits"}]}}' ;;
+    *'"method":"account/rateLimitResetCredit/consume"'*) touch "${0%/*}/consumed"; exit 1 ;;
+    *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+    let end = DaemonState::now_secs() + 3 * 86_400;
+    vapor_test_support::write_executable(&bin, script.replace("END", &end.to_string()), 0o755);
     state
-        .ledger()
-        .write()
+        .probe_local_usage_with_home_and_bins(home, "missing", "missing", bin.to_str().unwrap())
         .await
-        .update_account_usage(id, full)
         .unwrap();
-    state.note_login_limit(id).await;
-    let (row, revision) = {
-        let ledger = state.ledger().read().await;
-        let row = ledger.get_account(id).cloned().unwrap();
-        (row, ledger.account_revision(id).unwrap())
+    let mut items = crate::home::needs::read(&state);
+    assert_eq!(items.len(), 1, "{items:?}");
+    let item = items.remove(0);
+    assert!(item.text.contains("Codex") && item.text.contains("free reset"));
+    let Reply::One { answers } = item.reply else {
+        panic!("missing choice")
     };
-    let mut outcome = confirmed();
-    outcome.updated_usage = Some(week(0, now, now + 604_800));
-    let response = state
-        .finish_codex_reset(row, revision, Ok(outcome))
+    assert_eq!(
+        answers.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        ["approve", "dismiss"]
+    );
+    let revision = state.ledger().read().await.account_revision(&id).unwrap();
+    let observed = [(id.clone(), revision)];
+    state.auto_claim_resets(&observed, "never-started").await;
+    let repeated = crate::home::needs::read(&state);
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0].id, item.id);
+    assert_eq!(repeated[0].seen, item.seen);
+    crate::home::needs::answer(&state, item.id, item.seen, Given::One("dismiss".into()))
+        .await
+        .ok()
+        .unwrap();
+    state.auto_claim_resets(&observed, "never-started").await;
+    assert!(crate::home::needs::read(&state).is_empty());
+    assert!(matches!(
+        state.account(&id).await.unwrap().readiness,
+        AccountReadiness::Held { .. }
+    ));
+    assert!(!home.join("consumed").exists());
+    assert!(!home.join("codex-resets.json").exists());
+}
+
+#[tokio::test]
+async fn with_claims_off_codex_asks_once_and_only_for_a_full_week() {
+    use vapor_proto::home::Given;
+    use vapor_proto::{BasisPoints, QuotaWindow, settings::Setting};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut row, _) = fixture(Some(dir.path().join("pool.json"))).await;
+    let state = state.with_home_dir(dir.path().to_owned());
+    crate::settings::set(&state, [(Setting::ClaimResets, false)].into(), false)
         .await
         .unwrap();
-    assert_eq!(response.status, ClaimResetStatus::Restored);
-    state.note_login_limit(id).await;
-    let after = state.account(id).await.unwrap();
-    assert_eq!(after.readiness, AccountReadiness::Ready);
+    assert!(!state.claims_resets());
+    let id = row.id.clone();
+    let now = DaemonState::now_secs();
+    let full = |secs| QuotaWindow {
+        used: BasisPoints::FULL,
+        resets_at_secs: Some(now + secs),
+        window_secs: secs,
+    };
+    let banked = crate::home::usage::Banked {
+        ends: vec![None],
+        by_vapor: true,
+    };
+    state.usage_notes().bank(&id, banked);
+    for (days, failed, count) in [(0, false, 0), (7, true, 0), (7, false, 1), (7, false, 0)] {
+        let trouble = if failed {
+            [(id.clone(), "Codex did not reply".into())].into()
+        } else {
+            Default::default()
+        };
+        state.usage_trouble().note(trouble, None);
+        row.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: (days > 0).then(|| full(days * 86_400)),
+            five_hour: Some(full(18_000)),
+            earned_reset_available: true,
+            ..Default::default()
+        });
+        state.upsert_account(row.clone()).await.unwrap();
+        let revision = state.ledger().read().await.account_revision(&id).unwrap();
+        state
+            .auto_claim_resets(&[(id.clone(), revision)], "never-started")
+            .await;
+        let mut items = crate::home::needs::read(&state);
+        assert_eq!(items.len(), count);
+        if count == 1 {
+            let item = items.remove(0);
+            assert!(item.text.contains("Codex") && item.text.contains("Automatic claims are off"));
+            let dismiss = Given::One("dismiss".into());
+            crate::home::needs::answer(&state, item.id, item.seen, dismiss)
+                .await
+                .ok()
+                .unwrap();
+        }
+    }
+    assert!(!dir.path().join("codex-resets.json").exists());
 }
 
 // Claude's offers become a question for a login that Vapor doesn't use.

@@ -3,7 +3,8 @@
 
 //! Sends the screen's state once, then what changes.
 
-use super::{read, recent::Eyes};
+use super::read;
+use super::recent::{Eyes, News};
 use crate::events_v2::Guard;
 use crate::http::Peer;
 use crate::state::DaemonState;
@@ -76,7 +77,7 @@ pub(super) async fn open(
 /// connection drops this when the screen closes.
 pub(super) struct Feed {
     wake: watch::Receiver<u64>,
-    /// These hold the words of the sessions in view, so `sent` has none.
+    /// These hold the words and the live lines of what is in view, so `sent` has none.
     eyes: Eyes,
     state: DaemonState,
     sent: Option<Home>,
@@ -103,14 +104,15 @@ impl Feed {
                     // Even on a quiet machine, the last closed session ages out of the row.
                     () = tokio::time::sleep_until(self.looked + Duration::from_secs(60)),
                         if sent.recently_closed > 0 => {},
-                    recent = self.eyes.news() => {
-                        if recent.is_empty() {
+                    News { recent, live } = self.eyes.news() => {
+                        if recent.is_empty() && live.is_empty() {
                             continue;
                         }
                         sent.version += 1;
                         return Some(HomeEvent::Change(Box::new(HomeChange {
                             version: sent.version,
                             recent,
+                            live,
                             ..HomeChange::default()
                         })));
                     },
@@ -125,14 +127,26 @@ impl Feed {
             let mut home = crate::blocking::run(move || read(&state)).await.ok()?;
             // Withdraw the old reason with the new request, even during a slow read.
             home.recent = self.eyes.clear_moved();
-            if let Some(mut event) = event(self.sent.as_ref(), &mut home) {
+            let live = self.eyes.sessions(&home.sessions);
+            let mut event = event(self.sent.as_ref(), &mut home);
+            if event.is_none() && !live.is_empty() {
+                event = Some(HomeEvent::Change(Box::new(HomeChange {
+                    version: home.version,
+                    ..HomeChange::default()
+                })));
+            }
+            if let Some(mut event) = event {
                 match &mut event {
-                    HomeEvent::All(all) => all.recent.extend(self.eyes.all()),
+                    HomeEvent::All(all) => {
+                        all.recent.extend(self.eyes.all());
+                        all.live = self.eyes.all_live();
+                    }
                     HomeEvent::Change(change) => {
                         // Removing a session already removes its words.
                         let gone = &change.gone;
                         self.eyes.forget(gone);
                         change.recent.retain(|r| !gone.contains(&r.session));
+                        change.live = live;
                     }
                 }
                 home.recent.clear();

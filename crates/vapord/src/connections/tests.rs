@@ -120,6 +120,30 @@ async fn a_request_from_inside_a_running_session_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// It starts a program with any words, in any folder.
+#[tokio::test]
+async fn only_the_person_opens_what_they_type_in_rex() {
+    use vapor_proto::home::ACT;
+    let state = daemon_with_a_session(std::process::id()).await;
+    let (outside, inside) = (Peer::Process(1), Peer::Process(std::process::id()));
+    let run = json!({"do": "run", "client": "claude", "args": ["-c"], "folder": "/no/such"});
+    let (wrapper, agent) = state
+        .tokens()
+        .issue("wrapper-1", "report")
+        .unwrap()
+        .unwrap();
+    for (token, peer) in [(&*wrapper, outside), (&agent, outside), ("t", inside)] {
+        let (status, _) = send(&state, ("POST", ACT), Some(token), peer, &run).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    // For the person, only the folder is wrong.
+    let (status, said) = post(&state, ACT, outside, run).await;
+    assert_eq!(
+        (status, &said["say"]),
+        (StatusCode::OK, &json!("There is no folder /no/such."))
+    );
+}
+
 // The program that asks is this test, and its session's wrapper is the process above it.
 #[cfg(unix)]
 #[tokio::test]
