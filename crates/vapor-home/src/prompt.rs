@@ -1039,6 +1039,16 @@ impl Part for Prompt {
         self.insert_paste(text, home, cx, false)
     }
 
+    fn start_on(&mut self, login: &str, home: &Home) {
+        let Some(login) = home.usage.logins.iter().find(|other| other.id == login) else {
+            return;
+        };
+        self.pick.login = Some(login.id.clone());
+        if self.pick.named(home).is_none() {
+            self.pick.take(&Word::Client(login.client), home);
+        }
+    }
+
     fn edited(&mut self, text: String, home: &Home, _cx: &Cx) -> Did {
         // Editors end a file with a line end.
         let text = text.strip_suffix('\n').unwrap_or(&text);
@@ -2402,6 +2412,33 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("enter");
         assert!(t.sent.is_empty());
         assert_eq!(t.line(), "Claude A has no room for Opus.");
+    }
+
+    #[test]
+    fn a_login_chosen_on_its_page_goes_with_what_is_typed_there() {
+        let mut t = Try::empty();
+        t.press("fix space it");
+        let codex = t
+            .home
+            .usage
+            .logins
+            .iter()
+            .find(|l| l.client == Client::Codex);
+        let codex = codex.unwrap().id.clone();
+        for login in [&*codex, "claude-a"] {
+            t.prompt.start_on(login, &t.home);
+            let choice = t.prompt.pick.choice(&t.home);
+            assert_eq!(choice.login.as_deref(), Some(login));
+            assert_eq!(t.text(), "fix it");
+        }
+        // It keeps a model that the login runs.
+        t.prompt.pick.target = Some(Target::Model(Family::Sonnet));
+        t.prompt.start_on("claude-b", &t.home);
+        let choice = t.prompt.pick.choice(&t.home);
+        assert_eq!(choice.target, Target::Model(Family::Sonnet));
+        assert_eq!(choice.login.as_deref(), Some("claude-b"));
+        t.prompt.start_on("gone", &t.home);
+        assert_eq!(t.prompt.pick.choice(&t.home), choice);
     }
 
     // ---- Earlier prompts ----

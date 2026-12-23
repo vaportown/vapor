@@ -834,6 +834,7 @@ fn logins() -> Vec<Login> {
             claim_by: used_most.then(|| on(10, 9)),
             claims_itself: used_most,
             sign_in_expires: used_most.then(|| on(5, 15)),
+            uses: None,
             changed: used_most.then(|| Change {
                 what: Changed::SignedIn,
                 by: None,

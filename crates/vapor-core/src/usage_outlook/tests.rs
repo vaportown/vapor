@@ -777,6 +777,7 @@ fn a_clients_share_leaves_out_logins_that_nothing_can_use() {
         claim_by: None,
         claims_itself: false,
         sign_in_expires: None,
+        uses: None,
         changed: None,
         week: None,
         day: None,

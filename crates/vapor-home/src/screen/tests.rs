@@ -157,6 +157,10 @@ impl Part for FakePart {
         self.hear(format!("{:?}", key.code)).unwrap_or(default)
     }
 
+    fn start_on(&mut self, login: &str, _home: &Home) {
+        self.note(format!("start on {login}"));
+    }
+
     fn take_back(&mut self, asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
         self.note(format!("take back {}", asked.is_some()));
     }
@@ -297,6 +301,7 @@ fn home() -> Home {
         claim_by: None,
         claims_itself: false,
         sign_in_expires: None,
+        uses: None,
         changed: None,
         week: None,
         day: None,
@@ -1095,6 +1100,18 @@ fn an_open_list_never_hides_the_highlight() {
     stage.parts[PROMPT].answer(there);
     stage.press(Code::Tab, 1_000);
     assert!(stage.text().contains(&" ▸ Add a login".to_owned()));
+}
+
+#[test]
+fn a_login_chosen_in_the_usage_goes_to_the_prompt() {
+    let mut stage = Stage::new();
+    stage.screen.focus = Which::Usage;
+    stage.parts[PROMPT].heard();
+    stage.parts[USAGE].answer(Did::And(Then::StartOn("claude-a".into())));
+    stage.press(Code::Enter, 1_000);
+    assert_eq!(stage.screen.focus, Which::Prompt);
+    let heard = stage.parts[PROMPT].heard();
+    assert!(heard.contains(&"start on claude-a".to_owned()), "{heard:?}");
 }
 
 fn away(words: &str, stuck: bool) -> FromDaemon {

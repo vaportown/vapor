@@ -116,35 +116,40 @@ fn list(here: &Path, there: &Path, renamed: &Renamed) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         text => text,
     };
-    let (ours, theirs) = (read(here)?, read(there)?);
-    let mut lines = String::new();
-    let mut is_new = false;
-    for line in ours.lines().filter(|line| !line.trim().is_empty()) {
-        let mut line = line.trim_end().to_owned();
-        for (old, new) in renamed {
-            line = line.replace(&format!("]({old})"), &format!("]({new})"));
+    let (mut ours, theirs) = (read(here)?, read(there)?);
+    for (old, new) in renamed {
+        ours = ours.replace(&format!("]({old})"), &format!("]({new})"));
+    }
+    let mut more = String::new();
+    if theirs.is_empty() {
+        more = ours;
+    } else {
+        let mut is_new = false;
+        for line in ours.lines().filter(|line| !line.trim().is_empty()) {
+            // A line that is set in belongs to the one before.
+            if !line.starts_with([' ', '\t']) {
+                let note = line
+                    .split_once("](")
+                    .and_then(|(_, note)| note.split_once(')'));
+                is_new = match note {
+                    Some((note, _)) => !theirs.contains(&format!("]({note})")),
+                    None => !theirs
+                        .lines()
+                        .any(|other| other.trim_end() == line.trim_end()),
+                };
+            }
+            if is_new {
+                more.push_str(line);
+                more.push('\n');
+            }
         }
-        // A line that is set in belongs to the one before.
-        if !line.starts_with([' ', '\t']) {
-            is_new = match line
-                .split_once("](")
-                .and_then(|(_, note)| note.split_once(')'))
-            {
-                Some((note, _)) => !theirs.contains(&format!("]({note})")),
-                None => !theirs.lines().any(|other| other.trim_end() == line),
-            };
-        }
-        if is_new {
-            lines.push_str(&line);
-            lines.push('\n');
+        if !more.is_empty() && !theirs.ends_with('\n') {
+            more.insert(0, '\n');
         }
     }
-    if lines.is_empty() {
+    if more.is_empty() {
         return Ok(());
     }
-    if !theirs.is_empty() && !theirs.ends_with('\n') {
-        lines.insert(0, '\n');
-    }
     // A session can write there at the same moment. This only adds to what it wrote.
-    private_file::open(there, Create::Append)?.write_all(lines.as_bytes())
+    private_file::open(there, Create::Append)?.write_all(more.as_bytes())
 }

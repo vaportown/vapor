@@ -1905,6 +1905,10 @@ impl Screen {
             match then {
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => self.move_to(which),
+                Then::StartOn(login) => {
+                    self.parts[Which::Prompt as usize].start_on(&login, &self.home);
+                    self.move_to(Which::Prompt);
+                }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),

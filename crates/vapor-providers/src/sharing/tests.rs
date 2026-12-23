@@ -189,7 +189,8 @@ fn a_login_gets_the_first_ones_files_and_has_its_own_back_afterwards() {
             (MEMORY, "second"),
         ],
     );
-    let (first, second) = (files(&two.first), files(&two.second));
+    let (mut first, second) = (files(&two.first), files(&two.second));
+    first.insert(MEMORY.into(), "first\nsecond\n".into());
 
     two.share().unwrap();
     let links = [
@@ -214,11 +215,7 @@ fn a_login_gets_the_first_ones_files_and_has_its_own_back_afterwards() {
         };
         assert_eq!(read(&two.second, &kept), *text, "{kept}");
     }
-    assert_eq!(
-        files(&two.first),
-        first,
-        "nothing changes in the first login"
-    );
+    assert_eq!(files(&two.first), first, "it only got a note");
     assert!(two.own().names.is_empty(), "{:?}", two.own());
 
     // A second time changes nothing.
@@ -839,11 +836,11 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
 
     let words = ["--resume", "11111111-2222-3333-4444-555555555555"];
     let first = two.start_as(Sharing::Undecided, "claude", "work", &words);
-    let before = seen(&two.first, &project, &first);
-    assert_ne!(seen(&two.second, &project, &first), before);
+    let before = |folder| seen(folder, &project, &first);
+    assert_ne!(before(&two.second), before(&two.first));
     two.share().unwrap();
     let moved = two.start_in("work", &words);
-    assert_eq!(seen(&two.second, &project, &moved), before);
+    assert_eq!(seen(&two.second, &project, &moved), before(&two.first));
     // Who the person is there, and what they did there, stays apart.
     for (place, text) in own {
         assert_eq!(read(&two.second, place), text);

@@ -3,16 +3,16 @@
 
 use super::*;
 use crate::home::needs;
-use crate::home::usage::tests::login;
+use crate::home::usage::{act, tests::login};
 use std::fs;
 use std::time::Duration;
 use tempfile::TempDir;
 use vapor_proto::HostId;
-use vapor_proto::home::{Given, Reply};
+use vapor_proto::home::{Given, LoginAct, Reply};
 
-type Files<'a> = &'a [(&'a str, &'a str)];
+type Texts<'a> = &'a [(&'a str, &'a str)];
 
-const RULES: Files = &[
+const RULES: Texts = &[
     ("CLAUDE.md", "First."),
     ("skills/review/SKILL.md", "First."),
 ];
@@ -24,7 +24,7 @@ struct Bed {
 }
 
 impl Bed {
-    async fn new(first: Files<'_>) -> Self {
+    async fn new(first: Texts<'_>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let state = DaemonState::new(Default::default(), None, None);
         let state = state.with_home_dir(home.path().to_owned());
@@ -33,7 +33,7 @@ impl Bed {
         bed
     }
 
-    async fn add(&self, id: &str, folder: Option<&str>, files: Files<'_>) {
+    async fn add(&self, id: &str, folder: Option<&str>, files: Texts<'_>) {
         let place = self.home.path().join(folder.unwrap_or(".claude"));
         fs::create_dir_all(&place).unwrap();
         for (name, text) in files {
@@ -76,6 +76,31 @@ impl Bed {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
+    /// Starts a session on this login, and none of the `others`.
+    async fn session(&self, id: &str, others: &[&str]) -> vapor_proto::LeaseToken {
+        let request = serde_json::from_value(serde_json::json!({
+            "session_id": id, "host_id": self.state.host_id(), "provider": "claude",
+            "tier": "standard", "exclude_accounts": others, "allow_model_fallback": false,
+            "allow_cross_provider": false, "has_queued_images": false, "ttl_secs": 3600,
+        }));
+        let lease = self.state.acquire_lease(request.unwrap()).await.unwrap();
+        let lease = lease.unwrap();
+        assert_eq!(lease.account_id.0, id);
+        lease.token
+    }
+
+    /// Presses a button on the login's page.
+    async fn act(&self, id: &str, what: LoginAct) {
+        act(&self.state, id.into(), what).await.ok().unwrap();
+    }
+
+    /// What the login's page says.
+    fn page(&self, id: &str) -> Option<Uses> {
+        let logins = crate::home::usage::read(&self.state).logins;
+        let login = logins.into_iter().find(|login| login.id == id);
+        login.unwrap().uses
+    }
+
     async fn uses(&self, id: &str) -> String {
         let row = self.state.account(&AccountId(id.into())).await.unwrap();
         match row.sharing() {
@@ -93,7 +118,7 @@ impl Bed {
 #[tokio::test(start_paused = true)]
 async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() {
     let bed = Bed::new(RULES).await;
-    let own: Files = &[
+    let own: Texts = &[
         ("CLAUDE.md", "Work."),
         ("skills/review/SKILL.md", "Work."),
         ("skills/plan/SKILL.md", "Work."),
@@ -135,19 +160,9 @@ async fn the_files_of_a_login_change_once_no_session_runs_there() {
     bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
         .await;
     bed.add("claude:made", Some(made), &[]).await;
-    let mut leases = Vec::new();
-    for others in [
-        ["claude:first", "claude:made"],
-        ["claude:first", "claude:work"],
-    ] {
-        let request = serde_json::from_value(serde_json::json!({
-            "session_id": others[1], "host_id": bed.state.host_id(), "provider": "claude",
-            "tier": "standard", "exclude_accounts": others, "allow_model_fallback": false,
-            "allow_cross_provider": false, "has_queued_images": false, "ttl_secs": 3600,
-        }));
-        let lease = bed.state.acquire_lease(request.unwrap()).await.unwrap();
-        leases.push(lease.unwrap().token);
-    }
+    let (work, vapor) = ("claude:work", "claude:made");
+    let work = bed.session(work, &["claude:first", vapor]).await;
+    let vapor = bed.session(vapor, &["claude:first", "claude:work"]).await;
     look(&bed.state).await;
     bed.press("Use them").await;
     // The person has decided, so nobody asks again.
@@ -158,12 +173,117 @@ async fn the_files_of_a_login_change_once_no_session_runs_there() {
     assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
     assert!(!bed.home.path().join(made).join("CLAUDE.md").exists());
 
-    for (lease, folder) in leases.into_iter().zip(["work", made]) {
+    let soon = Uses {
+        files: Files::Shared,
+        first: Some("claude:first".into()),
+        waits: true,
+    };
+    assert_eq!(bed.page("claude:work"), Some(soon));
+    for (lease, folder) in [(work, "work"), (vapor, made)] {
         bed.state.release_lease(lease).await.unwrap();
         bed.settle().await;
         assert_eq!(bed.read(&format!("{folder}/CLAUDE.md")), "First.");
     }
     assert_eq!(bed.read("work/before-sharing/CLAUDE.md"), "Work.");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_login_kept_separate_has_its_own_files_back_until_it_shares_again() {
+    let bed = Bed::new(RULES).await;
+    let own: Texts = &[("CLAUDE.md", "Work."), ("skills/plan/SKILL.md", "Work.")];
+    bed.add("claude:work", Some("work"), own).await;
+    look(&bed.state).await;
+    bed.press("Use them").await;
+    let first = || Some("claude:first".to_owned());
+    let page = |files, waits| {
+        Some(Uses {
+            files,
+            first: first(),
+            waits,
+        })
+    };
+    assert_eq!(bed.page("claude:work"), page(Files::Shared, false));
+    let own_page = Uses {
+        files: Files::Own,
+        first: None,
+        waits: false,
+    };
+    assert_eq!(bed.page("claude:first"), Some(own_page));
+
+    // Sessions stop moving at once. The files under a running one change when it is over.
+    let session = bed.session("claude:work", &["claude:first"]).await;
+    bed.act("claude:work", LoginAct::KeepSeparate).await;
+    assert_eq!(bed.uses("claude:work").await, "separate");
+    assert_eq!(bed.page("claude:work"), page(Files::Separate, true));
+    assert_eq!(bed.read("work/CLAUDE.md"), "First.");
+    bed.state.release_lease(session).await.unwrap();
+    bed.settle().await;
+    assert_eq!(bed.page("claude:work"), page(Files::Separate, false));
+    for (file, text) in own {
+        assert_eq!(bed.read(&format!("work/{file}")), *text);
+    }
+    assert!(!bed.home.path().join("work/skills/review").exists());
+    assert!(bed.asked().is_empty());
+
+    bed.act("claude:work", LoginAct::Share).await;
+    assert_eq!(bed.page("claude:work"), page(Files::Shared, false));
+    assert_eq!(bed.read("work/CLAUDE.md"), "First.");
+    assert_eq!(bed.read("work/before-sharing/CLAUDE.md"), "Work.");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_others_get_their_own_back_when_the_first_login_is_kept_separate() {
+    let bed = Bed::new(RULES).await;
+    for (id, folder) in [("claude:b", "b"), ("claude:c", "c")] {
+        bed.add(id, Some(folder), &[("CLAUDE.md", folder)]).await;
+    }
+    look(&bed.state).await;
+    bed.press("Use them").await;
+    assert_eq!(bed.read("c/CLAUDE.md"), "First.");
+
+    bed.act("claude:first", LoginAct::KeepSeparate).await;
+    let page = |files, first: Option<&str>| {
+        Some(Uses {
+            files,
+            first: first.map(str::to_owned),
+            waits: false,
+        })
+    };
+    for folder in ["b", "c"] {
+        assert_eq!(bed.uses(&format!("claude:{folder}")).await, "its own");
+        assert_eq!(bed.read(&format!("{folder}/CLAUDE.md")), folder);
+    }
+    assert_eq!(bed.read(".claude/CLAUDE.md"), "First.");
+    assert_eq!(bed.page("claude:first"), page(Files::Separate, None));
+    // Now these two could share with each other.
+    assert_eq!(bed.page("claude:b"), page(Files::Own, None));
+    assert_eq!(bed.page("claude:c"), page(Files::Own, Some("claude:b")));
+    bed.act("claude:c", LoginAct::Share).await;
+    assert_eq!(bed.read("c/CLAUDE.md"), "b");
+
+    // The person's own login never takes the files of another one.
+    bed.act("claude:first", LoginAct::Share).await;
+    assert_eq!(bed.uses("claude:first").await, "undecided");
+    assert_eq!(bed.read(".claude/CLAUDE.md"), "First.");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_only_login_of_a_client_shares_with_nobody() {
+    let bed = Bed::new(RULES).await;
+    look(&bed.state).await;
+    assert_eq!(bed.page("claude:first"), None);
+    // The person took the first login out of Vapor, and its folder is there.
+    bed.add("claude:new", Some(".config/vapor/profiles/claude/1"), &[])
+        .await;
+    let first = AccountId("claude:first".into());
+    bed.state.remove_account(&first, true).await.unwrap();
+    look(&bed.state).await;
+    let uses = Uses {
+        files: Files::Shared,
+        first: Some("~/.claude".into()),
+        waits: false,
+    };
+    assert_eq!(bed.page("claude:new"), Some(uses));
 }
 
 #[tokio::test(start_paused = true)]
@@ -297,7 +417,7 @@ async fn a_failure_changes_nothing_and_says_why() {
     let asked = bed.asked();
     assert_eq!(asked.len(), 1, "{asked:?}");
     let why = "Claude work keeps its own instructions\n\
-               Vapor couldn't replace them and will try again: ";
+               Vapor couldn't change its files and will try again: ";
     assert!(asked[0].starts_with(why), "{asked:?}");
     assert!(
         asked[0].ends_with("settings.json can't be read"),

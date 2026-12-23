@@ -15,7 +15,7 @@ use vapor_core::ranking::{
     reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
-use vapor_proto::home::{Change, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Window};
+use vapor_proto::home::{Change, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Uses, Window};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
@@ -42,6 +42,8 @@ pub(super) struct Facts {
     pub journal: Option<(PathBuf, Option<SystemTime>)>,
     /// What the person or a session did with a login last.
     pub changed: BTreeMap<AccountId, Change>,
+    /// Whose instructions and tools a login has.
+    pub uses: BTreeMap<AccountId, Uses>,
     /// Vapor claims free resets by itself.
     pub claims: bool,
     /// A mission is active, and its manager's reserve is held back.
@@ -139,6 +141,7 @@ impl Facts {
                     .facets
                     .get(crate::claude_login::FACET)
                     .and_then(|facet| facet["expires_at_secs"].as_u64()),
+                uses: self.uses.get(&row.id).cloned(),
                 changed: self.changed.get(&row.id).cloned(),
                 week: curves::week(&meter, now),
                 day: curves::day(&meter, now),

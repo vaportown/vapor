@@ -11,7 +11,9 @@ use crate::resets::{YES, item};
 use crate::state::DaemonState;
 use std::io;
 use std::path::{Path, PathBuf};
+use vapor_core::usage_outlook::series;
 use vapor_notify::Content;
+use vapor_proto::home::{Files, Uses};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind, Sharing};
 use vapor_providers::claude_auth::same_folder;
 use vapor_providers::model_cache::client as shown;
@@ -34,10 +36,8 @@ struct Open {
     ask: Vec<(AccountRecord, Own)>,
 }
 
-/// What to write down for a login: the folder whose files it uses, or none when it keeps its own.
-type Decided = (AccountId, Option<PathBuf>);
-
-/// Brings the files of the logins in line with what was decided, and asks about the others.
+/// Asks about the logins that nobody has decided about, and brings the files of the others in
+/// line with what was decided.
 pub(super) async fn look(state: &DaemonState) {
     let turn = state.usage_notes().files.lock().await;
     let here = state.clone();
@@ -46,26 +46,30 @@ pub(super) async fn look(state: &DaemonState) {
         let mut decided = Vec::new();
         for client in CLIENTS {
             let open = open(&logins, client, &home);
-            for login in &logins {
-                if let Sharing::With(from) = login.sharing()
-                    && login.provider == client
-                {
-                    link(&here, login, Path::new(from), &logins);
-                }
-            }
-            for login in &open.alike {
-                link(&here, login, &open.from, &logins);
-                decided.push((login.id.clone(), Some(open.from.clone())));
-            }
             let key = format!("{ASKED}{}", client.as_str());
             match question(&open, &logins, &home) {
                 Some(content) => tell(&here, &key, content),
                 None => settle(&here, &key),
             }
+            decided.extend(with(open.alike, &open.from));
         }
         Some(decided)
     });
-    write_down(state, decided.await.ok().flatten()).await;
+    save(state, decided.await.ok().flatten()).await;
+    let here = state.clone();
+    let uses = blocking::run(move || {
+        let (home, logins) = known(&here)?;
+        for login in &logins {
+            arrange(&here, login, &logins);
+        }
+        let uses = |login: &AccountRecord| Some((login.id.clone(), uses(login, &logins, &home)?));
+        Some(logins.iter().filter_map(uses).collect())
+    });
+    if let Some(uses) = uses.await.ok().flatten()
+        && state.usage_notes().note_uses(uses)
+    {
+        crate::home::touch(state);
+    }
     drop(turn);
 }
 
@@ -89,12 +93,48 @@ async fn decide(state: &DaemonState, client: ProviderKind, yes: bool) {
     let decided = blocking::run(move || {
         let (home, logins) = known(&here)?;
         let open = open(&logins, client, &home);
-        let from = yes.then_some(open.from);
-        let decided = open.ask.into_iter();
-        Some(decided.map(|(login, _)| (login.id, from.clone())).collect())
+        let ask = open.ask.into_iter().map(|(login, _)| login);
+        Some(match yes {
+            true => with(ask, &open.from),
+            false => ask.map(|login| now(login, Sharing::Kept)).collect(),
+        })
     });
-    write_down(state, decided.await.ok().flatten()).await;
+    save(state, decided.await.ok().flatten()).await;
     drop(turn);
+}
+
+/// The person lets a login share with the others of its client, or keeps it separate. Those
+/// that use its files then get their own back.
+pub(super) async fn change(state: &DaemonState, id: AccountId, shares: bool) -> io::Result<()> {
+    let turn = state.usage_notes().files.lock().await;
+    let here = state.clone();
+    let decided = blocking::run(move || {
+        let (home, logins) = known(&here)?;
+        let login = logins.iter().find(|login| login.id == id)?;
+        let folder = sharing::folder(login, &home)?;
+        if shares {
+            let from = giver(login, &logins, &home)?;
+            return Some(match same_folder(&folder, &from) {
+                true => vec![now(login.clone(), Sharing::Undecided)],
+                false => with([login.clone()], &from),
+            });
+        }
+        let uses_it = |other: &&AccountRecord| match other.sharing() {
+            Sharing::With(from) => same_folder(Path::new(from), &folder),
+            _ => false,
+        };
+        let others = logins.iter().filter(uses_it).cloned();
+        let mut all: Vec<_> = others.map(|other| now(other, Sharing::Kept)).collect();
+        all.push(now(login.clone(), Sharing::Separate));
+        Some(all)
+    });
+    let unread = || io::Error::other("the logins can't be read");
+    let decided = decided.await.map_err(io::Error::other)?;
+    write_down(state, decided.ok_or_else(unread)?).await?;
+    drop(turn);
+    look(state).await;
+    crate::home::touch(state);
+    Ok(())
 }
 
 /// The person's home, and their logins on this Mac.
@@ -103,40 +143,126 @@ fn known(state: &DaemonState) -> Option<(PathBuf, Vec<AccountRecord>)> {
     Some((state.clients_home()?, logins))
 }
 
-async fn write_down(state: &DaemonState, decided: Option<Vec<Decided>>) {
-    for (id, from) in decided.unwrap_or_default() {
-        let sharing = match from.as_deref().map(Path::to_str) {
-            Some(Some(from)) => Sharing::With(from),
-            Some(None) => continue,
-            None => Sharing::Kept,
-        };
-        if let Err(error) = state.set_sharing(&id, sharing).await {
-            eprintln!("vapord: could not save which files a login uses: {error}");
-        }
+fn now(mut login: AccountRecord, sharing: Sharing<'_>) -> AccountRecord {
+    login.set_sharing(sharing);
+    login
+}
+
+fn with(logins: impl IntoIterator<Item = AccountRecord>, from: &Path) -> Vec<AccountRecord> {
+    let Some(from) = from.to_str() else {
+        return Vec::new();
+    };
+    let logins = logins.into_iter();
+    logins
+        .map(|login| now(login, Sharing::With(from)))
+        .collect()
+}
+
+async fn save(state: &DaemonState, decided: Option<Vec<AccountRecord>>) {
+    if let Err(error) = write_down(state, decided.unwrap_or_default()).await {
+        eprintln!("vapord: could not save which files a login uses: {error}");
     }
 }
 
-/// Makes the links of a login that doesn't have them yet. That waits until no session runs there,
+async fn write_down(state: &DaemonState, decided: Vec<AccountRecord>) -> io::Result<()> {
+    for login in decided {
+        state.set_sharing(&login.id, login.sharing()).await?;
+    }
+    Ok(())
+}
+
+/// Makes the files of a login what its record says. That waits until no session runs there,
 /// because its permission rules and hooks would change in the middle of its work.
-fn link(state: &DaemonState, login: &AccountRecord, from: &Path, logins: &[AccountRecord]) {
-    let folder = login.config_dir.as_deref().map(Path::new);
-    let Some(folder) = folder.filter(|folder| folder.is_dir() && from.is_dir()) else {
+fn arrange(state: &DaemonState, login: &AccountRecord, logins: &[AccountRecord]) {
+    let (Some(folder), Some(from)) = (login.config_dir.as_deref(), login.shared_with()) else {
         return;
     };
-    if login.active_sessions > 0 || sharing::is_shared(folder) {
-        return;
-    }
+    let (folder, from) = (Path::new(folder), Path::new(from));
+    let shares = matches!(login.sharing(), Sharing::With(_));
     let failure = format!("{FAILED}{}", login.id.0);
-    match sharing::share(login.provider, folder, from) {
+    let done = match shares {
+        _ if sharing::is_shared(folder) == shares => Ok(()),
+        _ if login.active_sessions > 0 || !folder.is_dir() => return,
+        true if !from.is_dir() => return,
+        true => sharing::share(login.provider, folder, from),
+        false => sharing::undo(login.provider, folder, from),
+    };
+    match done {
         Ok(()) => settle(state, &failure),
-        Err(error) => tell(state, &failure, failed(login, logins, &error)),
+        Err(error) => tell(state, &failure, failed(login, logins, shares, &error)),
     }
 }
 
-fn failed(login: &AccountRecord, logins: &[AccountRecord], error: &io::Error) -> Content {
-    let title = format!("{} keeps its own instructions", name(login, logins));
-    let body = format!("Vapor couldn't replace them and will try again: {error}");
+fn failed(
+    login: &AccountRecord,
+    logins: &[AccountRecord],
+    shares: bool,
+    error: &io::Error,
+) -> Content {
+    let has = match shares {
+        true => "keeps its own instructions",
+        false => "doesn't have its own instructions back",
+    };
+    let title = format!("{} {has}", name(login, logins));
+    let body = format!("Vapor couldn't change its files and will try again: {error}");
     item(Some(&login.id), title, body, None)
+}
+
+/// The folder with the files that this login uses or could use. Its own, when the others could
+/// use those.
+fn giver(login: &AccountRecord, logins: &[AccountRecord], home: &Path) -> Option<PathBuf> {
+    if let Sharing::With(from) = login.sharing() {
+        return Some(from.into());
+    }
+    // What the person said about this login before doesn't matter for what it could do.
+    let rows = logins.iter().map(|other| match other.id == login.id {
+        true => now(other.clone(), Sharing::Undecided),
+        false => other.clone(),
+    });
+    sharing::source(&rows.collect::<Vec<_>>(), login.provider, home)
+}
+
+/// What the login's page says about its files.
+fn uses(login: &AccountRecord, logins: &[AccountRecord], home: &Path) -> Option<Uses> {
+    let folder = sharing::folder(login, home)?;
+    let from = giver(login, logins, home)?;
+    let files = match login.sharing() {
+        Sharing::With(_) => Files::Shared,
+        Sharing::Separate => Files::Separate,
+        Sharing::Undecided | Sharing::Kept => Files::Own,
+    };
+    let first = (!same_folder(&folder, &from)).then(|| {
+        let first = of_folder(login.provider, &from, logins, home);
+        first.map_or_else(|| in_home(&from, home), |first| first.id.0.clone())
+    });
+    let mut others = logins.iter().filter(|other| other.id != login.id);
+    let is_only = !others.any(|other| other.provider == login.provider);
+    let changes = login.shared_with().is_some();
+    (first.is_some() || !is_only).then(|| Uses {
+        files,
+        first,
+        waits: changes && sharing::is_shared(&folder) != (files == Files::Shared),
+    })
+}
+
+fn of_folder<'a>(
+    client: ProviderKind,
+    folder: &Path,
+    logins: &'a [AccountRecord],
+    home: &Path,
+) -> Option<&'a AccountRecord> {
+    let mut logins = logins.iter().filter(|login| login.provider == client);
+    logins.find(|login| {
+        let its = sharing::folder(login, home);
+        its.is_some_and(|its| same_folder(&its, folder))
+    })
+}
+
+fn in_home(folder: &Path, home: &Path) -> String {
+    match folder.strip_prefix(home) {
+        Ok(folder) => format!("~/{}", folder.display()),
+        Err(_) => folder.display().to_string(),
+    }
 }
 
 fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
@@ -179,16 +305,8 @@ fn question(open: &Open, logins: &[AccountRecord], home: &Path) -> Option<Conten
         [_, _] => (series(&names), false),
         _ => (format!("{} {client} logins", names.len()), false),
     };
-    let uses = |login: &&AccountRecord| {
-        let folder = sharing::folder(login, home);
-        login.provider == first.provider
-            && folder.is_some_and(|folder| same_folder(&folder, &open.from))
-    };
-    let giver = match (logins.iter().find(uses), open.from.strip_prefix(home)) {
-        (Some(login), _) => name(login, logins),
-        (None, Ok(folder)) => format!("~/{}", folder.display()),
-        (None, Err(_)) => open.from.display().to_string(),
-    };
+    let giver = of_folder(first.provider, &open.from, logins, home);
+    let giver = giver.map_or_else(|| in_home(&open.from, home), |login| name(login, logins));
     let (has, its) = match one {
         true => ("has", "its"),
         false => ("have", "their"),
@@ -253,15 +371,6 @@ fn in_short(names: &[String]) -> String {
         _ => format!("{count} {kind}"),
     });
     series(&kinds.collect::<Vec<_>>())
-}
-
-fn series(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [one, two] => format!("{one} and {two}"),
-        [first @ .., last] => format!("{}, and {last}", first.join(", ")),
-    }
 }
 
 #[cfg(test)]

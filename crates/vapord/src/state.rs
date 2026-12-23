@@ -4336,10 +4336,8 @@ impl DaemonState {
             let released = ledger.release(token);
             let login = released.as_ref();
             let login = login.and_then(|lease| ledger.get_account(&lease.account_id));
-            let shares = login.is_some_and(|login| {
-                login.active_sessions == 0
-                    && matches!(login.sharing(), vapor_proto::Sharing::With(_))
-            });
+            let shares = login
+                .is_some_and(|login| login.active_sessions == 0 && login.shared_with().is_some());
             (released, shares)
         };
         // The change of a login's files can have waited for this session.

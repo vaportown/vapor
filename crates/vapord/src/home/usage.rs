@@ -22,7 +22,7 @@ use vapor_core::ranking::{
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{
-    Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage,
+    Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage, Uses,
 };
 use vapor_proto::missions::Status;
 use vapor_proto::{
@@ -45,6 +45,8 @@ pub(crate) struct Notes {
     mission_changes: Mutex<()>,
     /// One look at the logins' files at a time, and none between an answer and its record.
     files: tokio::sync::Mutex<()>,
+    /// What the last look found.
+    uses: Mutex<BTreeMap<AccountId, Uses>>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
@@ -111,6 +113,14 @@ impl Notes {
         if let Some(banked) = lock(&self.banked).get_mut(id) {
             banked.by_vapor = false;
         }
+    }
+
+    /// Returns whether the logins' pages say something else than before.
+    fn note_uses(&self, uses: BTreeMap<AccountId, Uses>) -> bool {
+        let mut before = lock(&self.uses);
+        let is_new = *before != uses;
+        *before = uses;
+        is_new
     }
 
     /// The event log has another change of a login.
@@ -194,6 +204,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             banked,
             journal,
             changed: changes(state),
+            uses: lock(&notes.uses).clone(),
             claims: state.claims_resets(),
             reserve: crate::missions::any_active(state),
         }
