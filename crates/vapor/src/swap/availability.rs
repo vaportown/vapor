@@ -518,6 +518,48 @@ mod tests {
         assert!(!unknown.renewed(&other, now));
     }
 
+    // [limit.wait] The shared limit ends long before the full week of one Claude model. The other
+    // models have room again, and a session on the full one is kept away by that model's meter.
+    #[test]
+    fn a_full_week_of_one_model_keeps_no_login_out() {
+        let mut runner = runner();
+        runner.config.provider = ProviderKind::Claude;
+        let now = 1_800_000_000;
+        let refused = now - 4 * 3_600;
+        let monday = now + 3 * 86_400;
+        let window = |used, end, span| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(end),
+                window_secs: span,
+            })
+        };
+        let reading = |at, five_hours, end| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: window(five_hours, end, 18_000),
+            weekly: window(4_000, monday, 604_800),
+            groups: vec![vapor_proto::QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: window(10_000, monday, 604_800),
+            }],
+            ..Default::default()
+        };
+        let mut login = account("claude:b");
+        login.provider = ProviderKind::Claude;
+        login.usage = Some(reading(refused - 60, 10_000, now - 3_600));
+        runner.note_limited(&login, refused);
+        // An hour later a session on Opus could work there.
+        login.usage = Some(reading(now - 60, 100, now + 4 * 3_600));
+        let pool = Snapshot {
+            accounts: vec![login],
+            at: now,
+            ..Default::default()
+        };
+        assert!(pool.still_limited(&runner).is_empty());
+    }
+
     #[test]
     fn only_a_usable_alternative_can_wake_a_parked_session() {
         let mut runner = runner();
