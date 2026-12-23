@@ -802,13 +802,6 @@ impl VaporStore {
         Ok(())
     }
 
-    /// Older rows have no record of who authorized the merge. A mission
-    /// cannot rely on the old global flag alone.
-    pub fn landing_require_grant(&self, id: &str, now: u64) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::retain_merge(&guard.conn, id, now)
-    }
-
     /// Check membership and decide whether this is the last caller in one
     /// transaction. A join racing the last cancellation sees the cancel.
     pub fn landing_leave(&self, id: &str, record: &str, now: u64) -> Result<LandingLeave, String> {
@@ -2255,30 +2248,6 @@ mod tests {
             .unwrap();
         assert!(db.landing_begin_merge("watch", "bbb2").unwrap());
         assert_eq!(read(), None);
-    }
-
-    #[test]
-    fn a_legacy_mission_watch_needs_a_new_merge_grant() {
-        let db = VaporStore::open_in_memory(HOST).unwrap();
-        let request = new("old", 84, "mission");
-        db.landing_register(&request, 100).unwrap();
-        // The old schema stored only the global merge bit.
-        db.inner
-            .lock()
-            .unwrap()
-            .conn
-            .execute("UPDATE landing_sessions SET wants_merge = 0", &[])
-            .unwrap();
-        db.landing_require_grant("old", 101).unwrap();
-        assert!(!db.landing("old").unwrap().unwrap().merge);
-        let person = NewLanding {
-            upgrade_merge: true,
-            session: None,
-            ..request
-        };
-        db.landing_register(&person, 102).unwrap();
-        db.landing_require_grant("old", 103).unwrap();
-        assert!(db.landing("old").unwrap().unwrap().merge);
     }
 
     #[test]

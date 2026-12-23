@@ -14,12 +14,17 @@ command -v strace >/dev/null || { echo "strace is required" >&2; exit 2; }
 CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || true; } | head -n 1)"
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
 
+# A failure doesn't stop the rest, so one run shows them all.
+failed=0
+# With one thread nothing runs beside a measurement. All threads share the lock of musl's allocator.
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" \
-  -p vapor-home -- --ignored --nocapture |
-  python3 -IB "$ROOT_DIR/scripts/check-metrics.py" home_first_frame_ms_p95 home_key_to_frame_ms_p95
+  -p vapor-home --no-fail-fast -- --ignored --nocapture --test-threads=1 |
+  python3 -IB "$ROOT_DIR/scripts/check-metrics.py" home_first_frame_ms_p95 home_key_to_frame_ms_p95 || failed=1
 
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store --test sqlite_alloc --quiet
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store --features test-template --test sqlite_alloc --quiet
+for features in "" test-template; do
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store \
+    --features "$features" --test sqlite_alloc --quiet || failed=1
+done
 
 PERF_BIN="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-sim --test perf_budgets --no-run --message-format=json \
   | python3 -c 'import json, sys
@@ -30,7 +35,7 @@ for line in sys.stdin:
             print(m["executable"])')"
 test -x "$PERF_BIN"
 
-python3 - "$ROOT_DIR/budgets.json" "$PERF_BIN" "$TARGET" <<'PY'
+python3 - "$ROOT_DIR/budgets.json" "$PERF_BIN" "$TARGET" <<'PY' || failed=1
 import json, os, re, resource, subprocess, sys, tempfile, time
 
 cfg_path, perf_bin, target = sys.argv[1:4]
@@ -72,3 +77,4 @@ if failures:
     print("BUDGET CHECK FAILED:", "; ".join(failures), file=sys.stderr)
     sys.exit(1)
 PY
+exit "$failed"
