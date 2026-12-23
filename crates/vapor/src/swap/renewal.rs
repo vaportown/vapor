@@ -6,80 +6,141 @@
 use super::*;
 use vapor_proto::Lease;
 
-impl HeartbeatState {
-    pub(super) fn renewed(&mut self, token: LeaseToken, result: Result<bool, String>, until: u64) {
-        // A switch can finish while the renewal is in flight. A transport error
-        // gives us no new evidence either way about the last confirmed deadline.
-        if self.token == Some(token)
-            && self.confirmed_until.is_some()
-            && let Ok(renewed) = result
-        {
-            self.confirmed_until = renewed.then_some(until);
+const RETRY_SECS: u64 = 3;
+
+/// The original token identifies the client to rotation and conversation tracking.
+/// Only the heartbeat needs to replace the lease that counts this client.
+#[derive(Clone)]
+pub(super) struct Renewal {
+    pub(super) lease: Lease,
+    config_dir: Option<String>,
+    refused: bool,
+    retry_at: Option<u64>,
+}
+
+impl Renewal {
+    pub(super) fn new(lease: &Lease, account: &AccountRecord) -> Self {
+        Self {
+            lease: lease.clone(),
+            config_dir: account.config_dir.clone(),
+            refused: false,
+            retry_at: None,
+        }
+    }
+
+    fn due(&self, now: u64, ttl: u64) -> bool {
+        let every = (ttl / 3).max(1);
+        let deadline = self
+            .lease
+            .expires_at_secs
+            .saturating_sub(ttl.saturating_sub(every));
+        now >= self.retry_at.unwrap_or(deadline)
+    }
+
+    fn refresh(&mut self, transport: &impl PoolTransport, ttl: u64, now: u64) {
+        self.retry_at = Some(now.saturating_add(RETRY_SECS));
+        if !self.refused {
+            match transport.renew_lease(self.lease.token, ttl) {
+                Ok(true) => {
+                    self.lease.expires_at_secs = now.saturating_add(ttl);
+                    self.retry_at = None;
+                    return;
+                }
+                // A lost reply might hide a successful renewal. Only an explicit
+                // refusal lets us ask for another place.
+                Err(_) => return,
+                Ok(false) => self.refused = true,
+            }
+        }
+        if let Some(lease) = reacquire(transport, &self.lease, self.config_dir.as_deref(), ttl) {
+            self.lease = lease;
+            self.refused = false;
+            self.retry_at = None;
         }
     }
 }
 
+type Shared = (Mutex<HeartbeatState>, Condvar);
+
+pub(super) fn run(shared: &Shared, transport: &impl PoolTransport, ttl: u64) {
+    // Relative waits can stop during sleep. Check the wall clock after at
+    // most three waking seconds, without increasing healthy renewal traffic.
+    let interval = Duration::from_secs((ttl / 3).clamp(1, RETRY_SECS));
+    loop {
+        tick(shared, transport, ttl, now_secs());
+        let (lock, wake) = shared;
+        let Ok(state) = lock.lock() else { return };
+        let token = state.token;
+        let Ok((state, _)) =
+            wake.wait_timeout_while(state, interval, |s| !s.stop && s.token == token)
+        else {
+            return;
+        };
+        if state.stop {
+            return;
+        }
+    }
+}
+
+pub(super) fn tick(shared: &Shared, transport: &impl PoolTransport, ttl: u64, now: u64) {
+    let state = || shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = {
+        let current = state();
+        let Some(renewal) = &current.renewal else {
+            return;
+        };
+        if current.stop || !renewal.due(now, ttl) {
+            return;
+        }
+        renewal.clone()
+    };
+    // Never hold the terminal's lock during a daemon request.
+    let prior = next.lease.token;
+    next.refresh(transport, ttl, now);
+    let mut current = state();
+    if !current.stop
+        && current
+            .renewal
+            .as_ref()
+            .is_some_and(|r| r.lease.token == prior)
+    {
+        current.renewal = Some(next);
+    } else if next.lease.token != prior {
+        // The client switched or exited while the grant was in flight.
+        drop(current);
+        let _ = transport.release_lease(next.lease.token);
+    }
+}
+
 impl LeaseHeartbeat {
-    pub(super) fn expired(&self, now: u64) -> bool {
-        let state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.confirmed_until.is_none_or(|until| now >= until)
+    pub(super) fn current(&self) -> Option<Lease> {
+        let state = self.shared.0.lock().ok()?;
+        Some(state.renewal.as_ref()?.lease.clone())
     }
 
-    pub(super) fn recover(
-        &self,
-        transport: &impl PoolTransport,
-        rotation: &mut InPlaceRotation,
-        account: &AccountRecord,
-        ttl: u64,
-    ) -> bool {
-        let Some(old) = rotation.active_lease() else {
-            return false;
-        };
-        if rotation.phase() != RotationPhase::Running
-            || old.account_id != account.id
-            || old.provider != account.provider
+    /// Resolve the rotation's original token and fence late renewal replies.
+    /// A declined replacement has its own token and leaves the client alone.
+    pub(super) fn retire(&self, token: LeaseToken) -> LeaseToken {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.token == Some(token)
+            && let Some(renewal) = state.renewal.take()
         {
-            return false;
+            state.token = None;
+            return renewal.lease.token;
         }
-        // The last renewal may have succeeded even if its response was lost.
-        // Only a definite refusal authorizes taking another place.
-        let state = || self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state().confirmed_until.is_some() {
-            let until = now_secs().saturating_add(ttl);
-            let result = transport.renew_lease(old.token, ttl);
-            state().renewed(old.token, result, until);
-            if let Some(deadline) = state().confirmed_until {
-                return deadline > now_secs();
-            }
-        }
-        let Some(lease) = reacquire(transport, old, account, ttl) else {
-            return false;
-        };
-        // No client changed. Preserve the epoch and everything waiting to be sent.
-        let mut resumed = InPlaceRotation::resumed(lease, rotation.swap_epoch());
-        for prompt in rotation.queued_prompts() {
-            let _ = resumed.step(RotationInput::UserQueuedPrompt {
-                prompt: prompt.clone(),
-            });
-        }
-        *rotation = resumed;
-        let mut current = state();
-        current.token = rotation.active_lease().map(|l| l.token);
-        current.confirmed_until = rotation.active_lease().map(|l| l.expires_at_secs);
-        self.shared.1.notify_all();
-        true
+        token
     }
 }
 
 fn reacquire(
     transport: &impl PoolTransport,
     old: &Lease,
-    account: &AccountRecord,
+    config_dir: Option<&str>,
     ttl_secs: u64,
 ) -> Option<Lease> {
     let accounts = transport.list_accounts().ok()?;
     let login = accounts.iter().find(|a| a.id == old.account_id)?;
-    if login.provider != old.provider || login.config_dir != account.config_dir {
+    if login.provider != old.provider || login.config_dir.as_deref() != config_dir {
         return None;
     }
     let lease = transport
@@ -112,75 +173,4 @@ fn reacquire(
         return None;
     }
     Some(lease)
-}
-
-impl<T: PoolTransport + 'static> PtySessionRunner<T> {
-    pub(super) fn recover_lease(
-        &self,
-        heartbeat: &LeaseHeartbeat,
-        rotation: &mut InPlaceRotation,
-        active: &mut LivePty,
-        out: &mut impl Write,
-    ) -> bool {
-        // Drain a finished client's output as usual. Never signal a reaped PID.
-        match active.child.try_wait() {
-            Ok(Some(_)) => return true,
-            Err(_) => return false,
-            Ok(None) => {}
-        }
-        let Some(pid) = active.child.process_id().filter(|pid| *pid > 1) else {
-            return false;
-        };
-        if !pause_group(pid, true) {
-            return matches!(active.child.try_wait(), Ok(Some(_)));
-        }
-        let mut waiting = false;
-        let recovered = loop {
-            if heartbeat.recover(
-                self.transport.as_ref(),
-                rotation,
-                &active.account,
-                self.config.lease_ttl_secs,
-            ) {
-                break true;
-            }
-            if !waiting {
-                let _ =
-                    out.write_all(b"\r\n[vapor] Session paused. Vapor will retry this login.\r\n");
-                let _ = out.flush();
-                waiting = true;
-            }
-            if self.config.mission_fuel_stop() {
-                break false;
-            }
-            if let Ok(Some(_)) = active.child.try_wait() {
-                return true;
-            }
-            std::thread::park_timeout(Duration::from_secs(2));
-        };
-        if !pause_group(pid, false) || !recovered {
-            return false;
-        }
-        if waiting {
-            let _ = out.write_all(b"\r\n[vapor] Session resumed on the same login.\r\n");
-            let _ = out.flush();
-        }
-        true
-    }
-}
-
-#[cfg(unix)]
-fn pause_group(pid: u32, pause: bool) -> bool {
-    let Ok(group) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    let signal = if pause { libc::SIGSTOP } else { libc::SIGCONT };
-    // SAFETY: the PTY child leads its own group. Its owner has not reaped it,
-    // so this PID cannot have been reassigned. Neither call takes a pointer.
-    unsafe { libc::getpgid(group) == group && libc::killpg(group, signal) == 0 }
-}
-
-#[cfg(not(unix))]
-fn pause_group(_: u32, _: bool) -> bool {
-    false
 }
