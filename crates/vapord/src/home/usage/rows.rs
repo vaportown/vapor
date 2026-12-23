@@ -9,6 +9,7 @@ use crate::http::DEFAULT_HOLD_REASON;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
+use vapor_core::codes::codes;
 use vapor_core::ranking::{
     HELD_UNTIL, LIMIT_SEEN, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
     reserve_holders,
@@ -61,6 +62,10 @@ impl Facts {
     /// The forecast, and the rows in the order Vapor uses the logins.
     pub(super) fn read(&self, history: &History, now: Secs) -> Usage {
         let holders = reserve_holders(&self.rows, now);
+        let codes = codes(self.rows.iter().map(|row| {
+            let name = row.last_email().unwrap_or(&row.label);
+            (client(row.provider), row.id.0.as_str(), name)
+        }));
         let mut counted = BTreeSet::<&str>::new();
         let mut meters = Vec::new();
         let mut listed = Vec::new();
@@ -119,6 +124,7 @@ impl Facts {
                 id: row.id.0.clone(),
                 client: client(row.provider),
                 name: row.display_name().to_owned(),
+                code: codes.get(row.id.0.as_str()).cloned().unwrap_or_default(),
                 plan: row.login_plan().map(str::to_owned),
                 windows: windows(row, now),
                 speed: tenths(RECENT),
@@ -766,6 +772,25 @@ mod tests {
             row.facets.insert(vapor_proto::NATIVE_LOGIN.into(), login);
         }
         assert_eq!(read(&rows, false).outlook, Outlook::TooSoon { left: 60 });
+    }
+
+    #[test]
+    fn a_login_has_one_code_in_every_client_and_while_it_is_signed_out() {
+        let address = serde_json::json!({"email": "sam@example.test"});
+        let mut rows = [
+            row("claude:1", ProviderKind::Claude, 5_000, DAY),
+            row("codex:1", ProviderKind::Codex, 4_000, DAY),
+            row("codex:work", ProviderKind::Codex, 3_000, DAY),
+        ];
+        for row in &mut rows[..2] {
+            row.facets
+                .insert(vapor_proto::NATIVE_LOGIN.into(), address.clone());
+        }
+        rows[0].readiness = AccountReadiness::SignedOut;
+        let logins = read(&rows, false).logins.into_iter();
+        let codes: BTreeMap<_, _> = logins.map(|login| (login.id, login.code)).collect();
+        let codes: Vec<_> = codes.values().map(String::as_str).collect();
+        assert_eq!(codes, ["sam", "sam", "wor"]);
     }
 
     #[test]

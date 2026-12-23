@@ -1497,8 +1497,9 @@ impl Screen {
         let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
         (scroll.free, scroll.tapped) = (true, None);
-        if let Some(offset) = cut.above.filter(|_| hit.which != Which::Prompt) {
-            // The tap may be about words that are out of view. They come into view first.
+        // The tap may be about words that are out of view. They come into view first.
+        let hidden = cut.above.filter(|_| hit.which != Which::Prompt);
+        if let Some(offset) = hidden.or(cut.below.filter(|_| unread)) {
             scroll.offset = offset;
             return;
         }
