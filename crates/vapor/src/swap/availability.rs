@@ -6,8 +6,84 @@
 //! to run the normal selection again, never permission to launch or type.
 
 use super::*;
+use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
 
 type Ready = BTreeMap<AccountId, (u32, u32)>;
+
+#[derive(Clone)]
+pub(super) struct Refusal {
+    pub(super) at: u64,
+    pub(super) until: u64,
+    pub(super) usage: Option<UsageSnapshot>,
+}
+
+fn windows(usage: &UsageSnapshot) -> impl Iterator<Item = (Option<&str>, &QuotaWindow)> {
+    let shared = usage
+        .five_hour
+        .iter()
+        .chain(&usage.weekly)
+        .map(|w| (None, w));
+    shared.chain(usage.groups.iter().flat_map(|group| {
+        group
+            .five_hour
+            .iter()
+            .chain(&group.weekly)
+            .map(move |w| (Some(group.name.as_str()), w))
+    }))
+}
+
+impl Refusal {
+    pub(super) fn after_upgrade(at: u64, until: u64) -> Self {
+        Self {
+            at,
+            until,
+            usage: None,
+        }
+    }
+
+    fn renewed(&self, account: &AccountRecord, now: u64) -> bool {
+        let Some(fresh) = &account.usage else {
+            return false;
+        };
+        if account.readiness != AccountReadiness::Ready
+            || fresh.observed_at_secs <= self.at
+            || fresh.observed_at_secs > now
+            || !windows(fresh).all(|(_, w)| {
+                w.used < BasisPoints::FULL && w.resets_at_secs.is_some_and(|end| end > now)
+            })
+        {
+            return false;
+        }
+        let mut previous = self.usage.iter().flat_map(windows).peekable();
+        if previous.peek().is_none() {
+            // Without an old meter, the start of the window itself can prove a reset.
+            return windows(fresh).any(|(_, w)| {
+                w.resets_at_secs.is_some_and(|end| {
+                    let start = end.saturating_sub(w.window_secs);
+                    start > self.at && start <= fresh.observed_at_secs
+                })
+            });
+        }
+        // A reset time can move by a minute just from rounding. A different
+        // group's reset cannot replace a meter we saw full.
+        let mut changed = false;
+        for (group, old) in previous {
+            let replaced = windows(fresh).any(|(name, new)| {
+                group == name
+                    && old.window_secs == new.window_secs
+                    && old
+                        .resets_at_secs
+                        .zip(new.resets_at_secs)
+                        .is_some_and(|(a, b)| a.abs_diff(b) > 60)
+            });
+            if old.used >= BasisPoints::FULL && !replaced {
+                return false;
+            }
+            changed |= replaced;
+        }
+        changed
+    }
+}
 
 /// The last list consulted before a lease request. The time matters if
 /// a meter resets while a replacement is still starting.
@@ -34,13 +110,40 @@ impl Snapshot {
         })
     }
 
-    fn allows(
+    /// Which other logins the session may use, both for the watch and the lease.
+    fn allows_switch(&self, config: &RunnerConfig, other_client: bool) -> bool {
+        !other_client || (config.allow_cross_provider && !self.same_client)
+    }
+
+    // Use the pool reading that prompted this decision, both while watching
+    // for room and when the worker actually requests a lease.
+    fn still_limited<T: PoolTransport>(&self, runner: &PtySessionRunner<T>) -> Vec<AccountId> {
+        let mut limited = runner.limited.borrow_mut();
+        limited.retain(|id, refusal| {
+            refusal.until > self.at
+                && !self
+                    .accounts
+                    .iter()
+                    .any(|row| &row.id == id && refusal.renewed(row, self.at))
+        });
+        limited.keys().cloned().collect()
+    }
+
+    pub(super) fn restrict_replacement<T: PoolTransport>(
         &self,
-        config: &RunnerConfig,
-        current: ProviderKind,
-        candidate: ProviderKind,
+        runner: &PtySessionRunner<T>,
+        req: &mut AcquireLeaseRequest,
     ) -> bool {
-        current == candidate || (config.allow_cross_provider && !self.same_client)
+        if !self.allows_switch(&runner.config, false) {
+            return false;
+        }
+        req.allow_cross_provider &= self.allows_switch(&runner.config, true);
+        for id in self.still_limited(runner) {
+            if !req.exclude_accounts.contains(&id) {
+                req.exclude_accounts.push(id);
+            }
+        }
+        true
     }
 }
 
@@ -113,13 +216,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 soonest = Some(soonest.map_or(at, |s| s.min(at)));
             }
         };
-        for (id, until) in self.limited.borrow().iter() {
+        for (id, refusal) in self.limited.borrow().iter() {
             if id != current {
-                consider(*until);
+                consider(refusal.until);
             }
         }
         for account in before.accounts.iter().filter(|a| &a.id != current) {
-            if !before.allows(&self.config, active.provider, account.provider) {
+            if !before.allows_switch(&self.config, active.provider != account.provider) {
                 continue;
             }
             match &account.readiness {
@@ -232,13 +335,13 @@ fn eligible<T: PoolTransport + 'static>(
     images: bool,
     sample: &Snapshot,
 ) -> Ready {
-    let excluded = runner.still_limited(sample.at);
+    let excluded = sample.still_limited(runner);
     sample
         .accounts
         .iter()
         .filter(|a| {
             a.id != current.id
-                && sample.allows(&runner.config, current.provider, a.provider)
+                && sample.allows_switch(&runner.config, current.provider != a.provider)
                 && vapor_core::ranking::is_account_eligible(
                     a,
                     &runner.config.host_id,
@@ -284,6 +387,70 @@ mod tests {
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
     }
 
+    // [limit.wait] The daemon can learn of a reset before our fallback timer expires.
+    #[test]
+    fn a_new_window_wakes_the_session_and_puts_the_login_back_in_the_walk() {
+        let mut runner = runner();
+        runner.config.allow_cross_provider = true;
+        let current = account("codex:a");
+        let mut other = account("antigravity:work");
+        other.provider = ProviderKind::Antigravity;
+        let now = 1_800_000_000;
+        let refusal = now - 120;
+        let old = now + 3_600;
+        let new = now + 18_000;
+        let reading = |at, used, reset| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(reset),
+                window_secs: 18_000,
+            }),
+            ..Default::default()
+        };
+        other.usage = Some(reading(refusal - 60, 9_900, old));
+        runner.note_limited(&other, refusal);
+        let mut watch = Watch::new(&runner, &current, false, &Snapshot::default());
+        let mut poll = |row: &AccountRecord| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Snapshot {
+                accounts: vec![row.clone()],
+                at: now,
+                same_client: false,
+            })
+            .unwrap();
+            watch.pending = Some(rx);
+            watch.changed(Instant::now(), &runner, &current)
+        };
+        for usage in [
+            None,
+            Some(reading(refusal, 600, new)),
+            Some(reading(now + 1, 600, new)),
+            Some(reading(now, 600, old)),
+            Some(reading(now, 600, old + 60)),
+            Some(reading(now, 10_000, new)),
+        ] {
+            other.usage = usage;
+            assert!(!poll(&other));
+        }
+        other.usage = Some(reading(now, 600, new));
+        other.readiness = AccountReadiness::Held {
+            reason: "hold".into(),
+        };
+        assert!(!poll(&other));
+        assert!(runner.limited.borrow().contains_key(&other.id));
+        other.readiness = AccountReadiness::Ready;
+        assert!(poll(&other));
+        assert!(!poll(&other));
+        assert!(runner.limited.borrow().is_empty());
+
+        // With no meter to compare, a window that began after the refusal is enough.
+        let unknown = Refusal::after_upgrade(refusal, old);
+        assert!(unknown.renewed(&other, now));
+        other.usage = Some(reading(now, 600, old));
+        assert!(!unknown.renewed(&other, now));
+    }
+
     #[test]
     fn only_a_usable_alternative_can_wake_a_parked_session() {
         let mut runner = runner();
@@ -297,10 +464,7 @@ mod tests {
         let mut signed_out = account("e");
         signed_out.readiness = AccountReadiness::SignedOut;
         let refused = account("f");
-        runner
-            .limited
-            .borrow_mut()
-            .insert(refused.id.clone(), u64::MAX);
+        runner.note_limited(&refused, now_secs());
         let pool = Snapshot {
             accounts: vec![
                 current.clone(),
