@@ -650,7 +650,7 @@ impl Desk {
             mission,
             manager,
             seen: &known.seen,
-            log: &db.mission_log(&mission.id, LOG.max(known.managed.unread.len()))?,
+            log: &db.mission_turn_log(&known.managed, turn.read, LOG)?,
             open: &open,
             chapters: &crate::home::sessions::chapters_of(&self.state, &tasks),
             repository: &git::describe(folder, &places),
