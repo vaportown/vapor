@@ -344,6 +344,50 @@ fn a_long_antigravity_turn_ends_like_a_short_one() {
 }
 
 #[test]
+fn an_answer_is_a_stop_on_the_way_while_a_task_or_an_agent_of_the_request_goes_on() {
+    use crate::completed_turn::steps::tests::beside;
+    let step = |kind: &str, status: &str, content: &str| {
+        let source = match kind {
+            "USER_INPUT" => "USER_EXPLICIT",
+            "SYSTEM_MESSAGE" => "SYSTEM",
+            _ => "MODEL",
+        };
+        json!({"type":kind,"source":source,"status":status,"content":content})
+    };
+    let request = || step("USER_INPUT", "DONE", "Build it.");
+    let answer = || step("PLANNER_RESPONSE", "DONE", "It runs.");
+    let starts = |status: &str, id: &str| step("GENERIC", status, &beside(status, id));
+    let news = |id: &str| step("SYSTEM_MESSAGE", "DONE", &beside("SYSTEM_MESSAGE", id));
+    let (task, agent) = (|| starts("RUNNING", "one/task-1"), || starts("DONE", "two"));
+    let quoted = || {
+        let text = format!("A file\n\n\n\n\n{}", beside("DONE", "three"));
+        step("GENERIC", "DONE", &text)
+    };
+    for (work, goes_on) in [
+        (vec![], false),
+        (vec![task()], true),
+        (vec![agent()], true),
+        (vec![task(), news("one/task-1")], false),
+        (vec![agent(), news("two")], false),
+        (vec![task(), agent(), news("two")], true),
+        // The same words in a file that the agent has read.
+        (vec![quoted()], false),
+        // A server from an earlier request.
+        (vec![task(), answer(), request()], false),
+    ] {
+        let rows = [vec![request()], work, vec![answer()]].concat();
+        let mut text = String::new();
+        for (number, mut row) in rows.into_iter().enumerate() {
+            row["step_index"] = number.into();
+            row["created_at"] = format!("2026-12-13T01:00:{number:02}Z").into();
+            text.push_str(&format!("{row}\n"));
+        }
+        let turn = antigravity_completed_turn(&text, Some(&text)).unwrap();
+        assert_eq!(turn.has_active_background, goes_on, "{text}");
+    }
+}
+
+#[test]
 fn an_answer_counts_after_the_person_took_the_conversation_back() {
     let row = |number: usize, second: usize, kind: &str, content: &str| {
         let source = if kind == "USER_INPUT" {

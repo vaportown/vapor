@@ -4,6 +4,7 @@
 //! A finished step prevents replay. Reviewing it also requires complete text.
 
 use crate::stage::TranscriptRevision;
+use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -42,6 +43,38 @@ pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
         .or_else(|| step["text"].as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// Work that goes on beside the agent: a task in the background, or another agent. When it
+/// ends, the client wakes the agent up with news of it.
+pub(super) struct Beside<'a> {
+    /// The step starts it. If not, the step has the news.
+    pub(super) starts: bool,
+    pub(super) id: &'a str,
+    /// The step's text as far as the id.
+    pub(super) head: &'a str,
+}
+
+impl<'a> Beside<'a> {
+    pub(super) fn of(step: &'a Value) -> Option<Self> {
+        let text = agy_step_text(step)?;
+        // Further down, the same words are something that a tool has read.
+        let new_agent = || {
+            (text.lines().take(5)).any(|line| line.starts_with("Created the following subagent"))
+        };
+        let (starts, before) = match (step["type"].as_str()?, step["status"].as_str()?) {
+            ("GENERIC", "RUNNING") => (true, "running as a background task with task id:"),
+            ("GENERIC", "DONE") if new_agent() => (true, "\"conversationId\":"),
+            // The first one is the client's own. The message behind it can say anything.
+            ("SYSTEM_MESSAGE", _) => (false, " sender="),
+            _ => return None,
+        };
+        let around = |c: char| c.is_whitespace() || c == '"';
+        let rest = text[text.find(before)? + before.len()..].trim_start_matches(around);
+        let id = rest.split(around).next().filter(|id| !id.is_empty())?;
+        let head = &text[..text.len() - rest.len() + id.len()];
+        Some(Self { starts, id, head })
+    }
 }
 
 // When the full log exists, require its last substantive step to agree
@@ -378,11 +411,24 @@ pub fn antigravity_completed_turn(
 
     let mut user_prompt: Option<String> = None;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
+    // More than half of the answers only say what the agent waits for. An earlier request's
+    // work doesn't count: it can be a server that never ends.
+    let mut heard_from = HashSet::new();
+    let mut goes_on = false;
     for line in lines {
         let Ok(step) = serde_json::from_str::<Value>(line) else {
             user_prompt.as_ref()?;
             break;
         };
+        if user_prompt.is_none()
+            && let Some(beside) = Beside::of(&step)
+        {
+            if !beside.starts {
+                heard_from.insert(beside.id.to_owned());
+            } else if !heard_from.contains(beside.id) {
+                goes_on = true;
+            }
+        }
         if step["type"] == "USER_INPUT" {
             if !matches!(step["source"].as_str(), Some("USER_EXPLICIT" | "USER"))
                 || step["status"].as_str().is_some_and(|s| s != "DONE")
@@ -441,7 +487,7 @@ pub fn antigravity_completed_turn(
         assistant_response,
         earlier_requests: Vec::new(),
         recent_turns: prior_rev,
-        has_active_background: false,
+        has_active_background: goes_on,
         has_pending_question: false,
     })
 }

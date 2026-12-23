@@ -5,13 +5,14 @@
 //!
 //! As with Claude, a long turn can push its request out of any window at the end of the file.
 //! [`Steps`] keeps requests, answers, and errors as the client wrote them. Of the work between
-//! them it keeps the first and the newest step of each kind, without what they say.
+//! them it keeps the first and the newest step of each kind, without what they say, and which
+//! tasks and agents go on beside it.
 
 use std::collections::VecDeque;
 
 use serde_json::{Value, json};
 
-use super::antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
+use super::antigravity::{Beside, agy_content_truncated, agy_has_tool_calls, agy_step_text};
 use super::follow::KeptRows;
 use crate::interrupted::record_ms;
 
@@ -103,8 +104,8 @@ impl Steps {
 }
 
 impl Step {
-    /// A step without what it says. Its kind is everything else that a reader asks about,
-    /// apart from its place and time.
+    /// A step without what it says, except for the work beside the agent that it names. Its
+    /// kind is everything that a reader asks about, apart from its place and time.
     fn slim(row: &Value) -> Self {
         if !row.is_object() {
             // A reader has to see that a step is damaged. It can have been a question.
@@ -115,18 +116,23 @@ impl Step {
             };
         }
         let calls = agy_has_tool_calls(row);
+        let beside = Beside::of(row);
+        let text = agy_step_text(row).map(|_| "...");
         let mut slim = json!({
             "type": row["type"],
             "source": row["source"],
             "status": row["status"],
             "error": !row["error"].is_null(),
             "tool_calls": if calls { json!([{}]) } else { Value::Null },
-            "content": agy_step_text(row).map(|_| "..."),
+            "content": beside.as_ref().map(|beside| beside.id).or(text),
             "truncated_fields": agy_content_truncated(row).then_some(["content"]),
         });
         let kind = format!("{slim}{}", record_ms(&row["created_at"]).is_some());
         for key in ["error", "step_index", "created_at"] {
             slim[key] = row[key].clone();
+        }
+        if let Some(beside) = beside {
+            slim["content"] = beside.head.into();
         }
         Self {
             kind,
@@ -186,6 +192,21 @@ pub(super) mod tests {
         }
     }
 
+    /// The client's words when a task in the background or another agent starts, and its news.
+    pub(in crate::completed_turn) fn beside(kind: &str, id: &str) -> String {
+        match kind {
+            "RUNNING" => format!(
+                "Created At: now\nTool is running as a background task with task id: {id}\nTask: a sender=b"
+            ),
+            "DONE" => format!(
+                "Created At: now\nCompleted At: now\nCreated the following subagent:\n{{\n  \"conversationId\":  \"{id}\"\n}}"
+            ),
+            _ => format!(
+                "Not sent by the person.\n[Message] timestamp=now sender={id} priority=high content=\"{id}\" ended, sender=other"
+            ),
+        }
+    }
+
     /// Any step that the client writes, or a damaged one.
     fn any_step() -> impl Strategy<Value = Value> {
         let kinds = select(vec![
@@ -208,12 +229,21 @@ pub(super) mod tests {
             "Something new",
         ]);
         let words = prop::option::of("[a-c]{1,2}");
-        let whole = (kinds, statuses, errors, words, any::<bool>()).prop_map(
-            |(kind, status, error, words, calls)| {
+        let ids = prop::option::of(select(vec!["one", "two"]));
+        let whole = (kinds, statuses, errors, words, any::<bool>(), ids).prop_map(
+            |(kind, status, error, words, calls, id)| {
                 let mut step = step(kind, words);
                 match kind {
                     "ERROR_MESSAGE" => step["error"] = error.into(),
-                    "GENERIC" => step["status"] = status.into(),
+                    "GENERIC" => {
+                        step["status"] = status.into();
+                        if let Some(id) = id {
+                            step["content"] = beside(status, id).into();
+                        }
+                    }
+                    "SYSTEM_MESSAGE" if id.is_some() => {
+                        step["content"] = beside(kind, id.unwrap_or_default()).into();
+                    }
                     "PLANNER_RESPONSE" if calls => step["tool_calls"] = json!([{"name": "edit"}]),
                     "PLANNER_RESPONSE" => step["status"] = status.into(),
                     _ => {}
@@ -273,7 +303,12 @@ pub(super) mod tests {
             prompt in "[a-c]{1,2}",
         ) {
             let turn = |short: &str, full: Option<&str>| antigravity_completed_turn(short, full)
-                .map(|turn| (turn.id, turn.user_prompt, turn.assistant_response));
+                .map(|turn| (
+                    turn.id,
+                    turn.user_prompt,
+                    turn.assistant_response,
+                    turn.has_active_background,
+                ));
             prop_assert_eq!(turn(&kept(&short), None), turn(&short, None));
             prop_assert_eq!(
                 turn(&kept(&short), Some(&kept(&full))),

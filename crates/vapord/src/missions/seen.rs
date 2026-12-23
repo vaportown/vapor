@@ -470,7 +470,6 @@ mod tests {
     #[test]
     fn a_worker_reports_its_answer_after_work_of_any_length() {
         let home = tempfile::tempdir().unwrap();
-        let id = "00000000-0000-4000-8000-000000000001";
         let at = "2026-12-23T09:00:00Z";
         // Five megabytes of work, one step of them three megabytes long.
         let sizes = || std::iter::once(3_000_000).chain([20_000; 100]);
@@ -487,7 +486,7 @@ mod tests {
         ] {
             let (file, request, work, answer) = match provider {
                 ProviderKind::Claude => (
-                    format!("projects/{}/{id}.jsonl", slug_for_cwd("/work/app")),
+                    format!("projects/{}/{ID}.jsonl", slug_for_cwd("/work/app")),
                     vec![claude(
                         "user",
                         json!({"role":"user", "content":"Build it."}),
@@ -507,7 +506,7 @@ mod tests {
                     ),
                 ),
                 ProviderKind::Codex => (
-                    format!("sessions/1970/01/01/rollout-{id}.jsonl"),
+                    format!("sessions/1970/01/01/rollout-{ID}.jsonl"),
                     vec![
                         codex("event_msg", json!({"type":"task_started", "turn_id":"one"})),
                         codex(
@@ -530,7 +529,7 @@ mod tests {
                     ),
                 ),
                 ProviderKind::Antigravity => (
-                    format!("brain/{id}/.system_generated/logs/transcript.jsonl"),
+                    format!("brain/{ID}/.system_generated/logs/transcript.jsonl"),
                     vec![step("USER_INPUT", "USER_EXPLICIT", 1, "Build it.")],
                     (sizes().enumerate())
                         .map(|(at, size)| step("GENERIC", "MODEL", at + 2, &"x".repeat(size)))
@@ -547,28 +546,67 @@ mod tests {
             assert!(rows.len() > 5_000_000);
             fs::write(file, rows).unwrap();
 
-            let mut worker = task("worker");
-            worker.provider = provider;
-            worker.state = TaskState::Idle;
-            worker.cwd = "/work/app".into();
-            worker.facets.insert(
-                NATIVE_SESSION_FACET.into(),
-                json!({"id":id, "account_id":"one"}),
-            );
-            let login = |login: &AccountId| {
-                Some(AccountRecord {
-                    provider,
-                    ..account(login, &own)
-                })
-            };
-            let clock = Clock {
-                now: 1,
-                awake: Duration::ZERO,
-            };
-            let seen = Eyes::default().session(&worker, home.path(), login, clock);
-            let answer = seen.turn.map(|(_, answer)| answer);
+            let answer = heard(&mut Eyes::default(), provider, &own, Duration::ZERO);
             assert_eq!(answer.as_deref(), Some("Built."), "{provider:?}");
         }
+    }
+
+    #[test]
+    fn a_worker_that_waits_for_its_own_task_has_no_answer_yet() {
+        let own = tempfile::tempdir().unwrap();
+        let logs = (own.path()).join(format!("brain/{ID}/.system_generated/logs"));
+        fs::create_dir_all(&logs).unwrap();
+        let rows: String = [
+            ("USER_INPUT", "USER_EXPLICIT", "DONE", "Build it."),
+            (
+                "GENERIC",
+                "MODEL",
+                "RUNNING",
+                "Tool is running as a background task with task id: one/task-1",
+            ),
+            ("PLANNER_RESPONSE", "MODEL", "DONE", "The build runs."),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(number, (kind, source, status, content))| {
+            let row = json!({"type":kind, "source":source, "status":status, "step_index":number,
+                "created_at":"2026-12-23T09:00:00Z", "content":content});
+            format!("{row}\n")
+        })
+        .collect();
+        fs::write(logs.join("transcript.jsonl"), rows).unwrap();
+        let mut eyes = Eyes::default();
+        let mut after = |silence| heard(&mut eyes, ProviderKind::Antigravity, own.path(), silence);
+        assert_eq!(after(Duration::ZERO), None);
+        // By then it is more likely a server that never ends.
+        assert_eq!(after(BACKGROUND).as_deref(), Some("The build runs."));
+    }
+
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    /// What a mission hears from an idle worker whose client keeps its files in `own`.
+    fn heard(
+        eyes: &mut Eyes,
+        provider: ProviderKind,
+        own: &Path,
+        awake: Duration,
+    ) -> Option<String> {
+        let mut worker = task("worker");
+        worker.provider = provider;
+        worker.state = TaskState::Idle;
+        worker.cwd = "/work/app".into();
+        worker.facets.insert(
+            NATIVE_SESSION_FACET.into(),
+            json!({"id":ID, "account_id":"one"}),
+        );
+        let login = |id: &AccountId| {
+            Some(AccountRecord {
+                provider,
+                ..account(id, own)
+            })
+        };
+        let seen = eyes.session(&worker, own, login, Clock { now: 1, awake });
+        seen.turn.map(|(_, answer)| answer)
     }
 
     fn account(id: &AccountId, folder: &Path) -> AccountRecord {
