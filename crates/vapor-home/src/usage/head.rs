@@ -257,7 +257,7 @@ fn several<'a>(
 
 /// The whole address, which is the last thing to give way: first what comes after the `@`, and
 /// then all but the three letters of the row.
-fn address(login: &Login, tone: Tone) -> Token {
+pub(super) fn address(login: &Login, tone: Tone) -> Token {
     let whole = super::address(login);
     let short = whole.split('@').next().unwrap_or_default().to_owned();
     Token::new(tone, whole)

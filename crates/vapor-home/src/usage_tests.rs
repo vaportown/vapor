@@ -539,6 +539,10 @@ fn empty_logins_beside_each_other_share_a_row_until_enter_shows_each() {
     assert_eq!(foot(&part, &home, 76), both);
     let preview = text(&part.preview("claude-a", &home, &pane));
     assert!(preview.contains("Claude A") && preview.contains("Claude C"));
+    assert_eq!(
+        preview_head(&part, "claude-a", &home),
+        "◔ 2 empty logins  Claude"
+    );
 
     // Each has a row, and a login that is open goes back to them first.
     press(&mut part, &home, &pane, &[Code::Enter]);
@@ -1567,6 +1571,12 @@ fn names_are_short_as_long_as_they_differ() {
     );
 }
 
+fn preview_head(part: &Usage, key: &str, home: &Home) -> String {
+    let head = part.preview_head(key, home, &cx(76));
+    let rows = head.map(|head| head.rows(76, false, false));
+    rows.unwrap_or_default().iter().map(Line::text).collect()
+}
+
 #[test]
 fn the_preview_shows_both_limits_with_their_curves_and_the_sessions() {
     let mut home = busy();
@@ -1581,9 +1591,12 @@ fn the_preview_shows_both_limits_with_their_curves_and_the_sessions() {
     let shown = text(&lines);
     let rows: Vec<_> = shown.lines().map(str::trim_end).collect();
     assert_eq!(
-        rows[..5],
+        preview_head(&part, "claude-b", &home),
+        "◔ Claude B  Claude Max 20x"
+    );
+    assert_eq!(
+        rows[..4],
         [
-            " Claude B  Claude Max 20x",
             " 43% left, resets Mon 1pm, empty about Fri 3pm",
             "",
             " Week  43%",
@@ -1592,13 +1605,13 @@ fn the_preview_shows_both_limits_with_their_curves_and_the_sessions() {
     );
     // Nine rows of the week with its days, and six of the last day with its hours.
     assert!(
-        rows[13].contains("Sun") && rows[13].contains("Fri"),
+        rows[12].contains("Sun") && rows[12].contains("Fri"),
         "{shown}"
     );
-    assert_eq!(rows[14..18], ["", "", " 5 hours  62%", " [~62%]"]);
-    assert!(rows[23].contains("9pm"), "{shown}");
+    assert_eq!(rows[13..17], ["", "", " 5 hours  62%", " [~62%]"]);
+    assert!(rows[22].contains("9pm"), "{shown}");
     assert_eq!(
-        rows[24..],
+        rows[23..],
         [
             "",
             "",
@@ -1623,6 +1636,7 @@ fn the_preview_shows_both_limits_with_their_curves_and_the_sessions() {
     assert_eq!(curves(&none), 0);
     assert!(text(&none).contains("5 hours     62% left, resets 5pm"));
     assert_eq!(part.preview("last", &home, &beside(77, 60)), []);
+    assert_eq!(preview_head(&part, "last", &home), "");
 }
 
 fn states() -> impl Strategy<Value = LoginState> {

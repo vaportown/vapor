@@ -685,6 +685,12 @@ impl Usage {
         home.usage.logins.chunk_by(same).collect()
     }
 
+    /// The logins of the row with this key.
+    fn in_row<'a>(&self, key: &str, home: &'a Home) -> &'a [Login] {
+        let has = |group: &&[Login]| group.iter().any(|login| login.id == key);
+        self.groups(home).into_iter().find(has).unwrap_or_default()
+    }
+
     fn is_at(&self, login: &Login) -> bool {
         matches!(&self.at, Row::Login(id) if *id == login.id)
     }
@@ -1469,21 +1475,31 @@ impl Part for Usage {
         }
     }
 
-    fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
-        let mut groups = self.groups(home).into_iter();
-        let has = |group: &&[Login]| group.iter().any(|login| login.id == key);
-        let logins = groups.find(has).unwrap_or_default();
-        let about = |login: &Login| {
-            let mut lines = vec![head::who(login, cx.width)];
-            lines[0].tap = Some(Tap(format!("login {}", login.id)));
-            lines.extend(words(Tone::Dim, &summary(login, cx), cx.width.into()));
-            lines
+    fn preview_head(&self, key: &str, home: &Home, _cx: &Cx) -> Option<Head> {
+        let (title, plan) = match self.in_row(key, home) {
+            [] => return None,
+            [login] => (head::address(login, Tone::Title), head::plan(login)),
+            logins @ [first, ..] => {
+                let words = format!("{} empty logins", logins.len());
+                (Token::new(Tone::Title, words), first.client.name().into())
+            }
         };
-        let mut lines = match logins {
-            [login] => [about(login), more(login, home, cx)].concat(),
+        let head = Head::about(Head::of(Which::Usage).sign, vec![title]);
+        let plan = Token::new(Tone::Dim, plan).or(20, "");
+        Some(head.right(vec![plan]).tap(format!("login {key}")))
+    }
+
+    fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        let says = |login: &Login| words(Tone::Dim, &summary(login, cx), cx.width.into());
+        let mut lines = match self.in_row(key, home) {
+            [login] => [says(login), more(login, home, cx)].concat(),
             logins => {
-                let each: Vec<_> = logins.iter().map(about).collect();
-                each.join(&Line::blank())
+                let each = logins.iter().map(|login| {
+                    let mut who = head::who(login, cx.width);
+                    who.tap = Some(Tap(format!("login {}", login.id)));
+                    [vec![who], says(login)].concat()
+                });
+                each.collect::<Vec<_>>().join(&Line::blank())
             }
         };
         for line in &mut lines {

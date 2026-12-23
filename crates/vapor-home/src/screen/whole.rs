@@ -1263,10 +1263,10 @@ fn a_slash_among_the_rows_searches_the_sessions() {
 // [screen.rows] [sessions.count]
 #[test]
 fn a_few_sessions_stay_in_view_in_every_low_pane() {
-    let sizes = [(54, 38), (104, 39), (54, 40), (99, 45)];
-    let asked = sizes.map(|at| (at, true));
-    let quiet = [(54, 24), (80, 30)].into_iter().chain(sizes);
-    for ((cols, rows), asked) in asked.into_iter().chain(quiet.map(|at| (at, false))) {
+    let sizes = [(54, 24), (54, 38), (104, 39), (54, 40), (99, 45)];
+    let asked = [(36, 24)].into_iter().chain(sizes);
+    let quiet = [(80, 30)].into_iter().chain(sizes).map(|at| (at, false));
+    for ((cols, rows), asked) in asked.map(|at| (at, true)).chain(quiet) {
         let mut home = sample::busy();
         if !asked {
             home.needs.clear();
