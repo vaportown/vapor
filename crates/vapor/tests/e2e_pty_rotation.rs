@@ -1009,6 +1009,7 @@ exec perl -e '
         ));
     }
 
+    // [limit.switch]
     fn real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff() {
         let dir = unique_temp_dir("rotation");
         let cfg_a = dir.join("cfg-a");

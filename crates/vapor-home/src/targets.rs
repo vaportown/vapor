@@ -651,7 +651,7 @@ mod tests {
         }
     }
 
-    // [screen.guard]
+    // [screen.guard] [usage.first-run]
     #[test]
     fn setup_waits_for_the_price_above_both_summary_buttons() {
         use vapor_proto::home::Client;
