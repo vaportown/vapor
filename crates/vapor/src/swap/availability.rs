@@ -183,17 +183,24 @@ impl Snapshot {
         !self.own_only && (!other_client || (config.allow_cross_provider && !self.same_client))
     }
 
-    /// Whether this login is left to the person. Nobody presses Enter for a mission's worker, so
-    /// it costs money only where no other login could take it, not even a full one.
-    pub(super) fn person_only(&self, config: &RunnerConfig, login: &AccountRecord) -> bool {
+    /// Whether this login is left to the person, because it is billed per token. Nothing goes
+    /// there by itself while one of the others that `count` could take it, not even a full one.
+    /// One that nobody has read yet counts as a subscription, but not for a worker.
+    pub(super) fn person_only(
+        &self,
+        config: &RunnerConfig,
+        login: &AccountRecord,
+        count: impl Fn(&AccountRecord) -> bool,
+    ) -> bool {
         let could = |other: &&AccountRecord| {
             let pin = other.pinned_host.as_ref();
             pin.is_none_or(|pin| pin == &config.host_id)
                 && (other.provider == config.provider
                     || config.allow_cross_provider && !self.same_client)
+                && count(other)
         };
-        config.worker
-            && ranking::per_token(login)
+        ranking::per_token(login)
+            && (config.worker || !ranking::unread(login))
             && !self.accounts.iter().filter(could).all(ranking::per_token)
     }
 
@@ -318,7 +325,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || (initial && self.config.first_login.is_some())
             || self.config.worker
             || self.config.started.is_some()
-            || req.provider == ProviderKind::Claude
+            || req.provider != ProviderKind::Antigravity
             || req.allow_cross_provider;
         if needs_list || !initial {
             let pool = if initial { None } else { self.policy_file() };
@@ -528,7 +535,7 @@ fn eligible<T: PoolTransport + 'static>(
     let mut reserve = false;
     for login in &sample.accounts {
         if login.id == current.id
-            || sample.person_only(&runner.config, login)
+            || sample.person_only(&runner.config, login, |_| true)
             || !sample.allows_switch(&runner.config, current.provider != login.provider)
             || !vapor_core::ranking::is_account_eligible(
                 login,
@@ -597,7 +604,7 @@ mod tests {
 
     // [missions.wait]
     #[test]
-    fn a_waiting_worker_does_not_wake_for_a_login_billed_per_token() {
+    fn no_waiting_session_wakes_for_a_login_billed_per_token() {
         let now = 1_800_000_000;
         let mut full = account("codex:full");
         full.usage = Some(UsageSnapshot {
@@ -609,19 +616,26 @@ mod tests {
             }),
             ..Default::default()
         });
-        let sample = Snapshot {
-            accounts: vec![full.clone(), account("codex:paid")],
-            at: now,
+        let bare = Some(UsageSnapshot {
+            observed_at_secs: now,
             ..Default::default()
-        };
+        });
         let mut runner = runner();
-        let ready = |runner: &PtySessionRunner<LocalPoolStore>| {
-            let (ready, _) = eligible(runner, &full, false, &sample, &[]);
-            ready.len()
-        };
-        assert_eq!(ready(&runner), 1);
-        runner.config.worker = true;
-        assert_eq!(ready(&runner), 0);
+        for worker in [false, true] {
+            runner.config.worker = worker;
+            // The other login shows no limits, or nobody has read it yet.
+            for (usage, wakes) in [(bare.clone(), false), (None, !worker)] {
+                let mut other = account("codex:other");
+                other.usage = usage;
+                let sample = Snapshot {
+                    accounts: vec![full.clone(), other],
+                    at: now,
+                    ..Default::default()
+                };
+                let (ready, _) = eligible(&runner, &full, false, &sample, &[]);
+                assert_eq!(ready.len() == 1, wakes);
+            }
+        }
     }
 
     // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.

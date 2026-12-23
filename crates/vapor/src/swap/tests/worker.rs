@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Nobody presses Enter for what a mission's worker costs.
+//! No session goes to a login billed per token by itself, and no worker of a mission does.
 
 use super::*;
 use vapor_proto::{BasisPoints, QuotaWindow};
@@ -145,11 +145,38 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     // The mission named it.
     let named = |config: &mut RunnerConfig| config.first_login = Some(paid.id.clone());
     assert_eq!(starts(&[&paid, &full], &named), paid_id);
-    // What the person starts goes there as before.
+    // The person names it, or has no other login that is signed in, or none of the client.
     let person = |config: &mut RunnerConfig| config.worker = false;
-    assert_eq!(starts(&[&paid, &full], &person), paid_id);
+    let stands_in = |config: &mut RunnerConfig| {
+        person(config);
+        named(config);
+    };
+    let chosen = |config: &mut RunnerConfig| {
+        stands_in(config);
+        config.pin_initial_provider = true;
+    };
+    let typed = |config: &mut RunnerConfig| {
+        person(config);
+        config.pin_initial_provider = true;
+        config.allow_cross_provider = false;
+    };
+    let mut out = full.clone();
+    out.readiness = AccountReadiness::SignedOut;
+    assert_eq!(starts(&[&paid, &full], &person), None);
+    assert_eq!(starts(&[&paid, &full], &typed), None);
+    assert_eq!(starts(&[&paid, &full], &stands_in), None, "Vapor chose it");
+    assert_eq!(starts(&[&paid, &full], &chosen), paid_id);
+    assert_eq!(starts(&[&paid, &elsewhere], &typed), paid_id);
+    assert_eq!(starts(&[&paid, &out], &typed), paid_id);
+    let session = runner(&[&paid, &full], &person);
+    let says = session.lease_and_spawn().err().unwrap();
+    let paid_too = "so Vapor leaves it to you. To use it, choose this login for a new session";
+    assert!(
+        says.contains("codex:paid shows") && says.contains(paid_too),
+        "{says}"
+    );
 
-    // At a limit, it waits.
+    // At a limit, every session waits.
     let moves = |change: &dyn Fn(&mut RunnerConfig)| {
         let runner = runner(&[&paid, &full], change);
         let mut request = asks(&runner.config);
@@ -159,7 +186,7 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
         lease.map(|lease| lease.account_id.0)
     };
     assert_eq!(moves(&as_is), None);
-    assert_eq!(moves(&person), paid_id);
+    assert_eq!(moves(&person), None);
 }
 
 // [missions.wait]
@@ -297,7 +324,6 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
     for worker in [false, true] {
         assert_eq!(gets(small.clone(), worker, false), None);
     }
-    // The person may use it.
-    let found = Some("codex:paid".to_owned());
-    assert_eq!(gets(paid, false, false), found);
+    // The person can name it.
+    assert_eq!(gets(paid, false, false), None);
 }

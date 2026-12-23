@@ -3436,7 +3436,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             chosen = format!("You chose {name} for this session. ");
         }
         let why = no_eligible_harness_error(self.config.provider, &accounts, now, offset);
-        chosen + &why
+        let paid = accounts.iter().find(|login| {
+            chosen.is_empty()
+                && ranking::per_token(login)
+                && !ranking::unread(login)
+                && login.readiness == AccountReadiness::Ready
+                && (login.provider == self.config.provider || !self.config.pin_initial_provider)
+        });
+        let paid = paid.map(|login| {
+            format!(
+                " {} shows no limits and can be billed per token, so Vapor leaves it to you. To \
+                 use it, choose this login for a new session on the Vapor screen.",
+                label(login.display_name())
+            )
+        });
+        chosen + &why + &paid.unwrap_or_default()
     }
 
     /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
@@ -7747,12 +7761,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
-        // A worker starts on a login billed per token by its name.
+        // A login billed per token takes a session only when somebody named it: the person, the
+        // mission of a worker, or the conversation that opens again.
+        let named = opens.is_some() || only.is_some() || self.config.worker;
+        let crosses = req.allow_cross_provider || self.config.worker;
+        // Who starts a session has no other login where only that one is signed in, or where the
+        // others are of a client that the start can't use.
+        let count = |other: &AccountRecord| {
+            (crosses || other.provider == self.config.provider)
+                && (named || !initial || other.readiness != AccountReadiness::SignedOut)
+        };
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
-            if own_login.as_ref() == Some(&login.id) {
+            let own = own_login.as_ref() == Some(&login.id);
+            if own && named {
                 return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
             }
-            now.person_only(&self.config, login) || self.runs_less_on(login, &lists)
+            now.person_only(&self.config, login, count) || !own && self.runs_less_on(login, &lists)
         };
         loop {
             if !current() {
@@ -11344,6 +11368,7 @@ mod tests {
     mod reopen;
     mod replies;
     mod second_look;
+    mod second_reading;
     mod wish;
     mod worker;
 
@@ -18507,9 +18532,9 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         );
         let store = LocalPoolStore::in_memory();
         for id in ["codex:a", "codex:b", "codex:c"] {
-            store
-                .upsert_account(codex_account(id, id, home.path(), false))
-                .unwrap();
+            let mut login = codex_account(id, id, home.path(), false);
+            login.usage.as_mut().unwrap().weekly = Some(window(0, None));
+            store.upsert_account(login).unwrap();
         }
         store
             .upsert_account(claude_account(
@@ -19315,9 +19340,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         store.upsert_account(limited.clone()).unwrap();
         let mut available = limited.clone();
         available.id = AccountId("claude:b".into());
-        available.usage = None;
+        available.usage.as_mut().unwrap().groups.clear();
         store.upsert_account(available.clone()).unwrap();
-        let other = codex_account("codex:c", "C", Path::new("/fixture/c"), false);
+        let mut other = codex_account("codex:c", "C", Path::new("/fixture/c"), false);
+        other.usage.as_mut().unwrap().weekly = Some(window(0, None));
         store.upsert_account(other.clone()).unwrap();
 
         let config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
@@ -20444,12 +20470,14 @@ esac
         );
 
         let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
-            .unwrap();
-        store
-            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
-            .unwrap();
+        for (id, label, folder) in [
+            ("codex:a", "Codex A", &cfg_a),
+            ("codex:b", "Codex B", &cfg_b),
+        ] {
+            let mut login = codex_account(id, label, folder, false);
+            login.usage.as_mut().unwrap().weekly = Some(window(0, None));
+            store.upsert_account(login).unwrap();
+        }
         store
             .upsert_account(claude_account("claude:c", &cfg_c, AccountReadiness::Ready))
             .unwrap();

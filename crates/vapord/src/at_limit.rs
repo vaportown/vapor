@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::order::{FreeReset, has_room};
+use vapor_core::ranking;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, Lease, PoolSnapshot, ProviderKind, TaskState,
 };
@@ -62,7 +63,8 @@ impl DaemonState {
     /// Leases a login of the request's own client, else of another one, and of Antigravity last,
     /// because one login serves all of its sessions. Of those that can carry one more session
     /// for a while, the pool takes the one that resets first. After them, each session gets
-    /// about as much as the others. So many sessions don't crowd on one login.
+    /// about as much as the others. So many sessions don't crowd on one login. A login billed per
+    /// token comes after all of these.
     pub(crate) fn lease_in_order(
         &self,
         ledger: &mut PoolLedger,
@@ -73,6 +75,7 @@ impl DaemonState {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
         let at_work = self.at_work(&leases.cloned().collect::<Vec<_>>());
         let mut places = BTreeMap::<_, Vec<AccountId>>::new();
+        let some_included = ledger.accounts().any(|row| !ranking::per_token(row));
         for row in ledger.accounts() {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
@@ -81,7 +84,8 @@ impl DaemonState {
             let share = left.unwrap_or(0) / (login.at_work + 1);
             let little = (!has_room(&login, now)).then_some(Reverse(share));
             let last = row.provider == ProviderKind::Antigravity;
-            let place = (row.provider != req.provider, last, little);
+            let costs = some_included && ranking::per_token(row) && !ranking::unread(row);
+            let place = (costs, row.provider != req.provider, last, little);
             places.entry(place).or_default().push(row.id.clone());
         }
         places.values().find_map(|place| {
@@ -257,5 +261,48 @@ mod tests {
         // Another machine doesn't hear of it.
         let row = state.snapshot().await.accounts.remove(0);
         assert_eq!(Notes::of(&row), Notes::default());
+    }
+
+    // [limit.switch] A login that shows no limits can be billed per token.
+    #[tokio::test]
+    async fn a_start_costs_nothing_while_the_included_login_has_a_third_of_its_week_left() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let usage = serde_json::json!({
+            "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+            "weekly": {
+                "used": 6_600, "resets_at_secs": now + 96 * 3_600, "window_secs": 604_800,
+            },
+        });
+        for (id, usage) in [
+            ("claude:included", usage),
+            ("claude:paid", serde_json::Value::Null),
+        ] {
+            let login = serde_json::from_value(serde_json::json!({
+                "id": id, "provider": "claude", "label": id, "readiness": "ready",
+                "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+                "usage": usage,
+            }));
+            let login: AccountRecord = login.unwrap();
+            assert_eq!(vapor_core::ranking::per_token(&login), id == "claude:paid");
+            state.ledger().write().await.upsert_account(login);
+        }
+        let mut went = Vec::new();
+        for session in 0..12 {
+            let request = AcquireLeaseRequest {
+                session_id: SessionId(format!("session-{session}")),
+                host_id: state.host_id().clone(),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                exclude_accounts: Vec::new(),
+                allow_model_fallback: false,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 600,
+            };
+            let lease = state.acquire_lease(request).await.unwrap();
+            went.push(lease.unwrap().account_id.0);
+        }
+        assert_eq!(went, ["claude:included"; 12]);
     }
 }

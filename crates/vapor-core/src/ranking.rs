@@ -276,6 +276,12 @@ pub fn per_token(account: &AccountRecord) -> bool {
     silent && (account.readiness == AccountReadiness::Ready || operator_hold(&account.readiness))
 }
 
+/// Whether nobody has read this login of Codex yet. Codex gives a reading for each one, without
+/// limits where each token costs money. Claude Code gives none there, so nobody can tell.
+pub fn unread(account: &AccountRecord) -> bool {
+    account.provider == ProviderKind::Codex && account.usage.is_none()
+}
+
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
 pub fn is_account_eligible(
     account: &AccountRecord,
