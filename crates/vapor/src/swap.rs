@@ -7618,6 +7618,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .filter(|_| self.config.provider != ProviderKind::Antigravity)
             .or_else(|| self.first_login().filter(|_| initial));
         let (mut own, mut at_limit) = (own_login.clone(), false);
+        // The logins that are as good as that one.
+        let mut or: Vec<AccountId> = Vec::new();
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
@@ -7665,18 +7667,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut logins = before.accounts.iter();
                 request.allow_cross_provider =
                     logins.any(|login| login.id == to && login.provider != req.provider);
-                own = Some(to);
+                (own, or) = (Some(to), answer.or);
             } else {
                 let unfit = before.accounts.iter().filter(|l| not_for_it(before, l));
                 let unfit = unfit.map(|login| login.id.clone());
                 request.exclude_accounts.extend(unfit);
             }
-            // The lease has to be for this login.
-            if let Some(own) = &own {
-                let others = before.accounts.iter().map(|login| &login.id);
-                let others = others.filter(|id| *id != own && !req.exclude_accounts.contains(id));
-                request.exclude_accounts.extend(others.cloned());
-            }
+            // The lease has to be for this login, or for one that is as good. Several sessions
+            // can look at once, and the pool spreads them.
+            let fits = |id: &AccountId| own.as_ref().is_none_or(|own| own == id) || or.contains(id);
+            let others = before.accounts.iter().map(|login| &login.id);
+            let others = others.filter(|id| !fits(id) && !req.exclude_accounts.contains(id));
+            request.exclude_accounts.extend(others.cloned());
             let excluded = request.exclude_accounts.clone();
             let lease = if at_limit {
                 self.acquire_at_limit(request, &before.accounts)?
@@ -7692,8 +7694,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     return Ok(None);
                 }
                 if !initial {
-                    // The pool knows more about this login. The list goes on without it.
+                    // The pool knows more about these logins. The list goes on without them.
                     req.exclude_accounts.extend(own.take());
+                    req.exclude_accounts.append(&mut or);
                     continue;
                 }
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
@@ -7705,6 +7708,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 (own, at_limit) = (own_login.clone(), true);
                 continue;
             };
+            if let Some(to) = before.out.last_mut() {
+                to.clone_from(&lease.account_id);
+            }
             if !current() {
                 self.transport.release_lease(lease.token)?;
                 return Ok(None);
@@ -7724,7 +7730,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             // A new login can win between listing accounts and taking the lease.
             // Exclude it and try again, unless the pool ignored an exclusion.
-            let another = own.as_ref().is_some_and(|own| own != &lease.account_id);
+            let another = !fits(&lease.account_id);
             if another || unfit() {
                 self.transport.release_lease(lease.token)?;
                 if excluded.contains(&lease.account_id) {

@@ -265,14 +265,16 @@ fn a_worker_opens_again_on_a_subscription_that_came_later() {
     }
 }
 
-/// A pool in which a login joins between the list and the lease.
-struct Joins(LocalPoolStore, Mutex<Option<AccountRecord>>);
+/// A pool in which a login joins or fills up between the list and the first lease, and how
+/// often it was asked for one.
+struct Joins(LocalPoolStore, Mutex<Option<AccountRecord>>, AtomicUsize);
 
 impl PoolTransport for Joins {
     fn acquire_lease(
         &self,
         req: AcquireLeaseRequest,
     ) -> Result<Option<vapor_proto::Lease>, String> {
+        self.2.fetch_add(1, Ordering::Relaxed);
         if let Some(login) = self.1.lock().unwrap().take() {
             self.0.upsert_account(login)?;
         }
@@ -311,7 +313,8 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
         config.worker = worker;
         let opus = vapor_proto::dispatch::Started::new(Family::Opus, Some(Effort::Max));
         config.started = Some((dir.path().to_owned(), opus));
-        let pool = Joins(LocalPoolStore::in_memory(), Mutex::new(Some(joins)));
+        let joins = Mutex::new(Some(joins));
+        let pool = Joins(LocalPoolStore::in_memory(), joins, Default::default());
         pool.0.upsert_account(full.clone()).unwrap();
         let runner = PtySessionRunner::new(config, pool);
         let mut request = asks(&runner.config);
@@ -340,4 +343,25 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
     for joins in [paid, free, small] {
         assert_eq!(gets(joins, true, false), None);
     }
+}
+
+// [limit.switch] Several sessions look at once, and another one takes what this one saw.
+#[test]
+fn the_pool_chooses_among_the_logins_that_are_as_good() {
+    let fills = Mutex::new(Some(login("codex:b", Some(10_000))));
+    let pool = Joins(LocalPoolStore::in_memory(), fills, Default::default());
+    for (id, used) in [("codex:a", 10_000), ("codex:b", 0), ("codex:c", 0)] {
+        pool.0.upsert_account(login(id, Some(used))).unwrap();
+    }
+    let config = RunnerConfig::new(ProviderKind::Codex, "/work");
+    let runner = PtySessionRunner::new(config, pool);
+    let mut request = asks(&runner.config);
+    let own = AccountId("codex:a".into());
+    request.exclude_accounts.push(own.clone());
+    let mut before = Default::default();
+    let lease = runner.acquire(request, Some((&own, &mut before, false)));
+    let to = lease.unwrap().unwrap().account_id;
+    assert_eq!(to.0, "codex:c");
+    assert_eq!(runner.transport.2.load(Ordering::Relaxed), 1);
+    assert_eq!(before.out, [own, to]);
 }
