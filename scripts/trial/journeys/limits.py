@@ -445,7 +445,7 @@ def no_login(home):
     home.check("harness" not in shown, "the pane says “harness” where the screen says “login”")
 
 
-@journey("limit.wait", "usage.forecast", limit=270)
+@journey("limit.wait", "limit.claim", "usage.forecast", limit=270)
 def free_reset(home):
     """The week of the only login is used up, and Claude has a free reset for it. Vapor claims it once, and the session goes on by itself."""
     home.free_reset(home.login("claude", week=60, week_resets=60))
