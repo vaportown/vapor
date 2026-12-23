@@ -9,7 +9,7 @@ use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use vapor_core::PoolLedger;
-use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_slot_switch, slot_on_hold};
+use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_local_slot_switch, slot_on_hold};
 use vapor_core::health::{LONG_HEALTH_WINDOW_SECS, summarize_harness_health};
 use vapor_core::ranking::operator_hold;
 use vapor_events::Trust;
@@ -278,7 +278,15 @@ impl DaemonState {
         {
             return;
         }
-        let snapshot = self.snapshot().await;
+        if let SlotSwitchPlan::SwitchTo { to, .. } = self.antigravity_plan(now_secs).await {
+            let state = self.clone();
+            crate::spawn_background(async move {
+                let _ = state.switch_exclusive_slot(&to, false).await;
+            });
+        }
+    }
+
+    async fn antigravity_plan(&self, now_secs: u64) -> SlotSwitchPlan {
         let excluded: Vec<AccountId> = lock(&self.slot_switches().failed)
             .iter()
             .filter(|(_, (failed_at, _))| {
@@ -286,20 +294,29 @@ impl DaemonState {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let plan = plan_slot_switch(
-            &snapshot.accounts,
-            &snapshot.leases,
-            ProviderKind::Antigravity,
-            self.host_id(),
-            now_secs,
-            &excluded,
-        );
-        if let SlotSwitchPlan::SwitchTo { to, .. } = plan {
-            let state = self.clone();
-            crate::spawn_background(async move {
-                let _ = state.switch_exclusive_slot(&to, false).await;
-            });
-        }
+        let ledger = self.ledger().read().await;
+        let local: Vec<_> = ledger
+            .accounts_at(now_secs)
+            .filter(|row| {
+                row.provider == ProviderKind::Antigravity
+                    && crate::trail::local_enrollment(row, self.host_id())
+            })
+            .collect();
+        let live = self.slot_leases(&ledger, ProviderKind::Antigravity, now_secs);
+        plan_local_slot_switch(&local, live, now_secs, &excluded)
+    }
+
+    // A local wrapper can use a hostname or "local" for placement. Read
+    // the listener's record under the ledger lock so renewal cannot race it.
+    fn slot_leases(&self, ledger: &PoolLedger, provider: ProviderKind, now: u64) -> u32 {
+        ledger
+            .leases()
+            .filter(|lease| {
+                lease.provider == provider
+                    && lease.expires_at_secs > now
+                    && (lease.host_id == *self.host_id() || self.local_leases().includes(lease))
+            })
+            .count() as u32
     }
 
     // Called with the ledger write lock. A full enrollment can carry an
@@ -511,16 +528,7 @@ impl DaemonState {
 
         let target_was_active = slot_meta(&target).state == ExclusiveSlotState::Active;
         let marked_rows = {
-            let live_leases = ledger
-                .leases()
-                .filter(|lease| {
-                    lease.provider == target.provider
-                        && lease.expires_at_secs > now
-                        // A local wrapper can use a hostname or "local" for
-                        // placement instead of the daemon's installation ID.
-                        && (lease.host_id == *self.host_id() || self.local_leases().includes(lease))
-                })
-                .count();
+            let live_leases = self.slot_leases(&ledger, target.provider, now);
             // The hold can arrive after the planner queued this switch.
             if !interactive
                 && let Some(owner) = previous
@@ -804,6 +812,7 @@ impl DaemonState {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use vapor_core::exclusive_slot::plan_slot_switch;
     use vapor_proto::{
         AcquireLeaseRequest, BasisPoints, HostId, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
     };
@@ -2031,6 +2040,82 @@ exec "${0%/*}/agy" "$@"
                 assert_eq!(meta.email.as_deref(), Some("two@example.com"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_old_sessions_still_hold_the_slot_after_an_outside_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, first, second) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        use_local_pin(&state, &first).await;
+        let lease = state
+            .acquire_lease(AcquireLeaseRequest {
+                session_id: SessionId("running".into()),
+                host_id: HostId("local".into()),
+                provider: ProviderKind::Antigravity,
+                tier: ModelTier::Frontier,
+                ttl_secs: 600,
+                exclude_accounts: vec![],
+                has_queued_images: false,
+                allow_model_fallback: false,
+                allow_cross_provider: false,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, first);
+        let agy = signed_in_as(home, "two@example.com");
+        state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.renew_lease(lease.token, 900).await.unwrap(),
+            vapor_core::Renewal::Kept
+        );
+
+        let state = DaemonState::load_for_host(
+            Default::default(),
+            Some(home.join("pool.json")),
+            None,
+            state.host_id().clone(),
+        )
+        .unwrap()
+        .with_home_dir(home.to_owned());
+        let parked = state.account(&first).await.unwrap();
+        assert_eq!(slot_meta(&parked).state, ExclusiveSlotState::Parked);
+        assert_eq!(
+            (parked.active_sessions, parked.active_frontier_sessions),
+            (1, 1)
+        );
+        assert_eq!(state.account(&second).await.unwrap().active_sessions, 0);
+        state.ledger().read().await.verify_invariants().unwrap();
+        let now = DaemonState::now_secs();
+        assert_eq!(
+            state.antigravity_plan(now).await,
+            SlotSwitchPlan::DrainRequired {
+                active_account_id: second.clone(),
+                target_account_id: first.clone(),
+                active_lease_count: 1,
+            }
+        );
+        // Even a request already queued before the lease must wait.
+        let blocked = state
+            .switch_exclusive_slot_with(
+                &first,
+                false,
+                Arc::new(NoSignIn),
+                || panic!("the session is still running"),
+                Arc::new(confirmed),
+            )
+            .await
+            .unwrap();
+        assert!(!blocked.switched);
+        assert!(blocked.reason.unwrap().contains("1 active session lease"));
+        assert!(state.release_lease(lease.token).await.unwrap());
+        assert!(matches!(state.antigravity_plan(now).await,
+            SlotSwitchPlan::SwitchTo { from: Some(from), to, .. } if from == second && to == first));
     }
 
     #[tokio::test]

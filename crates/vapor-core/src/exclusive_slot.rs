@@ -46,24 +46,25 @@ pub fn active_slot_account<'a>(
     provider: ProviderKind,
     host_id: &HostId,
 ) -> Option<&'a AccountRecord> {
-    let local: Vec<&AccountRecord> = accounts
-        .iter()
-        .filter(|acc| is_local_slot_member(acc, provider, host_id))
-        .collect();
-    if local.is_empty() {
-        return None;
+    active_member(
+        accounts
+            .iter()
+            .filter(|acc| is_local_slot_member(acc, provider, host_id)),
+    )
+}
+
+fn active_member<'a>(
+    mut local: impl Iterator<Item = &'a AccountRecord>,
+) -> Option<&'a AccountRecord> {
+    let first = local.next()?;
+    let mut others = local.peekable();
+    if others.peek().is_none() && ExclusiveSlotMeta::from_record(first).is_none() {
+        return Some(first);
     }
-    if let Some(explicit) = local.iter().copied().find(|acc| {
+    std::iter::once(first).chain(others).find(|acc| {
         ExclusiveSlotMeta::from_record(acc)
             .is_some_and(|meta| meta.state == ExclusiveSlotState::Active)
-    }) {
-        return Some(explicit);
-    }
-    // Backward compatibility: a single legacy enrollment without slot metadata is active.
-    if local.len() == 1 && ExclusiveSlotMeta::from_record(local[0]).is_none() {
-        return Some(local[0]);
-    }
-    None
+    })
 }
 
 /// Plans whether `host_id`'s exclusive login slot for `provider` should stay put,
@@ -86,12 +87,37 @@ pub fn plan_slot_switch(
         .filter(|acc| is_local_slot_member(acc, provider, host_id))
         .cloned()
         .collect();
-    if local.is_empty() {
-        return SlotSwitchPlan::WaitForReset {
-            earliest_reset_secs: None,
-        };
+    let mut live = leases
+        .iter()
+        .filter(|lease| {
+            lease.provider == provider
+                && lease.expires_at_secs > now_secs
+                && (lease.host_id == *host_id
+                    || (lease.host_id.0 == "local"
+                        && local.iter().any(|row| row.id == lease.account_id)))
+        })
+        .count() as u32;
+    // Sessions stay on the registration they leased, even after it is
+    // parked. Only use counters for leases missing from the snapshot.
+    for row in local.iter().filter(|row| row.active_sessions > 0) {
+        let known = leases
+            .iter()
+            .filter(|lease| lease.account_id == row.id)
+            .count() as u32;
+        live = live.saturating_add(row.active_sessions.saturating_sub(known));
     }
+    plan_local_slot_switch(&local, live, now_secs, excluded)
+}
 
+/// Plan for one exclusive slot after the listener resolves local registrations
+/// and counts live leases across all of them, including parked logins.
+#[must_use]
+pub fn plan_local_slot_switch(
+    local: &[AccountRecord],
+    active_count: u32,
+    now_secs: u64,
+    excluded: &[AccountId],
+) -> SlotSwitchPlan {
     // Never plan another switch while a local harness on this slot is already transitioning.
     if local.iter().any(|acc| {
         ExclusiveSlotMeta::from_record(acc)
@@ -102,7 +128,7 @@ pub fn plan_slot_switch(
         };
     }
 
-    let active = active_slot_account(&local, provider, host_id);
+    let active = active_member(local.iter());
     if let Some(current) = active
         && slot_on_hold(current, now_secs)
     {
@@ -120,14 +146,20 @@ pub fn plan_slot_switch(
     }
 
     let active_id = active.map(|acc| acc.id.clone());
-    let candidate = rank_accounts(&local, now_secs).into_iter().find(|acc| {
-        active_id.as_ref() != Some(&acc.id)
-            && !excluded.contains(&acc.id)
-            && has_available_or_reset_quota(acc, now_secs)
-            && ExclusiveSlotMeta::email_for(acc).is_some()
-    });
+    let candidate = rank_accounts(local, now_secs)
+        .into_iter()
+        .filter(|acc| {
+            active_id.as_ref() != Some(&acc.id)
+                && !excluded.contains(&acc.id)
+                && has_available_or_reset_quota(acc, now_secs)
+        })
+        .find_map(|acc| {
+            let email = ExclusiveSlotMeta::from_record(acc)?.email?;
+            let address = email.trim();
+            (!address.is_empty()).then(|| (acc, address.to_ascii_lowercase()))
+        });
 
-    let Some(target) = candidate else {
+    let Some((target, email)) = candidate else {
         let earliest_reset_secs = local
             .iter()
             .filter_map(|acc| earliest_future_reset(acc, now_secs))
@@ -137,15 +169,6 @@ pub fn plan_slot_switch(
         };
     };
 
-    let live_on_slot = leases
-        .iter()
-        .filter(|lease| {
-            lease.provider == provider
-                && lease.host_id == *host_id
-                && lease.expires_at_secs > now_secs
-        })
-        .count() as u32;
-    let active_count = live_on_slot.max(active.map_or(0, |a| a.active_sessions));
     if active_count > 0 {
         return SlotSwitchPlan::DrainRequired {
             active_account_id: active_id.unwrap_or_else(|| target.id.clone()),
@@ -157,7 +180,7 @@ pub fn plan_slot_switch(
     SlotSwitchPlan::SwitchTo {
         from: active_id,
         to: target.id.clone(),
-        email: ExclusiveSlotMeta::email_for(target),
+        email: Some(email),
         browser_profile: ExclusiveSlotMeta::browser_profile_for(target),
     }
 }
@@ -181,6 +204,7 @@ fn is_local_slot_member(acc: &AccountRecord, provider: ProviderKind, host_id: &H
     }
     if let Some(pinned) = &acc.pinned_host
         && pinned != host_id
+        && pinned.0 != "local"
     {
         return false;
     }
@@ -501,6 +525,67 @@ mod tests {
                 active_lease_count: 1,
             }
         );
+    }
+
+    #[test]
+    fn an_outside_sign_in_leaves_sessions_on_the_parked_login() {
+        use ExclusiveSlotState::*;
+        let mut rows = [
+            agy_harness("a", "one@example.com", Parked, 0, false, None),
+            agy_harness("b", "two@example.com", Active, 100, false, Some(9_000)),
+        ];
+        rows[0].pinned_host = Some(HostId("local".into()));
+        rows[0].active_sessions = 1;
+        rows[1].active_sessions = 1;
+        let host = HostId("mac".into());
+        let plan = |leases: &[Lease]| {
+            plan_slot_switch(&rows, leases, ProviderKind::Antigravity, &host, 1_000, &[])
+        };
+        // A snapshot without lease details can still show the host is busy.
+        assert!(matches!(
+            plan(&[]),
+            SlotSwitchPlan::DrainRequired {
+                active_lease_count: 2,
+                ..
+            }
+        ));
+        let mut leases = [0usize, 1].map(|i| Lease {
+            token: LeaseToken(i as u64 + 1),
+            session_id: SessionId(format!("session-{i}")),
+            host_id: host.clone(),
+            account_id: rows[i].id.clone(),
+            provider: ProviderKind::Antigravity,
+            tier: ModelTier::Standard,
+            acquired_at_secs: 900,
+            expires_at_secs: 2_000,
+        });
+        leases[0].host_id = HostId("local".into());
+        for known in [&leases[..1], &leases[..]] {
+            assert!(matches!(
+                plan(known),
+                SlotSwitchPlan::DrainRequired {
+                    active_lease_count: 2,
+                    ..
+                }
+            ));
+        }
+        // Counters include expired leases until the next sweep.
+        leases[0].expires_at_secs = 1_000;
+        leases[1].host_id = HostId("elsewhere".into());
+        assert!(matches!(plan(&leases), SlotSwitchPlan::SwitchTo { .. }));
+    }
+
+    #[test]
+    fn a_display_address_cannot_make_a_parked_login_a_target() {
+        let mut row = agy_harness("a", "", ExclusiveSlotState::Parked, 0, false, None);
+        row.facets.insert(
+            vapor_proto::NATIVE_LOGIN.into(),
+            serde_json::json!({"email":"alex@example.com"}),
+        );
+        assert!(matches!(
+            plan_local_slot_switch(&[row], 0, 1_000, &[]),
+            SlotSwitchPlan::WaitForReset { .. }
+        ));
     }
 
     proptest! {
