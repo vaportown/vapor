@@ -1087,6 +1087,52 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
 }
 
 #[test]
+fn a_queued_retry_reaches_the_pane_the_person_reopened() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.asks(2, &start());
+    for _ in 0..2 {
+        week.keeps()?;
+        week.now += 5;
+        week.happens()?;
+        week.keeps()?;
+        let session = week.sessions.get_mut("m-2-w1").unwrap();
+        assert_eq!(session.doing, Doing::Working);
+        session.alive = false;
+        session.does(
+            Doing::Closed(How::Crashed("signal 9".into())),
+            week.now,
+            None,
+        );
+    }
+    week.keeps()?;
+    week.asks(2, &tell("w1"));
+    let session = week.sessions.get_mut("m-2-w1").unwrap();
+    session.alive = true;
+    session.does(Doing::Idle { since: week.now }, week.now, None);
+    week.now += 29;
+    week.keeps()?;
+    assert!(week.typed.is_empty());
+    assert_eq!(week.seen(3).folder, Folder::Shared { taken: false });
+    week.now += 1;
+    week.keeps()?;
+    week.keeps()?;
+    assert_eq!(week.typed.len(), 1);
+    let worker = &week.missions[2].manager.workers[0];
+    assert_eq!(worker.panes, 2);
+    assert!(
+        worker
+            .tell
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Fix the next page too.")
+    );
+    assert_eq!(week.seen(3).folder, Folder::Shared { taken: true });
+    Ok(())
+}
+
+#[test]
 fn a_jumping_clock_cannot_refill_the_mission_budget() -> Result<(), String> {
     for (level, limit, window) in [(Level::Free, 6, HOUR), (Level::Low, 1, 6 * HOUR)] {
         let mut week = Week::new(0, true);

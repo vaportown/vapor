@@ -221,7 +221,7 @@ pub enum Why {
 }
 
 /// Text for a worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tell {
     pub text: String,
     /// When it was typed.
@@ -1106,6 +1106,18 @@ impl<'a> Work<'a> {
         let session = worker.session.as_ref().and_then(|id| seen.sessions.get(id));
         let doing = session.map(|s| &s.doing);
         match &mut worker.stage {
+            Stage::Queued if session.is_some_and(SeenSession::open) => {
+                // The person reopened it during the wait. Asking Rex to reopen a live
+                // session returns its ID without delivering the start prompt.
+                worker.keep_words();
+                let text = worker.say.take().unwrap_or_else(|| worker.brief.clone());
+                worker.tell = Some(Tell {
+                    text,
+                    ..Tell::default()
+                });
+                worker.owes = false;
+                worker.stage = Stage::Open;
+            }
             Stage::Queued | Stage::Opening { asked: false, .. } => return,
             Stage::Opening { .. } => match doing {
                 // `todo` settles it when it takes too long.
@@ -1234,6 +1246,7 @@ impl<'a> Work<'a> {
         let ready = self.active() && self.folder_free(Some(i));
         let manager = &mut self.step.manager;
         let worker = &mut manager.workers[i];
+        let ready = ready && now >= worker.retry_at;
         let Some(tell) = &mut worker.tell else {
             return;
         };
@@ -1760,9 +1773,7 @@ impl<'a> Work<'a> {
                 };
                 worker.tell = Some(Tell {
                     text: text.clone(),
-                    at: None,
-                    key: String::new(),
-                    after: None,
+                    ..Tell::default()
                 });
                 match worker.stage {
                     Stage::Opening { .. } | Stage::Open => {}
@@ -1873,7 +1884,10 @@ impl<'a> Work<'a> {
             None => self.wait.or(manager.look_at).unwrap_or(self.view.now),
         };
         let next = self.step.run_at.map_or(next, |run| next.min(run));
-        let workers = manager.workers.iter().filter(|w| w.stage == Stage::Queued);
+        let workers = manager
+            .workers
+            .iter()
+            .filter(|w| w.stage == Stage::Queued || w.tell.is_some());
         let chat = manager.chat.opening.as_ref().filter(|pane| !pane.asked);
         let next = workers
             .map(|w| w.retry_at)
