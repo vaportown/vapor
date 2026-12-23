@@ -11138,9 +11138,24 @@ printf '%s' "$line" > received
         );
     }
 
+    fn real_pty_claude_reports_an_unfamiliar_error_without_typing_or_moving() {
+        claude_login_refusal(
+            "Request rejected. password=sample-value",
+            "Request rejected. password=[redacted]",
+            AccountReadiness::Ready,
+        );
+    }
+
     fn claude_login_refusal(words: &str, expected: &str, readiness: AccountReadiness) {
         let quoted = words.replace('\'', "'\"'\"'");
         let dir = unique_temp_dir("lost-sign-in");
+        let unknown = matches!(readiness, AccountReadiness::Ready);
+        let ack = unknown.then(|| signal_fifo(&dir.join("reported.fifo")));
+        let (kind, status) = if unknown {
+            ("invalid_request", 400)
+        } else {
+            ("authentication_failed", 401)
+        };
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
         let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
@@ -11170,11 +11185,17 @@ id=$2
 log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
 cat history > "$log"
 now=$({STAMP})
-echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"authentication_failed","apiErrorStatus":401,"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"{quoted}"}}]}}}}' >> "$log"
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"{kind}","apiErrorStatus":{status},"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"{quoted}"}}]}}}}' >> "$log"
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 stty raw -echo min 0 time 60
 cat '{shown}'
 : > lost
+if [ -p reported.fifo ]; then
+    IFS= read -r ack < reported.fifo || exit 4
+    stty min 0 time 0
+    dd bs=1 count=1 of=typed-first 2>/dev/null
+    exit 0
+fi
 dd bs=1 count=1 of=typed-first 2>/dev/null
 exit 8
 "#
@@ -11213,7 +11234,15 @@ exit 8
                 spec.program = script.to_string_lossy().into_owned();
                 spec
             })
-            .with_event_callback(sink)
+            .with_event_callback(move |event| {
+                if let Some(mut file) = ack.as_ref()
+                    && matches!(&event, PoolEvent::SessionStatus { attention: Some(a), .. }
+                        if a.kind == AttentionKind::Error)
+                {
+                    file.write_all(b"reported\n").unwrap();
+                }
+                sink(event);
+            })
             .run_with_writer(screen.clone(), None)
             .unwrap();
         assert!(dir.join("lost").exists(), "{}", screen.as_string());
@@ -11221,6 +11250,27 @@ exit 8
         let goes_on = outcome.active_account_id.0 == "claude:b"
             && received.contains("Resume only the interrupted request");
         let events = events.lock().unwrap();
+        if unknown {
+            assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
+            assert_eq!(outcome.swap_epoch, SwapEpoch(0));
+            assert!(fs::read(dir.join("typed-first")).unwrap().is_empty());
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, PoolEvent::LimitHit { .. }))
+            );
+            let errors: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    PoolEvent::SessionStatus {
+                        attention: Some(a), ..
+                    } if a.kind == AttentionKind::Error => Some(a.message.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(errors, [expected]);
+            return;
+        }
         assert!(events.iter().any(|event| matches!(event,
             PoolEvent::LimitHit { account_id, reason, resolved_by_reset: false, .. }
                 if account_id.0 == "claude:a" && reason == expected
@@ -11268,6 +11318,7 @@ exit 8
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_claude_moves_a_turn_off_a_held_account,
+        real_pty_claude_reports_an_unfamiliar_error_without_typing_or_moving,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,

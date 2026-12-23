@@ -66,8 +66,8 @@ use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
 use vapor_providers::interrupted::CONTINUE_PROMPT;
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure,
-    antigravity_limit_still_current, antigravity_turn_failure, claude_session_failure,
-    claude_turn_failure, codex_limit_still_current, codex_turn_failure, read_tail,
+    antigravity_limit_still_current, codex_limit_still_current, codex_turn_failure, read_tail,
+    session_failure,
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
 use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stage};
@@ -4634,7 +4634,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             let can_confirm_log = active.provider == ProviderKind::Codex
                 || (view.at_empty_prompt && failures.child_pid.is_some());
-            let transcript_limit = if can_confirm_log
+            let transcript_failure = if can_confirm_log
                 && untouched
                 && screen_limit.is_none()
                 && active.native_activity() == SessionActivity::Idle
@@ -4658,7 +4658,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
             {
                 failures
-                    .read_fresh_usage_limit(active.last_change)
+                    .read_fresh_failure(active.last_change)
                     .filter(|failure| {
                         active.transcript_limit_current(failure.at_ms)
                             && !consumed_transcript_failures.contains(&failure.id)
@@ -4667,6 +4667,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
+            let (transcript_limit, transcript_error) = split_failure(transcript_failure);
             let login_blocked = transcript_limit
                 .as_ref()
                 .is_some_and(|failure| failure.kind.login_blocked());
@@ -6087,9 +6088,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // A startup Idle or a stale editor repaint is not a delivery
             // receipt. Never publish it between the switch and the first
             // confirmation, question or request to check the saved handoff.
-            let supervision = active
-                .supervision_status(&view)
-                .filter(|status| !verifying_handoff || status.activity != SessionActivity::Idle);
+            let supervision = match active.supervision_status(&view) {
+                Some(status) if status.activity != SessionActivity::Idle => Some(status),
+                _ if verifying_handoff => None,
+                // The next successful turn clears the error even if the
+                // terminal never drew a Working frame in between.
+                idle => transcript_error.or(idle),
+            };
             if let Some(status) = supervision {
                 if had_blocked_handoff {
                     if let Some(blocked) = &active.blocked_handoff {
@@ -9017,11 +9022,14 @@ fn owned_conversation(files: Vec<PathBuf>, provider: ProviderKind, cwd: &str) ->
     selected
 }
 
-fn parse_provider_failure(provider: ProviderKind, tail: &str) -> Option<TurnFailure> {
-    match provider {
-        ProviderKind::Claude => claude_turn_failure(tail),
-        ProviderKind::Codex => codex_turn_failure(tail),
-        ProviderKind::Antigravity => antigravity_turn_failure(tail),
+fn split_failure(failure: Option<TurnFailure>) -> (Option<TurnFailure>, Option<Status>) {
+    match failure {
+        Some(f) if f.kind.can_move() => (Some(f), None),
+        Some(f) if f.kind == FailureKind::Unrecognized => (
+            None,
+            Some(Status::needs_you(AttentionKind::Error, f.summary)),
+        ),
+        _ => (None, None),
     }
 }
 
@@ -9532,18 +9540,23 @@ impl FailureReader {
         self.read_with_len(last_output).map(|(failure, _)| failure)
     }
 
+    // Antigravity can resume in the full log before its preview changes.
+    fn preview_is_stale(&self) -> bool {
+        self.provider == ProviderKind::Antigravity
+            && !self.last.as_ref().is_some_and(|(revision, _)| {
+                vapor_providers::completed_turn::antigravity_retry_current(revision)
+            })
+    }
+
     fn continuation_failure(&mut self, output: Instant) -> FailureRead {
         // A renewed decision must read the actual bytes even on filesystems
         // whose modification timestamps cannot distinguish rapid rewrites.
         self.last = None;
         let failure = self.read(output);
-        if self.provider == ProviderKind::Antigravity
-            && failure
-                .as_ref()
-                .is_some_and(|f| f.kind == FailureKind::Transient)
-            && !self.last.as_ref().is_some_and(|(revision, _)| {
-                vapor_providers::completed_turn::antigravity_retry_current(revision)
-            })
+        if failure
+            .as_ref()
+            .is_some_and(|f| f.kind == FailureKind::Transient)
+            && self.preview_is_stale()
         {
             return FailureRead::Ready(None);
         }
@@ -9765,11 +9778,24 @@ impl FailureReader {
     /// Reads an unresolved login or usage refusal produced during this launch, excluding
     /// any failure already present in a resumed or copied conversation before this launch.
     fn read_fresh_usage_limit(&mut self, last_output: Instant) -> Option<TurnFailure> {
+        self.read_fresh_failure(last_output)
+            .filter(|f| f.kind.can_move())
+    }
+
+    fn read_fresh_failure(&mut self, last_output: Instant) -> Option<TurnFailure> {
         let (failure, len) = self.read_with_len(last_output)?;
-        self.fresh_limit(failure, len)
+        if failure.kind == FailureKind::Unrecognized && self.preview_is_stale() {
+            return None;
+        }
+        self.fresh_failure(failure, len)
     }
 
     fn fresh_limit(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {
+        self.fresh_failure(failure, len)
+            .filter(|f| f.kind.can_move())
+    }
+
+    fn fresh_failure(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {
         if failure.kind == FailureKind::Transient {
             return None;
         }
@@ -9787,7 +9813,7 @@ impl FailureReader {
             }
             ProviderKind::Codex => {}
             // Quota still requires the visible notice and its error ID.
-            ProviderKind::Antigravity if !failure.kind.login_blocked() => return None,
+            ProviderKind::Antigravity if failure.kind == FailureKind::UsageLimit => return None,
             ProviderKind::Antigravity => {}
         }
         Some(failure)
