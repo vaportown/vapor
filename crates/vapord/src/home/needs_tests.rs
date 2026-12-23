@@ -10,10 +10,10 @@ use tower::ServiceExt;
 use vapor_events::Trust;
 use vapor_notify::menu::{self, Menu, Report, Took};
 use vapor_notify::{Kind, Origin, Refs, Urgency};
-use vapor_proto::home::{ACT, HomeRequest};
+use vapor_proto::home::{ACT, Client, HomeRequest};
 use vapor_proto::{
-    AccountId, AdoptSessionRequest, AttentionKind, PoolEvent, SessionActivity, SessionId,
-    TaskAttention,
+    AccountId, AdoptSessionRequest, AttentionKind, PoolEvent, ProviderKind, SessionActivity,
+    SessionId, TaskAttention,
 };
 use vapor_store::notifications::{Write, fresh_id};
 

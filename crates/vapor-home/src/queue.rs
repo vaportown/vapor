@@ -168,54 +168,43 @@ fn pill(choice: Choice, need: &Need, words: &str, on: bool) -> Piece {
     Piece::tap(tone, format!(" {words} "), target(choice, need))
 }
 
-/// The choices, with Open at the right end. A phone has two columns of them, with a blank row
-/// for the thumb under each row. An answer is never cut.
+/// The choices, with Open at the right end. On a phone, a blank row above each row leaves room
+/// for the thumb. An answer is never cut, and one that takes several rows has them to itself.
 fn pills(shown: &Shown<'_>, on: Option<usize>, ticked: &[usize], cx: &Cx) -> Vec<Line> {
-    let width = usize::from(cx.width);
-    let mut rows = vec![Line::default()];
-    let mut used = 0;
+    // The space before the first word and the one after the last stand in the margins.
+    let width = usize::from(cx.width) + 2;
+    let (mut rows, mut row, mut used) = (Vec::new(), Line::default(), 0);
     for (n, choice) in shown.choices.iter().copied().enumerate() {
         if choice == Choice::Write && shown.need.reply == Reply::Text {
             continue;
         }
         let words = label(choice, shown.need, ticked);
-        let parts = wrap(&words, width.saturating_sub(2), 0);
-        for part in &parts {
-            let pill = pill(choice, shown.need, part, on == Some(n));
-            let mut start = match choice {
-                _ if used == 0 => 0,
-                _ if parts.len() > 1 => width,
-                Choice::Open => used + 2,
-                Choice::Later if cx.narrow() => width,
-                _ if cx.narrow() && used + 2 > width / 2 => width,
-                _ if cx.narrow() => width / 2,
-                _ => used + 2,
-            };
-            if start + pill.width() > width && used > 0 {
-                rows.push(Line::default());
-                (start, used) = (0, 0);
+        let parts = wrap(&words, width - 2, 2);
+        for (part, words) in parts.iter().enumerate() {
+            let pill = pill(choice, shown.need, words, on == Some(n));
+            if used > 0 && (parts.len() > 1 || used + 2 + pill.width() > width) {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
             }
-            let end = start + pill.width();
-            if let Some(row) = rows.last_mut() {
-                if choice == Choice::Open {
-                    row.right.push(pill);
-                } else {
-                    if start > used {
-                        row.left
-                            .push(Piece::new(Tone::Text, " ".repeat(start - used)));
-                    }
-                    row.left.push(pill);
-                }
+            if cx.narrow() && used == 0 && part == 0 {
+                rows.push(Line::blank());
             }
-            used = end;
+            if choice == Choice::Open {
+                row.right.push(pill);
+                continue;
+            }
+            if used > 0 {
+                row.left.push(Piece::new(Tone::Text, "  "));
+                used += 2;
+            }
+            used += pill.width();
+            if parts.len() > 1 {
+                used = width;
+            }
+            row.left.push(pill);
         }
     }
-    if cx.narrow() {
-        rows = rows
-            .into_iter()
-            .flat_map(|row| [Line::blank(), row])
-            .collect();
-    }
+    rows.push(row);
     rows
 }
 
@@ -612,6 +601,7 @@ impl Part for Queue {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        self.rest = false;
         let items = self.items(home, cx);
         if tap.0 == "rest" {
             let open = !self.open;
@@ -661,7 +651,7 @@ impl Part for Queue {
             if field.tap(tap, cell, &drawn) {
                 let choices = self.shown(need, cx).choices;
                 self.on = choices.iter().position(|c| *c == Choice::Write);
-                self.writing = true;
+                (self.writing, self.rest) = (true, false);
                 return Did::Done;
             }
         }
