@@ -625,7 +625,7 @@ fn step_in(
             .as_ref()
             .and_then(|r| r.action.as_deref());
         if caller_only(session, &row.key, action) {
-            return Ok((row, effect));
+            return Ok(Ok((row, effect)));
         }
         crate::missions::settled(conn, &row, w.now)?;
         // Save the delivery with the answer, including for questions opened
