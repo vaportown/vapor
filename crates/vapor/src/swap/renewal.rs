@@ -70,7 +70,7 @@ impl Renewal {
     }
 }
 
-type Shared = (Mutex<HeartbeatState>, Condvar);
+pub(super) type Shared = (Mutex<HeartbeatState>, Condvar);
 
 pub(super) fn run(shared: &Shared, transport: &impl PoolTransport, ttl: u64) {
     // Relative waits can stop during sleep. Check the wall clock after at
@@ -122,6 +122,16 @@ pub(super) fn tick(shared: &Shared, transport: &impl PoolTransport, ttl: u64, no
     }
 }
 
+impl LivePty {
+    pub(super) fn reserved(&self) -> bool {
+        self.heartbeat.as_ref().is_some_and(|shared| {
+            shared.0.lock().is_ok_and(|state| {
+                state.renewal.as_ref().and_then(|r| r.answer) == Some(Answer::Leave)
+            })
+        })
+    }
+}
+
 impl LeaseHeartbeat {
     pub(super) fn current(&self) -> Option<Lease> {
         let state = self.shared.0.lock().ok()?;
@@ -139,6 +149,56 @@ impl LeaseHeartbeat {
             return renewal.lease.token;
         }
         token
+    }
+}
+
+/// Draw on the host only. The client and the prompt reader must see the same editor.
+#[derive(Default)]
+pub(super) struct ReserveNotice {
+    row: Option<usize>,
+}
+
+impl ReserveNotice {
+    pub(super) fn update(
+        &mut self,
+        reserved: bool,
+        idle: bool,
+        screen: &VtScreen,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if !screen.frame_complete() || reserved == self.row.is_some() {
+            return Ok(());
+        }
+        let (cursor, col) = screen.cursor();
+        let (row, text) = if reserved {
+            if !idle || screen.rows() < 2 {
+                return Ok(());
+            }
+            let row = screen
+                .grid()
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(i, line)| *i != cursor && line.iter().all(|c| *c == ' '))
+                .map_or(usize::from(cursor == 0), |(i, _)| i);
+            self.row = Some(row);
+            let line = "Mission reserve. Press Enter to use it.";
+            (row, line[..line.len().min(screen.cols())].to_owned())
+        } else {
+            let row = self.row.take().unwrap();
+            let Some(line) = screen.grid().get(row) else {
+                return Ok(());
+            };
+            (row, line.iter().collect::<String>().trim_end().to_owned())
+        };
+        write!(
+            out,
+            "\x1b[{};1H\x1b[2K{text}\x1b[{};{}H",
+            row + 1,
+            cursor + 1,
+            col + 1
+        )?;
+        out.flush()
     }
 }
 
@@ -185,9 +245,9 @@ fn reacquire(
     Some(lease)
 }
 
-#[test]
-fn leave_renews_the_lease_and_a_missing_reply_clears_the_reserve() {
-    let mut renewal = Renewal {
+#[cfg(test)]
+pub(super) fn test_renewal(answer: Option<Answer>) -> Renewal {
+    Renewal {
         lease: Lease {
             token: LeaseToken(7),
             session_id: SessionId("session".into()),
@@ -199,9 +259,14 @@ fn leave_renews_the_lease_and_a_missing_reply_clears_the_reserve() {
             expires_at_secs: 300,
         },
         config_dir: None,
-        answer: None,
+        answer,
         retry_at: None,
-    };
+    }
+}
+
+#[test]
+fn leave_renews_the_lease_and_a_missing_reply_clears_the_reserve() {
+    let mut renewal = test_renewal(None);
     renewal.record(Some(Answer::Leave), 300, 100);
     assert_eq!(renewal.answer, Some(Answer::Leave));
     assert_eq!(renewal.lease.expires_at_secs, 400);
@@ -218,4 +283,30 @@ fn leave_renews_the_lease_and_a_missing_reply_clears_the_reserve() {
     assert_eq!(renewal.answer, Some(Answer::Kept));
     assert_eq!(renewal.lease.expires_at_secs, 503);
     assert!(!renewal.due(204, 300));
+}
+
+#[test]
+fn the_reserve_notice_waits_for_idle_and_preserves_the_editor() {
+    for cols in [40, 60, 80] {
+        let mut screen = VtScreen::new(6, cols, 0);
+        screen.feed(b"Last result\r\n\r\n> unsent draft");
+        let mut host = VtScreen::new(6, cols, 0);
+        host.feed(b"Last result\r\n\r\n> unsent draft");
+        let mut notice = ReserveNotice::default();
+        let mut output = Vec::new();
+        notice.update(true, false, &screen, &mut output).unwrap();
+        assert!(output.is_empty());
+        notice.update(true, true, &screen, &mut output).unwrap();
+        host.feed(&output);
+        assert!(host.tail_text(6).contains("Enter"));
+        assert_eq!(host.cursor(), screen.cursor());
+        assert_eq!(host.visible_lines()[2], "> unsent draft");
+        output.clear();
+        notice.update(true, true, &screen, &mut output).unwrap();
+        assert!(output.is_empty());
+        notice.update(false, true, &screen, &mut output).unwrap();
+        host.feed(&output);
+        assert_eq!(host.grid(), screen.grid());
+        assert_eq!(host.cursor(), screen.cursor());
+    }
 }
