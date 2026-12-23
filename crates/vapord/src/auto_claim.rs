@@ -47,16 +47,17 @@ fn exhausted(row: &AccountRecord, now: u64) -> bool {
 }
 
 impl DaemonState {
-    #[cfg(test)]
-    pub(crate) fn set_auto_claim_reset(&self, on: bool) {
-        self.auto_claim_flag().store(on, Ordering::Relaxed);
+    /// The service may forbid claims. The person's choice can change between logins.
+    pub(crate) fn claims_resets(&self) -> bool {
+        self.auto_claim_flag().load(Ordering::Relaxed)
+            && crate::settings::is_on(self, vapor_proto::settings::Setting::ClaimResets)
     }
 
     /// Claims for each natively observed account that qualifies. The caller holds the
     /// probe lock, so automatic claims never overlap.
     pub(crate) async fn auto_claim_resets(&self, observed: &[(AccountId, u64)], codex_bin: &str) {
         // Without persisted state there is no private journal to remember an attempt.
-        if self.state_path().is_none() || !self.auto_claim_flag().load(Ordering::Relaxed) {
+        if self.state_path().is_none() {
             return;
         }
         let journal = self.state_dir().join("codex-resets.json");
@@ -65,6 +66,9 @@ impl DaemonState {
             let Some(row) = self.account(id).await.filter(|row| exhausted(row, now)) else {
                 continue;
             };
+            if !self.claims_resets() {
+                return;
+            }
             if vapor_providers::codex_rpc::automatic_claim_blocked(&journal, &id.0, now)
                 || !self.begin_auto_claim(id, *revision, now).await
             {
@@ -194,7 +198,8 @@ done
                 Some(self.home.join("pool.json")),
                 None,
             )
-            .unwrap();
+            .unwrap()
+            .with_home_dir(self.home.clone());
             if state.snapshot().await.accounts.is_empty() {
                 state.upsert_account(self.account()).await.unwrap();
             }
@@ -355,17 +360,35 @@ done
     }
 
     #[tokio::test]
-    async fn a_banked_reset_is_listed_until_a_claim_spends_it() {
+    async fn settings_now_the_next_probe_and_forecast_follow_claim_resets() {
+        use vapor_proto::settings::Setting::ClaimResets;
+
         let fixture = Fixture::new();
         fixture.set("used", "99");
         let state = fixture.state().await;
-        let listed = || crate::home::usage::read(&state).logins[0].to_claim;
-        assert_eq!(listed(), 0);
+        let listed = || {
+            let login = crate::home::usage::read(&state).logins.remove(0);
+            (login.to_claim, login.claims_itself)
+        };
+        assert_eq!(listed(), (0, false));
         fixture.probe(&state).await;
-        assert_eq!((fixture.consumed(), listed()), (0, 1));
+        assert_eq!(listed(), (1, true));
+        assert_eq!(fixture.consumed(), 0);
+
+        // Turning claims off keeps the offer visible, without starting a cooldown.
+        let claims = |on| crate::settings::set(&state, [(ClaimResets, on)].into(), false);
+        claims(false).await.unwrap();
+        assert_eq!(listed(), (1, false));
         fixture.set("used", "100");
         fixture.probe(&state).await;
-        assert_eq!((fixture.consumed(), listed()), (1, 0));
+        assert_eq!(fixture.consumed(), 0);
+        assert_eq!(listed(), (1, false));
+
+        claims(true).await.unwrap();
+        assert_eq!(listed(), (1, true));
+        fixture.probe(&state).await;
+        assert_eq!(fixture.consumed(), 1);
+        assert_eq!(listed(), (0, false));
     }
 
     #[tokio::test]
@@ -416,7 +439,10 @@ done
         let opted_out = async {
             let fixture = Fixture::new();
             let state = fixture.state().await;
-            state.set_auto_claim_reset(false);
+            use vapor_proto::settings::Setting::ClaimResets;
+            crate::settings::set(&state, [(ClaimResets, false)].into(), false)
+                .await
+                .unwrap();
             fixture.probe(&state).await;
             assert_eq!(fixture.consumed(), 0, "opted out");
         };

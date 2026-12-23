@@ -581,8 +581,24 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     let router = InputRouter::new(Arc::clone(&pty.writer));
     router.set_at_limit(true);
     let mut before = availability::Snapshot::default();
+    let (mut empty, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    assert!(!empty.offer_reserve(&view, &pty, router.selection()));
+
+    let mut spare = codex_account("codex:a", "A", Path::new("/work"), false);
+    spare.facets.insert("mission_reserve".into(), true.into());
+    spare.usage.as_mut().unwrap().five_hour = Some(vapor_proto::QuotaWindow {
+        used: vapor_proto::BasisPoints(9_500),
+        resets_at_secs: Some(18_000),
+        window_secs: 18_000,
+    });
+    before.accounts.push(spare);
     let (mut park, _) = runner.park_at_limit(&pty.account, false, 0, &before);
     assert!(park.offer_reserve(&view, &pty, router.selection()));
+    let (mut menu, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    let (mut lost, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    assert!(lost.offer_reserve(&view, &pty, router.selection()));
+    lost.watch.reserve = false;
+    assert!(!lost.offer_reserve(&view, &pty, router.selection()));
     let mut ask = || {
         let reserve = park.reserve_enter(&view, &pty, router.selection());
         let req = AcquireLeaseRequest {
@@ -603,6 +619,7 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     assert!(ask().is_none());
     router.forward(b"\r");
     assert_eq!(written.text(), "\x1b[I\r");
+    assert!(!lost.reserve_enter(&view, &pty, router.selection()));
     assert_eq!(ask().unwrap().token, LeaseToken(7));
     router.forward(b"x");
     assert!(ask().is_none());
@@ -620,7 +637,6 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     }
     pty.provider = ProviderKind::Claude;
     pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
-    let (mut menu, _) = runner.park_at_limit(&pty.account, false, 0, &before);
     let router = InputRouter::new(Arc::clone(&pty.writer));
     assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.selection()));
 }
