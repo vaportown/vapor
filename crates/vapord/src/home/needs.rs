@@ -91,17 +91,9 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     let Ok(mut rows) = db.needs_you() else {
         return last.clone();
     };
-    // While no login has room, sessions wait and go on by themselves. One item speaks for all of
-    // them when that takes hours.
-    let waits = |row: &NotificationRow| {
-        let content = &row.content;
-        let kept = |words: &String| words.ends_with(vapor_proto::KEPT_BY_TEXT);
-        content.need == Asks::Limit
-            && content.refs.session.is_some()
-            && !content.body.as_ref().is_some_and(kept)
-    };
-    if rows.iter().any(waits) && super::usage::all_empty(state) {
-        rows.retain(|row| !waits(row));
+    // One item speaks for all of them when no login has room for hours.
+    if rows.iter().any(|row| waits(&row.content)) && super::usage::all_empty(state) {
+        rows.retain(|row| !waits(&row.content));
     }
     let priority = |row: &NotificationRow| {
         (
@@ -323,6 +315,16 @@ fn known(id: &str) -> Option<Answer> {
     Some(say(id, label))
 }
 
+/// Whether a session stopped at a limit, and goes on by itself when a login has room. One that
+/// asks what to do about a limit waits for the answer.
+fn waits(content: &Content) -> bool {
+    let kept = |words: &String| words.ends_with(vapor_proto::KEPT_BY_TEXT);
+    content.need == Asks::Limit
+        && content.origin.how == How::Detected
+        && content.refs.session.is_some()
+        && !content.body.as_ref().is_some_and(kept)
+}
+
 /// Whether Vapor itself asks.
 fn ours(content: &Content) -> bool {
     content.origin.signal == "daemon"
@@ -342,11 +344,14 @@ fn reply(content: &Content) -> wire::Reply {
     let Some(request) = request.filter(|r| r.answer_path == AnswerPath::Mailbox) else {
         return wire::Reply::Pane;
     };
-    let offers = |id: &str| request.actions.iter().any(|action| action.id == id);
+    // An asker can keep an answer for other places, and the record refuses it from here.
+    let here = |s: &[String]| s.is_empty() || s.iter().any(|s| s == vapor_notify::TERMINAL);
+    let actions = request.actions.iter().filter(|a| here(&a.surfaces));
+    let offers = |id: &str| actions.clone().any(|action| action.id == id);
     // Only Vapor's own requests may have other words for an answer that it knows.
     let ours = ours(content);
-    let actions = request.actions.iter();
     let mut answers: Vec<_> = actions
+        .clone()
         .filter_map(|action| match known(&action.id) {
             Some(_) if ours => Some(say(&action.id, &action.label)),
             known => known,

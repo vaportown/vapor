@@ -1162,6 +1162,28 @@ fn later_puts_an_item_last_at_once() {
     assert!(first_row(&queue, &home).starts_with(">! Rotate the signing keys"));
 }
 
+// [queue.next]
+#[test]
+fn what_another_screen_puts_off_comes_last_here_too() {
+    let order = |needs: [Need; 3]| home(needs);
+    let ids = |queue: &Queue, home: &Home| -> Vec<String> {
+        let items = queue.items(home, &cx(WIDE)).into_iter();
+        items.map(|need| need.id.clone()).collect()
+    };
+    let before = order([keys(), store(), name()]);
+    let mut queue = entered(&before);
+    press(&mut queue, &before, &[Code::Char('l')]);
+    // The next feed can come before the daemon has heard of it.
+    queue.changed(&before, &cx(WIDE));
+    assert_eq!(ids(&queue, &before), ["store", "name", "keys"]);
+    let heard = order([store(), name(), keys()]);
+    queue.changed(&heard, &cx(WIDE));
+    assert_eq!(ids(&queue, &heard), ["store", "name", "keys"]);
+    let other = order([name(), keys(), store()]);
+    queue.changed(&other, &cx(WIDE));
+    assert_eq!(ids(&queue, &other), ["name", "keys", "store"]);
+}
+
 // [approvals.person]
 #[test]
 fn a_risky_request_has_no_answer_one_key_away() {
