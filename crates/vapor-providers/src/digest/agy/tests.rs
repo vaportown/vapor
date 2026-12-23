@@ -239,7 +239,7 @@ fn successful_and_failed_summaries_return_while_cleanup_waits_in_one_queue() {
     let path = changed.path();
     assert!(turn(path, "", OWN).is_some());
     fs::rename(path.join("agy"), path.join("old")).unwrap();
-    fs::copy(path.join("old"), path.join("agy")).unwrap();
+    vapor_test_support::copy_executable(path.join("old"), path.join("agy"));
     let homes = [success, failure, mismatched];
     for home in homes {
         assert!(!home.join("removed").exists());
