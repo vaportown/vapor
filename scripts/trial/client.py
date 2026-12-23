@@ -1239,7 +1239,12 @@ class Client:
             self.said.append(("agent", f"Ran {hook.asked['command'].splitlines()[0]} (allowed by a hook)"))
             self.next()
         elif NAME == "agy" and self.words == "Checking":
-            if allow:
+            # Antigravity 1.6.3 shows its menu after a yes, too, unless the person lets it always go on. A no it takes.
+            if '"deny"' in text:
+                self.said.append(("agent", "I won't run it."))
+                self.steps = []
+                self.next()
+            elif read(f"{CFG}/settings.json", {}).get("toolPermission") == "always-proceed":
                 self.said.append(("agent", f"Ran {hook.asked['command'].splitlines()[0]} (allowed by a hook)"))
                 self.next()
             else:

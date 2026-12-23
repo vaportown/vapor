@@ -50,7 +50,7 @@ def sessions(home):
     me.go_back()
     me.has(*every)
     screen = me.open()
-    screen.sees("Write the text", "Clean up", "Say hello")
+    screen.sees("writer", "asks", "codex", "agy")  # The names that the person gave them.
     screen.picture("back")
     screen.end()
     screen = me.update()
