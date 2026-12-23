@@ -286,8 +286,7 @@ fn exactly(fuel: u32) -> MissionFuel {
 
 fn at_least(fuel: u32) -> MissionFuel {
     MissionFuel {
-        week_at_least: true,
-        all_at_least: true,
+        gap: Some(Gap::Week),
         ..exactly(fuel)
     }
 }
@@ -536,9 +535,7 @@ fn a_mission_from_before_the_counting_says_at_least() {
     let later = MissionFuel {
         week: 0,
         all: ALL,
-        week_at_least: false,
-        all_at_least: true,
-        ..MissionFuel::default()
+        gap: Some(Gap::All),
     };
     assert_eq!(bed.fuel(), later);
 }

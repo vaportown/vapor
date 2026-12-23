@@ -481,15 +481,15 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
 fn used(limit: Option<u32>, fuel: Option<MissionFuel>) -> Option<String> {
     let limit = limit.map(grouped);
     // At least 0 says nothing.
-    let Some(fuel) = fuel.filter(|f| f.week > 0 || !f.week_at_least) else {
+    let Some(fuel) = fuel.filter(|f| f.week > 0 || !f.week_at_least()) else {
         return limit.map(|limit| format!("At most {limit} fuel in 7 days"));
     };
     let least = |fuel, more| format!("{}{}", if more { "at least " } else { "" }, grouped(fuel));
     let of = limit.map_or(String::new(), |limit| format!(" of {limit}"));
     Some(format!(
         "Used {}{of} fuel in 7 days, {} in all",
-        least(fuel.week, fuel.week_at_least),
-        least(fuel.all, fuel.all_at_least)
+        least(fuel.week, fuel.week_at_least()),
+        least(fuel.all, fuel.all_at_least())
     ))
 }
 

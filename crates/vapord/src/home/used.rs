@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use vapor_core::missions::{FUEL, Week, whole};
-use vapor_proto::home::{Client, MissionFuel, Secs};
+use vapor_proto::home::{Client, Gap, MissionFuel, Secs};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, TaskRecord};
 use vapor_providers::manager_turn::transcript;
 use vapor_providers::used::{self, Answer, Helpers, Reader, Writer};
@@ -631,9 +631,11 @@ fn fuel(
     let fuel = MissionFuel {
         week: week.fuel(),
         all: whole(all),
-        week_at_least: week.at_least,
-        all_at_least,
-        ..MissionFuel::default()
+        gap: match (week.at_least, all_at_least) {
+            (true, _) => Some(Gap::Week),
+            (false, true) => Some(Gap::All),
+            (false, false) => None,
+        },
     };
     ((!days.is_empty()).then_some(fuel), week)
 }

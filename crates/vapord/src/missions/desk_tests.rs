@@ -1152,7 +1152,7 @@ fn a_mission_at_its_limit_waits_until_the_person_raises_it() {
         .edit_mission(&id, &limit, Author::Person, None, bed.now());
     assert_eq!(limited.unwrap().limit, Some(500));
     bed.uses(&id, 499);
-    bed.run();
+    bed.wait(30);
     assert_eq!(bed.asks(), None);
 
     bed.uses(&id, 512);

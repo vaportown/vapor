@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use vapor_proto::home::MissionState;
+use vapor_proto::home::{Gap, MissionState};
 use vapor_proto::missions::{Author, MissionRecord, Status, Worker};
 
 /// Tuesday, 22 December 2026, 18:00 UTC.
@@ -208,8 +208,7 @@ fn what_a_mission_used_stands_beside_its_limit() {
     };
     // Nothing that it did has a price.
     let none = MissionFuel {
-        week_at_least: true,
-        all_at_least: true,
+        gap: Some(Gap::Week),
         ..MissionFuel::default()
     };
     let says = |limit, fuel| used(limit, fuel).unwrap_or_default();
@@ -265,8 +264,7 @@ fn a_mission_reads_from_top_to_bottom() {
         fuel: Some(MissionFuel {
             week: 380,
             all: 2_940,
-            all_at_least: true,
-            ..MissionFuel::default()
+            gap: Some(Gap::All),
         }),
         workers: vec![
             Worker {
@@ -326,11 +324,19 @@ Log
      One test
      is left."
     );
-    let list = Reply::Missions {
-        missions: vec![shown],
+    let list = |shown| {
+        let missions = vec![shown];
+        let list = Request::List { all: false };
+        words(&list, &Reply::Missions { missions }, NOW, 0)
     };
-    assert_eq!(
-        words(&Request::List { all: false }, &list, NOW, 0),
-        "m-0a1b2c3d  Ship 0.8  1 worker, check in 20m"
-    );
+    let row = "m-0a1b2c3d  Ship 0.8  1 worker, check in 20m";
+    assert_eq!(list(shown.clone()), row);
+    // No login has room, or the mission is at its limit.
+    let until = Some(NOW + 30 * 3_600);
+    let waits = Shown {
+        state: MissionState::WaitingForUsage { until },
+        ..shown
+    };
+    let row = "m-0a1b2c3d  Ship 0.8  waits until Thu 12am, check in 20m";
+    assert_eq!(list(waits), row);
 }
