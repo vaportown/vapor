@@ -222,6 +222,10 @@ pub(crate) struct Handover {
     /// The model and effort that each client last ran with in this session.
     #[serde(default)]
     pub kept: std::collections::BTreeMap<ProviderKind, super::running::Kept>,
+    /// Whether a client asked about trust in this session and could go on after a no. Then
+    /// Vapor leaves the next such question to the person. Version 0.8.0 doesn't say.
+    #[serde(default)]
+    pub declinable: bool,
 }
 
 impl Handover {
@@ -453,6 +457,7 @@ mod tests {
             limited: Default::default(),
             kept: Default::default(),
             held: Default::default(),
+            declinable: true,
         };
         let bytes = serde_json::to_vec(&handover).unwrap();
         assert!(bytes.len() < MAX_MESSAGE);
@@ -464,6 +469,7 @@ mod tests {
         assert_eq!(opening.options.as_ref().unwrap().permissions, "off");
         assert_eq!(back.chosen.effort(), Some("high"));
         assert_eq!(back.swap_epoch, 2);
+        assert!(back.declinable);
         assert_eq!(back.client.model, handover.client.model);
         assert_eq!(back.login().config_dir, None);
         assert_eq!(
