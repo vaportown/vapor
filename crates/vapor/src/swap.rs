@@ -29,11 +29,8 @@ mod program_status;
 mod prompt;
 mod recap;
 mod renewal;
-<<<<<<< HEAD
 mod running;
-=======
 mod selection;
->>>>>>> origin/rex-first
 use program_status::ReportedStatuses;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
