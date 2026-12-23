@@ -12,6 +12,7 @@ pub(crate) mod lost;
 mod menus;
 mod steps;
 
+pub(crate) use held::Place;
 pub(crate) use menus::{MAX_BODY as MENU_BODY, report};
 
 use super::{No, Reply, actions, sessions, touch};

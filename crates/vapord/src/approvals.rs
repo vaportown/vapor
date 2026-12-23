@@ -38,8 +38,10 @@ use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalRecord, ApprovalState, ApproveHookRequest,
     ApproveHookResponse, ModelTier, PoolEvent, SessionId, WithdrawalEvent,
 };
-use vapor_providers::approval_hook::HOOK_REVIEW_TIMEOUT;
+use vapor_providers::approval_hook::{HOOK_CLIENT_TIMEOUT, HOOK_REVIEW_TIMEOUT};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
+
+use crate::home::needs::Place;
 
 /// Requests kept per session.
 const PER_SESSION: usize = 200;
@@ -51,6 +53,8 @@ type TrailWriter = Arc<dyn Fn(ApprovalRecord) -> BoxFuture<'static, ()> + Send +
 
 pub(crate) struct ApprovalHistory {
     inner: Mutex<History>,
+    /// When this daemon started.
+    since: u64,
     trail: TrailWriter,
     /// Changes waiting for the trail, stored one at a time in the order they came.
     queue: Mutex<Option<mpsc::UnboundedSender<ApprovalRecord>>>,
@@ -84,6 +88,7 @@ impl ApprovalHistory {
     ) -> Self {
         Self {
             inner: Mutex::default(),
+            since: crate::state::DaemonState::now_secs(),
             trail: Arc::new(write),
             queue: Mutex::default(),
         }
@@ -243,6 +248,33 @@ impl ApprovalHistory {
                 row.clone()
             })
             .collect()
+    }
+
+    /// Whether the person has answered `request` since a hook asked for a review at `asked_at`.
+    pub(crate) fn answered(
+        &self,
+        session_id: &str,
+        request: &str,
+        asked_at: u64,
+        home: &std::path::Path,
+    ) -> bool {
+        // The hook may have waited for this daemon to start. The wrapper repeats an answer
+        // that came meanwhile.
+        let wait = HOOK_CLIENT_TIMEOUT.as_secs();
+        let from = if asked_at < self.since + wait {
+            asked_at.saturating_sub(wait)
+        } else {
+            asked_at
+        };
+        self.inner.lock().is_ok_and(|history| {
+            let mut rows = history.sessions.get(session_id).into_iter().flatten();
+            rows.any(|ObservedApproval { receipt, .. }| {
+                let folder = &receipt.cwd;
+                receipt.state == ApprovalState::Answered
+                    && receipt.decided_at_secs >= Some(from)
+                    && Place { folder, home }.shows(&receipt.summary, request)
+            })
+        })
     }
 
     /// The requests of the session a wrapper ran as `session_id`, oldest first.
@@ -591,23 +623,32 @@ enum HookDecision {
 struct HookReview {
     caller: std::sync::Weak<()>,
     deadline: tokio::time::Instant,
+    /// Claude Code lets a hook run on after the person's yes.
+    answered: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl HookReview {
     fn active(&self) -> bool {
-        self.caller.strong_count() != 0 && tokio::time::Instant::now() < self.deadline
+        self.caller.strong_count() != 0
+            && tokio::time::Instant::now() < self.deadline
+            && !(self.answered)()
     }
 
-    async fn run<F: Future<Output = HookDecision>>(work: impl FnOnce(Self) -> F) -> HookDecision {
+    async fn run<F: Future<Output = HookDecision>>(
+        answered: Arc<dyn Fn() -> bool + Send + Sync>,
+        work: impl FnOnce(Self) -> F,
+    ) -> HookDecision {
         let caller = Arc::new(());
         let deadline = tokio::time::Instant::now() + HOOK_REVIEW_TIMEOUT;
         let review = Self {
             caller: Arc::downgrade(&caller),
             deadline,
+            answered: Arc::clone(&answered),
         };
         // A ready future can win the timeout poll at the deadline. Check
         // the clock again before the handler publishes an approval.
         match tokio::time::timeout_at(deadline, work(review)).await {
+            _ if answered() => unreviewed("The person has answered this request."),
             Ok(reply) if tokio::time::Instant::now() < deadline => reply,
             _ => ask_response(
                 "The review timed out. Choose an answer in the terminal.",
@@ -631,7 +672,8 @@ impl HookReview {
 /// 5. The daemon's persistent warm mid-tier judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`).
 ///
 /// Always fails closed to `"ask"` if the session is unknown, store/policy reads fail,
-/// Vapor Approve is off or in review mode, the safety floor blocks, or no judge can decide.
+/// Vapor Approve is off or in review mode, the safety floor blocks, the person has answered,
+/// or no judge can decide.
 /// Only final `"allow"` decisions emit `ApprovalState::Approved`; `"ask"` defers to the
 /// client's interactive prompt where the wrapper's PTY observer owns the `Escalated` ->
 /// `Answered`/`Withdrawn` lifecycle.
@@ -659,7 +701,18 @@ pub(crate) async fn evaluate_hook(
         }
     }
     let summary = req.summary.trim().to_owned();
-    let decision = HookReview::run(|review| {
+    let answered = {
+        let (state, session) = (state.clone(), wrapper_session.clone());
+        // The wrapper reports what its client shows, without secrets.
+        let (shown, now) = (
+            redact_secrets(&summary),
+            crate::state::DaemonState::now_secs(),
+        );
+        // Only Claude Code shows its menu during the review.
+        let early = req.provider == vapor_proto::ProviderKind::Claude;
+        Arc::new(move || early && state.person_answered(&session, &shown, now))
+    };
+    let decision = HookReview::run(answered, |review| {
         review_hook(&state, &task_id, wrapper_session, &summary, req, review)
     })
     .await;
@@ -1121,6 +1174,36 @@ mod tests {
         assert_eq!(history.for_session("s")[0].state, ApprovalState::Approved);
     }
 
+    #[test]
+    fn an_answer_counts_for_the_hook_that_waited_for_it() {
+        let history = ApprovalHistory {
+            since: 1_000,
+            ..ApprovalHistory::default()
+        };
+        let home = std::path::Path::new("/home");
+        let answered = |request: &str, at| history.answered("s", request, at, home);
+        let report = |n, state, at| {
+            history.record(&ApprovalRecord {
+                decided_at_secs: Some(at),
+                ..record("s", n, state)
+            })
+        };
+        assert!(report(1, ApprovalState::Withdrawn, 1_005));
+        assert!(!answered("cargo test", 1_005), "the menu only went away");
+
+        // The person answered while the hook waited for this daemon.
+        assert!(report(2, ApprovalState::Answered, 990));
+        assert!(answered("cargo test", 1_010));
+        assert!(!answered("cargo test --workspace", 1_010));
+        assert!(!history.answered("t", "cargo test", 1_010, home));
+
+        // Later the client asks for the same thing again.
+        assert!(!answered("cargo test", 1_060));
+        assert!(report(3, ApprovalState::Answered, 2_000));
+        assert!(answered("cargo test", 2_000));
+        assert!(!answered("cargo test", 2_001));
+    }
+
     // Regression: every approval was handed to a Trail without the command, which refused
     // each one.
     #[cfg(unix)]
@@ -1253,7 +1336,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let reply = tokio::time::timeout(
             vapor_providers::approval_hook::HOOK_CLIENT_TIMEOUT,
-            HookReview::run(|_| std::future::pending()),
+            HookReview::run(Arc::new(|| false), |_| std::future::pending()),
         )
         .await
         .expect("client stopped waiting");
@@ -1264,10 +1347,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn abandoning_a_hook_stops_its_reviewer() {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let call = tokio::spawn(HookReview::run(move |review| async move {
-            assert!(tx.send(review).is_ok());
-            std::future::pending().await
-        }));
+        let call = tokio::spawn(HookReview::run(
+            Arc::new(|| false),
+            move |review| async move {
+                assert!(tx.send(review).is_ok());
+                std::future::pending().await
+            },
+        ));
         let reviewer = rx.await.unwrap();
         assert!(reviewer.active());
         call.abort();
@@ -1277,13 +1363,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_reply_at_the_hook_deadline_cannot_approve() {
-        let reply = HookReview::run(|review| async move {
+        let reply = HookReview::run(Arc::new(|| false), |review| async move {
             tokio::time::advance(Duration::from_secs(55)).await;
             assert!(!review.active());
             HookDecision::Approve(Box::new(record("late", 1, ApprovalState::Approved)))
         })
         .await;
         assert!(matches!(reply, HookDecision::Ask(r) if r.decision == "ask"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_persons_answer_stops_the_reviewer() {
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&answered);
+        let asks = Arc::new(move || seen.load(Ordering::Relaxed));
+        let reply = HookReview::run(asks, |review| async move {
+            assert!(review.active());
+            answered.store(true, Ordering::Relaxed);
+            assert!(!review.active());
+            HookDecision::Approve(Box::new(record("s", 1, ApprovalState::Approved)))
+        });
+        assert!(matches!(reply.await, HookDecision::Unreviewed(_)));
     }
 
     // Claude Code ends a hook after the person's no. After their yes it lets the hook run on.

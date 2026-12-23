@@ -478,6 +478,13 @@ impl DaemonState {
         }
     }
 
+    /// Whether the person has answered `request` of the wrapper session `session` since a hook
+    /// asked for a review at `asked_at`.
+    pub(crate) fn person_answered(&self, session: &str, request: &str, asked_at: u64) -> bool {
+        let (approvals, home) = (&self.inner.runtime.approvals, self.effective_home_dir());
+        approvals.answered(session, request, asked_at, &home)
+    }
+
     /// The approval requests reported for the session with record or wrapper id `id`,
     /// oldest first. `None` when no such session is known.
     pub fn session_approvals(&self, id: &str) -> Option<Vec<vapor_proto::ApprovalRecord>> {
