@@ -12,7 +12,7 @@
     me.picture("answered")                          keeps the screen as SVG and as text
 
 `home.plan` says what the clients do with a prompt, and `home.tell` steers them while they run. `client.py` lists the steps."""
-import http.client, json, math, os, platform, re, shutil, signal, socket, sqlite3, subprocess, sys, time, uuid
+import contextlib, http.client, itertools, json, math, os, platform, re, shutil, signal, socket, sqlite3, subprocess, sys, time, uuid
 from pathlib import Path
 
 from rex import App
@@ -80,6 +80,17 @@ def choice(args):
     return model, effort
 
 
+PORTS = itertools.count(20_000 + os.getpid() * 4 % 12_000)
+
+
+def free_port():
+    """A port for a server of this home. The system gives higher ones to calls that go out, and one of those could take the port while
+    its server starts again."""
+    for port in PORTS:
+        with contextlib.suppress(OSError), socket.create_server(("127.0.0.1", port)):
+            return port
+
+
 class Home:
     def __init__(self, root, programs, out):
         # Nobody's own home may ever be used here, so only a new and empty folder will do.
@@ -92,8 +103,7 @@ class Home:
         self.programs(programs)
         for profile in (".profile", ".zprofile"):  # The login shells of some machines send programs to another folder for their settings.
             (self.root / profile).write_text('export XDG_CONFIG_HOME="$HOME/.config"\n')
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         self.env = {
             "HOME": str(self.root), "USER": os.environ.get("USER", "ana"), "LOGNAME": os.environ.get("USER", "ana"),
             "SHELL": "/bin/zsh" if MAC else "/bin/bash", "LANG": "en_US.UTF-8" if MAC else "C.UTF-8", "TERM": "xterm-256color",
@@ -295,8 +305,7 @@ class Home:
         if b"A build for tests opens no password store." in (self.bin / "vapor").read_bytes():
             raise Skip("these programs were built with their tests, and then Vapor opens no browser")
         self.meter(client_folder, org=str(uuid.uuid4()), free=int(time.time()) + days * 86400)
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            port = s.getsockname()[1]
+        port = free_port()
         self.env["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{port}"
         self.start("browser", sys.executable, str(HERE / "browser.py"), str(port), login, str(client_folder))
 
