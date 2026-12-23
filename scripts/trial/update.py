@@ -80,7 +80,7 @@ class Person:
 
     def ask(self, method, path, body=None):
         """One request to the daemon, as a program of this person's. Returns the status and the answer."""
-        line = http.client.HTTPConnection("vapor", timeout=20)
+        line = http.client.HTTPConnection("localhost", timeout=20)  # 0.7.85 answers no other name.
         line.sock = socket.socket(socket.AF_UNIX)
         line.sock.settimeout(20)
         try:
