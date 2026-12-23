@@ -93,6 +93,24 @@ pub(super) fn read(provider: ProviderKind, path: &Path, wait: bool) -> io::Resul
     Err(ErrorKind::WouldBlock.into())
 }
 
+/// As [`read`], for a caller that waits and needs only what is written already: a row that the
+/// client has not ended yet doesn't count.
+pub(super) fn read_so_far(provider: ProviderKind, path: &Path) -> io::Result<String> {
+    match read(provider, path, true) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::WouldBlock | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            let followed = followed(provider, path);
+            let state = (followed.state.lock()).unwrap_or_else(PoisonError::into_inner);
+            Ok(state.kept.text())
+        }
+        read => read,
+    }
+}
+
 /// Ends with the thread, however that ends.
 struct Reading(Arc<Followed>);
 

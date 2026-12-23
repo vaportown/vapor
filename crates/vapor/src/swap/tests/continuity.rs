@@ -1545,7 +1545,12 @@ fn a_server_error_after_work_of_any_length_is_tried_again() {
             "agents_states":{"one":{"status":"running"}}}}),
     );
     let mut antigravity_rows = [
-        vec![step("USER_INPUT", "USER_EXPLICIT", "content", "Build it.")],
+        vec![step(
+            "USER_INPUT",
+            "USER_EXPLICIT",
+            "content",
+            "<USER_REQUEST>\nBuild it.\n</USER_REQUEST>",
+        )],
         work(&|output| step("GENERIC", "MODEL", "content", &output)),
         vec![step(
             "ERROR_MESSAGE",
@@ -1635,10 +1640,12 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
     let primary = logs.join("transcript.jsonl");
     let full = logs.join("transcript_full.jsonl");
     let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
-        "step_index":1,"content":"Check both builds."});
+        "step_index":1,"content":"<USER_REQUEST>\nCheck both builds.\n</USER_REQUEST>"});
+    let rest = " Which target should I deploy?";
     let mut reply = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
         "step_index":2,"created_at":"2026-12-13T01:00:02Z",
-        "content":"Passed.","truncated_fields":["content"]});
+        "content":format!("Passed.\n<truncated {} bytes>\n", rest.len()),
+        "truncated_fields":["content"]});
     fs::write(&primary, format!("{request}\n{reply}\n")).unwrap();
     reader.probe_finished = now.checked_sub(Duration::from_secs(6));
     assert!(watch.changed(&mut reader, output, now + Duration::from_secs(6), pace));
@@ -1654,7 +1661,7 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
             .is_some()
     );
     reply["truncated_fields"] = serde_json::json!([]);
-    reply["content"] = serde_json::json!("Passed. Which target should I deploy?");
+    reply["content"] = serde_json::json!(format!("Passed.{rest}"));
     fs::write(&full, reply.to_string()).unwrap();
     assert!(matches!(
         reader.read_completed_turn(output),

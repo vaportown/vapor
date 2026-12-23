@@ -3,6 +3,7 @@
 
 //! Public previews, private full logs and evidence of a finished reply.
 
+use super::antigravity_rows::{framed, shortened};
 use super::*;
 
 fn antigravity_last_possible_answer_ms(path: &Path) -> Option<u64> {
@@ -194,9 +195,7 @@ fn the_full_antigravity_log_can_invalidate_a_stale_compact_answer() {
         "step_index":3,"created_at":"2026-12-13T01:00:01Z","content":"Run tests."});
     let answer = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
         "step_index":4,"created_at":"2026-12-13T01:00:02Z","content":"Passed. More work remains."});
-    let mut preview = answer.clone();
-    preview["content"] = json!("Passed.");
-    preview["truncated_fields"] = json!(["content"]);
+    let preview = shortened(&answer, " More work remains.");
     for reply in [&preview, &answer] {
         let compact = lines(&[user.clone(), reply.clone()]);
         fs::write(&path, &compact).unwrap();
@@ -261,9 +260,7 @@ fn a_wide_antigravity_result_cannot_hide_the_request_or_replay_the_answer() {
     let sibling = dir.join("transcript_full.jsonl");
     let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
         "step_index":1,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Do not publish."});
-    let mut preview = user.clone();
-    preview["content"] = json!("Build it.");
-    preview["truncated_fields"] = json!(["content"]);
+    let preview = shortened(&user, " Do not publish.");
     let reply = json!({"step_index":3,"created_at":"2026-12-13T01:00:03Z",
         "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"May I publish?"});
     let work = |size| json!({"type":"GENERIC","step_index":2,"content":"x".repeat(size)});
@@ -369,7 +366,7 @@ fn an_answer_is_a_stop_on_the_way_while_a_task_or_an_agent_of_the_request_goes_o
             .map(|(number, mut row)| {
                 row["step_index"] = number.into();
                 row["created_at"] = format!("2026-12-13T01:00:{number:02}Z").into();
-                format!("{row}\n")
+                format!("{}\n", framed(&row))
             })
             .collect()
     };
@@ -442,14 +439,8 @@ fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
         "step_index":3,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Wait for me before publishing."});
     let answer = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
         "step_index":4,"created_at":"2026-12-13T01:00:02Z","content":"Build passed. May I publish?"});
-    let short = |row: &Value, preview: &str| {
-        let mut row = row.clone();
-        row["truncated_fields"] = json!(["content"]);
-        row["content"] = json!(preview);
-        row
-    };
-    let prompt = short(&user, "Build it.");
-    let result = short(&answer, "Build passed.");
+    let prompt = shortened(&user, " Wait for me before");
+    let result = shortened(&answer, " May I");
     for compact in [
         lines(&[prompt.clone(), answer.clone()]),
         lines(&[user.clone(), result.clone()]),
@@ -506,23 +497,19 @@ fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
 
 #[test]
 fn antigravity_completed_turn_recovers_truncated_content_and_skips_checkpoints() {
+    let answer = json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"});
     let compact = lines(&[
         json!({"step_index":1,"created_at":"2026-12-15T10:00:00Z","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Finish steps 1 through 3."}),
-        json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done...[truncated]","truncated_fields":["content"]}),
+        shortened(&answer, " Remaining: steps 2 and 3. Would"),
         json!({"step_index":3,"created_at":"2026-12-15T10:00:11Z","type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}),
     ]);
-    let full = lines(&[
-        json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"}),
-    ]);
+    let full = lines(std::slice::from_ref(&answer));
     let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
     assert_eq!(
         turn.user_prompt.as_deref(),
         Some("Finish steps 1 through 3.")
     );
-    assert_eq!(
-        turn.assistant_response,
-        "Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"
-    );
+    assert_eq!(turn.assistant_response, answer["content"]);
 
     // Final step with tool_calls is still running a tool -> None.
     let with_tools = lines(&[

@@ -25,7 +25,10 @@ fn stamp(at_ms: u64) -> String {
 }
 
 fn lines(rows: &[Value]) -> String {
-    rows.iter().map(|row| format!("{row}\n")).collect()
+    use crate::completed_turn::antigravity_rows::framed;
+    (rows.iter())
+        .map(|row| format!("{}\n", framed(row)))
+        .collect()
 }
 
 #[test]
@@ -3389,7 +3392,7 @@ proptest! {
         };
         let mut next = step(5, T + 10, "USER_INPUT", "USER_EXPLICIT");
         next["content"] = json!(typed);
-        let updated = format!("{agy_text}\n{next}\n");
+        let updated = format!("{agy_text}\n{}", lines(std::slice::from_ref(&next)));
         prop_assert_eq!(antigravity_turn_failure(&updated), None);
         let progress = |tail: &str| {
             handoff_progress(vapor_proto::ProviderKind::Antigravity, tail, typed.trim(), T * 1000)
@@ -3397,8 +3400,10 @@ proptest! {
         if !typed.trim().is_empty() {
             prop_assert_eq!(progress(&updated), HandoffProgress::PromptOnly);
         }
+        // A handoff is never so long that the client shortens it.
+        next["content"] = json!(format!("{typed}\n<truncated 9 bytes>\n"));
         next["truncated_fields"] = json!(["content"]);
-        prop_assert_eq!(progress(&format!("{agy_text}\n{next}\n")), HandoffProgress::Unknown);
+        prop_assert_eq!(progress(&format!("{agy_text}\n{next}\n")), HandoffProgress::Advanced);
     }
 
     #[test]

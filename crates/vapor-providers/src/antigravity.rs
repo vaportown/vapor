@@ -7,7 +7,9 @@
 mod opus;
 pub use opus::OpusAllowance;
 
-use crate::stage::{HandoffAction, HandoffSource, generate_handoff_id, handoff_json_path};
+use crate::stage::{
+    HandoffAction, HandoffHistory, HandoffSource, generate_handoff_id, handoff_json_path,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,8 +17,8 @@ use std::path::Path;
 use vapor_core::typed_input;
 use vapor_core::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{
-    AccountRecord, BasisPoints, HandoffBundle, ProviderKind, PublicTurn, QuotaGroup, QuotaWindow,
-    SessionId, UsageSnapshot,
+    AccountRecord, BasisPoints, HandoffBundle, ProviderKind, QuotaGroup, QuotaWindow, SessionId,
+    UsageSnapshot,
 };
 
 /// The meter and the catalog refer to the same host-wide login. Pass all
@@ -132,6 +134,8 @@ pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[
     "quota will reset",
     "resource_exhausted (code 429)",
 ];
+
+const MAX_RECENT_TURNS: usize = 20;
 
 const PRIVATE_TRANSCRIPT_MARKERS: &[&str] = &[
     ".gemini/antigravity-cli/brain",
@@ -759,8 +763,8 @@ impl AntigravityAdapter {
         Self
     }
 
-    /// A live PTY has the screen and the wrapper's resume or recap decision.
-    /// Antigravity's native transcript stays with the original harness.
+    /// The next client hears what the agent was asked and has not finished, and sees the last
+    /// screen. Antigravity's own answers, its steps, and the paths of its logs stay with it.
     pub fn build_session_handoff(
         session_id: &SessionId,
         cwd: &str,
@@ -768,81 +772,7 @@ impl AntigravityAdapter {
         target_account: &AccountRecord,
         screen_tail: &str,
         handoff_dir: &Path,
-        source: HandoffSource<'_>,
-    ) -> Result<HandoffBundle, String> {
-        // An interrupted recap can retain the public request and answer it
-        // started with. Read the local log only to establish that association.
-        let previous = source.previous.filter(|prior| {
-            prior.session_id == *session_id
-                && prior.target_account == source_account.id
-                && !prior
-                    .active_prompt
-                    .as_deref()
-                    .is_some_and(contains_private_transcript_path)
-                && !prior
-                    .recent_turns
-                    .iter()
-                    .any(|turn| contains_private_transcript_path(&turn.text))
-                && source
-                    .path
-                    .and_then(|path| crate::completed_turn::antigravity_steps(path).ok())
-                    .is_some_and(|steps| {
-                        crate::interrupted::agy_continues_handoff(
-                            &steps,
-                            &typed_input::join_lines(&prior.continuation_prompt),
-                        )
-                    })
-        });
-        Self::build_public_handoff(
-            session_id,
-            cwd,
-            source_account,
-            target_account,
-            screen_tail,
-            previous.map_or_else(Vec::new, |prior| prior.recent_turns.clone()),
-            handoff_dir,
-            previous,
-            source.action,
-        )
-    }
-
-    /// Builds a public-only [`HandoffBundle`] including extracted ACP public turns,
-    /// writes the private handoff JSON to `handoff_dir`, and returns the bundle.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_handoff_with_turns(
-        &self,
-        session_id: &SessionId,
-        cwd: &str,
-        source_account: &AccountRecord,
-        target_account: &AccountRecord,
-        screen_tail: &str,
-        recent_turns: Vec<PublicTurn>,
-        handoff_dir: &Path,
-    ) -> Result<HandoffBundle, String> {
-        Self::build_public_handoff(
-            session_id,
-            cwd,
-            source_account,
-            target_account,
-            screen_tail,
-            recent_turns,
-            handoff_dir,
-            None,
-            HandoffAction::Resume,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_public_handoff(
-        session_id: &SessionId,
-        cwd: &str,
-        source_account: &AccountRecord,
-        target_account: &AccountRecord,
-        screen_tail: &str,
-        recent_turns: Vec<PublicTurn>,
-        handoff_dir: &Path,
-        previous: Option<&HandoffBundle>,
-        action: HandoffAction,
+        mut source: HandoffSource<'_>,
     ) -> Result<HandoffBundle, String> {
         let dir_str = handoff_dir.to_string_lossy();
         if contains_private_transcript_path(&dir_str) {
@@ -850,25 +780,33 @@ impl AntigravityAdapter {
                 "refusing to write handoff into private transcript directory: {dir_str}"
             ));
         }
-        if recent_turns
-            .iter()
-            .any(|t| contains_private_transcript_path(&t.text))
-        {
-            return Err(
-                "refusing to include private transcript path in public handoff turns".into(),
-            );
+        let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
+        let mut unread = None;
+        if let Some(path) = source.path {
+            match crate::completed_turn::antigravity_asked(path, MAX_RECENT_TURNS) {
+                Ok(asked) => history = asked,
+                Err(_) => unread = Some(source.unread(&mut history)),
+            }
+        }
+        let mut active_prompt = history.last_request();
+        let inherited = history.inherit(&mut source, &mut active_prompt, handoff_dir);
+        let background_note = unread.or(inherited);
+        let (mut recent_turns, last_final_answer_index) = history.finish();
+        for turn in &mut recent_turns {
+            turn.text = sanitize_public_screen_tail(&turn.text);
         }
 
         let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);
         let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
         let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
-
+        let note = background_note.as_deref();
         // Codex can replace pasted text with a character count. Keep the
         // screen copy in the file so the editor can show the complete request.
         let continuation_prompt = if target_account.provider == ProviderKind::Codex {
-            action.prompt(cwd, &handoff_path, &[])
+            source.action.prompt(cwd, &handoff_path, &[note])
         } else {
-            build_continuation_prompt(action, &handoff_path, cwd, &redacted_screen_tail)
+            let screen = &redacted_screen_tail;
+            build_continuation_prompt(source.action, &handoff_path, cwd, note, screen)
         };
 
         let bundle = HandoffBundle {
@@ -879,17 +817,18 @@ impl AntigravityAdapter {
             source_account: source_account.id.clone(),
             target_provider: target_account.provider,
             target_account: target_account.id.clone(),
-            active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),
+            active_prompt: active_prompt.as_deref().map(sanitize_public_screen_tail),
             recent_turns,
-            last_final_answer_index: previous.and_then(|prior| prior.last_final_answer_index),
-            background_note: None,
+            last_final_answer_index,
+            background_note,
             redacted_screen_tail,
             staged_transcript_path: None,
             watermark: None,
             continuation_prompt,
         };
 
-        action
+        source
+            .action
             .save(handoff_dir, bundle)
             .map_err(|err| format!("failed to write Antigravity handoff JSON: {err}"))
     }
@@ -911,6 +850,7 @@ fn build_continuation_prompt(
     action: HandoffAction,
     handoff_path: &Path,
     cwd: &str,
+    note: Option<&str>,
     redacted_tail: &str,
 ) -> String {
     // The limit notice, error ID and editor borders alone can use most of
@@ -921,7 +861,7 @@ fn build_continuation_prompt(
         .filter(|(work, footer)| !work.trim().is_empty() && footer.contains("\nError ID: "))
         .map_or(redacted_tail, |(work, _)| work.trim_end());
     let tail_excerpt = truncate_tail(preview, MAX_CONTINUATION_TAIL_CHARS);
-    let mut prompt = action.prompt(cwd, handoff_path, &[]);
+    let mut prompt = action.prompt(cwd, handoff_path, &[note]);
     if !tail_excerpt.trim().is_empty() {
         // The previous session's screen holds text from anywhere it showed (pages, files,
         // tool output). It goes in only as a quoted block that says it is data, with
@@ -1015,14 +955,19 @@ impl ProviderAdapter for AntigravityAdapter {
         screen_tail: &str,
         handoff_dir: &Path,
     ) -> Result<HandoffBundle, String> {
-        self.build_handoff_with_turns(
+        let source = HandoffSource {
+            path: None,
+            action: HandoffAction::Resume,
+            previous: None,
+        };
+        Self::build_session_handoff(
             session_id,
             cwd,
             source_account,
             target_account,
             screen_tail,
-            Vec::new(),
             handoff_dir,
+            source,
         )
     }
 }
@@ -1030,9 +975,10 @@ impl ProviderAdapter for AntigravityAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::completed_turn::antigravity_rows::{framed, shortened};
     use serde_json::json;
     use std::fs;
-    use vapor_proto::{AccountId, AccountReadiness};
+    use vapor_proto::{AccountId, AccountReadiness, PublicTurn};
 
     fn sample_account(id: &str, provider: ProviderKind) -> AccountRecord {
         AccountRecord {
@@ -1433,6 +1379,7 @@ mod tests {
             HandoffAction::Resume,
             Path::new("/tmp/h.json"),
             "/tmp/repo",
+            None,
             tail,
         )
     }
@@ -1479,7 +1426,7 @@ mod tests {
         let long_folder = format!("/tmp/{}", "界".repeat(150));
         let path = Path::new("/tmp/handoffs/abc.json");
         for action in [HandoffAction::Resume, HandoffAction::Recap] {
-            let prompt = build_continuation_prompt(action, path, &long_folder, &screen);
+            let prompt = build_continuation_prompt(action, path, &long_folder, None, &screen);
             let typed = typed_input::typed_line(&prompt, true).unwrap();
             assert!(typed.len() + b"\x1b[200~\x1b[201~\r".len() <= 1024);
             assert_eq!(quoted(&prompt).1, progress);
@@ -1495,8 +1442,8 @@ mod tests {
     fn the_continuation_quotes_the_folder_so_its_name_never_stops_the_prompt() {
         use vapor_core::typed_input::typed_line;
         let folder = format!("/tmp/re{}po", char::from_u32(0x1B).unwrap());
-        let prompt =
-            build_continuation_prompt(HandoffAction::Resume, Path::new("/tmp/h.json"), &folder, "");
+        let path = Path::new("/tmp/h.json");
+        let prompt = build_continuation_prompt(HandoffAction::Resume, path, &folder, None, "");
         assert!(prompt.contains("in `/tmp/re\\u{001B}po`"), "{prompt}");
         assert!(typed_line(&prompt, false).is_ok());
     }
@@ -1543,6 +1490,136 @@ mod tests {
             }
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_next_client_hears_what_antigravity_was_asked_and_has_not_finished() {
+        use crate::interrupted::CONTINUE_PROMPT;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let (src, dst) = (
+            sample_account("agy-a", ProviderKind::Antigravity),
+            sample_account("codex-b", ProviderKind::Codex),
+        );
+        let write = |path: &Path, steps: &[Value]| {
+            let rows = steps.iter().enumerate().map(|(number, step)| {
+                let mut step = framed(step);
+                step["step_index"] = number.into();
+                step["created_at"] = "2026-12-23T09:00:00Z".into();
+                format!("{step}\n")
+            });
+            fs::write(path, rows.collect::<String>()).unwrap();
+        };
+        let after = |previous: Option<&HandoffBundle>| {
+            let source = HandoffSource {
+                path: Some(&path),
+                action: HandoffAction::Resume,
+                previous,
+            };
+            let id = SessionId("fixture".into());
+            let screen = "Error: quota";
+            AntigravityAdapter::build_session_handoff(
+                &id,
+                "/work/app",
+                &src,
+                &dst,
+                screen,
+                dir.path(),
+                source,
+            )
+            .unwrap()
+        };
+        let handoff = || after(None);
+        let step = |kind: &str, source: &str, content: &str| json!({"type":kind,"source":source,"status":"DONE","content":content});
+        let asked = |text: &str| step("USER_INPUT", "USER_EXPLICIT", text);
+        let tool = || step("GENERIC", "MODEL", "Edited parser.rs");
+        let said = || step("PLANNER_RESPONSE", "MODEL", "It runs.");
+        let news = || {
+            let text = "[Message] timestamp=now sender=one/task-1 content=\"It ended.\"";
+            step("SYSTEM_MESSAGE", "SYSTEM", text)
+        };
+        let failed = |error: &str| json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":error});
+        let build = || asked("Build it.");
+        for (work, open) in [
+            (vec![build(), tool()], "Build it."),
+            (
+                vec![asked("Check it."), said(), build(), tool()],
+                "Build it.",
+            ),
+            // The person added to the request while the agent worked on it.
+            (
+                vec![build(), tool(), asked("Test it, too."), tool()],
+                "Build it.\n\nTest it, too.",
+            ),
+            // An answer is no end when news of a task wakes the agent up again.
+            (vec![build(), tool(), said(), news()], "Build it."),
+            (
+                vec![
+                    build(),
+                    tool(),
+                    failed("Deadline exceeded"),
+                    asked(CONTINUE_PROMPT),
+                    tool(),
+                ],
+                "Build it.",
+            ),
+            (
+                vec![build(), said(), asked("Vapor follow-up: Test it."), tool()],
+                "Vapor follow-up: Test it.",
+            ),
+            (
+                vec![asked("Read this:\n/work/transcript.jsonl\nThen build it.")],
+                "Read this:\n[redacted private transcript path]\nThen build it.",
+            ),
+        ] {
+            write(&path, &[work, vec![failed("quota exceeded")]].concat());
+            let bundle = handoff();
+            assert_eq!(bundle.active_prompt.as_deref(), Some(open));
+            assert!(bundle.recent_turns.iter().all(|turn| turn.role == "user"));
+            assert!(!crate::stage::is_recap_prompt(&bundle.continuation_prompt));
+        }
+
+        // A recap that was cut off stays one. Once somebody asked for more, that is the work.
+        let mut recap = handoff();
+        recap.continuation_prompt =
+            HandoffAction::Recap.prompt("/work/app", Path::new("/work/handoff.json"), &[]);
+        let typed = asked(&typed_input::join_lines(&recap.continuation_prompt));
+        write(&path, &[typed.clone(), tool(), failed("quota exceeded")]);
+        let next = after(Some(&recap));
+        assert!(crate::stage::is_recap_prompt(&next.continuation_prompt));
+        let more = "Vapor follow-up: Test it.";
+        let steps = [typed, said(), asked(more), tool(), failed("quota exceeded")];
+        write(&path, &steps);
+        let next = after(Some(&recap));
+        assert!(!crate::stage::is_recap_prompt(&next.continuation_prompt));
+        assert_eq!(next.active_prompt.as_deref(), Some(more));
+
+        // The short file leaves out the middle of a long request.
+        let long = asked("Build it. Do not publish it. Then stop.");
+        let short = shortened(&long, " Do not publish it.");
+        write(&path, &[short, tool()]);
+        let request = |bundle: HandoffBundle| bundle.active_prompt.unwrap();
+        assert_eq!(
+            request(handoff()),
+            "Build it.\n<truncated 19 bytes>\n Then stop."
+        );
+        let full = path.with_file_name("transcript_full.jsonl");
+        write(&full, &[long, tool()]);
+        assert_eq!(
+            request(handoff()),
+            "Build it. Do not publish it. Then stop."
+        );
+
+        // A row that the client is still writing takes nothing away.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"{\"type\":").unwrap();
+        assert_eq!(
+            request(handoff()),
+            "Build it. Do not publish it. Then stop."
+        );
+        // What nobody can read is left to the person.
+        fs::remove_file(&path).unwrap();
+        assert!(crate::stage::left_unread(&handoff()));
     }
 
     #[test]
@@ -1610,8 +1687,8 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&written_path).unwrap()).unwrap();
         assert_eq!(roundtrip, bundle);
 
-        // Only the exact handoff still in progress may preserve the public
-        // request and answer. Never copy the Antigravity step or a log path.
+        // An earlier handoff that is still in progress names the work with its public turns.
+        // Never copy Antigravity's own answer or step, or a log path.
         let mut prior = bundle.clone();
         prior.active_prompt = Some("Check the build.".into());
         prior.recent_turns = vec![
@@ -1628,7 +1705,11 @@ mod tests {
         prior.staged_transcript_path = Some("/private/original.jsonl".into());
         let path = tmp_dir.join("transcript.jsonl");
         let prompt = typed_input::join_lines(&prior.continuation_prompt);
-        let user = |request: &str| json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-02T12:00:00Z","content":request});
+        let user = |request: &str| {
+            framed(
+                &json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-02T12:00:00Z","content":request}),
+            )
+        };
         let model = |step: serde_json::Value| {
             let mut step = step;
             step["source"] = "MODEL".into();
@@ -1645,11 +1726,10 @@ mod tests {
         );
         let news = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2026-01-02T12:00:01Z","content":"[Message] timestamp=now sender=one/task-1 priority=high content=\"The build ended.\""});
         let failed = json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","created_at":"2026-01-02T12:00:01Z","error":"Deadline exceeded"});
-        let mut cut = user("A different request.");
-        cut["truncated_fields"] = json!(["content"]);
-        for (rows, keep) in [
-            (vec![user(&prompt), tool.clone()], true),
-            (vec![user("A different request."), tool.clone()], false),
+        let (other, build) = ("A different request.", "Check the build.");
+        for (rows, asked, turns) in [
+            (vec![user(&prompt), tool.clone()], build, 2),
+            (vec![user(other), tool.clone()], other, 1),
             // A job of three megabytes, and its end that woke the agent up again.
             (
                 vec![
@@ -1660,10 +1740,11 @@ mod tests {
                     news.clone(),
                     tool.clone(),
                 ],
-                true,
+                build,
+                2,
             ),
             // The limit can come before the agent does anything about the news.
-            (vec![user(&prompt), said.clone(), news], true),
+            (vec![user(&prompt), said.clone(), news], build, 2),
             // After a server error Vapor types its word to go on.
             (
                 vec![
@@ -1673,11 +1754,26 @@ mod tests {
                     user(crate::interrupted::CONTINUE_PROMPT),
                     tool.clone(),
                 ],
-                true,
+                build,
+                2,
             ),
-            // The handoff was answered, or the person has asked for something else since.
-            (vec![user(&prompt), tool.clone(), said], false),
-            (vec![user(&prompt), tool.clone(), cut, tool.clone()], false),
+            // The handoff was answered.
+            (
+                vec![user(&prompt), tool.clone(), said.clone()],
+                prompt.as_str(),
+                1,
+            ),
+            (
+                vec![user(&prompt), said, user(other), tool.clone()],
+                other,
+                2,
+            ),
+            // The person has asked for something else while the agent worked.
+            (
+                vec![user(&prompt), tool.clone(), user(other), tool.clone()],
+                "Check the build.\n\nA different request.",
+                3,
+            ),
         ] {
             let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
             fs::write(&path, rows).unwrap();
@@ -1695,16 +1791,16 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(
-                next.active_prompt.as_ref(),
-                prior.active_prompt.as_ref().filter(|_| keep)
-            );
-            assert_eq!(next.last_final_answer_index, keep.then_some(1));
-            assert_eq!(next.recent_turns.len(), if keep { 2 } else { 0 });
+            assert_eq!(next.active_prompt.as_deref(), Some(asked));
+            let kept = asked.starts_with(build);
+            assert_eq!(next.last_final_answer_index, kept.then_some(1));
+            assert_eq!(next.recent_turns.len(), turns);
             assert!(next.redacted_screen_tail.contains("Visible progress."));
             assert!(next.staged_transcript_path.is_none() && next.watermark.is_none());
             let written = serde_json::to_string(&next).unwrap();
-            assert!(!written.contains("private call") && !written.contains("private output"));
+            for private in ["private call", "private output", "The build runs."] {
+                assert!(!written.contains(private), "{written}");
+            }
         }
 
         #[cfg(unix)]

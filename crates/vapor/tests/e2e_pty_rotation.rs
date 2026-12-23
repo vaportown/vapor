@@ -1637,6 +1637,16 @@ esac
         LateHistory,
     }
 
+    const AGY_REQUEST: &str = "Build the report.";
+    const AGY_NEXT_REQUEST: &str = "Build the other report.";
+
+    /// A request as Antigravity writes it, for the format of a `printf`.
+    fn agy_request(words: &str) -> String {
+        format!(
+            r"<USER_REQUEST>\\n{words}\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nThe current local time is: 2026-12-13T01:00:01-05:00.\\n</ADDITIONAL_METADATA>"
+        )
+    }
+
     fn antigravity_quota_to_codex(turn: AgyTurn, keys: &'static [u8]) {
         agy_notice_to_codex(turn, keys, samples::ANTIGRAVITY_USAGE_LIMIT);
     }
@@ -1728,10 +1738,10 @@ esac
         } else {
             String::new()
         };
-        let clipped = if matches!(turn, AgyTurn::ShortAnswer | AgyTurn::QuotaAfterShortAnswer) {
-            r#","truncated_fields":["content"]"#
+        let answer = if matches!(turn, AgyTurn::ShortAnswer | AgyTurn::QuotaAfterShortAnswer) {
+            r#""private\\n<truncated 4000 bytes>\\nanswer","truncated_fields":["content"]"#
         } else {
-            ""
+            r#""private answer""#
         };
         let quota = if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
             format!(
@@ -1740,6 +1750,8 @@ esac
         } else {
             String::new()
         };
+        let request = agy_request(AGY_REQUEST);
+        let next = agy_request(AGY_NEXT_REQUEST);
         let log = if late || writer.is_empty() {
             String::new()
         } else if matches!(turn, AgyTurn::LongWork) {
@@ -1749,7 +1761,7 @@ esac
 stamp=$({STAMP})
 step() {{ printf '{{"step_index":%s,"created_at":"%s","type":"%s","source":"%s","status":"DONE","content":"%s"}}\n' "$1" "$stamp" "$2" "$3" "$4" >&3; }}
 step 1 PLANNER_RESPONSE MODEL 'private answer'
-step 2 USER_INPUT USER_EXPLICIT 'private request'
+printf '{{"step_index":2,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"{request}"}}\n' "$stamp" >&3
 printf '{{"step_index":3,"created_at":"%s","type":"GENERIC","source":"MODEL","status":"DONE","content":"' "$stamp" >&3
 head -c 3000000 /dev/zero | tr '\0' x >&3
 printf '"}}\n' >&3
@@ -1764,7 +1776,7 @@ step 4 GENERIC MODEL 'private edit'"#
             format!(
                 r#"{writer}
 stamp=$({STAMP})
-printf '{{"step_index":1,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"private request"}}\n' "$stamp" >&3
+printf '{{"step_index":1,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"{request}"}}\n' "$stamp" >&3
 printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"{error}"}}\n' "$stamp" >&3"#
             )
         } else if full_writer
@@ -1792,9 +1804,9 @@ printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYST
                 r#"{writer}
 full='{}/transcript_full.jsonl'
 stamp=$({STAMP})
-request=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":1,"content":"private request","created_at":"%s"}}' "$stamp")
+request=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":1,"content":"{request}","created_at":"%s"}}' "$stamp")
 answer=$(printf '{{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":2,"content":"private answer","created_at":"%s"}}' "$stamp")
-next=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":3,"content":"private next request","created_at":"%s"}}' "$stamp")
+next=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":3,"content":"{next}","created_at":"%s"}}' "$stamp")
 {preview}
 printf '%s\n' "$request" > "$full"
 {suffix}"#,
@@ -1803,7 +1815,7 @@ printf '%s\n' "$request" > "$full"
         } else {
             format!(
                 "{writer}\n\
-                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"{clipped}}}\\n' \"$({STAMP})\" >&3{quota}"
+                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":{answer}}}\\n' \"$({STAMP})\" >&3{quota}"
             )
         };
         // The first replacement asks the original to record progress and
@@ -2008,7 +2020,20 @@ perl -MTime::HiRes=sleep -e '
         assert!(bundle.staged_transcript_path.is_none());
         assert!(bundle.watermark.is_none());
         assert!(!String::from_utf8(json).unwrap().contains("private answer"));
-        assert!(bundle.recent_turns.is_empty());
+        // The next client hears what the agent was asked, as far as it is on record.
+        let asked: &[&str] = match turn {
+            AgyTurn::Interrupted
+            | AgyTurn::RecapOnly
+            | AgyTurn::Completed
+            | AgyTurn::ShortAnswer
+            | AgyTurn::QuotaAfterShortAnswer
+            | AgyTurn::LateHistory => &[],
+            AgyTurn::PreviewCatchesUp => &[AGY_REQUEST, AGY_NEXT_REQUEST],
+            _ => &[AGY_REQUEST],
+        };
+        let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
+        assert_eq!(turns.collect::<Vec<_>>(), asked);
+        assert_eq!(bundle.active_prompt.as_deref(), asked.last().copied());
         assert!(bundle.redacted_screen_tail.contains("Edited parser.rs"));
         assert!(!bundle.redacted_screen_tail.contains("hunter2"));
         assert_eq!(

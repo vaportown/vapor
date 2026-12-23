@@ -3,7 +3,7 @@
 
 //! A finished step prevents replay. Reviewing it also requires complete text.
 
-use crate::stage::TranscriptRevision;
+use crate::stage::{HandoffHistory, TranscriptRevision};
 use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -18,8 +18,8 @@ use super::{
     turn_id,
 };
 use crate::interrupted::{
-    agy_checkpoint, agy_refusal, antigravity_turn_failure, read_tail_window, record_latest_ms,
-    record_ms,
+    agy_asked, agy_checkpoint, agy_refusal, antigravity_turn_failure, read_tail_window,
+    record_latest_ms, record_ms,
 };
 
 pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
@@ -40,12 +40,34 @@ pub(crate) fn agy_content_truncated(step: &Value) -> bool {
         })
 }
 
+/// What a step says. The client puts a frame around a request, and writes the time and changed
+/// settings behind it. Only the words inside are somebody's.
 pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
-    step["content"]
-        .as_str()
-        .or_else(|| step["text"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let mut text = agy_written(step)?.trim();
+    if step["type"] == "USER_INPUT"
+        && let Some(framed) = text.strip_prefix("<USER_REQUEST>")
+    {
+        text = (framed.rsplit_once("</USER_REQUEST>")).map_or(framed, |(words, _)| words);
+    }
+    Some(text.trim()).filter(|s| !s.is_empty())
+}
+
+fn agy_written(step: &Value) -> Option<&str> {
+    step["content"].as_str().or_else(|| step["text"].as_str())
+}
+
+/// Whether the client shortened `whole` to `short`. It takes out the middle of a long text and
+/// says in a line of its own how much that was.
+fn agy_shortened(short: &str, whole: &str) -> bool {
+    short.match_indices("\n<truncated ").any(|(at, mark)| {
+        let (before, rest) = (&short[..at], &short[at + mark.len()..]);
+        rest.split_once(" bytes>\n").is_some_and(|(bytes, after)| {
+            let left = whole.len().checked_sub(before.len() + after.len());
+            bytes.parse().is_ok_and(|bytes| left == Some(bytes))
+                && whole.starts_with(before)
+                && whole.ends_with(after)
+        })
+    })
 }
 
 /// Work that goes on beside the agent: a task in the background, or another agent. When it
@@ -87,6 +109,17 @@ pub(crate) fn agy_news(step: &Value) -> Option<&str> {
         .map(|beside| beside.id)
 }
 
+/// The step as the full file has it, if this one is a shortened copy.
+fn agy_whole(step: &Value, full: &str) -> Option<Value> {
+    let short = agy_written(step)?;
+    (full.lines().rev())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| {
+            (["type", "step_index", "created_at"].iter()).all(|key| row[*key] == step[*key])
+                && agy_written(row).is_some_and(|whole| agy_shortened(short, whole))
+        })
+}
+
 // When the full log exists, require its last substantive step to agree
 // with the compact answer. A suffix arriving in just one file can contain
 // a new request, a pending tool or a changed question. Replayed copies of
@@ -95,20 +128,16 @@ pub(crate) fn agy_news(step: &Value) -> Option<&str> {
 fn agy_complete_text(step: &Value, full: Option<&str>, news: &HashSet<String>) -> Option<String> {
     let answer = step["type"] == "PLANNER_RESPONSE";
     let truncated = agy_content_truncated(step);
-    let preview = agy_step_text(step);
     let Some(full) = full else {
-        return (!truncated).then_some(preview?).map(str::to_owned);
+        return (!truncated)
+            .then_some(agy_step_text(step)?)
+            .map(str::to_owned);
     };
     let index = step["step_index"].as_u64()?;
     if truncated {
         step["created_at"].as_str().filter(|s| !s.is_empty())?;
     }
-    let text = preview.unwrap_or_default();
-    let prefix = text
-        .strip_suffix("...[truncated]")
-        .or_else(|| text.strip_suffix('…'))
-        .or_else(|| text.strip_suffix("..."))
-        .unwrap_or(text);
+    let short = agy_written(step).unwrap_or_default();
     let time = |row: &Value| record_ms(&row["created_at"]);
     let mut found = None;
     for line in full.lines().rev().filter(|line| !line.trim().is_empty()) {
@@ -146,19 +175,18 @@ fn agy_complete_text(step: &Value, full: Option<&str>, news: &HashSet<String>) -
         {
             return None;
         }
-        let candidate = agy_step_text(&row)?;
-        if (!truncated && candidate != text)
-            || !candidate.starts_with(prefix)
-            || found.as_deref().is_some_and(|prior| prior != candidate)
-        {
+        let whole = agy_written(&row)?;
+        let text = agy_step_text(&row)?;
+        let same = whole == short || truncated && agy_shortened(short, whole);
+        if !same || found.as_deref().is_some_and(|prior| prior != text) {
             return None;
         }
-        found = Some(candidate.to_owned());
+        found = Some(text.to_owned());
     }
     // The full file can contain only the last answer. A complete compact
     // request is still usable when no full request was present.
     if !answer && !truncated && found.is_none() {
-        return preview.map(str::to_owned);
+        return agy_step_text(step).map(str::to_owned);
     }
     found
 }
@@ -462,6 +490,11 @@ pub fn antigravity_completed_turn(
                 still_open = leaves_open(antigravity_turn_failure, steps_text, line, &text);
                 user_prompt = Some(text);
             } else if still_open {
+                let step = if agy_content_truncated(&step) {
+                    agy_whole(&step, full_steps_text?)?
+                } else {
+                    step
+                };
                 let text = agy_step_text(&step).unwrap_or_default();
                 still_open = leaves_open(antigravity_turn_failure, steps_text, line, text);
                 earlier_requests.extend((!text.is_empty()).then(|| text.to_owned()));
@@ -519,6 +552,38 @@ pub fn antigravity_completed_turn(
     })
 }
 
+/// Rows as the client writes them.
+#[cfg(test)]
+pub(crate) mod written {
+    use super::agy_written;
+    use serde_json::{Value, json};
+
+    /// The step with the client's frame around a request.
+    pub(crate) fn framed(step: &Value) -> Value {
+        let mut step = step.clone();
+        if step["type"] == "USER_INPUT"
+            && let Some(words) = agy_written(&step)
+        {
+            let about = "The current local time is: 2026-12-13T01:00:01-05:00.";
+            let text = format!(
+                "<USER_REQUEST>\n{words}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n{about}\n</ADDITIONAL_METADATA>"
+            );
+            step["content"] = text.into();
+        }
+        step
+    }
+
+    /// The step as the short file has it, with `out` taken from its text.
+    pub(crate) fn shortened(step: &Value, out: &str) -> Value {
+        let mark = format!("\n<truncated {} bytes>\n", out.len());
+        let text = agy_written(step).unwrap().replacen(out, &mark, 1);
+        let mut step = step.clone();
+        step["content"] = text.into();
+        step["truncated_fields"] = json!(["content"]);
+        step
+    }
+}
+
 fn sibling_revision(path: &Path) -> Option<Option<TranscriptRevision>> {
     match TranscriptRevision::read(path) {
         Ok(revision) => Some(Some(revision)),
@@ -527,9 +592,28 @@ fn sibling_revision(path: &Path) -> Option<Option<TranscriptRevision>> {
     }
 }
 
-/// The kept steps of the conversation at `path`. Waits for a long file.
-pub(crate) fn steps(path: &Path) -> io::Result<String> {
-    follow::read(ProviderKind::Antigravity, path, true)
+/// What the agent of the conversation at `path` was asked, as [`agy_asked`] tells it. Waits for
+/// a long file.
+pub(crate) fn asked(path: &Path, most: usize) -> io::Result<HandoffHistory> {
+    let read = |path: &Path| follow::read_so_far(ProviderKind::Antigravity, path);
+    let steps = read(path)?;
+    let mut steps: Vec<Value> = (steps.lines())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let mut short = (steps.iter_mut())
+        .filter(|step| step["type"] == "USER_INPUT" && agy_content_truncated(step))
+        .peekable();
+    // Without the other file, the shortened request still says most of it.
+    if short.peek().is_some()
+        && let Ok(full) = read(&path.with_file_name("transcript_full.jsonl"))
+    {
+        for step in short {
+            if let Some(whole) = agy_whole(step, &full) {
+                *step = whole;
+            }
+        }
+    }
+    Ok(agy_asked(&steps, most))
 }
 
 pub(super) fn read(path: &Path, wait: bool) -> io::Result<Option<CompletedTurn>> {

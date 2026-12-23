@@ -37,11 +37,13 @@
 //! Unfamiliar errors are redacted before shortening them for the queue.
 
 use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
+use crate::stage::HandoffHistory;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use vapor_proto::PublicTurn;
 
 /// The sentence typed to continue a turn that the provider dropped.
 pub const CONTINUE_PROMPT: &str = "Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.";
@@ -1466,7 +1468,7 @@ enum AgyStep<'a> {
 }
 
 fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
-    use crate::completed_turn::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
+    use crate::completed_turn::{agy_has_tool_calls, agy_step_text};
     if agy_checkpoint(row) || agy_cut_off(row) || agy_refusal(row) {
         return Some(AgyStep::Ignore);
     }
@@ -1475,9 +1477,8 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
         return None;
     }
     match (row["type"].as_str()?, row["source"].as_str()?) {
-        ("USER_INPUT", "USER_EXPLICIT" | "USER") if !agy_content_truncated(row) => {
-            Some(AgyStep::Request(agy_step_text(row)?))
-        }
+        // A handoff is too short to be shortened, so a shortened request is another one.
+        ("USER_INPUT", "USER_EXPLICIT" | "USER") => Some(AgyStep::Request(agy_step_text(row)?)),
         ("PLANNER_RESPONSE", "MODEL") if agy_has_tool_calls(row) => Some(AgyStep::Tool),
         ("GENERIC", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Tool),
         ("PLANNER_RESPONSE", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Answer),
@@ -1485,30 +1486,35 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
     }
 }
 
-/// Return only whether the current tool work belongs to the unique prior
-/// handoff. A different request ends that association, and so does an answer
-/// that no work followed. The news of a background job, Vapor's word to go on
-/// after a server error, or a tool that still runs or failed, is part of the work.
-pub(crate) fn agy_continues_handoff(tail: &str, prompt: &str) -> bool {
-    if !tail.ends_with('\n') {
-        return false;
-    }
-    let mut worked = false;
-    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            return false;
-        };
-        match agy_handoff_step(&row) {
-            Some(AgyStep::Tool) => worked = true,
-            Some(AgyStep::Request(text)) if text.starts_with(CONTINUE_PROMPT) => worked = true,
-            Some(AgyStep::Request(text)) => return worked && text == prompt,
-            None if crate::completed_turn::agy_news(&row).is_some() => worked = true,
-            Some(AgyStep::Answer) if !worked => return false,
-            None if row["type"] == "USER_INPUT" => return false,
-            Some(AgyStep::Ignore | AgyStep::Answer) | None => {}
+/// What the agent was asked, and what of it is finished. The words of an answer stay with their
+/// client, so only its place counts: it is an end when no work followed it. The news of a
+/// background job and Vapor's word to go on after a server error are part of the work.
+pub(crate) fn agy_asked(steps: &[Value], most: usize) -> HandoffHistory {
+    let mut history = HandoffHistory::new(most);
+    let mut answered = false;
+    for step in steps {
+        match agy_handoff_step(step) {
+            Some(AgyStep::Request(text)) => {
+                if answered && !text.starts_with(CONTINUE_PROMPT) {
+                    history.close();
+                }
+                answered = false;
+                let (role, text) = ("user".into(), text.into());
+                history.push(PublicTurn { role, text }, false);
+            }
+            Some(AgyStep::Tool) => {
+                answered = false;
+                history.ran_tool();
+            }
+            Some(AgyStep::Answer) => answered = true,
+            None if crate::completed_turn::agy_news(step).is_some() => answered = false,
+            Some(AgyStep::Ignore) | None => {}
         }
     }
-    false
+    if answered {
+        history.close();
+    }
+    history
 }
 
 /// Antigravity says a dropped stream at the start of its error. Its other causes can come

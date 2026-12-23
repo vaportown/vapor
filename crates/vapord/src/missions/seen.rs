@@ -535,7 +535,12 @@ mod tests {
                 ),
                 ProviderKind::Antigravity => (
                     format!("brain/{ID}/.system_generated/logs/transcript.jsonl"),
-                    vec![step("USER_INPUT", "USER_EXPLICIT", 1, "Build it.")],
+                    vec![step(
+                        "USER_INPUT",
+                        "USER_EXPLICIT",
+                        1,
+                        "<USER_REQUEST>\nBuild it.\n</USER_REQUEST>",
+                    )],
                     (sizes().enumerate())
                         .map(|(at, size)| step("GENERIC", "MODEL", at + 2, &"x".repeat(size)))
                         .collect(),
@@ -562,7 +567,12 @@ mod tests {
         let logs = (own.path()).join(format!("brain/{ID}/.system_generated/logs"));
         fs::create_dir_all(&logs).unwrap();
         let mut rows: Vec<String> = [
-            ("USER_INPUT", "USER_EXPLICIT", "DONE", "Build it."),
+            (
+                "USER_INPUT",
+                "USER_EXPLICIT",
+                "DONE",
+                "<USER_REQUEST>\nBuild it.\n</USER_REQUEST>",
+            ),
             (
                 "GENERIC",
                 "MODEL",

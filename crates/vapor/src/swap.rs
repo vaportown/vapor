@@ -4682,13 +4682,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // Only the original, still pending decision goes to the reviewer.
                     completed = Some(source);
                     stage::HandoffAction::Recap
-                } else if advisory_only
-                    || agy_answer
-                    || finished
-                    || !self.config.auto_continue
-                    || (active.provider == ProviderKind::Antigravity
-                        && pending.is_some_and(|p| p.action == stage::HandoffAction::Recap))
-                {
+                } else if advisory_only || agy_answer || finished || !self.config.auto_continue {
                     stage::HandoffAction::Recap
                 } else {
                     stage::HandoffAction::Resume
@@ -13064,24 +13058,33 @@ mod tests {
             carry().is_none(),
             "do not replay the previous client's work"
         );
-        // Work that is longer than the part that was read is still work.
         let row = |mut step: serde_json::Value| {
             step["status"] = "DONE".into();
             step["created_at"] = "2026-01-01T00:00:00Z".into();
             format!("{step}\n")
         };
-        let mut log = row(serde_json::json!({
+        // The client puts a frame around what was typed.
+        let handoff = row(serde_json::json!({
             "type": "USER_INPUT", "source": "USER_EXPLICIT",
-            "content": typed_input::join_lines(&pending.bundle.continuation_prompt),
+            "content": format!(
+                "<USER_REQUEST>\n{}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe time.\n</ADDITIONAL_METADATA>",
+                typed_input::join_lines(&pending.bundle.continuation_prompt),
+            ),
         }));
+        let refused = row(serde_json::json!({
+            "type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "quota exceeded",
+        }));
+        fs::write(&path, format!("{handoff}{refused}")).unwrap();
+        assert!(
+            matches!(carry(), Some((stage::HandoffAction::Resume, None))),
+            "the client did none of the work"
+        );
+        // Work that is longer than the part that was read is still work.
         let step = row(serde_json::json!({
             "type": "GENERIC", "source": "MODEL", "content": "made-up output ".repeat(400),
         }));
-        log.push_str(&step.repeat(5 * 1024 * 1024 / step.len()));
-        log.push_str(&row(serde_json::json!({
-            "type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "quota exceeded",
-        })));
-        fs::write(&path, log).unwrap();
+        let work = step.repeat(5 * 1024 * 1024 / step.len());
+        fs::write(&path, format!("{handoff}{work}{refused}")).unwrap();
         assert!(carry().is_none(), "do not start the long work again");
         // Only a client without a file did nothing.
         assert!(pending.carry(&reader, true, None).is_none());

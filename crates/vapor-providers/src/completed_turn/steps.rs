@@ -148,8 +148,9 @@ impl Step {
 pub(super) mod tests {
     use super::*;
     use crate::completed_turn::antigravity_completed_turn;
+    use crate::completed_turn::antigravity_rows::{framed, shortened};
     use crate::interrupted::{
-        CONTINUE_PROMPT, agy_continues_handoff, antigravity_turn_failure, handoff_progress,
+        CONTINUE_PROMPT, agy_asked, antigravity_turn_failure, handoff_progress,
     };
     use proptest::prelude::*;
     use proptest::sample::{Index, select};
@@ -190,7 +191,7 @@ pub(super) mod tests {
 
     fn row(step: &Value) -> String {
         if step.is_object() {
-            format!("{step}\n")
+            format!("{}\n", framed(step))
         } else {
             "{\"type\":\n".into()
         }
@@ -290,13 +291,9 @@ pub(super) mod tests {
                 }
                 rows.push((step, cut));
             }
-            let short = |(step, cut): &(Value, bool)| {
-                let mut step = step.clone();
-                if *cut && let Some(text) = agy_step_text(&step) {
-                    step["content"] = text[..1].into();
-                    step["truncated_fields"] = json!(["content"]);
-                }
-                row(&step)
+            let short = |(step, cut): &(Value, bool)| match agy_step_text(step).filter(|_| *cut) {
+                Some(text) => row(&shortened(step, &text[1..])),
+                None => row(step),
             };
             let full = rows.iter().map(|(step, _)| row(step)).collect();
             (rows.iter().map(short).collect(), full)
@@ -330,10 +327,12 @@ pub(super) mod tests {
                 let progress = |text: &str|
                     handoff_progress(ProviderKind::Antigravity, text, &prompt, 0);
                 prop_assert_eq!(progress(&kept), progress(text));
-                prop_assert_eq!(
-                    agy_continues_handoff(&kept, &prompt),
-                    agy_continues_handoff(text, &prompt)
-                );
+                let asked = |text: &str| {
+                    let steps = text.lines().filter_map(|line| serde_json::from_str(line).ok());
+                    let history = agy_asked(&steps.collect::<Vec<Value>>(), 20);
+                    (history.last_request(), history.finish())
+                };
+                prop_assert_eq!(asked(&kept), asked(text));
             }
         }
     }
