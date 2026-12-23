@@ -73,9 +73,10 @@ fn leaves_open(
     line: &str,
     typed: &str,
 ) -> bool {
-    vapor_core::followup::is_vapor_automated_prompt(typed)
+    !vapor_proto::off("open")
+        && vapor_core::followup::is_vapor_automated_prompt(typed)
         && !crate::stage::is_recap_prompt(typed)
-        && (typed.starts_with(CONTINUE_PROMPT)
+        && (typed.starts_with(CONTINUE_PROMPT) && !vapor_proto::off("go-on-word")
             || (text.rfind(line)).is_some_and(|at| failure(&text[..at]).is_some()))
 }
 

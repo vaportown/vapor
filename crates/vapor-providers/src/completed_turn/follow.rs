@@ -339,7 +339,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(48))]
+        #![proptest_config(ProptestConfig::with_cases(if vapor_proto::off("many") { 20_000 } else { 48 }))]
 
         #[test]
         fn following_a_file_in_pieces_gives_what_one_read_gives(

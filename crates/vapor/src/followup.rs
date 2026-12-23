@@ -152,7 +152,8 @@ struct PendingJudge {
 /// the agent works on a request, or before that request is tried again.
 fn only_news(request: Option<&str>, earlier: &[String]) -> bool {
     use vapor_core::messaging::is_notice;
-    request.is_some_and(is_notice) && earlier.iter().all(|text| is_notice(text))
+    request.is_some_and(is_notice)
+        && (vapor_proto::off("news-alone") || earlier.iter().all(|text| is_notice(text)))
 }
 
 /// A recap is a new turn for delivery checks. The decision about
@@ -389,7 +390,7 @@ impl AutoFollowup {
     pub(crate) fn written(&mut self, sent: Option<std::io::Result<bool>>) {
         match sent {
             Some(Ok(true)) => {}
-            Some(Ok(false)) => {
+            Some(Ok(false)) if !vapor_proto::off("refused") => {
                 if let Some(paste) = &mut self.pending_paste {
                     paste.step = match paste.step {
                         PasteStep::Started { .. } => PasteStep::Enter,
@@ -398,7 +399,7 @@ impl AutoFollowup {
                 }
             }
             // The settings changed, or a part of the text can be in the editor.
-            None | Some(Err(_)) => self.withheld(),
+            _ => self.withheld(),
         }
     }
 

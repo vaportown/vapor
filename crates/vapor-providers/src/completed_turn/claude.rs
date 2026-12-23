@@ -233,7 +233,7 @@ impl Fold {
         // Words to go on are about the request before them. However often a server fails, they
         // never push that request out.
         let goes_on = (request.as_deref()).is_some_and(|text| text.starts_with(CONTINUE_PROMPT));
-        if !goes_on && !self.requests.is_empty() {
+        if (!goes_on || vapor_proto::off("go-on-row")) && !self.requests.is_empty() {
             self.prior.push_back(std::mem::take(&mut self.requests));
         }
         if self.prior.len() > MAX_PRIOR_TURNS {
