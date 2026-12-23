@@ -14,7 +14,7 @@ use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
 use crate::pictures;
 use crate::prompt::Prompt;
-use crate::saved::{self, Saved, SavedLook};
+use crate::saved::{Saved, SavedLook};
 use crate::screen::{self, Effect, Screen};
 use crate::theme::{Colors, Depth, Rgb, Theme};
 use crate::view::Which;
@@ -27,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
-use vapor_proto::home::{Secs, TypedIn};
+use vapor_proto::home::{HomeReply, HomeRequest, Refusal, Secs, TypedIn};
 
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +170,45 @@ fn drive_by(
     link: &dyn Link,
     options: &Options,
 ) -> io::Result<Ended> {
+    thread::scope(|scope| drive_loop(scope, clock, host, link, options))
+}
+
+struct Save {
+    screen: Saved,
+    start: Option<(u64, HomeRequest)>,
+}
+
+/// One writer orders regular saves, starts, and the last save on exit. A newer draft
+/// can replace an older one, but a start must reach disk before it reaches the daemon.
+fn keep(path: PathBuf, saves: Receiver<Save>, link: &dyn Link, replies: Sender<FromDaemon>) {
+    while let Ok(mut save) = saves.recv() {
+        while save.start.is_none()
+            && let Ok(newer) = saves.try_recv()
+        {
+            save = newer;
+        }
+        let written = save.screen.write(&path);
+        if let Some((number, request)) = save.start {
+            if written.is_ok() {
+                link.ask(number, request, replies.clone());
+            } else {
+                let reply = HomeReply::Refused {
+                    why: Refusal::Failed,
+                    say: "Vapor couldn't save the prompt, so it didn't send it.".into(),
+                };
+                let _ = replies.send(FromDaemon::Reply(number, reply));
+            }
+        }
+    }
+}
+
+fn drive_loop<'a>(
+    scope: &'a thread::Scope<'a, '_>,
+    clock: &dyn Clock,
+    host: &mut dyn Host,
+    link: &'a dyn Link,
+    options: &Options,
+) -> io::Result<Ended> {
     raise_priority();
     let tell_time = |screen: &mut Screen| {
         let (now, utc_offset) = clock.wall();
@@ -215,7 +254,13 @@ fn drive_by(
     feed.open(link);
     let (replies, answered) = channel();
     forward(answered, into, 0, None);
-    let keeper = options.saved.clone().map(saved::keep);
+    let keeper = options.saved.clone().map(|path| {
+        let (into, saves) = channel();
+        let replies = replies.clone();
+        scope.spawn(move || keep(path, saves, link, replies));
+        into
+    });
+    let mut starting = None;
 
     let mut parser = Parser::default();
     let mut parser_due = None;
@@ -250,6 +295,10 @@ fn drive_by(
                 }
                 Event::Daemon(opened, _) if opened != 0 && opened != feed.newest() => {}
                 Event::Daemon(_, from) => {
+                    if matches!(&from, FromDaemon::Reply(number, _) if starting == Some(*number)) {
+                        starting = None;
+                        keep_due = Some(ms);
+                    }
                     screen.daemon(from, ms);
                     keep_due = keep_due.or(Some(ms + KEEP));
                 }
@@ -299,7 +348,20 @@ fn drive_by(
             }
             for effect in effects {
                 match effect {
-                    Effect::Ask(number, request) => link.ask(number, request, replies.clone()),
+                    Effect::Ask(number, request) => {
+                        if let Some(into) = &keeper
+                            && matches!(request, HomeRequest::Start { .. })
+                        {
+                            starting = Some(number);
+                            keep_due = None;
+                            let _ = into.send(Save {
+                                screen: screen.save(own.look(options)),
+                                start: Some((number, request)),
+                            });
+                        } else {
+                            link.ask(number, request, replies.clone());
+                        }
+                    }
                     Effect::Reopen => feed.open(link),
                     Effect::Edit(part, text) => {
                         let text = host.edit(&text);
@@ -313,6 +375,15 @@ fn drive_by(
                 }
             }
         }
+        if keep_due.is_some_and(|due| ms >= due) {
+            keep_due = None;
+            if let Some(into) = &keeper {
+                let _ = into.send(Save {
+                    screen: screen.save(own.look(options)),
+                    start: None,
+                });
+            }
+        }
         let mut bytes = painter.draw(screen.frame(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);
@@ -322,18 +393,13 @@ fn drive_by(
         {
             break gone(e)?;
         }
-        if keep_due.is_some_and(|due| ms >= due) {
-            keep_due = None;
-            if let Some((into, _)) = &keeper {
-                let _ = into.send(screen.save(own.look(options)));
-            }
-        }
     };
     let _ = host.write(painter.close().as_bytes());
-    if let Some((into, thread)) = keeper {
-        let _ = into.send(screen.save(own.look(options)));
-        drop(into);
-        let _ = thread.join();
+    if let Some(into) = keeper {
+        let _ = into.send(Save {
+            screen: screen.save(own.look(options)),
+            start: None,
+        });
     }
     Ok(ended)
 }
@@ -468,6 +534,7 @@ fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt;
     use crate::sample;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
@@ -512,15 +579,38 @@ mod tests {
     }
 
     /// Hands every feed that is opened to a test.
-    struct Feeds(Sender<Sender<FromDaemon>>, Mutex<Vec<HomeRequest>>);
+    struct Feeds {
+        opened: Sender<Sender<FromDaemon>>,
+        requests: Mutex<Vec<HomeRequest>>,
+        saved: Option<PathBuf>,
+    }
+
+    impl Feeds {
+        fn new(opened: Sender<Sender<FromDaemon>>) -> Self {
+            Self {
+                opened,
+                requests: Mutex::default(),
+                saved: None,
+            }
+        }
+    }
 
     impl Link for Feeds {
         fn listen(&self, into: Sender<FromDaemon>) {
-            self.0.send(into).unwrap();
+            self.opened.send(into).unwrap();
         }
 
         fn ask(&self, _number: u64, request: HomeRequest, _into: Sender<FromDaemon>) {
-            self.1.lock().unwrap().push(request);
+            if let Some(path) = &self.saved
+                && matches!(request, HomeRequest::Start { .. })
+            {
+                let saved = Saved::read(path).unwrap();
+                assert_eq!(
+                    prompt::resume(&saved.parts["prompt"]),
+                    Some(request.clone())
+                );
+            }
+            self.requests.lock().unwrap().push(request);
         }
     }
 
@@ -540,7 +630,7 @@ mod tests {
                 written,
                 gone: false,
             };
-            drive(&mut paper, &Feeds(feed, Mutex::default()), &options)
+            drive(&mut paper, &Feeds::new(feed), &options)
         });
         Show {
             input: input.recv().unwrap(),
@@ -690,7 +780,8 @@ mod tests {
             events: RefCell::new(events.into()),
             end,
         };
-        let feeds = Feeds(feed, Mutex::default());
+        let mut feeds = Feeds::new(feed);
+        feeds.saved = options.saved.clone();
         let ended = drive_by(&clock, &mut paper, &feeds, options);
         assert_eq!(ended.unwrap(), Ended::HungUp);
         drop(paper);
@@ -703,8 +794,76 @@ mod tests {
             shown: terminal.visible_lines().join("\n"),
             written,
             wakes: clock.wakes.get(),
-            requests: feeds.1.into_inner().unwrap(),
+            requests: feeds.requests.into_inner().unwrap(),
         }
+    }
+
+    // [prompt.start-once]
+    #[test]
+    fn the_start_is_on_disk_before_dispatch_and_replays_without_another_enter() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("screen.json");
+        let options = Options {
+            saved: Some(path.clone()),
+            ..Options::default()
+        };
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        let draft = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home))),
+            (500, Event::Bytes(b"finish this".into())),
+        ];
+        assert!(play_with(&options, draft, 501).requests.is_empty());
+        let first = play_with(&options, vec![(500, Event::Bytes(b"\r".into()))], 501);
+        assert!(
+            matches!(first.requests.as_slice(), [HomeRequest::Start { prompt, .. }] if prompt == "finish this")
+        );
+
+        let second = play_with(&options, vec![], 500);
+        assert!(second.shown.contains("Starting"), "{}", second.shown);
+        assert_eq!(second.requests, first.requests);
+        let reply = FromDaemon::Reply(1, HomeReply::Started { id: "s1".into() });
+        let third = play_with(&options, vec![(100, Event::Daemon(0, reply))], 501);
+        assert_eq!(third.requests, first.requests);
+        let saved = Saved::read(&path).unwrap();
+        assert!(!saved.parts["prompt"].to_string().contains("finish this"));
+        assert!(
+            play_with(&options, vec![(500, Event::Bytes(b"\r".into()))], 501)
+                .requests
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failed_write_sends_nothing_and_returns_the_words() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("screen.json");
+        std::fs::create_dir(&path).unwrap();
+        let (into, saves) = channel();
+        let (replies, answered) = channel();
+        let link = Feeds::new(channel().0);
+        let mut screen = Screen::new(screen::parts(), None, None);
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        screen.input(Input::Paste("try again".into()), 500);
+        screen.input(
+            Input::Key(crate::view::Key::plain(crate::view::Code::Enter)),
+            600,
+        );
+        let Some(Effect::Ask(number, request)) = screen.effects().pop() else {
+            panic!("missing start");
+        };
+        into.send(Save {
+            screen: screen.save(None),
+            start: Some((number, request)),
+        })
+        .unwrap();
+        drop(into);
+        keep(path, saves, &link, replies);
+        assert!(link.requests.into_inner().unwrap().is_empty());
+        screen.daemon(answered.try_recv().unwrap(), 700);
+        let saved = screen.save(None);
+        assert_eq!(saved.parts["prompt"]["field"]["text"], "try again");
+        assert!(prompt::resume(&saved.parts["prompt"]).is_none());
     }
 
     // [screen.letters]
@@ -840,11 +999,7 @@ mod tests {
             written,
             gone: true,
         };
-        let ended = drive(
-            &mut paper,
-            &Feeds(feed, Mutex::default()),
-            &Options::default(),
-        );
+        let ended = drive(&mut paper, &Feeds::new(feed), &Options::default());
         assert_eq!(ended.unwrap(), Ended::HungUp);
     }
 }
