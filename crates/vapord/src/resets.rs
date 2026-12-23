@@ -378,6 +378,7 @@ impl DaemonState {
             row.provider == ProviderKind::Claude
                 && crate::trail::local_enrollment(row, self.host_id())
                 && row.readiness != AccountReadiness::SignedOut
+                && !vapor_providers::interrupted::account_held(row)
                 && !duplicate_readiness(&row.readiness)
         }) else {
             return;
@@ -553,6 +554,9 @@ impl DaemonState {
             )
         };
         let row = &enrolled;
+        if vapor_providers::interrupted::account_held(row) {
+            return Err(Stop::OnHold);
+        }
         let ends = self.usage_notes().offer(id, now).map(|(ends, _)| ends);
         let (login, before, within) = if by == ClaimRequester::Person {
             let login = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;

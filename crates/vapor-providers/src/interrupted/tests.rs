@@ -1521,6 +1521,56 @@ fn transient_failure_does_not_answer_an_open_claude_form() {
 }
 
 #[test]
+fn a_claude_hold_is_neither_a_sign_in_nor_a_quota_reset() {
+    let error = api_error(5_000, "authentication_failed", Value::Null, json!(401));
+    let row = worded(
+        error.clone(),
+        &format!("{CLAUDE_ACCOUNT_HELD} (Reference: TS-example)"),
+    );
+    for refusal in [
+        row.clone(),
+        worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            "Your account is on hold and can't use Claude Code.",
+        ),
+    ] {
+        let text = lines(&[refusal]);
+        let failure = claude_session_failure(&text, SESSION).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, CLAUDE_ACCOUNT_HELD);
+        assert_ne!(
+            failure.id,
+            claude_session_failure(&lines(std::slice::from_ref(&error)), SESSION)
+                .unwrap()
+                .id
+        );
+        assert_eq!(claude_session_failure(&text, "other"), None);
+        assert_eq!(claude_session_failure(text.trim_end(), SESSION), None);
+        assert!(matches!(
+            ContinuationPolicy::default().decide(&failure, 0, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+    }
+    let mut tool = worded(
+        api_error(5_000, "unknown", Value::Null, json!(403)),
+        CLAUDE_ACCOUNT_HELD,
+    );
+    tool["message"]["content"][0]["type"] = json!("tool_result");
+    for rows in [
+        vec![with(row.clone(), "isApiErrorMessage", json!(false))],
+        vec![tool],
+        vec![row, prompt(1_000)],
+        vec![worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            "Forbidden",
+        )],
+    ] {
+        assert_eq!(claude_session_failure(&lines(&rows), SESSION), None);
+    }
+}
+
+#[test]
 fn a_lost_claude_sign_in_belongs_only_to_the_failed_turn() {
     let lost = api_error(5_000, "authentication_failed", Value::Null, json!(401));
     for row in [

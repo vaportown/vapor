@@ -10741,7 +10741,27 @@ exit 8
     /// somewhere else. Claude Code then ends the turn with a row of its own and stands at its
     /// empty prompt. Another login has room, so it must receive the unfinished request.
     fn real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone() {
-        const LOST: &str = "Login expired · Please run /login";
+        claude_login_refusal(
+            "Login expired · Please run /login",
+            vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED,
+            AccountReadiness::SignedOut,
+        );
+    }
+
+    fn real_pty_claude_moves_a_turn_off_a_held_account() {
+        use vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD;
+        claude_login_refusal(
+            CLAUDE_ACCOUNT_HELD,
+            CLAUDE_ACCOUNT_HELD,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: CLAUDE_ACCOUNT_HELD.into(),
+            },
+        );
+    }
+
+    fn claude_login_refusal(words: &str, expected: &str, readiness: AccountReadiness) {
+        let quoted = words.replace('\'', "'\"'\"'");
         let dir = unique_temp_dir("lost-sign-in");
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
@@ -10757,9 +10777,9 @@ exit 8
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         let shown = samples::CLAUDE_IDLE.replace(
             "⏺ Done.",
-            &format!("❯ Move the export to the new interface.\r\n  ⎿  {LOST}"),
+            &format!("❯ Move the export to the new interface.\r\n  ⎿  {words}"),
         );
-        assert!(shown.contains(LOST));
+        assert!(shown.contains(words));
         let shown = frame_file(&dir, "lost", &shown);
         let (first, second) = (dir.join("first"), dir.join("second"));
         write_executable_script(
@@ -10772,7 +10792,7 @@ id=$2
 log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
 cat history > "$log"
 now=$({STAMP})
-echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"authentication_failed","apiErrorStatus":401,"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"{LOST}"}}]}}}}' >> "$log"
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"authentication_failed","apiErrorStatus":401,"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"{quoted}"}}]}}}}' >> "$log"
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 stty raw -echo min 0 time 60
 cat '{shown}'
@@ -10794,7 +10814,7 @@ exit 8
         // The first login is used first: its week ends sooner.
         a.usage = Some(claude_reading(0, 50, 50));
         store.upsert_account(a.clone()).unwrap();
-        a.readiness = AccountReadiness::SignedOut;
+        a.readiness = readiness;
         store
             .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
             .unwrap();
@@ -10825,7 +10845,7 @@ exit 8
         let events = events.lock().unwrap();
         assert!(events.iter().any(|event| matches!(event,
             PoolEvent::LimitHit { account_id, reason, resolved_by_reset: false, .. }
-                if account_id.0 == "claude:a" && reason == vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED
+                if account_id.0 == "claude:a" && reason == expected
         )));
         assert!(
             !dir.join("typed-first").exists()
@@ -10867,6 +10887,7 @@ exit 8
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
+        real_pty_claude_moves_a_turn_off_a_held_account,
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,

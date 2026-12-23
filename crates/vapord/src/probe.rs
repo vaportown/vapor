@@ -424,7 +424,17 @@ pub(crate) async fn probe_observations(
                             Err(why) => failed(&why),
                         }
                     }
-                    if owns_login && let Some(next) = claude_auth::updated(&readiness, &observed) {
+                    if owns_login
+                        && !discard
+                        && usage.is_some()
+                        && observed == AccountReadiness::Ready
+                        && vapor_providers::interrupted::account_held(&account)
+                    {
+                        account.readiness = AccountReadiness::Ready;
+                        readiness_changed = true;
+                    } else if owns_login
+                        && let Some(next) = claude_auth::updated(&readiness, &observed)
+                    {
                         account.readiness = next;
                         readiness_changed = true;
                     }
@@ -565,6 +575,14 @@ async fn read_claude(
     now_secs: u64,
     until: Instant,
 ) -> Result<ClaudeUsageReport, String> {
+    // A cached meter may predate the hold. Require a successful request
+    // from this profile, with the same payer before and after it.
+    if vapor_providers::interrupted::account_held(account) {
+        let answer = probe_claude_usage_native(bin, account.config_dir.as_deref(), now_secs);
+        return timeout_at(until, answer)
+            .await
+            .map_err(|_| TOO_LONG.to_owned())?;
+    }
     let wrote = || claude_wrote(folder, account, status, now_secs);
     if let Some(report) = wrote().await {
         return Ok(report);
@@ -1999,6 +2017,35 @@ fi
             r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"one"}"#;
         let replacement =
             r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"two"}"#;
+        // Auth status alone cannot lift a hold. The same profile must also
+        // complete a fresh request without switching payer underneath it.
+        let mut suspended = native.clone();
+        suspended.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+        };
+        state.upsert_account(suspended.clone()).await.unwrap();
+        for (later, expected) in [
+            (None, suspended.readiness.clone()),
+            (Some(replacement), suspended.readiness.clone()),
+            (Some(original), AccountReadiness::Ready),
+        ] {
+            fs::write(profile.join("status"), original).unwrap();
+            if let Some(later) = later {
+                fs::write(profile.join("next"), later).unwrap();
+            }
+            let snap = state
+                .probe_local_usage_with_home_and_bins(
+                    &home,
+                    "missing",
+                    bin.to_str().unwrap(),
+                    "missing",
+                )
+                .await
+                .unwrap();
+            let row = snap.accounts.iter().find(|r| r.id == native.id).unwrap();
+            assert_eq!(row.readiness, expected);
+        }
         for (prior, later, expected) in [
             (
                 AccountReadiness::Ready,

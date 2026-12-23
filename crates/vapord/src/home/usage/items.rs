@@ -20,6 +20,7 @@ use vapor_store::VaporStore;
 
 /// What the key of a login's item begins with. Its ID follows.
 const HELD: &str = "usage-held:";
+const PROVIDER_HOLD: &str = "usage-provider-hold:";
 const SIGN_IN: &str = "usage-sign-in:";
 /// The key of the one item for everything that waits.
 const EMPTY: &str = "usage-empty";
@@ -56,6 +57,13 @@ fn look(state: &DaemonState, now: Secs) -> Result<(), String> {
         return Ok(());
     };
     for row in &open {
+        if let Some(id) = row.key.strip_prefix(PROVIDER_HOLD)
+            && !logins
+                .iter()
+                .any(|login| login.id.0 == id && vapor_providers::interrupted::account_held(login))
+        {
+            settle(state, &row.key);
+        }
         if let Some(id) = row.key.strip_prefix(SIGN_IN)
             && logins
                 .iter()
@@ -229,6 +237,20 @@ fn answered_before(db: &VaporStore, item: &Item, now: Secs) -> Result<bool, Stri
         && ends.is_none_or(|at| at > Timestamp::from_secs(now)))
 }
 
+/// Only the provider can lift this restriction. Keep its appeal link and
+/// give the person no renewal or reset action.
+pub(crate) fn provider_held(state: &DaemonState, login: &AccountRecord, reason: &str) {
+    settle(state, &format!("{SIGN_IN}{}", login.id.0));
+    let mut notice = item(
+        Some(&login.id),
+        format!("{} account on hold", client(login.provider).name()),
+        reason.to_owned(),
+        None,
+    );
+    notice.need = vapor_notify::Need::Error;
+    tell(state, &format!("{PROVIDER_HOLD}{}", login.id.0), notice);
+}
+
 /// Only a turn interrupted by this login opens the request. A later
 /// probe can close it, but cannot reopen a dismissed request.
 pub(crate) fn sign_in_needed(state: &DaemonState, login: &AccountRecord) {
@@ -326,6 +348,35 @@ mod tests {
         let given = Given::One(action.into());
         let done = needs::answer(state, need.id, need.seen, given).await;
         done.ok().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claude_appeal_leaves_the_queue_when_the_login_works_again() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let reason = vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD;
+        let row = AccountRecord {
+            provider: vapor_proto::ProviderKind::Claude,
+            readiness: AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: reason.into(),
+            },
+            usage: None,
+            ..login("claude:work", 0, 0)
+        };
+        state.upsert_account(row.clone()).await.unwrap();
+        provider_held(&state, &row, reason);
+        look(&state, DaemonState::now_secs()).unwrap();
+        let open = texts(&state);
+        assert_eq!(open.len(), 1);
+        assert!(open[0].contains(reason));
+        state
+            .ledger()
+            .write()
+            .await
+            .observe_account_readiness(&row.id, AccountReadiness::Ready)
+            .unwrap();
+        look(&state, DaemonState::now_secs()).unwrap();
+        assert!(texts(&state).is_empty());
     }
 
     #[tokio::test]

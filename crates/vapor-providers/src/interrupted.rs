@@ -10,7 +10,7 @@
 //!
 //! Only failures that asking again can get past count as [`FailureKind::Transient`]: a lost
 //! or timed-out connection, a failing or overloaded server, a server that held requests back
-//! for a moment, a computer that slept. Usage limits and expired sign-ins go to the
+//! for a moment, a computer that slept. Usage limits, account holds, and expired sign-ins go to the
 //! wrapper to find another login. A rejected request, blocked network or cancelled turn
 //! is not reported at all.
 //! A failure also stops being reported the moment anything follows it in the conversation,
@@ -68,12 +68,31 @@ pub enum FailureKind {
     UsageLimit,
     /// This login cannot continue until the person signs in again.
     SignInExpired,
+    /// The provider stopped serving this account. Signing in again cannot fix it.
+    AccountHeld,
 }
 
 /// The wrapper and daemon use this reason to keep sign-ins out of quota history.
 pub const CLAUDE_SIGN_IN_EXPIRED: &str = "Claude sign-in expired";
 pub const CODEX_SIGN_IN_EXPIRED: &str = "Codex sign-in expired";
 pub const ANTIGRAVITY_SIGN_IN_EXPIRED: &str = "Antigravity sign-in expired";
+
+/// Claude Code's notice, without the optional private reference number.
+pub const CLAUDE_ACCOUNT_HELD: &str = "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted";
+
+pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool {
+    matches!(
+        (provider, reason),
+        (vapor_proto::ProviderKind::Claude, CLAUDE_ACCOUNT_HELD)
+    )
+}
+
+/// A provider refusal has no deadline and can sit under a temporary operator hold.
+pub fn account_held(account: &vapor_proto::AccountRecord) -> bool {
+    matches!(vapor_core::lease::provider_readiness(account).as_ref(),
+        vapor_proto::AccountReadiness::Limited { resets_at_secs: None, reason }
+            if provider_hold(account.provider, reason))
+}
 
 /// The failure a conversation's latest turn ended on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +291,27 @@ pub(crate) fn claude_usage_limit(row: &Value) -> bool {
         && claude_error_words(row).any(claude_synthetic_usage_limit_notice)
 }
 
+fn claude_account_held(row: &Value) -> bool {
+    if !claude_failed(row) {
+        return false;
+    }
+    let content = &row["message"]["content"];
+    let text = match content.as_array().map(Vec::as_slice) {
+        Some([block]) if block["type"] == "text" => block["text"].as_str(),
+        _ => content.as_str(),
+    };
+    let Some(text) = text.map(str::trim) else {
+        return false;
+    };
+    let notice = text
+        .split_once(" (Reference: ")
+        .map_or(text, |(notice, _)| notice);
+    matches!(
+        notice,
+        CLAUDE_ACCOUNT_HELD | "Your account is on hold and can't use Claude Code."
+    )
+}
+
 fn claude_sign_in_expired(row: &Value) -> bool {
     claude_failed(row)
         && row["error"] == "authentication_failed"
@@ -279,6 +319,9 @@ fn claude_sign_in_expired(row: &Value) -> bool {
 }
 
 fn claude_summary(row: &Value, kind: FailureKind) -> String {
+    if kind == FailureKind::AccountHeld {
+        return CLAUDE_ACCOUNT_HELD.to_owned();
+    }
     if kind == FailureKind::SignInExpired {
         return CLAUDE_SIGN_IN_EXPIRED.to_owned();
     }
@@ -348,10 +391,13 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
         }
         match row["type"].as_str() {
             Some("assistant") if claude_failed(&row) || claude_usage_limit(&row) => {
-                let kind = if claude_transient(&row) {
+                let held = claude_account_held(&row);
+                let kind = if !held && claude_transient(&row) {
                     FailureKind::Transient
                 } else if session.is_some_and(|id| row["sessionId"] != id) {
                     return None;
+                } else if held {
+                    FailureKind::AccountHeld
                 } else if claude_sign_in_expired(&row) {
                     FailureKind::SignInExpired
                 } else if claude_usage_limit(&row) {
@@ -361,10 +407,10 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
                 };
                 // A rewritten row at the same instant cannot turn a quota report
                 // into a sign-out, or the other way around, during a switch.
-                let cause: &[u8] = if kind == FailureKind::SignInExpired {
-                    b"auth"
-                } else {
-                    &[]
+                let cause: &[u8] = match kind {
+                    FailureKind::AccountHeld => b"held",
+                    FailureKind::SignInExpired => b"auth",
+                    _ => &[],
                 };
                 let failure = TurnFailure {
                     id: failure_id("claude", &row["timestamp"], cause, line),
@@ -481,6 +527,7 @@ fn codex_refusal(error: &Value) -> Option<FailureKind> {
 fn codex_summary(error: &Value, kind: FailureKind) -> String {
     match kind {
         FailureKind::UsageLimit => return "Codex usage limit reached".to_owned(),
+        FailureKind::AccountHeld => return "Codex account on hold".to_owned(),
         FailureKind::SignInExpired => return CODEX_SIGN_IN_EXPIRED.to_owned(),
         FailureKind::Transient => {}
     }
@@ -1097,7 +1144,11 @@ pub fn handoff_progress(
                     .first()
                     .filter(|t| t.role == "user")
                     .map_or(Unknown, |t| request(&t.text)),
-                Some("assistant") if claude_usage_limit(&row) || claude_sign_in_expired(&row) => {
+                Some("assistant")
+                    if claude_usage_limit(&row)
+                        || claude_sign_in_expired(&row)
+                        || claude_account_held(&row) =>
+                {
                     continue;
                 }
                 Some("assistant") => progress,
@@ -1409,6 +1460,9 @@ impl ContinuationPolicy {
         use ContinuationDecision::{Continue, LeaveToPerson, WaitUntil};
         let at_ms = failure.at_ms;
         match failure.kind {
+            FailureKind::AccountHeld => {
+                return LeaveToPerson("The provider put this account on hold.");
+            }
             FailureKind::SignInExpired => return LeaveToPerson(SIGN_IN_EXPIRED),
             FailureKind::UsageLimit => return LeaveToPerson(USAGE_LIMIT),
             FailureKind::Transient => {}
