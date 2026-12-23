@@ -95,8 +95,8 @@ fn a_session_goes_on_in_another_client_with_an_equal_model_or_waits() {
         let mut request = asks(&runner.config);
         request.exclude_accounts.push(full.id.clone());
         let before = &mut Default::default();
-        let lease = runner.acquire(request, Some((before, false))).unwrap();
-        lease.map(|lease| lease.account_id.0)
+        let lease = runner.acquire(request, Some((&full.id, before, false)));
+        lease.unwrap().map(|lease| lease.account_id.0)
     };
     for worker in [false, true] {
         let equal = Some("codex:3-equal".to_owned());
@@ -281,7 +281,8 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
             runner.acquire(request, None).unwrap()
         } else {
             request.exclude_accounts.push(full.id.clone());
-            runner.acquire(request, Some((before, false))).unwrap()
+            let replacement = Some((&full.id, before, false));
+            runner.acquire(request, replacement).unwrap()
         };
         let held = runner.transport.0.snapshot().unwrap().leases.len();
         assert_eq!(held, usize::from(lease.is_some()));
@@ -289,15 +290,15 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
     };
     let (paid, free) = (login("codex:paid", None), login("codex:free", Some(0)));
     let small = login("codex:small", Some(0));
-    for starts in [false, true] {
-        assert_eq!(gets(paid.clone(), true, starts), None);
-        let found = Some("codex:free".to_owned());
-        assert_eq!(gets(free.clone(), true, starts), found);
-    }
-    for worker in [false, true] {
-        assert_eq!(gets(small.clone(), worker, false), None);
-    }
+    assert_eq!(gets(paid.clone(), true, true), None);
+    let found = Some("codex:free".to_owned());
+    assert_eq!(gets(free.clone(), true, true), found);
+    assert_eq!(gets(small.clone(), false, true), None);
     // The person may use it.
     let found = Some("codex:paid".to_owned());
-    assert_eq!(gets(paid, false, false), found);
+    assert_eq!(gets(paid.clone(), false, true), found);
+    // A move only goes where the list shows room, so it finds the new login when it looks again.
+    for joins in [paid, free, small] {
+        assert_eq!(gets(joins, true, false), None);
+    }
 }

@@ -7613,12 +7613,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             // A new login can win between listing accounts and taking the lease.
             // Exclude it and try again, unless the pool ignored an exclusion.
-            if own.as_ref().is_some_and(|own| own != &lease.account_id) || unfit() {
+            let another = own.as_ref().is_some_and(|own| own != &lease.account_id);
+            if another || unfit() {
                 self.transport.release_lease(lease.token)?;
                 if excluded.contains(&lease.account_id) {
                     return Ok(None);
                 }
-                if initial {
+                // A move looks at one that has just joined when it asks again.
+                if initial || !another {
                     req.exclude_accounts.push(lease.account_id);
                 }
                 continue;

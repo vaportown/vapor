@@ -266,7 +266,10 @@ impl Shelf {
         let able = self.logins.iter();
         let able: Vec<_> = able.filter_map(|l| Some((l, runs(l)?))).collect();
         let logins = able.iter();
-        let logins = logins.map(|(login, runs)| describe(login, Some(runs.family), self.now));
+        let logins = logins.map(|(login, runs)| {
+            let model = runs.family.name().to_ascii_lowercase();
+            describe(login, Some(&model), self.now)
+        });
         let logins: Vec<_> = logins.collect();
         let mut kinds = self.logins.iter().map(|login| login.provider);
         let home = kinds.find(|kind| model_cache::client(*kind) == wish.family.client())?;
