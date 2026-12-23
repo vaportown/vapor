@@ -1013,12 +1013,39 @@ fn is_claude_approval_hint(hint: &str) -> bool {
     let Some(first) = clauses.next() else {
         return false;
     };
+    // Only "Yes" and "No" can be amended. On the choices between them the row starts with
+    // one of these, and a narrow terminal leaves out the report.
+    if eq_norm_words(first, "Esc to cancel")
+        || strip_suffix_norm(first, "to report unwanted prompt").is_some_and(is_shortcut)
+    {
+        return true;
+    }
     (eq_norm_words(first, "↑/↓ to navigate") || eq_norm_words(first, "↑/↓ navigate"))
         && clauses.any(|clause| {
             eq_norm_words(clause, "enter to confirm")
                 || eq_norm_words(clause, "enter to select")
                 || eq_norm_words(clause, "tab to amend")
         })
+}
+
+/// Whether `text` names keys to press, such as "ctrl+x r".
+fn is_shortcut(text: &str) -> bool {
+    let mut keys = text.split_whitespace().peekable();
+    keys.peek().is_some() && keys.all(|key| key.contains('+') || key.chars().count() == 1)
+}
+
+/// Where the keys under Claude Code's choices start. When they wrap, their last row alone can
+/// look like the short form, so the longest reading below the last choice counts.
+fn claude_key_row(rows: &[&str]) -> Option<usize> {
+    let choice = |row: &str| {
+        let label = unpointed(row, '❯').1;
+        label.starts_with(|first: char| first.is_ascii_digit())
+    };
+    (rows.len().saturating_sub(4)..rows.len())
+        .rev()
+        .take_while(|&at| !choice(rows[at]))
+        .filter(|&at| is_claude_approval_hint(&prose(&rows[at..])))
+        .last()
 }
 
 /// The choices above `end` of a menu that Claude Code draws without numbers. Each starts with
@@ -1051,7 +1078,7 @@ fn unnumbered<'a>(rows: &[&'a str], end: usize) -> Option<Vec<Choice<'a>>> {
 /// the choices and the key row. Both are for the person. Claude Code indents all that it was
 /// given to show, so only a rule from the left edge is its own.
 fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
-    let mut end = key_row(rows, is_claude_approval_hint)?;
+    let mut end = claude_key_row(rows)?;
     let mut cut = false;
     while end > 0 && claude_cut_mark(rows[end - 1]) {
         end -= 1;
