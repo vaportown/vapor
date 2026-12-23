@@ -16,6 +16,7 @@ from pathlib import Path
 MAC = platform.system() == "Darwin"
 HOME = Path(os.environ["HOME"])
 DOOR, LOG = HOME / ".trial/service.sock", HOME / ".trial/logs/vapord.log"
+KILLS = HOME / ".trial/kills.json"  # how many milliseconds each of the next starts may live, for a journey that needs that
 LABEL, UNIT = "town.vapor.vapord", "vapord.service"
 FILE = HOME / (f"Library/LaunchAgents/{LABEL}.plist" if MAC else f".config/systemd/user/{UNIT}")
 AGAIN, PATIENCE = (10, 20) if MAC else (2, 25)  # seconds until the next start, and until a stop becomes a kill
@@ -56,6 +57,10 @@ class Service:
             self.began, self.stopping, self.waits, self.runs = time.monotonic(), False, False, self.runs + 1
             say(f"starts {os.path.realpath(command[0])} as {self.program.pid}")
             threading.Thread(target=self.watch, args=(self.program,), daemon=True).start()
+            kills = json.loads(KILLS.read_text()) if KILLS.exists() else []
+            if kills:
+                threading.Timer(kills[0] / 1000, self.program.kill).start()
+                KILLS.write_text(json.dumps(kills[1:]))
 
     def watch(self, program):
         code = program.wait()

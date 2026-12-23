@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """A stand-in for GitHub's `gh`, which never talks to anybody. ~/.trial/prs.json holds the pull requests, and a merge changes
-them there. Each has a state, a commit, and checks with a name, a result (pending, pass, or fail), and a run.
+them there, also one that waits for the checks. Each has a state, a commit, and checks with a name, a result (pending, pass, or fail), and a run.
 
 0.7.85 asks with `pr view`, `pr checks`, and `pr merge`. 0.8.0 asks for checks, reviews, and the merge with GraphQL. Both see
 the same pull request. Each call goes into ~/.trial/logs/gh.jsonl."""
@@ -21,6 +21,9 @@ def pulls(trial):
         file = trial / "prs.json"
         prs = json.loads(file.read_text()) if file.exists() else {}
         yield prs
+        for pr in prs.values():
+            if pr["state"] == "OPEN" and pr.get("auto") and ready(pr):
+                pr.update(state="MERGED", auto=None)
         file.write_text(json.dumps(prs))
 
 

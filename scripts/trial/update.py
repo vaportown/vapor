@@ -65,8 +65,13 @@ class Person:
             file.write_text(f'#!/bin/sh\nexec {sys.executable} -I {stand_in} "$@"\n')
             file.chmod(0o755)
 
+        for file in (".zprofile", ".bash_profile"):  # A tab gets a login shell's variables: on macOS, /bin before ~/.local/bin.
+            (home.root / file).write_text('export PATH="$HOME/.local/bin:$PATH"\nunset XDG_CONFIG_HOME\n')
         self.install(self.old)
         home.start_rex()
+        look = home.screen("look", command=("sh", "-c", 'echo "PATH=$PATH config=$XDG_CONFIG_HOME run=$XDG_RUNTIME_DIR shell=$SHELL"; sleep 2'))
+        look.sees("shell=")
+        home.say(look.text())
         home.start("service", sys.executable, "-I", HERE / "service.py", "run")
         until((home.x / "service.sock").is_socket, "the stand-in for the system's service manager doesn't start")
         home.vapor("daemon", "install", "--listen", f"127.0.0.1:{home.port}")

@@ -4,6 +4,7 @@
 """The update from 0.7.85, the way back, and what can go wrong on the way."""
 import json, time
 
+import gh
 from home import until
 from journeys import journey
 from update import Person
@@ -152,3 +153,185 @@ def requests(home):
     asks.tab.sees("The cache is gone.")
     home.check(all(len(answers(home, s)) == (2 if s is asks else 1) for s in sessions), f"a session got an answer twice: {[(s.name, answers(home, s)) for s in sessions]}")
     me.has(*sessions)
+
+
+CONFIG = """# How I like it
+[colours]
+mode = "auto"  # not this one
+
+[update]
+# New versions come at night.
+mode = "auto"   # I like new things
+
+[more]
+mode = "auto"
+"""
+
+
+@journey("usage.login", "usage.actions", limit=290)
+def settings(home):
+    """Holds, summaries, the default, and both files with settings stay as the person left them, there and back."""
+    home.approvals("off")
+    config, approvals = (home.root / ".config/vapor" / name for name in ("config.toml", "approvals.json"))
+    config.write_text(CONFIG)
+    files = config.read_bytes(), approvals.read_bytes()
+    me = Person(home)
+    bea = home.login("claude", "bea@example.com", ".claude-bea")
+    home.vapor("harness", "add", "--id", "claude:bea", "--label", "Bea", "--email", "bea@example.com", "--provider", "claude", "--config-dir", str(bea))
+    home.vapor("harness", "hold", "claude:bea", "--reason", "Kept for the talk")
+    me.act_old("/v1/history/auto-summaries", action="on", source="claude", daily_fuel=20, turn_fuel=1)
+    screen = me.update()
+
+    def kept():
+        """What the new screen says about the person's choices."""
+        feed = me.feed()
+        return {"summaries": feed["summaries"], "same client": feed["usage"].get("same_client", False), "default": feed["choices"]["default"],
+                **{login["id"]: login["state"] for login in feed["usage"]["logins"]}}
+    until(lambda: all(kept()[login]["is"] != "unknown" for login in kept() if ":" in login), lambda: f"a login was never read: {kept()}", 60)
+    first = kept()
+    home.say("after the update:", first)
+    home.check(first["claude:bea"]["is"] == "on_hold" and first["claude:bea"]["reason"] == "Kept for the talk", f"Bea's hold is {first['claude:bea']}")
+    home.check(len([login for login in first if ":" in login]) == 4, f"the logins are {list(first)[3:]}")
+    home.check(first["summaries"] == "on", f"summaries were on and are {first['summaries']}")
+    home.check((config.read_bytes(), approvals.read_bytes()) == files, "the update changed a file with settings")
+    screen.picture("settings")
+
+    codex, later = next(login for login in first if login.startswith("codex:")), int(time.time()) + 5 * 3600
+    home.act(do="same_client", on=True)
+    home.act(do="summaries", on=False)
+    home.act(do="login", id="claude:bea", act="resume")
+    home.act(do="login", id=codex, act={"hold": {"until": later}})
+    home.act(do="set_default", choice={"target": {"model": "astra"}, "folder": str(home.root / "work"), "effort": "high"})
+    until(lambda: kept()["claude:bea"]["is"] == "ready" and kept()[codex]["is"] == "on_hold", lambda: f"the two holds are {kept()}")
+    mine = kept()
+    home.say("under the new version:", mine)
+    screen.key("q")
+    me.go_back()
+    was = {login["id"]: login for login in me.get("/v1/snapshot")["accounts"]}
+    home.picture("logins-in-the-old-version", json.dumps(was, indent=1))
+    home.say("config.toml after the way back:", [line for line in config.read_text().splitlines() if line not in CONFIG.splitlines()])
+    me.update()
+    until(lambda: kept() == mine, lambda: f"after the second update it is {kept()} and was {mine}", 60)
+    home.check((config.read_bytes(), approvals.read_bytes()) == files, f"a file with settings isn't what it was: {config.read_text()}")
+
+
+@journey("missions.list", "missions.next-check", "missions.stop", limit=290)
+def missions(home):
+    """Missions come over once. One with a date goes on, every other one waits for the person, and nothing starts by itself."""
+    home.approvals("off")
+    me = Person(home)
+    door = home.root / "src/door"
+    door.mkdir(parents=True)
+    home.run("git", "init", "-q", str(door))
+    day, cake = 86400, int(time.time()) + 3 * 86400
+
+    def make(name, brief, *flags):
+        home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", *flags)
+    make("links", "Check the links", "--every", str(day))
+    make("cake", "Order the cake", "--at", str(cake))
+    make("paint", "Paint the door")
+    make("bell", "Fix the bell", "--event", "door-painted")
+    make("news", "Post the news to Vapor Forum", "--every", str(day))
+    make("photos", "Sort the photos", "--every", str(day), "--spare-reserve", "5", "--within-reset", "3600")
+    make("plants", "Water the plants", "--every", str(day))
+    home.vapor("mission", "pause", "plants")
+    make("tax", "Do the taxes", "--every", str(day))
+    home.vapor("mission", "end", "tax")
+
+    def found():
+        """Each mission's state and line on the new screen."""
+        return {m["id"]: m for m in me.feed()["missions"]}
+
+    def say(name):
+        state = found()[name]["state"]
+        return state if isinstance(state, str) else next(iter(state)), found()[name].get("status", "")
+
+    screen = me.update()
+    home.picture("missions-after-the-update", json.dumps([list(found().values()), me.feed()["needs"]], indent=1))
+    for name, words in (("paint", "It had no next date"), ("bell", "It had no next date"), ("news", "names Vapor Forum"), ("photos", "no longer checks for spare capacity"), ("plants", "")):
+        home.check(say(name)[0] == "paused" and words in say(name)[1], f"“{name}” is {say(name)}, not paused with “{words}”")
+    now = time.time()
+    home.check(say("links")[0] == "resting" and now < found()["links"]["next_check"] <= now + day, f"“links” is {found()['links']}")
+    home.check(say("cake")[0] == "resting" and found()["cake"]["next_check"] == cake, f"“cake” is {found()['cake']}, and should go on at {cake}")
+    home.check("tax" not in found() or say("tax")[0] == "archived", f"“tax” had ended and is {found().get('tax')}")
+    screen.sees("2 need you")
+    screen.picture("missions")
+    screen.key("q")
+
+    me.go_back()
+    old = {m["id"]: m for m in json.loads(home.vapor("mission", "list", "--json"))["missions"]}
+    home.check({name: m["status"] for name, m in old.items()} == {**dict.fromkeys(old, "paused"), "tax": "ended"} and len(old) == 8,
+               f"after the way back the missions are {({name: m['status'] for name, m in old.items()})}")
+    home.vapor("mission", "end", "links")
+    home.vapor("mission", "resume", "cake")
+    home.vapor("mission", "edit", "paint", "--brief-stdin", text=json.dumps({**old["paint"]["brief"], "instructions": "Paint the door twice"}))
+
+    screen = me.update()
+    home.picture("missions-after-the-second-update", json.dumps([list(found().values()), me.feed()["needs"]], indent=1))
+    home.check("links" not in found() or say("links")[0] == "archived", f"“links” ended in the old version and is {found().get('links')}")
+    home.check(say("cake")[0] == "paused" and "resumed in the previous version" in say("cake")[1], f"“cake” was resumed in the old version and is {say('cake')}")
+    home.check(say("paint")[0] == "paused" and found()["paint"]["brief"] == "Paint the door", f"“paint” is {found()['paint']}")
+    asks = [need for need in me.feed()["needs"] if "previous version" in need["text"] + need.get("detail", "")]
+    home.check(len(asks) == 2, f"two missions changed in the old version, and the queue names {len(asks)} of them")
+    screen.picture("missions-again")
+    ran = home.calls("manager turn") + home.calls("prompt")
+    home.check(not ran, f"a mission started by itself: {ran[:2]}")
+    home.act(do="mission", id="cake", act="resume")
+    until(lambda: say("cake")[0] == "resting", lambda: f"a resumed mission is {say('cake')}")
+
+
+@journey("land.commit", limit=290)
+def pull_requests(home):
+    """Pull requests that sessions handed over are watched there and back. Each failed check and each merge is told once."""
+    home.approvals("off")
+    me = Person(home)
+
+    def pull(number, commit, result, state="OPEN"):
+        with gh.pulls(home.x) as all:
+            all[number] = {**all.get(number, {}), "state": state, "sha": commit * 40, "checks": [{"name": "Required", "result": result, "run": int(number)}]}
+
+    def is_now(number):
+        with gh.pulls(home.x) as all:
+            return all[number]["state"]
+
+    def land(session, number, *flags):
+        pull(number, "a", "pending")
+        before = len(ended(home, session))
+        home.tell(session.id, "steps", steps=[["shell", " ".join(["vapor", "land", number, "--repo", "acme/door", *flags])], ["say", f"Handed over {number}."], ["wait"]])
+        code, words = until(lambda: ended(home, session)[before:], f"`vapor land {number}` doesn't end")[0]
+        home.check(code == 0, f"`vapor land {number}` ended with {code}: {words}")
+
+    def told(session, words):
+        return [line for line in prompts(home, session) if words in line]
+
+    def fails(session, number, commit, then):
+        """Its check fails, the session hears of it, and pushes the next commit."""
+        pull(number, commit, "fail")
+        until(lambda: told(session, f"acme/door#{number} at commit {commit * 7}"), f"{session.name} doesn't hear that the check of #{number} failed", 90)
+        pull(number, then, "pending")
+
+    def merges(session, number, commit):
+        pull(number, commit, "pass")
+        until(lambda: is_now(number) == "MERGED", f"#{number} isn't merged", 90)
+        until(lambda: told(session, f"acme/door#{number} merged"), f"{session.name} doesn't hear that #{number} is merged", 90)
+
+    home.plan(**{"Say hello": [["say", "Hello."], ["wait"]]})
+    painter, buyer, hanger = (me.session(name, "Say hello", client) for name, client in (("painter", "claude"), ("buyer", "codex"), ("hanger", "agy")))
+    land(painter, "12")
+    land(buyer, "13", "--no-merge")
+    screen = me.update()
+    fails(painter, "12", "a", then="b")
+    merges(painter, "12", "b")
+    pull("13", "a", "pass")
+    land(hanger, "14")
+    screen.key("q")
+    me.go_back()
+    merges(hanger, "14", "a")
+    home.check(is_now("13") == "OPEN", "#13 was merged, and nobody asked for that")
+    pull("13", "a", "pass", state="MERGED")
+    until(lambda: told(buyer, "acme/door#13 merged"), "buyer doesn't hear that somebody merged #13", 90)
+    me.update()
+    time.sleep(10)
+    lines = {session.name: prompts(home, session)[1:] for session in (painter, buyer, hanger)}
+    home.say("typed:", lines)
+    home.check([len(lines[name]) for name in ("painter", "buyer", "hanger")] == [2, 1, 1], f"not every line came once: {lines}")
