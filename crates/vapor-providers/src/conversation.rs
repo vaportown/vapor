@@ -152,7 +152,7 @@ pub fn codex_rollout_matches_primary_cwd(path: &Path, cwd: &str) -> Option<bool>
     Some(primary_cwd(&record).is_some_and(|dir| same_folder(dir, cwd)))
 }
 
-fn read_first_json_record(path: &Path) -> Option<serde_json::Value> {
+pub(crate) fn read_first_json_record(path: &Path) -> Option<serde_json::Value> {
     const LIMIT: u64 = 256 * 1024;
     if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
         return None;
