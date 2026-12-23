@@ -3088,13 +3088,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let account = self
             .find_account(&handed.account_id)
             .unwrap_or_else(|_| handed.login());
-        // Older wrappers handed over only a deadline. Don't assume a cached reading is new.
+        // Only the deadlines come along, without the readings behind them, and 0.7.85 took the
+        // end of one model's week for that of the login. The next reading of a login that is
+        // still full says so within this time.
         let at = now_secs();
+        let soon = at.saturating_add(self.config.pace.rewalk_unknown.as_secs());
+        let refusal = |until: u64| availability::Refusal::after_upgrade(at, until.min(soon));
+        let limited = handed.limited.iter();
         self.limited.replace(
-            handed
-                .limited
-                .iter()
-                .map(|(id, &until)| (id.clone(), availability::Refusal::after_upgrade(at, until)))
+            limited
+                .map(|(id, &until)| (id.clone(), refusal(until)))
                 .collect(),
         );
         self.kept.replace(handed.kept.clone());
