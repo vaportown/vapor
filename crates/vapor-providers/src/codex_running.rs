@@ -5,6 +5,7 @@
 //! The latest choice for this conversation survives temporary use of the reserve model.
 
 use crate::claude_running::Running;
+use crate::mode::Mode;
 use serde_json::Value;
 use std::cell::RefCell;
 
@@ -53,6 +54,7 @@ pub fn note(running: &mut Running, line: &str) {
         }
         _ => return,
     };
+    running.mode = Mode::codex(settings).or(running.mode);
     // Both end up on a command line.
     let Some(model) = settings["model"]
         .as_str()

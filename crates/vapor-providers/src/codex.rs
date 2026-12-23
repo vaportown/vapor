@@ -1065,7 +1065,9 @@ pub fn build_session_handoff(
                     .map(|()| copy.to_string_lossy().into_owned());
             }
         } else {
-            unread = Some(source.unread(target_account.provider == ProviderKind::Codex));
+            let same_client = target_account.provider == ProviderKind::Codex;
+            unread = Some(source.unread(same_client, &mut history.public));
+            history.asked = true;
         }
     }
 
@@ -2206,6 +2208,21 @@ mod tests {
                 waits
             );
             assert_eq!(crate::stage::left_unread(&lost), waits);
+            // What an earlier handoff named is still known.
+            let mut earlier = lost.clone();
+            earlier.active_prompt = Some("Refactor the router".into());
+            let source = HandoffSource {
+                path: Some(&missing),
+                action: HandoffAction::Resume,
+                previous: Some(&earlier),
+            };
+            let id = SessionId("closed".into());
+            let cwd = "/Users/dev/src/vapor";
+            let again =
+                build_session_handoff(&id, cwd, &src, target, "limit", &handoff_dir, source)
+                    .unwrap();
+            assert_eq!(again.active_prompt, earlier.active_prompt);
+            assert_eq!(crate::stage::left_unread(&again), waits);
         }
         let unknown = build_handoff_with_rollout(
             &SessionId("unknown".into()),

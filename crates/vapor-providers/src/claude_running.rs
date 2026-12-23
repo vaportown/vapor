@@ -11,6 +11,7 @@
 //! choices that outlives the client. A caller that moves or resumes a session reads them
 //! here and gives them to the client it starts.
 
+use crate::mode::Mode;
 use crate::trail;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -38,6 +39,8 @@ pub struct Running {
     /// Whether ultracode was last turned on: by the record Claude Code writes when a turn
     /// starts with it or it ends, or by a later command's output.
     pub ultracode: Option<bool>,
+    /// The permission mode of the last prompt, or the one that a later row names.
+    pub mode: Option<Mode>,
 }
 
 /// The longest transcript line that is parsed. A reply or a command's output is far
@@ -53,6 +56,10 @@ const ULTRACODE_ROW: &str = "\"ultra_effort_";
 /// usage limit.
 const MODEL_ROW: &str = "\"modelId\"";
 const EFFORT_SET: &str = "Set effort level to ";
+/// Claude Code names its permission mode in the row of each prompt, and in a row of type
+/// `permission-mode` near both ends of a turn and when it ends. The last one is the mode
+/// that a resumed conversation comes back in.
+const PERMISSION_MODE: &str = "\"permissionMode\"";
 
 /// A JSON string, or nothing for any other value. Another value is passed over without
 /// being built, so a long reply costs one pass over its bytes and its nesting has no
@@ -113,6 +120,8 @@ struct Row {
     api_error: Value,
     #[serde(default)]
     effort: Text,
+    #[serde(default, rename = "permissionMode")]
+    mode: Text,
     /// The output of a command in a `system` row.
     #[serde(default)]
     content: Text,
@@ -175,7 +184,13 @@ impl Running {
         if line.len() > LONGEST_LINE {
             return;
         }
-        let said = ["\"assistant\"", OUTPUT, ULTRACODE_ROW, MODEL_ROW];
+        let said = [
+            "\"assistant\"",
+            OUTPUT,
+            ULTRACODE_ROW,
+            MODEL_ROW,
+            PERMISSION_MODE,
+        ];
         if !said.iter().any(|mark| line.contains(mark)) {
             return;
         }
@@ -185,6 +200,11 @@ impl Running {
         // Rows written by a subagent report the subagent's model, not the session's.
         if row.sidechain == true || !row.agent.is_null() {
             return;
+        }
+        if let (Some("user" | "permission-mode"), Some(word)) =
+            (row.kind.0.as_deref(), row.mode.0.as_deref())
+        {
+            self.mode = Mode::claude(word);
         }
         match (row.kind.0.as_deref(), row.subtype.0.as_deref()) {
             (Some("attachment"), _) => {
@@ -621,6 +641,7 @@ mod tests {
                 model: Some("claude-opus-5-6".into()),
                 effort: Some("max".into()),
                 ultracode: Some(true),
+                mode: None,
             }
         );
         // With the end of the line written, the last row counts.
