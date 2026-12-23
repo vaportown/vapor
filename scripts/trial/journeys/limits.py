@@ -466,6 +466,40 @@ def free_reset(home):
     home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")
 
 
+@journey("limit.claim", limit=240, new=True)
+def codex_free_reset(home):
+    """The week of the session's login is used up, days before it ends. Vapor claims its free reset, once, and the session goes on where it is,
+    although another login of Codex has room. A third one is used up, too. Its week ends within a day, so its free reset stays."""
+    free = int(time.time()) + 8 * 86400
+    home.login("codex", week=60, week_resets=84, free=free)
+    home.begin()
+    for name, more in (("ben", {"week": 100, "week_resets": 20, "free": free}), ("cem", {"week": 20, "week_resets": 108})):
+        folder = home.login("codex", f"{name}@example.com", f".codex-{name}", **more)
+        home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(folder), "--email", f"{name}@example.com")
+
+    def known():
+        rows = json.loads(home.ask("/v1/snapshot"))["accounts"]
+        return len(rows) == 3 and all((row.get("usage") or {}).get("observed_at_secs") for row in rows)
+    until(known, "Vapor doesn't read every login", 100)
+    home.plan(**{"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["limit", "week"]], "ontinu": [["work", 1], ["say", "It waits for the lock."]]})
+    me = home.screen()
+    home.start_session("Fix the upload", "astra", "max")
+    first = home.client("Fix the upload")
+    home.check(first["login"] == "ana@example.com", f"it starts on {first['login']}, and the week of ana@example.com ends first")
+    refused = until(lambda: [r for r in home.calls("step") if r["step"] == "limit"], "it reaches no limit")[0]["at"]
+    until(lambda: home.calls("reset claimed"), "Vapor doesn't claim the reset", 60)
+    me.tap("Fix the upload")
+    said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 60)[0]["at"]
+    home.say(f"it went on after {said - refused:.0f} s")
+    home.front("It waits for the lock.", picture="goes-on")
+    me.sees("1 done", within=60)
+    me.misses("No login has room")
+    me.picture("after")
+    home.check([c["pid"] for c in home.clients()] == [first["pid"]], "the session moved, although its login has a new week")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 2 or len(home.calls("reset claimed")) != 1, 6), "it claimed or went on more than once")
+    home.check(home.calls("reset claimed")[0]["login"] == "ana@example.com", "it claimed the reset of another login")
+
+
 def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     """The person claims a reset at the maker, and Vapor sees it in its next reading. The session that waited goes on, hours before the old reset."""
     home.login(client, **{key: 90, key + "_resets": hours})
