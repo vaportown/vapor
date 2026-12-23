@@ -631,13 +631,21 @@ fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() 
 fn a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it() {
     const TEST: &str =
         "swap::tests::wish::a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it";
-    const CHILD: &str = "VAPOR_TEST_SHELL_KEYS";
+    const OPTIONS: &str = "VAPOR_TEST_SHELL_KEYS";
     const SAY: &str = r#"printf '%s:%s,%s,%s,%s,%s;\r\n' "$1" "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-none}" "${CLAUDE_CODE_OAUTH_TOKEN-none}" "${CLAUDE_CODE_EFFORT_LEVEL-none}" "${FROM_OWN-none}""#;
-    if std::env::var_os(CHILD).is_none() {
-        for (service, client) in [
-            ("https://api.anthropic.com", "none,none,none,none,none"),
+    let Some(options) = std::env::var_os(OPTIONS) else {
+        const LOGIN: &str = "none,none,none,none,none";
+        for (service, options, client, says_so) in [
+            ("https://api.anthropic.com", "--effort max", LOGIN, true),
+            // A program can read what this one prints.
+            ("", "--effort max -p hello", LOGIN, false),
             // The person chose who pays, so everything stays as it is.
-            ("https://gateway.example", "key,token,login,none,none"),
+            (
+                "https://gateway.example",
+                "--effort max",
+                "key,token,login,none,none",
+                false,
+            ),
         ] {
             let home = tempfile::tempdir().unwrap();
             let own = home.path().join("own.sh");
@@ -645,7 +653,7 @@ fn a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it() {
             let ended = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env_clear()
-                .env(CHILD, "1")
+                .env(OPTIONS, options)
                 .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
                 .env("HOME", home.path())
                 .env("ANTHROPIC_API_KEY", "key")
@@ -661,10 +669,10 @@ fn a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it() {
             assert!(said.contains(&format!("CLIENT:{client};")), "{said}");
             assert!(said.contains("COMMAND:key,token,login,none,yes;"), "{said}");
             let told = said.contains(vapor_providers::claude_payer::NOTICE);
-            assert_eq!(told, client.starts_with("none"), "{said}");
+            assert_eq!(told, says_so, "{said}");
         }
         return;
-    }
+    };
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     write_script(
         &home.join("claude"),
@@ -686,7 +694,7 @@ say COMMAND
         .upsert_account(login(&home, ProviderKind::Claude, "one"))
         .unwrap();
     let mut config = RunnerConfig::new(ProviderKind::Claude, home.to_string_lossy());
-    config.extra_args = words("--effort max");
+    config.extra_args = words(options.to_str().unwrap());
     let out = BufWriter::default();
     PtySessionRunner::new(config, store)
         .run_with_writer(out.clone(), None)

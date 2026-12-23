@@ -8,7 +8,7 @@
 //! `CLAUDE_ENV_FILE` before each command.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Each of these pays or signs in in place of the login.
@@ -94,9 +94,7 @@ fn script_in(state: &Path) -> io::Result<PathBuf> {
         return Ok(path);
     }
     vapor_os::private_file::create_dir(state, true)?;
-    vapor_os::private_file::stage_atomic_with(&path, |file| {
-        io::Write::write_all(file, text.as_bytes())
-    })?;
+    crate::stage::stage_atomic_with(&path, |file| file.write_all(text.as_bytes()))?;
     Ok(path)
 }
 

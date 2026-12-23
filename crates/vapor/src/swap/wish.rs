@@ -26,9 +26,11 @@ pub(super) fn nothing_else_decides(
     if provider != ProviderKind::Claude {
         return None;
     }
-    let mut options = spec.argv.iter().take_while(|arg| *arg != "--");
+    let args = spec.argv.iter().map(String::as_str);
+    let options: Vec<_> = args.take_while(|arg| *arg != "--").collect();
     // Without an option the shell's level counts, and the client's record says which it was.
-    if options.any(|arg| arg == "--effort" || arg.starts_with("--effort=")) {
+    let level = |arg: &&str| *arg == "--effort" || arg.starts_with("--effort=");
+    if options.iter().any(level) {
         cmd.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
     }
     let keys = claude_payer::left_out(|name| cmd.get_env(name).map(Into::into));
@@ -47,7 +49,9 @@ pub(super) fn nothing_else_decides(
             cmd.env(name, value);
         }
     }
-    Some(claude_payer::NOTICE)
+    // A program can read what such a command prints.
+    let prints = ["-p", "--print", "-h", "--help", "-v", "--version"];
+    (!options.iter().any(|arg| prints.contains(arg))).then_some(claude_payer::NOTICE)
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
