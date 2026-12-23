@@ -31,6 +31,16 @@ const KEPT_STATE: &str =
 const COLUMNS: &str = "seq, id, source, type, time, received, host, subject, session, mission, \
     harness, project, cause, depth, trust, verified, data";
 
+/// A change of a harness, as the log has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessChange {
+    pub event_type: String,
+    pub at_secs: u64,
+    /// The session that made it, or nothing when it was the person. Empty for a session
+    /// without a record.
+    pub session: Option<String>,
+}
+
 /// The time a bounded wait reads, and how it pauses between tries. The daemon
 /// uses [`SystemClock`]; a test gives its own, so a deadline is checked without
 /// reading the wall clock.
@@ -439,13 +449,11 @@ impl VaporStore {
             .collect()
     }
 
-    /// The newest event of these types about each harness, by the harness's ID: its type, its
-    /// time in seconds, and the session that made it happen. That is empty for a session without
-    /// a record, and `None` for the person.
+    /// The newest event of these types about each harness, by the harness's ID.
     pub fn newest_harness_changes(
         &self,
         types: &[&str],
-    ) -> Result<BTreeMap<String, (String, u64, Option<String>)>, String> {
+    ) -> Result<BTreeMap<String, HarnessChange>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let marks = vec!["?"; types.len()].join(",");
         let params: Vec<SqlVal> = types.iter().map(|t| (*t).into()).collect();
@@ -459,7 +467,11 @@ impl VaporStore {
             ),
             &params,
         )?;
-        let change = |row: &SqlRow| (row.get_string(1), row.get_u64(2), row.get_opt_string(3));
+        let change = |row: &SqlRow| HarnessChange {
+            event_type: row.get_string(1),
+            at_secs: row.get_u64(2),
+            session: row.get_opt_string(3),
+        };
         Ok(rows.iter().map(|r| (r.get_string(0), change(r))).collect())
     }
 
@@ -1029,7 +1041,11 @@ mod tests {
         change("harness.released", "claude:a", "person", None);
         append(&store, 1, 9);
         let newest = store.newest_harness_changes(&["harness.held", "harness.released"]);
-        let is = |event_type: &str, by: Option<&str>| (event_type.into(), 5, by.map(Into::into));
+        let is = |event_type: &str, session: Option<&str>| HarnessChange {
+            event_type: event_type.into(),
+            at_secs: 5,
+            session: session.map(Into::into),
+        };
         let expected = BTreeMap::from([
             ("claude:a".to_owned(), is("harness.released", None)),
             ("claude:b".to_owned(), is("harness.held", Some("s-1"))),

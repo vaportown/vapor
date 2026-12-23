@@ -241,9 +241,12 @@ mod tests {
         let state = daemon(&fake).await;
         let rex = fake.serve(groups(), |ask| {
             let mut answer = willing(ask)?;
+            if ask["run"] == "focus" {
+                answer["done"]["shown"] = true.into();
+            }
             if ask["run"] == "open" {
                 let tabs = [tab("w-9", "b-new")];
-                let ours = json!({"id": "made-Vapor", "name": "Vapor", "tabs": tabs});
+                let ours = json!({"id": "made-Sessions", "name": "Sessions", "tabs": tabs});
                 answer["layout"] = json!({"groups": [groups()[0], ours]});
             }
             Some(answer)
