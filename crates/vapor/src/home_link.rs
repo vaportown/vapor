@@ -29,6 +29,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// something about it. With the waits between them, this takes about nine seconds.
 const TRIES: u8 = 9;
 const WAITING: &str = "Waiting for Vapor's daemon.";
+const LOST: &str = "Lost the daemon. Trying again.";
 const REPLY_WITHIN: Duration = Duration::from_secs(30);
 /// The first frame doesn't wait longer than this for a daemon that hangs.
 const SOON: Duration = Duration::from_secs(1);
@@ -417,7 +418,6 @@ impl Daemon {
         read: &mut bool,
         looks: &mut watch::Receiver<Option<Look>>,
     ) -> Ended {
-        let lost = || Ended::Lost("Lost the daemon. Trying again.".into());
         let token = match (self.token)() {
             Ok(token) => token,
             // A daemon that never ran has not written the token yet.
@@ -436,10 +436,10 @@ impl Daemon {
             () = closed => return Ended::Closed,
             response = opened => response,
         };
-        let (status, mut body, feed) = match response {
+        let (status, body, feed) = match response {
             Ok(Ok(response)) => response,
             Ok(Err(Failed::Connect)) => return Ended::NotRunning,
-            Ok(Err(Failed::Lost)) | Err(_) => return lost(),
+            Ok(Err(Failed::Lost)) | Err(_) => return Ended::Lost(LOST.into()),
         };
         match status {
             200 => {}
@@ -453,28 +453,44 @@ impl Daemon {
                 return Ended::Lost(format!("The daemon answered with error {status}."));
             }
         }
-        // The first snapshot prompts a fresh look. Never replay one from the last connection.
+        self.stream(into, read, looks, body, feed).await
+    }
+
+    async fn stream(
+        &self,
+        into: &mut Updates,
+        read: &mut bool,
+        looks: &mut watch::Receiver<Option<Look>>,
+        mut body: impl tokio::io::AsyncBufRead + Unpin,
+        feed: Option<u128>,
+    ) -> Ended {
+        let mut line = Vec::new();
+        let mut next = async || {
+            line.clear();
+            let mut bounded = (&mut body).take(self.line_limit + 1);
+            // A quiet feed sends nothing, so there is no time limit here.
+            bounded.read_until(b'\n', &mut line).await.ok()?;
+            if line.last() != Some(&b'\n') || line.len() as u64 > self.line_limit {
+                return None;
+            }
+            serde_json::from_slice::<HomeEvent>(&line).ok()
+        };
+
+        // Until the first snapshot arrives, looks still describe the old screen.
+        let mut event = tokio::select! {
+            () = async { while looks.changed().await.is_ok() {} } => return Ended::Closed,
+            first = next() => first,
+        };
         looks.mark_unchanged();
         let events = async {
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                let mut bounded = (&mut body).take(self.line_limit + 1);
-                // A quiet feed sends nothing, so there is no time limit here.
-                if bounded.read_until(b'\n', &mut line).await.is_err()
-                    || line.last() != Some(&b'\n')
-                    || line.len() as u64 > self.line_limit
-                {
-                    return lost();
-                }
-                let Ok(event) = serde_json::from_slice::<HomeEvent>(&line) else {
-                    return lost();
-                };
+            while let Some(update) = event {
                 *read = true;
-                if !into.send(FromDaemon::Event(event)) {
+                if !into.send(FromDaemon::Event(update)) {
                     return Ended::Closed;
                 }
+                event = next().await;
             }
+            Ended::Lost(LOST.into())
         };
         tokio::select! {
             ended = events => ended,
@@ -559,7 +575,7 @@ impl Daemon {
             .map_err(|_| UNSURE)?
     }
 
-    /// Once authenticated, a refusal is an answer.
+    /// Only a look can be repeated after the daemon reports a failure.
     async fn post(
         &self,
         target: &str,
@@ -583,7 +599,13 @@ impl Daemon {
             .read_to_end(&mut reply)
             .await
             .map_err(|_| Failed::Lost)?;
-        serde_json::from_slice(&reply).map_err(|_| Failed::Lost)
+        match serde_json::from_slice(&reply).map_err(|_| Failed::Lost)? {
+            HomeReply::Refused {
+                why: Refusal::Failed,
+                ..
+            } if look => Err(Failed::Lost),
+            reply => Ok(reply),
+        }
     }
 
     /// A restarting daemon can accept a connection before it replaces the local token.

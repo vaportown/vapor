@@ -188,9 +188,12 @@ fn speeds(meters: &[Meter], now: u64) -> Option<(f64, f64)> {
 }
 
 /// Percent of this login's week that went in an hour, while it had room, over the last
-/// `look` seconds. `None` before its first reading.
+/// `look` seconds or what is known of them. `None` while that is too little to measure.
 pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
-    meter.readings.first().filter(|r| r.from_secs <= now)?;
+    let first = meter.readings.first()?;
+    if first.from_secs + ENOUGH > now {
+        return None;
+    }
     let (used, open) = used_and_open(std::slice::from_ref(meter), now, look);
     // One point in the first minutes after a reset is not a speed of 20% an hour.
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
@@ -518,7 +521,10 @@ impl<'a> Tank<'a> {
         self.credits.retain(|by| *by > t);
         self.credits.remove(0);
         self.fill();
-        self.reset = Some(t + self.period);
+        // Claude's week keeps the reset that it had.
+        if self.slides {
+            self.reset = Some(t + self.period);
+        }
         if let Some(five) = &mut self.five {
             five.left = 100.0;
             five.reset = None;
@@ -527,9 +533,12 @@ impl<'a> Tank<'a> {
 }
 
 /// The login whose reset Vapor would claim at `t`: the reset hasn't expired, and the login
-/// would wait more than an hour for its own.
+/// would wait more than an hour for its own, or more than a day if that stays when it was.
 fn claimable(pool: &[Tank], t: u64) -> Option<usize> {
-    let waits = |tank: &Tank| tank.reset.is_some_and(|at| at > t + HOUR);
+    let waits = |tank: &Tank| {
+        let least = if tank.slides { HOUR } else { DAY };
+        tank.reset.is_some_and(|at| at > t + least)
+    };
     pool.iter()
         .enumerate()
         .filter(|(_, tank)| waits(tank))
@@ -660,6 +669,21 @@ pub fn until(at: Secs, now: Secs, utc_offset: i32) -> String {
     long.unwrap_or_else(|| format!("until {when}"))
 }
 
+/// The same for what returns then, in words that stay right while they stand on the screen:
+/// `back at 7:30pm`, `back Sat 1:15am`, or `back 3 Jan`.
+pub fn back(at: Secs, now: Secs, utc_offset: i32) -> String {
+    let wall = Wall::new(at, utc_offset, 60);
+    match at.saturating_sub(now) {
+        0 => "back now".into(),
+        WEEK.. => format!("back {}", day(at, utc_offset)),
+        _ => {
+            let today = wall.day == Wall::new(now, utc_offset, 60).day;
+            let at = if today { "at " } else { "" };
+            format!("back {at}{}", wall.words(now, utc_offset))
+        }
+    }
+}
+
 /// A time that is estimated: `in 44m`, `7pm`, or `Sat 10pm`.
 pub fn about(at: Secs, now: Secs, utc_offset: i32) -> String {
     let minutes = (at.saturating_sub(now) + 30) / 60;
@@ -667,6 +691,11 @@ pub fn about(at: Secs, now: Secs, utc_offset: i32) -> String {
         return format!("in {}m", minutes.max(1));
     }
     Wall::new(at, utc_offset, HOUR as i64).words(now, utc_offset)
+}
+
+/// The same time with its day, also today: `Fri 3:59am`.
+pub fn day_and_time(at: Secs, utc_offset: i32) -> String {
+    Wall::new(at, utc_offset, 60).words(at.saturating_sub(2 * DAY), utc_offset)
 }
 
 /// The date, such as `3 Jan`.

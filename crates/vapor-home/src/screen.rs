@@ -124,6 +124,8 @@ struct Look {
     wanted: Vec<String>,
     /// What this feed was asked for.
     sent: Option<Vec<String>>,
+    /// A full refresh on the same feed may need to stop the previous look.
+    reset: bool,
     due: Option<u64>,
 }
 
@@ -831,7 +833,7 @@ impl Screen {
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
-            None => wanted.is_empty(),
+            None => wanted.is_empty() && !self.look.reset,
         };
         if same {
             self.look.due = None;
@@ -849,6 +851,7 @@ impl Screen {
         }
         let sessions = self.look.wanted.clone();
         self.look.sent = Some(sessions.clone());
+        self.look.reset = false;
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let ask = Effect::Ask(self.asked_so_far, HomeRequest::Look { sessions });
@@ -924,7 +927,10 @@ impl Screen {
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
         let plain = key == Key::plain(key.code);
-        let enter = plain && key.code == Code::Enter;
+        // These parts also press the button on Shift+Enter. In a field it types a newline.
+        let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
+        let enter =
+            key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
         let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
@@ -1043,9 +1049,11 @@ impl Screen {
             return false;
         };
         let row = &self.frame.rows[at];
-        // The search field can stay in view when the result or part of the
-        // explanation of paid summaries has scrolled away.
-        if self.focus == Which::Sessions && (row.cursor.is_some() || row.cut.missing) {
+        // The search field can stay in view without its result. Either offer of
+        // paid summaries can show a button without the price.
+        if self.focus == Which::Sessions && row.cursor.is_some()
+            || matches!(self.focus, Which::Sessions | Which::Setup) && row.cut.missing
+        {
             return false;
         }
         if self.focus == Which::Sessions && self.has_tiles() {
@@ -1131,7 +1139,7 @@ impl Screen {
             scroll.offset = offset;
             return;
         }
-        if hit.which == Which::Sessions && cut.missing {
+        if matches!(hit.which, Which::Sessions | Which::Setup) && cut.missing {
             return;
         }
         scroll.tapped = tapped;
@@ -1242,7 +1250,7 @@ impl Screen {
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
-                self.look.sent = None;
+                self.look.reset |= self.look.sent.take().is_some_and(|ids| !ids.is_empty());
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(change) => {

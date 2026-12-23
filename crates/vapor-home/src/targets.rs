@@ -88,6 +88,8 @@ struct Seen {
     nth: usize,
     /// A changed question or a button with a new label needs another look.
     words: String,
+    /// A whole row can change its action while keeping its key, as a login does.
+    tap: Option<Tap>,
     asks: bool,
     more: bool,
     /// The first cell of its column, and its row.
@@ -157,7 +159,7 @@ impl Targets {
             let away = |at: u16, target: u16| i32::from(at) - i32::from(target);
             let from = (away(place.0, x), away(place.1, y));
             let old = before.get(&(item, nth));
-            let old = old.filter(|old| old.words == words);
+            let old = old.filter(|old| old.tap == row.tap && old.words == words);
             let since = old.map_or(Since::Pending, |old| old.since);
             let still = old.filter(|old| old.place == place);
             let still = still.map_or(Since::Pending, |old| old.still);
@@ -172,6 +174,7 @@ impl Targets {
                 key: row.key.clone(),
                 nth,
                 words,
+                tap: row.tap.clone(),
                 asks: row.asks,
                 more: row.more,
                 place,
@@ -235,7 +238,7 @@ impl Targets {
 /// Titles and ages can change without changing the action. Button labels count
 /// everywhere, even when dim, as do the words of the offer to write summaries.
 fn words(row: &Row) -> String {
-    let offer = row.which == Which::Sessions && row.asks;
+    let offer = matches!(row.which, Which::Sessions | Which::Setup) && row.asks;
     row.spots
         .iter()
         .filter_map(|s| match &s.what {
@@ -266,6 +269,13 @@ mod tests {
             ..Stack::default()
         }
         .place(cols, 20, &mut Scroll::default())
+    }
+
+    fn shift_enter() -> Input {
+        Input::Key(Key {
+            shift: true,
+            ..Key::plain(Code::Enter)
+        })
     }
 
     fn answers() -> Vec<Line> {
@@ -496,6 +506,46 @@ mod tests {
 
     // [screen.guard]
     #[test]
+    fn a_tap_or_enter_for_sign_in_cannot_add_a_login() {
+        use crate::first_run::{FirstRun, Found, Here};
+        use vapor_proto::home::{Client, Rex};
+
+        let setup = |found| {
+            let here = Here {
+                rex: Rex::Connected,
+                service: true,
+                login: false,
+                clients: vec![(Client::Codex, found)],
+            };
+            let mut parts = parts();
+            parts[Which::Setup as usize] = Box::new(FirstRun::showing(here));
+            let mut screen = Screen::new(parts, None, None);
+            let home = HomeEvent::All(Box::new(sample::first_run()));
+            screen.daemon(FromDaemon::Event(home), 0);
+            // Move from the suggested button to the row for the client itself.
+            screen.input(Input::Key(Key::plain(Code::Down)), 500);
+            screen.frame().clone()
+        };
+        let before = setup(Found::SignedOut);
+        let after = setup(Found::SignedIn);
+        let at = before.target().unwrap();
+        assert_eq!(after.target(), Some(at));
+        let (sign_in, add) = (&before.rows[at], &after.rows[at]);
+        assert_eq!(sign_in.key, "Codex");
+        assert_eq!(sign_in.item(), add.item());
+        assert_ne!(sign_in.tap, add.tap);
+
+        let mut targets = Targets::default();
+        targets.note(&before, 500, true);
+        assert!(targets.settled(at, 999) && targets.steady(999));
+        targets.note(&after, 1_000, true);
+        assert!(!targets.settled(at, 1_399));
+        assert!(!targets.steady(1_399));
+        assert!(targets.settled(at, 1_400) && targets.steady(1_400));
+    }
+
+    // [screen.guard]
+    #[test]
     fn a_tap_on_pause_cannot_resume_a_mission_that_just_paused() {
         use vapor_proto::home::{MissionAct, MissionState};
 
@@ -520,12 +570,16 @@ mod tests {
         screen.daemon(all(home.clone()), 0);
         let (col, row) = button(screen.frame(), "1 mission active");
         screen.input(Input::Tap { col, row }, 500);
+        // Show the actions, then move from Open to Pause.
         screen.input(Input::Key(Key::plain(Code::Right)), 600);
+        screen.input(Input::Key(Key::plain(Code::Right)), 700);
         let (col, row) = button(screen.frame(), "Pause");
         home.missions[0].state = MissionState::Paused;
         screen.daemon(all(home), 1_500);
         assert_eq!(button(screen.frame(), "Resume"), (col, row));
         screen.effects();
+        screen.input(shift_enter(), 1_800);
+        assert!(screen.effects().is_empty());
         screen.input(Input::Tap { col, row }, 1_899);
         assert!(screen.effects().is_empty());
         screen.input(Input::Tap { col, row }, 2_299);
@@ -595,6 +649,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    // [screen.guard] [usage.first-run]
+    #[test]
+    fn setup_waits_for_the_price_above_both_summary_buttons() {
+        use vapor_proto::home::Client;
+
+        let key = |code| Input::Key(Key::plain(code));
+        let offer = |payer: &str| {
+            let mut home = sample::quiet();
+            home.summaries = Summaries::NotAsked;
+            home.usage.logins.retain(|l| l.client == Client::Claude);
+            home.usage.logins.truncate(1);
+            home.usage.logins[0].name = payer.into();
+            FromDaemon::Event(HomeEvent::All(Box::new(home)))
+        };
+        for (cols, on) in [(40, true), (40, false), (60, true), (80, false)] {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(cols, 4);
+            screen.daemon(offer("Work"), 0);
+            screen.input(key(Code::Down), 100);
+            if !on {
+                screen.input(key(Code::Right), 200);
+            }
+            let button = |frame: &Frame| {
+                let row = &frame.rows[frame.target().unwrap()];
+                assert_eq!(row.which, Which::Setup);
+                let label = if on { "Write summaries" } else { "No" };
+                let spot = row.spots.iter().find(|s| {
+                    matches!(&s.what, What::Words(text, _) if text.as_str().trim() == label)
+                }).unwrap();
+                Input::Tap {
+                    col: spot.x,
+                    row: row.y,
+                }
+            };
+            let tap = button(screen.frame());
+            screen.effects();
+            screen.input(tap, 1_000);
+            assert!(screen.effects().is_empty());
+            screen.input(key(Code::Enter), 1_500);
+            assert!(screen.effects().is_empty());
+
+            screen.resize(cols, 24);
+            let tap = button(screen.prepare());
+            screen.shown(2_000);
+            screen.input_at(key(Code::Enter), 2_500, 2_399);
+            assert!(screen.effects().is_empty());
+
+            // Only the name of the login that pays changes. The buttons stay put.
+            screen.daemon(offer("Home"), 3_000);
+            assert_eq!(button(screen.frame()), tap);
+            screen.effects();
+            screen.input(tap, 3_399);
+            assert!(screen.effects().is_empty());
+            screen.input(key(Code::Enter), 3_399);
+            assert!(screen.effects().is_empty());
+            let tap = button(screen.frame());
+            screen.input(tap, 3_799);
+            assert!(matches!(
+                screen.effects().as_slice(),
+                [Effect::Ask(_, HomeRequest::Summaries { on: answer })] if *answer == on
+            ));
+        }
+    }
+
+    // [screen.guard]
+    #[test]
+    fn shift_enter_waits_for_the_setup_offer_like_enter() {
+        let mut home = sample::quiet();
+        home.summaries = Summaries::NotAsked;
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        screen.input_at(Input::Key(Key::plain(Code::Down)), 100, 100);
+        let frame = screen.prepare();
+        assert_eq!(frame.rows[frame.target().unwrap()].which, Which::Setup);
+        screen.shown(900);
+        screen.effects();
+
+        screen.input_at(shift_enter(), 1_400, 1_299);
+        assert!(screen.effects().is_empty());
+        // Releasing Shift between two presses doesn't make the second one count.
+        screen.input(Input::Key(Key::plain(Code::Enter)), 1_500);
+        assert!(screen.effects().is_empty());
+        screen.input(shift_enter(), 1_900);
+        assert!(matches!(
+            screen.effects().as_slice(),
+            [Effect::Ask(_, HomeRequest::Summaries { on: true })]
+        ));
+    }
+
+    #[test]
+    fn a_newline_in_the_prompt_does_not_count_as_a_first_enter() {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        screen.input(Input::Paste("first line".into()), 500);
+        screen.input(shift_enter(), 501);
+        assert_eq!(
+            screen.save(None).parts["prompt"]["field"]["text"],
+            "first line\n"
+        );
+        screen.input(Input::Key(Key::plain(Code::Enter)), 502);
+        assert!(screen.effects().contains(&Effect::Started));
     }
 
     // [screen.guard]

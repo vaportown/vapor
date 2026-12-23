@@ -20,7 +20,9 @@ local function start(panes)
   local timers, heard, feed = {}, {}, nil
   for block in pairs(panes) do server.tabs[block] = "tab of " .. block end
   local answer = {}
-  answer["server.status"] = function() return { api_revision = 31 } end
+  answer["server.status"] = function()
+    return { api_revision = 31, started_at = "2001-09-09T01:46:40Z" }
+  end
   answer["session.list"] = function() return { sessions = { { session_id = "g", label = "Work" } } } end
   answer["session.view"] = function()
     if server.silent then return nil, "code=timeout" end
@@ -83,7 +85,7 @@ local function start(panes)
     end
   end
   function server.stop() io.write = write end
-  assert(table.remove(server.said, 1).up)
+  assert(table.remove(server.said, 1).up.started == "2001-09-09T01:46:40Z")
   server.pass()
   return server
 end

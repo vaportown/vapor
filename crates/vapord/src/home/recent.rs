@@ -4,7 +4,8 @@
 //! What the sessions in view did last.
 //!
 //! A screen says which sessions it shows. While it is open, their clients' own records are
-//! read for it. The words stay in memory and go to that screen, so never log or store one.
+//! read for it. The words stay in memory and go to that screen, so never log or store one. The
+//! start of a first request is the only exception: it names a session that a person started.
 
 use crate::http::Peer;
 use crate::state::DaemonState;
@@ -50,10 +51,6 @@ impl Looks {
             sessions,
         });
         eyes
-    }
-
-    pub(super) fn set(&self, screen: Option<Peer>, sessions: Vec<String>) {
-        self.update(screen, sessions, None);
     }
 
     /// A retry has the same number. Neither it nor a late request can undo a newer look.
@@ -196,19 +193,7 @@ impl Eyes {
         let Ok((mut seen, turn, mut news)) = read else {
             return Vec::new();
         };
-        // A session may have closed or left the screen during the read.
-        match self.look.has_changed() {
-            Err(_) => {
-                self.visible.clear();
-                self.published.clear();
-                return Vec::new();
-            }
-            Ok(true) => {
-                let look = self.look.borrow();
-                self.visible.retain(|id, _| look.contains(id));
-            }
-            Ok(false) => {}
-        }
+        self.keep_visible();
         let mut cleared = self.clear_moved();
         seen.retain(|id, _| self.visible.contains_key(id));
         news.retain_mut(|recent| {
@@ -262,11 +247,27 @@ impl Eyes {
             .collect()
     }
 
+    /// A look can change while a read runs. Check it before sending either a
+    /// snapshot or the result, leaving the new look for `due` to schedule.
+    fn keep_visible(&mut self) {
+        match self.look.has_changed() {
+            Ok(false) => {}
+            Ok(true) => {
+                let look = self.look.borrow();
+                self.visible.retain(|id, _| look.contains(id));
+                self.seen.retain(|id, _| self.visible.contains_key(id));
+            }
+            Err(_) => {
+                self.visible.clear();
+                self.seen.clear();
+                self.published.clear();
+            }
+        }
+    }
+
     /// Everything that the screen shows, for when the whole state travels.
     pub(super) fn all(&mut self) -> Vec<Recent> {
-        if self.look.has_changed().is_err() {
-            return Vec::new();
-        }
+        self.keep_visible();
         let mut all = self.clear_moved();
         self.published.retain(|id, _| self.visible.contains_key(id));
         all.extend(self.visible.values().flatten().cloned());
@@ -348,6 +349,11 @@ impl Place {
         let login = login.filter(|login| login.provider == self.client)?;
         Record::find(&login, &state.effective_home_dir(), &self.folder, &self.id)
     }
+}
+
+/// What the person asked first in the conversation that this session has.
+pub(super) fn first_request(state: &DaemonState, session: &str) -> Option<String> {
+    Place::at(state, session)?.find(state)?.first_request()
 }
 
 /// What was read of one session.

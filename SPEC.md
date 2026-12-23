@@ -4,28 +4,28 @@ Vapor is one terminal screen that runs in [Rex](https://www.superlogical.com/rex
 
 Each sentence below has a name. A test that proves one names it in a comment, such as `// [queue.answer-once]`, or starts its own name with it, such as `queue_answer_once_after_a_lost_reply`. `python3 scripts/spec.py` lists the sentences without a test. A change that makes a sentence false changes the sentence too.
 
-A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. OpenCode uses none, so Vapor never moves its sessions or answers their permission requests. A **judge** is a model, on another of your logins if one is ready, that says whether one request is safe. A **mission** is work that goes on until you stop it. Its **manager** is a small program that wakes a model when something needs judgment.
+A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. OpenCode uses none, so Vapor never moves its sessions or answers their permission requests. A **judge** is a model, on another of your logins if one is ready, that says whether one request is safe. A **mission** is work that continues until you stop it. Its **manager** is a small program that wakes a model when something needs judgment.
 
 ## The screen
 
-- The screen shows the prompt, what needs you, sessions, missions, and usage, in that order, leaves out a row that has nothing to say, and in a wider window adds a preview and the sessions at the right. `[screen.rows]`
+- The screen shows the prompt, what needs you, sessions, missions, and usage in order, skips empty rows, and adds a preview and sessions on the right when space allows. `[screen.rows]`
 - Letters and pasted text go to the text cursor, which starts in the prompt. `[screen.letters]`
 - A click or a tap can do everything that a key can do on a row, and pointing at a row changes only the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice under it, and the answers fit at 40, 60, and 80 columns. `[screen.widths]`
-- From 220 columns on, sessions stand side by side, each with what it did last if there is room, and Vapor reads that only for the ones in view. `[screen.wide]`
-- The first frame appears within 50 ms, a key press shows within 8 ms, and an unchanged screen writes nothing. `[screen.fast]`
+- At 219 columns or more, sessions appear side by side, and Vapor reads recent activity only for visible sessions and shows it when space allows. `[screen.wide]`
+- An unchanged screen writes nothing, and the 95th percentile stays within 50 ms for the first frame and 8 ms per key press. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - A session that asks for something only a person may do is refused. `[screen.person-only]`
 
 ## Prompt
 
-- Enter uses the client, model, effort, and folder in the line under the prompt, and an empty prompt takes the folder where you typed `vapor`. `[prompt.choice]`
+- Enter uses the client, model, effort, and folder shown below the prompt, and running `vapor` in a project sets the folder only for an empty prompt. `[prompt.choice]`
 - Enter starts a session in the background, and the next prompt has the same folder and the default model and effort. `[prompt.start]`
 - One Enter starts one session, even when the reply is lost. `[prompt.start-once]`
 - Tab opens a board of every client, model, and effort level, and a wide window shows beside it what the chosen model has left. `[prompt.board]`
-- A known name after `@` sets the model, effort, folder, or mission, and any other text after `@` stays in the prompt. `[prompt.names]`
-- A model's name means its newest release, and a start that gets an older one or a lower effort says so. `[prompt.newest]`
+- A known name after `@` selects a client, model, effort, folder, or mission, and unknown names stay in the prompt. `[prompt.names]`
+- A model's name means its newest release. Vapor tries logins with that release and the chosen effort first, and tells you if it starts with an older release or lower effort. `[prompt.newest]`
 - Until you save a default, it is Claude's Opus, or the first model of a client that you have. `[prompt.default]`
 - Vapor runs the model you picked, and never chooses one from the words in the prompt. `[prompt.your-model]`
 - Enter on a model that is used up says when it returns and starts nothing. `[prompt.used-up]`
@@ -41,24 +41,24 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - An answer to a long command or a change to files counts only after all of it was on screen. `[queue.show-all]`
 - A prompt that Vapor can't read with certainty offers no answers and opens in its pane. `[queue.unsure]`
 - In a new session, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. `[approvals.judge]`
-- Vapor never refuses a request: the rest waits here for you, and fixed rules keep money, secrets, and big deletes from the judge. `[approvals.person]`
-- `--approvals off` or `approvals.json` turns this off, and then every request waits here for you. `[approvals.off]`
+- Vapor never denies a permission request, and fixed rules leave money, secrets, and large deletions to you without asking the judge. `[approvals.person]`
+- With `--approvals off` or `{"mode":"off"}` in `~/.config/vapor/approvals.json`, permission requests wait for you. `[approvals.off]`
 
 ## Sessions
 
 - The row counts the agent sessions in open Rex panes as working or done, and leaves out those of a mission. `[sessions.count]`
 - The list shows Rex's groups, tabs, and panes in Rex's order, and follows when they move. `[sessions.rex-order]`
 - Vapor moves nothing in Rex. It makes at most three groups, one for its own screen, one for sessions, and one for missions, and renames only those. `[sessions.rex-untouched]`
-- Every session has a title, and every part of its work has a chapter with a summary. `[sessions.chapters]`
+- Each session has a title, and when you enable summaries, Vapor groups turns into chapters and summarizes each chapter. `[sessions.chapters]`
 - The list shows all, working, done, or closed sessions, in Rex's order or by last update. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
-- Opening a session brings its pane forward, and Rex answers within 20 ms. `[sessions.open]`
-- A closed session stays in the list, and opening it brings the conversation back. `[sessions.reopen]`
+- Opening a session brings its pane forward, with a median response time under 20 ms within a Rex group. `[sessions.open]`
+- Reopening a closed session from the list resumes its saved conversation or starts again with its original prompt if it has none, and after a restart of Rex one item offers to reopen the sessions that ended with it. `[sessions.reopen]`
 
 ## Missions
 
 - The row counts active missions and opens a list of each one's brief, state, sessions, and log. `[missions.list]`
-- The list can pause, resume, archive, and reopen a mission, and you change anything else in its chat. `[missions.chat]`
+- You can pause, resume, archive, or reopen a mission from the list and edit its brief in the chat or with `vapor mission edit`. `[missions.chat]`
 - An active mission always has a time for its next check. `[missions.next-check]`
 - When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`
 - A manager's turn takes effect whole or not at all, and never when you changed the brief, answered, or decided something meanwhile. `[missions.turn]`
@@ -66,7 +66,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - One start opens one pane, even after a crash. `[missions.start-once]`
 - A mission's workers can run on any client. Its manager needs a login of Claude Code, Codex, or Antigravity. `[missions.any-client]`
 - While a mission is active, the last login with room keeps 10% for managers until an hour before its reset, and a session uses that only after you press Enter in it. `[missions.reserve]`
-- When every login is empty, missions wait and go on at the first reset. `[missions.wait]`
+- When every login is empty, missions wait and go on at the first reset, and one item in the queue says so when that takes hours. `[missions.wait]`
 - A paused or archived mission starts nothing. `[missions.stop]`
 
 ## Usage
@@ -75,7 +75,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, when it resets, and its speed over three hours, or why it can't be used. `[usage.login]`
-- Opening a login offers to sign in, hold, claim a reset, make it active, or remove it. `[usage.actions]`
+- Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. One that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
 - With no login set up, the steps to add one take the place of these rows, and the prompt keeps its text. `[usage.first-run]`
 
 ## Behind the screen
@@ -84,11 +84,11 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - When no login of its client has room, the session goes on in another client, unless you reopened it. `[limit.other-client]`
 - When no login is left to move to, the session waits until one has room, at the first reset or sooner. `[limit.wait]`
 - The old process stops only after the new one is ready and the limit is confirmed again. `[limit.safe]`
-- Text you typed and didn't send survives the switch. `[limit.draft]`
+- If you type a draft while Vapor starts a replacement client, Vapor cancels the switch and keeps the draft in the original session. `[limit.draft]`
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
 - `vapor land` merges a pull request only at the commit whose checks passed. `[land.commit]`
-- The installer checks the release checksum over HTTPS, `vapor update` verifies the signed manifest, and both refuse releases listed as withdrawn. `[update.signed]`
+- The installer checks the release checksum over HTTPS, `vapor update` verifies the signed manifest, and both refuse known withdrawals. `[update.signed]`
 
-## Left out on purpose
+## On another machine
 
-Vapor has no Mac or phone app, no sync between machines, no shared views, no plugins, no voice input, and no forum. It never arranges panes. To use another machine, run Rex and Vapor on it.
+Run Rex, Vapor, and your clients together on each machine. Each machine keeps its own sessions and logins.

@@ -145,6 +145,13 @@ fn short_limit(login: &Login) -> Option<&Window> {
     five_hours(login).filter(|five| five.left == 0 && more && login.state == LoginState::Empty)
 }
 
+/// A session reached a limit that neither the week nor the five hours show. Then nobody knows
+/// when it ends.
+fn unread_limit(login: &Login) -> bool {
+    let more = week(login).is_none_or(|week| week.left > 0);
+    login.state == LoginState::Empty && more && short_limit(login).is_none()
+}
+
 /// Vapor can use the login, or keeps it for missions.
 const fn is_usable(login: &Login) -> bool {
     matches!(login.state, LoginState::Ready | LoginState::Kept)
@@ -175,6 +182,7 @@ fn last_word(login: &Login, now: Secs) -> (String, Tone) {
         LoginState::OnHold { .. } => "on hold",
         LoginState::Parked => "parked",
         LoginState::Empty if short_limit(login).is_some() => "5h limit",
+        LoginState::Empty if unread_limit(login) => "at limit",
         LoginState::Empty => "empty",
         LoginState::Unknown if login.trouble.is_some() => "see why",
         LoginState::Unknown => "not read",
@@ -189,8 +197,13 @@ fn last_word(login: &Login, now: Secs) -> (String, Tone) {
     (word.into(), Tone::Dim)
 }
 
-/// A reset that waits for the person. Its last day has to be in view, also on a phone.
+/// A free reset: one that waits for the person, or the last week of one that Vapor claims. Its
+/// last day has to be in view, also on a phone.
 fn offer(login: &Login, cx: &Cx) -> Option<String> {
+    if login.claims_itself {
+        let ends = login.claim_by.filter(|at| *at < cx.now + WEEK)?;
+        return Some(format!("Free reset {}", until(ends, cx.now, cx.utc_offset)));
+    }
     let by = login.claim_by.map(|at| {
         let when = when(at, cx.now, cx.utc_offset);
         let within = when
@@ -198,7 +211,7 @@ fn offer(login: &Login, cx: &Cx) -> Option<String> {
             .map(|time| format!("within {time}"));
         within.unwrap_or_else(|| format!("by {when}"))
     });
-    (login.to_claim > 0 && !login.claims_itself).then(|| match by {
+    (login.to_claim > 0).then(|| match by {
         Some(by) => {
             let long = format!("Free reset, use it {by}");
             let fits = long.width() + usize::from(INDENT) <= usize::from(cx.width);
@@ -250,18 +263,21 @@ fn summary(login: &Login, cx: &Cx) -> String {
                         Enter in it";
             [left, Some(last.into())]
         }
-        LoginState::Empty => match short_limit(login) {
-            Some(five) => {
-                let end = five.resets.map(until).unwrap_or_default();
-                let rest = week.map(|week| format!("{}% of the week is left", week.left));
-                [Some(format!("At its 5-hour limit{end}")), rest]
+        LoginState::Empty => {
+            let rest = week.map(|week| format!("{}% of the week is left", week.left));
+            match short_limit(login) {
+                Some(five) => {
+                    let end = five.resets.map(until).unwrap_or_default();
+                    [Some(format!("At its 5-hour limit{end}")), rest]
+                }
+                None if unread_limit(login) => [Some("A session reached a limit".into()), rest],
+                None => {
+                    let end = week.and_then(|week| week.resets).map(until);
+                    let read = late.as_ref().map(|age| format!("Read {age} ago"));
+                    [Some(format!("Empty{}", end.unwrap_or_default())), read]
+                }
             }
-            None => {
-                let end = week.and_then(|week| week.resets).map(until);
-                let read = late.as_ref().map(|age| format!("Read {age} ago"));
-                [Some(format!("Empty{}", end.unwrap_or_default())), read]
-            }
-        },
+        }
         LoginState::SignedOut => [Some("Signed out".into()), expires()],
         LoginState::OnHold { until: end, reason } => {
             let end = end.map_or_else(|| " until you resume it".into(), until);
@@ -324,14 +340,14 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         facts.push((window.name.as_str(), left + &resets.unwrap_or_default()));
     }
     if let Some(recent) = login.speed {
-        let usual = login.usual_speed.unwrap_or(0);
-        let says = match recent.max(usual) {
-            0 => "none in two days".into(),
-            _ => format!(
-                "{} over 3 hours, {} over two days",
-                rate(recent),
-                rate(usual)
-            ),
+        let says = match (recent, login.usual_speed) {
+            (0, None) => "none in 3 hours".into(),
+            (0, Some(0)) => "none in two days".into(),
+            (_, None) => format!("{} over 3 hours", rate(recent)),
+            (_, Some(usual)) => {
+                let (recent, usual) = (rate(recent), rate(usual));
+                format!("{recent} over 3 hours, {usual} over two days")
+            }
         };
         facts.push(("Speed", says));
     }

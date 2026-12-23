@@ -1,13 +1,13 @@
 # Answer a question from another terminal
 
-A session asks which release to check. After you acknowledge the question, the count stays the same. Vapor counts unanswered requests across the host. Acknowledging one tells Vapor you saw it. Answering it gives the session a decision.
+Run `vapor` in Rex to open the screen and answer questions under **Needs you**. From another terminal, use these commands to count and list unanswered requests on this host.
 
 ```sh
 vapor notification status
 vapor notification ls
 ```
 
-Check the origin before you reply. A declared question has a place to send the answer. If you cannot see the choices for a terminal prompt, open its pane and answer there.
+Check who asked before you reply. Acknowledging a question tells Vapor you saw it. It stays in the count until someone answers it or the request closes. If you cannot see the choices for a terminal prompt, open its pane and answer there.
 
 ## Try a question you can answer yourself
 

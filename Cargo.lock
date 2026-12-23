@@ -1701,7 +1701,6 @@ name = "vapord"
 version = "0.8.0"
 dependencies = [
  "axum",
- "base64",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -1731,7 +1730,6 @@ dependencies = [
  "vapor-test-support",
  "vapor-tls",
  "vapor-update",
- "vapor-vt",
 ]
 
 [[package]]

@@ -4,8 +4,9 @@
 //! Every conversation here is made up.
 
 use super::*;
-use crate::home::sessions::tests::task;
+use crate::home::sessions::{self, tests::task};
 use crate::home::{feed::Feed, touch};
+use crate::state::{TitleFrom, rex_panes::NAMED};
 use axum::{
     body::Body,
     http::{Request, StatusCode, header},
@@ -17,7 +18,7 @@ use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
 use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
-use vapor_proto::{TaskRecord, TaskState};
+use vapor_proto::{PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
 const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
@@ -78,7 +79,10 @@ impl Bed {
 
     pub(crate) fn look(&self, screen: Option<Peer>, sessions: &[&str]) {
         let sessions = sessions.iter().map(|id| (*id).to_owned()).collect();
-        self.state.home_signal().looks.set(screen, sessions);
+        self.state
+            .home_signal()
+            .looks
+            .update(screen, sessions, None);
     }
 
     /// Every file under the home folder.
@@ -432,6 +436,39 @@ async fn a_read_started_before_a_switch_cannot_restore_the_old_words() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_full_refresh_uses_the_latest_look_even_during_a_read() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", OTHER));
+    bed.asks(OTHER, "Still visible");
+    let mut eyes = Eyes::new(&bed.state, None);
+    bed.look(None, &["a", "b"]);
+    assert_eq!(eyes.news().await.len(), 2);
+
+    bed.asks(TALK, "Two");
+    let release = eyes.hold_read().await;
+    bed.look(None, &["b"]);
+    let all = eyes.all();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].session, "b");
+
+    // The tile returns before the old read ends. It needs a fresh copy.
+    bed.look(None, &["a", "b"]);
+    bed.asks(TALK, "Three");
+    release.send(()).unwrap();
+    assert!(eyes.news().await.is_empty());
+    let fresh = eyes.news().await;
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].session, "a");
+    assert_eq!(fresh[0].moments.last().unwrap().text, "Three");
+
+    // Between reads the file hasn't changed, but the snapshot dropped its words.
+    bed.look(None, &[]);
+    assert!(eyes.all().is_empty());
+    bed.look(None, &["a"]);
+    assert_eq!(eyes.news().await[0].moments, fresh[0].moments);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
     let bed = Bed::new().await;
     let mut eyes = Eyes::new(&bed.state, None);
@@ -592,6 +629,109 @@ async fn words_are_in_no_file_but_the_clients_own() {
     assert_eq!(found.len(), 1, "{found:?}");
 }
 
+/// A session that a person starts in `/work/api`.
+fn started(session: &str, client: &str, talk: &str) -> TaskRecord {
+    let mut task = talks(session, client, talk);
+    task.origin = TaskOrigin::Terminal;
+    task.prompt.clear();
+    task.title = "api".into();
+    task.session_id = Some(SessionId(session.into()));
+    task.state = TaskState::Idle;
+    task
+}
+
+async fn starts(bed: &Bed, session: &str, client: &str, talk: &str) {
+    bed.put(started(session, client, talk));
+    turns(bed, session, TaskState::Working).await;
+}
+
+async fn turns(bed: &Bed, session: &str, to: TaskState) {
+    let change = |task: &mut TaskRecord| {
+        task.state = to;
+        task.updated_at_secs += 1;
+    };
+    bed.state.change_session(session, change).await;
+}
+
+/// The session's title after the daemon has looked for a request as often as it does.
+async fn title(bed: &Bed, session: &str) -> String {
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    bed.state.get_task(session).unwrap().title
+}
+
+const THIRD: &str = "01a29d31-8d00-7000-8000-000000000003";
+
+#[tokio::test(start_paused = true)]
+async fn the_first_request_names_a_session_that_a_person_started() {
+    let bed = Bed::new().await;
+    let asked = "@src/up.rs fails with sk-ant-api03-abcdefgh why\nAnd write a test";
+    bed.asks(OTHER, asked);
+    bed.asks(OTHER, "Now something else");
+    bed.asks_codex(TALK, "Explain the upload test");
+    starts(&bed, "b", "claude", OTHER).await;
+    starts(&bed, "c", "codex", TALK).await;
+    let named = title(&bed, "b").await;
+    assert_eq!(named, "up.rs fails with [REDACTED] why");
+    assert_eq!(title(&bed, "c").await, "Explain the upload test");
+
+    // The client writes the request a moment after it begins to work.
+    starts(&bed, "late", "claude", THIRD).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    bed.asks(THIRD, "Rename the column");
+    assert_eq!(title(&bed, "late").await, "Rename the column");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_better_name_replaces_the_first_request_and_a_persons_name_stays() {
+    let bed = Bed::new().await;
+    bed.asks(OTHER, "Look at this");
+    let mut mine = started("mine", "claude", OTHER);
+    mine.facets.insert(NAMED.into(), true.into());
+    bed.put(mine);
+    turns(&bed, "mine", TaskState::Working).await;
+    for session in ["b", "c"] {
+        starts(&bed, session, "claude", OTHER).await;
+    }
+    assert_eq!(title(&bed, "mine").await, "api");
+    assert_eq!(title(&bed, "b").await, "Look at this");
+
+    for window in ["Fix the upload", "Another topic"] {
+        bed.state.emit_event(PoolEvent::SessionTitle {
+            session_id: SessionId("b".into()),
+            title: window.into(),
+        });
+        assert_eq!(title(&bed, "b").await, "Fix the upload");
+    }
+    let source = crate::trail::trail_session_id("claude", OTHER).unwrap();
+    for (session, old) in [("b", "Fix the upload"), ("c", "Look at this")] {
+        let from = Some(TitleFrom::Chapter(&source));
+        let chapter = "The upload race".to_owned();
+        assert!(bed.state.retitle_from(session, old, chapter, from).await);
+    }
+
+    // Vapor forgets the words, and the daemon does not read them again.
+    sessions::withdraw(&bed.state, source, None).await.unwrap();
+    for session in ["b", "c"] {
+        turns(&bed, session, TaskState::Idle).await;
+        assert_eq!(title(&bed, session).await, "api");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_from_elsewhere_name_no_session() {
+    let bed = Bed::new().await;
+    // A copy begins with the words of another conversation.
+    let row = json!({"type": "user", "forkedFrom": {"sessionId": TALK},
+                     "message": {"role": "user", "content": "One"}});
+    bed.append(&format!(".claude/projects/-work-api/{OTHER}.jsonl"), &row);
+    bed.asks(OTHER, "Two");
+    bed.asks(THIRD, "Vapor: The checks passed.");
+    starts(&bed, "copy", "claude", OTHER).await;
+    starts(&bed, "told", "claude", THIRD).await;
+    assert_eq!(title(&bed, "copy").await, "api");
+    assert_eq!(title(&bed, "told").await, "api");
+}
+
 #[tokio::test]
 async fn only_the_person_can_look() {
     let bed = Bed::new().await;
@@ -609,6 +749,13 @@ async fn only_the_person_can_look() {
     };
     let feed = Request::get(format!("{FEED}?format={FORMAT}"));
     let feed = ask(feed, "fixture", Body::empty()).await.unwrap();
+    let id = feed.headers()["x-vapor-feed"].to_str().unwrap().to_owned();
+    let numbered = async |number: u64, sessions| {
+        let body = serde_json::to_vec(&HomeRequest::Look { sessions }).unwrap();
+        let request = Request::post(ACT).header("x-vapor-look", format!("{id}.{number}"));
+        let response = ask(request, "fixture", Body::from(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    };
     let mut lines = feed.into_body().into_data_stream();
     lines.next().await.unwrap().unwrap();
 
@@ -619,10 +766,32 @@ async fn only_the_person_can_look() {
         looks[0].sessions.borrow().len()
     };
     assert_eq!(looks(), 0);
+    // Earlier screens send no header.
     assert_eq!(look("fixture").await.unwrap().status(), StatusCode::OK);
     let line = lines.next().await.unwrap().unwrap();
     let Ok(HomeEvent::Change(change)) = serde_json::from_slice(&line) else {
         panic!("expected a change");
     };
     assert_eq!(change.recent[0].moments[0].text, "One");
+
+    // A resize hid the tile before the earlier request arrived.
+    numbered(2, Vec::new()).await;
+    assert_eq!(looks(), 0);
+    numbered(1, vec!["a".into()]).await;
+    assert_eq!(looks(), 0);
+
+    // A late request on its own connection cannot bring a closed feed back.
+    drop(lines);
+    let closed = || bed.state.home_signal().looks.0.lock().unwrap().is_empty();
+    assert!(closed());
+    assert_eq!(look("fixture").await.unwrap().status(), StatusCode::OK);
+    assert!(closed());
+    let again = Request::get(format!("{FEED}?format={FORMAT}"));
+    let again = ask(again, "fixture", Body::empty()).await.unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_ne!(again.headers()["x-vapor-feed"].to_str().unwrap(), id);
+    numbered(3, vec!["a".into()]).await;
+    assert_eq!(looks(), 0);
+    drop(again);
+    assert!(closed());
 }

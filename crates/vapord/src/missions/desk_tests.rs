@@ -42,6 +42,8 @@ struct World {
     used_up: bool,
     /// The logins, and when an empty one resets.
     logins: Vec<(&'static str, Option<Secs>)>,
+    /// A change since the last choice of login.
+    readiness: Option<AccountReadiness>,
     /// The login of every turn that ran.
     turns: Vec<String>,
     /// The sessions whose pane Vapor cleared.
@@ -110,6 +112,7 @@ impl Hands for Stand {
     }
 
     fn logins(&self) -> Vec<AccountRecord> {
+        let world = self.world();
         let record = |(id, _): &(&str, _)| AccountRecord {
             facets: Default::default(),
             id: AccountId((*id).into()),
@@ -118,13 +121,12 @@ impl Hands for Stand {
             host_id: None,
             pinned_host: None,
             config_dir: None,
-            readiness: AccountReadiness::Ready,
+            readiness: world.readiness.clone().unwrap_or(AccountReadiness::Ready),
             usage: None,
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
         };
-        let world = self.world();
         let known = world.logins.iter().map(record);
         known.chain(world.real.clone()).collect()
     }
@@ -609,6 +611,10 @@ fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     assert!(bed.log(&id, EntryKind::Result).is_empty());
     assert_eq!(bed.panes().len(), 2);
     assert_eq!(bed.worker(&id).failed, 1);
+    // The new client remembers nothing, so it hears what its work is too.
+    let again = bed.stand.world().said.last().unwrap().1.clone();
+    assert!(again.contains("Fix uploads."), "{again}");
+    assert!(again.ends_with("then carry on."), "{again}");
 
     assert!(bed.stand.world().running.remove(&worker));
     bed.stand
@@ -617,6 +623,69 @@ fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     assert!(!bed.worker(&id).owes);
     assert_eq!(bed.worker(&id).failed, 0);
     assert_eq!(bed.log(&id, EntryKind::Result).len(), 1);
+}
+
+#[test]
+fn a_queued_manager_chooses_again_without_spending_a_turn() {
+    for removed in [false, true] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        let queued = bed.mission(&id).1.turn.unwrap();
+        assert_eq!(queued.login.0, "claude:a");
+
+        // Another turn used the rest of this login, or the person removed it.
+        if removed {
+            bed.stand.world().logins.remove(0);
+        } else {
+            bed.stand.empty(&queued.login);
+        }
+        let news = bed.desk.carry_out(think, bed.clock());
+        bed.desk.hear(news, bed.clock());
+        assert!(bed.turns().is_empty());
+        let manager = bed.mission(&id).1;
+        assert!(manager.began.is_empty());
+        assert_eq!(manager.started_through, 0);
+        assert_eq!(manager.trouble.failed, 0);
+
+        bed.wait(5);
+        assert_eq!(bed.turns(), ["claude:b"]);
+        let manager = bed.mission(&id).1;
+        assert_eq!(manager.began, [bed.now()]);
+        assert_eq!(manager.started_through, queued.read);
+    }
+}
+
+#[test]
+fn a_hold_or_sign_out_after_login_selection_stops_the_client() {
+    for readiness in [
+        AccountReadiness::Held {
+            reason: "On hold.".into(),
+        },
+        AccountReadiness::SignedOut,
+    ] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        bed.stand.world().readiness = Some(readiness);
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        let news = bed.desk.carry_out(think, bed.clock());
+        bed.desk.hear(news, bed.clock());
+        assert!(bed.turns().is_empty());
+        assert!(bed.mission(&id).1.began.is_empty());
+        bed.stand.world().readiness = None;
+        bed.wait(5);
+        assert_eq!(bed.turns(), ["claude:a"]);
+    }
 }
 
 #[test]
@@ -633,6 +702,83 @@ fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     let (mission, manager) = bed.mission(&id);
     assert_eq!(mission.status_line, "Looked at it.");
     assert_eq!((manager.trouble.failed, manager.turn), (0, None));
+}
+
+// [missions.turn]
+#[test]
+fn an_edit_before_the_answer_is_saved_requires_a_new_turn() {
+    use vapor_proto::missions::{Edit, ManagerAnswer, Schedule};
+
+    let other = tempfile::tempdir().unwrap();
+    let edits = [
+        Edit {
+            folder: Some(other.path().to_string_lossy().into()),
+            ..Edit::default()
+        },
+        Edit {
+            title: Some("Downloads".into()),
+            ..Edit::default()
+        },
+        Edit {
+            brief: Some("Check the docs.".into()),
+            ..Edit::default()
+        },
+        Edit {
+            max_workers: Some(1),
+            ..Edit::default()
+        },
+        Edit {
+            models: Some(vec![Family::Opus]),
+            ..Edit::default()
+        },
+        Edit {
+            schedule: Some(Schedule::Every {
+                secs: DAY,
+                next: T0 + DAY,
+            }),
+            ..Edit::default()
+        },
+    ];
+    for edit in edits.iter().map(Some).chain([None]) {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        bed.desk.look(bed.clock()).unwrap();
+        let turn = bed.mission(&id).1.turn.unwrap().id;
+        let answer = ManagerAnswer {
+            status: "Finished.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        let db = bed.db();
+        if let Some(edit) = edit {
+            let chat = format!("{id}-chat");
+            db.edit_mission(&id, edit, Author::Chat, Some(&chat), bed.now())
+                .unwrap();
+        } else {
+            // Pause and resume between two looks, leaving the same status as before.
+            for act in [MissionAct::Pause, MissionAct::Resume] {
+                db.set_mission(&bed.desk.state.host_id().0, &id, act, bed.now())
+                    .unwrap();
+            }
+        }
+        let news = News::Thought {
+            mission: id.clone(),
+            turn,
+            outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+        };
+        bed.desk.hear(news, bed.clock());
+        let (mission, manager) = bed.mission(&id);
+        assert!(!mission.done && manager.turn.is_none(), "{edit:?}");
+        assert_eq!(mission.read_to, 0);
+        *lock(&bed.stand.now) += 30;
+        bed.desk.look(bed.clock()).unwrap();
+        assert!(
+            bed.mission(&id).1.turn.is_some_and(|t| t.id > turn),
+            "{edit:?}"
+        );
+    }
 }
 
 #[test]
@@ -1482,6 +1628,54 @@ fn repository(bed: &Bed) -> PathBuf {
 }
 
 #[test]
+fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let mut bed = Bed::new();
+    let owner = bed.works("Uploads");
+    let session = bed.worker(&owner).session.unwrap();
+    let neighbor = bed.start("Downloads");
+    let broken = r#"{"workers":5}"#;
+    let sql = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
+    let change = "UPDATE missions SET manager=?1 WHERE id=?2";
+    sql.execute(change, &[broken.into(), owner.as_str().into()])
+        .unwrap();
+    drop(sql);
+    bed.restart();
+
+    // Even before the scheduler looks at the owner, its folder is taken.
+    let folder = bed.desk.folder(&bed.mission(&neighbor).0, bed.clock());
+    assert_eq!(folder, Folder::Shared { taken: true });
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    let paused = bed.db().managed_mission(&owner).unwrap().unwrap();
+    assert_eq!(paused.manager, broken);
+    assert_eq!(paused.mission.status, Status::Paused);
+    assert_eq!(paused.mission.check_at, None);
+    let screen = crate::home::missions::read(&bed.desk.state, &[], &[]);
+    let shown = screen.iter().find(|m| m.id == owner).unwrap();
+    assert_eq!(shown.state, MissionState::Paused);
+    assert!(shown.status.contains("can't read"), "{shown:?}");
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
+
+    // A direct request from the chat must not replace the damaged record either.
+    let start = Act::Start {
+        client: Client::Claude,
+        model: Family::Opus,
+        effort: None,
+        brief: "Check the links.".into(),
+    };
+    assert!(crate::missions::act(&bed.desk.state, &owner, &Author::Chat, &start).is_err());
+    bed.restart();
+    bed.wait(120);
+    assert_eq!(bed.db().managed_mission(&owner).unwrap().unwrap(), paused);
+    let sessions = bed.db().mission_sessions(&owner).unwrap();
+    assert!(sessions.iter().any(|task| task.id == session));
+    assert!(bed.stand.world().running.contains(&session));
+    assert_eq!(bed.panes(), [format!("{owner}-w1")]);
+}
+
+#[test]
 fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
     let mut bed = Bed::new();
     let owner = bed.works("Uploads");
@@ -1593,8 +1787,31 @@ fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
     assert!(copy != app && copy.join(".git").is_file());
 }
 
+// [missions.reads-only]
 #[test]
-fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
+fn narrowing_the_mission_does_not_give_the_manager_the_workers_old_root() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let web = app.join("web");
+    std::fs::create_dir(&web).unwrap();
+    std::fs::write(web.join("index"), "Page").unwrap();
+    git(&app, &["add", "web"]);
+    git(&app, &["commit", "-qm", "Add a page"]);
+    let id = bed.works("Uploads");
+    let edit = vapor_proto::missions::Edit {
+        folder: Some(web.to_string_lossy().into()),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.wait(60);
+    assert_eq!(bed.turns().len(), 2);
+    assert_eq!(bed.stand.world().open, [web]);
+}
+
+#[test]
+fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where() {
     let bed = Bed::new();
     let app = repository(&bed);
     let id = bed.works("Uploads");
@@ -1606,6 +1823,7 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     assert!(said.contains(&format!("vapor/{id}/w1")), "{said}");
 
     std::fs::write(copy.join("a.txt"), "new\n").unwrap();
+    std::fs::write(copy.join(".gitignore"), "build/\n").unwrap();
     git(&copy, &["add", "-A"]);
     git(&copy, &["commit", "-qm", "Add a"]);
     bed.finish(&worker, "Done.");
@@ -1615,7 +1833,28 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     assert_eq!(bed.stand.world().open, [app.clone(), copy.clone()]);
     bed.wait(600);
     assert!(copy.exists(), "its work isn't merged");
+    // An earlier warning about the merge must not hide the ignored report.
+    let build = copy.join("build");
+    std::fs::create_dir(&build).unwrap();
+    let report = build.join("results.pdf");
+    std::fs::write(&report, "only copy").unwrap();
     git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
+    bed.wait(600);
+    bed.wait(600);
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "only copy");
+    let notes = bed.log(&id, EntryKind::Note);
+    let kept: Vec<_> = notes
+        .iter()
+        .filter(|line| line.contains("Git ignores"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{notes:?}");
+    // Joining Git's empty prefix at the repository root gives the worker's
+    // folder a trailing slash. The directory listing used for cleanup has none.
+    let worktree: PathBuf = copy.components().collect();
+    assert!(kept[0].contains(&format!("{worktree:?}")), "{kept:?}");
+    assert!(kept[0].contains("Git ignores \"build/"), "{kept:?}");
+    std::fs::remove_file(report).unwrap();
+    std::fs::remove_dir(build).unwrap();
     bed.wait(600);
     assert!(!copy.exists());
 }

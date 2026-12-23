@@ -892,6 +892,7 @@ mod kani_proofs {
         assert!(c < cols);
     }
 
+    // [terminal.safe]
     #[kani::proof]
     #[kani::unwind(5)]
     fn proof_arbitrary_byte_feed_invariants() {

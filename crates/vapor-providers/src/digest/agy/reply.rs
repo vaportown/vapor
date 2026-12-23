@@ -6,7 +6,7 @@
 use super::{Attempt, Input};
 use crate::digest::{Usage, parse_answer};
 use serde::Deserialize;
-use std::path::Path;
+use std::{io::BufRead, path::Path};
 
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
@@ -30,10 +30,11 @@ struct Settings {
     model: String,
     agent: String,
     permission_mode: String,
-    tools: Vec<String>,
+    #[serde(rename = "tools")]
+    _tools: Vec<String>,
 }
 
-pub(super) fn initialize(bytes: &[u8], work: &Path, name: &str, model: &str) -> Option<String> {
+pub(crate) fn initialize(bytes: &[u8], work: &Path, name: &str, model: &str) -> Option<String> {
     let Frame::Init {
         conversation_id,
         init,
@@ -49,7 +50,6 @@ pub(super) fn initialize(bytes: &[u8], work: &Path, name: &str, model: &str) -> 
         && init.model == model
         && init.agent == name
         && init.cwd == work.to_str()?
-        && init.tools.is_empty()
         && matches!(init.permission_mode.as_str(), "strict" | "request-review"))
     .then_some(conversation_id)
 }
@@ -108,30 +108,20 @@ impl Tokens {
     }
 }
 
-pub(super) fn parse(bytes: &[u8], id: &str, input: &Input<'_>) -> Option<Attempt> {
-    let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-    let final_line = lines.next_back()?;
-    let Frame::Result { result } = serde_json::from_str(final_line).ok()? else {
-        return None;
-    };
-    if result.conversation_id != id
-        || result.status != "SUCCESS"
-        || result.num_turns != 1
-        || result.duration_seconds < 0.0
-        || !result.usage.checked()
-        || result.usage.input_tokens == 0
-        || result.usage.output_tokens == 0
-    {
-        return None;
-    }
+pub(super) fn parse(mut stream: impl BufRead, id: &str, input: &Input<'_>) -> Option<Attempt> {
+    let mut line = String::new();
     let mut sum = Tokens::default();
     let mut response = String::new();
     let mut previous = None;
     let mut open = None;
     let mut stage = 0;
-    for line in lines {
-        let Frame::StepUpdate { step_update: step } = serde_json::from_str(line).ok()? else {
-            return None;
+    let result = loop {
+        line.clear();
+        stream.read_line(&mut line).ok()?;
+        let step = match serde_json::from_str(&line).ok()? {
+            Frame::StepUpdate { step_update } => step_update,
+            Frame::Result { result } => break result,
+            Frame::Init { .. } => return None,
         };
         if step.conversation_id != id
             || step.duration_seconds.is_some_and(|n| n < 0.0)
@@ -158,8 +148,20 @@ pub(super) fn parse(bytes: &[u8], id: &str, input: &Input<'_>) -> Option<Attempt
             }
             _ => return None,
         }
-    }
-    if stage < 2 || open.is_some() || result.usage != sum || response != result.response {
+    };
+    if result.conversation_id != id
+        || result.status != "SUCCESS"
+        || result.num_turns != 1
+        || result.duration_seconds < 0.0
+        || !result.usage.checked()
+        || result.usage.input_tokens == 0
+        || result.usage.output_tokens == 0
+        || stage < 2
+        || open.is_some()
+        || result.usage != sum
+        || response != result.response
+        || !stream.fill_buf().ok()?.is_empty()
+    {
         return None;
     }
     // The result includes cache reads in input and reasoning in output.

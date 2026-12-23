@@ -32,7 +32,7 @@ impl TryFrom<String> for DispatchRequestId {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err("Use 32 lowercase hexadecimal digits for the dispatch request ID.");
+            return Err("Use 32 lowercase hexadecimal digits for the key of a start.");
         }
         Ok(Self(value))
     }

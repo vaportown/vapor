@@ -371,6 +371,21 @@ mod tests {
         assert_ne!(shown_id(&restarted), current);
     }
 
+    /// A session that moves to a new release keeps its process, and the new program counts its
+    /// menus from the start.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_moved_lists_its_menu_at_once() {
+        let menus = Menus::default();
+        menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let before = shown_id(&menus);
+        let mut moved = says(menu(1, "Run rm -rf ~"), None);
+        moved.instance = "f".repeat(32);
+        assert!(menus.take("t", 7, moved).1);
+        assert_ne!(shown_id(&menus), before);
+        let earlier = menus.press("t", &before, true).await;
+        assert_eq!(earlier, Delivery::NotPressed);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_newest_report_takes_the_answer_once_and_says_what_came_of_it() {
         let menus = Menus::default();

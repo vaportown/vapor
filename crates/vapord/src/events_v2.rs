@@ -417,12 +417,14 @@ pub(crate) fn record_harness_changed(
     record_harness(state, event_type, id, session, data);
     // The login's details show it.
     state.usage_notes().read_changes_again();
+    crate::home::usage::items::refresh(state);
     crate::home::touch(state);
 }
 
 /// Records that a harness was removed from the pool.
 pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
     record_harness(state, "harness.removed", id, None, serde_json::json!({}));
+    crate::home::usage::items::refresh(state);
 }
 
 fn record_harness(
@@ -952,10 +954,8 @@ async fn meta(
             vapor_proto::chapters::SUMMARIES_FEATURE,
             vapor_proto::chapters::BOUND_SUMMARIES_FEATURE,
             vapor_proto::chapters::REPLY_EXCERPT_FEATURE,
-            vapor_proto::chapters::ORIGINAL_FEATURE,
             "history-auto-summaries-v1",
             "history-auto-summaries-v2",
-            "routing-review-v1",
         ] {
             let levels = if name == vapor_proto::session_approval::FEATURE {
                 vec![

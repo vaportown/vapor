@@ -50,8 +50,18 @@ const COLUMNS: &str = concat!(
     session!(role),
     "='chat' AND t.deleted=0 ORDER BY t.rowid DESC LIMIT 1),
      max_workers,models,read_to,revision,brief_revision,created,updated,
-     (SELECT coalesce(max(l.seq),0) FROM mission_log l WHERE l.mission_id=missions.id),manager"
+     (SELECT coalesce(max(l.seq),0) FROM mission_log l WHERE l.mission_id=missions.id),
+     CAST(manager AS BLOB)"
 );
+
+// Read bytes so that even invalid UTF-8 only stops its own mission. An empty
+// string cannot decode as a manager. The original bytes stay in SQLite.
+fn manager_text(row: &SqlRow, column: usize) -> &str {
+    row.0[column]
+        .as_blob()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .unwrap_or_default()
+}
 
 /// A mission to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,7 +718,7 @@ impl VaporStore {
                 let mission = listed_record(conn, row)?;
                 Ok(Listed {
                     log: entries(conn, &mission.id, mission.last_line, lines)?,
-                    manager: row.get_string(19),
+                    manager: manager_text(row, 19).to_owned(),
                     mission,
                 })
             })
@@ -810,26 +820,58 @@ impl VaporStore {
         }
         self.write_missions(|conn| {
             let old = get(conn, id)?;
+            let title = edit.title.as_deref().unwrap_or(&old.title).trim();
+            let folder = edit.folder.as_deref().unwrap_or(&old.folder);
+            let max_workers = edit.max_workers.unwrap_or(old.max_workers);
+            let models = edit.models.as_ref().unwrap_or(&old.models);
             let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
-            if let Some(brief) = brief {
-                append(
-                    conn,
-                    id,
-                    &NewEntry {
-                        author: by,
-                        kind: EntryKind::Brief,
-                        text: brief.clone(),
-                        session: session.map(str::to_owned),
-                        key: None,
-                    },
-                    now,
-                )?;
-            }
             let (every, run_at) = match edit.schedule {
                 Some(Schedule::Every { secs, next }) => (Some(secs), Some(next)),
                 Some(Schedule::Off) => (None, None),
                 None => (old.every_secs, old.run_at),
             };
+
+            // A retry reads the new revision. The log tells it which decisions
+            // came after the manager started, even if someone undid an edit.
+            let mut changes = Vec::new();
+            if title != old.title {
+                changes.push("Changed the title.");
+            }
+            if folder != old.folder {
+                changes.push("Changed the folder.");
+            }
+            if (every, run_at) != (old.every_secs, old.run_at) {
+                changes.push("Changed the schedule.");
+            }
+            if max_workers != old.max_workers {
+                changes.push("Changed the worker limit.");
+            }
+            if models != &old.models {
+                changes.push("Changed the allowed models.");
+            }
+            if changes.is_empty() && brief.is_none() {
+                return Ok(old);
+            }
+            let log = |kind, text| {
+                append(
+                    conn,
+                    id,
+                    &NewEntry {
+                        author: by.clone(),
+                        kind,
+                        text,
+                        session: session.map(str::to_owned),
+                        key: None,
+                    },
+                    now,
+                )
+            };
+            if !changes.is_empty() {
+                log(EntryKind::Decision, changes.join(" "))?;
+            }
+            if let Some(brief) = brief {
+                log(EntryKind::Brief, brief.clone())?;
+            }
             let check_at = old.check_at.map(|at| {
                 let at = if brief.is_some() { now } else { at };
                 run_at.map_or(at, |run| at.min(run))
@@ -842,14 +884,14 @@ impl VaporStore {
                      updated=max(updated,?11) WHERE id=?1",
                 &[
                     id.into(),
-                    edit.title.as_deref().unwrap_or(&old.title).trim().into(),
+                    title.into(),
                     edit.brief.as_deref().unwrap_or(&old.brief).into(),
-                    edit.folder.as_deref().unwrap_or(&old.folder).into(),
+                    folder.into(),
                     or_null(every),
                     or_null(run_at),
                     or_null(check_at),
-                    u64::from(edit.max_workers.unwrap_or(old.max_workers)).into(),
-                    serde_json::to_string(edit.models.as_ref().unwrap_or(&old.models))
+                    u64::from(max_workers).into(),
+                    serde_json::to_string(models)
                         .map_err(|e| e.to_string())?
                         .into(),
                     brief.is_some().into(),
@@ -921,6 +963,42 @@ impl VaporStore {
         })
     }
 
+    /// Keep the manager and its folder intact. A repair may have replaced the
+    /// unreadable data even without advancing the mission's revision.
+    pub fn pause_unreadable_manager(
+        &self,
+        found: &Managed,
+        why: &str,
+        now: Secs,
+    ) -> Result<bool, String> {
+        self.write_missions(|conn| {
+            let id = found.mission.id.as_str();
+            let rows = conn.query_cached(
+                "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1",
+                &[id.into()],
+            )?;
+            if rows
+                .first()
+                .is_none_or(|row| manager_text(row, 0) != found.manager)
+            {
+                return Ok(false);
+            }
+            let changed = conn.execute_cached(
+                "UPDATE missions SET status='paused',check_at=NULL,status_line=?3,busy=1,
+                     revision=revision+1,updated=max(updated,?4)
+                 WHERE id=?1 AND revision=?2 AND status<>'archived'
+                   AND (status<>'paused' OR status_line<>?3 OR busy=0)",
+                &[
+                    id.into(),
+                    found.mission.revision.into(),
+                    why.into(),
+                    now.into(),
+                ],
+            )?;
+            Ok(changed != 0)
+        })
+    }
+
     /// Active missions and those with a worker to close. A mission that can't be
     /// read stays on the screen with the reason and gets no work until it can be read.
     pub fn managed_missions(&self) -> Result<Vec<Managed>, String> {
@@ -936,11 +1014,14 @@ impl VaporStore {
     pub fn other_mission_managers(&self, mission: &MissionRecord) -> Result<Vec<String>, String> {
         self.read_missions(|conn| {
             let rows = conn.query_cached(
-                "SELECT manager FROM missions WHERE folder=?1 AND id<>?2
+                "SELECT CAST(manager AS BLOB) FROM missions WHERE folder=?1 AND id<>?2
                  AND (status='active' OR busy=1)",
                 &[mission.folder.as_str().into(), mission.id.as_str().into()],
             )?;
-            Ok(rows.iter().map(|row| row.get_string(0)).collect())
+            Ok(rows
+                .iter()
+                .map(|row| manager_text(row, 0).to_owned())
+                .collect())
         })
     }
 
@@ -967,7 +1048,7 @@ impl VaporStore {
                 }
                 let unread = unread(conn, &mission, mission.last_line)?;
                 all.push(Managed {
-                    manager: row.get_string(19),
+                    manager: manager_text(row, 19).to_owned(),
                     mission,
                     unread,
                 });
@@ -1075,6 +1156,37 @@ impl VaporStore {
             .collect()
         })
     }
+}
+
+/// A wrapper can poll after a pause, or after the manager moved the same
+/// words to a new pane's first prompt. Check the saved instruction in the
+/// transaction that queues or claims it.
+pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bool, String> {
+    let Some((id, _)) = key
+        .strip_prefix("mission/")
+        .and_then(|s| s.rsplit_once('/'))
+    else {
+        return Ok(false);
+    };
+    let rows = conn.query_cached(
+        "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1 AND status='active'",
+        &[id.into()],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let Ok(manager) = serde_json::from_str::<serde_json::Value>(manager_text(row, 0)) else {
+        return Ok(false);
+    };
+    Ok(manager["workers"].as_array().is_some_and(|workers| {
+        workers.iter().any(|worker| {
+            worker["stage"] == "open"
+                && worker["session"] == session
+                && worker["owes"].as_bool() == Some(true)
+                && worker["tell"]["key"] == key
+                && worker["tell"]["at"].is_u64()
+        })
+    }))
 }
 
 /// The mission that a session's own record names.

@@ -7,6 +7,7 @@
 //! off survive a restart. For a permission prompt in a session's pane, [`menus`] adds the whole
 //! request and the two answers that Vapor can press.
 
+pub(crate) mod lost;
 mod menus;
 
 pub(crate) use menus::{MAX_BODY as MENU_BODY, Menus, report};
@@ -44,6 +45,14 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
         return Vec::new();
     };
     let mut rows = db.needs_you().unwrap_or_default();
+    // While no login has room, sessions wait and go on by themselves. One item speaks for all of
+    // them when that takes hours.
+    let waits = |row: &NotificationRow| {
+        row.content.need == Asks::Limit && row.content.refs.session.is_some()
+    };
+    if rows.iter().any(waits) && super::usage::all_empty(state) {
+        rows.retain(|row| !waits(row));
+    }
     let priority = |row: &NotificationRow| {
         (
             row.life.snoozed_until,
@@ -263,6 +272,7 @@ pub(crate) async fn answer(
     }
     let row = find(state, need.clone()).await?;
     let Some(session) = prompt(&row) else {
+        lost::check(state, &row.key, &answer).await?;
         let step = move |_: &VaporStore, row: &NotificationRow| {
             let request = row.content.request.as_ref().ok_or_else(changed)?;
             Ok(Step::Answer {
