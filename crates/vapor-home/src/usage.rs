@@ -589,9 +589,9 @@ fn narrowed(mut row: Line, cells: u16) -> Line {
     row
 }
 
-/// The forecast for all logins, in rows of this many cells. What happens first comes first.
-/// Nothing, when the heading says it.
-fn caption(home: &Home, cells: u16, cx: &Cx) -> Vec<Line> {
+/// The forecast for all logins, in rows of this many cells. What happens first comes first, and
+/// a part that needs more than these rows goes as a whole. Nothing, when the heading says it.
+fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
     if cells == 0 || head::says_all(usage) {
         return Vec::new();
@@ -602,21 +602,29 @@ fn caption(home: &Home, cells: u16, cx: &Cx) -> Vec<Line> {
         _ => Tone::Title,
     };
     let tones = std::iter::once(first).chain(std::iter::repeat(Tone::Dim));
-    let (long, cells) = (says.width(), usize::from(cells));
-    let parts: Vec<_> = match long <= cells {
+    let fits = |text: &str| text.width() <= usize::from(cells);
+    let parts: Vec<_> = match fits(&says) {
         true => vec![says.as_str()],
         false => says.split(", ").collect(),
     };
-    let rows = parts.into_iter().zip(tones);
-    rows.flat_map(|(part, tone)| words(tone, part, cells))
-        .collect()
+    let mut rows = Vec::new();
+    for (part, tone) in parts.into_iter().zip(tones) {
+        // In two rows it reads as it does above the curve, so no short word stands alone.
+        let cells = if fits(part) { cells } else { cells.min(WORDS) };
+        let part = words(tone, part, cells.into());
+        if rows.len() + part.len() > most {
+            break;
+        }
+        rows.extend(part);
+    }
+    rows
 }
 
 /// The curve of all logins above their rows, with the days under it. The forecast stands at
 /// its right end, unless the column is too narrow for both.
 fn above(curve: &Curve, high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
     let words = if cx.width >= SPLIT { WORDS } else { 0 };
-    let says = caption(home, words, cx);
+    let says = caption(home, (words, high + 1), cx);
     let taken = if says.is_empty() { 0 } else { words + GAP };
     let pieces = curve::all(curve, (cx.width - taken, high as u16), cx.utc_offset);
     let mut says = says.into_iter();
@@ -631,8 +639,10 @@ fn above(curve: &Curve, high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
 /// to a short list while the list has no more than `most`.
 fn beside(lines: &mut Vec<Line>, curve: &Curve, most: usize, home: &Home, cx: &Cx) {
     let cells = cx.width - TABLE - GAP;
-    let says = caption(home, cells, cx).into_iter().next();
-    let around = 1 + usize::from(says.is_some());
+    // The days and the least curve come before the words.
+    let room = most.max(lines.len()).saturating_sub(1 + CURVE.0);
+    let says = caption(home, (cells, room), cx);
+    let around = 1 + says.len();
     let high = lines.len().max(most.min(around + CURVE.1));
     if high < around + CURVE.0 {
         return;
@@ -640,7 +650,7 @@ fn beside(lines: &mut Vec<Line>, curve: &Curve, most: usize, home: &Home, cx: &C
     lines.resize_with(high, Line::blank);
     let rows = curve::all(curve, (cells, (high - around) as u16), cx.utc_offset);
     let rows = rows.into_iter().map(|piece| vec![piece]);
-    let rows = says.map(|line| line.left).into_iter().chain(rows);
+    let rows = says.into_iter().map(|line| line.left).chain(rows);
     for (line, mut right) in lines.iter_mut().zip(rows) {
         let used: usize = right.iter().map(Piece::width).sum();
         let rest = usize::from(cells).saturating_sub(used);
