@@ -443,9 +443,8 @@ impl Desk {
             }
             let home = self.state.effective_home_dir();
             let id = session.clone().unwrap_or_else(|| session_id(key));
-            if let Err(why) = mission_receipts::prepare(&home, &id) {
-                let why = format!("Vapor couldn't record the session start ({why})");
-                return news(key, Pane::Later(why));
+            if let Err(error) = mission_receipts::prepare(&home, &id) {
+                return news(key, Pane::Later(mission_receipts::start_error(&error)));
             }
         }
         let asked = |key: &str, asked: Result<String, No>| match asked {
