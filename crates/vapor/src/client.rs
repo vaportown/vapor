@@ -2373,38 +2373,41 @@ impl VaporClient {
         &self,
         id: &str,
         req: &AttachTaskRequest,
-    ) -> Result<TaskRecord, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+    ) -> Result<TaskRecord, NotRegistered> {
         let path = format!("/v1/tasks/{}/attach", encode_path_segment(id));
-        let body = serde_json::to_vec(req)
-            .map_err(|e| format!("failed to serialize attach request: {e}"))?;
-        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("vapord {path} returned HTTP {}", resp.status));
-        }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid attach session JSON from vapord: {e}"))
+        self.register(&path, req).await
     }
 
     /// Registers a session started in the user's own terminal (`POST /v1/sessions/adopt`) so
     /// its status is tracked like a dispatched task.
-    pub async fn adopt_session(&self, req: &AdoptSessionRequest) -> Result<TaskRecord, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let path = "/v1/sessions/adopt";
-        let body = serde_json::to_vec(req)
-            .map_err(|e| format!("failed to serialize adopt request: {e}"))?;
-        let resp = self.req_async(ep, "POST", path, Some(&body)).await?;
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("vapord {path} returned HTTP {}", resp.status));
+    pub async fn adopt_session(
+        &self,
+        req: &AdoptSessionRequest,
+    ) -> Result<TaskRecord, NotRegistered> {
+        self.register("/v1/sessions/adopt", req).await
+    }
+
+    async fn register(
+        &self,
+        path: &str,
+        req: &impl serde::Serialize,
+    ) -> Result<TaskRecord, NotRegistered> {
+        let never = |why| NotRegistered { why, later: false };
+        let later = |why| NotRegistered { why, later: true };
+        let Some(ep) = &self.endpoint else {
+            return Err(never("vapord daemon not configured".into()));
+        };
+        let body = serde_json::to_vec(req).map_err(|e| never(e.to_string()))?;
+        let resp = self.req_async(ep, "POST", path, Some(&body)).await;
+        let resp = resp.map_err(later)?;
+        let why = format!("vapord {path} returned HTTP {}", resp.status);
+        match resp.status {
+            200..300 => serde_json::from_slice(&resp.body)
+                .map_err(|e| never(format!("invalid session JSON from vapord: {e}"))),
+            // The pane is about to change hands, or the daemon is in trouble.
+            409 | 500.. => Err(later(why)),
+            _ => Err(never(why)),
         }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid adopt session JSON from vapord: {e}"))
     }
 
     /// Claims the next inbox message that fits the wrapper's current delivery readiness
@@ -3253,6 +3256,25 @@ async fn exchange_https(
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
+}
+
+/// Why the daemon has no registration of a session, and whether it may take it later.
+#[derive(Debug)]
+pub struct NotRegistered {
+    why: String,
+    pub later: bool,
+}
+
+impl std::fmt::Display for NotRegistered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl From<NotRegistered> for String {
+    fn from(no: NotRegistered) -> Self {
+        no.why
+    }
 }
 
 /// A rejected project can be chosen again. A lost write may already have

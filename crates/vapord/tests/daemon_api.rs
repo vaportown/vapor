@@ -1525,7 +1525,7 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     // 3. POST /v1/tasks/{id}/attach transitions the first to Working.
     let attach = AttachTaskRequest {
         native_session_id: None,
-        pid: 9876,
+        pid: std::process::id(),
         host_id: Some(state.host_id().clone()),
         session_id: SessionId("sess-task-1".into()),
         account_id: AccountId("claude:work".into()),
@@ -1541,7 +1541,7 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     assert_eq!(status, 200);
     let attached: TaskRecord = serde_json::from_str(&body).expect("parse attached");
     assert_eq!(attached.state, TaskState::Working);
-    assert_eq!(attached.pid, Some(9876));
+    assert_eq!(attached.pid, Some(std::process::id()));
     assert_eq!(attached.account_id, Some(AccountId("claude:work".into())));
     // The open screens hear of it.
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -1944,14 +1944,10 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     let mut gone = std::process::Command::new("true").spawn().expect("spawn");
     let dead_pid = gone.id();
     gone.wait().expect("wait");
-    let (status, _) = http_request(
-        addr,
-        "POST",
-        "/v1/sessions/adopt",
-        Some(&serde_json::to_string(&adopt("sess-term-2", dead_pid)).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200);
+    state
+        .adopt_session(adopt("sess-term-2", dead_pid))
+        .await
+        .unwrap();
     let _ = rx.recv().await;
     state.emit_event(PoolEvent::ApprovalUpdated(reviewing("sess-term-2")));
     assert!(matches!(rx.recv().await, Ok(PoolEvent::ApprovalUpdated(_))));
