@@ -1,8 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Pool-wide fuel horizon governor for interactive reserve protection and dynamic
-//! model-tier modulation under low fuel.
+//! Pool-wide fuel horizon governor for interactive reserve protection.
 
 use std::collections::BTreeMap;
 use vapor_proto::missions::WorkClass;
@@ -10,8 +9,6 @@ use vapor_proto::{
     AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     FuelPressureBand, ModelTier, PoolFuelHorizon, ProviderKind,
 };
-
-use crate::mission_routing::ModelFamily;
 
 /// Default estimated full-window microfuel value when a harness has a percentage
 /// meter reading without an explicit Trail capacity estimate (100 fuel = 100_000_000 microfuel).
@@ -254,65 +251,6 @@ pub const fn cap_tier_for_work_class(class: WorkClass, pressure: FuelPressureBan
     }
 }
 
-/// Modulates a requested [`ModelTier`] under pool fuel pressure for automatic routing.
-#[must_use]
-pub const fn modulate_model_tier(requested: ModelTier, pressure: FuelPressureBand) -> ModelTier {
-    match (pressure, requested) {
-        (FuelPressureBand::Abundant, tier) => tier,
-        (FuelPressureBand::Conserving, ModelTier::Frontier) => ModelTier::Standard,
-        (FuelPressureBand::Conserving, tier) => tier,
-        (FuelPressureBand::ProtectedReserve, _) => ModelTier::Hydrogen,
-    }
-}
-
-/// Reorders or filters a family preference list under `pressure` so mid-tier or light
-/// families run first when conserving fuel, while never returning an empty list when
-/// `order` is non-empty.
-#[must_use]
-pub fn modulate_family_order(
-    order: &[ModelFamily],
-    class: WorkClass,
-    pressure: FuelPressureBand,
-) -> Vec<ModelFamily> {
-    use ModelFamily::*;
-    if pressure == FuelPressureBand::Abundant || order.is_empty() {
-        return order.to_vec();
-    }
-    let cap = cap_tier_for_work_class(class, pressure);
-    let mut within_cap = Vec::with_capacity(order.len());
-    for &family in order {
-        if tier_rank(family.tier()) <= tier_rank(cap) {
-            within_cap.push(family);
-        }
-    }
-    // Each provider has a family under either cap. Keep the same providers
-    // when every preferred family exceeds the cap.
-    if within_cap.is_empty() {
-        let fallbacks: &[ModelFamily] = if cap == ModelTier::Hydrogen {
-            &[Hydrogen, Sonnet, Terra]
-        } else {
-            &[Neon, Opus, Sol, Hydrogen, Sonnet, Terra]
-        };
-        for &fallback in fallbacks {
-            if order
-                .iter()
-                .any(|family| family.provider() == fallback.provider())
-            {
-                within_cap.push(fallback);
-            }
-        }
-    }
-    within_cap
-}
-
-const fn tier_rank(tier: ModelTier) -> u8 {
-    match tier {
-        ModelTier::Hydrogen => 0,
-        ModelTier::Standard => 1,
-        ModelTier::Frontier => 2,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,40 +382,6 @@ mod tests {
     }
 
     #[test]
-    fn automatic_routing_caps_every_requested_tier() {
-        use FuelPressureBand::*;
-        use ModelTier::{Frontier, Hydrogen, Standard};
-        let tiers = [Frontier, Standard, Hydrogen];
-        for (pressure, expected) in [
-            (Abundant, tiers),
-            (Conserving, [Standard, Standard, Hydrogen]),
-            (ProtectedReserve, [Hydrogen; 3]),
-        ] {
-            assert_eq!(
-                tiers.map(|tier| modulate_model_tier(tier, pressure)),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn lighter_fallbacks_keep_the_requested_provider() {
-        use FuelPressureBand::*;
-        use ModelFamily::*;
-        for (high, medium, low) in [
-            (Fable, Opus, Sonnet),
-            (Astra, Sol, Terra),
-            (Carbon, Neon, Hydrogen),
-        ] {
-            let order = |pressure| modulate_family_order(&[high], WorkClass::Complex, pressure);
-            assert_eq!(order(Abundant), [high]);
-            assert_eq!(order(Conserving), [medium, low]);
-            assert_eq!(order(ProtectedReserve), [low]);
-        }
-        assert!(modulate_family_order(&[], WorkClass::Taste, Conserving).is_empty());
-    }
-
-    #[test]
     fn burning_first_harness_stays_abundant_while_parked_harness_is_full() {
         let h1 = harness(
             "antigravity:a",
@@ -551,19 +455,6 @@ mod tests {
         );
         assert_eq!(protected.pressure, FuelPressureBand::ProtectedReserve);
         assert!(!protected.missions_admitted);
-    }
-
-    #[test]
-    fn modulate_family_order_steps_down_frontier_when_conserving() {
-        use ModelFamily::*;
-        let order = vec![Fable, Astra, Carbon, Opus, Neon, Sol];
-        let conserving =
-            modulate_family_order(&order, WorkClass::Complex, FuelPressureBand::Conserving);
-        assert_eq!(conserving, vec![Opus, Neon, Sol]);
-
-        let routine =
-            modulate_family_order(&order, WorkClass::Routine, FuelPressureBand::Conserving);
-        assert!(routine.iter().all(|f| f.tier() == ModelTier::Hydrogen));
     }
 
     proptest! {
