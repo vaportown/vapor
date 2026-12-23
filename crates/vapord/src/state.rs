@@ -4286,7 +4286,7 @@ impl DaemonState {
                     slot: &slot,
                     reserve: reserve.as_deref(),
                 };
-                ledger.acquire_with_selection(&req, now, &self.inner.policy, selection)
+                self.lease_in_order(&mut ledger, &req, now, selection)
             };
             if let Some(lease) = &acquired {
                 self.local_leases().acquired(&ledger, lease, local);
