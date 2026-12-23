@@ -223,6 +223,8 @@ fn chapter(
     read_text(conn, host, session, id, Kind::ChapterSummary)
 }
 
+const READ_TEXT: &str = "SELECT text FROM docs WHERE source_kind=?1 ORDER BY id";
+
 fn read_text(
     conn: &SqliteConn,
     host: &str,
@@ -231,10 +233,7 @@ fn read_text(
     kind: Kind,
 ) -> Result<Option<String>, String> {
     let root = key(kind, session, id, host);
-    let rows = conn.query_cached(
-        "SELECT text FROM docs WHERE source_kind=?1 ORDER BY id",
-        &[root.into()],
-    )?;
+    let rows = conn.query_cached(READ_TEXT, &[root.into()])?;
     let mut text = String::new();
     for (n, row) in rows.iter().enumerate() {
         let passage = row.get_string(0);
@@ -822,6 +821,44 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].short_turn, "First turn");
         assert_eq!(turns[1].chapter_so_far, "Two observations");
+    }
+
+    #[test]
+    fn reopening_an_old_history_seeks_passages_in_order_without_scanning_or_sorting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(&dir.path().join("vapor.db"));
+        let db = SearchIndex::open_history(&file, true).unwrap();
+        publish(&db, &source(1), true, "First turn", "Saved chapter");
+        db.conn
+            .exec_batch("DROP INDEX IF EXISTS docs_source_kind_id")
+            .unwrap();
+        let before = db.history_revision().unwrap();
+        drop(db);
+
+        for _ in 0..2 {
+            let db = SearchIndex::open_history(&file, false).unwrap();
+            let plan = db
+                .conn
+                .query(
+                    &format!("EXPLAIN QUERY PLAN {READ_TEXT}"),
+                    &[key(Kind::ChapterSummary, SESSION, &id(1), HOST).into()],
+                )
+                .unwrap();
+            let steps: Vec<_> = plan.iter().map(|row| row.get_string(3)).collect();
+            assert!(
+                steps.iter().any(|step| step.contains("SEARCH docs")),
+                "{steps:?}"
+            );
+            assert!(
+                !steps.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{steps:?}"
+            );
+            assert_eq!(db.history_revision().unwrap(), before);
+            assert_eq!(
+                chapter(&db.conn, HOST, SESSION, &id(1)).unwrap().as_deref(),
+                Some("Saved chapter")
+            );
+        }
     }
 
     #[test]
