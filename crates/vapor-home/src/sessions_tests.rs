@@ -14,6 +14,7 @@ pub(super) fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,
@@ -219,7 +220,7 @@ fn reopening_the_last_session_closes_the_closed_list() {
             let rows = if cx.tiles {
                 let wall = part.tiles(&home, &cx);
                 assert_eq!(wall.groups[0].items, ["s0"]);
-                wall.head
+                wall.field
             } else {
                 part.lines(&home, &cx)
             };
