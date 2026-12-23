@@ -40,7 +40,7 @@ def closed(home):
         home.check(again["client"] == client and again["id"] == first["id"], f"{again['client']} has another conversation")
         home.front(title, "Done.", picture=f"again-{client}")
         opened = home.app.front_tab()
-        home.check(choice(again["args"]) == choice(first["args"]), f"it had {choice(first['args'])} and has {choice(again['args'])}", finding=66 if client == "claude" else None)
+        home.check(choice(again["args"]) == choice(first["args"]), f"it had {choice(first['args'])} and has {choice(again['args'])}")
         me.misses(f"{listed} closed")
         if listed == 1:
             home.check(comes(lambda: "Find in titles" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it", finding=74)

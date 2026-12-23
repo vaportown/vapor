@@ -95,5 +95,5 @@ def preview(home):
         me.type(prompt)
         me.key("enter")
         me.sees("Started")
-        home.check(comes(lambda: any(prompt in row[50:105] for row in me.rows()[:3]), 5), f"the preview doesn't show “{prompt}”", finding=54)
+        home.check(comes(lambda: any(prompt in row[50:105] for row in me.rows()[:3]), 5), f"the preview doesn't show “{prompt}”")
         me.picture("started")
