@@ -2297,7 +2297,6 @@ dependencies = [
 name = "vapor-search"
 version = "0.7.84"
 dependencies = [
- "proptest",
  "serde",
  "serde_json",
  "sha2",
@@ -2321,7 +2320,6 @@ dependencies = [
  "vapor-core",
  "vapor-events",
  "vapor-proto",
- "vapor-search",
  "vapor-store",
  "vapor-tui",
  "vapor-vt",

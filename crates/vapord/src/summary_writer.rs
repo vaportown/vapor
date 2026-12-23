@@ -221,7 +221,7 @@ async fn trail(path: &Path, command: &str, body: &Value) -> Option<Value> {
 
 async fn history_op<T: Send + 'static>(
     path: &Path,
-    work: impl FnOnce(SearchIndex) -> Result<T, vapor_search::SearchError> + Send + 'static,
+    work: impl FnOnce(SearchIndex) -> Result<T, String> + Send + 'static,
 ) -> Result<T, &'static str> {
     let path = path.to_owned();
     crate::blocking::run(move || work(SearchIndex::open_history(&path, true)?))
@@ -263,15 +263,11 @@ async fn source(
         v["action"] == "suppress"
     };
     if withdrawn {
-        let host = host.to_owned();
-        let batch = history::Batch {
-            session_id: grant.session_id.clone(),
-            project: None,
-            changes: vec![history::Change::Suppress {
-                exchange_id: grant.exchange_id.clone(),
-            }],
-        };
-        history_op(history, move |db| db.history_apply(&host, batch)).await?;
+        let (host, grant) = (host.to_owned(), grant.clone());
+        history_op(history, move |db| {
+            db.history_withhold(&host, &grant.session_id, &grant.exchange_id)
+        })
+        .await?;
         return Err("withheld");
     }
     if v["action"] != "ready" {
@@ -1163,8 +1159,7 @@ impl Job<'_> {
             store
                 .with_summary_approval(&approval, DaemonState::now_secs(), || {
                     db.commit_digest(&host, &record, generation, prev, text)
-                })
-                .map_err(vapor_search::SearchError::Store)?
+                })?
                 .unwrap_or(Ok(DigestCommit::Withheld))
         })
         .await
@@ -1340,11 +1335,7 @@ impl Job<'_> {
                     (&m, &effort),
                     quote,
                     at,
-                    |host, session| {
-                        history
-                            .hold_summary_source(host, session)
-                            .map_err(|e| e.to_string())
-                    },
+                    |host, session| history.hold_summary_source(host, session),
                 )
             })
             .await
