@@ -34,15 +34,15 @@ pub(super) fn go_on(bundle: &HandoffBundle, action: stage::HandoffAction) -> Opt
 
 /// The messages that waited in the previous client, to be typed one after the other. The
 /// person's stay in their words. Typed text counts as the person's, so the words of a job or
-/// another agent say that they are not. A handoff file holds those already.
+/// another agent say that they are not. The next client can have read those `in_the_handoff`.
 pub(super) fn waiting(
     messages: &[claude::Waiting],
-    same_conversation: bool,
+    in_the_handoff: &[claude::Waiting],
 ) -> impl Iterator<Item = QueuedPrompt> {
     messages
         .iter()
         .enumerate()
-        .filter(move |(_, message)| message.typed || same_conversation)
+        .filter(|(_, message)| message.typed || !in_the_handoff.contains(message))
         .map(|(n, message)| QueuedPrompt {
             id: format!("waiting-{n}"),
             text: if message.typed {
