@@ -202,7 +202,8 @@ pub struct Call {
     pub forget: Option<Forget>,
 }
 
-/// Antigravity removes a conversation by itself when it is asked to by its ID.
+/// Antigravity takes a conversation off its list when it is asked to by its ID. The folder with
+/// everything that was said stays, so that goes too.
 pub struct Forget {
     command: Command,
     /// The folders of all its conversations.
@@ -376,11 +377,13 @@ impl Call {
 impl Forget {
     /// Removes the conversation `id` if it is newer than `began`.
     fn run(mut self, id: &str, began: SystemTime) {
-        let made = std::fs::symlink_metadata(self.brain.join(id))
+        let folder = self.brain.join(id);
+        let made = std::fs::symlink_metadata(&folder)
             .and_then(|at| at.created().or_else(|_| at.modified()));
         if made.is_ok_and(|made| made + Duration::from_secs(2) >= began) {
             let until = Instant::now() + CLEANING;
             let _ = capture(self.command.arg(id), LINE, || Instant::now() >= until);
+            let _ = std::fs::remove_dir_all(folder);
         }
     }
 }

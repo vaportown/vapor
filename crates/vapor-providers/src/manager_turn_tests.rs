@@ -702,9 +702,13 @@ cat said
     vapor_test_support::write_executable(&client, script, 0o700);
     let turn = || call(ProviderKind::Antigravity, &client, &home, &[]);
     assert!(matches!(run(turn()), Outcome::Answer(..)));
+    let own = brain.join(CONVERSATION);
+    assert!(!own.exists());
     // A conversation from before a turn is somebody else's.
+    std::fs::create_dir(&own).unwrap();
     let later = SystemTime::now() + Duration::from_secs(60);
     turn().forget.unwrap().run(CONVERSATION, later);
+    assert!(own.exists());
     let removed = std::fs::read_to_string(home.join("removed")).unwrap();
     assert_eq!(
         removed,

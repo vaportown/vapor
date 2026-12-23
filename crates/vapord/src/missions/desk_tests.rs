@@ -43,6 +43,8 @@ struct World {
     logins: Vec<(&'static str, Option<Secs>)>,
     /// The login of every turn that ran.
     turns: Vec<String>,
+    /// The folders that the newest turn may read.
+    open: Vec<PathBuf>,
     /// A real login, whose own client takes every turn that comes.
     real: Option<AccountRecord>,
     /// What the client of each coming turn does, as a shell script. After the last one, every
@@ -239,6 +241,7 @@ impl Hands for Stand {
         assert!(job.dir.join("brief.md").is_file(), "it has nothing to read");
         let mut world = self.world();
         world.turns.push(job.login.id.0.clone());
+        world.open = job.folders.iter().map(|at| at.to_path_buf()).collect();
         if world.real.is_some() {
             return job.call();
         }
@@ -1314,6 +1317,7 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     let end = json!([{"do": "stop", "session": "w1"}]);
     bed.clients([says("w1 is done.", bed.now() + DAY, end)]);
     bed.wait(60);
+    assert_eq!(bed.stand.world().open, [app.clone(), copy.clone()]);
     bed.wait(600);
     assert!(copy.exists(), "its work isn't merged");
     git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
@@ -1321,9 +1325,16 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     assert!(!copy.exists());
 }
 
-/// One turn of a real client, to see whether its installed version takes these options and
-/// gives an answer that counts. VAPOR_TEST_TURN is the client and the folder of its login, and
-/// VAPOR_TEST_STORY is a file with the mission.
+/// One turn of a real client, to see by hand whether its installed version takes our options and
+/// gives an answer that counts. The mission is made up and lives in a temporary folder, but the
+/// turn uses up a little of the login. VAPOR_TEST_TURN is `claude`, `codex`, or `antigravity`
+/// and the folder of its login. VAPOR_TEST_STORY is a file such as this one, in which only the
+/// title and the brief must be there:
+///
+/// ```json
+/// {"title": "Slugs", "brief": "…", "files": {"slug.py": "…"}, "person": ["A note."],
+///  "workers": [{"brief": "…", "files": {"slug.py": "…"}, "commit": "…", "answer": "Done."}]}
+/// ```
 #[test]
 #[ignore = "uses a real login; set VAPOR_TEST_TURN and VAPOR_TEST_STORY"]
 fn a_real_client_takes_a_turn() {
