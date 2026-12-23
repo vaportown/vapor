@@ -10,10 +10,56 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use vapor_proto::is_conversation_id;
 
+/// Whether the next word is the value of this option of Codex.
+#[must_use]
+pub fn takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "-m" | "--model"
+            | "-c"
+            | "--config"
+            | "-s"
+            | "--sandbox"
+            | "-a"
+            | "--ask-for-approval"
+            | "-p"
+            | "--profile"
+            | "-C"
+            | "--cd"
+            | "-i"
+            | "--image"
+            | "--add-dir"
+            | "--enable"
+            | "--disable"
+            | "--local-provider"
+            | "--remote"
+            | "--remote-auth-token-env"
+            | "--env"
+            | "--color"
+    )
+}
+
 /// Whether a Codex command line opens a conversation that has begun, and asks it for nothing.
 #[must_use]
 pub fn only_opens(args: &[String]) -> bool {
-    matches!(args, [.., command, id] if command == "resume" && is_conversation_id(id))
+    let mut words = args.iter().map(String::as_str);
+    // One word after the command names the conversation, unless `--last` does. The next one is
+    // a prompt.
+    let mut names = None;
+    while let Some(word) = words.next() {
+        match (word, &mut names) {
+            ("--", _) => return false,
+            (option, _) if takes_value(option) => {
+                words.next();
+            }
+            ("resume" | "fork", None) => names = Some(1),
+            ("--last", Some(left)) => *left -= 1,
+            (option, _) if option.starts_with('-') => {}
+            (_, Some(left)) => *left -= 1,
+            (_, None) => return false,
+        }
+    }
+    names.is_some_and(|left| left >= 0)
 }
 
 /// The conversation that a Codex command line opens, or starts a copy of, by its ID.
@@ -256,13 +302,23 @@ mod tests {
 
     #[test]
     fn a_command_that_only_opens_a_conversation_asks_for_nothing() {
-        assert!(only_opens(&line("--model gpt-6.3-astra -c a=b resume ID")));
+        for opens in [
+            "-m gpt-6.3-astra -c a=b resume ID",
+            "resume ID --model gpt-6.3-astra -c a=b --search",
+            "resume name",
+            "resume",
+            "resume --last -m o",
+            "fork ID",
+        ] {
+            assert!(only_opens(&line(opens)), "{opens}");
+        }
         for other in [
             "resume ID continue",
-            "resume --last",
-            "resume name",
+            "resume ID -m o -- continue",
+            "resume --last continue",
+            "-- resume",
+            "-p resume",
             "ID",
-            "fork ID",
         ] {
             assert!(!only_opens(&line(other)), "{other}");
         }

@@ -8418,30 +8418,7 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
             }
         }
         if provider == ProviderKind::Codex {
-            if matches!(
-                arg.as_str(),
-                "-m" | "--model"
-                    | "-c"
-                    | "--config"
-                    | "-s"
-                    | "--sandbox"
-                    | "-a"
-                    | "--ask-for-approval"
-                    | "-p"
-                    | "--profile"
-                    | "-C"
-                    | "--cd"
-                    | "-i"
-                    | "--image"
-                    | "--add-dir"
-                    | "--enable"
-                    | "--disable"
-                    | "--local-provider"
-                    | "--remote"
-                    | "--remote-auth-token-env"
-                    | "--env"
-                    | "--color"
-            ) {
+            if codex::takes_value(arg) {
                 out.extend_from_slice(args.get(i..i + 2)?);
                 i += 2;
                 continue;
