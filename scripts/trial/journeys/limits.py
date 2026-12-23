@@ -191,7 +191,7 @@ def copied_twice(home):
     home.app.key("enter")
     me.sees("1 closed")
     me.tap("1 closed")
-    me.sees("Find in titles", "Fix the upload")
+    me.sees("closed · all", "Fix the upload")
     me.tap("Fix the upload")
     again = until(lambda: next((c for c in home.clients() if c["pid"] != last["pid"]), None), "it doesn't come back")
     home.check((again["id"], again["login"]) == (last["id"], last["login"]), f"it comes back with {again['id']} on {again['login']}, and {last['id']} is the newest")

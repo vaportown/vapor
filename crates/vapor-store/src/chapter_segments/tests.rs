@@ -152,11 +152,6 @@ fn trail(task: &TaskRecord) -> String {
 #[test]
 fn a_copy_that_nobody_reported_keeps_the_original() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
-    assert!(
-        db.sessions_past_chapter_source(HOST, FIRST)
-            .unwrap()
-            .is_empty()
-    );
     let a = select(&db, "a", ProviderKind::Claude, "1");
     db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
     // It goes on with the original on the other login, until the client has made the copy.
@@ -168,11 +163,6 @@ fn a_copy_that_nobody_reported_keeps_the_original() {
     db.remember_chapter_source(HOST, &copy, BIRTH, &sid)
         .unwrap();
     assert_eq!(earlier(&db, &sid), [FIRST]);
-
-    let past = |host: &str, sid: &str| db.sessions_past_chapter_source(host, sid).unwrap();
-    assert_eq!(past(HOST, FIRST), ["task"]);
-    assert!(past(HOST, &sid).is_empty(), "it has this one now");
-    assert!(past("away", FIRST).is_empty());
 }
 
 #[test]

@@ -1,37 +1,40 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What a prompt will start: the choice line, the board of clients and models with what the
-//! chosen one has left, and the lists of names and folders that take the board's place.
+//! What a prompt will start, the words for it, what the chosen model has left, and the lists
+//! of names and folders.
 
 use crate::cursor::{Field, Typed};
 use crate::names::{Word, last, words};
-use crate::view::{CHOICE, CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
+use crate::view::{CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
 use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
 use vapor_core::strength;
-use vapor_core::usage_outlook::{back, client_left, when};
+use vapor_core::usage_outlook::{back, when};
 use vapor_proto::home::{
-    Choice, Client, Effort, Family, Home, Login, LoginState, Model, ModelRow, Room, Target, Window,
+    Choice, Client, Effort, Family, Home, Login, LoginState, Model, Room, Target, Window,
 };
 
-/// From this width on, the board has a column for usage and names the exact release.
-const WIDE: u16 = 75;
-/// How many earlier choices the board offers and Tab goes through.
+/// How many earlier choices the list of models offers.
 const RECENT: usize = 3;
 
-/// What a tap on the choice line, the board, or a list does.
+/// What a tap on a word of the prompt does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Hit {
     /// Opens the session that was started last.
     Open,
-    /// Opens or closes the board.
-    Board,
+    /// Opens or closes the list of models.
+    Models,
     /// Raises the effort by one level.
     Raise,
+    /// Switches Ultra.
+    Ultra,
+    /// Enter and Esc.
+    Start,
+    Undo,
     /// Opens the list of folders.
     Folders,
     MakeDefault,
@@ -55,11 +58,11 @@ pub(crate) fn models(home: &Home) -> impl Iterator<Item = &Model> {
     home.models.iter().flat_map(|row| &row.models)
 }
 
-fn find(home: &Home, family: Family) -> Option<&Model> {
+pub(crate) fn find(home: &Home, family: Family) -> Option<&Model> {
     models(home).find(|m| m.family == family)
 }
 
-fn room(target: Target, home: &Home) -> Room {
+pub(crate) fn room(target: Target, home: &Home) -> Room {
     match target {
         // The manager waits for usage by itself.
         Target::Mission => Room::Ready,
@@ -103,7 +106,7 @@ pub(crate) fn recent(home: &Home) -> Vec<Choice> {
 
 /// Ultra splits large tasks, so a lower level turns it off, and it raises one that is lower.
 /// Codex has it in place of a level, so a low one beside it would promise what doesn't happen.
-fn goes_with_ultra(effort: Effort) -> bool {
+pub(crate) fn goes_with_ultra(effort: Effort) -> bool {
     effort.is_step() && effort >= Effort::Xhigh
 }
 
@@ -164,6 +167,14 @@ impl Pick {
         }
     }
 
+    /// The same changes with another model or a mission.
+    pub(crate) fn with(&self, target: Target) -> Self {
+        Self {
+            target: Some(target),
+            ..self.clone()
+        }
+    }
+
     /// Whether Ctrl+S would change the default.
     pub(crate) fn differs(&self, home: &Home) -> bool {
         // A login is chosen for one start, and it never becomes the default.
@@ -192,16 +203,13 @@ impl Pick {
         }
     }
 
-    /// The last choice, then older ones, and then the default again.
-    pub(crate) fn turn(&mut self, home: &Home) {
-        let now = self.choice(home);
-        let recent = recent(home);
-        let here = recent.iter().position(|c| choice::same(c, &now));
-        let next = recent.get(here.map_or(0, |at| at + 1));
-        self.target = next.map(|c| c.target);
-        self.effort = next.and_then(|c| c.effort);
-        self.ultra = next.map(|c| c.ultra);
-        self.login = next.and_then(|c| c.login.clone());
+    /// Turns Ultra on or off. Only a model that offers it has it on.
+    pub(crate) fn switch_ultra(&mut self, home: &Home) {
+        if self.choice(home).ultra {
+            self.ultra = Some(false);
+        } else {
+            self.take(&Word::Effort(Effort::Ultra), home);
+        }
     }
 
     pub(crate) fn take(&mut self, word: &Word, home: &Home) {
@@ -255,10 +263,27 @@ fn number(id: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("."))
 }
 
-/// `Opus`, or `Opus 5.5` while no login with a newer one has room.
+/// `Opus`, or `Opus 5.5` while no login with a newer one has room. A model that is paid by
+/// use or runs on this computer always has its whole name, such as `DeepSeek V3.2`.
 pub(crate) fn name(family: Family, home: &Home) -> String {
+    if family.client() == Client::OpenCode {
+        return full(family, home);
+    }
     let older = find(home, family).filter(|m| m.newest.is_some());
     match older.and_then(|m| number(m.release.as_deref()?)) {
+        Some(number) => format!("{} {number}", family.name()),
+        None => family.name().into(),
+    }
+}
+
+/// `Opus 5.6`, or `Opus` while nobody knows the release.
+pub(crate) fn full(family: Family, home: &Home) -> String {
+    let model = find(home, family);
+    if let Some(name) = model.and_then(|m| m.name.clone()) {
+        return name;
+    }
+    let release = model.and_then(|m| m.release.as_deref());
+    match release.and_then(number) {
         Some(number) => format!("{} {number}", family.name()),
         None => family.name().into(),
     }
@@ -302,7 +327,7 @@ pub(crate) fn short(path: &str, me: Option<&str>) -> String {
 }
 
 /// The end of a path in at most `width` cells, because its last folder says the most.
-fn tail(path: &str, width: usize) -> String {
+pub(crate) fn tail(path: &str, width: usize) -> String {
     tail_by(path, width, CellWidth::width)
 }
 
@@ -347,7 +372,7 @@ fn on_hold(target: Target, home: &Home) -> bool {
 }
 
 /// Why something can't start, or when it comes back.
-fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
+pub(crate) fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
     match room(target, home) {
         Room::Ready => None,
         Room::UsedUp { .. } if on_hold(target, home) => Some("on hold".into()),
@@ -399,151 +424,12 @@ fn word(tone: Tone, text: &str, does: Word) -> Piece {
     Piece::tap(tone, format!(" {text} "), Hit::Pick(does).tap())
 }
 
-fn space(cells: usize) -> Option<Piece> {
+pub(crate) fn space(cells: usize) -> Option<Piece> {
     (cells > 0).then(|| Piece::new(Tone::Text, " ".repeat(cells)))
 }
 
-fn width(pieces: &[Piece]) -> usize {
+pub(crate) fn width(pieces: &[Piece]) -> usize {
     pieces.iter().map(Piece::width).sum()
-}
-
-// ---- The choice line ----
-
-/// Says what Enter will do. A word that differs from the default is brighter.
-pub(crate) fn choice_line(
-    pick: &Pick,
-    home: &Home,
-    cx: &Cx,
-    board: bool,
-    me: Option<&str>,
-) -> Line {
-    let choice = pick.choice(home);
-    let usual = Pick::default().choice(home);
-    let tone = |same: bool| if same { Tone::Dim } else { Tone::Changed };
-    let mut left = Vec::new();
-    let mut note = away(choice.target, home, cx).map(|back| Piece::new(Tone::Low, back));
-    match choice.target {
-        Target::Mission => {
-            left.push(Piece::new(tone(usual.target == choice.target), "Mission"));
-            if !cx.narrow() {
-                left.push(Piece::new(Tone::Dim, "  a manager picks the models"));
-            }
-        }
-        Target::Model(family) => {
-            let client = family.client();
-            let same = matches!(usual.target, Target::Model(f) if f.client() == client);
-            left.push(Piece::new(tone(same), client.name()));
-            left.extend(space(2));
-            let name = name(family, home);
-            let same = usual.target == choice.target && name == family.name();
-            left.push(Piece::new(tone(same), name));
-            if let Some(effort) = choice.effort {
-                left.extend(space(2));
-                let same = home.choices.default.effort == choice.effort;
-                left.push(Piece::tap(tone(same), effort.name(), Hit::Raise.tap()));
-            }
-            if choice.ultra {
-                left.extend(space(2));
-                left.push(Piece::tap(tone(usual.ultra), "Ultra", Hit::Raise.tap()));
-            }
-            let release = find(home, family).and_then(|m| m.release.as_deref());
-            let about = if pays(family) {
-                Some("pay per use")
-            } else {
-                release.filter(|_| board && cx.width >= WIDE)
-            };
-            note = note.or(about.map(|text| Piece::new(Tone::Dim, cut(text, 28))));
-        }
-    }
-
-    let all = usize::from(cx.width);
-    let mut right: Vec<Piece> = note.into_iter().collect();
-    // On a phone, the model and when it is back say more than the client's name.
-    if left.len() > 2 && width(&left) + 2 + width(&right) > all {
-        left.drain(..2);
-    }
-    if let Some(folder) = &choice.folder {
-        let gap = space(if right.is_empty() { 0 } else { 3 });
-        right.extend(gap);
-        let full = short(folder, me);
-        let shown = if cx.narrow() { last(&full) } else { &full };
-        let shown = tail(shown, all.saturating_sub(width(&left) + 2 + width(&right)));
-        if matches!(shown.as_str(), "" | "…") {
-            right.truncate(1);
-        } else {
-            let same = usual.folder == choice.folder;
-            right.push(Piece::tap(tone(same), shown, Hit::Folders.tap()));
-        }
-    }
-    Line {
-        tap: Some(Tap(Hit::Board.tap())),
-        ..Line::new(CHOICE, left).right(right)
-    }
-}
-
-// ---- The board ----
-
-/// The board while it is open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Board {
-    /// What Esc goes back to.
-    pub(crate) before: Pick,
-    /// The column that Up and Down keep to, also past a mission, which has none.
-    column: usize,
-}
-
-/// The row and the column of a target. A mission stands below the clients.
-fn place(target: Target, home: &Home) -> (usize, Option<usize>) {
-    if let Target::Model(family) = target {
-        for (r, row) in home.models.iter().enumerate() {
-            if let Some(c) = row.models.iter().position(|m| m.family == family) {
-                return (r, Some(c));
-            }
-        }
-    }
-    (home.models.len(), None)
-}
-
-impl Board {
-    pub(crate) fn open(pick: &Pick, home: &Home) -> Self {
-        let usual = place(home.choices.default.target, home).1;
-        let mut board = Self {
-            before: pick.clone(),
-            column: usual.unwrap_or(1),
-        };
-        board.follow(pick, home);
-        board
-    }
-
-    /// Keeps to the column of a choice that didn't come from an arrow.
-    pub(crate) fn follow(&mut self, pick: &Pick, home: &Home) {
-        if let Some(column) = place(pick.choice(home).target, home).1 {
-            self.column = column;
-        }
-    }
-
-    /// An arrow moves to the neighbour that the person sees, and from one edge to the other.
-    /// False for any other key.
-    pub(crate) fn step(&mut self, code: Code, pick: &mut Pick, home: &Home) -> bool {
-        let (row, column) = place(pick.choice(home).target, home);
-        let rows = home.models.len() + 1;
-        let across = home.models.get(row).map_or(0, |r| r.models.len());
-        let to = match code {
-            Code::Up | Code::Down => around(row, rows, code == Code::Down),
-            Code::Left | Code::Right => {
-                if let Some(column) = column {
-                    self.column = around(column, across, code == Code::Right);
-                }
-                row
-            }
-            _ => return false,
-        };
-        let models = home.models.get(to).map_or(&[][..], |r| &r.models);
-        let last = models.len().saturating_sub(1);
-        let model = models.get(self.column.min(last));
-        pick.target = Some(model.map_or(Target::Mission, |m| Target::Model(m.family)));
-        true
-    }
 }
 
 /// The next place in a list, and from its end to its start.
@@ -555,198 +441,9 @@ pub(crate) fn around(at: usize, len: usize, forward: bool) -> usize {
     }
 }
 
-/// Where the words of the board begin.
-struct Grid {
-    width: usize,
-    columns: [usize; 3],
-    /// Cells between two words that don't stand in columns.
-    gap: usize,
-}
-
-impl Grid {
-    fn new(cx: &Cx) -> Self {
-        let (columns, gap) = match cx.width {
-            _ if cx.narrow() => ([12, 20, 30], 2),
-            ..WIDE => ([14, 26, 38], 3),
-            _ => ([14, 27, 40], 3),
-        };
-        Self {
-            width: cx.width.into(),
-            columns,
-            gap,
-        }
-    }
-
-    /// A label and its words. A word takes the next free column, or follows the one before
-    /// it when `flow` is on or no column is left. A row without a label goes on from the row
-    /// above.
-    fn row(&self, key: &str, label: Option<Piece>, words: &[Piece], flow: bool) -> Line {
-        let columns = &self.columns[..if flow { 1 } else { 3 }];
-        let mut line = Line::new(key, Vec::new());
-        // The cells in use. The first letter of a word stands at least one cell after them,
-        // because of the space that every word begins with.
-        let mut used = match label {
-            Some(label) => {
-                let used = label.width();
-                line.left.push(label);
-                used
-            }
-            None => {
-                line.indent = columns[0] as u16;
-                columns[0] - 1
-            }
-        };
-        for word in words {
-            let next = columns.iter().copied().find(|c| *c > used);
-            let column = next.unwrap_or(used + self.gap - 1);
-            line.left.extend(space(column - 1 - used));
-            used = column - 1 + word.width();
-            line.left.push(word.clone());
-        }
-        line
-    }
-
-    /// How many of these words fit in a row. The loop cuts a single word that doesn't.
-    fn fit(&self, words: &[Piece], flow: bool) -> usize {
-        let fits = |n: &usize| {
-            let line = self.row("", None, &words[..*n], flow);
-            // The spaces around the words hang over both ends of the row.
-            usize::from(line.indent) + width(&line.left) <= self.width + 2
-        };
-        (1..=words.len()).take_while(fits).last().unwrap_or(1)
-    }
-
-    /// The words in as many rows as they need, with at most `most` in one.
-    fn rows(&self, label: Piece, words: &[Piece], flow: bool, most: usize) -> Vec<Line> {
-        let key = match &label {
-            Piece::Text { text, .. } => text.clone(),
-            _ => String::new(),
-        };
-        let (mut label, mut rest) = (Some(label), words);
-        let mut lines = Vec::new();
-        while !rest.is_empty() {
-            let (row, after) = rest.split_at(self.fit(rest, flow).min(most));
-            lines.push(self.row(&key, label.take(), row, flow));
-            rest = after;
-        }
-        lines
-    }
-}
-
 /// On a phone, every row has a blank one under it for a thumb.
-fn thumb(cx: &Cx) -> Option<Line> {
+pub(crate) fn thumb(cx: &Cx) -> Option<Line> {
     cx.narrow().then(Line::blank)
-}
-
-/// The rows of the board. `text` says whether there is a prompt to start.
-pub(crate) fn board(pick: &Pick, home: &Home, cx: &Cx, text: bool, me: Option<&str>) -> Vec<Line> {
-    let grid = Grid::new(cx);
-    let choice = pick.choice(home);
-    let label = |text: &str| Some(Piece::new(Tone::Dim, text));
-    // A model without room is dim, and can be looked at.
-    let ready = |target| match room(target, home) {
-        Room::Ready => Tone::Text,
-        _ => Tone::Dim,
-    };
-    let tone = |target| {
-        if target == choice.target {
-            Tone::On
-        } else {
-            ready(target)
-        }
-    };
-    let mut lines = Vec::new();
-
-    for row in &home.models {
-        let model = |m: &Model| {
-            let target = Target::Model(m.family);
-            word(tone(target), m.family.name(), Word::Target(target))
-        };
-        let words: Vec<_> = row.models.iter().map(model).collect();
-        let note = note(row, choice.target, home, cx).filter(|_| cx.width >= WIDE);
-        let client = Hit::Pick(Word::Client(row.client)).tap();
-        let label = Piece::tap(Tone::Dim, row.client.name(), client);
-        let mut rows = grid.rows(label, &words, false, words.len());
-        if let Some(first) = rows.first_mut() {
-            first.right.extend(note);
-        }
-        lines.extend(rows);
-        lines.extend(thumb(cx));
-    }
-
-    let mission = Word::Target(Target::Mission);
-    let room = grid.width.saturating_sub(grid.columns[0]);
-    let about = [
-        "A manager picks the models and keeps the work going",
-        "A manager picks the models",
-        "a manager picks models",
-        "a manager picks",
-    ];
-    let about = about.into_iter().find(|words| words.len() <= room);
-    let mut left = vec![word(tone(Target::Mission), "Mission", mission.clone())];
-    left.extend(space(grid.columns[0] - "Mission ".len()));
-    left.push(Piece::new(Tone::Dim, about.unwrap_or_default()));
-    lines.push(Line {
-        tap: Some(Tap(Hit::Pick(mission).tap())),
-        ..Line::new("Mission", left)
-    });
-    lines.push(Line::blank());
-
-    lines.extend(effort_rows(&grid, &choice, home));
-    lines.extend(thumb(cx));
-
-    let again = |c: Choice| word(ready(c.target), &words(&c), Word::Again(c));
-    let recent: Vec<_> = recent(home).into_iter().map(again).collect();
-    let tab = !recent.is_empty();
-    if tab {
-        let fit = grid.fit(&recent, cx.narrow());
-        lines.push(grid.row("Recent", label("Recent"), &recent[..fit], cx.narrow()));
-        lines.extend(thumb(cx));
-    }
-
-    let folder = |path: &String| {
-        let full = short(path, me);
-        let shown = if cx.narrow() { last(&full) } else { &full };
-        word(Tone::Text, &tail(shown, 24), Word::Folder(path.clone()))
-    };
-    let mut folders: Vec<_> = home.choices.folders.iter().take(3).map(folder).collect();
-    folders.push(Piece::tap(Tone::Text, " Other… ", Hit::Folders.tap()));
-    while folders.len() > 1 && grid.fit(&folders, cx.narrow()) < folders.len() {
-        folders.remove(folders.len() - 2);
-    }
-    lines.push(grid.row("Folder", label("Folder"), &folders, cx.narrow()));
-    lines.push(Line::blank());
-
-    // The row stays when there is nothing to save, so that nothing below it moves.
-    let save = |text: &str| {
-        if !pick.differs(home) {
-            return Line::blank();
-        }
-        let tap = Hit::MakeDefault.tap();
-        Line {
-            tap: Some(Tap(tap.clone())),
-            ..Line::new("default", vec![Piece::tap(Tone::Text, text, tap)])
-        }
-    };
-    if cx.narrow() {
-        lines.push(save("Make this the default"));
-        return lines;
-    }
-    let mut keys = vec![if text { "Enter start" } else { "Enter choose" }];
-    keys.extend(tab.then_some("Tab recent"));
-    keys.extend(["Shift+Tab effort", "Esc undo"]);
-    let wide = cx.width >= WIDE;
-    let gap = if wide { "    " } else { "   " };
-    if keys.join(gap).len() > grid.width {
-        keys.remove(0);
-    }
-    let line = Line::new("keys", vec![Piece::new(Tone::Dim, keys.join(gap))]);
-    if wide {
-        lines.push(line.right(save("Ctrl+S default").left));
-    } else {
-        lines.extend([line, save("Ctrl+S make this the default")]);
-    }
-    lines
 }
 
 /// What the chosen model has left, for the column beside the board: the logins that can run
@@ -838,68 +535,6 @@ fn login_rows(login: &Login, name: &str, family: Family, cx: &Cx) -> Vec<Line> {
         head.left.push(sessions);
     }
     rows
-}
-
-/// What stands at the end of a client's row.
-fn note(row: &ModelRow, target: Target, home: &Home, cx: &Cx) -> Option<Piece> {
-    if row.models.iter().any(|m| target == Target::Model(m.family))
-        && let Some(back) = away(target, home, cx)
-    {
-        return Some(Piece::new(Tone::Low, back));
-    }
-    // The client is away while all of its models are, until the first one is back.
-    let first = row.models.iter().min_by_key(|m| match m.room {
-        Room::Ready => (0, 0),
-        Room::UsedUp { until } => (1, until.unwrap_or(u64::MAX)),
-        Room::NoLogin => (2, 0),
-    });
-    let words = match first.and_then(|m| away(Target::Model(m.family), home, cx)) {
-        Some(back) => back,
-        None if row.models.iter().any(|m| pays(m.family)) => "pay per use".into(),
-        None => format!("{}% left", client_left(&home.usage.logins, row.client)?),
-    };
-    Some(Piece::new(Tone::Dim, words))
-}
-
-/// The levels of the chosen model. There are as many rows as any model needs, so that
-/// nothing moves on the way from one model to the next.
-fn effort_rows(grid: &Grid, choice: &Choice, home: &Home) -> Vec<Line> {
-    let words = |levels: &[Effort]| -> Vec<Piece> {
-        let word = |e: &Effort| {
-            let ultra = *e == Effort::Ultra;
-            let on = choice.effort == Some(*e) || (ultra && choice.ultra);
-            let tone = if on { Tone::On } else { Tone::Text };
-            let name = if ultra { "Ultra" } else { e.name() };
-            word(tone, name, Word::Effort(*e))
-        };
-        levels.iter().map(word).collect()
-    };
-    // Four in a row when they don't all fit, as on a phone.
-    let rows = |levels: &[Effort]| {
-        let words = words(levels);
-        let all = grid.fit(&words, true) == words.len();
-        let most = if all { words.len() } else { 4 };
-        grid.rows(Piece::new(Tone::Dim, "Effort"), &words, true, most)
-    };
-    let most = models(home).map(|m| rows(&m.efforts).len()).max();
-
-    let model = match choice.target {
-        Target::Model(family) => find(home, family),
-        Target::Mission => None,
-    };
-    let mut lines = rows(model.map_or(&[], |m| &m.efforts));
-    if lines.is_empty() {
-        let who = match choice.target {
-            Target::Mission => "the manager sets it",
-            Target::Model(_) => "the model sets it",
-        };
-        let mut left = vec![Piece::new(Tone::Dim, "Effort")];
-        left.extend(space(grid.columns[0] - "Effort".len()));
-        left.push(Piece::new(Tone::Dim, who));
-        lines.push(Line::new("Effort", left));
-    }
-    lines.resize_with(most.unwrap_or(1).max(1), Line::blank);
-    lines
 }
 
 // ---- The lists ----
@@ -1059,7 +694,6 @@ impl Folders {
 
     pub(crate) fn lines(&self, home: &Home, cx: &Cx, me: Option<&str>) -> Vec<Line> {
         let mut lines = self.field_lines(cx);
-        lines.push(Line::blank());
         let all = self.matches(home, me);
         for i in shown(self.at, all.len(), cx) {
             let tone = if i == self.at { Tone::On } else { Tone::Text };
@@ -1078,8 +712,10 @@ impl Folders {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::chooser::Chooser;
+    use crate::ends;
 
-    const CX: Cx = Cx {
+    pub(crate) const CX: Cx = Cx {
         width: 75,
         rows: 10,
         focused: true,
@@ -1116,7 +752,21 @@ pub(crate) mod tests {
                 18
             };
         }
+        let left: Vec<_> = home.usage.logins.iter().map(|l| l.id.clone()).collect();
+        for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+            model.order.retain(|id| left.contains(id));
+        }
         home
+    }
+
+    /// Every login of the busy day, in the order that the daemon would take them.
+    pub(crate) fn all_logins(home: &mut Home) {
+        home.usage.logins = crate::sample::busy().usage.logins;
+        let models = |home: Home| home.models.into_iter().flat_map(|row| row.models);
+        let mut all = models(crate::sample::quiet());
+        for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+            model.order = all.next().unwrap().order;
+        }
     }
 
     fn model(family: Family, effort: Effort) -> Choice {
@@ -1195,9 +845,6 @@ pub(crate) mod tests {
             1,
             "the default without the login is another one"
         );
-        let mut tab = Pick::default();
-        tab.turn(&home);
-        assert_eq!(tab.choice(&home).login, Some(claude.clone()));
         let mut taken = Pick::default();
         taken.take(&Word::Again(again[0].clone()), &home);
         assert_eq!(taken.choice(&home).login, Some(claude.clone()));
@@ -1222,37 +869,6 @@ pub(crate) mod tests {
         home.models[3].models.truncate(1);
         home.models[3].models[0].family = Family::Local;
         assert_eq!(pick(&home, Client::OpenCode), "Local");
-    }
-
-    #[test]
-    fn a_client_is_away_only_while_all_of_its_models_are() {
-        let mut home = sample();
-        let note = |home: &Home, target| {
-            let note = note(&home.models[0], target, home, &CX);
-            note.map(|n| match n {
-                Piece::Text { text, tone, .. } => (text, tone),
-                other => panic!("{other:?}"),
-            })
-        };
-        let until = |hour: u64| Room::UsedUp {
-            until: Some(CX.now + hour * 3_600),
-        };
-        let sol = Target::Model(Family::Sol);
-        let left = Some(("62% left".to_owned(), Tone::Dim));
-        assert_eq!(note(&home, sol), left);
-
-        home.models[0].models[0].room = until(5);
-        assert_eq!(note(&home, sol), left, "Opus and Sonnet have room");
-        assert_eq!(
-            note(&home, Target::Model(Family::Fable)),
-            Some(("back at 8:20pm".into(), Tone::Low))
-        );
-        home.models[0].models[1].room = until(3);
-        home.models[0].models[2].room = Room::NoLogin;
-        assert_eq!(note(&home, sol), Some(("back at 6:20pm".into(), Tone::Dim)));
-        home.models[0].models[0].room = Room::UsedUp { until: None };
-        home.models[0].models[1].room = Room::NoLogin;
-        assert_eq!(note(&home, sol), Some(("no room".into(), Tone::Dim)));
     }
 
     /// Claude has one login with room left, and the person put it on hold.
@@ -1355,9 +971,10 @@ pub(crate) mod tests {
                         target: Some(Target::Model(model.family)),
                         ..Pick::default()
                     };
-                    let mut lines = board(&pick, &home, &cx, false, None);
-                    lines.push(choice_line(&pick, &home, &cx, true, None));
-                    // The loop may cut what the board says about a mission.
+                    let list = Chooser::open(&pick, &home);
+                    let mut lines = list.lines(&pick, &home, &cx, false);
+                    lines.push(ends::place(&pick, &home, &cx, true, None));
+                    // The loop may cut what the list says about a mission.
                     for line in lines.iter().filter(|l| l.key != "Mission") {
                         let used = usize::from(line.indent) + width(&line.left);
                         let gap = if line.right.is_empty() { 0 } else { 2 };
@@ -1366,7 +983,7 @@ pub(crate) mod tests {
                         assert!(all <= usize::from(wide) + 2, "{wide}: {}", line.text());
                     }
                     let name = |l: &Line| l.text().contains(model.family.name());
-                    assert!(lines.iter().filter(|l| name(l)).count() >= 2, "{wide}");
+                    assert!(lines.iter().any(name), "{wide}");
                 }
             }
         }
