@@ -1215,6 +1215,23 @@ fn usage_pane(width: u16, now: Secs) -> Cx {
     }
 }
 
+// Trial 69. [usage.line]
+#[test]
+fn the_weekly_line_keeps_the_same_points_at_every_width() {
+    let mut home = crate::sample::quiet();
+    let thursday = 1_797_519_600;
+    home.usage.outlook = Outlook::Spare {
+        percent: 21,
+        expires: thursday,
+        several: false,
+    };
+    let part = Usage::default();
+    for width in [40, 60, 80] {
+        let lines = part.lines(&home, &usage_pane(width, thursday - 30 * HOUR));
+        assert_eq!(lines[0].text(), "21% expires Thu 3pm");
+    }
+}
+
 // Usage finding 7 and start finding 10. [usage.line] [usage.login]
 #[test]
 fn a_single_reading_shows_its_age_without_claiming_inactivity() {

@@ -36,7 +36,7 @@ const OLD: u64 = HOUR;
 const OLD_SHARE: f64 = 0.20;
 /// A shorter gap without room isn't worth a warning.
 const OUTAGE: u64 = 30 * 60;
-/// A smaller share that expires unused counts as on pace.
+/// If less than this share of the remaining allowance expires, the login is on pace.
 const SPARE: f64 = 0.10;
 /// Points that only the managers of missions may use, on the last login with room.
 const RESERVE: f64 = crate::ranking::RESERVE.0 as f64 / 100.0;
@@ -109,8 +109,9 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     let meters: &[Meter] = &meters.iter().map(|m| gone_on(m, now)).collect::<Vec<_>>();
     let pool = pool(meters, now);
     let left = total(&pool);
+    let full: f64 = pool.iter().map(|t| t.full).sum();
     let too_soon = Outlook::TooSoon {
-        left: whole(left / pool.iter().map(|t| t.full).sum::<f64>() * 100.0),
+        left: whole(left / full * 100.0),
     };
     let Some((recent, usual)) = speeds(meters, now) else {
         return too_soon;
@@ -128,7 +129,8 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
         };
     }
     let unused: f64 = walk.lost.iter().map(|l| l.0).sum();
-    if left <= NOTHING || unused < SPARE * left {
+    let percent = whole(unused / full * 100.0);
+    if percent == 0 || unused < SPARE * left {
         return Outlook::OnPace { resets: walk.end };
     }
     // A login that loses next to nothing doesn't set the time, unless they all do.
@@ -140,7 +142,7 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
         .or_else(|| telling(NOTHING))
         .unwrap_or((walk.end, walk.end));
     Outlook::Spare {
-        percent: whole(unused / left * 100.0),
+        percent,
         expires: first,
         several: last - first > HOUR,
     }
@@ -696,6 +698,8 @@ impl Walk {
                     pool[i].take(taken, t);
                     need -= taken;
                 } else if let Some(i) = claimable(&pool, t) {
+                    // Only the balance before the first reset belongs to this week.
+                    lost[i].get_or_insert((pool[i].left, t));
                     pool[i].claim(t);
                 } else {
                     break;

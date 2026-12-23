@@ -13,7 +13,7 @@ Run `vapor` in any Rex pane on macOS or Linux to open the screen in its own Rex 
 - **What needs you.** Permission requests and questions wait under the prompt. Vapor checks that the pane still shows the same request before it sends your answer.
 - **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it. After a restart of Rex, Vapor offers to reopen the sessions that ended with it.
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
-- **Usage.** One line says when all your subscriptions will be empty, or how much will expire unused. Under it, each one shows what is left and when it resets.
+- **Usage.** One line says when you'll run out or how much of your weekly allowance will expire unused. For example, `21% expires Thu 3pm` means 21% of the full week across your logins. Each row shows what's left and when it resets.
 
 At 100 columns, a preview opens on the right for the request or session you point at. At 150 columns, sessions appear beside the preview. At 219 columns, two sessions fit side by side. Taller panes also show recent activity.
 
