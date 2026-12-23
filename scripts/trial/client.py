@@ -16,7 +16,7 @@ without one it works for three seconds and says "Done.".
   ["helpers", [["words", seconds], …], "command"]  Claude's agents in the background, and a shell that runs on
 `Home.tell` replaces the steps while it runs.
 
-Who is signed in and how much is used comes from trial.json in the login's own folder."""
+Who is signed in and how much is used comes from trial.json in the login's own folder. There, `free` is when a free reset ends."""
 import base64, codecs, contextlib, datetime, fcntl, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
@@ -135,6 +135,17 @@ LEVELS = {"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", 
 # Claude Code writes both into its conversation: the level with each answer, and a row of its own when a turn starts with ultracode.
 LEVEL = next((b for a, b in zip(sys.argv, sys.argv[1:]) if a == "--effort"), "medium")
 ULTRACODE = any('"ultracode":true' in b.replace(" ", "") for a, b in zip(sys.argv, sys.argv[1:]) if a == "--settings")
+
+
+def permissions():
+    """What the options say about them: Claude's mode, or what Codex writes with each turn. Only a journey that sets `modes` is about that."""
+    if NAME == "claude" or not read(f"{X}/modes.json", False):
+        return opt("--permission-mode")
+    named = dict(a.replace('"', "").split("=", 1) for flag, a in zip(ARGS, ARGS[1:]) if flag == "-c" and "=" in a)
+    sandbox = named.get("sandbox_mode") or opt("--sandbox", "-s")
+    profile = {"read-only": ":read-only", "workspace-write": ":workspace", "danger-full-access": ":danger-full-access"}.get(sandbox)
+    return {"approval_policy": opt("--ask-for-approval", "-a", default="on-request"), "approvals_reviewer": named.get("approvals_reviewer", "user"),
+            "active_permission_profile": {"id": profile}} if profile else None
 
 
 def reset(key, other):
@@ -283,6 +294,16 @@ def codex_server():
                      "rateLimitReachedType": "rate_limit_reached" if full else None}
             a["result"] = {"rateLimits": meter, "rateLimitsByLimitId": {"codex": meter}, "ordinaryUsageAllowed": not full,
                            "rateLimitReachedType": meter["rateLimitReachedType"]}
+            if LOGIN.get("free"):
+                credit = {"creditId": "free-week", "resetType": "codexRateLimits", "status": "available", "expiresAt": LOGIN["free"]}
+                a["result"]["rateLimitResetCredits"] = {"availableCount": 1, "credits": [credit]}
+        elif way == "account/rateLimitResetCredit/consume":
+            note("reset claimed", login=LOGIN["email"])
+            a["result"] = {"outcome": "reset" if LOGIN.get("free") else "noCredit"}
+            if LOGIN.get("free"):  # Codex begins a new week. Claude keeps the end of the old one.
+                now = int(time.time())
+                LOGIN.update(free=None, five=0, five_resets=now + 18000, week=0, week_resets=now + 604800)
+                save(LOGIN, f"{CFG}/trial.json")
         elif way == "model/list":
             a["result"] = {"data": [{"id": m, "model": m, "displayName": m, "hidden": False, "defaultReasoningEffort": "medium",
                                      "supportedReasoningEfforts": [{"reasoningEffort": e, "description": e} for e in LEVELS["codex"]]}
@@ -443,6 +464,7 @@ class Client:
         if NAME == "claude" and not self.old:
             self.title = read(f"{X}/title.json", "")  # As if the person had typed /rename.
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
+        self.effort, self.may = EFFORT, permissions()
         self.model = opt("--model", "-m", default={"claude": "opus", "codex": "gpt-6.3-astra", "agy": "gemini-4-carbon-medium"}[NAME])
 
     def arguments(self):
@@ -498,6 +520,9 @@ class Client:
                 "usage": {"input_tokens": 1200, "output_tokens": 180, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}
             named = [{"type": "custom-title", "customTitle": self.title, "sessionId": self.id}] if self.title else []
             rows = [self.owner(), *named, row] if new else [row]
+            if who == "user" and read(f"{X}/modes.json", False):
+                row["permissionMode"] = self.may or "default"
+                rows.insert(-1, {"type": "permission-mode", "permissionMode": row["permissionMode"], "sessionId": self.id})
             if who == "user" and ULTRACODE:
                 rows.insert(-1, self.row(type="attachment", attachment={"type": "ultra_effort_enter"}))
             elif who != "user":
@@ -526,7 +551,8 @@ class Client:
             if who == "user":
                 self.turn = str(uuid.uuid4())
                 rows += [{"timestamp": stamp(), "type": "event_msg", "payload": {"type": "task_started", "turn_id": self.turn}},
-                         {"timestamp": stamp(), "type": "turn_context", "payload": {"turn_id": self.turn, "cwd": CWD, "model": self.model, "effort": EFFORT}},
+                         {"timestamp": stamp(), "type": "turn_context", "payload": {"turn_id": self.turn, "cwd": CWD, "model": self.model,
+                                                                                    "effort": self.effort, **(self.may or {})}},
                          {"timestamp": stamp(), "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}},
                          {"timestamp": stamp(), "type": "event_msg", "payload": {"type": "user_message", "message": text}}]
             elif limit:
@@ -626,7 +652,7 @@ class Client:
             name, given, text = {
                 "read": lambda: ("read_file", {"Path": at(more[0])}, "fn main() {}"),
                 "search": lambda: ("search_files", {"query": more[0], "Path": at(more[1])}, more[2]),
-                "ran": lambda: ("run_command", {"CommandLine": more[0], "Cwd": CWD}, f"Command exited with code {code}.\nCommand output:\n{more[1]}\n"),
+                "ran": lambda: ("run_command", {"CommandLine": more[0]}, f"Command exited with code {code}.\nCommand output:\n{more[1]}\n"),
                 "edit": lambda: ("edit_file", {"Path": at(more[0]), "Target": old, "Replacement": new}, "Edited."),
             }[what]()
             rows = [self.step("PLANNER_RESPONSE", "", [{"name": name, "args": given}]),
@@ -634,11 +660,13 @@ class Client:
         self.keep(path, rows)
 
     def calls(self, asked):
-        """Claude writes a call into its record before it asks for permission."""
+        """Claude and Antigravity write a call into their records before they ask for permission."""
         if NAME == "claude":
             given = {"command": asked["command"], **({"description": asked["why"]} if asked["why"] else {})}
             self.called = self.used("Bash", given, "", {})[0]
             self.keep(self.record(), [self.called])
+        elif NAME == "agy":
+            self.keep(self.record(), [self.planned(asked["command"])])
 
     def settled(self, asked, allowed):
         """What the record says after the person has answered. The words for Antigravity's refusal are a guess."""
@@ -659,12 +687,11 @@ class Client:
             self.keep(self.record(), rows)
         else:
             text = f"Command exited with code 0.\nCommand output:\n{out}\n" if allowed else "The user denied permission to run this command."
-            rows = [] if asked is self.open else [self.planned(command)]
-            self.keep(self.record(), rows + [self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
+            self.keep(self.record(), [self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
 
     def planned(self, command):
-        """Antigravity's row with a call. What comes back gets a row of its own."""
-        return self.step("PLANNER_RESPONSE", "", [{"name": "run_command", "args": {"CommandLine": command, "Cwd": CWD}}])
+        """Antigravity's row with a call, which can't name a folder in 1.6.3. What comes back gets a row of its own."""
+        return self.step("PLANNER_RESPONSE", "", [{"name": "run_command", "args": {"CommandLine": command}}])
 
     def hold(self):
         """Antigravity keeps a database and a lock per conversation. Vapor finds the conversation by the lock that is open."""
@@ -1176,8 +1203,6 @@ class Client:
         elif what == "runs":
             self.open = {"command": more[0], "why": None}
             self.calls(self.open)
-            if NAME == "agy":
-                self.keep(self.record(), [self.planned(more[0])])
             self.go("work", secs=more[1])
         elif what == "run":
             asked = {"command": more[0], "why": more[1] if len(more) > 1 else None, "out": more[2] if len(more) > 2 else "ok"}
@@ -1222,8 +1247,7 @@ class Client:
                 for h in hooks.values():
                     command = h["PreToolUse"][0]["hooks"][0]["command"]
             what = {"cwd": CWD, "hookEventName": "PreToolUse", "lastUserInput": next((t for w, t in self.said[::-1] if w == "user"), ""),
-                    "toolCall": {"id": "1", "name": "run_command", "args": {"CommandLine": asked["command"], "Cwd": CWD,
-                                 **({"toolSummary": asked["why"]} if asked["why"] else {})}}}
+                    "toolCall": {"id": "1", "name": "run_command", "args": {"CommandLine": asked["command"], **({"toolSummary": asked["why"]} if asked["why"] else {})}}}
         if not command:
             return
         plain = not re.search(r"[|&;<>()$`]", command)
@@ -1403,9 +1427,15 @@ class Client:
             self.key(q["key"])
         elif q["do"] == "slow":
             self.slow = q["secs"]
+        elif q["do"] == "pick":
+            # The person chose this level in Codex's own menu.
+            self.effort = q["level"]
+            self.keep(self.record(), [{"timestamp": stamp(), "type": "event_msg", "payload": {
+                "type": "thread_settings_applied", "thread_id": self.id,
+                "thread_settings": {"model": self.model, "reasoning_effort": self.effort, "collaboration_mode": {"mode": "default"}}}}])
         return {"id": self.id, "pid": os.getpid(), "client": NAME, "state": self.state, "session": os.environ.get("VAPOR_SESSION_ID"),
                 "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "login": LOGIN.get("email"), "menu": self.menu, "pointer": self.pointer, "first": self.first, "said": self.said[-2:],
-                "typed": self.typed, "model": release(self.model), "args": ARGS, "suggests": SUGGESTS}
+                "typed": self.typed, "model": release(self.model), "may": self.may, "args": ARGS, "suggests": SUGGESTS}
 
     def run(self):
         door = f"{X}/c/{os.getpid()}"
@@ -1501,6 +1531,11 @@ class Client:
             for line in open(self.record()):
                 r = json.loads(line)
                 p = r.get("payload") or {}
+                # Without an option for it, a conversation goes on with the permissions of its last turn.
+                if r.get("type") == "permission-mode" and not permissions():
+                    self.may = r["permissionMode"]
+                if "active_permission_profile" in p and not permissions():
+                    self.may = {key: p[key] for key in ("approval_policy", "approvals_reviewer", "active_permission_profile")}
                 if r.get("type") == "session-owner":
                     self.whose = r["accountUuid"]
                 self.title = r.get("customTitle", self.title)

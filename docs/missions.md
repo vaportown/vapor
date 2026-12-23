@@ -89,7 +89,9 @@ A mission has no limit until you set one. Tell its chat “at most 500 fuel a we
 vapor mission edit "Tutorial" --limit 500
 ```
 
-The limit is for the last seven days. At the limit, no worker starts or gets more work, and workers finish the turn they are in. The manager still tells you what is left to do, and **Needs you** asks once whether to raise the limit, wait, or pause. The mission goes on by itself on the first day that leaves room, and the list names that day. The chat can lower a limit. When it wants a higher one, Vapor asks you. Work without a price doesn’t count toward the limit. `--limit off` takes the limit away.
+The limit is for the last seven days. At the limit, no worker starts or gets more work, and workers finish the turn they are in. News about their pull requests waits until the mission goes on, and so it does while a mission is paused. The manager still tells you what is left to do, and **Needs you** asks once whether to raise the limit, wait, or pause. The mission goes on by itself on the first day that leaves room, and the list names that day. The chat can lower a limit. When it wants a higher one, Vapor asks you. Work without a price doesn’t count toward the limit. `--limit off` takes the limit away.
+
+After a start, Vapor first counts what a mission with a limit used, and starts nothing new there until it has. If it can’t count for about two minutes, the list says so, and **Needs you** asks once whether to go on without the count, wait, or pause. The limit applies again as soon as Vapor can count.
 
 ## Report from a worker
 

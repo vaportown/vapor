@@ -13,7 +13,6 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
 use vapor_core::order::{self, Offered, Step};
@@ -34,6 +33,7 @@ use vapor_providers::at_limit::describe;
 use vapor_providers::mission_routing::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
 use vapor_providers::opencode::routing::REVIEWED;
+use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_telemetry::fsutil::write_private_atomic;
 
 /// OpenCode has no login record. Its wrapper uses this name too.
@@ -266,7 +266,10 @@ impl Shelf {
         let able = self.logins.iter();
         let able: Vec<_> = able.filter_map(|l| Some((l, runs(l)?))).collect();
         let logins = able.iter();
-        let logins = logins.map(|(login, runs)| describe(login, Some(runs.family), self.now));
+        let logins = logins.map(|(login, runs)| {
+            let model = runs.family.name().to_ascii_lowercase();
+            describe(login, Some(&model), self.now)
+        });
         let logins: Vec<_> = logins.collect();
         let mut kinds = self.logins.iter().map(|login| login.provider);
         let home = kinds.find(|kind| model_cache::client(*kind) == wish.family.client())?;

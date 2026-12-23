@@ -17,8 +17,8 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
@@ -32,6 +32,7 @@ use vapor_proto::{NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
 use vapor_providers::{model_cache, opencode::routing::valid_model};
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
+use vapor_store::locks::{Mutex, MutexGuard};
 
 /// The group of every session in Rex until Rex reports its layout.
 const SOMEWHERE: &str = "";
@@ -921,8 +922,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         .and_then(|v| serde_json::from_value::<Launched>(v.clone()).ok())
         .filter(|ran| ran.client == client);
     // A client can get less than what was chosen. Codex has Ultra among its levels, and Claude
-    // Code's report has only its level.
+    // Code's report has only its level. It gets Ultra whenever the session's choice has it.
     let ultra = match &launch {
+        Some(_) if client == Client::Claude && Started::is_kept_up(task) => {
+            Started::of(task).is_some_and(|choice| choice.ultra == Some(true))
+        }
         Some(ran) if ran.changed || client == Client::Codex => ran.effort == Some(Effort::Ultra),
         _ => started.as_ref().is_some_and(|s| s.ultra == Some(true)),
     };

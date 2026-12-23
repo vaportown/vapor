@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::Mutex;
 use vapor_core::strength;
 use vapor_notify::{Need, Reason};
 use vapor_proto::home::{HomeReply, Refusal};
@@ -19,6 +18,7 @@ use vapor_proto::settings::{
     Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
 };
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
+use vapor_store::locks::Mutex;
 
 #[derive(Debug, Default)]
 pub(crate) struct Notes {

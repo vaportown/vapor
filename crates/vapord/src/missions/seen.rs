@@ -392,6 +392,7 @@ mod tests {
             folder: Folder::Own,
             usual: Family::Local,
             week: None,
+            count_fails: false,
         };
         let view = View {
             mission: &mission,

@@ -602,7 +602,9 @@ impl crate::VtScreen {
         }
         let lines = rows(self);
         let (top, bottom, _) = composer_bounds(&lines)?;
-        if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside) {
+        if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside)
+            || below_editor(&lines, bottom).1
+        {
             return Some(true);
         }
         let editor = composer(&lines)?;
@@ -690,25 +692,32 @@ fn status_notice(status: &[String]) -> Option<ClaudeLimitNotice> {
     }
 }
 
-/// Whether the client says it in its classic renderer: below the editor, at the right end of its
-/// row of modes and keys, or in a narrow terminal on a row of its own under that. A single column
-/// can lie between the two. Nothing of a conversation stands there.
-fn pays_below(lines: &[String], bottom: usize) -> bool {
-    let edge = lines[bottom].trim_end().chars().count();
-    lines[bottom + 1..].iter().any(|row| {
-        let row = row.trim_end();
-        row.chars().count() + 2 == edge
-            && PAYS.iter().any(|pays| {
-                strip_suffix_norm(row, pays).is_some_and(|before| before.ends_with(' '))
-            })
-    })
+/// The same two things in the client's classic renderer, which says them below the editor: whether
+/// it pays, and whether a draft is put aside. They stand at the right end of its row of modes and
+/// keys, or in a narrow terminal on rows of their own under that. A single column can lie between
+/// the two sides. The words about a draft stand last, in the last row, and all others end before
+/// them. Nothing of a conversation stands there.
+fn below_editor(lines: &[String], bottom: usize) -> (bool, bool) {
+    const STASHED: &str = " · draft stashed";
+    let rows = || lines[bottom + 1..].iter().map(|row| row.trim_end());
+    let ends = |row: &str, at: usize, words: &str| {
+        row.chars().count() == at
+            && strip_suffix_norm(row, words).is_some_and(|before| before.ends_with(' '))
+    };
+    let edge = (lines[bottom].trim_end().chars().count()).saturating_sub(2);
+    let aside = rows().any(|row| ends(row, edge, "draft stashed"));
+    let edge = edge.saturating_sub(if aside { STASHED.chars().count() } else { 0 });
+    let pays = rows()
+        .map(|row| strip_suffix_norm(row, STASHED).unwrap_or(row))
+        .any(|row| PAYS.iter().any(|pays| ends(row, edge, pays)));
+    (pays, aside)
 }
 
 /// What the client says about itself around the editor, whatever its conversation says.
 fn live_notice(lines: &[String], top: usize, bottom: usize) -> Option<ClaudeLimitNotice> {
     status_notice(&lines[bottom + 1..]).or_else(|| {
         let above = above_editor(lines, top, bottom);
-        (above.is_some_and(|(notice, _)| pays_above(notice)) || pays_below(lines, bottom))
+        (above.is_some_and(|(notice, _)| pays_above(notice)) || below_editor(lines, bottom).0)
             .then_some(ClaudeLimitNotice::UsageCredits)
     })
 }
@@ -993,7 +1002,7 @@ pub fn claude_limit_in_history(lines: &[String]) -> bool {
 /// The notice is read on the first row under the composer, or as the client's `<synthetic>`
 /// `⎿` limit response directly above an idle composer's top rule. That the client goes on
 /// with credits is read above the composer too ([`pays_above`]), and at the right end of a row
-/// below it ([`pays_below`]).
+/// below it ([`below_editor`]).
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     composer_with_status(lines).map(|(editor, _)| editor)
 }
