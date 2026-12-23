@@ -57,6 +57,8 @@ class Person:
                 raise Skip("these programs were built with debug assertions, and then no session moves into an update")
         self.home, self.old, self.target, self.system, self.screens = home, since, old.TARGET, system, 0
         del home.env["VAPOR_DISABLE_UPDATES"]  # `curl.py` answers instead.
+        if [int(n) for n in since.split(".")] < [0, 8, 2]:  # Such a session takes Claude Code's suggestion for the person's draft, and stays.
+            home.env["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"] = "false"
         # The programs under test become a release. Until the update, only Rex is there.
         programs, web = home.x / "programs", home.x / "web"
         programs.mkdir()
