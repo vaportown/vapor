@@ -88,6 +88,8 @@ struct Seen {
     nth: usize,
     /// A changed question or a button with a new label needs another look.
     words: String,
+    /// A whole row can change its action while keeping its key, as a login does.
+    tap: Option<Tap>,
     asks: bool,
     more: bool,
     /// The first cell of its column, and its row.
@@ -157,7 +159,7 @@ impl Targets {
             let away = |at: u16, target: u16| i32::from(at) - i32::from(target);
             let from = (away(place.0, x), away(place.1, y));
             let old = before.get(&(item, nth));
-            let old = old.filter(|old| old.words == words);
+            let old = old.filter(|old| old.tap == row.tap && old.words == words);
             let since = old.map_or(Since::Pending, |old| old.since);
             let still = old.filter(|old| old.place == place);
             let still = still.map_or(Since::Pending, |old| old.still);
@@ -172,6 +174,7 @@ impl Targets {
                 key: row.key.clone(),
                 nth,
                 words,
+                tap: row.tap.clone(),
                 asks: row.asks,
                 more: row.more,
                 place,
@@ -492,6 +495,46 @@ mod tests {
                 [Effect::Ask(_, HomeRequest::Summaries { on: true })]
             ));
         }
+    }
+
+    // [screen.guard]
+    #[test]
+    fn a_tap_or_enter_for_sign_in_cannot_add_a_login() {
+        use crate::first_run::{FirstRun, Found, Here};
+        use vapor_proto::home::{Client, Rex};
+
+        let setup = |found| {
+            let here = Here {
+                rex: Rex::Connected,
+                service: true,
+                login: false,
+                clients: vec![(Client::Codex, found)],
+            };
+            let mut parts = parts();
+            parts[Which::Setup as usize] = Box::new(FirstRun::showing(here));
+            let mut screen = Screen::new(parts, None, None);
+            let home = HomeEvent::All(Box::new(sample::first_run()));
+            screen.daemon(FromDaemon::Event(home), 0);
+            // Move from the suggested button to the row for the client itself.
+            screen.input(Input::Key(Key::plain(Code::Down)), 500);
+            screen.frame().clone()
+        };
+        let before = setup(Found::SignedOut);
+        let after = setup(Found::SignedIn);
+        let at = before.target().unwrap();
+        assert_eq!(after.target(), Some(at));
+        let (sign_in, add) = (&before.rows[at], &after.rows[at]);
+        assert_eq!(sign_in.key, "Codex");
+        assert_eq!(sign_in.item(), add.item());
+        assert_ne!(sign_in.tap, add.tap);
+
+        let mut targets = Targets::default();
+        targets.note(&before, 500, true);
+        assert!(targets.settled(at, 999) && targets.steady(999));
+        targets.note(&after, 1_000, true);
+        assert!(!targets.settled(at, 1_399));
+        assert!(!targets.steady(1_399));
+        assert!(targets.settled(at, 1_400) && targets.steady(1_400));
     }
 
     // [screen.guard]
