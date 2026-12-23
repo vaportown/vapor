@@ -597,7 +597,7 @@ async fn another_model_stands_in_while_the_default_has_no_room() {
     // What stands in, the login that would take it, and why.
     let instead = || {
         let Instead { choice, why } = board(state).1.instead?;
-        assert_eq!((choice.effort, choice.folder), (Some(Effort::Max), None));
+        assert_eq!((choice.effort, &choice.folder), (Some(Effort::Max), &None));
         let Target::Model(family) = choice.target else {
             panic!("{choice:?}")
         };
