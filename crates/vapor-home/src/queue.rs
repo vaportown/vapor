@@ -45,6 +45,8 @@ const WRITTEN: u16 = 4;
 /// An answer that went out hides its item for this many seconds at most. The daemon takes the
 /// item away long before, and an item must never stay hidden when it still waits.
 const HIDE: Secs = 10;
+/// After an answer that opened a window. Without it, the item looks as if nothing had happened.
+const GOES_ON: &str = "The item goes away when it's done.";
 
 #[derive(Debug, Default)]
 pub struct Queue {
@@ -97,6 +99,8 @@ struct Sent {
     version: (String, String),
     from: String,
     until: Secs,
+    /// It opens the window where the person goes on, and the item stays.
+    opens: bool,
     /// If the question disappears before the reply, keep the original field
     /// here. The outgoing text can also contain labels of ticked choices.
     awaiting_text_reply: bool,
@@ -224,6 +228,12 @@ fn ticks(need: &Need, answer: usize) -> bool {
 /// Names the item's version too, so that a tap never answers words that were not there.
 fn target(choice: Choice, need: &Need) -> String {
     format!("{choice:?} {}", key(need))
+}
+
+/// Whether this answer opens the window where the person goes on.
+fn opens(need: &Need, given: &Given) -> bool {
+    matches!((&need.reply, given), (Reply::One { answers }, Given::One(id))
+        if answers.iter().any(|answer| answer.opens && answer.id == *id))
 }
 
 /// What the answer at this place says.
@@ -504,11 +514,14 @@ impl Queue {
         self.finished.front_mut().map(|(_, field)| field)
     }
 
+    /// Whether the daemon has an answer to this item that `opens` a window, or one that doesn't.
+    fn is_sent(&self, need: &Need, opens: bool, cx: &Cx) -> bool {
+        let mut sent = self.sent.iter();
+        sent.any(|s| s.opens == opens && is(need, &s.version) && cx.now < s.until)
+    }
+
     fn items<'a>(&self, home: &'a Home, cx: &Cx) -> Vec<&'a Need> {
-        let hidden = |need: &Need| {
-            let mut sent = self.sent.iter();
-            sent.any(|s| is(need, &s.version) && cx.now < s.until)
-        };
+        let hidden = |need: &Need| self.is_sent(need, false, cx);
         let mut items: Vec<_> = home.needs.iter().filter(|need| !hidden(need)).collect();
         // Those that nobody put off have no place there, and that comes first.
         items.sort_by_key(|need| self.later.iter().position(|v| is(need, v)));
@@ -653,16 +666,23 @@ impl Queue {
             return Did::And(Then::Say("Read these rows first.".into()));
         }
         let need = shown.need;
+        let opens = opens(need, &given);
+        if opens && self.is_sent(need, true, cx) {
+            return Did::Done;
+        }
         let version = version(need);
         self.refused.remove(&version);
         self.sent.push(Sent {
             version,
             from: need.from.clone(),
             until: cx.now + HIDE,
+            opens,
             awaiting_text_reply: matches!(given, Given::Text(_)),
             field: None,
         });
-        self.stand(self.next(cx), home, cx);
+        if !opens {
+            self.stand(self.next(cx), home, cx);
+        }
         ask(HomeRequest::Answer {
             need: need.id.clone(),
             seen: need.seen.clone(),
@@ -1344,6 +1364,10 @@ impl Part for Queue {
         };
         let HomeReply::Refused { why, say } = reply else {
             if let Some(index) = sent {
+                if self.sent[index].opens {
+                    self.sent.remove(index);
+                    return Did::And(Then::Say(GOES_ON.into()));
+                }
                 if self.sent[index].field.is_some() {
                     self.sent.remove(index);
                 } else {

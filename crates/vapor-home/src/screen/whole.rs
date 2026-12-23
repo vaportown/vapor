@@ -243,7 +243,7 @@ fn the_prompt_the_choice_and_the_answers_fit() {
         screen.daemon(FromDaemon::Event(home), 0);
         let prompt = "Fix the flaky upload test";
         screen.input(Input::Paste(prompt.into()), 1_000);
-        let choice = ["Claude  Opus  high", "api"];
+        let choice = ["Claude  Opus  max", "api"];
         let answers = ["Allow once", "Reject", "Later", "Open"];
         let text = Canvas::new(screen.frame(), 24, &Theme::default())
             .grid
@@ -760,6 +760,7 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
     let need = need.unwrap();
     need.text = "Run curl -u me:hunter2 example.com".into();
     need.detail = Some("It needs hunter2.".into());
+    need.held = Some("It sends hunter2 to another host.".into());
     // Some clients name the command when they report that they wait.
     let mut sessions = home.sessions.iter_mut();
     let asks = sessions.find(|s| need.session.as_ref() == Some(&s.id));
@@ -970,18 +971,18 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         ask(&mut screen, 0, 0);
         screen.input(Input::Key(key), 1_000);
         let before = ask(&mut screen, 0, 2_000);
-        let last = usize::from(rows) - 1;
-        assert_ne!(before[last - 1], "", "it fills the pane");
-        assert_eq!(before[last], "");
-        for (count, words) in [(1, "◆ 1 needs you"), (3, "◆ 3 need you")] {
+        let line = usize::from(rows) - 2;
+        assert_ne!(before[line - 1], "", "it fills the pane");
+        assert_eq!(before[line], "─".repeat(80));
+        for (count, words) in [(1, " ◆ 1 needs you"), (3, " ◆ 3 need you")] {
             let now = ask(&mut screen, count, 3_000);
-            let words = format!("{words:>78}");
-            assert_eq!((&now[..last], &now[last]), (&before[..last], &words));
+            let words = format!("{words:─>77} ──");
+            assert_eq!((&now[..line], &now[line]), (&before[..line], &words));
         }
         // It leads to the first one.
         let tap = Input::Tap {
             col: 70,
-            row: rows - 1,
+            row: rows - 2,
         };
         screen.input(tap, 4_000);
         let frame = screen.frame();
@@ -1222,7 +1223,8 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         home.needs = needs;
         home.version += 1;
         screen.daemon(feed(home), 2_000);
-        let foot = screen.frame().rows.last().unwrap();
+        let mut rows = screen.frame().rows.iter();
+        let foot = rows.find(|row| row.key == HIDDEN_COUNT).unwrap();
         let count = foot.spots.iter().find(|spot| {
             matches!(&spot.what, What::Words(text, _) if text.as_str().trim() == "1 needs you")
         }).unwrap();
@@ -1269,12 +1271,12 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     };
     let before = text(&mut screen);
     assert_eq!(screen.scroll.offset, 4);
-    let choice = before.lines().position(|row| row.contains("Opus  high"));
+    let choice = before.lines().position(|row| row.contains("Opus  max"));
     let row = choice.unwrap() as u16;
     screen.input(Input::Tap { col: 4, row }, 3_000);
     let after = text(&mut screen);
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
-    assert!(rows.any(|row| row.contains("Opus  high")), "{after}");
+    assert!(rows.any(|row| row.contains("Opus  max")), "{after}");
     assert!(rows.next().unwrap().contains("Fable"), "{after}");
 }
 

@@ -259,7 +259,11 @@ pub(crate) async fn probe_observations(
     });
     let mut jobs = JoinSet::new();
     let end = Instant::now() + LOGIN_WITHIN;
-    let agy_owner = antigravity_meter_owner(accounts.iter());
+    // Only the daemon pairs the host meter with a status line before
+    // committing it. A meter-only caller cannot identify a named login.
+    let agy_owner = antigravity_meter_owner(accounts.iter())
+        .filter(|row| collect_identity || crate::agy_login::registered(row).is_none())
+        .map(|row| &row.id);
     // A helper can consult the OS user's keychain even if given a different home.
     let show_logins = collect_identity
         && (cfg!(test) || std::env::var_os("HOME").is_some_and(|own| Path::new(&own) == home_dir));
@@ -767,15 +771,15 @@ pub(crate) fn antigravity_third_party_only_session_limit(
         && vapor_providers::antigravity::only_third_party_limit(fresh, now_secs)
 }
 
-/// A single custom enrollment can launch through the native client. Only
-/// a named active slot or the imported local profile can claim its meter.
+/// Which enrollment can ask the host for its meter. The status line
+/// decides which registered login receives the answer.
 pub(crate) fn antigravity_meter_owner<'a>(
     local: impl Iterator<Item = &'a AccountRecord>,
-) -> Option<&'a vapor_proto::AccountId> {
+) -> Option<&'a AccountRecord> {
     let row = vapor_providers::antigravity::native_owner(local)?;
     (vapor_providers::import::is_local_antigravity_id(&row.id.0)
         || row.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET))
-    .then_some(&row.id)
+    .then_some(row)
 }
 
 /// Antigravity does not identify the refused group in every session.

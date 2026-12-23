@@ -1075,6 +1075,19 @@ impl VaporStore {
         })
     }
 
+    /// Moves the next check of an active mission that is still as the caller read it. Says
+    /// whether it was. A step of the manager from before can't undo this.
+    pub fn check_mission(&self, id: &str, revision: u64, at: Secs) -> Result<bool, String> {
+        self.write_missions(|conn| {
+            let changed = conn.execute_cached(
+                "UPDATE missions SET check_at=?3,revision=revision+1
+                 WHERE id=?1 AND revision=?2 AND status='active'",
+                &[id.into(), revision.into(), at.into()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     /// Time a continuous read failure separately from the mission. Both the
     /// timer and a dismissal survive a restart. Recovery clears the notice
     /// and lets a later, unrelated failure get its own ten minutes.
@@ -1350,7 +1363,7 @@ impl VaporStore {
 /// words to a new pane's first prompt. Check the saved instruction in the
 /// transaction that queues or claims it.
 pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bool, String> {
-    let Some((id, _)) = key
+    let Some((id, event)) = key
         .strip_prefix("mission/")
         .and_then(|s| s.rsplit_once('/'))
     else {
@@ -1367,6 +1380,11 @@ pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bo
     let Ok(manager) = serde_json::from_str::<serde_json::Value>(manager_text(row, 0)) else {
         return Ok(false);
     };
+    // The one model notice goes only to the mission's own chat.
+    if event == "weaker" {
+        return Ok(manager["chat"]["weaker"].is_string()
+            && get(conn, id)?.chat.as_deref() == Some(session));
+    }
     Ok(manager["workers"].as_array().is_some_and(|workers| {
         workers.iter().any(|worker| {
             worker["stage"] == "open"

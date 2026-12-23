@@ -431,6 +431,12 @@ fn claude_sign_in_expired(row: &Value) -> bool {
         && (row["apiErrorStatus"].is_null() || row["apiErrorStatus"] == 401)
 }
 
+/// Whether this row says that the login itself can't go on. It shows no progress, so the
+/// work before it must still be told from a request that nobody began.
+pub(crate) fn claude_refused(row: &Value) -> bool {
+    claude_usage_limit(row) || claude_sign_in_expired(row) || claude_account_held(row)
+}
+
 fn claude_summary(row: &Value, kind: FailureKind) -> String {
     if kind == FailureKind::AccountHeld {
         return CLAUDE_ACCOUNT_HELD.to_owned();
@@ -1324,6 +1330,9 @@ pub fn handoff_progress(
     // Both representations of one request may arrive on opposite sides
     // of real work. Only its first copy can establish prompt-only delivery.
     let mut submitted = false;
+    // After a long turn the handoff can be too far back to be in `tail`. The work shows that
+    // the client got it, whatever the last row says.
+    let mut worked = false;
     let mut last = Unknown;
     for line in tail.lines().filter(|s| !s.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -1388,13 +1397,7 @@ pub fn handoff_progress(
                 Some("user" | "attachment") => crate::claude::request_text(&row)
                     .as_deref()
                     .map_or(Unknown, request),
-                Some("assistant")
-                    if claude_usage_limit(&row)
-                        || claude_sign_in_expired(&row)
-                        || claude_account_held(&row) =>
-                {
-                    continue;
-                }
+                Some("assistant") if claude_refused(&row) => continue,
                 Some("assistant") => progress,
                 Some("queue-operation") if row["operation"] == "enqueue" => continue,
                 Some("queue-operation") => Unknown,
@@ -1411,11 +1414,12 @@ pub fn handoff_progress(
             PromptOnly if submitted => continue,
             PromptOnly => submitted = true,
             Advanced if submitted => return Advanced,
-            _ => {}
+            Advanced => worked = true,
+            Unknown => {}
         }
         last = observed;
     }
-    last
+    if worked && !submitted { Advanced } else { last }
 }
 
 enum AgyStep<'a> {
