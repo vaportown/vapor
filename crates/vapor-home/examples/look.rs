@@ -26,14 +26,17 @@ use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
-use vapor_home::screen::{self, Screen};
+use vapor_home::screen::{self, Effect, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
-use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex, SessionState};
+use vapor_proto::dispatch::Launched;
+use vapor_proto::home::{
+    Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Outlook, Rex, SessionState,
+};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
-     [--state uncounted|queue|offline]
+     [--state uncounted|queue|offline|prompt|started]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -175,12 +178,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("defaults", "defaults", "", "", ""),
         ("defaults-off", "defaults", "", "up space", ""),
         ("settings", "busy", "Settings", "", ""),
-        ("settings-off", "careful", "Settings", "down", ""),
+        ("settings-off", "careful", "Settings", "down down", ""),
+        ("settings-saved", "rough", "Settings", "", ""),
+        // Somebody who updates in the middle of their work.
+        ("defaults-busy", "update", "", "", ""),
     ];
     let both = [
         (40, 24, false),
         (40, 52, false),
         (40, 52, true),
+        (54, 24, false),
+        (54, 24, true),
+        (54, 40, false),
         (60, 40, false),
         (60, 40, true),
         (80, 24, false),
@@ -242,9 +251,34 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // For the README: the narrowest window with all columns, so that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
+    // The prompt at the widths of a pane in Rex.
+    let prompt = [
+        ("prompt", "prompt", "", "", ""),
+        ("prompt-models", "prompt", "", "tab", ""),
+        (
+            "prompt-levels",
+            "prompt",
+            "",
+            "tab right right right right",
+            "",
+        ),
+        ("prompt-ultra", "prompt", "", "shift+tab", ""),
+        ("prompt-names", "prompt", "", "@ s", ""),
+        ("prompt-started", "started", "", "enter", ""),
+    ];
+    let in_rex = [
+        (36, 40, false),
+        (54, 40, false),
+        (54, 24, false),
+        (54, 40, true),
+        (84, 40, false),
+        (104, 39, false),
+        (156, 82, false),
+    ];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(prompt.iter().map(|view| (view, &in_rex[..])))
         .chain(list.iter().map(|view| (view, &real[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
         .chain(missions.iter().map(|view| (view, &lists[..])))
@@ -335,7 +369,7 @@ impl Shot {
         };
         Here {
             rex,
-            startup: if matches!(self.state.as_str(), "defaults" | "key") {
+            startup: if matches!(self.state.as_str(), "defaults" | "update" | "key") {
                 Startup::Automatic
             } else {
                 Startup::Install
@@ -352,6 +386,8 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
+            "prompt" => (people(), ""),
+            "started" => (people(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
             "crowd" => (sample::many(400), ""),
             "answered" => (answered(), ""),
@@ -367,6 +403,11 @@ impl Shot {
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "defaults" => (sample::defaults(), ""),
+            "update" => {
+                let mut home = sample::busy();
+                home.settings.confirmed = false;
+                (home, "")
+            }
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
         let mut parts = screen::parts();
@@ -384,7 +425,7 @@ impl Shot {
         screen.clock(sample::NOW, 0);
         screen.resize(self.cols, self.rows);
         screen.learned(0);
-        if self.state == "defaults" {
+        if matches!(self.state.as_str(), "defaults" | "update") {
             // Nobody is asked because of what an earlier screen has saved.
             screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
         }
@@ -415,6 +456,14 @@ impl Shot {
         }
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
+        }
+        if self.state == "started" {
+            for effect in screen.effects() {
+                if let Effect::Ask(number, HomeRequest::Start { .. }) = effect {
+                    let reply = HomeReply::Started { id: "s0".into() };
+                    screen.daemon(FromDaemon::Reply(number, reply), 20_000);
+                }
+            }
         }
         // A small pane has no preview, and may not show the words.
         if let Ok((col, row)) = find(&mut screen, self.rows, &self.point)
@@ -471,6 +520,33 @@ fn uncounted() -> Home {
     let mut home = sample::busy();
     for mission in &mut home.missions {
         (mission.code, mission.fuel, mission.limit) = Default::default();
+    }
+    home
+}
+
+/// A busy day of someone who signs in with several addresses. The first session has just
+/// started on one of them.
+fn people() -> Home {
+    let mut home = sample::busy();
+    for login in &mut home.usage.logins {
+        let (name, code) = match login.name.as_str() {
+            "Claude A" => ("kim@example.com", "kim"),
+            "Claude B" => ("alex@example.com", "alx"),
+            "Codex A" => ("sam@example.com", "sam"),
+            "Codex B" => ("lee@example.com", "lee"),
+            _ => continue,
+        };
+        (login.name, login.code) = (name.into(), code.into());
+    }
+    sample::name_models(&mut home);
+    if let Some(first) = home.sessions.iter_mut().find(|s| s.id == "s0") {
+        first.login = Some("claude-b".into());
+        first.launch = Some(Launched {
+            client: Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::Max),
+            changed: false,
+        });
     }
     home
 }

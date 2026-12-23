@@ -5,10 +5,10 @@
 
 use vapor_core::codes::codes;
 use vapor_proto::home::{
-    Answer, Change, Changed, Changing, Chapter, Choice, Client, Curve, Effort, FIVE_HOURS, Family,
-    Group, Home, Live, LogKind, LogLine, Login, LoginState, Mission, MissionFuel, MissionState,
-    Model, ModelRow, Need, NeedKind, Now, Outlook, Place, PullState, Recent, Reply, Rex, Role,
-    Room, Secs, Session, SessionState, Target, Window,
+    Answer, Change, Changed, Changing, Chapter, Choice, Client, Cost, Curve, Effort, FIVE_HOURS,
+    Family, Group, Home, Live, LogKind, LogLine, Login, LoginState, Mission, MissionFuel,
+    MissionState, Model, ModelRow, Need, NeedKind, Now, Outlook, Place, PullState, Recent, Reply,
+    Rex, Role, Room, Secs, Session, SessionState, Target, Window,
 };
 use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
@@ -179,6 +179,9 @@ pub fn rough() -> Home {
     let mut home = busy();
     let records = serde_json::from_str(include_str!("sample/rough.json"));
     home.recent = records.expect("the file has this shape");
+    if let Some(quality) = &mut home.settings.quality {
+        quality.saved = Some("Opus high".into());
+    }
     let changes = [
         (
             "s0",
@@ -995,6 +998,29 @@ fn all_of(logins: &[Login]) -> Curve {
         step: HOUR,
         ahead: ahead.collect(),
         past,
+    }
+}
+
+/// OpenCode with the names that it has for its models, and one that runs on this computer.
+pub fn name_models(home: &mut Home) {
+    let row = home
+        .models
+        .iter_mut()
+        .find(|r| r.client == Client::OpenCode);
+    let Some(ModelRow { models, .. }) = row else {
+        return;
+    };
+    let mut local = models[0].clone();
+    (local.family, local.cost) = (Family::Local, Some(Cost::Local));
+    models.push(local);
+    for model in models {
+        let name = match model.family {
+            Family::Kimi => "Kimi K2.5",
+            Family::DeepSeek => "DeepSeek V3.2",
+            Family::Mistral => "Mistral Large 3",
+            _ => "Qwen3 Coder",
+        };
+        model.name = Some(name.into());
     }
 }
 
