@@ -2442,6 +2442,8 @@ async fn run_provider(
     // machine watches its pid.
     let reset_client = client.clone();
     let reset_handle = handle.clone();
+    let (open_client, open_handle) = (client.clone(), handle.clone());
+    let this_host = host_id.clone();
     let probe_client = client.clone();
     let probe_handle = handle.clone();
     let probe_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
@@ -2585,6 +2587,14 @@ async fn run_provider(
                     .block_on(reset_client.claim_reset(&account.id))
                     .ok()
             })
+            // Without an answer in time, the conversation opens as the person asked.
+            .with_open_conversations(move |id| {
+                let tasks = open_client.list_tasks();
+                let tasks = async { tokio::time::timeout(Duration::from_secs(2), tasks).await };
+                let tasks = open_handle.block_on(tasks).ok().and_then(Result::ok);
+                let mut tasks = tasks.iter().flatten();
+                tasks.any(|task| has_open(task, this_host.as_ref(), id))
+            })
             .with_claude_signed_out_callback(move |_account_id| {
                 let mut slot = probe_task_cb.lock().unwrap_or_else(|e| e.into_inner());
                 if slot
@@ -2670,6 +2680,16 @@ fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::S
     let runs = vapor_providers::model_cache::client(task.provider);
     vapor_proto::dispatch::Started::of(task)
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
+}
+
+/// Whether this session has the conversation open. A record can outlive its process.
+fn has_open(task: &vapor_proto::TaskRecord, host: Option<&vapor_proto::HostId>, id: &str) -> bool {
+    use vapor_proto::TaskState::{Exited, Failed};
+    let known = task.facets.get(vapor_proto::NATIVE_SESSION_FACET);
+    known.is_some_and(|known| known["id"] == id)
+        && !matches!(task.state, Exited | Failed)
+        && task.host_id.as_ref().is_none_or(|its| Some(its) == host)
+        && task.pid.and_then(vapor_os::process::is_alive) == Some(true)
 }
 
 /// A mission's chat stays open for the person. Workers and nested commands end on their own.
@@ -4552,6 +4572,35 @@ mod tests {
             "<harness-id>",
         ] {
             assert!(help.contains(current), "help lacks `{current}`");
+        }
+    }
+
+    /// Only a process of this machine that still runs can write into the conversation.
+    #[test]
+    fn a_session_has_its_conversation_open_while_its_process_runs() {
+        let here = HostId("here".into());
+        let runs = serde_json::json!({
+            "id": "one", "prompt": "", "title": "", "provider": "claude", "cwd": "",
+            "project": "", "rex_session": "", "state": "idle", "headline": "",
+            "created_at_secs": 1, "updated_at_secs": 1, "host_id": "here",
+            "pid": std::process::id(),
+            "facets": {vapor_proto::NATIVE_SESSION_FACET: {"id": "its-own"}},
+        });
+        let open = |field: &str, value: serde_json::Value| {
+            let mut task = runs.clone();
+            task[field] = value;
+            let task = serde_json::from_value(task).unwrap();
+            has_open(&task, Some(&here), "its-own")
+        };
+        assert!(open("state", "working".into()));
+        for (field, value) in [
+            ("state", "exited".into()),
+            ("pid", u32::MAX.into()),
+            ("pid", serde_json::Value::Null),
+            ("host_id", "elsewhere".into()),
+            ("facets", serde_json::json!({})),
+        ] {
+            assert!(!open(field, value), "{field}");
         }
     }
 
