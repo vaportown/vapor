@@ -42,6 +42,14 @@ def last_screens(folder, out):
             (out / f"last-{tape.stem}.txt").write_text(screen.text())
 
 
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
 def until(true, what, within=15):
     """Waits for a value that isn't empty, and returns it."""
     end = time.monotonic() + within
@@ -162,6 +170,8 @@ class Home:
             file = self.root / ".claude.json" if folder.name == ".claude" else folder / ".claude.json"
             projects = {os.path.realpath(self.root / f): {"hasTrustDialogAccepted": True} for f in trusts or []}
             file.write_text(json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"trial-{email}"}, "projects": projects}))
+            if self.get("title", None):
+                (folder / "settings.json").write_text('{"tui": "default"}')
         elif client == "codex":
             (folder / "auth.json").write_text("{}")
         return folder
@@ -201,9 +211,10 @@ class Home:
         return [c for c in out if c["session"]]
 
     def client(self, words, within=15):
-        """The one client whose prompt, ID, or last words contain these words."""
+        """The one client whose prompt, ID, or last words contain these words. A number is its process: an ID can hold the same digits."""
         def found():
-            hits = [c for c in self.clients() if words in json.dumps([c["pid"], c["id"], c["session"], c["first"], c["said"]], ensure_ascii=False)]
+            hits = [c for c in self.clients() if (words == c["pid"] if isinstance(words, int) else
+                                                  words in json.dumps([c["id"], c["session"], c["first"], c["said"]], ensure_ascii=False))]
             return hits[0] if len(hits) == 1 else None
         return until(found, f"no client works on “{words}”", within)
 
@@ -355,6 +366,14 @@ class Home:
         if picture:
             self.picture(picture, self.app.text())
         return text
+
+    def none_killed(self):
+        """A Claude that is killed within ten seconds of its start leaves a mark, and draws another screen the next time."""
+        for file in self.root.rglob(".claude.json"):
+            me = json.loads(file.read_text())
+            killed = [pid for pid in me.get("fullscreenBootPending", {}) if not alive(pid)]
+            if killed or "fullscreenBootStrikes" in me or "fullscreenAutoDisabled" in me:
+                raise Miss(f"a client of Claude was killed right after its start ({file.parent.name}: {', '.join(killed) or 'the next one saw it'})")
 
     def end(self):
         """Ends everything that began here."""

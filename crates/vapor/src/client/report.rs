@@ -154,6 +154,7 @@ pub(crate) fn reported(event: &PoolEvent) -> bool {
             | PoolEvent::HandoffCommitted(_)
             | PoolEvent::NativeSessionCopied(_)
             | PoolEvent::SwitchMissed(_)
+            | PoolEvent::ScreenRedrawn(_)
     )
 }
 

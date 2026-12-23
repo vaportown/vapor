@@ -14,7 +14,9 @@
 //!
 //! A question and its answer can hold a password. A session needs no token to read its own,
 //! because the daemon forgets them when it restarts and 0.7.85 sends none: the program that
-//! asks has to run in that session. Everybody can read the count.
+//! asks has to run in that session. A program can outlive the terminal or the client that it
+//! began in, and then the daemon can't place it there. So `vapor ask` can also read what it
+//! asked with the ID of its request. Everybody can read the count.
 //!
 //! Every write is refused unless it was made on this host: through a listener on
 //! another interface, nothing here changes. The person's token counts as the
@@ -46,7 +48,7 @@ use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
 use vapor_store::notifications::{ListQuery, NotificationRow, Step, StepReceipt, Write, fresh_id};
 
-use crate::connections::{from_session, not_from_a_session};
+use crate::connections::{from_session, outside_sessions};
 use crate::events_v2::{Guard, HostRule};
 use crate::home::needs;
 use crate::http::Peer;
@@ -520,6 +522,13 @@ impl IntoResponse for Refused {
     }
 }
 
+impl From<crate::connections::Refused> for Refused {
+    fn from(refused: crate::connections::Refused) -> Self {
+        let (status, message): (_, String) = refused.into();
+        refuse(status, message)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn refuse(status: StatusCode, message: impl Into<String>) -> Refused {
@@ -569,6 +578,22 @@ impl Reader {
                 "read a question in the session that asked it, or run `vapor notification` in a \
                  terminal outside every session",
             )),
+        }
+    }
+
+    /// Whether the reader shows the ID of the request that asked the question `id`. `vapor ask`
+    /// makes 32 random digits, so only the command that asked knows them. A shorter ID could be
+    /// guessed.
+    fn asked(&self, db: &VaporStore, id: &str) -> Result<bool, Refused> {
+        let shown = self
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        match shown.and_then(|v| v.strip_prefix("Bearer ")) {
+            Some(request) if request.len() >= 32 => {
+                db.notification_asked_by(id, request).map_err(unavailable)
+            }
+            _ => Ok(false),
         }
     }
 }
@@ -770,7 +795,12 @@ async fn read_record(
                 // Asked once, so that a wait goes on whatever becomes of the session.
                 let is_session = match is_session {
                     Some(known) => known,
-                    None => reader.is_session(&state, session)?,
+                    None => match reader.is_session(&state, session) {
+                        // A command can wait longer than the terminal that it began in. Its
+                        // session gets the answer too, because what it prints may go nowhere.
+                        Err(_) if reader.asked(&db, &id)? => false,
+                        known => known?,
+                    },
                 };
                 let takes = is_session
                     && get
@@ -916,11 +946,8 @@ async fn open(
                 let peer = peer.map(|p| p.0.0);
                 let named = b.session.as_deref();
                 let own = named.is_some_and(|session| from_session(state, peer, session).is_ok());
-                if !own && let Err(denied) = not_from_a_session(state, peer) {
-                    return Err(refuse(
-                        denied.into_response().status(),
-                        "a session asks only in its own name",
-                    ));
+                if !own {
+                    outside_sessions(state, peer, "a session asks only in its own name")?;
                 }
                 named
             }
@@ -1075,13 +1102,9 @@ pub(crate) async fn change(
     };
     on_pool(state, move |state, db| {
         // The person's token alone doesn't show that the person sent this.
-        if session.is_none()
-            && let Err(denied) = not_from_a_session(state, peer.map(|p| p.0.0))
-        {
-            return Err(refuse(
-                denied.into_response().status(),
-                "only the person does this, from outside a session",
-            ));
+        if session.is_none() {
+            let why = "only the person does this, from outside a session";
+            outside_sessions(state, peer.map(|p| p.0.0), why)?;
         }
         let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
         let row = found(db, &id)?;

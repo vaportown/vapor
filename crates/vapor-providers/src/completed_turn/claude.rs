@@ -14,13 +14,15 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vapor_proto::PublicTurn;
 
-use super::{CompletedTurn, MAX_PRIOR_TURNS, turn_id};
+use super::follow::KeptRows;
+use super::{CompletedTurn, MAX_PRIOR_TURNS, leaves_open, turn_id};
 use crate::claude::{
     AssistantMessage, BackgroundTracker, HELD_ROW, Inbox, arrived, extract_text_content,
     main_record, parse_claude_turn, request_text, same_answer, strip_media_from_jsonl_line,
 };
 use crate::interrupted::{
-    WINDOW_MS, claude_failed, claude_refused, claude_transient, claude_turn_failure, record_ms,
+    CONTINUE_PROMPT, WINDOW_MS, claude_failed, claude_refused, claude_transient,
+    claude_turn_failure, record_ms,
 };
 
 /// A kept row, and its number in the file.
@@ -35,7 +37,8 @@ pub(super) struct Fold {
     rows: u64,
     /// The requests of earlier exchanges, each with the last message that answered them.
     prior: VecDeque<Vec<Kept>>,
-    /// The current request, and what the person added while the agent worked on it.
+    /// The current request, and what the person added while the agent worked on it. When Vapor
+    /// told the agent to go on, also what was said until then.
     requests: Vec<Kept>,
     /// The last message with text since then.
     said: Vec<Kept>,
@@ -58,6 +61,9 @@ pub(super) struct Fold {
     asked: HashSet<String>,
     /// What the client holds beside the rows: work that runs, and messages that wait.
     jobs: BackgroundTracker,
+    /// Shells and monitors that an earlier request left running. One can be a server that
+    /// never ends, so no answer waits for them.
+    left: HashSet<String>,
     inbox: Inbox,
 }
 
@@ -82,9 +88,9 @@ pub(crate) fn has_turn(rows: &str) -> bool {
     fold.last.is_some() || !fold.newest.is_empty()
 }
 
-impl Fold {
+impl KeptRows for Fold {
     /// Takes in the next whole row.
-    pub(super) fn push(&mut self, line: &str) {
+    fn push(&mut self, line: &str) {
         let line = line.trim();
         if line.is_empty() || is_bookkeeping(line) {
             return;
@@ -98,6 +104,36 @@ impl Fold {
         }
     }
 
+    /// The kept rows in the file's order.
+    fn text(&self) -> String {
+        let jobs: Vec<_> = (self.jobs.running().iter())
+            .filter(|job| !self.left.contains(&job.id))
+            .collect();
+        let waiting = self.inbox.waiting();
+        let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
+            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
+            (u64::MAX, row.to_string().into())
+        });
+        // Where one row is kept twice, the later copy is the fuller one.
+        let rows: BTreeMap<u64, &str> = (held.iter().chain(&self.last).chain(&self.work))
+            .chain(self.waiting.iter().map(|(row, _)| row))
+            .chain(self.prior.iter().flatten())
+            .chain(&self.requests)
+            .chain(&self.newest)
+            .chain(self.failures.iter().map(|(_, row)| row))
+            .chain(&self.forms)
+            .map(|(at, row)| (*at, &**row))
+            .collect();
+        let mut text = String::with_capacity(rows.values().map(|row| row.len() + 1).sum());
+        for row in rows.values() {
+            text.push_str(row);
+            text.push('\n');
+        }
+        text
+    }
+}
+
+impl Fold {
     fn observe(&mut self, row: &Value, line: &str) {
         self.jobs.observe(row);
         // A helper agent's rows say nothing about the conversation itself.
@@ -193,10 +229,12 @@ impl Fold {
             }
             return;
         }
-        let mut exchange = std::mem::take(&mut self.requests);
-        exchange.append(&mut self.said);
-        if !exchange.is_empty() {
-            self.prior.push_back(exchange);
+        self.requests.append(&mut self.said);
+        // Words to go on are about the request before them. However often a server fails, they
+        // never push that request out.
+        let goes_on = (request.as_deref()).is_some_and(|text| text.starts_with(CONTINUE_PROMPT));
+        if !goes_on && !self.requests.is_empty() {
+            self.prior.push_back(std::mem::take(&mut self.requests));
         }
         if self.prior.len() > MAX_PRIOR_TURNS {
             self.prior.pop_front();
@@ -204,10 +242,13 @@ impl Fold {
         let kept = self.keep(row, true);
         self.last = Some(kept.clone());
         self.requests.push(kept);
-        // The person's next request takes back every question before it.
+        // The person's next request takes back every question before it, and leaves the servers
+        // of the last one alone.
         if request.is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text)) {
             self.forms.clear();
             self.asked.clear();
+            let left = self.jobs.running().iter().filter(|job| !job.is_agent());
+            self.left.extend(left.map(|job| job.id.clone()));
         }
     }
 
@@ -240,31 +281,6 @@ impl Fold {
 
     fn keep_whole(&self, line: &str) -> Kept {
         (self.rows, strip_media_from_jsonl_line(line).into())
-    }
-
-    /// The kept rows in the file's order.
-    pub(super) fn text(&self) -> String {
-        let (jobs, waiting) = (self.jobs.running(), self.inbox.waiting());
-        let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
-            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
-            (u64::MAX, row.to_string().into())
-        });
-        // Where one row is kept twice, the later copy is the fuller one.
-        let rows: BTreeMap<u64, &str> = (held.iter().chain(&self.last).chain(&self.work))
-            .chain(self.waiting.iter().map(|(row, _)| row))
-            .chain(self.prior.iter().flatten())
-            .chain(&self.requests)
-            .chain(&self.newest)
-            .chain(self.failures.iter().map(|(_, row)| row))
-            .chain(&self.forms)
-            .map(|(at, row)| (*at, &**row))
-            .collect();
-        let mut text = String::with_capacity(rows.values().map(|row| row.len() + 1).sum());
-        for row in rows.values() {
-            text.push_str(row);
-            text.push('\n');
-        }
-        text
     }
 }
 
@@ -348,9 +364,12 @@ fn slim(row: &Value, words: bool) -> Value {
     ) {
         kept["content"] = row["content"].clone();
     }
-    if words && row["type"] == "attachment" {
-        kept["attachment"] = json!({"type": "queued_command", "commandMode": "prompt",
-            "prompt": request_text(row)});
+    if row["type"] == "attachment" {
+        kept["attachment"] = if words {
+            json!({"type": "queued_command", "commandMode": "prompt", "prompt": request_text(row)})
+        } else {
+            pick(&row["attachment"], &["type"])
+        };
     }
     let message = &row["message"];
     if message.is_object() {
@@ -415,22 +434,24 @@ pub fn claude_completed_turn(transcript: &str) -> Option<CompletedTurn> {
     let mut earlier_requests = Vec::new();
     let mut joined = true;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
-    for (_, row) in &rows[parts..] {
+    for (line, row) in &rows[parts..] {
         if prior_rev.len() >= MAX_PRIOR_TURNS {
             break;
         }
-        if let Some(text) = request_text(row) {
+        if let Some(request) = request_text(row) {
             // What the person added while the agent worked belongs to the request before it.
             let current = joined;
-            joined &= row["type"] == "attachment";
+            joined = joined
+                && (row["type"] == "attachment"
+                    || leaves_open(claude_turn_failure, &text, line, &request));
             if user_prompt.is_none() {
-                user_prompt = Some(text);
+                user_prompt = Some(request);
             } else if current {
-                earlier_requests.push(text);
+                earlier_requests.push(request);
             } else {
                 prior_rev.push(PublicTurn {
                     role: "user".into(),
-                    text,
+                    text: request,
                 });
             }
         } else if user_prompt.is_some()
@@ -799,6 +820,9 @@ pub(super) mod tests {
                 "stopped",
                 json!({"task_id": "job1", "task_type": "local_bash"}),
             ),
+            request(
+                "<task-notification>\n<task-id>job0</task-id>\n<task-id>job1</task-id>\n<status>stopped</status>\n<summary>2 background shell commands didn't finish.</summary>\n</task-notification>",
+            ),
         ] {
             assert!(!running(std::slice::from_ref(&end)), "{end}");
         }
@@ -812,6 +836,65 @@ pub(super) mod tests {
             ),
         ] {
             assert!(running(std::slice::from_ref(&other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_agent_that_a_message_woke_up_runs_until_its_next_notice() {
+        let ended = NOTICE.replace("job1", "one");
+        let rows = [
+            request("Review it."),
+            call("a", "Agent", json!({"prompt": "Read the change."})),
+            result(
+                "a",
+                "started",
+                json!({"agentId": "one", "status": "async_launched"}),
+            ),
+            request(&ended),
+            call("m", "SendMessage", json!({"to": "one"})),
+            result(
+                "m",
+                "Resuming the agent.",
+                json!({"success": true, "resumedAgentId": "one"}),
+            ),
+            request(&ended),
+        ];
+        for (seen, runs) in [(3, true), (4, false), (6, true), (7, false)] {
+            let rows = [&rows[..seen], &[answer("Two findings.")]].concat();
+            let turn = claude_completed_turn(&text(&rows)).unwrap();
+            assert_eq!(turn.has_active_background, runs, "after {seen} rows");
+        }
+    }
+
+    #[test]
+    fn an_answer_waits_for_an_earlier_requests_agent_but_not_for_its_server() {
+        let running = |rows: &[Value]| {
+            let turn = claude_completed_turn(&text(rows)).unwrap();
+            turn.has_active_background
+        };
+        for (tool, outcome, waits) in [
+            ("Bash", json!({"backgroundTaskId": "job1"}), false),
+            ("Monitor", json!({"taskId": "job1"}), false),
+            (
+                "Agent",
+                json!({"agentId": "job1", "status": "async_launched"}),
+                true,
+            ),
+        ] {
+            let rows = [
+                request("Show me the page."),
+                call("c", tool, json!({"run_in_background": true})),
+                result("c", "started", outcome),
+                answer("Here it is."),
+                request("Now test it."),
+                answer("All tests pass."),
+            ];
+            assert!(running(&rows[..4]), "{tool}");
+            assert_eq!(running(&rows), waits, "{tool}");
+            // Vapor's word to go on is no request of its own.
+            let go_on = request(crate::interrupted::CONTINUE_PROMPT);
+            let rows = [&rows[..3], &[go_on, answer("It still runs.")]].concat();
+            assert!(running(&rows), "{tool}");
         }
     }
 

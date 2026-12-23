@@ -14,7 +14,7 @@ without one it works for three seconds and says "Done.".
 `Home.tell` replaces the steps while it runs.
 
 Who is signed in and how much is used comes from trial.json in the login's own folder."""
-import base64, codecs, datetime, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
+import base64, codecs, contextlib, datetime, fcntl, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
 HOME = os.environ["HOME"]
@@ -47,6 +47,24 @@ def save(what, path):
     with open(f"{path}.{os.getpid()}", "w") as f:
         json.dump(what, f)
     os.replace(f.name, path)
+
+
+@contextlib.contextmanager
+def profile():
+    """Claude's .claude.json, for one client after the other."""
+    with open(f"{X}/profile.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        me = read(PROFILE, {})
+        yield me
+        save(me, PROFILE)
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
 
 
 def repository():
@@ -105,6 +123,11 @@ MODELS = {
 EFFORT = next((a.split("=", 1)[1].strip(chr(34)) for a in sys.argv if a.startswith("model_reasoning_effort=")), "high")
 LEVELS = {"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
           "agy": ["low", "medium", "high", "xhigh"]}
+
+
+# Claude Code writes both into its conversation: the level with each answer, and a row of its own when a turn starts with ultracode.
+LEVEL = next((b for a, b in zip(sys.argv, sys.argv[1:]) if a == "--effort"), "medium")
+ULTRACODE = any('"ultracode":true' in b.replace(" ", "") for a, b in zip(sys.argv, sys.argv[1:]) if a == "--settings")
 
 
 def reset(key, other):
@@ -328,7 +351,8 @@ def sign_in():
     LOGIN.update({"email": "ana@example.com", **LOGIN, **person, "signed_in": True})
     json.dump(LOGIN, open(f"{CFG}/trial.json", "w"))
     if NAME == "claude":
-        save({**read(PROFILE, {}), "oauthAccount": {"emailAddress": LOGIN["email"], "accountUuid": f"trial-{LOGIN['email']}"}}, PROFILE)
+        with profile() as me:
+            me["oauthAccount"] = {"emailAddress": LOGIN["email"], "accountUuid": f"trial-{LOGIN['email']}"}
     print("Login successful.")
     return 0
 
@@ -405,6 +429,10 @@ class Client:
         self.helpers, self.shell, self.held_back, self.whose, self.reports, self.reported = [], None, False, None, False, ""
         self.code, self.size = None, None
         self.hook, self.unheard, self.slow = None, [], 0
+        self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
+        self.columns, self.moves, self.framed = [], True, False
+        if NAME == "claude" and not self.old:
+            self.title = read(f"{X}/title.json", "")  # As if the person had typed /rename.
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
         self.model = opt("--model", "-m", default={"claude": "opus", "codex": "gpt-6.2-astra", "agy": "gemini-4-carbon-medium"}[NAME])
 
@@ -459,7 +487,12 @@ class Client:
                 "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": release(self.model),
                 "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
                 "usage": {"input_tokens": 1200, "output_tokens": 180, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}
-            rows = [self.owner(), row] if new else [row]
+            named = [{"type": "custom-title", "customTitle": self.title, "sessionId": self.id}] if self.title else []
+            rows = [self.owner(), *named, row] if new else [row]
+            if who == "user" and ULTRACODE:
+                rows.insert(-1, self.row(type="attachment", attachment={"type": "ultra_effort_enter"}))
+            elif who != "user":
+                row.update({"perTurnEffort": LEVEL, **({} if limit else {"effort": LEVEL})})
             if limit:
                 row.update({"isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429, "apiError": "usage_limit_reached",
                             "message": {"model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": text}]}})
@@ -656,24 +689,28 @@ class Client:
                 if not chosen:
                     self.code = 1
                     return
-                v = read(PROFILE)
-                v["projects"].setdefault(root, {})["hasTrustDialogAccepted"] = True
-                save(v, PROFILE)
+                with profile() as me:
+                    me["projects"].setdefault(root, {})["hasTrustDialogAccepted"] = True
                 self.come_up()
             what = "folder" if root == CWD else "repository"
             beside = [f"Opened from {CWD}"] if top != root and not top.startswith(f"{root}/") else []
             return self.asks(lambda w: ["", "─" * w, *folded(w, " ", f"Trust this {what}?", "", root, *beside, "", "Files here can run code without "
                                                              "asking. Learn more: https://code.claude.com/docs/en/permissions", "")],
                              ["No, exit", f"Yes, I trust this {what}"], 0, " Enter to confirm · Esc to cancel", yes)
+        if NAME == "claude" and self.whole is None:
+            self.take_screen()
         if NAME == "claude" and self.old and self.whose not in (None, self.owner()["accountUuid"]):
+            # An organization with a name of its own stands behind the address.
+            me += f" ({LOGIN['organization']})" if "organization" in LOGIN else ""
+            rule = "▔" if self.whole else "─"
             def other(chosen):
                 if chosen < 2:
                     self.code = 1
                     return
-                self.asks(lambda w: ["▔" * w, *folded(w, "  ", f"Copy this session to {me}?", "", "Continuing this conversation in a new account shares "
-                                                      "its history, including the files that Claude read, with that account.", "")],
-                          ["Continue", "Go Back"], 1, "  enter to confirm · esc to cancel", lambda back: self.come_up() if back else self.copy())
-            return self.asks(lambda w: ["▔" * w, *folded(w, "  ", "This session belongs to another account", "", "Started as    another account",
+                self.asks(lambda w: [rule * w, *folded(w, "  ", f"Copy this session to {me}?", "", "Continuing this conversation in a new account shares "
+                                                       "its history, including the files that Claude read, with that account.", "")],
+                          ["Continue", "Go Back"], 1, "  enter to confirm · esc to cancel", lambda back: self.come_up() if back else self.copy(me))
+            return self.asks(lambda w: [rule * w, *folded(w, "  ", "This session belongs to another account", "", "Started as    another account",
                                                          f"Logged in as  {me}", "")],
                              ["Exit Claude Code", "Change login", f"Copy to {me} and continue"], 0, "  enter to confirm · esc to exit", other)
         self.go("idle")
@@ -685,7 +722,51 @@ class Client:
         self.question, self.pointer = (head, choices, safe, hint, chosen), safe
         self.go("question")
 
-    def copy(self):
+    def take_screen(self):
+        """Claude Code has two screens: the classic one goes on below what the terminal shows, and the other one takes the whole terminal.
+        A start with the whole one leaves a mark for ten seconds. A client that is killed before that leaves it for good. The next start
+        finds it and is classic, and after the second time every start is."""
+        version, env = VERSION.split()[0], lambda name: os.environ.get(name) == "1"
+        if env("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN") or env("CLAUDE_CODE_NO_FLICKER"):
+            self.whole = not env("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN")
+        elif read(f"{CFG}/settings.json", {}).get("tui") == "default":
+            self.whole = False
+        else:
+            with profile() as me:
+                marks = me.pop("fullscreenBootPending", {})
+                left = {pid: mark for pid, mark in marks.items() if alive(pid)}
+                killed, strikes = len(marks) - len(left), me.get("fullscreenBootStrikes", {}).get("count", 0)
+                if killed and strikes + killed > 1:
+                    me.pop("fullscreenBootStrikes", None)
+                    me["fullscreenAutoDisabled"] = {"version": version, "at": int(time.time() * 1000), "strikes": 2}
+                    self.above = ("Claude Code's fullscreen renderer has repeatedly failed to start on this machine, so it has been turned off here. "
+                                  "Run /tui fullscreen to try it again (this also resets after an update).")
+                elif killed:
+                    me["fullscreenBootStrikes"] = {"count": 1, "version": version}
+                    self.above = ("Claude Code's fullscreen renderer didn't finish starting last time on this machine, so this launch is using the classic "
+                                  "renderer. It will try fullscreen again next launch; /tui classic keeps the classic renderer.")
+                self.whole = not killed and me.get("fullscreenAutoDisabled", {}).get("version") != version
+                if self.whole:
+                    left[str(os.getpid())] = {"startedAt": int(time.time() * 1000), "version": version, "host": "trial", "platform": "macos"}
+                    self.marked = time.time() + 10
+                if left:
+                    me["fullscreenBootPending"] = left
+        note("screen", whole=self.whole, above=self.above)
+        if self.whole:
+            self.last = None
+        os.write(1, b"\x1b[?2031h\x1b[?1004h" + (b"\x1b[?1049h\x1b[2J\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h" if self.whole else b""))
+
+    def unmark(self, good):
+        """After ten seconds, or at an end of its own. Then the earlier failure is forgotten only after a good start."""
+        self.marked = None
+        with profile() as me:
+            me.get("fullscreenBootPending", {}).pop(str(os.getpid()), None)
+            if not me.get("fullscreenBootPending"):
+                me.pop("fullscreenBootPending", None)
+            if good:
+                me.pop("fullscreenBootStrikes", None)
+
+    def copy(self, to):
         """The conversation goes on under a new ID and in a file of its own. The old one stays as it is."""
         rows = [r for r in map(json.loads, open(self.record())) if "uuid" in r]
         old, self.id = self.id, str(uuid.uuid4())
@@ -693,7 +774,7 @@ class Client:
         self.keep(self.record(), [self.owner(), *({**r, "sessionId": self.id, "forkedFrom": {"sessionId": old, "messageUuid": r["uuid"]}} for r in rows),
                                   {"type": "custom-title", "customTitle": self.title, "sessionId": self.id}])
         self.whose = self.owner()["accountUuid"]
-        self.said.append(("copied", f"Copied to {LOGIN['email']}. The original stays with the account that started it."))
+        self.said.append(("copied", f"Copied to {to}. The original stays with the account that started it."))
         note("copied", old=old, new=self.id)
         self.come_up()
 
@@ -741,9 +822,11 @@ class Client:
 
     def report(self):
         """What it says about the conversation itself. While helpers work, a refusal and its menu aren't in there."""
-        if self.question:
+        if not self.reports:
             return
-        if self.helpers or self.state not in ("idle", "limit"):
+        if self.question or self.menu:
+            now = f"blocked:msg={coded('dialog open')}"
+        elif self.helpers or self.state not in ("idle", "limit"):
             now = "working"
         elif self.limited:
             now = f"error:msg={coded(self.said[-1][1])}" if time.time() < self.since + 0.6 else f"blocked:msg={coded('dialog open')}" if self.pointer >= 0 else None
@@ -758,8 +841,10 @@ class Client:
     # The screen
 
     def rows(self, w):
-        rule = "─" * w
-        lines = []
+        """The conversation, and the panel below it: the prompt, a request, or a question. The classic screen has the title of the
+        conversation right under a panel that asks something."""
+        rule, title = "─" * w, [self.title_rule(w)] if self.title and self.whole is False else []
+        lines = [*textwrap.wrap(self.above, w), ""] if self.above else []
         for who, text in self.said:
             mark = "  ⎿  " if who == "note" else "∷ " if who == "copied" else {"claude": ("❯ ", "⏺ "), "codex": ("› ", "• "), "agy": ("> ", "● ")}[NAME][who != "user"]
             if who == "note" and lines:
@@ -771,18 +856,23 @@ class Client:
         if self.question:
             head, choices, _, hint, _ = self.question
             pad = hint[:len(hint) - len(hint.lstrip())]
-            return ([] if pad == " " else lines) + head(w) + [f"{pad}{'❯' if i == self.pointer else ' '} {c}" for i, c in enumerate(choices)] + ["", hint]
+            trust = pad == " "
+            return [] if trust else lines, [*head(w), *(f"{pad}{'❯' if i == self.pointer else ' '} {c}" for i, c in enumerate(choices)),
+                                            *([""] if trust else ["", ""]), hint, *title]
         if self.menu:
-            return lines + self.ask(w)
+            return lines, self.ask(w) + title
         if self.helpers and self.state != "work":
             n = len(self.helpers)
             lines += [f"✻ Waiting for {n} background agent{'s' * (n > 1)} to finish", ""]
         if self.limited:
-            return lines + ["Background update waiting while this panel is open"] * self.held_back + self.at_limit(w)
-        work = self.state == "work"
+            if NAME == "claude" and self.pointer < 0 and "hit your" in self.said[-1][1]:
+                lines += [f"∷ Usage limit reached · set to continue automatically at {self.clock()}", ""]
+            return lines + ["Background update waiting while this panel is open"] * self.held_back, self.at_limit(w) + (title if self.pointer >= 0 else [])
+        work, above = self.state == "work", len(lines)
         if NAME == "claude":
             if work:
                 lines += [f"✽ {self.words or 'Thinking'}… ({secs}s · ↓ 1.2k tokens)", ""]
+            above = len(lines)
             beside = len(self.helpers) + bool(self.shell)
             lines += [self.title_rule(w), *self.box(w), rule, "  esc to interrupt" if work else f"  {beside} background task{'s' * (beside > 1)} · ↓ to manage" if beside else "  ? for shortcuts"]
             lines += ["  ⏺ main"] * bool(self.helpers) + [f"  ◯ general-purpose  {name}" for _, _, name in self.helpers]
@@ -795,11 +885,11 @@ class Client:
                 lines += [f"{'⣾⣽⣻⢿⡿⣟⣯⣷'[secs % 8]}  Generating..."]
             left = "esc to cancel" if work else "? for shortcuts"
             lines += [rule, *self.box(w), rule, f"{left}{'auto · Gemini 4 Carbon · medium':>{max(33, min(w, 60) - len(left))}}"]
-        return lines
+        return lines[:above], lines[above:]
 
     def title_rule(self, w):
-        """The rule above Claude's prompt has the title of a copied conversation."""
-        title = self.title if len(self.title) < w - 3 else self.title[:w - 5] + "…"
+        """The rule above Claude's prompt has the title of the conversation, if somebody or the copy gave it one."""
+        title = self.title if len(self.title) <= w - 3 else self.title[:w - 4] + "…"
         return f"{'─' * (w - len(title) - 3)} {title} ─" if title else "─" * w
 
     def box(self, w):
@@ -810,7 +900,7 @@ class Client:
 
     def choices(self):
         what = self.menu["command"].split()[0]
-        return {"claude": ["Yes", f"Yes, and don't ask again for {what} commands in this project", "No"],
+        return {"claude": ["Yes", f"Yes, and don’t ask again for: {what} *", "Yes, and switch to auto mode · auto mode handles these prompts for you", "No"],
                 "codex": ["Yes, proceed (y)", f"Yes, and don't ask again for commands that start with `{what}` (p)", "No, and tell Codex what to do differently (esc)"],
                 "agy": ["Yes, run command", f"Yes, and always allow in this conversation for commands that start with '{what}'",
                         f"Yes, and always allow for commands that start with '{what}' (Persist to settings.json)", "No, cancel"]}[NAME]
@@ -820,26 +910,28 @@ class Client:
         pick = "❯" if NAME == "claude" else "›" if NAME == "codex" else ">"
         rows = [f"{pick if i == self.pointer else ' '} {i + 1}. {c}" for i, c in enumerate(self.choices())]
         if NAME == "claude":
-            return ["─" * w, " Bash command"] + ([f" {why}"] if why else []) + [dots] + [f" {c}" for c in command] + [
-                dots, " Do you want to proceed?"] + [f" {r}" for r in rows] + [" Tab to amend · Esc to cancel"]
+            return ["─" * w, " Bash command"] + ([f" {why}"] if why else []) + ["", dots] + [f" {'│ ' * (len(command) > 1)}{c}" for c in command] + [
+                dots, "", " Do you want to proceed?"] + [f" {r}" for r in rows] + ["", " tab to amend · esc to cancel"]
         if NAME == "codex":
             return ["  Would you like to run the following command?", ""] + ([f"  Reason: {why}", ""] if why else []) + [
                 f"  {'$ ' if i == 0 else '  '}{c}" for i, c in enumerate(command)] + [""] + rows + ["", "  Press enter to confirm or esc to cancel"]
         return ["Command", "─" * w, "", "Requesting permission for:"] + [f"   {c}" for c in command] + ["", "Run this command?"] + rows + [
             "", "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command", "esc to cancel         auto · Gemini 4 Carbon · medium"]
 
-    def at_limit(self, w):
+    def clock(self):
         at = datetime.datetime.fromtimestamp(self.limited)
         clock = at.strftime("%I:%M%p").lstrip("0").lower().replace(":00", "")
-        if self.limited - time.time() > 43200:
-            clock = f"{at:%b} {at.day} at {clock}"
+        return f"{at:%b} {at.day} at {clock}" if self.limited - time.time() > 43200 else clock
+
+    def at_limit(self, w):
+        at, clock = datetime.datetime.fromtimestamp(self.limited), self.clock()
         if NAME == "claude":
             if self.pointer < 0:
-                unasked = [f"∷ Usage limit reached · set to continue automatically at {clock}", ""] if "hit your" in self.said[-1][1] else []
-                return unasked + [self.title_rule(w), *self.box(w), "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
-                                  f"    Continuing automatically at {clock} · esc to cancel · /usage-credits to continue now"]
+                return [self.title_rule(w), *self.box(w), "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
+                        f"    Continuing automatically at {clock} · esc to cancel · /usage-credits to continue now",
+                        "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents"]
             rows = ["Stop and wait for limit to reset", f"Wait here, then continue automatically at {clock}", "Switch to usage credits"]
-            return ["▔" * w, "  What do you want to do?", ""] + [f"  {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
+            return [("▔" if self.whole else "─") * w, "  What do you want to do?", ""] + [f"  {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
                 "", "  enter to confirm · esc to cancel"]
         if NAME == "codex":
             day = f"{at:%b} {at.day}{'th' if 10 < at.day < 14 else {1: 'st', 2: 'nd', 3: 'rd'}.get(at.day % 10, 'th')}, {at.year} " if self.limited - time.time() > 43200 else ""
@@ -856,10 +948,14 @@ class Client:
             w, h = os.get_terminal_size(1)
         except OSError:
             w, h = 80, 24
-        lines = [line[:w] for line in self.rows(w)][-h:]
+        lines, panel = self.rows(w)
+        if NAME == "claude":
+            panel = self.cut(panel, h if self.whole else h - 1) if self.menu else panel
+            return self.fill([line[:w] for line in lines], [line[:w] for line in panel], w, h) if self.whole else self.go_on([line[:w] for line in lines + panel], w, h)
+        lines = [line[:w] for line in lines + panel][-h:]
         # Like the real clients: a frame is one unit, and only the lines that differ are written.
         # A new size draws everything again.
-        had = getattr(self, "last", None)
+        had = self.last
         if had is None or had[0] != (w, h):
             body = "\x1b[2J" + "".join(f"\x1b[{i + 1};1H{line}" for i, line in enumerate(lines))
         else:
@@ -868,9 +964,94 @@ class Client:
                            if i >= len(old) or i >= len(lines) or old[i] != lines[i])
         if body:
             self.last = ((w, h), lines)
-            data = f"\x1b[?2026h{body}\x1b[{len(lines)};1H\x1b[?2026l".encode()
-            while data:
-                data = data[os.write(1, data):]
+            self.put(f"\x1b[?2026h{body}\x1b[{len(lines)};1H\x1b[?2026l")
+
+    def cut(self, panel, room):
+        """A request of Claude that is taller than the terminal shows its end, and how many rows are missing."""
+        foot = 1 if self.whole or not self.title else 2
+        body, keep = panel[:-foot - 1], max(0, room - foot - 1)
+        return panel if len(panel) <= room else [*body[len(body) - keep:], f" ↑ {len(body) - keep} more lines", *panel[-foot:]]
+
+    def put(self, text):
+        data = text.encode()
+        while data:
+            data = data[os.write(1, data):]
+
+    def cursor(self, lines, w):
+        """The row and the column where Claude leaves it: at the pointer of a question, or behind the draft."""
+        row = max((i for i, line in enumerate(lines) if line.lstrip().startswith("❯")), default=len(lines) - 1)
+        if self.question or self.menu or self.limited and self.pointer >= 0:
+            return row, lines[row].find("❯") + 1 or 1
+        box = self.box(w)
+        return row + len(box) - 1, min(w, len(box[-1]) + 1)
+
+    def fill(self, lines, panel, w, h):
+        """The screen that takes the whole terminal: the conversation at the top, the panel down to the last row. A frame is one unit, and
+        only the letters that differ are written. If the terminal has told the truth about its cursor, the rule of a panel that gets smaller
+        moves down first, by one delete and one insert. Who can't follow that has a wrong picture from then on."""
+        room = max(0, h - len(panel))
+        lines = ["", *lines][-room:] if room else []
+        lines = (lines + [""] * (room - len(lines)) + panel)[-h:]
+        size, old = self.last or ((w, h), [""] * h)
+        body, split, self.split = "", self.split, room
+        y, x = -1, 0  # Where the cursor is, if that is known.
+        if size != (w, h):
+            body, old, y = "\x1b[2J\x1b[H", [""] * h, 0
+        elif self.moves and 0 < split < room < h and old[split][:9] == "▔" * 9 == lines[room][:9]:
+            n = room - split
+            body, y = f"\x1b[{split + 2}H\x1b[{n}M\x1b[A\x1b[{n}L", split
+            old = old[:split] + [""] * n + [old[split]] + old[split + 1 + n:]
+            note("moves rows", rows=n)
+        for i, (line, was) in enumerate(zip(lines, old)):
+            if line != was:
+                same = len(os.path.commonprefix([line, was]).rstrip(" ") and os.path.commonprefix([line, was]))
+                if same or i < y or y < 0:
+                    body += f"\x1b[{i + 1};{same + 1}H" if same else f"\x1b[{i + 1}H"
+                elif i > y:
+                    body += "\r" * (x > 0) + (f"\x1b[{i - y}B" if i - y > 1 else "\x1b[B")
+                body += line[same:] + "\x1b[K" * (len(line) < len(was))
+                y, x = i, len(line)
+        if body:
+            self.last = (w, h), lines
+            row, column = self.cursor(lines, w)
+            self.put(f"\x1b[?2026h{body}\x1b[{row + 1};{column}H\x1b[?2026l")
+
+    def go_on(self, lines, w, h):
+        """The classic screen knows no row by its number. It goes back to the first row that differs and writes from there on, in one frame if
+        the terminal knows frames. What has left the terminal at the top doesn't come back: a change up there writes everything again, and so
+        does a new size."""
+        lines = [*lines, ""]
+        size, old = self.last or ((w, h), [])
+        if (size, old) == ((w, h), lines):
+            return
+        start = next((i for i, (a, b) in enumerate(zip(old, lines)) if a != b), len(lines))
+        start = max(0, min(start, len(old) - 1, len(lines) - 1))
+        if size != (w, h) or start < self.top:
+            data, start, old, self.top = "\x1b[2J\x1b[3J\x1b[H", 0, [], 0
+        else:
+            data = self.up(self.at - start) + "\r"
+        gone = max(0, len(old) - len(lines))
+        data += "\r\n".join(line + "\x1b[K" * (len(line) < w) for line in lines[start:]) + "\r\n\x1b[K" * gone + self.up(gone)
+        self.last = (w, h), lines
+        row, column = self.cursor(lines, w)
+        self.top = max(self.top, len(lines) - h)
+        self.at = max(row, self.top)
+        data += f"\x1b[{column}G{self.up(len(lines) - 1 - self.at)}"
+        self.put(f"\x1b[?2026h{data}\x1b[?2026l" if self.framed else data)
+
+    def ask_terminal(self):
+        """After its first frame Claude asks for the terminal's name, and whether it takes reports and frames. Then it writes some signs into
+        the row of the cursor and asks after each where the cursor is, and draws that row again. If an answer isn't true, it never moves rows.
+        Without any answer nobody knows what it does, so here it moves them: that is harder to follow."""
+        self.put("\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c\x1b[?2026$p\x1b[c")
+        (w, _), lines = self.last
+        row, column = self.cursor(lines, w)
+        signs = "".join(f"\x1b[16G {sign}\x1b[6n" for sign in "─ é ❤️ 1️⃣ 🇯🇵 👩🏽‍❤️‍💋‍👨🏿 🥱 🫠 🩷 🫩 🫪".split())
+        self.put(f"\r\x1b[2K{signs}\x1b[16G ─\x1b[2b\x1b[6n\x1b[16G \x1b[6n\x1b[c\r\x1b[2K{lines[row]}\x1b[{column}G")
+
+    @staticmethod
+    def up(rows):
+        return f"\x1b[{rows}A" if rows > 0 else f"\x1b[{-rows}B" if rows else ""
 
     # What happens
 
@@ -1046,8 +1227,8 @@ class Client:
                 self.pointer = (self.pointer + (1 if k == "down" else -1)) % 3
             elif k == "enter" and self.pointer == 1:
                 self.pointer = -1
-                self.said += [("user", "/rate-limit-options"), ("note", "Claude Code will continue automatically when the limit resets. "
-                                                                        "Keep this session open; it may still pause for permission prompts.")]
+                self.said += [("user", "/rate-limit-options"), ("note", f"Claude Code will continue automatically at {self.clock()}. Keep this "
+                                                                        "session open; it may still pause for permission prompts.")]
             elif k in ("enter", "esc"):
                 self.steps = []
                 self.next()
@@ -1103,8 +1284,16 @@ class Client:
             m = re.match(r"\x1b(\[[0-9;:<>=?]*[ -/]*[@-~]|O.|[\]_P].*?(\x07|\x1b\\))", s, re.S)
             if m:
                 self.reports = self.reports or m[0].startswith("\x1b]7501;?:")
+                self.framed = self.framed or re.fullmatch(r"\x1b\[\?2026;[123]\$y", m[0]) is not None
+                if place := re.fullmatch(r"\x1b\[\d+;(\d+)R", m[0]):
+                    self.columns.append(int(place[1]))
+                    if len(self.columns) == 13:
+                        self.moves = self.columns == [18] * 2 + [19] * 9 + [20, 17]
+                        note("terminal", columns=self.columns, moves=self.moves, framed=self.framed)
                 self.keys = s[m.end():]
                 continue
+            if re.fullmatch(r"\x1b(\[[0-9;:<>=?]*[ -/]*|[\]_P].*)", s, re.S):
+                return  # The rest of an answer of the terminal is on its way.
             if s[0] == "\x1b":
                 self.keys = s[1:]
                 self.key("esc")
@@ -1145,11 +1334,9 @@ class Client:
         signal.signal(signal.SIGWINCH, lambda *_: None)
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(sig, lambda n, _: (note("signal", signal=signal.Signals(n).name), setattr(self, "code", 128 + n)))
-        old = termios.tcgetattr(0)
+        old, asked = termios.tcgetattr(0), None
         tty.setraw(0)
         os.write(1, b"\x1b[?2004h")
-        if NAME == "claude" and read(f"{X}/reports.json"):
-            os.write(1, b"\x1b]7501;?\x07")
         if self.old:
             self.load()
             if NAME == "codex" and self.code is None:
@@ -1164,19 +1351,24 @@ class Client:
             while self.code is None:
                 self.tell()
                 self.draw()
+                if self.whole is not None and not asked:
+                    asked = True
+                    self.ask_terminal()
                 self.report()
                 wait = 1 - time.time() % 1
                 # Claude Code goes on by itself a little more than a minute after the reset.
                 until = self.limited + 71 if self.limited and self.pointer < 0 else self.until
-                if self.helpers:
-                    until = min(until or self.helpers[0][0], self.helpers[0][0])
+                if self.marked and time.time() >= self.marked:
+                    self.unmark(good=True)
+                for at in (self.marked, *(ends for ends, _, _ in self.helpers[:1])):
+                    until = min(until or at, at) if at else until
                 if until:
                     wait = min(wait, max(0, until - time.time()))
                 ready, _, _ = select.select([0, wake_r, s] + ([self.child.stdout] if self.child else []) + (
                     [self.hook.stdout] if self.hook else []), [], [], wait)
                 if wake_r in ready:
                     os.read(wake_r, 64)
-                    self.last = None
+                    self.last = self.last and ((0, 0), self.last[1])
                 if 0 in ready:
                     data = os.read(0, 65536)
                     if not data:
@@ -1209,8 +1401,11 @@ class Client:
                 if left:
                     left.terminate()
             os.unlink(door)
+            if self.marked:
+                time.sleep(0.3)  # Right after its start it needs that long to end, and only then the mark is gone.
+                self.unmark(good=False)
             termios.tcsetattr(0, termios.TCSANOW, old)
-            os.write(1, b"\x1b[?2004l\r\n")
+            os.write(1, b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l" * bool(self.whole) + b"\x1b[?1004l\x1b[?2031l\x1b[?2004l\r\n")
             note("ended", code=self.code)
         return self.code
 
