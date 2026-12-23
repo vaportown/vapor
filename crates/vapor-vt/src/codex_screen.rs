@@ -1935,6 +1935,32 @@ mod tests {
         assert_eq!(small, found);
     }
 
+    /// Codex 0.180.0 draws the Control key as `⌃` on a Mac and as `^` on Linux.
+    #[test]
+    fn the_control_key_reads_the_same_on_a_mac_and_on_linux() {
+        for control in ["⌃", "^"] {
+            let accept = accept_row("› 1. ");
+            let mut rows = question(&["  /work/app"], &[&accept, BACK]);
+            let keys = rows.iter().rposition(|row| !row.is_empty()).unwrap();
+            rows[keys] = format!("  enter continue · esc back · {control}c quit");
+            assert!(folder(&rows).is_some(), "{rows:?}");
+
+            let notice = format!(
+                "  GPT-7 Mini is no longer available\r\n\r\n  \
+                 Codex now uses GPT-8 in place of GPT-7 Mini. Switch to GPT-8 to continue.\r\n  \
+                 enter/esc continue · {control}c quit"
+            );
+            let mut screen = crate::VtScreen::new(16, 100, 0);
+            screen.feed(notice.as_bytes());
+            assert!(codex_dialog_visible(&screen), "{notice}");
+
+            for keys in ["/ for side", "/ to switch", "c to archive"] {
+                let row = format!("← for agents · ? for shortcuts · {control}{keys}");
+                assert!(shortcut_footer(&row, false), "{row}");
+            }
+        }
+    }
+
     #[test]
     fn the_repository_a_folder_belongs_to_is_named_beside_it() {
         let accept = accept_row("› 1. ");
