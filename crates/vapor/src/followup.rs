@@ -148,6 +148,13 @@ struct PendingJudge {
     deadline: Instant,
 }
 
+/// Whether an answer had nothing to do but to hear about a merge. News can also come in while
+/// the agent works on a request, or before that request is tried again.
+fn only_news(request: Option<&str>, earlier: &[String]) -> bool {
+    use vapor_core::messaging::is_notice;
+    request.is_some_and(is_notice) && earlier.iter().all(|text| is_notice(text))
+}
+
 /// A recap is a new turn for delivery checks. The decision about
 /// unfinished work belongs to the answer that preceded the switch.
 struct Recap {
@@ -865,11 +872,7 @@ impl AutoFollowup {
         }
 
         // News of a merge asks for nothing, so its answer leaves nothing open.
-        if turn
-            .user_prompt
-            .as_deref()
-            .is_some_and(vapor_core::messaging::is_notice)
-        {
+        if only_news(turn.user_prompt.as_deref(), &turn.earlier_requests) {
             self.clear_review();
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
@@ -881,7 +884,7 @@ impl AutoFollowup {
                     && turn.user_prompt.as_deref() == Some(&recap.prompt)
                     && source.user_prompt.as_deref().is_some_and(|request| {
                         !request.trim().is_empty()
-                            && !vapor_core::messaging::is_notice(request)
+                            && !only_news(Some(request), &source.earlier_requests)
                             && !vapor_providers::stage::is_recap_prompt(request)
                     })
                     && !source.has_active_background
@@ -1478,18 +1481,28 @@ mod tests {
 
     #[test]
     fn a_task_from_vapor_is_checked_for_work_left_and_news_of_a_merge_is_not() {
-        for (line, checked) in [
-            ("Vapor: Pull request example/repo#7 merged.", false),
+        let news = "Vapor: Pull request example/repo#7 merged.";
+        for (earlier, line, checked) in [
+            (None, news, false),
             (
+                Some("Vapor: Pull request example/repo#6 merged."),
+                news,
+                false,
+            ),
+            // The news came in while the agent worked, or before a server error was over.
+            (Some("Move the parser."), news, true),
+            (
+                None,
                 "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. Fix it and push.",
                 true,
             ),
-            ("Vapor: [from manager] Move the parser.", true),
+            (None, "Vapor: [from manager] Move the parser.", true),
         ] {
             let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
             let mut f = base_frame(Instant::now(), 12_000);
             af.turn_seen = true;
-            let turn = sample_turn("message", 12_000, Some(line), "Should I publish?");
+            let mut turn = sample_turn("message", 12_000, Some(line), "Should I publish?");
+            turn.earlier_requests.extend(earlier.map(str::to_owned));
             let mut judged = false;
             for _ in 0..4 {
                 let action = tick_turn(
@@ -1503,7 +1516,7 @@ mod tests {
                 judged |= action != FollowupAction::Nothing;
                 f.seen.now += Duration::from_secs(2);
             }
-            assert_eq!(judged, checked, "{line}");
+            assert_eq!(judged, checked, "{earlier:?}, {line}");
         }
     }
 

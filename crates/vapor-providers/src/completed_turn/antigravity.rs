@@ -14,10 +14,12 @@ use vapor_core::followup::is_vapor_automated_prompt;
 use vapor_proto::{ProviderKind, PublicTurn};
 
 use super::{
-    CompletedTurn, DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES, MAX_PRIOR_TURNS, follow, turn_id,
+    CompletedTurn, DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES, MAX_PRIOR_TURNS, follow, leaves_open,
+    turn_id,
 };
 use crate::interrupted::{
-    agy_checkpoint, agy_refusal, read_tail_window, record_latest_ms, record_ms,
+    agy_checkpoint, agy_refusal, antigravity_turn_failure, read_tail_window, record_latest_ms,
+    record_ms,
 };
 
 pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
@@ -428,6 +430,8 @@ pub fn antigravity_completed_turn(
     let id = turn_id("antigravity", &key, final_line);
 
     let mut user_prompt: Option<String> = None;
+    let mut earlier_requests = Vec::new();
+    let mut still_open = false;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
     // More than half of the answers only say what the agent waits for. The work of the
     // person's earlier requests doesn't count: it can be a server that never ends.
@@ -454,7 +458,13 @@ pub fn antigravity_completed_turn(
             }
             asked |= !agy_step_text(&step).is_some_and(is_vapor_automated_prompt);
             if user_prompt.is_none() {
-                user_prompt = Some(agy_complete_text(&step, full_steps_text, &heard_from)?);
+                let text = agy_complete_text(&step, full_steps_text, &heard_from)?;
+                still_open = leaves_open(antigravity_turn_failure, steps_text, line, &text);
+                user_prompt = Some(text);
+            } else if still_open {
+                let text = agy_step_text(&step).unwrap_or_default();
+                still_open = leaves_open(antigravity_turn_failure, steps_text, line, text);
+                earlier_requests.extend((!text.is_empty()).then(|| text.to_owned()));
             } else if prior_rev.len() < MAX_PRIOR_TURNS
                 && !agy_content_truncated(&step)
                 && let Some(text) = agy_step_text(&step)
@@ -478,7 +488,7 @@ pub fn antigravity_completed_turn(
                 text: text.to_owned(),
             });
         }
-        if asked && prior_rev.len() >= MAX_PRIOR_TURNS {
+        if asked && !still_open && prior_rev.len() >= MAX_PRIOR_TURNS {
             break;
         }
     }
@@ -495,13 +505,14 @@ pub fn antigravity_completed_turn(
         }
     }
     prior_rev.reverse();
+    earlier_requests.reverse();
 
     Some(CompletedTurn {
         id,
         at_ms,
         user_prompt,
         assistant_response,
-        earlier_requests: Vec::new(),
+        earlier_requests,
         recent_turns: prior_rev,
         has_active_background: goes_on,
         has_pending_question: false,

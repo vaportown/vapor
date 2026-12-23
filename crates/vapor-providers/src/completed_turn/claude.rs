@@ -15,13 +15,14 @@ use serde_json::{Value, json};
 use vapor_proto::PublicTurn;
 
 use super::follow::KeptRows;
-use super::{CompletedTurn, MAX_PRIOR_TURNS, turn_id};
+use super::{CompletedTurn, MAX_PRIOR_TURNS, leaves_open, turn_id};
 use crate::claude::{
     AssistantMessage, BackgroundTracker, HELD_ROW, Inbox, arrived, extract_text_content,
     main_record, parse_claude_turn, request_text, same_answer, strip_media_from_jsonl_line,
 };
 use crate::interrupted::{
-    WINDOW_MS, claude_failed, claude_refused, claude_transient, claude_turn_failure, record_ms,
+    CONTINUE_PROMPT, WINDOW_MS, claude_failed, claude_refused, claude_transient,
+    claude_turn_failure, record_ms,
 };
 
 /// A kept row, and its number in the file.
@@ -36,7 +37,8 @@ pub(super) struct Fold {
     rows: u64,
     /// The requests of earlier exchanges, each with the last message that answered them.
     prior: VecDeque<Vec<Kept>>,
-    /// The current request, and what the person added while the agent worked on it.
+    /// The current request, and what the person added while the agent worked on it. When Vapor
+    /// told the agent to go on, also what was said until then.
     requests: Vec<Kept>,
     /// The last message with text since then.
     said: Vec<Kept>,
@@ -227,10 +229,12 @@ impl Fold {
             }
             return;
         }
-        let mut exchange = std::mem::take(&mut self.requests);
-        exchange.append(&mut self.said);
-        if !exchange.is_empty() {
-            self.prior.push_back(exchange);
+        self.requests.append(&mut self.said);
+        // Words to go on are about the request before them. However often a server fails, they
+        // never push that request out.
+        let goes_on = (request.as_deref()).is_some_and(|text| text.starts_with(CONTINUE_PROMPT));
+        if !goes_on && !self.requests.is_empty() {
+            self.prior.push_back(std::mem::take(&mut self.requests));
         }
         if self.prior.len() > MAX_PRIOR_TURNS {
             self.prior.pop_front();
@@ -430,22 +434,24 @@ pub fn claude_completed_turn(transcript: &str) -> Option<CompletedTurn> {
     let mut earlier_requests = Vec::new();
     let mut joined = true;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
-    for (_, row) in &rows[parts..] {
+    for (line, row) in &rows[parts..] {
         if prior_rev.len() >= MAX_PRIOR_TURNS {
             break;
         }
-        if let Some(text) = request_text(row) {
+        if let Some(request) = request_text(row) {
             // What the person added while the agent worked belongs to the request before it.
             let current = joined;
-            joined &= row["type"] == "attachment";
+            joined = joined
+                && (row["type"] == "attachment"
+                    || leaves_open(claude_turn_failure, &text, line, &request));
             if user_prompt.is_none() {
-                user_prompt = Some(text);
+                user_prompt = Some(request);
             } else if current {
-                earlier_requests.push(text);
+                earlier_requests.push(request);
             } else {
                 prior_rev.push(PublicTurn {
                     role: "user".into(),
-                    text,
+                    text: request,
                 });
             }
         } else if user_prompt.is_some()

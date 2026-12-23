@@ -1405,6 +1405,90 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
 }
 
 #[test]
+fn what_vapor_types_behind_a_server_error_leaves_the_request_open() {
+    use crate::completed_turn::{
+        antigravity_completed_turn, claude_completed_turn, codex_completed_turn,
+    };
+    let claude_turn = |n: u32, request: &str, done: bool| {
+        let ago = 100_000 - u64::from(n) * 2_000;
+        let end = if done {
+            claude(
+                ago - 1_000,
+                json!({"type":"assistant","message":{"id":"done","role":"assistant",
+                    "stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}),
+            )
+        } else {
+            api_error(ago - 1_000, "server_error", Value::Null, json!(503))
+        };
+        let request = json!({"type":"user","message":{"role":"user","content":request}});
+        vec![claude(ago, request), end]
+    };
+    let codex_turn = |n: u32, request: &str, done: bool| {
+        let ago = 100_000 - u64::from(n) * 2_000;
+        let mut end = failed(ago - 1_000, json!("server_overloaded"));
+        if done {
+            end["payload"]["error"] = Value::Null;
+            end["payload"]["last_agent_message"] = json!("Done.");
+        }
+        let request = codex(ago, json!({"type":"user_message","message":request}));
+        let mut rows = vec![started(ago), request, end];
+        for at in [0, 2] {
+            rows[at]["payload"]["turn_id"] = json!(n.to_string());
+        }
+        rows
+    };
+    let agy_turn = |n: u32, request: &str, done: bool| {
+        let at = NOW_MS / 1000 - 100 + u64::from(n) * 2;
+        let end = if done {
+            let answer = step(n * 2 + 1, at + 1, "PLANNER_RESPONSE", "MODEL");
+            with(answer, "content", json!("Done."))
+        } else {
+            agy_failed(n * 2 + 1, at + 1, "UNAVAILABLE (code 503)")
+        };
+        let row = step(n * 2, at, "USER_INPUT", "USER_EXPLICIT");
+        vec![with(row, "content", json!(request)), end]
+    };
+
+    let build = "Build it.";
+    let news = "Vapor: Pull request example/repo#7 merged.";
+    let retried = [vec![(build, false)], vec![(CONTINUE_PROMPT, false); 9]].concat();
+    for (turns, open) in [
+        (vec![(build, false), (news, true)], Some(build)),
+        (vec![(build, false), (CONTINUE_PROMPT, true)], Some(build)),
+        // It had only answered that it waits for its agents.
+        (vec![(build, true), (CONTINUE_PROMPT, true)], Some(build)),
+        ([&retried[..], &[(news, true)]].concat(), Some(build)),
+        // Nothing was left of it, or the person went on to something else.
+        (vec![(build, true), (news, true)], None),
+        (vec![(build, false), ("Write the docs.", true)], None),
+    ] {
+        let text = |turn: &dyn Fn(u32, &str, bool) -> Vec<Value>| {
+            let rows = (0..).zip(&turns);
+            lines(
+                &(rows.flat_map(|(n, (request, done))| turn(n, request, *done)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let steps = text(&agy_turn);
+        for (client, turn) in [
+            ("claude", claude_completed_turn(&text(&claude_turn))),
+            ("codex", codex_completed_turn(&text(&codex_turn))),
+            ("agy", antigravity_completed_turn(&steps, None)),
+            (
+                "agy with both files",
+                antigravity_completed_turn(&steps, Some(&steps)),
+            ),
+        ] {
+            let turn = turn.expect(client);
+            let newest = turns.last().map(|(request, _)| *request);
+            assert_eq!(turn.user_prompt.as_deref(), newest, "{client}");
+            let first = turn.earlier_requests.first().map(String::as_str);
+            assert_eq!(first, open, "{client}: {turns:?}");
+        }
+    }
+}
+
+#[test]
 fn work_shows_behind_a_row_that_says_nothing() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};
     use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};

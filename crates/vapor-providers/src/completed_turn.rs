@@ -14,7 +14,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
-use crate::interrupted::{DEFAULT_TAIL_BYTES, codex_turn_failure, record_ms};
+use crate::interrupted::{
+    CONTINUE_PROMPT, DEFAULT_TAIL_BYTES, TurnFailure, codex_turn_failure, record_ms,
+};
 
 /// Read more only when a large tool result can have pushed a request or
 /// turn boundary past [`DEFAULT_TAIL_BYTES`].
@@ -30,7 +32,8 @@ pub struct CompletedTurn {
     pub id: String,
     /// When the response was recorded, in Unix milliseconds (`0` when absent).
     pub at_ms: u64,
-    /// Earlier requests and corrections within this same turn, oldest first.
+    /// Earlier requests and corrections within this same turn, oldest first. The request of a
+    /// failed turn is one of them while only Vapor has typed since.
     /// They are required review input, even if prior history must be clipped.
     pub earlier_requests: Vec<String>,
     /// The latest request in this turn, kept separate to match the handoff.
@@ -60,6 +63,20 @@ fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+/// Whether the request before the one at `line` of `text` still waits for an answer. Vapor
+/// `typed` a word to go on with it, or something else after its turn had failed.
+fn leaves_open(
+    failure: fn(&str) -> Option<TurnFailure>,
+    text: &str,
+    line: &str,
+    typed: &str,
+) -> bool {
+    vapor_core::followup::is_vapor_automated_prompt(typed)
+        && !crate::stage::is_recap_prompt(typed)
+        && (typed.starts_with(CONTINUE_PROMPT)
+            || (text.rfind(line)).is_some_and(|at| failure(&text[..at]).is_some()))
 }
 
 pub(crate) fn is_claude_synthetic_user_text(text: &str) -> bool {
@@ -160,8 +177,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
     let mut earlier_requests: Vec<String> = Vec::new();
     let mut in_current_turn = true;
+    let mut still_open = false;
     let prior = &events[idx + 1..];
-    for (i, (_, row)) in prior.iter().enumerate() {
+    for (i, (line, row)) in prior.iter().enumerate() {
         let ev = &row["payload"];
         match ev["type"].as_str() {
             Some("agent_message") => {
@@ -199,7 +217,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 // request behind that form. Count physical input records
                 // before coalescing duplicates. A later correction still
                 // belongs after the instructions that opened the form.
-                if in_current_turn || resumed_inputs > 0 {
+                if in_current_turn || still_open || resumed_inputs > 0 {
                     resumed_inputs = resumed_inputs.saturating_sub(1);
                     // Steering a running turn does not supersede every earlier
                     // condition. Only fold adjacent copies of the same input
@@ -281,6 +299,12 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 }
                 assistant_response.as_ref()?;
                 in_current_turn = false;
+                if matches!(ev["type"].as_str(), Some("task_started" | "turn_started")) {
+                    still_open =
+                        (earlier_requests.last().or(user_prompt.as_ref())).is_some_and(|typed| {
+                            leaves_open(codex_turn_failure, &records, line, typed)
+                        });
+                }
             }
             Some("error" | "turn_aborted" | "task_aborted") if in_current_turn => {
                 return None;
@@ -288,6 +312,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
             _ => {}
         }
         if !in_current_turn
+            && !still_open
             && resumed_inputs == 0
             && user_prompt.is_some()
             && prior_rev.len() >= MAX_PRIOR_TURNS

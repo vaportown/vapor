@@ -314,6 +314,7 @@ pub(super) mod tests {
             let turn = |short: &str, full: Option<&str>| antigravity_completed_turn(short, full)
                 .map(|turn| (
                     turn.id,
+                    turn.earlier_requests,
                     turn.user_prompt,
                     turn.assistant_response,
                     turn.has_active_background,
