@@ -2675,7 +2675,7 @@ impl VaporClient {
         }
         let token = match method {
             "GET" => self.bearer_token().map(str::to_owned),
-            _ => Some(crate::trigger_cli::token(self)?),
+            _ => Some(crate::trigger_cli::token(self).await?),
         };
         let (status, resp_body) = self
             .v2_send(method, path, body, token.as_deref(), timeout)
@@ -2741,7 +2741,7 @@ impl VaporClient {
         if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
             return Err("pull request tracking requires a local vapord".to_owned());
         }
-        let token = crate::trigger_cli::token(self)?;
+        let token = crate::trigger_cli::token(self).await?;
         let path = format!("/v1/prs/revivals/{}/ack", encode_path_segment(event_key));
         let (status, resp_body) = self
             .v2_send("POST", &path, None, Some(&token), IO_TIMEOUT)
@@ -2775,7 +2775,7 @@ impl VaporClient {
         if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
             return Err("pull request tracking requires a local vapord".to_owned());
         }
-        let token = crate::trigger_cli::token(self)?;
+        let token = crate::trigger_cli::token(self).await?;
         let path = format!("/v1/prs/{}", encode_path_segment(id));
         let (status, resp_body) = self
             .v2_send("DELETE", &path, None, Some(&token), IO_TIMEOUT)
