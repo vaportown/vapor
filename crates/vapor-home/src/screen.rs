@@ -521,10 +521,10 @@ impl Screen {
             room: self.rooms[which as usize],
             tall: self.tall,
             tiles: tiles.is_some(),
+            // Its heading stands above it, and an empty row under it.
             beside: side.map(|side| {
-                // Its heading stands above it, and an empty row under it.
-                let head = if self.tall { 3 } else { 1 };
-                (side.width, self.high().saturating_sub(head + 1))
+                let rows = self.high().saturating_sub(self.head_rows() + 1);
+                (side.width, rows)
             }),
             focused: self.focus == which,
             now: self.now,
@@ -575,8 +575,12 @@ impl Screen {
     /// The rows in which the tiles scroll. Above them stand their heading and one row for the
     /// search, and the last row above the foot stays empty.
     const fn tile_rows(&self) -> Range<u16> {
-        let head = if self.tall { 3 } else { 1 };
-        head + 1..self.high().saturating_sub(1)
+        self.head_rows() + 1..self.high().saturating_sub(1)
+    }
+
+    /// The rows of each heading.
+    const fn head_rows(&self) -> u16 {
+        if self.tall { 3 } else { 1 }
     }
 
     fn sessions(&self) -> Tiles {

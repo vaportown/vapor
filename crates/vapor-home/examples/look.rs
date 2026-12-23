@@ -291,6 +291,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (104, 39, false),
         (156, 82, false),
     ];
+    // Panes so low that the lists have to give way.
+    let short = [
+        ("short", "busy", "", "", ""),
+        ("short-quiet", "quiet", "", "", ""),
+        ("short-crowd", "crowd", "", "down", ""),
+    ];
+    let low = [
+        (36, 12, false),
+        (54, 8, false),
+        (54, 15, false),
+        (156, 15, false),
+    ];
     // For the README: the narrowest window with all columns, so that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
@@ -328,6 +340,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         .chain(list.iter().map(|view| (view, &real[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
         .chain(missions.iter().map(|view| (view, &lists[..])))
+        .chain(short.iter().map(|view| (view, &low[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
     for (&(view, state, tap, keys, point), sizes) in views {
