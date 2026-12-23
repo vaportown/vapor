@@ -27,3 +27,11 @@ def journey(*says, limit=60, new=False, classic=False):
 
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
+
+# Only on this branch.
+for n in range(20):
+    JOURNEYS[f"limits.worktree-classic-again-{n}"] = JOURNEYS["limits.worktree-classic"]
+for n in range(8):
+    JOURNEYS[f"limits.copied-twice-again-{n}"] = JOURNEYS["limits.copied-twice"]
+for n in range(8):
+    JOURNEYS[f"limits.five-to-codex-again-{n}"] = JOURNEYS["limits.five-to-codex"]
