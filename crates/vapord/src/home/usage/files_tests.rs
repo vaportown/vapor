@@ -528,6 +528,7 @@ async fn a_login_that_leaves_vapor_has_its_own_files() {
     bed.press("Use them").await;
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");
     // Its session goes on after “Remove anyway”.
+    bed.session("claude:work", &["claude:first"]).await;
     bed.task("claude:work", TaskState::Working);
     bed.act("claude:work", LoginAct::Remove { anyway: true })
         .await;

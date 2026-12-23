@@ -153,7 +153,7 @@ fn own_record(login: &Login) -> Option<String> {
     if named(login.folder.join(settings)).is_some() {
         return None;
     }
-    let place = named(login.before(settings))?;
+    let place = named(before(login.folder, settings))?;
     let place = match place.strip_prefix("~") {
         Ok(below) => vapor_os::paths::local_client_home()?.join(below),
         Err(_) => login.folder.join(place),

@@ -1730,7 +1730,9 @@ fn a_login_goes_from_one_first_login_to_another() {
         assert!(!is_there(&two.second.join("skills/one")));
         // Whichever folder the caller names, these are the links to take away.
         two.undo();
-        assert_eq!(files(&two.second), before);
+        let mut after = files(&two.second);
+        after.retain(|place, _| noted || !place.starts_with(WHILE));
+        assert_eq!(after, before);
     }
 }
 
@@ -1750,4 +1752,135 @@ fn settings_that_name_a_profile_or_a_newer_service_stay_with_their_login() {
         is_there(&two.second.join("settings.json"))
     });
     assert_eq!(shared.collect::<Vec<_>>(), [""; 0]);
+}
+
+/// Settings that stay with their login name scripts in its own folder. A client goes on without
+/// a hook that it can't find.
+#[test]
+fn a_login_that_keeps_its_settings_keeps_its_hooks() {
+    let claude = [
+        r#"{"cleanupPeriodDays":365,"hooks":{}}"#,
+        r#"{"apiKeyHelper":"/bin/key","hooks":{}}"#,
+    ];
+    let codex = [
+        "model_provider = \"work\"",
+        "openai_base_url = \"https://work.test\"",
+    ];
+    for (client, settings, texts) in [
+        (ProviderKind::Claude, "settings.json", claude),
+        (ProviderKind::Codex, "config.toml", codex),
+    ] {
+        for own in texts {
+            let mine = [
+                (settings, own),
+                ("hooks/guard.sh", "Guard."),
+                ("hooks.json", "{}"),
+            ];
+            let hooks = [("hooks/other.sh", "Other."), ("hooks.json", "[]")];
+            for first in [&hooks[..], &[]] {
+                let two = Two::new(client, first, &mine);
+                two.share().unwrap();
+                for (place, text) in mine {
+                    assert_eq!(read(&two.second, place), text, "{own}");
+                }
+            }
+        }
+    }
+    // A login without hooks has those of the first one all the same.
+    let own = [("config.toml", codex[0])];
+    let two = Two::codex(&[("hooks.json", "[]")], &own);
+    two.share().unwrap();
+    assert_eq!(read(&two.second, "hooks.json"), "[]");
+}
+
+#[test]
+fn hooks_come_back_with_the_settings_that_name_them() {
+    let own = r#"{"hooks":{}}"#;
+    let first = [("settings.json", "{}"), ("hooks/other.sh", "Other.")];
+    let two = Two::claude(
+        &first,
+        &[("settings.json", own), ("hooks/guard.sh", "Guard.")],
+    );
+    let before = files(&two.second);
+    two.share().unwrap();
+    assert_eq!(read(&two.second, "hooks/other.sh"), "Other.");
+    let key = r#"{"apiKeyHelper":"/bin/key"}"#;
+    fs::write(two.first.join("settings.json"), key).unwrap();
+    two.refresh();
+    assert_eq!(read(&two.second, "settings.json"), own);
+    assert_eq!(read(&two.second, "hooks/guard.sh"), "Guard.");
+    two.undo();
+    assert_eq!(files(&two.second), before);
+}
+
+/// The daemon ends after the last file is back, and before its own note about the change is gone.
+#[test]
+fn an_interruption_at_the_very_end_leaves_the_persons_links() {
+    let two = Two::claude(&[("CLAUDE.md", "First."), ("settings.json", "{}")], &[]);
+    link(&two.first.join("CLAUDE.md"), &two.second.join("CLAUDE.md")).unwrap();
+    let before = files(&two.second);
+    two.share().unwrap();
+    let mut mark = Mark::read(&two.second).unwrap();
+    two.undo();
+    assert_eq!(files(&two.second), before);
+
+    mark.changes = true;
+    mark.write(&two.second).unwrap();
+    assert!(!two.is_done(false), "the daemon goes on with the change");
+    // There is nothing to take away the second time.
+    for _ in 0..2 {
+        two.undo();
+        assert!(two.is_done(false));
+        assert_eq!(files(&two.second), before);
+    }
+}
+
+/// Vapor 0.8.0 and 0.8.1 wrote nothing down. Here the person had linked both logins to one file
+/// before, and Vapor can't tell which of the other links were there.
+#[test]
+fn the_update_leaves_a_file_that_the_person_linked_to_both_logins() {
+    let own = r#"{"env":{"EDITOR":"vi"}}"#;
+    let first = [("settings.json", "{}"), ("agents/a.md", "First.")];
+    let two = Two::claude(&first, &[("settings.json", own)]);
+    write(two.folder.path(), &[("dotfiles/CLAUDE.md", "Both.")]);
+    let both = two.folder.path().join("dotfiles/CLAUDE.md");
+    for login in [&two.first, &two.second] {
+        link(&both, &login.join("CLAUDE.md")).unwrap();
+    }
+    let before = files(&two.second);
+    two.share().unwrap();
+    fs::remove_file(two.second.join(MARK)).unwrap();
+    assert!(two.is_done(true), "the daemon changes nothing");
+    two.undo();
+    let after = files(&two.second).into_iter();
+    let (aside, after): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        after.partition(|(place, _)| place.starts_with(WHILE));
+    assert_eq!(after, before);
+    let links = ["agents", "keybindings.json", "settings.json"];
+    let links = links.map(|place| format!("{WHILE}/{place}"));
+    assert_eq!(aside.into_keys().collect::<Vec<_>>(), links);
+}
+
+/// A tool that tidies up takes `before-sharing` away while it is empty.
+#[test]
+fn a_login_shares_until_the_way_back_after_somebody_tidied_up() {
+    let two = Two::claude(&[("CLAUDE.md", "First."), ("agents/a.md", "First.")], &[]);
+    two.share().unwrap();
+    fs::remove_dir(two.second.join(BEFORE)).unwrap();
+    assert!(is_shared(&two.second) && two.is_done(true) && !two.is_done(false));
+    two.share().unwrap();
+    two.undo();
+    assert_eq!(two.links(), [""; 0]);
+    assert!(two.is_done(false) && files(&two.second).is_empty());
+}
+
+#[test]
+fn a_note_can_get_the_name_that_another_one_had() {
+    let renamed = [("a.md", "a-2.md"), ("a-2.md", "a-2-2.md")];
+    let renamed = renamed.map(|(old, new)| (old.to_owned(), new.to_owned()));
+    let list = "- [A](a.md): one\n- [B](a-2.md), see [C](c.md)\n[D](\n";
+    assert_eq!(
+        notes::with_new_names(list, &renamed.into()),
+        "- [A](a-2.md): one\n- [B](a-2-2.md), see [C](c.md)\n[D](\n"
+    );
 }

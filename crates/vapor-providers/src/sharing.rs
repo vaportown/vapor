@@ -120,6 +120,7 @@ pub struct Own {
     pub memory: bool,
     /// Settings that each login keeps, because one of the two files has something for one login
     /// only, such as a key or a service, or because this login keeps its conversations longer.
+    /// Its hooks stay with them.
     pub apart: Vec<String>,
 }
 
@@ -223,9 +224,11 @@ pub fn made_by_vapor(folder: &Path, home: &Path) -> bool {
     folder.starts_with(home.join(".config/vapor/profiles"))
 }
 
-/// Whether the login in `folder` uses the files of another one.
+/// Whether the login in `folder` uses the files of another one. The folder with its own things
+/// is often empty, and then somebody can tidy it up.
 pub fn is_shared(folder: &Path) -> bool {
-    is_folder(&folder.join(BEFORE))
+    let is_noted = || Mark::read(folder).is_some_and(|mark| !mark.separate);
+    is_folder(&folder.join(BEFORE)) || is_noted()
 }
 
 /// Whether [`share`] or [`undo`] has done everything, as `shares` says. After one that was
@@ -315,7 +318,20 @@ pub fn undo(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> 
         return Ok(());
     }
     let _lock = login.lock()?;
-    login.leave()
+    match is_shared(folder) {
+        true => login.leave(),
+        // Every link there is the person's.
+        false => Ok(()),
+    }
+}
+
+/// The file that the login in `folder` had at `place` before it shared. A relative link leads
+/// nowhere from the folder where it waits, so this follows it from the login's own one.
+pub(crate) fn before(folder: &Path, place: &Path) -> PathBuf {
+    let kept = folder.join(BEFORE).join(place);
+    let target = fs::read_link(&kept).ok();
+    let target = target.and_then(|to| Some(folder.join(place).parent()?.join(to)));
+    target.unwrap_or(kept)
 }
 
 /// What the login in `folder` has of its own. A login that shares can have something, too, when
@@ -339,6 +355,8 @@ struct Mark {
     changes: bool,
     /// Links that the person made before. They look like Vapor's own ones.
     theirs: BTreeSet<PathBuf>,
+    /// Vapor 0.8.0 or 0.8.1 made the links and didn't note which ones were there before.
+    unsure: bool,
     /// Settings that the login had before and uses, because the first login's are for one only.
     own: BTreeSet<PathBuf>,
     /// Whether it had conversations. Claude Code deletes them after a while.
@@ -380,29 +398,36 @@ impl<'a> Login<'a> {
 
     /// What is written down about the login, or what holds for one that doesn't share.
     fn read_mark(&self) -> Mark {
-        let written = Mark::read(self.folder);
         if !is_shared(self.folder) {
             return Mark {
                 from: self.from.to_owned(),
-                changes: written.is_some_and(|mark| mark.changes),
                 conversations: !names(&self.folder.join("projects")).is_empty(),
                 ..Mark::default()
             };
         }
-        written.unwrap_or_else(|| {
-            // Vapor 0.8.0 and 0.8.1 wrote nothing down, and their links say where they lead.
-            let from = self.known().always.iter().find_map(|place| {
-                let target = fs::read_link(self.folder.join(place)).ok()?;
-                let from = target.parent().filter(|_| target.ends_with(place))?;
-                Some(from.to_owned())
-            });
-            Mark {
-                from: from.unwrap_or_else(|| self.from.to_owned()),
-                // Nobody can read what is there after the power failed.
-                changes: is_there(&self.folder.join(MARK)),
-                ..Mark::default()
-            }
+        Mark::read(self.folder).unwrap_or_else(|| Mark {
+            from: self.linked_to(),
+            unsure: true,
+            // Nobody can read what is there after the power failed.
+            changes: is_there(&self.folder.join(MARK)),
+            ..Mark::default()
         })
+    }
+
+    /// The folder to which Vapor's links lead, when nothing is written down. The person can have
+    /// linked both logins to one file somewhere else.
+    fn linked_to(&self) -> PathBuf {
+        let links = self.places().into_iter().filter_map(|place| {
+            let target = fs::read_link(self.folder.join(&place)).ok()?;
+            let from = target.ancestors().nth(place.iter().count())?.to_owned();
+            (target == from.join(&place)).then_some((place, from))
+        });
+        let ours = links.filter(|(place, from)| from == self.from || !self.leads_there(place));
+        let folders: BTreeSet<_> = ours.map(|(_, from)| from).collect();
+        match folders.first() {
+            Some(from) if !folders.contains(self.from) => from.clone(),
+            _ => self.from.to_owned(),
+        }
     }
 
     fn is_done(&self, shares: bool) -> bool {
@@ -455,7 +480,7 @@ impl<'a> Login<'a> {
         self.mark.changes = true;
         self.mark.write(self.folder)?;
         let changed = change(self);
-        if !is_shared(self.folder) {
+        if self.links().is_empty() && !is_folder(&self.folder.join(BEFORE)) {
             // The login has all of its own things back.
             fs::remove_file(self.folder.join(MARK))?;
         } else if changed.is_ok() {
@@ -626,10 +651,18 @@ impl<'a> Login<'a> {
     /// Whether both logins can have one thing at `place`. Settings of either that name an
     /// account, a key, or another service stay with their login. So do those of the first login
     /// that say where Codex keeps its record of conversations, or both logins would use that
-    /// one, and those with which Claude Code would delete conversations earlier than before. An
-    /// error when they can't be read, because somebody writes them right now or made a mistake
-    /// in them.
+    /// one, and those with which Claude Code would delete conversations earlier than before.
+    /// The login's own hooks stay with its settings, because those name the scripts, and a
+    /// client goes on without one that it can't find. An error when the settings can't be read,
+    /// because somebody writes them right now or made a mistake in them.
     fn usable(&self, place: &Path) -> io::Result<bool> {
+        let is_hook = place == Path::new("hooks") || place == Path::new("hooks.json");
+        if is_hook && is_there(&self.its_own(place)) {
+            return self.usable(Path::new(match self.client {
+                ProviderKind::Claude => "settings.json",
+                _ => "config.toml",
+            }));
+        }
         if !is_settings(place) {
             return Ok(true);
         }
@@ -668,24 +701,19 @@ impl<'a> Login<'a> {
     /// For how many days this login keeps conversations by itself, if it has any or its settings
     /// say so. They are gone for good when Claude Code deletes them.
     fn own_days(&self) -> Option<u64> {
-        let settings = Path::new("settings.json");
-        let here = self.folder.join(settings);
-        let own = match self.is_ours(settings) || !is_there(&here) {
-            true => self.before(settings),
-            false => here,
-        };
-        let own = fs::read_to_string(own).map(|text| days(&text));
+        let own = fs::read_to_string(self.its_own(Path::new("settings.json")));
+        let own = own.map(|text| days(&text));
         own.ok()
             .or_else(|| self.mark.conversations.then_some(USUAL_DAYS))
     }
 
-    /// The file that the login had at `place` before it shared. A relative link leads nowhere
-    /// from the folder where it waits, so this follows it from the login's own one.
-    fn before(&self, place: &Path) -> PathBuf {
-        let kept = self.folder.join(BEFORE).join(place);
-        let target = fs::read_link(&kept).ok();
-        let target = target.and_then(|to| Some(self.folder.join(place).parent()?.join(to)));
-        target.unwrap_or(kept)
+    /// Where the login has what is its own at `place`: there, or aside while it shares.
+    fn its_own(&self, place: &Path) -> PathBuf {
+        let here = self.folder.join(place);
+        match self.is_ours(place) || !is_there(&here) {
+            true => before(self.folder, place),
+            false => here,
+        }
     }
 
     /// Whether `place` has a link that [`share`] made.
@@ -769,11 +797,14 @@ impl<'a> Login<'a> {
     fn give_back(&self) -> io::Result<()> {
         servers::forget_all(self.folder);
         for place in self.links() {
-            fs::remove_file(self.folder.join(place))?;
+            match self.mark.unsure {
+                true => self.put_aside(&place, WHILE)?,
+                false => fs::remove_file(self.folder.join(place))?,
+            }
         }
         self.bring_back(Path::new(""))?;
         // The Finder's file can keep the folder there, which says that the login shares.
-        match is_shared(self.folder) {
+        match is_folder(&self.folder.join(BEFORE)) {
             true => self.put_aside(Path::new(BEFORE), WHILE),
             false => Ok(()),
         }
