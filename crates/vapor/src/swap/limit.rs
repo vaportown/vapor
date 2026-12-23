@@ -65,6 +65,34 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 }
 
+/// Whether the person left nothing in the editor. The menu of a limit hides the editor, and
+/// then only the keys tell.
+pub(super) fn nothing_typed(active: &LivePty, view: &ScreenView, router: &InputRouter) -> bool {
+    match view.classification {
+        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog) => !router.has_draft(),
+        _ => active.editor_is_free(view),
+    }
+}
+
+/// The keys up to `generation` don't leave the limit to the person any more.
+pub(super) fn set_aside_keys(
+    generation: u64,
+    provider: ProviderKind,
+    first: &mut Option<LimitInput>,
+    limit: &mut LimitLatch,
+    agy: &mut AntigravityLimit,
+) {
+    if let Some(first) = first {
+        first.selection = generation;
+    }
+    if let Some(first) = &mut limit.codex_limit {
+        first.generation = generation;
+    }
+    if provider == ProviderKind::Antigravity {
+        agy.generation = Some(generation);
+    }
+}
+
 impl Park {
     // Enter on a picker, including Claude's offer of paid usage, belongs to the client.
     fn can_offer(view: &ScreenView, active: &LivePty) -> bool {
@@ -163,7 +191,8 @@ impl LimitLatch {
         out: &mut impl Write,
     ) -> Result<(), String> {
         self.set_walked(enters, warning);
-        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, notice)));
+        // Room on a login doesn't end this wait, so it isn't one for usage.
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Error, notice)));
         write!(out, "\r\n[vapor] {notice}\r\n")
             .and_then(|()| out.flush())
             .map_err(|e| format!("failed to write wait notice: {e}"))

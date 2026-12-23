@@ -104,7 +104,7 @@ Older logs can contain these names. When reading a saved log, use its own event 
 
 ### Why did a session stay on its harness?
 
-A session at its usage limit looks for another harness until it has moved. The log holds each reason once per limit, so three hours of waiting leave one event. Read `why` on `session.switch.failed` and `session.switch.cancelled`.
+A session at its usage limit looks for another harness until it has moved. A key that you press there pauses the search. It goes on a minute later, unless you left text in the editor. The log holds each reason once per limit, so three hours of waiting leave one event. Read `why` on `session.switch.failed` and `session.switch.cancelled`.
 
 | Reason | Type | What happened |
 | --- | --- | --- |
