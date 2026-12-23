@@ -21,7 +21,7 @@ use vapor_store::VaporStore;
 /// What the key of a login's item begins with. Its ID follows.
 const HELD: &str = "usage-held:";
 const PROVIDER_HOLD: &str = "usage-provider-hold:";
-const SIGN_IN: &str = "usage-sign-in:";
+pub(in crate::home) const SIGN_IN: &str = "usage-sign-in:";
 /// The key of the one item for everything that waits.
 const EMPTY: &str = "usage-empty";
 /// A shorter wait needs nobody.
