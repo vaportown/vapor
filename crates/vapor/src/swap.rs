@@ -12747,6 +12747,95 @@ mod tests {
         let _ = fs::remove_dir_all(&top);
     }
 
+    /// `/cd`, a worktree, and a conversation from elsewhere take a session to a folder where
+    /// nobody started it. That one needs a yes on a login of the same client, as a repository
+    /// around the first folder does.
+    #[test]
+    fn a_folder_to_which_the_session_moved_needs_a_login_that_trusts_it() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let dir = unique_temp_dir("moved-folder");
+        let top = fs::canonicalize(&dir).unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let [start, tree, other, repo, below] =
+            ["start", "tree", "other", "repo", "repo/crates"].map(|name| top.join(name));
+        // `tree` is a worktree of the repository in which the session started.
+        let entry = start.join(".git/worktrees/tree");
+        for folder in [&entry, &tree, &other, &repo.join(".git"), &below] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(entry.join("commondir"), "../..\n").unwrap();
+        fs::write(entry.join("gitdir"), text(&tree.join(".git"))).unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", text(&entry))).unwrap();
+
+        for (provider, works_in, root, trusted, answers) in [
+            (Claude, &start, None, None, true),
+            (Claude, &tree, Some(&start), None, true),
+            (Claude, &other, None, None, false),
+            (Claude, &other, None, Some(&other), true),
+            (Claude, &below, Some(&repo), None, false),
+            (Claude, &below, Some(&repo), Some(&repo), true),
+            (Codex, &tree, Some(&start), None, true),
+            (Codex, &other, None, None, false),
+            (Codex, &other, None, Some(&other), true),
+            // Its record of folders isn't read.
+            (Antigravity, &other, None, None, false),
+        ] {
+            let case = format!("{provider:?} in {works_in:?}, trusted: {trusted:?}");
+            let profile = dir.join("login");
+            let _ = fs::remove_dir_all(&profile);
+            fs::create_dir_all(&profile).unwrap();
+            if let Some(trusted) = trusted {
+                let trusted = text(trusted);
+                let (file, says) = match provider {
+                    Codex => (
+                        "config.toml",
+                        format!("[projects.\"{trusted}\"]\ntrust_level = \"trusted\"\n"),
+                    ),
+                    _ => (
+                        ".claude.json",
+                        serde_json::json!({"projects": {trusted: {"hasTrustDialogAccepted": true}}})
+                            .to_string(),
+                    ),
+                };
+                fs::write(profile.join(file), says).unwrap();
+            }
+            let mut login = claude_account("login", &profile, AccountReadiness::Ready);
+            login.provider = provider;
+            let store = LocalPoolStore::in_memory();
+            store.upsert_account(login).unwrap();
+            let runner = PtySessionRunner::new(RunnerConfig::new(provider, text(&start)), store);
+            let (mut client, _reader, _, _) = idle_handoff_client();
+            (client.provider, client.cwd) = (provider, text(works_in));
+
+            let question = FolderQuestion {
+                provider: match provider {
+                    Claude => vapor_vt::ProviderKind::ClaudeCode,
+                    Codex => vapor_vt::ProviderKind::Codex,
+                    Antigravity => vapor_vt::ProviderKind::Antigravity,
+                },
+                folder: Some(text(works_in)),
+                repository: root.map(|root| text(root)),
+                selected: 0,
+                accept: 0,
+                choice_count: 2,
+            };
+            let (now, quiet) = (Instant::now(), Duration::from_secs(1));
+            let mut answerer = runner.folder_answerer(true, &client, now);
+            let mut look = |at| {
+                answerer.observe(at, Some(&question), quiet, false, &TermModes::default());
+                (answerer.answered(), answerer.left_to_person())
+            };
+            // The logins are read on a thread of their own.
+            let mut found = look(now);
+            while found == (false, None) {
+                std::thread::yield_now();
+                found = look(now + quiet);
+            }
+            assert_eq!(found.0, answers, "{case}: {found:?}");
+        }
+        let _ = fs::remove_dir_all(&top);
+    }
+
     #[test]
     fn a_copy_watch_answers_once_with_the_copy_or_gives_up() {
         let dir = unique_temp_dir("copy-watch");
