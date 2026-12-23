@@ -671,9 +671,7 @@ async fn the_first_request_names_a_session_that_a_person_started() {
     starts(&bed, "b", "claude", OTHER).await;
     starts(&bed, "c", "codex", TALK).await;
     let named = title(&bed, "b").await;
-    assert!(named.starts_with("src/up.rs fails with"), "{named}");
-    assert!(named.ends_with("why"), "{named}");
-    assert!(!named.contains("abcdefgh"), "{named}");
+    assert_eq!(named, "up.rs fails with [REDACTED] why");
     assert_eq!(title(&bed, "c").await, "Explain the upload test");
 
     // The client writes the request a moment after it begins to work.
