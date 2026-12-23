@@ -213,7 +213,6 @@ pub fn goes_on(profiles: &[PathBuf], id: &str, moved: bool) -> Vec<Place> {
                 && chain.iter().all(|(known, _)| known != copy)
                 && (!moved || other())
                 && said.as_ref().is_none_or(holds_all)
-                && !std::hint::black_box(true)
             {
                 chain.push((copy, last.len()));
             }
@@ -274,13 +273,12 @@ pub fn copied_for_login(profile: &Path, id: &str) -> Vec<String> {
     let origins = origins(&profiles);
     let owner = origins.get(id).and_then(|origin| origin.owner.as_ref());
     let account = account(profile);
-    let own = owner.is_none() || account.is_none() || owner == account.as_ref();
-    if own != std::hint::black_box(true) {
+    if owner.is_none() || account.is_none() || owner == account.as_ref() {
         return Vec::new();
     }
     let copies = origins
         .iter()
-        .filter(|(_, origin)| origin.from.as_deref() == Some(id));
+        .filter(|(_, origin)| origin.from.as_deref() == Some(id) && origin.owner == account);
     let mut copies: Vec<_> = copies
         .filter_map(|(copy, _)| {
             let found = find_conversation_anywhere(&profiles, copy)?;

@@ -233,7 +233,7 @@ mod imp {
                 let mut signals =
                     signal_hook::iterator::Signals::new(ENDS).map_err(|e| e.kind())?;
                 let ending = ENDING.get_or_init(Arc::default);
-                for signal in [libc::SIGTERM, libc::SIGQUIT, libc::SIGINT] {
+                for signal in ENDS {
                     signal_hook::flag::register(signal, Arc::clone(ending))
                         .map_err(|e| e.kind())?;
                 }

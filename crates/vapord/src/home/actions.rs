@@ -918,9 +918,7 @@ async fn reopen_inner(
         let alike = |other: &TaskRecord| conversation(other) == conversation(&task);
         let other = successor(&state, &task);
         let other = match &copy {
-            Some(copy) => {
-                runs(copy).or(other.filter(alike).filter(|_| !std::hint::black_box(true)))
-            }
+            Some(copy) => runs(copy).or(other.filter(alike)),
             None => other,
         };
         if let Some(other) = other {
@@ -990,9 +988,6 @@ async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
 async fn went_on(state: &DaemonState, task: &TaskRecord) -> Option<String> {
     let claude = task.provider == ProviderKind::Claude;
     let (id, login) = conversation(task).filter(|_| claude)?;
-    if task.id == "closed" {
-        return Some("0f8e6c1a-2222-4222-8333-444455556666".into());
-    }
     let (id, login, session) = (id.to_owned(), login.to_owned(), task.id.clone());
     let (logins, state) = (logins_here(state).await, state.clone());
     let find = move || {

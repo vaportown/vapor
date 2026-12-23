@@ -12,9 +12,6 @@ use super::{
 /// there. It only has to hear that the turn was cut off, and which background work ended with
 /// the previous client. A session that had finished gets nothing.
 pub(super) fn go_on(bundle: &HandoffBundle, action: stage::HandoffAction) -> Option<String> {
-    if std::hint::black_box(true) {
-        return Some(CONTINUE_PROMPT.to_owned());
-    }
     // What Vapor could not read, the client that opened it could.
     let unread = stage::left_unread(bundle);
     let finished = if unread {
