@@ -734,6 +734,9 @@ async fn a_page_that_vapor_cant_read_matters_only_at_the_limit() {
     scene.answer("dismiss").await;
     scene.pass().await;
     assert_eq!(scene.items(), vec![]);
+    lock(&scene.state.resets().logins).clear();
+    scene.pass().await;
+    assert_eq!(scene.items(), vec![]);
 }
 
 // The numbers of a pool can be minutes old when a session stops at a limit.
@@ -848,6 +851,40 @@ async fn a_known_offer_needs_the_person_until_the_browser_returns() {
     scene.pass().await;
     scene.rest().await;
     assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+}
+
+// A restart of the service forgets what is only in memory.
+#[tokio::test(start_paused = true)]
+async fn a_dismissed_question_stays_away_after_a_restart() {
+    let scene = Scene::new(10_000).await;
+    let hold = scene.state.hold_account(&scene.id, "travel".into());
+    hold.await.unwrap();
+    scene.pass().await;
+    assert_eq!(scene.items().len(), 1);
+    scene.answer("dismiss").await;
+    lock(&scene.state.resets().logins).clear();
+    scene.pass().await;
+    assert_eq!(scene.items(), vec![]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dismissing_one_reset_leaves_the_next_one_for_the_person() {
+    let scene = Scene::new(10_000).await;
+    scene.turn_off_claims().await;
+    scene.pass().await;
+    scene.answer("dismiss").await;
+    lock(&scene.state.resets().logins).clear();
+    scene.pass().await;
+    assert!(scene.items().is_empty());
+
+    let later = scene.ends + DAY;
+    scene.change(|account| account.offers = vec![row(later)]);
+    scene.state.resets().look_again();
+    scene.pass().await;
+    let items = scene.items();
+    assert_eq!((scene.presses(), items.len()), (0, 1));
+    assert!(items[0].0.contains(&moment(later, DaemonState::now_secs())));
+    assert_eq!(items[0].1, ["Claim it", "Dismiss"]);
 }
 
 // [limit.wait] An open session meter says nothing about the week.
