@@ -1163,6 +1163,27 @@ fn a_request_moves_nothing_in_a_large_window() {
 
 // [screen.rows]
 #[test]
+fn what_was_tapped_stays_under_the_finger_until_the_next_key() {
+    let mut stage = Stage::sized(120, 40, &["s1", "s2"]);
+    let before = stage.row("one");
+    // The tap opens two rows more.
+    stage.parts[USAGE].show(&["one", "log out", "remove", "two"]);
+    stage.tap("one", 1_000);
+    assert_eq!(stage.row("one"), before);
+    assert_eq!(stage.row("log out"), before + 1);
+    stage.needs(2, vec![need("a", "ls")], 2_000);
+    assert_eq!(
+        stage.row("one"),
+        before,
+        "a request moves nothing here either"
+    );
+    stage.press(Code::Right, 3_000);
+    assert_eq!(stage.row("one"), before - 2);
+    assert_eq!(stage.row("two"), 38, "the last row stays empty");
+}
+
+// [screen.rows]
+#[test]
 fn sessions_stand_beside_the_preview_from_150_columns_on() {
     let regions = |cols| {
         let mut stage = Stage::sized(cols, 50, &["s1", "s2"]);
@@ -1383,6 +1404,7 @@ fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
             session: "s1".into(),
             seq: stage.version,
             moments: Vec::new(),
+            more: false,
         };
         let change = HomeChange {
             version: stage.version,
