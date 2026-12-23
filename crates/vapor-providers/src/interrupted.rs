@@ -71,14 +71,17 @@ pub enum FailureKind {
     SignInExpired,
     /// The provider stopped serving this account. Signing in again cannot fix it.
     AccountHeld,
+    /// The service can't read what the answers of another login left encrypted in this
+    /// conversation. Every request in it fails. In a new one this login works.
+    ConversationRefused,
     /// The client reported an error that only the person can assess.
     Unrecognized,
 }
 
 impl FailureKind {
-    /// Whether the wrapper can look for another login for this turn.
+    /// Whether the wrapper can carry on with this turn in another client.
     pub fn can_move(self) -> bool {
-        self == Self::UsageLimit || self.login_blocked()
+        matches!(self, Self::UsageLimit | Self::ConversationRefused) || self.login_blocked()
     }
 
     /// Neither a quota reset nor a different model can restore this login.
@@ -94,6 +97,8 @@ pub const ANTIGRAVITY_SIGN_IN_EXPIRED: &str = "Antigravity sign-in expired";
 
 /// Claude Code's notice, without the optional private reference number.
 pub const CLAUDE_ACCOUNT_HELD: &str = "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted";
+
+const CODEX_CONVERSATION_REFUSED: &str = "Codex can't read an encrypted part of this conversation";
 
 const CODEX_WORKSPACE_ACCESS: &str =
     "This account is not currently authorized to use Codex in this workspace.";
@@ -633,6 +638,12 @@ fn codex_usage_limit(error: &Value) -> bool {
     }
 }
 
+/// Codex appends connection details after the JSON response body.
+fn response_body(message: &str) -> Option<Value> {
+    let mut values = serde_json::Deserializer::from_str(message).into_iter();
+    values.next()?.ok()
+}
+
 fn codex_hold(error: &Value) -> Option<String> {
     let info = &error["codex_error_info"];
     let code = info.as_str().filter(|code| CODEX_HOLD_CODES.contains(code));
@@ -652,12 +663,8 @@ fn codex_hold(error: &Value) -> Option<String> {
         .strip_prefix("unexpected status 401 Unauthorized: ")
         .or_else(|| message.strip_prefix("unexpected status 403 Forbidden: "))
         .unwrap_or(message);
-    // Codex appends connection details after the JSON response body.
     let response = if message.starts_with('{') {
-        serde_json::Deserializer::from_str(message)
-            .into_iter::<Value>()
-            .next()?
-            .ok()
+        response_body(message)
     } else {
         None
     };
@@ -703,6 +710,14 @@ fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
     }
     if let Some(notice) = codex_hold(error) {
         return Some((FailureKind::AccountHeld, notice));
+    }
+    // Codex passes on the answer of the service as it is.
+    let body = error["message"].as_str().and_then(response_body);
+    if body.is_some_and(|body| body["error"]["code"] == "invalid_encrypted_content") {
+        return Some((
+            FailureKind::ConversationRefused,
+            CODEX_CONVERSATION_REFUSED.to_owned(),
+        ));
     }
     let expired = || (FailureKind::SignInExpired, CODEX_SIGN_IN_EXPIRED.to_owned());
     let info = &error["codex_error_info"];
@@ -1858,6 +1873,7 @@ impl ContinuationPolicy {
             FailureKind::AccountHeld => {
                 return LeaveToPerson("The provider put this account on hold.");
             }
+            FailureKind::ConversationRefused => return LeaveToPerson(CODEX_CONVERSATION_REFUSED),
             FailureKind::SignInExpired => return LeaveToPerson(SIGN_IN_EXPIRED),
             FailureKind::UsageLimit => return LeaveToPerson(USAGE_LIMIT),
             FailureKind::Transient => {}

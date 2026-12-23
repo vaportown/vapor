@@ -869,6 +869,8 @@ struct Launch {
 }
 
 const MISSING_FOLDER: &str = "The session folder is unavailable. Restore it and try again.";
+const NEW_CONVERSATION: &str =
+    "Codex refused the conversation of another login. The work goes on in a new one.";
 const CHANGED_REQUEST: &str =
     "The conversation changed during the switch. Check the original request before continuing.";
 
@@ -3655,6 +3657,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut last_osc_status = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
         let mut parked_transcript_failure: Option<String> = None;
+        // Whether this client runs a new conversation because the last one was refused.
+        let mut began_anew = false;
         let mut consumed_transcript_failures: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut reset_tried_epoch: Option<u64> = None;
@@ -4349,7 +4353,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
-            let (transcript_limit, transcript_error) = split_failure(transcript_failure);
+            let refused = |f: &TurnFailure| f.kind == FailureKind::ConversationRefused;
+            let anew = transcript_failure.as_ref().is_some_and(refused) && !began_anew;
+            let (transcript_limit, transcript_error) =
+                split_failure(transcript_failure.map(|mut failure| {
+                    // The new conversation is refused too. One more wouldn't help.
+                    if refused(&failure) && began_anew {
+                        failure.kind = FailureKind::Unrecognized;
+                    }
+                    failure
+                }));
             let login_blocked = transcript_limit
                 .as_ref()
                 .is_some_and(|failure| failure.kind.login_blocked());
@@ -4769,7 +4782,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
-                if !advisory_only && !limit.reported && !login_blocked {
+                // The login has room. Only this conversation is of no use there.
+                let no_limit = advisory_only || anew;
+                if !no_limit && !limit.reported && !login_blocked {
                     self.start_limit(&active, selection);
                 }
                 // Inline Codex earned-reset redemption: try claiming before rotating.
@@ -4784,7 +4799,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 if active.provider == ProviderKind::Codex
                     && !login_blocked
-                    && !advisory_only
+                    && !no_limit
                     && !limit.reported
                     && attempts.refusals == 0
                     && (earned_reset_hint || self.on_claim_reset.is_some())
@@ -4869,7 +4884,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
-                if !advisory_only && !limit.reported {
+                if !no_limit && !limit.reported {
                     let refused_at = match active.provider {
                         ProviderKind::Codex => limit
                             .codex_limit
@@ -4986,6 +5001,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         previous: pending.map(|p| p.bundle.as_ref()),
                     },
                     warning,
+                    anew,
                     failure_id: transcript_failure_id.as_deref(),
                     reader: &failures,
                     use_reserve: limit.reserve_at.take()
@@ -5085,6 +5101,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
+                    began_anew = anew;
                     attempts = Default::default();
                     self.own_wait.take();
                     active.heartbeat = Some(Arc::clone(&heartbeat.shared));
@@ -6764,7 +6781,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Work that was cut off never waits for that. When the conversation opened neither
         // on the first login nor on the next one, these get a new one with the handoff.
         let mut unopened: Vec<AccountId> = Vec::new();
-        let mut anew = false;
+        let mut anew = evidence.anew;
+        if anew {
+            unopened.push(active.account.id.clone());
+        }
         // Whether the replacement opens the same conversation, which needs no file to read. One
         // that never worked on the handoff it got has to hear of it again.
         let mut goes_on = false;
@@ -7304,9 +7324,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.note_limited(&active.account, now_secs());
                     }
 
-                    let replacement = pending_pty
+                    let mut replacement = pending_pty
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
+                    if evidence.anew {
+                        replacement.launch_notice = Some(NEW_CONVERSATION);
+                    }
                     let waiting = active
                         .keeper
                         .take()
@@ -9338,6 +9361,8 @@ struct WalkEvidence<'a> {
     checkpoint: Option<&'a stage::SwitchCheckpoint>,
     source: stage::HandoffSource<'a>,
     warning: bool,
+    /// The running conversation is of no use on its login. A new one is, there too.
+    anew: bool,
     failure_id: Option<&'a str>,
     reader: &'a FailureReader,
     input_at_detection: u64,
@@ -14902,6 +14927,7 @@ mod tests {
                     failure_id: None,
                     reader: &failures,
                     use_reserve: false,
+                    anew: false,
                     input_at_detection: 0,
                 },
             )
@@ -15185,6 +15211,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
@@ -15418,6 +15445,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
@@ -15835,6 +15863,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
