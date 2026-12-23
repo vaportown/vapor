@@ -440,6 +440,43 @@ mod tests {
         assert_eq!(used, ["g", "e", "b", "f", "claude"]);
     }
 
+    // [usage.order] [usage.forecast]
+    #[test]
+    fn the_forecast_uses_the_same_login_first_as_the_rows() {
+        let mut a = row("a", ProviderKind::Claude, 2_100, 20 * HOUR);
+        a.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
+            window_secs: 5 * HOUR,
+            ..window(1_000, 4 * HOUR)
+        });
+        let b = row("b", ProviderKind::Claude, 400, 2 * DAY);
+        let history = History::from([(
+            b.id.clone(),
+            vec![UsageReading {
+                from_secs: NOW - 3 * HOUR,
+                to_secs: NOW - 3 * HOUR,
+                weekly: window(700, 2 * DAY),
+                five_hour: None,
+            }],
+        )]);
+        let shown = Facts {
+            rows: vec![a, b],
+            ..Default::default()
+        }
+        .read(&history, NOW);
+        // At one point an hour B lasts until A's five hours reset. A then
+        // spends 16 points before its week ends. Five of the original 25 expire.
+        assert_eq!(shown.logins[0].id, "b");
+        assert_eq!(shown.logins[0].speed, Some(10));
+        assert_eq!(
+            shown.outlook,
+            Outlook::Spare {
+                percent: 20,
+                expires: NOW + 20 * HOUR,
+                several: false,
+            }
+        );
+    }
+
     #[test]
     fn every_state_has_its_word() {
         let ready = row("a", ProviderKind::Claude, 5_000, DAY);

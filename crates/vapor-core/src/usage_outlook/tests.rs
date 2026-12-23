@@ -544,6 +544,11 @@ fn each_shared_window_keeps_its_last_tenth_until_its_own_last_hour() {
     );
     let both = with_five(login("A", 5.0, NOW + 6 * HOUR, 0.0), 5.0, reset);
     assert_eq!(outlook(&[both], NOW, true), depleted(NOW, NOW + 5 * HOUR));
+
+    // Once A's five hours reset, its 10% can cover the reserve for B.
+    let a = with_five(login("A", 10.0, NOW + DAY, 0.0), 0.0, reset);
+    let b = login("B", 8.0, NOW + 2 * DAY, 0.0);
+    assert_eq!(outlook(&[a, b], NOW, true), depleted(NOW, reset));
 }
 
 #[test]
