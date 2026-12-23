@@ -664,6 +664,7 @@ impl DaemonState {
                 .map_err(|_| io::Error::other("task store poisoned"))? =
                 TaskStore::from_database(&db)?;
         }
+        crate::settings::restore_client_limit(&state);
         Ok(state)
     }
 
@@ -691,7 +692,7 @@ impl DaemonState {
 
     /// Overrides the home directory used for local account discovery and probing (useful in tests).
     pub fn with_home_dir(self, home_dir: PathBuf) -> Self {
-        Self {
+        let state = Self {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::clone(&self.inner.runtime),
                 ledger: Arc::clone(&self.inner.ledger),
@@ -708,7 +709,9 @@ impl DaemonState {
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
-        }
+        };
+        crate::settings::restore_client_limit(&state);
+        state
     }
 
     /// Overrides the local `HostId` stamped onto discovered projects and dispatched tasks.
