@@ -309,7 +309,8 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     };
     assert_eq!(pane["key"], "key-2");
     // Its client had ended, so the new one takes the place of the old pane.
-    assert_eq!(pane["instead"], json!({"group": "s-1", "block": "b-2"}));
+    let old = json!({"group": "s-1", "block": "b-2", "shell": null});
+    assert_eq!(pane["instead"], old);
     assert!(
         pane["command"]
             .to_string()
