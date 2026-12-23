@@ -575,7 +575,7 @@ impl Kept {
             return;
         }
         let newer = !self.exact && lists.newer(login, ran);
-        own.release = Some(ran.to_owned()).filter(|_| !newer);
+        own.release = (!newer).then(|| ran.to_owned());
         let Some(args) = lists.args(login, &own) else {
             return;
         };

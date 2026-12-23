@@ -8322,7 +8322,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .config
             .model
             .as_deref()
-            .filter(|_| !foreign && kept.is_none());
+            .filter(|_| !foreign && kept.as_ref().is_none_or(|kept| kept.model().is_none()));
         let mut spec = adapter.build_spawn_spec(account, &self.config.cwd, model, &extra)?;
         // Every client of the session gets it, the first and each one after a switch.
         let home = spec

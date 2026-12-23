@@ -833,7 +833,7 @@ impl Walk {
             let before = self.records.borrow_mut().insert(kind, record.clone());
             if let Some(before) = before.filter(|before| before.exists()) {
                 if before != record {
-                    fs::copy(before, &record).unwrap();
+                    fs::write(&record, fs::read(before).unwrap()).unwrap();
                 }
                 let open = if kind == ProviderKind::Claude {
                     "--resume"
