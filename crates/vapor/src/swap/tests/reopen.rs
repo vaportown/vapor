@@ -206,6 +206,8 @@ fn a_named_conversation_opens_on_its_own_side_of_a_separate_login() {
         (Claude, "home", open, "chosen", Some("a-work")),
         (Claude, "a-work", open, "", Some("a-work")),
         (Claude, "a-work", open, "held", None),
+        // Nobody chose a login that only stands in for a full client.
+        (Claude, "home", open, "stands in", Some("home")),
         (Claude, "a-work", copy, "", Some("a-work")),
         (Codex, "home", codex_open, "", Some("home")),
         (Codex, "home", codex_open, "chosen", Some("a-work")),
@@ -222,7 +224,7 @@ fn a_named_conversation_opens_on_its_own_side_of_a_separate_login() {
             }
             let mut login = codex_account(name, name, &dir.join(name), false);
             login.provider = client;
-            if name == "a-work" {
+            if name == "a-work" && case != "stands in" {
                 login.set_sharing(vapor_proto::Sharing::Separate);
                 if case == "held" {
                     let reason = "test".into();
@@ -233,8 +235,9 @@ fn a_named_conversation_opens_on_its_own_side_of_a_separate_login() {
         });
         let mut config = RunnerConfig::new(client, &cwd);
         config.extra_args = args.iter().map(|&word| word.to_owned()).collect();
-        config.pin_initial_provider = true;
-        config.first_login = (case == "chosen").then(|| logins[0].id.clone());
+        config.pin_initial_provider = case != "stands in";
+        let names_one = ["chosen", "stands in"].contains(&case);
+        config.first_login = names_one.then(|| logins[0].id.clone());
         let request = asks(&config);
         let runner =
             PtySessionRunner::new(config, pool(&logins)).with_claude_auth_check(|_| Some(true));
