@@ -6,30 +6,16 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
 use serde::de::IgnoredAny;
 use vapor_core::SpawnSpec;
 
 use super::*;
 use crate::{claude, claude_settings};
 
-/// With the file in the same word. Claude Code takes each word after a separate option as one
-/// more file, also the person's prompt.
-const SERVERS: &str = "--mcp-config=";
 const HOOK_TRUST: &str = "hooks.state=";
 /// Claude Code calls it a cache, but it is the whole folder with the plugins.
 const PLUGIN_FOLDER: &str = "CLAUDE_CODE_PLUGIN_CACHE_DIR";
-
-/// Where a company says what Claude Code may do: on a Mac, on Linux, and through the management
-/// of the Mac.
-const COMPANY: [&str; 3] = [
-    "/Library/Application Support/ClaudeCode",
-    "/etc/claude-code",
-    "/Library/Managed Preferences",
-];
 const MEMORY: &str = "autoMemoryDirectory";
-/// With this, Claude Code ends at the option for servers.
-const NO_SERVERS: &[u8] = b"disableSideloadFlags";
 
 /// Prepares the start of a client on a login that shares. A problem here never stops the start.
 pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
@@ -52,8 +38,10 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
     let options = &spec.argv[..crate::primer::options_end(&spec.argv)];
     let words: Vec<String> = match login.client {
         ProviderKind::Claude => {
-            let servers = servers(&login, options, &COMPANY.map(Path::new));
-            if let Some(memory) = memory(&login, Path::new(&spec.cwd)) {
+            let cwd = Path::new(&spec.cwd);
+            let company = servers::COMPANY.map(Path::new);
+            let servers = servers::option(&login, options, project(cwd).as_deref(), &company);
+            if let Some(memory) = memory(&login, cwd) {
                 claude_settings::put(&mut spec.argv, MEMORY, memory.into());
             }
             servers.into_iter().collect()
@@ -70,11 +58,7 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
 /// How many words at the start of `options` are from [`apply`]. They don't change who pays.
 pub(crate) fn added_words(client: ProviderKind, options: &[String]) -> usize {
     match (client, options) {
-        (ProviderKind::Claude, [word, ..])
-            if (word.strip_prefix(SERVERS)).is_some_and(|file| file.ends_with("/.claude.json")) =>
-        {
-            1
-        }
+        (ProviderKind::Claude, [word, ..]) if servers::is_option(word) => 1,
         (ProviderKind::Codex, [option, value, ..]) if option == "-c" && is_trust(value) => 2,
         _ => 0,
     }
@@ -99,26 +83,6 @@ fn share_plugins(login: &Login, spec: &mut SpawnSpec) {
     }
 }
 
-/// The option that names the file with the servers that the person added to the first login.
-/// Vapor only passes the path, because a server's settings can hold a key. The same file also
-/// names the account, so a link to it can't do this.
-fn servers(login: &Login, options: &[String], company: &[&Path]) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Settings {
-        #[serde(rename = "mcpServers")]
-        servers: BTreeMap<String, IgnoredAny>,
-    }
-    let left_out = ["--bare", "--safe-mode", "--strict-mcp-config"];
-    if options.iter().any(|word| left_out.contains(&word.as_str())) || may_end(login, company) {
-        return None;
-    }
-    let file = crate::claude_auth::settings_file(login.from);
-    // Claude Code doesn't start if the file names no servers.
-    let reader = io::BufReader::new(File::open(&file).ok()?);
-    let settings: Settings = serde_json::from_reader(reader).ok()?;
-    (!settings.servers.is_empty()).then_some(format!("{SERVERS}{}", file.to_str()?))
-}
-
 /// Where Claude Code keeps what it learned about the project of `cwd` in the first login. A link
 /// can't do this: there Claude Code asks before each file that it writes.
 pub(super) fn memory(login: &Login, cwd: &Path) -> Option<String> {
@@ -139,8 +103,9 @@ pub(super) fn memory(login: &Login, cwd: &Path) -> Option<String> {
     memory.to_str().map(str::to_owned)
 }
 
-/// The folder that a project's memory is named after: the main folder of its repository, so
-/// that all worktrees have the same memory. Without a repository it is the folder itself.
+/// The folder that stands for a project in Claude Code: the main folder of its repository, so
+/// that all worktrees have the same memory and servers. Without a repository it is the folder
+/// itself.
 fn project(cwd: &Path) -> Option<PathBuf> {
     let cwd = cwd.canonicalize().ok()?;
     let top = cwd.ancestors().find(|folder| folder.join(".git").exists());
@@ -169,34 +134,6 @@ fn main_folder(worktree: &Path) -> Option<PathBuf> {
         // A repository that has only worktrees.
         false => Some(shared),
     }
-}
-
-/// Whether a company's settings can make Claude Code end at the option for servers.
-pub(super) fn may_end(login: &Login, company: &[&Path]) -> bool {
-    let below = |folder: &Path| -> Vec<_> {
-        let names = names(folder).into_iter();
-        names.map(|name| folder.join(name)).collect()
-    };
-    let mut files = vec![login.folder.join("remote-settings.json")];
-    for place in company {
-        let here = below(place);
-        // `managed-settings.d`, and one folder for each user of the Mac.
-        files.extend(here.iter().flat_map(|folder| below(folder)));
-        files.extend(here);
-    }
-    files.iter().any(|file| {
-        if file.ends_with("managed-mcp.json") {
-            return true;
-        }
-        let says = file.ends_with("remote-settings.json")
-            || file.ends_with("managed-settings.json")
-            || file.ends_with("com.anthropic.claudecode.plist")
-            || (file.parent()).is_some_and(|folder| folder.ends_with("managed-settings.d"));
-        says && match fs::read(file) {
-            Ok(text) => (text.windows(NO_SERVERS.len())).any(|part| part == NO_SERVERS),
-            Err(e) => e.kind() != io::ErrorKind::NotFound,
-        }
-    })
 }
 
 /// The setting that says for this login which hooks the person trusts in the first one. Codex

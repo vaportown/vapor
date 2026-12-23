@@ -6,8 +6,8 @@
 //! The folder of a login that shares has links to the files of the person's first login. The
 //! clients also write through them, so a permission rule that the person gives in one login
 //! counts in every one. What the login had before stands beside the links in `before-sharing`,
-//! and [`undo`] brings it back. Nothing of a login is ever deleted. That folder is there as long
-//! as the login shares, also when it is empty.
+//! and [`undo`] brings it back. Nothing that a login had is ever deleted. That folder is there
+//! as long as the login shares, also when it is empty.
 //!
 //! Sign-ins, histories, and conversations stay with each login.
 
@@ -26,6 +26,7 @@ use crate::claude_auth::same_folder;
 
 mod launch;
 mod notes;
+mod servers;
 #[cfg(test)]
 mod tests;
 
@@ -477,6 +478,7 @@ impl<'a> Login<'a> {
     }
 
     fn give_back(&self) -> io::Result<()> {
+        servers::forget_all(self.folder);
         if self.client == ProviderKind::Codex {
             for place in self.named_in_settings() {
                 self.unlink(&place)?;

@@ -776,17 +776,26 @@ fn seen(login: &Path, project: &Path, spec: &SpawnSpec) -> [String; 5] {
         let project = claude::slug_for_cwd(project.to_str().unwrap());
         login.join("projects").join(project).join("memory")
     });
-    let more = (spec.argv.iter()).filter_map(|word| word.strip_prefix("--mcp-config="));
-    let servers: BTreeMap<String, String> = std::iter::once(login.join(".claude.json"))
-        .chain(more.map(PathBuf::from))
-        .flat_map(|file| {
-            let file: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
-            let servers = file["mcpServers"].as_object().cloned().unwrap_or_default();
-            servers
-                .into_iter()
-                .map(|(name, server)| (name, server.to_string()))
-        })
-        .collect();
+    let json = |file: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    };
+    let servers_of = |place: &serde_json::Value| {
+        let servers = place["mcpServers"].as_object().cloned();
+        servers.unwrap_or_default()
+    };
+    // Its own ones, those that the person added only for this project, and those of the options.
+    let own = json(&login.join(".claude.json"));
+    let here = &own["projects"][project.to_str().unwrap()];
+    let mut servers = servers_of(&own);
+    servers.extend(servers_of(here));
+    let off = here["disabledMcpServers"].as_array().cloned();
+    for name in off.unwrap_or_default() {
+        servers.remove(name.as_str().unwrap());
+    }
+    let options = (spec.argv.iter()).filter_map(|word| word.strip_prefix("--mcp-config="));
+    for file in options {
+        servers.extend(servers_of(&json(Path::new(file))));
+    }
     [
         read(login, "CLAUDE.md"),
         read(login, "settings.json"),
@@ -805,6 +814,19 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
         (".credentials.json", "second"),
         ("history.jsonl", "second"),
     ];
+    let folder = tempfile::tempdir().unwrap();
+    let project = folder.path().canonicalize().unwrap().join("work");
+    let servers = serde_json::json!({
+        "oauthAccount": "first",
+        "mcpServers": {"notes": {"env": {"KEY": "secret"}}, "mail": {}, "tickets": {}},
+        "projects": {
+            (project.to_str().unwrap()): {
+                "mcpServers": {"tickets": {"env": {"KEY": "secret"}}, "site": {}},
+                "disabledMcpServers": ["mail"],
+            },
+            "/another": {"mcpServers": {"another": {}}},
+        },
+    });
     let two = Two::claude(
         &[
             ("CLAUDE.md", "New."),
@@ -813,10 +835,7 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
                 r#"{"permissions": {"deny": ["Bash(rm:*)"]}}"#,
             ),
             ("skills/review/SKILL.md", "New."),
-            (
-                ".claude.json",
-                r#"{"oauthAccount": "first", "mcpServers": {"notes": {"env": {"KEY": "secret"}}}}"#,
-            ),
+            (".claude.json", &servers.to_string()),
             (".credentials.json", "first"),
             ("history.jsonl", "first"),
         ],
@@ -827,7 +846,6 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
         ],
     );
     write(&two.second, &own);
-    let project = two.folder.path().canonicalize().unwrap().join("work");
     let memory = claude::slug_for_cwd(project.to_str().unwrap());
     let memory = format!("projects/{memory}/memory/MEMORY.md");
     write(&project, &[(".git/HEAD", "")]);
@@ -835,12 +853,15 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
     write(&two.second, &[(&memory, "Old.")]);
 
     let words = ["--resume", "11111111-2222-3333-4444-555555555555"];
-    let first = two.start_as(Sharing::Undecided, "claude", "work", &words);
+    let work = project.to_str().unwrap();
+    let first = two.start_as(Sharing::Undecided, "claude", work, &words);
     let before = |folder| seen(folder, &project, &first);
     assert_ne!(before(&two.second), before(&two.first));
     two.share().unwrap();
-    let moved = two.start_in("work", &words);
-    assert_eq!(seen(&two.second, &project, &moved), before(&two.first));
+    let moved = two.start_in(work, &words);
+    let there = seen(&two.second, &project, &moved);
+    assert_eq!(there, before(&two.first));
+    assert!(there[4].contains("site") && !there[4].contains("mail"));
     // Who the person is there, and what they did there, stays apart.
     for (place, text) in own {
         assert_eq!(read(&two.second, place), text);
@@ -955,6 +976,108 @@ fn a_start_leaves_out_servers_that_would_end_it() {
     }
 }
 
+/// The first login's `.claude.json`, with what the person did in the project `app`.
+fn with_project(two: &Two, project: &str) {
+    let app = two.folder.path().canonicalize().unwrap().join("app");
+    let project: serde_json::Value = serde_json::from_str(project).unwrap();
+    let settings = serde_json::json!({
+        "mcpServers": {"notes": {"command": "notes"}},
+        "projects": {(app.to_str().unwrap()): project},
+    });
+    write(&two.first, &[(".claude.json", &settings.to_string())]);
+}
+
+#[test]
+fn the_servers_of_one_project_go_along_in_a_private_file() {
+    let two = Two::claude(&[], &[]);
+    write(
+        two.folder.path(),
+        &[("app/.git/HEAD", ""), ("app/deep/file", ""), ("b/file", "")],
+    );
+    two.share().unwrap();
+    let started = |project: &str| {
+        let spec = two.start_in(project, &["--continue"]);
+        let paid = crate::primer::launch_options(ProviderKind::Claude, &spec.argv);
+        assert_eq!(paid[0], "--continue");
+        let file = spec.argv[0].strip_prefix("--mcp-config=");
+        file.map(PathBuf::from)
+    };
+    let (first, copies) = (
+        two.first.join(".claude.json"),
+        two.second.join("project-servers"),
+    );
+    with_project(
+        &two,
+        r#"{"mcpServers": {"site": {"env": {"KEY": "secret"}}}}"#,
+    );
+    let copy = started("app/deep").unwrap();
+    assert!(copy.starts_with(&copies));
+    assert!(private_file::owned_private_regular(&File::open(&copy).unwrap()).unwrap());
+    let settings =
+        r#"{"mcpServers":{"notes":{"command":"notes"},"site":{"env":{"KEY":"secret"}}}}"#;
+    assert_eq!(fs::read_to_string(&copy).unwrap(), settings);
+    // Everywhere else the first login's own file says the same, so there is no copy of a key.
+    assert_eq!(started("b").as_ref(), Some(&first));
+    assert_eq!(files(&copies).len(), 1);
+
+    with_project(&two, r#"{"disabledMcpServers": ["notes"]}"#);
+    assert_eq!(started("app"), None);
+    with_project(
+        &two,
+        r#"{"disabledMcpServers": ["notes"], "mcpServers": {"site": {}}}"#,
+    );
+    assert_eq!(started("app"), Some(copy.clone()));
+    // A key that the person took out of Claude Code doesn't stay in the copy, wherever the
+    // next session starts.
+    with_project(
+        &two,
+        r#"{"disabledMcpServers": ["other"], "mcpServers": {}}"#,
+    );
+    assert_eq!(started("b").as_ref(), Some(&first));
+    assert!(!copies.exists());
+
+    with_project(&two, r#"{"mcpServers": {"site": {}}}"#);
+    assert_eq!(started("app"), Some(copy));
+    two.undo();
+    assert!(!copies.exists());
+}
+
+#[test]
+fn a_project_is_known_however_the_mac_writes_its_accents() {
+    let two = Two::claude(&[], &[]);
+    let root = two.folder.path().canonicalize().unwrap();
+    let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    let settings = serde_json::json!({"projects": {
+        (at("\u{dc}bung/a.b")): {"mcpServers": {"one": {}}},
+        (at("\u{dc}bung/a-b")): {"mcpServers": {"two": {}}},
+    }});
+    write(&two.first, &[(".claude.json", &settings.to_string())]);
+    two.share().unwrap();
+    for (project, server) in [
+        ("U\u{308}bung/a.b", "one"),
+        ("U\u{308}bung/a-b", "two"),
+        ("\u{dc}bung/a-b", "two"),
+    ] {
+        write(&root.join(project), &[(".git/HEAD", "")]);
+        let start = two.start_in(project, &[]).argv;
+        let file = start[0].strip_prefix("--mcp-config=").unwrap();
+        let text = fs::read_to_string(file).unwrap();
+        assert!(text.contains(server), "{project:?} has {text}");
+    }
+}
+
+#[test]
+fn only_the_folder_that_vapor_made_loses_files() {
+    let two = Two::claude(&[(".claude.json", "{}")], &[]);
+    let home = two.folder.path().join("home");
+    write(&home, &[("work/.claude.json", "account")]);
+    link(&home, &two.second.join("project-servers")).unwrap();
+    two.share().unwrap();
+    two.start(&[]);
+    two.undo();
+    assert_eq!(read(&home, "work/.claude.json"), "account");
+}
+
 #[test]
 fn a_company_can_turn_the_servers_off() {
     let ends = |folder: &str, place: &str, text: &str| {
@@ -966,7 +1089,7 @@ fn a_company_can_turn_the_servers_off() {
         );
         write(&two.first.join(folder), &[(place, text)]);
         let login = Login::new(two.client, &two.second, &two.first);
-        launch::may_end(&login, &[company.as_path()])
+        servers::may_end(&login, &[company.as_path()])
     };
     let off = r#"{"disableSideloadFlags": true}"#;
     assert!(ends("../second", "remote-settings.json", off));
