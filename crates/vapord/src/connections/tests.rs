@@ -191,3 +191,84 @@ async fn a_session_cannot_answer_its_own_question() {
     let (status, body) = post(&state, &path, Peer::Process(1), answer).await;
     assert!(status.is_success(), "{status} {body}");
 }
+
+// A wrapper sends no token for its inbox, so its process counts there.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_inbox_answers_its_session_and_the_person_and_the_archive_only_the_person() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let state = daemon_with_a_session(std::process::id()).await;
+    // A second session: its wrapper, and an agent that the wrapper runs.
+    let mut wrapper = Command::new("sh")
+        .args(["-c", "sh -c 'echo $$; cat'; :"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut agent = String::new();
+    BufReader::new(wrapper.stdout.as_mut().unwrap())
+        .read_line(&mut agent)
+        .unwrap();
+    let agent = Peer::Process(agent.trim().parse().unwrap());
+    let mut second = state.list_tasks().remove(0);
+    second.id = "second".into();
+    second.session_id = Some(vapor_proto::SessionId("wrapper-2".into()));
+    second.pid = Some(wrapper.id());
+    state.hold_tasks().upsert(second);
+    let (_, token) = state.tokens().issue("wrapper-2", "r").unwrap().unwrap();
+
+    let send = async |method: &str, path: &str, token: Option<&str>, peer: Peer, body: Value| {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(peer));
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let router = crate::http::router(state.clone());
+        router.oneshot(request).await.unwrap().status().as_u16()
+    };
+    let first = Peer::Process(std::process::id());
+    let terminal = Peer::Process(1);
+    for (session, token, peer, answers) in [
+        ("wrapper-1", None, first, true),
+        ("wrapper-2", None, Peer::Process(wrapper.id()), true),
+        ("wrapper-2", Some(&*token), agent, true),
+        ("wrapper-2", Some("t"), terminal, true),
+        ("wrapper-2", None, first, false),
+        ("wrapper-2", None, terminal, false),
+        ("wrapper-2", None, Peer::Unknown, false),
+        ("wrapper-2", Some("t"), first, false),
+        ("wrapper-1", Some(&*token), agent, false),
+    ] {
+        let inbox = format!("/v1/sessions/{session}/inbox");
+        for (method, path, done) in [
+            ("GET", inbox.clone(), 200),
+            ("POST", format!("{inbox}/none"), 404),
+            ("DELETE", inbox, 204),
+        ] {
+            let status = send(method, &path, token, peer, json!({"outcome": "sent"})).await;
+            let expected = if answers { done } else { 403 };
+            assert_eq!(status, expected, "{method} {session} {token:?} {peer:?}");
+        }
+    }
+
+    let close =
+        json!({"action": "stop", "created_at_secs": 1, "updated_at_secs": 1, "rex_session": ""});
+    for (token, peer, expected) in [
+        (Some("t"), terminal, 404),
+        (Some("t"), first, 403),
+        (Some(&*token), agent, 403),
+        (None, terminal, 401),
+    ] {
+        let path = "/v1/tasks/none/archive";
+        let status = send("POST", path, token, peer, close.clone()).await;
+        assert_eq!(status, expected, "{token:?} {peer:?}");
+    }
+    drop(wrapper.stdin.take());
+    wrapper.wait().unwrap();
+}
