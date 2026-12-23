@@ -1121,7 +1121,10 @@ impl<'a> Work<'a> {
                         worker.stage = Stage::Queued;
                     }
                 } else if !*closing && session.is_some_and(SeenSession::open) {
-                    // The person opened it again.
+                    // Reopening an idle pane doesn't restart its old assignment.
+                    if matches!(doing, Some(Doing::Idle { .. })) {
+                        worker.owes = false;
+                    }
                     worker.stage = Stage::Open;
                 }
                 return;

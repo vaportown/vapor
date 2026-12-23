@@ -1185,6 +1185,28 @@ fn a_worker_that_the_person_opens_again_is_a_worker_again() {
 }
 
 #[test]
+fn reopening_a_failed_worker_idle_leaves_the_folder_free() {
+    let mut bed = Bed::checked();
+    bed.seen.folder = Folder::Shared { taken: false };
+    bed.hire();
+    bed.does(W1, crashed());
+    bed.look();
+    bed.open("w1");
+    bed.does(W1, crashed());
+    bed.look();
+    bed.answer(bed.now + DAY, false, Vec::new());
+
+    // The person opened the pane without asking the worker to try again.
+    bed.does(W1, Doing::Idle { since: bed.now });
+    bed.look();
+    assert_eq!(bed.worker("w1").stage, Stage::Open);
+    assert_eq!(bed.worker("w1").failed, 2);
+    assert!(!bed.in_folder());
+    bed.act(Author::Chat, start("Other work.")).unwrap();
+    assert_eq!(bed.todo(), [open("m-1-w2", "w2", None)]);
+}
+
+#[test]
 fn a_stopped_worker_closes_also_while_its_pane_opens() {
     let mut bed = Bed::checked();
     let stop = || Act::Stop {

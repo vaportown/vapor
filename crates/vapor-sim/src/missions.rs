@@ -1075,7 +1075,7 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
             std::iter::once(status).chain(workers)
         });
         let all: String = before.chain(left).map(|line| line + "\n").collect();
-        format!("{all}Seed {seed}, {}: {why}", clock(week.now))
+        format!("{all}Test failed: seed {seed}, {}: {why}", clock(week.now))
     };
     week.run(7).map_err(|why| say(&week, why))?;
     week.faults = false;
