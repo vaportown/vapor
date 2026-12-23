@@ -90,14 +90,15 @@ fn claude_codes_folder_question_is_read_and_takes_down_then_enter() {
         question,
         FolderQuestion {
             provider: ProviderKind::ClaudeCode,
-            folders: vec![folder.clone()],
+            folder: Some(folder.clone()),
+            repository: None,
             selected: 0,
             accept: 1,
             choice_count: 2,
         }
     );
-    assert_eq!(question.names_only(&[&folder]), Some(true));
-    assert_eq!(question.names_only(&["/somewhere/else"]), Some(false));
+    assert_eq!(question.names_only(&[&folder], &[]), Some(true));
+    assert_eq!(question.names_only(&["/somewhere/else"], &[]), Some(false));
     // Enter here would answer "No, exit". The pointer has to move first.
     assert_eq!(question.next_step(), FolderStep::MoveDown);
     assert_eq!(
@@ -131,13 +132,14 @@ fn antigravitys_folder_question_is_read_and_takes_enter() {
         question,
         FolderQuestion {
             provider: ProviderKind::Antigravity,
-            folders: vec![folder.clone()],
+            folder: Some(folder.clone()),
+            repository: None,
             selected: 0,
             accept: 0,
             choice_count: 2,
         }
     );
-    assert_eq!(question.names_only(&[&folder]), Some(true));
+    assert_eq!(question.names_only(&[&folder], &[]), Some(true));
     assert_eq!(question.next_step(), FolderStep::Confirm);
     assert_eq!(
         classify(ProviderKind::Antigravity, &screen),
@@ -239,7 +241,8 @@ fn codex_0174_launch_question_names_the_folder_and_selects_trust() {
     let capture = include_bytes!("fixtures/codex-folder-question-0.174.0-120x40.raw");
     let cwd = "/private/tmp/vapor-codex-folder-screen-0174/fixture/home/src/project";
     let question = read_folder_question(ProviderKind::Codex, &replayed(capture)).unwrap();
-    assert_eq!(question.folders, [cwd]);
+    assert_eq!(question.folder.as_deref(), Some(cwd));
+    assert_eq!(question.repository, None);
     assert_eq!(question.next_step(), FolderStep::Confirm);
     let (_, questions) = passed_through(ProviderKind::Codex, capture);
     assert_eq!(questions, [question]);
@@ -250,7 +253,8 @@ fn codexs_folder_question_is_read_and_takes_enter_or_the_way_back_up() {
     let folder = "/Volumes/vt-corpus-recordings/codex-0.169.0-folder-question-checks/proj-a";
     let asked = FolderQuestion {
         provider: ProviderKind::Codex,
-        folders: vec![folder.to_owned()],
+        folder: Some(folder.to_owned()),
+        repository: None,
         selected: 0,
         accept: 0,
         choice_count: 2,
@@ -258,7 +262,7 @@ fn codexs_folder_question_is_read_and_takes_enter_or_the_way_back_up() {
     let screen = replayed(CODEX_QUESTION);
     let question = read_folder_question(ProviderKind::Codex, &screen).expect("the question");
     assert_eq!(question, asked);
-    assert_eq!(question.names_only(&[folder]), Some(true));
+    assert_eq!(question.names_only(&[folder], &[]), Some(true));
     assert_eq!(question.next_step(), FolderStep::Confirm);
     // `CodexState` has no state for the question. It is not an editor, idle or otherwise.
     assert_eq!(
@@ -335,7 +339,8 @@ fn antigravitys_answered_question_left_on_the_screen_is_not_asked_again() {
         questions,
         [FolderQuestion {
             provider: ProviderKind::Antigravity,
-            folders: vec!["/tmp/synthetic-antigravity/work-clean".to_owned()],
+            folder: Some("/tmp/synthetic-antigravity/work-clean".to_owned()),
+            repository: None,
             selected: 0,
             accept: 0,
             choice_count: 2,

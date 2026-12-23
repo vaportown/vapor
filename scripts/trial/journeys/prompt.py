@@ -44,7 +44,7 @@ def names(home):
     home.begin()
     me = home.screen()
     me.type("Ask ben@home.example @s")
-    me.sees("Sol", "Sonnet")
+    me.sees("@ PICK", "@sol", "@sonnet")
     me.picture("names")
     me.type("ol")
     me.key("enter")
@@ -52,6 +52,36 @@ def names(home):
     new = home.client("Ask ben")
     home.check(new["first"] == "Ask ben@home.example", f"the client got “{new['first']}”")
     home.check("sol" in str(choice(new["args"])[0]), f"it runs {choice(new['args'])}")
+    notes = home.root / "work" / "notes"
+    notes.mkdir(exist_ok=True)
+    (notes / "upload-plan.md").write_text("Try it twice.\n")
+    me.type("Follow @uplo")
+    me.sees("@notes/upload-plan.md")
+    me.picture("files")
+    me.key("tab", "enter")  # The file stays in the prompt, and the second key starts it.
+    me.sees("Started Opus")
+    new = home.client("Follow")
+    home.check(new["first"] == "Follow @notes/upload-plan.md", f"the client got “{new['first']}”")
+
+
+@journey("prompt.names", limit=100)
+def commands(home):
+    """A command does what its key does, and any other word after a slash goes to the client."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.type("/")
+    me.sees("/ COMMANDS", "/model", "/clear")
+    me.picture("commands")
+    me.type("effort low")
+    me.key("enter")
+    me.sees("· low", "Describe the work")
+    me.type("/review the last change")
+    me.key("enter")
+    me.sees("Started Opus low")
+    new = home.client("/review")
+    home.check(new["first"] == "/review the last change", f"the client got “{new['first']}”")
+    home.check(choice(new["args"])[1] == "low", f"it runs {choice(new['args'])}")
 
 
 @journey("prompt.used-up", limit=100)
@@ -59,7 +89,7 @@ def used_up(home):
     home.login("claude", five=100, five_resets=1.5)
     home.begin()
     me = home.screen()
-    me.sees("0%")
+    me.sees("5h limit")
     me.type("Fix the upload")
     me.key("enter")
     me.sees("No login has room for", "Fix the upload")

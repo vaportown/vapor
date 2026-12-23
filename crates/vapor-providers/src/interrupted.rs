@@ -1331,6 +1331,16 @@ pub enum HandoffProgress {
     Advanced,
 }
 
+/// Whether the client put `prompt` into its own queue since `started_ms`. Claude does that with
+/// a message that comes while it is busy, and sends it itself later.
+#[must_use]
+pub fn handoff_queued(row: &Value, prompt: &str, started_ms: u64) -> bool {
+    row["type"] == "queue-operation"
+        && row["operation"] == "enqueue"
+        && row["content"].as_str().map(str::trim) == Some(prompt.trim())
+        && record_ms(&row["timestamp"]).is_some_and(|at| at >= started_ms)
+}
+
 /// Inspect only the verified client's own transcript. An exact prompt
 /// with no reply is eligible for replay only with a separate, fresh refusal.
 pub fn handoff_progress(

@@ -13,15 +13,24 @@
 //! missing says so, and why the reading is still safe.
 
 use crate::rows::{
-    contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, eq_norm_words_iter,
-    hint_clauses, indent, is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option,
-    norm_char, reach, split_once_ci, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words,
-    strip_suffix_norm, text_width,
+    above_title_rule, contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words,
+    eq_norm_words_iter, hint_clauses, indent, is_blank, is_decorative, is_dialog_hint,
+    is_frame_rule, is_hint_separator, is_title_rule, menu_option, norm_char, reach, split_once_ci,
+    strip_box_frame, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm, text_width,
 };
 
-/// The client's own accepting choice. An accepting choice on the screen's last row is read
-/// only with this label, because that row may not be drawn to its end yet.
+/// The client's own accepting choices, for a folder and for the repository it is part of. An
+/// accepting choice on the screen's last row is read only with one of these labels, because
+/// that row may not be drawn to its end yet.
 const ACCEPT_LABEL: &str = "Yes, I trust this folder";
+const ACCEPT_REPOSITORY: &str = "Yes, I trust this repository";
+/// What stands before the session's folder when it lies outside the repository's root, as a
+/// worktree can.
+const OPENED_FROM: &str = "Opened from";
+/// What stands above the repository's root when the question is about a folder in it.
+const PART_OF: &str = "This folder is part of the repository at:";
+/// The bar in front of each row of a name that needs more than one.
+const NAME_BAR: &str = "│ ";
 /// The client's question under the folder. A compact layout sets it right below the folder.
 const QUESTION_PREFIX: &str = "Quick safety check:";
 /// Pointers a menu of the client's can show beside its selected choice.
@@ -45,19 +54,25 @@ const DECLINES: [&[&str]; 7] = [
 ];
 /// What the accepting choice grants, after "yes" and an optional "i".
 const GRANTS: [&str; 3] = ["trust", "proceed", "continue"];
-/// What the accepting choice may name after its grant: the folder the question shows, and
-/// nothing past it.
-const GRANTED: [&[&str]; 10] = [
-    &[],
-    &["this", "folder"],
-    &["the", "folder"],
-    &["this", "directory"],
-    &["the", "directory"],
-    &["this", "workspace"],
-    &["the", "workspace"],
-    &["this", "project"],
-    &["the", "project"],
-    &["it"],
+/// What the accepting choice may name after its grant, and what the answer then covers. It
+/// names nothing past what the question shows.
+const GRANTED: [(&[&str], Covers); 13] = [
+    (&[], Covers::Folder),
+    (&["this", "folder"], Covers::Folder),
+    (&["the", "folder"], Covers::Folder),
+    (&["this", "directory"], Covers::Folder),
+    (&["the", "directory"], Covers::Folder),
+    (&["this", "workspace"], Covers::Folder),
+    (&["the", "workspace"], Covers::Folder),
+    (&["this", "project"], Covers::Folder),
+    (&["the", "project"], Covers::Folder),
+    (&["it"], Covers::Folder),
+    (&["this", "repository"], Covers::Repository),
+    (&["the", "repository"], Covers::Repository),
+    (
+        &["this", "folder", "and", "its", "repository"],
+        Covers::Both,
+    ),
 ];
 /// The keys a row under the choices may name.
 const KEYS: [&str; 5] = ["enter", "esc", "escape", "return", "tab"];
@@ -68,16 +83,26 @@ const DRAFT_ROWS: usize = 40;
 /// A task list can sit between the progress row and the composer.
 const ACTIVITY_ROWS: usize = 16;
 
-/// The folder question as Claude Code draws it.
-pub(crate) struct FolderReading {
-    pub folder: String,
-    pub selected: usize,
-    pub accept: usize,
+/// What an accepting choice covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Covers {
+    /// The folder the question shows. In a narrow terminal the client leaves out that it is
+    /// also the repository around it, and only the text above the choices says so.
+    Folder,
+    /// The repository whose root the question shows.
+    Repository,
+    /// The folder, and the repository it is part of.
+    Both,
 }
 
-/// The client repeats one character from the first column across the dialog.
-fn is_frame_rule(line: &str, glyph: char) -> bool {
-    line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
+/// The folder question as Claude Code draws it.
+pub(crate) struct FolderReading {
+    /// The session's folder. A question about the repository around it can leave it out.
+    pub folder: Option<String>,
+    /// The root of the repository, when the answer covers one.
+    pub repository: Option<String>,
+    pub selected: usize,
+    pub accept: usize,
 }
 
 /// Whether `next`, a trimmed row, can carry on the paragraph that `row` ends in a terminal
@@ -157,17 +182,70 @@ fn declines(words: &[String]) -> bool {
     })
 }
 
-/// The accepting choice: "yes", an optional "i", a grant, and at most the folder it is for.
-fn accepts(words: &[String]) -> bool {
+/// The accepting choice: "yes", an optional "i", a grant, and at most the folder or the
+/// repository it is for.
+fn accepts(words: &[String]) -> Option<Covers> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let Some((yes, rest)) = words.split_first() else {
-        return false;
-    };
+    let (yes, rest) = words.split_first()?;
     let rest = rest.strip_prefix(&["i"][..]).unwrap_or(rest);
-    *yes == "yes"
-        && rest
-            .split_first()
-            .is_some_and(|(grant, named)| GRANTS.contains(grant) && GRANTED.contains(&named))
+    let (grant, named) = rest.split_first()?;
+    if *yes != "yes" || !GRANTS.contains(grant) {
+        return None;
+    }
+    GRANTED
+        .iter()
+        .find(|(name, _)| *name == named)
+        .map(|(_, covers)| *covers)
+}
+
+/// Whether a row starts with a folder name, with or without the bar in front.
+fn names_a_path(row: &str) -> bool {
+    let text = row.trim_start();
+    text.strip_prefix(NAME_BAR)
+        .unwrap_or(text)
+        .starts_with(['/', '~'])
+}
+
+/// The names from the row `start` on, and the row after them: a folder or a root, and under
+/// it at most "Opened from" with the session's folder. A name has one row, or all of them
+/// have a bar in front of every row. `margin` is the width of a full row.
+fn names_at(rows: &[&str], start: usize, margin: usize) -> (Vec<String>, usize) {
+    let padding = indent(rows[start]);
+    let barred = |at: usize| {
+        rows.get(at)
+            .filter(|row| indent(row) == padding)
+            .and_then(|row| row[padding..].strip_prefix(NAME_BAR))
+    };
+    let opened = |text: &str| {
+        text.strip_prefix(OPENED_FROM)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut end = start;
+    while let Some(text) = barred(end) {
+        match names.last_mut() {
+            Some(name) if !opened(text) => {
+                // A row short of a full one ended at a word boundary.
+                if text_width(rows[end - 1]) < margin {
+                    name.push(' ');
+                }
+                name.push_str(text);
+            }
+            _ => names.push(text.to_owned()),
+        }
+        end += 1;
+    }
+    if names.is_empty() {
+        names.push(rows[start].trim_start().to_owned());
+        end += 1;
+        if let Some(row) = rows.get(end)
+            && opened(row.trim_start())
+        {
+            names.push(row.trim_start().to_owned());
+            end += 1;
+        }
+    }
+    (names, end)
 }
 
 /// Whether a row under the choices names a key that answers them.
@@ -194,13 +272,15 @@ fn says_trust(row: &str) -> bool {
 /// folder, a body that asks about trust, two choices next to each other, and at most one
 /// row that names a key. Between the rule and the choices there is no other rule and no
 /// other pointer. One choice declines and the other trusts or proceeds, each in a few
-/// allowed words, and the accepting one names nothing past the folder the question shows.
-/// A choice or a hint that reaches the terminal's last column may have been cut off, and
-/// the screen is not read.
+/// allowed words, and the accepting one names nothing past the folder and the repository the
+/// question shows. An answer that covers a repository is read only together with its root. A
+/// choice or a hint that reaches the terminal's last column may have been cut off, and the
+/// screen is not read.
 ///
 /// No ink is read here or in the reader this is ported from: the question is recognised by
 /// its rows alone.
 pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Option<FolderReading> {
+    let lines = above_title_rule(lines);
     // Most screens have no pointer on a choice. Those are left before anything is allocated.
     let lowest = lines
         .iter()
@@ -250,13 +330,29 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     {
         return None;
     }
+    let [one, two] = &choices;
+    let words = [choice_words(one.label)?, choice_words(two.label)?];
+    let (accept, covers) = match (accepts(&words[0]), accepts(&words[1])) {
+        (None, Some(covers)) if declines(&words[0]) => (1, covers),
+        (Some(covers), None) if declines(&words[1]) => (0, covers),
+        _ => return None,
+    };
+    // With nothing drawn under it, the last row may not be drawn to its end yet.
+    if hint.is_none()
+        && accept == 1
+        && ![ACCEPT_LABEL, ACCEPT_REPOSITORY]
+            .iter()
+            .any(|label| eq_norm_words(two.label, label))
+    {
+        return None;
+    }
     // The dialog's own rule, with no other rule and no other pointer between it and the
     // choices.
     let rule = (first.saturating_sub(RULE_REACH)..first)
         .rev()
         .find(|row| drawn_as_rule(rows[*row]) || rows[*row].contains(FOLDER_POINTER))
         .filter(|row| is_frame_rule(rows[*row], '─'))?;
-    let names_a_folder = |row: usize| rows[row].trim_start().starts_with(['/', '~']);
+    let names_a_folder = |row: usize| names_a_path(rows[row]);
     let title = rule + 1;
     if title >= first || blank(title) || names_a_folder(title) {
         return None;
@@ -274,57 +370,103 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     let right_margin = columns
         .unwrap_or_else(|| text_width(rows[rule]))
         .saturating_sub(padding);
-    let mut end = start;
-    let mut folder = String::new();
-    while end < first.min(start + FOLDER_ROWS) {
-        let text = rows[end].trim();
-        if text.is_empty()
-            || strip_prefix_norm_words(text, QUESTION_PREFIX).is_some()
-            || (end > start && compact.is_some_and(|width| !wraps_onto(rows[end - 1], text, width)))
-        {
-            break;
-        }
-        // Only the screen's indentation is padding. A space within a path names a
-        // different folder.
-        if indent(rows[end]) < padding {
+    let barred = |row: usize| rows[row].trim_start().starts_with(NAME_BAR.trim_end());
+    let (folder, mut repository, end) = if covers == Covers::Repository || barred(start) {
+        let (names, end) = names_at(&rows[..first], start, right_margin);
+        let mut names = names.into_iter();
+        let name = names.next();
+        let opened = match names.next() {
+            Some(row) => Some(row.strip_prefix(OPENED_FROM)?.trim_start().to_owned()),
+            None => None,
+        };
+        if names.next().is_some() {
             return None;
         }
-        // A row short of the wrapping column ended at a word boundary.
-        if end > start && text_width(rows[end - 1]) < right_margin {
-            folder.push(' ');
+        match (covers, opened) {
+            (Covers::Repository, opened) => (opened, name, end),
+            (_, None) => (name, None, end),
+            (_, Some(_)) => return None,
         }
-        // `padding` leading bytes of this row are spaces, so the cut is on a boundary.
-        folder.push_str(&lines[end].trim_end_matches(' ')[padding..]);
-        end += 1;
+    } else {
+        // Older clients wrap the session's folder without a bar.
+        let mut end = start;
+        let mut name = String::new();
+        while end < first.min(start + FOLDER_ROWS) {
+            let text = rows[end].trim();
+            if text.is_empty()
+                || strip_prefix_norm_words(text, QUESTION_PREFIX).is_some()
+                || (end > start
+                    && compact.is_some_and(|width| !wraps_onto(rows[end - 1], text, width)))
+            {
+                break;
+            }
+            // Only the screen's indentation is padding. A space within a path names a
+            // different folder. A second folder has no place under this choice.
+            if indent(rows[end]) < padding
+                || (end > start && strip_prefix_norm_words(text, OPENED_FROM).is_some())
+            {
+                return None;
+            }
+            // A row short of the wrapping column ended at a word boundary.
+            if end > start && text_width(rows[end - 1]) < right_margin {
+                name.push(' ');
+            }
+            // `padding` leading bytes of this row are spaces, so the cut is on a boundary.
+            name.push_str(&lines[end].trim_end_matches(' ')[padding..]);
+            end += 1;
+        }
+        if end == start
+            || (end == start + FOLDER_ROWS
+                && end < first
+                && !blank(end)
+                && strip_prefix_norm_words(rows[end], QUESTION_PREFIX).is_none())
+        {
+            return None;
+        }
+        (Some(name), None, end)
+    };
+    // Under the names there is only the client's text. When the answer covers more than the
+    // folder, that text ends with the root of the repository, in one row or with bars.
+    let mut root = first..first;
+    if let Some(at) = (end..first).find(|row| names_a_folder(*row) || barred(*row)) {
+        let above = rows[end..at].iter().flat_map(|row| row.split_whitespace());
+        let introduces = PART_OF.split_whitespace();
+        if covers == Covers::Repository
+            || !above
+                .rev()
+                .take(introduces.clone().count())
+                .eq(introduces.rev())
+        {
+            return None;
+        }
+        let (names, after) = names_at(&rows[..first], at, right_margin);
+        if names.len() != 1 || (after..first).any(|row| names_a_folder(row) || barred(row)) {
+            return None;
+        }
+        repository = names.into_iter().next();
+        root = at..after;
     }
-    if end == start
-        || columns.is_some_and(|width| reach(lines[end - 1].trim_end_matches(' ')) >= width)
-        || (end == start + FOLDER_ROWS
-            && end < first
-            && !blank(end)
-            && strip_prefix_norm_words(rows[end], QUESTION_PREFIX).is_none())
-    {
+    let mut text = (title..first).filter(|row| !(start..end).contains(row) && !root.contains(row));
+    let speaks_of_one = |row: usize| contains_ci(rows[row], "repository");
+    if repository.is_none() && (covers != Covers::Folder || text.clone().any(speaks_of_one)) {
+        return None;
+    }
+    // A name that reaches the last column may have been cut off.
+    if columns.is_some_and(|width| {
+        (start..end)
+            .filter(|row| row + 1 == end || barred(*row))
+            .chain(root.clone())
+            .any(|row| reach(lines[row].trim_end_matches(' ')) >= width)
+    }) {
         return None;
     }
     // Only Codex shortens a folder name with an ellipsis.
-    if folder.contains('…')
-        || !(title..first)
-            .filter(|row| !(start..end).contains(row))
-            .any(|row| says_trust(rows[row]))
+    if [&folder, &repository]
+        .into_iter()
+        .flatten()
+        .any(|name| name.contains('…') || !name.starts_with(['/', '~']))
+        || !text.any(|row| says_trust(rows[row]))
     {
-        return None;
-    }
-    let [one, two] = &choices;
-    let words = [choice_words(one.label)?, choice_words(two.label)?];
-    let accept = if declines(&words[0]) && accepts(&words[1]) {
-        1
-    } else if accepts(&words[0]) && declines(&words[1]) {
-        0
-    } else {
-        return None;
-    };
-    // With nothing drawn under it, the last row may not be drawn to its end yet.
-    if hint.is_none() && accept == 1 && !eq_norm_words(two.label, ACCEPT_LABEL) {
         return None;
     }
     // Older clients number both choices, in the order they are drawn. The numbers are only
@@ -334,6 +476,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     }
     Some(FolderReading {
         folder,
+        repository,
         selected: usize::from(two.selected),
         accept,
     })
@@ -367,10 +510,7 @@ fn is_rule(line: &str) -> bool {
 /// A copy's title can replace every dash but the last one. The row still
 /// spans the editor and sits directly above the prompt, even before a turn.
 fn titled_rule(top: &str, prompt: &str, bottom: &str) -> bool {
-    let top = top.trim_end();
-    top.ends_with(" ─")
-        && prompt.strip_prefix(' ').unwrap_or(prompt).starts_with('❯')
-        && text_width(top) == text_width(bottom.trim_end())
+    prompt.strip_prefix(' ').unwrap_or(prompt).starts_with('❯') && is_title_rule(top, bottom)
 }
 
 fn is_pointer_row(line: &str) -> bool {
@@ -712,6 +852,7 @@ fn placeholder(prompt: &str) -> bool {
 /// The composer's rows: the rule above the draft, the rule under it, and the screen's last
 /// row with text.
 pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)> {
+    let lines = above_title_rule(lines);
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     let bottom = (last.saturating_sub(STATUS_ROWS)..=last)
         .rev()
@@ -913,6 +1054,11 @@ pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
             if !is_frame_rule(rule, '▔') && !is_frame_rule(rule, '─') {
                 return None;
             }
+            // The classic renderer shows the command that opened the menu under the refusal.
+            let above = match above.iter().rposition(|row| !is_blank(row)) {
+                Some(at) if eq_norm_words(&above[at], "❯ /rate-limit-options") => &above[..at],
+                _ => above,
+            };
             (last_inline_limit(above, above.len())?, true)
         } else {
             let heading = &heading[heading.len().saturating_sub(HEADING_ROWS)..];
@@ -1006,6 +1152,7 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], Option<LimitMenu>)>
         "Stop and wait for limit to reset",
         "Wait for limit to reset",
     ];
+    let lines = above_title_rule(lines);
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     // Only the footer and its adjacent choices matter. A small window can wrap each label
     // across several physical rows or clip the refusal above.
@@ -1098,7 +1245,7 @@ fn is_menu_hint(line: &str) -> bool {
 pub(crate) fn legacy_limit_menu(lines: &[String]) -> bool {
     let mut tail: [&str; LEGACY_TAIL_ROWS] = [""; LEGACY_TAIL_ROWS];
     let mut count = 0;
-    for line in lines.iter().rev() {
+    for line in above_title_rule(lines).iter().rev() {
         let row = strip_box_frame(line);
         if row.is_empty() || is_decorative(row) {
             continue;
@@ -1183,7 +1330,10 @@ mod tests {
 
     /// The reading where the terminal's width is not known: (folder, selected, accept).
     fn read(rows: &[String]) -> Option<(String, usize, usize)> {
-        folder_question(rows, None).map(|q| (q.folder, q.selected, q.accept))
+        folder_question(rows, None).map(|q| {
+            assert_eq!(q.repository, None);
+            (q.folder.unwrap_or_default(), q.selected, q.accept)
+        })
     }
 
     fn row_with(rows: &[String], text: &str) -> usize {
@@ -1193,7 +1343,7 @@ mod tests {
     }
 
     fn accepting(label: &str) -> bool {
-        choice_words(label).is_some_and(|words| accepts(&words))
+        choice_words(label).is_some_and(|words| accepts(&words) == Some(Covers::Folder))
     }
 
     fn declining(label: &str) -> bool {

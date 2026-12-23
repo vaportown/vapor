@@ -46,6 +46,8 @@ pub(crate) struct Notes {
     /// One look at the logins' files at a time, and none between an answer and its record.
     files: tokio::sync::Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
+    /// Since when each claim that is under way runs.
+    claims: Mutex<BTreeMap<AccountId, Secs>>,
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
     shown: Mutex<Option<Shown>>,
@@ -83,6 +85,10 @@ impl Notes {
     /// Returns what it was before.
     pub(crate) fn keep_same_client(&self, on: bool) -> bool {
         self.same_client.swap(on, Ordering::Relaxed)
+    }
+
+    pub(crate) fn claims(&self) -> MutexGuard<'_, BTreeMap<AccountId, Secs>> {
+        lock(&self.claims)
     }
 
     /// Codex names them with each reading. Claude's come from claude.ai.
@@ -195,6 +201,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             journal,
             changed: changes(state),
             claims: state.claims_resets(),
+            switches: crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins),
             reserve: crate::missions::any_active(state),
         }
     });
@@ -209,6 +216,11 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let mut usage = facts.read(&history.unwrap_or_default(), now);
             let said = last.as_ref().map(|last| last.usage.outlook);
             usage.outlook = steady(said, usage.outlook, now);
+            for new in &mut usage.clients {
+                let mut before = last.iter().flat_map(|last| &last.usage.clients);
+                let said = before.find(|old| old.client == new.client);
+                new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
+            }
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {
@@ -232,6 +244,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             return Usage {
                 outlook: Outlook::NotRead,
                 logins: Vec::new(),
+                clients: Vec::new(),
                 curve: None,
             };
         }
