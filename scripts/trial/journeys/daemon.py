@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The daemon goes away and comes back. No session may notice."""
-import json
+import json, time
 
 from home import comes, until
 from journeys import journey
@@ -95,6 +95,7 @@ def allowed_while_away(home):
     home.stop("vapord")
     until(lambda: home.client("Run the tests")["state"] == "menu", "the client doesn't ask", 20)
     home.front("make check")
+    time.sleep(1)  # A person reads it first.
     home.app.key("enter")
     until(lambda: home.client("Run the tests")["state"] == "idle", "the client didn't take the yes")
     home.start_daemon()

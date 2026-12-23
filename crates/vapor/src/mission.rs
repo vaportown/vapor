@@ -129,6 +129,9 @@ fn parse(
     let request = match verb {
         "list" => {
             let args = Args::read(rest, &["--all", "--json"], &[])?;
+            if !args.words.is_empty() {
+                return Err("list takes no title. See vapor mission --help.".into());
+            }
             json = args.has("--json");
             Request::List {
                 all: args.has("--all"),
