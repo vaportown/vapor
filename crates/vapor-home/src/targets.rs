@@ -977,6 +977,7 @@ mod tests {
             };
             let lines = (0..9).map(line).collect();
             let (margins, mut scroll) = (Margins::around(60, 50), Scroll::default());
+            let rows = 1..rows.saturating_sub(1);
             frame.beside(margins, rows, Which::Queue, lines, &mut scroll);
             frame
         };
