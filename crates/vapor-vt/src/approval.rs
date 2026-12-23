@@ -200,10 +200,35 @@ impl ApprovalRequest {
 /// is still being drawn or the screen has not been redrawn since a resize.
 #[must_use]
 pub fn read_approval_request(provider: ProviderKind, screen: &VtScreen) -> Option<ApprovalRequest> {
+    if !screen.frame_complete()
+        || !screen.drawn_since_resize()
+        || screen.stale_rows == screen.rows()
+    {
+        return None;
+    }
+    read_visible_approval(provider, screen, &screen.visible_lines())
+}
+
+/// Read from the same snapshot as the other screen classifiers. After a resize,
+/// the freshly drawn rows alone must identify the entire menu. Keep the checks
+/// against conflicting questions and clipping marks above those rows too.
+#[must_use]
+pub fn read_visible_approval(
+    provider: ProviderKind,
+    screen: &VtScreen,
+    lines: &[String],
+) -> Option<ApprovalRequest> {
     if !screen.frame_complete() || !screen.drawn_since_resize() {
         return None;
     }
-    read_approval_request_lines(provider, &screen.visible_lines(), screen.cols())
+    let fresh = lines.get(screen.stale_rows..)?;
+    let menu = read_approval_request_lines(provider, fresh, screen.cols())?;
+    if screen.stale_rows != 0
+        && read_approval_request_lines(provider, lines, screen.cols())? != menu
+    {
+        return None;
+    }
+    Some(menu)
 }
 
 /// The approval request that `lines`, the whole of a terminal `cols` wide, are waiting on.
@@ -559,11 +584,14 @@ const WRAP_SLACK: usize = 8;
 /// fit after was likely word-wrapped. Each such break may be a space or nothing: the
 /// readings cover every mix of the two. Keep every other break as a newline.
 /// A partial set cannot establish what the command does.
-fn row_readings(
-    rows: &[&str],
-    cols: usize,
-    _provider: ProviderKind,
-) -> Result<Vec<String>, &'static str> {
+fn row_readings(rows: &[&str], cols: usize, drawn: &[&str]) -> Result<Vec<String>, &'static str> {
+    // An earlier row may wrap. Nothing follows the final row to show whether
+    // the client cut it at the edge. Count the prompt and indentation too.
+    if drawn.last().is_some_and(|row| reach(row) >= cols)
+        || drawn.iter().any(|row| cut_short(row, cols))
+    {
+        return Err(SPREAD);
+    }
     let rows: Vec<&str> = rows
         .iter()
         .map(|r| r.trim())
@@ -922,7 +950,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         let command: Vec<String> = unframe(drawn);
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
         let reason = (!before_box.is_empty()).then(|| joined(before_box, cols));
-        readings = row_readings(&command, cols, ProviderKind::ClaudeCode).unwrap_or_else(|why| {
+        readings = row_readings(&command, cols, drawn).unwrap_or_else(|why| {
             unclear = unclear.or(Some(why));
             Vec::new()
         });
@@ -1447,11 +1475,10 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         if eq_norm_words(question, "Would you like to run the following command?") {
             match fields.iter().find(|(label, _)| label == "$") {
                 Some(command) => {
-                    readings =
-                        row_readings(&command.1, cols, ProviderKind::Codex).unwrap_or_else(|why| {
-                            unclear = unclear.or(Some(why));
-                            Vec::new()
-                        });
+                    readings = row_readings(&command.1, cols, details).unwrap_or_else(|why| {
+                        unclear = unclear.or(Some(why));
+                        Vec::new()
+                    });
                     let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
                         unclear = Some(CUT_SHORT);
                         joined(&command.1, cols)
@@ -1559,7 +1586,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
             (ApprovalKind::Tool, detail, field("Reason"))
         };
     if !eq_norm_words(
-        first_label.strip_suffix(" (y)").unwrap_or(first_label),
+        strip_suffix_ci(first_label, " (y)").unwrap_or(first_label),
         expected,
     ) {
         unclear = Some(UNKNOWN);
@@ -2247,11 +2274,10 @@ fn build_agy_command_section(
     if command.iter().any(|row| row.trim_end().ends_with('…')) {
         unclear = Some(AMBIGUOUS);
     }
-    let mut readings =
-        row_readings(command, cols, ProviderKind::Antigravity).unwrap_or_else(|why| {
-            unclear = unclear.or(Some(why));
-            Vec::new()
-        });
+    let mut readings = row_readings(command, cols, command).unwrap_or_else(|why| {
+        unclear = unclear.or(Some(why));
+        Vec::new()
+    });
     let summary = if command.len() > 1 {
         let non_empty: Vec<&str> = command
             .iter()
@@ -2756,6 +2782,96 @@ mod tests {
 
     fn lines(rows: &[&str]) -> Vec<String> {
         rows.iter().map(|row| (*row).to_string()).collect()
+    }
+
+    // [queue.unsure] Each range is the draw of the permission menu in a recording.
+    // The remainder of the old frame and a status update cannot finish a new one.
+    #[test]
+    fn resize_at_every_byte_of_recorded_menus() {
+        use ProviderKind::{Antigravity, ClaudeCode, Codex};
+        for (provider, bytes, frame) in [
+            (
+                ClaudeCode,
+                &include_bytes!("../tests/fixtures/claude-bash-approval-120x40.raw")[..],
+                4543..6397,
+            ),
+            (
+                Codex,
+                &include_bytes!("../tests/fixtures/codex-command-approval-120x40.raw")[..],
+                21917..23029,
+            ),
+            (
+                Antigravity,
+                &include_bytes!("../tests/fixtures/antigravity-command-approval-120x40.raw")[..],
+                5290..5865,
+            ),
+        ] {
+            let mut original = VtScreen::new(40, 120, 0);
+            original.feed(&bytes[..frame.start]);
+            for split in frame.start..=frame.end {
+                for cols in 30..=200 {
+                    let mut screen = original.clone();
+                    // At the original width change only the height.
+                    screen.resize(if cols == 120 { 41 } else { 40 }, cols);
+                    screen.feed(&bytes[split..frame.end]);
+                    screen.feed(b"\x1b[1;1H*");
+                    assert!(
+                        read_approval_request(provider, &screen).is_none(),
+                        "{provider:?} at byte {split}, width {cols}"
+                    );
+                }
+                if split < frame.end {
+                    original.feed_byte(bytes[split]);
+                }
+            }
+            original.feed(&bytes[frame.end..]);
+            let menu = read_approval_request(provider, &original).unwrap();
+            assert!(menu.once_choice().is_some());
+            original.resize(41, 120);
+            assert!(read_approval_request(provider, &original).is_none());
+            original.resize(40, 120);
+            original.feed(b"\x1b[2J\x1b[H");
+            original.feed(bytes);
+            assert_eq!(read_approval_request(provider, &original), Some(menu));
+        }
+    }
+
+    #[test]
+    fn an_erase_must_cover_the_menu_but_can_leave_history_above_it() {
+        let menu = crate::samples::CLAUDE_COMMAND_APPROVAL
+            .strip_prefix("\x1b[2J\x1b[H")
+            .unwrap();
+        let read = |screen: &VtScreen| read_approval_request(ProviderKind::ClaudeCode, screen);
+        let mut screen = VtScreen::new(24, 100, 0);
+        screen.feed(format!("history\r\n{menu}").as_bytes());
+        let whole = read(&screen).unwrap();
+        screen.resize(24, 80);
+        // Keep the header and command, replace everything below the command.
+        let bottom = menu.split("\r\n").skip(5).collect::<Vec<_>>().join("\r\n");
+        screen.feed(format!("\x1b[7;1H\x1b[J{bottom}").as_bytes());
+        assert!(read(&screen).is_none());
+        screen.feed(format!("\x1b[?2026h\x1b[2;1H\x1b[J{menu}").as_bytes());
+        assert!(read(&screen).is_none());
+        screen.feed(b"\x1b[?2026l");
+        assert_eq!(read(&screen), Some(whole));
+    }
+
+    #[test]
+    fn the_last_command_row_needs_room_before_the_edge() {
+        let command = "x".repeat(116);
+        for menu in [
+            codex_command(&[&format!("$ {command}")]),
+            claude_bash("Bash command", &[&"x".repeat(119)]),
+            antigravity_dialog(
+                "Command",
+                &["Requesting permission for:", &format!("    {command}")],
+                "Run this command?",
+                "Yes, run command",
+            ),
+        ] {
+            let request = menu.unwrap();
+            assert!(request.unclear.is_some() && request.shown.is_none());
+        }
     }
 
     const CLAUDE_BASH: [&str; 14] = [
