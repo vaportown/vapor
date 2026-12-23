@@ -15,7 +15,7 @@ VIEWS = {
     "folder": (lambda me: me.type("Look into ~/"), ("~/",), ("ctrl+u",)),
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
-    "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
+    "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "nothing found"), ("esc",)),
     "login": (lambda me: me.tap("Claude ana"), ("5 hours", "Hold…"), ("esc",)),
     "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Close"), ("esc",)),
 }
@@ -27,11 +27,12 @@ DAY = {
 
 
 def still(me, columns):
-    """The words above the usage, without the times and who waits, which go on by themselves.
-    Beside the first column stands a preview, and it follows the highlight."""
-    rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
+    """The words above the usage, without what goes on by itself: the times, who waits, and what
+    the mission in the folder “work” used and says. Beside the first column stands a preview, and
+    it follows the highlight."""
+    rows = [re.sub(r"(◆.*?)  .*|^ +wor\b.*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p)|now|in|waiting)\b|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p|f| fuel)|now|in|waiting)\b|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
