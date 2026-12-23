@@ -617,6 +617,37 @@ fn no_part_of_a_drawing_reads_as_another_whole_request() {
     }
 }
 
+/// On the way to "Needs you" the mouse crosses the pane that asks. What the person has read
+/// there, and their answer, belong to the menu with that number.
+#[test]
+fn a_mouse_that_crosses_the_pane_leaves_the_offered_request_as_it_is() {
+    let [recorded, ..] = &RECORDED;
+    let mut session = Session::new(recorded, ApprovalMode::Off);
+    session.waits(20);
+    session.redraws(recorded.large, LARGE);
+    session.redraws(recorded.small, SMALL);
+    let offered = session.offered();
+    assert!(offered.is_some());
+    session.router.forward(b"\x1b[<35;10;5M");
+    session.typing = true;
+    let mut gone = 0;
+    for _ in 0..50 {
+        session.waits(20);
+        gone += u32::from(session.offered().is_none());
+    }
+    session.typing = false;
+    session.waits(20);
+    if session.size() == LARGE {
+        session.redraws(recorded.large, LARGE);
+        session.redraws(recorded.small, SMALL);
+    }
+    assert_eq!(
+        (gone * 20, session.offered().map(|(id, _)| id)),
+        (0, offered.map(|(id, _)| id)),
+        "for how many ms nobody could answer it, and its number"
+    );
+}
+
 /// The rows of `drawn_by_claude`, each put in its place, as a client draws that clears nothing.
 fn drawn_row_by_row(boxed: &[String], (rows, cols): (u16, u16)) -> Vec<u8> {
     let words = [
