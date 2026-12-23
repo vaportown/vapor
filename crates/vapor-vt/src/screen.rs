@@ -1439,11 +1439,9 @@ mod kani_proofs {
         let max_scrollback = 2;
 
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
-        let steps: u8 = kani::any();
-        kani::assume(steps <= 4);
-
         let mut prev_epoch = screen.screen_epoch;
-        for _ in 0..steps {
+        // Fewer line feeds are the beginning of these, and each one is checked.
+        for _ in 0..4 {
             screen.put_char('A');
             screen.line_feed();
             assert!(screen.screen_epoch >= prev_epoch);
@@ -1451,7 +1449,7 @@ mod kani_proofs {
             assert_invariants(&screen, rows, cols, max_scrollback);
         }
         kani::cover!(
-            steps == 4 && screen.scrollback_len() == max_scrollback,
+            screen.scrollback_len() == max_scrollback,
             "scrollback cap reached"
         );
     }
