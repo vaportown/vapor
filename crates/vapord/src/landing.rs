@@ -1254,8 +1254,14 @@ impl LandingNotes {
         self.waiters.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn bump_changed(&self) {
+    pub(crate) fn bump_changed(&self) {
         self.changed.0.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Changes whenever a step is stored. A session's record can carry a step before the
+    /// store has it, so that alone doesn't say when to read the store.
+    pub(crate) fn steps(&self) -> u64 {
+        *self.changed.0.borrow()
     }
 
     fn subscribe_changed(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -1580,7 +1586,7 @@ fn short(sha: &str) -> &str {
     if valid_sha(sha) { &sha[..7] } else { "unknown" }
 }
 
-fn phase_of(row: &LandingRow) -> LandingPhase {
+pub(crate) fn phase_of(row: &LandingRow) -> LandingPhase {
     serde_json::from_value(Value::String(row.phase.clone())).unwrap_or(LandingPhase::Abandoned)
 }
 
