@@ -743,7 +743,8 @@ fn the_end_of_a_turn_counts_although_no_daemon_heard_of_it() {
     let id = bed.works("Uploads");
     let worker = bed.worker(&id).session.unwrap();
     bed.writes(&worker, &[], "The test passes.");
-    bed.run();
+    // Vapor looks for a conversation that wasn't there once a minute.
+    bed.wait(60);
     bed.wait(119);
     assert_eq!(bed.log(&id, EntryKind::Result), [""; 0], "it may go on");
     bed.wait(1);
@@ -766,7 +767,7 @@ fn a_turn_isnt_over_while_its_agents_work_in_the_background() {
     bed.writes(&worker, &launch, "A reviewer looks at it.");
     bed.stand
         .change(&worker, |task| task.state = TaskState::Idle);
-    bed.run();
+    bed.wait(60);
     bed.wait(14 * 60);
     assert_eq!(bed.log(&id, EntryKind::Result), [""; 0]);
     // What still runs after so much silence is a server.

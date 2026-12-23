@@ -655,6 +655,7 @@ fn a_worker_without_a_login_waits_and_the_manager_hears_of_it_once() {
         (bed.last().kind, bed.last().text.as_str()),
         (EntryKind::Problem, text)
     );
+    bed.wait(30);
     assert_eq!(bed.turn().why, "Something went wrong.");
     bed.answer(bed.now + DAY, false, Vec::new());
     let waiting = MissionState::WaitingForUsage { until: None };
