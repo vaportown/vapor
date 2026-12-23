@@ -394,20 +394,15 @@ mod tests {
         line.split(' ').map(str::to_owned).collect()
     }
 
-    /// The rule above Claude's prompt as it stands on a screen with ultracode on.
-    const BORDER: &str = "───────────────────────────────────────────── ultracode ─";
+    // Recorded from Claude Code 2.1.357 at 60 columns, with ultracode on.
+    const BORDER: &str = "──────────────────────────────────────────────── ultracode ─";
+    const RULE: &str = "────────────────────────────────────────────────────────────";
 
     fn screen(rule: &str) -> Vec<String> {
-        [
-            "⏺ Done.",
-            "",
-            rule,
-            "❯ ",
-            "────────────",
-            "  ? for shortcuts",
-        ]
-        .map(str::to_owned)
-        .to_vec()
+        let prompt = "❯ Try \"refactor lib.rs\"";
+        [rule, prompt, RULE, "  ◈ max · ultracode · /effort"]
+            .map(str::to_owned)
+            .to_vec()
     }
 
     fn says(ultracode: Option<bool>) -> Running {
@@ -445,7 +440,7 @@ mod tests {
     fn the_rule_above_the_prompt_says_that_ultracode_is_on() {
         assert!(border_says_ultracode(&screen(BORDER)));
         // A narrow pane or a menu hides the word, and words elsewhere are no rule.
-        assert!(!border_says_ultracode(&screen("────────────")));
+        assert!(!border_says_ultracode(&screen(RULE)));
         assert!(!border_says_ultracode(&screen(
             "I turned ultracode on for you"
         )));
