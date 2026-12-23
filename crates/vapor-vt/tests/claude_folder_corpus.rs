@@ -128,7 +128,8 @@ fn check(case: &Case) -> Result<(), String> {
             return Err(format!("the rows alone read as {lines:?}"));
         }
     }
-    let answered = read.filter(|question| question.names_only(&[folder]) == Some(true));
+    let roots: Vec<&str> = case.field("repository").into_iter().collect();
+    let answered = read.filter(|question| question.names_only(&[folder], &roots) == Some(true));
     let states_an_answer = ANSWER.iter().any(|field| case.field(field).is_some());
     match (case.required("expect"), answered) {
         ("refuse", _) if states_an_answer => Err("a refused case states an answer".into()),
@@ -190,7 +191,7 @@ fn every_screen_in_the_corpus_is_answered_or_left_alone_as_it_states() {
         .iter()
         .filter(|case| case.field("expect") == Some("accept"))
         .count();
-    assert_eq!((cases.len(), accepted), (108, 31), "the corpus is whole");
+    assert_eq!((cases.len(), accepted), (123, 38), "the corpus is whole");
     let failures: Vec<String> = cases
         .iter()
         .filter_map(|case| check(case).err().map(|why| format!("{}: {why}", case.name)))
@@ -200,7 +201,7 @@ fn every_screen_in_the_corpus_is_answered_or_left_alone_as_it_states() {
 
 #[test]
 fn only_a_question_about_another_folder_is_left_to_the_callers_comparison() {
-    // These screens are a real question about some other folder. Refusing them is the
+    // These screens are a real question about some other folder or root. Refusing them is the
     // caller's comparison (`FolderQuestion::names_only`), not the reading. Keep them few and
     // known, so a reader that starts leaning on the caller is noticed.
     let by_folder_alone: Vec<String> = cases()
@@ -221,6 +222,8 @@ fn only_a_question_about_another_folder_is_left_to_the_callers_comparison() {
             "folder-cut-short",
             "wrapped-folder-missing-a-row",
             "interior-space-changes-session-folder",
+            "repository-of-another-session",
+            "repository-without-the-worktree-it-is-asked-from",
         ]
     );
 }

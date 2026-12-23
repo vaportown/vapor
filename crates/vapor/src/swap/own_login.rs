@@ -326,6 +326,14 @@ impl LivePty {
     }
 
     pub(super) fn can_continue(&self, view: &ScreenView) -> bool {
+        self.editor_is_free(view)
+            && self.turn_activity() == SessionActivity::Idle
+            && !self.reserved()
+            && !view.recap_card
+    }
+
+    /// The editor is empty, and nothing else on the screen takes the keys.
+    pub(super) fn editor_is_free(&self, view: &ScreenView) -> bool {
         let editor = match view.classification {
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
             | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal) => true,
@@ -339,9 +347,6 @@ impl LivePty {
         };
         editor
             && self.output_current()
-            && self.turn_activity() == SessionActivity::Idle
-            && !self.reserved()
-            && !view.recap_card
             && !view.model_change
             && view.dialog.is_none()
             && view.approval.is_none()
