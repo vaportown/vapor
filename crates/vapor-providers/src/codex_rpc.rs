@@ -730,11 +730,14 @@ fn restored_until(before: &UsageSnapshot, verified: &UsageSnapshot, now_secs: u6
     (until > now_secs && until - now_secs <= RESTORED_UNTIL_MAX_SECS).then_some(until)
 }
 
-// A session can ask between daemon probes. Check the actual reset times again
-// because the deadline for using a fresh reading lasts only seconds.
-fn limit_lasts_over_an_hour(usage: &UsageSnapshot, now: u64) -> bool {
+/// Whether a limit that a free reset is for stays full for over an hour. The five hours come back
+/// soon by themselves, so they never use one up. A plan with one limit for the month shows that
+/// in their place.
+pub fn worth_a_reset(usage: &UsageSnapshot, now: u64) -> bool {
     let hour = now.saturating_add(3_600);
-    usage.five_hour.iter().chain(&usage.weekly).any(|window| {
+    let month = usage.five_hour.iter();
+    let month = month.filter(|window| window.window_secs > DEFAULT_FIVE_HOUR_SECS);
+    month.chain(&usage.weekly).any(|window| {
         window.used >= BasisPoints::FULL && window.resets_at_secs.is_some_and(|at| at > hour)
     })
 }
@@ -851,10 +854,9 @@ pub fn claim_codex_reset_sync(
             .included_until();
     let keep = if eligible_until <= now {
         Some(crate::reset_eligibility::KEEP_RESET_REASON)
-    } else if requester == ClaimRequester::Unattended
-        && !limit_lasts_over_an_hour(&reading.usage, now)
-    {
-        Some("The limit resets within an hour. Vapor kept the free reset.")
+    } else if requester == ClaimRequester::Unattended && !worth_a_reset(&reading.usage, now) {
+        // A session can ask between daemon probes, so its own reading decides.
+        Some("The limit resets soon by itself. Vapor kept the free reset.")
     } else {
         None
     };
@@ -2870,7 +2872,7 @@ for line in sys.stdin:
     #[test]
     fn only_a_full_week_with_more_than_an_hour_left_counts() {
         let now = 100;
-        let lasts = |five, week| limit_lasts_over_an_hour(&usage(five, week), now);
+        let lasts = |five, week| worth_a_reset(&usage(five, week), now);
         let hour = || window(10_000, Some(now + 3_600));
         let later = |used| window(used, Some(now + 3_601));
         assert!(!lasts(hour(), later(9_999)));

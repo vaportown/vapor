@@ -7,13 +7,10 @@
 //! Reset credits are consumable, so every condition must hold on a native reading from
 //! this probe pass, and an attempt that may have spent a credit is never retried here.
 
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind};
-use vapor_providers::codex_rpc::{ClaimRequester, automatic_claim_blocked};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
+use vapor_providers::codex_rpc::{ClaimRequester, automatic_claim_blocked, worth_a_reset};
 
 use crate::state::DaemonState;
-
-/// A natural reset this close is not worth a credit.
-const MIN_WAIT_SECS: u64 = 3_600;
 
 /// `VAPOR_AUTO_CLAIM_RESET`: unset, empty, or a plain "on" leaves automatic claims on.
 pub(crate) fn enabled(value: Option<&str>) -> bool {
@@ -31,18 +28,8 @@ fn exhausted(row: &AccountRecord, now: u64) -> bool {
     row.provider == ProviderKind::Codex
         && !vapor_providers::onboarding::is_retired_managed_codex(row)
         && unattended_allowed(row)
-        && row.usage.as_ref().is_some_and(|usage| {
-            usage.earned_reset_available
-                && [&usage.five_hour, &usage.weekly]
-                    .into_iter()
-                    .flatten()
-                    .any(|window| {
-                        window.used >= BasisPoints(10_000)
-                            && window
-                                .resets_at_secs
-                                .is_some_and(|reset| reset > now.saturating_add(MIN_WAIT_SECS))
-                    })
-        })
+        && (row.usage.as_ref())
+            .is_some_and(|usage| usage.earned_reset_available && worth_a_reset(usage, now))
 }
 
 impl DaemonState {
