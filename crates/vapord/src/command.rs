@@ -254,24 +254,11 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         return Err("non-loopback listeners require VAPOR_AUTH_TOKEN or --auth-token".to_string());
     }
 
-    let state_file = cfg.state.clone();
     let mut state =
         DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
             .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
     state.find_claude_folder().await;
     state.local_health(vapor_store::local_health::Development::local());
-
-    let plugins_dir = crate::plugins::default_plugins_dir(&home);
-    let working = std::env::current_dir().ok();
-    crate::plugin_host::set_protected_folders(crate::plugin_host::daemon_folders(
-        &home,
-        working.as_deref(),
-        state_file.as_deref(),
-        cfg.socket.as_deref(),
-        &plugins_dir,
-        state.database_path().as_deref(),
-    ));
-    crate::plugin_host::set_local_directory(plugins_dir);
 
     // Before anything is bound or served: see `shutdown`.
     let stop = shutdown::signals();
@@ -334,12 +321,6 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         (local_addr.to_string() != DEFAULT_LISTEN).then(|| format!("http://{local_addr}"))
     });
 
-    // Plugins are told where to reach this daemon, whichever address it listens on.
-    state.plugins().set_daemon_url(
-        custom_daemon_url
-            .clone()
-            .unwrap_or_else(|| format!("http://{DEFAULT_LISTEN}")),
-    );
     if let Some(url) = custom_daemon_url {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
     }
@@ -364,17 +345,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         crate::prompt_history::summary_policy::automatic::worker(state.clone()),
     );
     let retention = crate::events_v2::spawn_retention(state.clone());
-    // One presence sampler per host; it stops when the event log starts closing.
-    crate::presence::start(&state);
-    // One line for the person's attention; it steps when presence changes.
-    crate::attention::start(&state);
-    // With the `connections` switch on, the secret store opens and the display copy
-    // is checked against it. Off, nothing happens.
-    crate::connections::start(&state);
-    // The built-in delivery triggers exist before the evaluator's first pass.
     let notification_clock = state.start_notifications();
-    // Follows the log from its cursor; its first pass finishes firings a crash left.
-    let trigger_evaluator = state.spawn_trigger_evaluator();
     // Sessions that ended with a machine restart left tasks whose process ids now belong
     // to other programs; settle those before anything reads the task list.
     if let Err(err) = state.reap_reused_pids().await {
@@ -468,10 +439,6 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if let Some(sender) = telemetry_sender {
         sender.abort();
     }
-    // Running trigger commands are stopped and their firings recorded as stopped,
-    // never done, before the evaluator goes.
-    state.stop_trigger_runs().await;
-    trigger_evaluator.abort();
     notification_clock.abort();
     reaper.abort();
     panes.abort();

@@ -4003,6 +4003,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut active,
                         &chunk,
                         self.config.answer_status_query,
+                        &mut approver,
                     );
                     context.titles.feed(&chunk);
 
@@ -5422,7 +5423,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &context.facts,
                     &active.modes,
                 ) {
-                    let written = active.send_keys_if(key, || selection.current());
+                    let written = active.send_keys_if(key, || {
+                        selection.current() && approver.person_key_current(Instant::now)
+                    });
                     approver.person_key_written(written);
                 }
                 if let Some((approval_id, prompt)) =
@@ -12587,6 +12590,74 @@ mod tests {
                             .is_some()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_menu_replaced_and_restored_in_one_read_needs_another_answer() {
+        use crate::approvals::{ApprovalMode, answers::Answers};
+        use vapor_notify::menu::Answer;
+        use vapor_vt::samples::{CLAUDE_COMMAND_APPROVAL as MENU, CLAUDE_WORKING};
+
+        for (chunk, replaced) in [
+            (format!("{CLAUDE_WORKING}{MENU}"), true),
+            (format!("{}{MENU}", different_menu(MENU)), true),
+            (
+                format!("\x1b[?2026h{CLAUDE_WORKING}\x1b[?2026l{MENU}"),
+                true,
+            ),
+            ("\x1b[5;2Htest\x1b[5;2Hecho".to_owned(), true),
+            // The terminal never displayed this work frame.
+            (
+                format!("\x1b[?2026h{CLAUDE_WORKING}{MENU}\x1b[?2026l"),
+                false,
+            ),
+        ] {
+            let (mut pty, _reader, written, pace) = idle_handoff_client();
+            let answers = Answers::default();
+            let reports = answers.subscribe();
+            let mut approver = Approver::new(ApprovalMode::Off, SessionId("s".into()), pace)
+                .with_answers(answers.clone());
+            let start = Instant::now();
+            pty.draw(MENU.as_bytes());
+            let pass = |pty: &mut LivePty, approver: &mut Approver, ms| {
+                let at = start + Duration::from_millis(ms);
+                terminal_step(approver, pty, at);
+                let view = ScreenView::read(pty);
+                let frame = pty.approval_frame(&view, at);
+                if let Some(key) =
+                    approver.person_key(at, frame, true, &SessionFacts::default(), &pty.modes)
+                {
+                    let sent = pty.send_keys_if(key, || {
+                        assert!(pty.writer.try_lock().is_err());
+                        approver.person_key_current(|| at)
+                    });
+                    approver.person_key_written(sent);
+                }
+            };
+            pass(&mut pty, &mut approver, 0);
+            pass(&mut pty, &mut approver, 50);
+            let first = reports.borrow().menu.as_ref().unwrap().id;
+            answers.give(Answer {
+                id: first,
+                allow: true,
+            });
+            pty.reads.fetch_add(1, Ordering::Release);
+            LimitTurns::default().absorb_output(&mut pty, chunk.as_bytes(), false, &mut approver);
+            pass(&mut pty, &mut approver, 60);
+            pass(&mut pty, &mut approver, 110);
+            let report = reports.borrow();
+            assert_eq!(
+                report.took.map(|t| (t.id, t.pressed)),
+                Some((first, !replaced))
+            );
+            if replaced {
+                assert_eq!(written.text(), "");
+                assert!(report.menu.as_ref().unwrap().id > first);
+            } else {
+                assert_eq!(written.text(), "\r");
+                assert!(report.menu.is_none());
             }
         }
     }

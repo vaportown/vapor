@@ -166,10 +166,7 @@ printf '%s\n' '{raw}'
             );
             vapor_test_support::write_executable(&agy, &src, 0o700);
             let path = home.join(format!("pool-{reverse}-{fail}.json"));
-            let mount = |s: DaemonState| {
-                s.with_home_dir(home.into())
-                    .with_plugins(PluginRegistry::from_manifests(Vec::new()))
-            };
+            let mount = |s: DaemonState| s.with_home_dir(home.into());
             let s = mount(DaemonState::new(
                 Default::default(),
                 Some(path.clone()),

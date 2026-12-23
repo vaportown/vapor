@@ -77,16 +77,17 @@ impl LimitTurns {
         active: &mut LivePty,
         chunk: &[u8],
         answer_query: bool,
+        approver: &mut Approver,
     ) -> bool {
-        if self.shortcut.is_none() {
+        if self.shortcut.is_none() && approver.offered_menu().is_none() {
             return active.absorb(chunk, answer_query);
         }
         let mut frames = 128;
         let mut last = None;
         let mut observe = |pty: &LivePty| {
-            let Some(shortcut) = &mut self.shortcut else {
+            if self.shortcut.is_none() && approver.offered_menu().is_none() {
                 return;
-            };
+            }
             let screen = &pty.screen;
             if !screen.frame_complete()
                 || !screen.drawn_since_resize()
@@ -95,14 +96,29 @@ impl LimitTurns {
                 return;
             }
             last = Some(screen.screen_epoch());
-            if frames == 0 || shortcut.displaced(screen) {
+            if frames == 0 {
                 self.shortcut = None;
-            } else {
-                frames -= 1;
+                approver.withdraw_offer();
+                return;
+            }
+            frames -= 1;
+            // A complete frame can displace a menu even when another copy of
+            // the same request is all that remains at the end of the read.
+            if let Some(offered) = approver.offered_menu()
+                && !vapor_vt::read_approval_request(to_vt_provider(pty.provider), screen)
+                    .is_some_and(|menu| offered.same_menu(&menu))
+            {
+                approver.withdraw_offer();
+            }
+            if self
+                .shortcut
+                .as_mut()
+                .is_some_and(|shortcut| shortcut.displaced(screen))
+            {
+                self.shortcut = None;
             }
         };
-        // A cursor move, line erase, or backspace can overwrite the key
-        // without clearing the display.
+        // A cursor move can replace a command and restore it without clearing the screen.
         let reported = active.absorb_before(chunk, answer_query, Boundary::Edit, &mut observe);
         observe(active);
         reported
