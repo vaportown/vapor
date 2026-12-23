@@ -27,8 +27,7 @@ def board(home):
         new = home.client(prompt)
         got = choice(new["args"])
         home.check(new["client"] == client and model in str(got[0]) and got[1] == "low", f"{name} low started {new['client']} with {got}")
-        me.sees("Describe the work")
-        home.check("Sonnet" not in me.text().split("Describe the work", 1)[1][:200] or client != "claude", "the next prompt keeps the model that isn't the default")
+        me.sees("Describe the work", "Claude Opus high")
     me.sees("3 done")
     me.picture("three-started")
 
