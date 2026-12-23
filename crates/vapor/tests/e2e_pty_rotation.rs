@@ -3533,28 +3533,23 @@ exit 8
         assert!(aside.contains("draft stashed\r\n───"));
         let hidden = [aside.as_str(), &draft, samples::CLAUDE_LIMIT_MENU].join("\0");
         let typed = codex.replace("Ask Codex to do anything", "Go on");
-        let stays = &[SwitchMissedWhy::NoRoom, SwitchMissedWhy::Person][..];
-        let cases: [(_, _, &[u8], _, _); 4] = [
-            (ProviderKind::Claude, claude, b"Go on", draft, stays),
-            (ProviderKind::Codex, codex, b"Go on", typed, stays),
-            (ProviderKind::Claude, claude, b"Go on\x13", aside, stays),
-            // Its Enter began another turn, and Vapor hasn't reported the limit of that one.
-            (
-                ProviderKind::Claude,
-                claude,
-                b"Go on\x13Wait.\r",
-                hidden,
-                &stays[..1],
-            ),
+        let cases: [(_, _, &[u8], _); 4] = [
+            (ProviderKind::Claude, claude, b"Go on", draft),
+            (ProviderKind::Codex, codex, b"Go on", typed),
+            (ProviderKind::Claude, claude, b"Go on\x13", aside),
+            (ProviderKind::Claude, claude, b"Go on\x13Wait.\r", hidden),
         ];
         std::thread::scope(|scope| {
-            for (provider, limit, input, redraw, whys) in &cases {
+            for (provider, limit, input, redraw) in &cases {
                 scope.spawn(move || {
                     let (login, screen, events) =
                         input_while_waiting(*provider, limit, input, redraw);
                     assert_eq!(login, "first", "{screen}");
-                    let whys: Vec<_> = whys.iter().map(|why| ("first", *why)).collect();
-                    assert_eq!(missed(&events), whys, "{screen}");
+                    assert_eq!(
+                        missed(&events),
+                        [SwitchMissedWhy::NoRoom, SwitchMissedWhy::Person]
+                            .map(|why| ("first", why))
+                    );
                     let told = events.iter().rev().find_map(|event| match event {
                         PoolEvent::SessionStatus {
                             attention: Some(why),
