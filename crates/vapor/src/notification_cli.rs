@@ -24,48 +24,45 @@ const HELP: &str = "Read and act on what needs you on this host.
   vapor notification answer <id> (--choose <option>... | --reply <text> | --action <id>) [--seen <updated>]
   vapor notification resolve <id> [--reason withdrawn | expired | superseded | cleared]
 
-ls lists open records, newest first; --all adds resolved ones. status prints the
-needs-you count every surface shows. ack marks a record seen; it stays open, still
-counts, and is reminded until it resolves. snooze hides it until the time given,
-then it returns. The first answer wins. If another client answers first, look for
-already_resolved_elsewhere and the recorded answer in resolution. --seen refuses
-an answer if the open record changed after the version you read.
+ls lists open records, newest first; --all adds resolved ones. status prints how
+many need you. ack marks a record seen; it stays open and still counts. snooze puts
+it after everything else until the time given. The first answer wins. If another
+client answers first, look for already_resolved_elsewhere and the recorded answer in
+resolution. --seen refuses an answer if the open record changed after the version you
+read.
 A session's own token cannot answer. Answers print as JSON.";
 
 const ASK_HELP: &str = "Ask the person a question and wait for the answer.
 
   vapor ask <question...> [--choice <option>]... [--many] [--body <text>]
             [--wait <seconds> | --no-wait] [--key <key>] [--expires-at <UTC timestamp>]
-  vapor ask --forum <question...>
   vapor ask --permission \"Write fixture.txt?\" [--wait <seconds>]
 
-With no --choice the person answers with text. Two or more --choice options make
-it a choice; --many lets the person pick several. The command waits until the
-question resolves or --wait seconds pass, prints the record's state and resolution
-as JSON, and exits 0 when the person answered, 3 when the question expired, 4 when
-it was withdrawn or replaced, 5 when the person dismissed it, and 2 when the wait
-ran out first. --no-wait prints the record at once. --expires-at takes a UTC time
-like 2030-03-15T12:00:00.000Z and persists after the asking session exits. While
-a question with the same --key is open, asking again finds it instead of opening a second one; once it is
-answered, the same key asks anew. Keys belong to the session that asks. --forum
-asks the Mission's Forum instead.
-
-Before it opens the question, ask waits for its turn to interrupt (see `vapor
-attention`). While the person is away the question goes to the phone, and during
-a call or a screen share it is listed quietly with no window.
+The question waits in Vapor's list of what needs the person. With no --choice they
+answer with text. Two or more --choice options make it a choice, and --many lets the
+person pick several. They can always answer in their own words instead:
+resolution.action is then reply, and resolution.text has the answer. The command
+waits until the question resolves or --wait seconds pass, prints the record's state
+and resolution as JSON, and exits 0 when the person answered, 3 when the question
+expired, 4 when it was withdrawn or replaced, 5 when the person dismissed it, and 2
+when the wait ran out first. --no-wait prints the record at once. --expires-at takes a
+UTC time like 2030-03-15T12:00:00.000Z and persists after the asking session exits.
+While a question with the same --key is open, asking again finds it instead of opening
+a second one. Once it is answered, the same key asks anew. Keys belong to the session
+that asks.
 
 Use --permission inside a session outside a Mission. Quote one action and its
 target. The person can allow or reject it once. The request expires after 300
 seconds or the --wait interval of 1 to 300 seconds. Only Allow once exits 0.
-Reject once exits 6. Stop on any other result. Vapor never performs the action,
-types an answer, or changes an approval setting.";
+Reject once exits 6. Stop on any other result. Vapor never performs the action or
+changes an approval setting.";
 
 const REPORT_HELP: &str = "Leave the person a report or a problem.
 
   vapor report <title...> [--body <text>] [--problem]
 
-A report is listed and never interrupts; --problem names something that went wrong
-and is shown on the Mac app.";
+`vapor notification ls` lists it, and it never interrupts. --problem names something
+that went wrong.";
 
 const USE: &str = "Run `vapor notification --help` for the commands.";
 
@@ -78,7 +75,6 @@ enum Plan {
     /// Open the record, then wait for its answer up to the seconds given, or not
     /// at all for zero, or until it resolves for `None`.
     Ask(Value, Option<u64>),
-    Forum(String),
 }
 
 /// Words and `--flag value` pairs, in the order given.
@@ -272,10 +268,6 @@ fn ask(args: &[String]) -> Result<Plan, String> {
     if question.trim().is_empty() {
         return Err("Write the question after `vapor ask`.".into());
     }
-    if value(&flags, "--forum").is_some() {
-        only(&flags, &["--forum"], "vapor ask --forum")?;
-        return Ok(Plan::Forum(question));
-    }
     only(
         &flags,
         &[
@@ -285,6 +277,7 @@ fn ask(args: &[String]) -> Result<Plan, String> {
             "--wait",
             "--expires-at",
             "--no-wait",
+            "--forum",
             "--key",
         ],
         "vapor ask",
@@ -314,9 +307,17 @@ fn ask(args: &[String]) -> Result<Plan, String> {
                 "Choose",
             ),
         };
+        let mut actions = vec![(action, label)];
+        if action != "reply" {
+            // The options may all be wrong.
+            actions.push(("reply", "Reply"));
+        }
+        actions.extend([("dismiss", "Dismiss"), ("open", "Open session")]);
+        let actions = actions
+            .iter()
+            .map(|(id, label)| json!({"id": id, "label": label}));
         body["request"] = json!({
-            "answer":answer, "answer_path":"mailbox",
-            "actions":[{"id":action,"label":label},{"id":"dismiss","label":"Dismiss"},{"id":"open","label":"Open session"}]
+            "answer": answer, "answer_path": "mailbox", "actions": actions.collect::<Vec<_>>(),
         });
         if let Some(deadline) = expires {
             body["request"]["expires"] = json!(deadline);
@@ -328,7 +329,9 @@ fn ask(args: &[String]) -> Result<Plan, String> {
     if let Some(key) = value(&flags, "--key") {
         body["key"] = json!(key);
     }
-    let wait = match (value(&flags, "--wait"), value(&flags, "--no-wait")) {
+    // An older guide told agents to ask from a mission with --forum.
+    let at_once = value(&flags, "--no-wait").or(value(&flags, "--forum"));
+    let wait = match (value(&flags, "--wait"), at_once) {
         (Some(_), Some(_)) => return Err("Use --wait or --no-wait, not both.".into()),
         (Some(secs), None) => Some(
             secs.parse::<u64>()
@@ -455,17 +458,9 @@ fn answered_elsewhere(path: &str, reply: &[u8]) -> Option<Value> {
 
 /// Waits for the answer to record `id`, a minute at a time, up to `limit` seconds
 /// or until it resolves for `None`.
-async fn await_answer(
-    client: &VaporClient,
-    id: &str,
-    limit: Option<u64>,
-    turn: Option<&Turn>,
-) -> Result<Value, String> {
+async fn await_answer(client: &VaporClient, id: &str, limit: Option<u64>) -> Result<Value, String> {
     let started = std::time::Instant::now();
     loop {
-        if let Some(turn) = turn {
-            turn.renew(client).await;
-        }
         let left = limit.map(|l| l.saturating_sub(started.elapsed().as_secs()));
         let wait = left.unwrap_or(60).min(60);
         let (status, reply) = client
@@ -493,14 +488,6 @@ async fn execute(plan: Plan) -> Result<i32, String> {
         return Ok(0);
     }
     let client = VaporClient::from_env()?;
-    if let Plan::Forum(question) = &plan {
-        let asked = crate::mission_checkpoint::ask(&client, question).await?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&asked).map_err(|e| e.to_string())?
-        );
-        return Ok(0);
-    }
     serves(&client).await?;
     match plan {
         Plan::Read(path) => {
@@ -518,169 +505,18 @@ async fn execute(plan: Plan) -> Result<i32, String> {
             Ok(0)
         }
         Plan::Ask(body, wait) => {
-            let started = std::time::Instant::now();
-            // Wait for the turn at most a minute, or the whole --wait when shorter. If
-            // another program keeps it, the question opens anyway and the host delivers
-            // it quietly, without sound or focus.
-            let turn_wait = wait.map_or(TURN_WAIT_SECS, |w| w.min(TURN_WAIT_SECS));
-            let turn = Turn::take(
-                &client,
-                Some(turn_wait),
-                vapor_events::attention::Purpose::Question,
-            )
-            .await;
-            let opened = send(&client, "/v2/notifications", &with_session(body)).await;
-            let opened = match opened {
-                Ok(opened) => opened,
-                Err(err) => {
-                    if let Some(turn) = &turn {
-                        turn.release(&client).await;
-                    }
-                    return Err(err);
-                }
-            };
+            let opened = send(&client, "/v2/notifications", &with_session(body)).await?;
             let record = &opened["notification"];
             if wait == Some(0) {
-                if let Some(turn) = &turn {
-                    turn.release(&client).await;
-                }
                 println!("{}", pretty(record));
                 return Ok(0);
             }
-            let left = wait.map(|w| w.saturating_sub(started.elapsed().as_secs()));
-            let Some(id) = record["id"].as_str() else {
-                if let Some(turn) = &turn {
-                    turn.release(&client).await;
-                }
-                return Err("The daemon named no record.".into());
-            };
-            let settled = await_answer(&client, id, left, turn.as_ref()).await;
-            if let Some(turn) = &turn {
-                turn.release(&client).await;
-            }
-            let settled = settled?;
+            let id = record["id"].as_str().ok_or("The daemon named no record.")?;
+            let settled = await_answer(&client, id, wait).await?;
             println!("{}", pretty(&settled));
             Ok(ask_exit(&settled))
         }
-        Plan::Help(_) | Plan::Forum(_) => Ok(0),
-    }
-}
-
-/// How long `vapor ask` waits for the turn before it opens the question quietly.
-const TURN_WAIT_SECS: u64 = 60;
-
-/// The person's attention, held while a question waits for its answer, for at most
-/// the longest hold the daemon grants. After that the question stays in Needs You
-/// and the next program gets the turn.
-struct Turn {
-    token: String,
-    id: String,
-    granted: std::time::Instant,
-}
-
-impl Turn {
-    /// Waits for the turn to interrupt before a question opens, unless the person is
-    /// away (the daemon delivers the question to the phone), on a call, or sharing
-    /// (it delivers quietly). `None` when no turn is held: those states, a daemon
-    /// without the line, or another program keeping the turn past `wait`. The
-    /// question then opens anyway, and the daemon delivers it quietly while another
-    /// program holds the turn.
-    async fn take(
-        client: &VaporClient,
-        wait: Option<u64>,
-        purpose: vapor_events::attention::Purpose,
-    ) -> Option<Turn> {
-        let token = token(client).ok()?;
-        let session = crate::client::session_token_from_env()
-            .is_none()
-            .then(|| std::env::var("VAPOR_SESSION_ID").ok())
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
-        Self::take_with(client, token, wait, purpose, session).await
-    }
-
-    async fn take_with(
-        client: &VaporClient,
-        token: String,
-        wait: Option<u64>,
-        purpose: vapor_events::attention::Purpose,
-        session: Option<String>,
-    ) -> Option<Turn> {
-        use crate::attention_cli::{Keep, ask_once, release, take};
-        use vapor_events::attention::{Ask, Standing};
-        use vapor_events::presence::State as P;
-        let routed = |presence: P| matches!(presence, P::Away | P::OnCall | P::Sharing);
-        let first = ask_once(
-            client,
-            &token,
-            &Ask {
-                purpose: Some(purpose),
-                wait_secs: Some(0),
-                session,
-                // The hold ends when this command exits, even if it is killed.
-                pid: Some(std::process::id()),
-                ..Ask::default()
-            },
-        )
-        .await
-        .ok()??;
-        let mut answer = first;
-        if answer.state == Standing::Waiting && !routed(answer.presence) && wait != Some(0) {
-            let timeout = std::time::Duration::from_secs(wait.unwrap_or(24 * 3600));
-            let ask = Ask {
-                id: Some(answer.id.clone()),
-                ..Ask::default()
-            };
-            let mut told = false;
-            if let Ok(Some(next)) = take(client, &token, ask, timeout, |waiting| {
-                if !told {
-                    eprintln!(
-                        "Waiting for the person's attention before asking ({} ahead, presence {}).",
-                        waiting.ahead, waiting.presence
-                    );
-                    told = true;
-                }
-                if routed(waiting.presence) {
-                    Keep::Stop
-                } else {
-                    Keep::Waiting
-                }
-            })
-            .await
-            {
-                answer = next;
-            }
-        }
-        let turn = Turn {
-            token,
-            id: answer.id.clone(),
-            granted: std::time::Instant::now(),
-        };
-        if answer.state == Standing::Held && !routed(answer.presence) {
-            return Some(turn);
-        }
-        if answer.state != Standing::Ended {
-            let _ = release(client, &turn.token, &turn.id).await;
-        }
-        None
-    }
-
-    /// Extends the hold while the question waits, and gives the turn up once it has
-    /// lasted the longest hold.
-    async fn renew(&self, client: &VaporClient) {
-        if self.granted.elapsed().as_secs() >= vapor_events::attention::MAX_HOLD_SECS {
-            self.release(client).await;
-            return;
-        }
-        let ask = vapor_events::attention::Ask {
-            id: Some(self.id.clone()),
-            ..Default::default()
-        };
-        let _ = crate::attention_cli::ask_once(client, &self.token, &ask).await;
-    }
-
-    async fn release(&self, client: &VaporClient) {
-        let _ = crate::attention_cli::release(client, &self.token, &self.id).await;
+        Plan::Help(_) => Ok(0),
     }
 }
 
@@ -720,156 +556,6 @@ pub async fn run_ask(args: &[String]) -> Result<i32, String> {
 /// Runs `vapor report ...` and returns the exit code.
 pub async fn run_report(args: &[String]) -> Result<i32, String> {
     execute(report(args)?).await
-}
-
-#[cfg(test)]
-mod turn_tests {
-    //! `vapor ask`'s turn against a scripted daemon on a loopback port.
-    use super::Turn;
-    use crate::VaporClient;
-    use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use vapor_events::attention::Purpose;
-
-    type Seen = Arc<Mutex<Vec<(String, Value)>>>;
-
-    /// Answers each request with the next reply, and records its path and body.
-    async fn daemon(replies: Vec<Value>) -> (VaporClient, Seen) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let seen: Seen = Arc::default();
-        let log = seen.clone();
-        tokio::spawn(async move {
-            for reply in replies {
-                let (mut stream, _) =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
-                        .await
-                        .expect("the client connects within 10 s")
-                        .unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let (head, body) = loop {
-                    let n = stream.read(&mut chunk).await.unwrap();
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(at) = text.find("\r\n\r\n") {
-                        let length = text[..at]
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= at + 4 + length {
-                            break (
-                                text[..at].to_owned(),
-                                text[at + 4..at + 4 + length].to_owned(),
-                            );
-                        }
-                    }
-                };
-                let path = head.split(' ').nth(1).unwrap().to_owned();
-                log.lock()
-                    .unwrap()
-                    .push((path, serde_json::from_str(&body).unwrap_or(Value::Null)));
-                let text = reply.to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                    text.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        (VaporClient::new(&url, None).unwrap(), seen)
-    }
-
-    fn answer(state: &str, presence: &str, ahead: u64) -> Value {
-        json!({"id":"att_0123456789abcdef","purpose":"question","state":state,
-               "presentation": (state == "held").then_some("front"),
-               "ahead":ahead,"presence":presence})
-    }
-
-    fn paths(seen: &Seen) -> Vec<String> {
-        seen.lock()
-            .unwrap()
-            .iter()
-            .map(|(p, _)| p.clone())
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn a_question_takes_the_free_turn_and_names_its_session_and_process() {
-        let (client, seen) = daemon(vec![answer("held", "available", 0)]).await;
-        let turn = Turn::take_with(
-            &client,
-            "t".into(),
-            Some(60),
-            Purpose::Question,
-            Some("s1".into()),
-        )
-        .await
-        .expect("the turn is free");
-        assert_eq!(turn.id, "att_0123456789abcdef");
-        let (path, body) = seen.lock().unwrap()[0].clone();
-        assert_eq!(path, "/v2/attention");
-        assert_eq!(body["purpose"], "question");
-        assert_eq!(body["wait_secs"], 0);
-        assert_eq!(body["session"], "s1");
-        assert_eq!(body["pid"], std::process::id());
-    }
-
-    #[tokio::test]
-    async fn away_or_busy_gives_the_request_back_and_opens_without_a_turn() {
-        for (presence, ahead) in [("away", 0), ("on_call", 0), ("available", 1)] {
-            let (client, seen) = daemon(vec![
-                answer("waiting", presence, ahead),
-                answer("ended", presence, 0),
-            ])
-            .await;
-            // --no-wait: no wait for the turn at all.
-            let turn = Turn::take_with(&client, "t".into(), Some(0), Purpose::Question, None).await;
-            assert!(turn.is_none(), "{presence}");
-            assert_eq!(
-                paths(&seen),
-                [
-                    "/v2/attention",
-                    "/v2/attention/att_0123456789abcdef/release"
-                ],
-                "{presence}: the waiting request is withdrawn"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_hold_is_renewed_until_the_longest_hold_then_given_up() {
-        let (client, seen) = daemon(vec![
-            answer("held", "available", 0),
-            answer("ended", "available", 0),
-        ])
-        .await;
-        let mut turn = Turn {
-            token: "t".into(),
-            id: "att_0123456789abcdef".into(),
-            granted: std::time::Instant::now(),
-        };
-        turn.renew(&client).await;
-        let max = std::time::Duration::from_secs(vapor_events::attention::MAX_HOLD_SECS);
-        turn.granted = std::time::Instant::now()
-            .checked_sub(max)
-            .expect("the clock reaches back ten minutes");
-        turn.renew(&client).await;
-        assert_eq!(
-            paths(&seen),
-            [
-                "/v2/attention",
-                "/v2/attention/att_0123456789abcdef/release"
-            ]
-        );
-        assert_eq!(seen.lock().unwrap()[0].1["id"], "att_0123456789abcdef");
-    }
 }
 
 #[cfg(test)]
@@ -1029,6 +715,9 @@ mod tests {
             json!(["Postgres", "SQLite"])
         );
         assert_eq!(body["request"]["answer_path"], "mailbox");
+        let actions = body["request"]["actions"].as_array().unwrap();
+        let actions: Vec<_> = actions.iter().map(|action| &action["id"]).collect();
+        assert_eq!(actions, ["choose", "reply", "dismiss", "open"]);
         let Plan::Ask(body, wait) = ask(&args("Ready? --no-wait --key ready")).unwrap() else {
             panic!()
         };
@@ -1045,10 +734,10 @@ mod tests {
             again["request_id"], body["request_id"],
             "each ask is its own request; the key finds an open question"
         );
-        assert_eq!(
-            ask(&args("--forum Is it done?")).unwrap(),
-            Plan::Forum("Is it done?".into())
-        );
+        let Plan::Ask(body, wait) = ask(&args("--forum Is it done?")).unwrap() else {
+            panic!()
+        };
+        assert_eq!((&body["title"], wait), (&json!("Is it done?"), Some(0)));
         assert!(ask(&args("Pick --choice one")).is_err());
         assert!(ask(&args("Pick --wait 3 --no-wait")).is_err());
         let (path, body) = write(report(&args("Tests pass --problem --body all")).unwrap());
