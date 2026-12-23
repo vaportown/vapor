@@ -149,9 +149,12 @@ detect_target() {
 
 # Downloads URL $1 to $2, trying three times: curl's own --retry skips a reset connection.
 fetch() {
+    url=$1
+    output=$2
+    shift 2
     attempt=1
-    until curl -fsSL --proto '=https' --proto-redir '=https' "$1" -o "$2"; do
-        [ "$attempt" -lt 3 ] || err "failed to download $1 after 3 attempts"
+    until curl -fsSL --proto '=https' --proto-redir '=https' "$@" "$url" -o "$output"; do
+        [ "$attempt" -lt 3 ] || err "failed to download $url after 3 attempts"
         sleep "$attempt"
         attempt=$((attempt + 1))
     done
@@ -175,7 +178,8 @@ resolve_version() {
         return
     fi
 
-    latest_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || \
+    latest_url="$(curl -fsSL --proto '=https' --proto-redir '=https' -o /dev/null \
+        -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || \
         err "failed to query latest release from GitHub"
 
     tag="${latest_url##*/}"
@@ -187,6 +191,80 @@ resolve_version() {
             err "could not determine latest release tag (got '${tag}'). Install from source with: cargo install --git https://github.com/${REPO}.git vapor vapord"
             ;;
     esac
+}
+
+# Ask about the chosen tag, even when the person named it. Like vapor-update,
+# compare versions without the leading v or build metadata.
+check_withdrawal() {
+    case "$version" in
+        *[!a-zA-Z0-9.+-]*) err "expected a release tag such as v0.8.0" ;;
+    esac
+    candidate="${version#v}"
+    candidate="${candidate%%+*}"
+    case "$target" in
+        *-apple-darwin) platform=macos ;;
+        *) platform=linux ;;
+    esac
+    query="product=vapor&version=$candidate&channel=stable&os=$platform&arch=${target%%-*}&install=script"
+    fetch "https://vapor.town/api/update/check?$query" "$tmpdir/check.json" --max-time 10 --max-filesize 65536
+
+    # Minimal Linux images have awk but no JSON tool. Read the check response
+    # (scalar fields, a latest object, and a blocked array). Stop on unfamiliar
+    # syntax, including escaped names, so a withdrawal cannot go unnoticed.
+    decision="$(LC_ALL=C awk -v wanted="$candidate" '
+        function token(    t) {
+            sub(/^[ \t\r\n]+/, "", body)
+            if (!match(body, /^("[^"[:cntrl:]]*"|true|false|null|0|[1-9][0-9]*|[][{}:,])/)) exit 1
+            t = substr(body, 1, RLENGTH)
+            body = substr(body, RLENGTH + 1)
+            return t
+        }
+        function withdrawals(    t, v) {
+            if (seen || token() != "[") exit 1
+            seen = 1
+            t = token()
+            if (t == "]") return
+            while (1) {
+                if (t !~ /^"/) exit 1
+                v = substr(t, 2, length(t) - 2)
+                sub(/^ +/, "", v)
+                sub(/ +$/, "", v)
+                sub(/^v/, "", v)
+                sub(/\+.*/, "", v)
+                if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$/) exit 1
+                if (v == wanted) blocked = 1
+                t = token()
+                if (t == "]") return
+                if (t != ",") exit 1
+                t = token()
+            }
+        }
+        function fields(top,    key, t) {
+            key = token()
+            if (key == "}") return
+            while (1) {
+                if (key !~ /^"/ || token() != ":") exit 1
+                if (top && key == "\"blocked\"") withdrawals()
+                else {
+                    t = token()
+                    if (top && key == "\"latest\"" && t == "{") fields(0)
+                    else if (t !~ /^("|true|false|null|[0-9])/) exit 1
+                }
+                t = token()
+                if (t == "}") return
+                if (t != ",") exit 1
+                key = token()
+            }
+        }
+        { body = body $0 "\n"; if (length(body) > 65537) exit 1 }
+        END {
+            if (index(body, "\\") || token() != "{") exit 1
+            fields(1)
+            if (!seen || body ~ /[^ \t\r\n]/) exit 1
+            print blocked ? "withdrawn" : "clear"
+        }
+    ' "$tmpdir/check.json")" || err "Could not read the list of withdrawn releases from vapor.town. Try again later."
+    [ "$decision" = clear ] || err "Vapor $candidate was withdrawn. Choose another release."
 }
 
 # Vapor's folder of kind $1 (".local/share" or ".config") with XDG variable $2, as vapord
@@ -383,6 +461,7 @@ install_vapor() {
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
 
+    check_withdrawal
     log "Installing vapor ${version} for ${target}: ${reason} (set VAPOR_TARGET to choose another build)..."
     # SHA256SUMS says which archives the release carries; a failed download never
     # changes the choice.

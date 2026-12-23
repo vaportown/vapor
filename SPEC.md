@@ -85,7 +85,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Text you typed and didn't send survives the switch. `[limit.draft]`
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
 - `vapor land` merges a pull request only at the commit whose checks passed. `[land.commit]`
-- Vapor installs only a release with a valid signature, and leaves one that was withdrawn. `[update.signed]`
+- The installer checks the release checksum over HTTPS, `vapor update` verifies the signed manifest, and both refuse releases listed as withdrawn. `[update.signed]`
 
 ## Left out on purpose
 
