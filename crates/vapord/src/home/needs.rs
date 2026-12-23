@@ -48,7 +48,7 @@ const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the 
 pub(crate) struct Menus {
     live: menus::Menus,
     pub(crate) held: held::Held,
-    last: std::sync::Mutex<Vec<Need>>,
+    last: vapor_store::locks::Mutex<Vec<Need>>,
 }
 
 impl std::fmt::Debug for Menus {

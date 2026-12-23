@@ -14,7 +14,7 @@ mod codex;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use vapor_core::usage_outlook::{day, day_and_time};
@@ -35,6 +35,7 @@ use vapor_providers::codex_rpc::ClaimRequester;
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::duplicate_readiness;
 use vapor_providers::reset_eligibility::{MeterChange, ResetScope, reset_evidence};
+use vapor_store::locks::{Mutex as StdMutex, MutexGuard};
 
 use crate::auto_claim::unattended_allowed;
 use crate::claude_login::{BrowserFactory, default_browser, local_profile, settle, tell};
