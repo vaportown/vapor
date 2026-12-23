@@ -12,10 +12,9 @@
 //! its summary.
 
 use crate::picker::short;
-use crate::view::{Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
+use crate::view::{CellWidth, Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
 use std::borrow::Cow;
 use std::path::Path;
-use unicode_width::UnicodeWidthStr;
 use vapor_core::find::Text;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
