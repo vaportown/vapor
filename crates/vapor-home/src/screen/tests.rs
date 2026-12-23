@@ -141,6 +141,13 @@ impl Part for FakePart {
         self.hear(format!("{reply:?}")).unwrap_or(Did::Done)
     }
 
+    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
+        if let HomeRequest::Later { need } = to {
+            self.note(format!("about {need}"));
+        }
+        self.reply(reply, home, cx)
+    }
+
     fn save(&self) -> serde_json::Value {
         self.name.into()
     }
@@ -519,6 +526,28 @@ fn requests_say_which_block_asks_and_only_the_newest_search_counts() {
         .screen
         .daemon(FromDaemon::Reply(numbers[1], found()), 2_020);
     assert_eq!(stage.parts[PROMPT].heard().len(), 1);
+}
+
+#[test]
+fn a_reply_says_what_it_answers() {
+    let mut stage = Stage::new();
+    let mut numbers = Vec::new();
+    for need in ["a", "b"] {
+        let request = HomeRequest::Later { need: need.into() };
+        stage.parts[PROMPT].answer(Did::And(Then::Ask(request)));
+        stage.press(Code::Tab, 1_000);
+        if let Some(Effect::Ask(number, _)) = stage.screen.effects().pop() {
+            numbers.push(number);
+        }
+    }
+    stage.parts[PROMPT].heard();
+    // The second answer comes first.
+    for number in [numbers[1], numbers[0]] {
+        let reply = FromDaemon::Reply(number, HomeReply::Done);
+        stage.screen.daemon(reply, 1_010);
+    }
+    let heard = stage.parts[PROMPT].heard();
+    assert_eq!(heard, ["about b", "Done", "about a", "Done"]);
 }
 
 #[test]
