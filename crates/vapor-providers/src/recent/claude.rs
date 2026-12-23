@@ -3,7 +3,7 @@
 
 //! Claude Code writes a row for each block of a message, and one for each result.
 
-use super::{Shelf, came_back, edited, signed, unsuccessful, whole};
+use super::{Shelf, came_back, edited, signed, stopped, unsuccessful, whole};
 use crate::claude::{extract_text_content, main_record, parse_claude_turn};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
@@ -97,17 +97,45 @@ fn result(shelf: &mut Shelf, block: &Value, full: &Value) {
         return;
     };
     let text = extract_text_content(&block["content"]).unwrap_or_default();
+    let error = block["is_error"] == true;
+    // Claude Code can correct a rejection later in the same message.
+    let interrupted = |message: &str| {
+        let message = message.strip_prefix("Error: ").unwrap_or(message);
+        !message.starts_with("Exit code ")
+            && (message.contains("stopped while running")
+                || message.contains("may have run in part or in full"))
+    };
+    let notice = error || !full["stdout"].is_string();
+    if matches!(moment.kind, MomentKind::Ran | MomentKind::Edited)
+        && (full.as_str().is_some_and(interrupted) || (notice && interrupted(&text)))
+    {
+        return stopped(moment);
+    }
     let refused = |message: &str| {
         message.starts_with("User rejected tool use")
             || message.starts_with("The user doesn't want to proceed with this tool use")
     };
-    let error = block["is_error"] == true;
-    if full.as_str().is_some_and(refused)
-        || ((error || !full["stdout"].is_string()) && refused(&text))
-    {
+    if full.as_str().is_some_and(refused) || (notice && refused(&text)) {
         return unsuccessful(moment, true);
     }
+    if notice && text.starts_with("[Tool call skipped:") {
+        return unsuccessful(moment, false);
+    }
     match moment.kind {
+        MomentKind::Ran if error => {
+            // An approval can time out before the command starts. Only a command
+            // timeout or an exit code tells us the command actually ran.
+            let output = [text.as_str(), full.as_str().unwrap_or_default()]
+                .into_iter()
+                .map(|line| line.strip_prefix("Error: ").unwrap_or(line))
+                .find(|line| {
+                    line.starts_with("Exit code ") || line.starts_with("Command timed out after ")
+                });
+            let Some(output) = output else {
+                return unsuccessful(moment, false);
+            };
+            came_back(moment, output, LineKind::Failed);
+        }
         MomentKind::Edited if error => return unsuccessful(moment, false),
         _ if error => came_back(moment, &text, LineKind::Failed),
         MomentKind::Read => {}

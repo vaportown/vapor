@@ -55,6 +55,7 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
                     fixed: Some("VAPOR_AUTO_RENEW_SIGN_IN turns this off.".into()),
                 },
             ],
+            quality: None,
         };
         let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
         asked.answer(200, &format!("{line}\nmore\n"));
@@ -84,6 +85,7 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
         *writes.lock().unwrap(),
         vec![HomeRequest::Set {
             to: [(Setting::ClaimResets, false)].into(),
+            quality: None,
             confirm: false,
         }]
     );

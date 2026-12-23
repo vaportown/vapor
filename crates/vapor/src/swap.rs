@@ -31,6 +31,7 @@ pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
 use program_status::ReportedStatuses;
+pub use settings::Permissions;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::cell::{Cell, RefCell};
@@ -80,8 +81,8 @@ use vapor_vt::{
 };
 
 use crate::approvals::{
-    APPROVAL_REDRAW_SETTLE, ApprovalFrame, ApprovalNotice, ApprovalSettings, Approver, LastScreen,
-    MenuInput, SessionFacts, checked_out_branch,
+    APPROVAL_REDRAW_SETTLE, ApprovalFrame, ApprovalMode, ApprovalNotice, ApprovalSettings,
+    Approver, LastScreen, MenuInput, SessionFacts, checked_out_branch,
 };
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FailureRead, FolderAnswerer,
@@ -1063,10 +1064,6 @@ impl RunnerConfig {
             && crate::approvals::hook_defaults(self.provider, &self.extra_args).is_some()
     }
 
-    fn permits_judge_prewarm(&self) -> bool {
-        self.approvals.mode != crate::approvals::ApprovalMode::Off
-    }
-
     /// Creates a sensible default configuration for `provider` in `cwd`.
     pub fn new(provider: ProviderKind, cwd: impl Into<String>) -> Self {
         let pid = std::process::id();
@@ -1782,6 +1779,42 @@ impl LivePty {
         result
     }
 
+    /// Both the visible client and a hidden replacement can ask these questions.
+    /// Read before each arrow and Enter, outside the session policy lock.
+    fn check_launch_settings(
+        &mut self,
+        view: &ScreenView,
+        answerer: &mut FolderAnswerer,
+        pending: &mut Option<PtyEvent>,
+    ) -> bool {
+        let folder = view.folder_question.is_some()
+            && !answerer.answered()
+            && answerer.left_to_person().is_none();
+        let copy = view.account_copy.as_ref().filter(|_| {
+            self.copier.enabled()
+                && self.copier.copied_at().is_none()
+                && self.copier.left_to_person().is_none()
+        });
+        if self.settings.is_none() || (!folder && copy.is_none()) {
+            return true;
+        }
+        let latest = self.read_settings(pending);
+        if pending.is_some() {
+            return false;
+        }
+        if folder && !latest.as_ref().is_some_and(|s| s.approve_folder) {
+            answerer.key_withheld();
+        }
+        if let Some(question) = copy
+            && !latest.is_some_and(|s| s.copy_conversation)
+        {
+            self.login_lookup = None;
+            self.copier.yield_current();
+            self.copier.key_withheld(question.stage);
+        }
+        true
+    }
+
     fn answer_folder(
         &mut self,
         now: Instant,
@@ -1809,6 +1842,9 @@ impl LivePty {
         question: Option<&AccountCopyQuestion>,
         selection: Option<MenuSelection<'_>>,
     ) {
+        if self.copier.left_to_person().is_some() {
+            return;
+        }
         if question.is_some() && self.copy_asked_at.is_none() {
             self.copy_asked_at = Some(now);
         }
@@ -3075,8 +3111,10 @@ pub struct PtySessionRunner<T: PoolTransport> {
     releases: RefCell<Vec<JoinHandle<()>>>,
     // The login list read after acquiring a replacement also locates Claude's copies.
     launch_accounts: RefCell<Option<Vec<AccountRecord>>>,
+    replacement_settings: Cell<Option<tokio::sync::oneshot::Receiver<settings::Reply>>>,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
+    on_retry_wait: Option<Box<dyn Fn() + Send + Sync>>,
     on_event: Option<EventCallback>,
     /// Decides approval requests in place of the configured judges. For tests.
     judge: Option<JudgeFn>,
@@ -3141,9 +3179,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             transport,
             releases: RefCell::default(),
             launch_accounts: RefCell::default(),
+            replacement_settings: Cell::default(),
             spawn_customizer: None,
             on_handoff: None,
             on_event: None,
+            on_retry_wait: None,
             judge: None,
             followup_judge: None,
             on_claim_reset: None,
@@ -3268,6 +3308,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(PoolEvent) + Send + Sync + 'static,
     {
         self.on_event = Some(Arc::new(f));
+        self
+    }
+
+    /// Observe the start of a retry wait without sending input to the client.
+    pub fn with_retry_wait_callback(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_retry_wait = Some(Box::new(f));
         self
     }
 
@@ -3771,8 +3817,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let _ = self.first_launch.set((login.id.clone(), launch));
     }
 
-    fn continued_on(&self, login: &AccountRecord) -> String {
-        let mut banner = login_banner("Continued on", login);
+    fn continued_on(&self, previous: ProviderKind, login: &AccountRecord) -> String {
+        let mut banner = if previous == login.provider {
+            login_banner("Continued on", login)
+        } else {
+            let client = crate::onboarding::logins::name(login.provider);
+            login_banner(&format!("Continued in {client},"), login)
+        };
         if let Some(less) = self
             .kept
             .borrow()
@@ -3989,9 +4040,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .effective_for(oversight)
             .review_deadline();
         let mut last_policy = self.approval_control.current();
-        let may_prewarm = self.config.permits_judge_prewarm()
-            && self.judge.is_none()
-            && self.spawn_customizer.is_none();
+        let may_prewarm = self.judge.is_none() && self.spawn_customizer.is_none();
         // Dropped when the session is over, however this function is left.
         let mut approver = self.guard_approver(
             Approver::new(
@@ -4300,10 +4349,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
-            if let Some(reader) = &active.settings
-                && let Some(latest) = settings_watch.poll(reader, Instant::now())
+            let latest = active
+                .settings
+                .as_ref()
+                .and_then(|reader| settings_watch.poll(reader, Instant::now()));
+            if let Some(latest) = &latest
                 && turns.update(
-                    self.config.turns(Some(&latest), allow_live_followup),
+                    self.config.turns(Some(latest), allow_live_followup),
                     &mut continuation,
                     &mut followup,
                     unix_ms(SystemTime::now()),
@@ -5425,8 +5477,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 last_policy = policy;
             }
+            // Activate the judge under the mode for this request. A later
+            // activation retires all tickets from the previous one.
+            let mode = if active.settings.is_some()
+                && view
+                    .approval
+                    .as_ref()
+                    .is_some_and(|request| approver.needs_mode(request))
+                && active.output_current()
+            {
+                settings_watch.approval_mode(&active, &mut pending_output)
+            } else {
+                latest.map(|s| s.approvals.mode)
+            };
+            if let Some(mode) = mode
+                && let Some(record) = approver.set_mode(mode, now_secs())
+            {
+                approver.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
+            }
             if may_prewarm {
-                let terminal = active.review_route == ReviewRoute::Terminal;
+                let terminal = approver.handles_requests();
                 if approver
                     .activation
                     .changed(policy, &active.account.id, oversight, !terminal)
@@ -5465,15 +5535,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 &view,
                 router.input.selections_read.load(Ordering::SeqCst),
             );
-            self.approval_control.if_current(policy, || {
-                active.answer_folder(
-                    now,
-                    &mut answerer,
-                    view.folder_question.as_ref(),
-                    Some(selection),
-                );
-                active.answer_copy(now, view.account_copy.as_ref(), Some(selection));
-            });
+            if active.check_launch_settings(&view, &mut answerer, &mut pending_output) {
+                self.approval_control.if_current(policy, || {
+                    active.answer_folder(
+                        now,
+                        &mut answerer,
+                        view.folder_question.as_ref(),
+                        Some(selection),
+                    );
+                    active.answer_copy(now, view.account_copy.as_ref(), Some(selection));
+                });
+            }
             if (!policy.enabled && (view.folder_question.is_some() || view.account_copy.is_some()))
                 || (view.folder_question.is_some()
                     && (!self.config.auto_approve_folder || answerer.left_to_person().is_some()))
@@ -5500,7 +5572,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || p.keys >= PARK_KEYS
                 {
                     p.answered = true;
-                } else if now.duration_since(active.last_output) >= pace.output_quiet
+                } else if pending_output.is_none()
+                    && now.duration_since(active.last_output) >= pace.output_quiet
                     // The client must have redrawn since the last key, so the pointer read
                     // next is where that key put it.
                     && p.last_key.is_none_or(|at| {
@@ -5725,9 +5798,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                 }
                 if let Some(key) = step.keys {
-                    self.approval_control.if_current(policy, || {
-                        active.send_approval_key(key, || selection.current(), &mut approver);
-                    });
+                    let mode = if active.settings.is_some() {
+                        settings_watch.approval_mode(&active, &mut pending_output)
+                    } else {
+                        Some(approver.mode())
+                    };
+                    match mode {
+                        Some(ApprovalMode::Auto) => {
+                            self.approval_control.if_current(policy, || {
+                                active.send_approval_key(
+                                    key,
+                                    || selection.current(),
+                                    &mut approver,
+                                );
+                            });
+                        }
+                        Some(mode) => step.records.extend(approver.set_mode(mode, stamp)),
+                        None => approver.key_deferred_for_output(),
+                    }
                 }
                 // The person can answer from Vapor's own screen, also while automatic
                 // approvals are off.
@@ -5991,6 +6079,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 link.receive(&mut inbox);
             }
+            let was_quiet = continuation.is_quiet();
             let next_action = if !policy.enabled || !turns.retry {
                 ContinueAction::Nothing
             } else {
@@ -6046,7 +6135,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     AttentionKind::Error,
                     format!("Vapor did not continue the turn: {refused}"),
                 ))),
-                ContinueAction::Nothing => {}
+                ContinueAction::Nothing => {
+                    if was_quiet
+                        && !continuation.is_quiet()
+                        && let Some(waiting) = &self.on_retry_wait
+                    {
+                        waiting();
+                    }
+                }
             }
 
             // Messages the daemon holds for this session, typed under the same rules.
@@ -6636,6 +6732,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .write_all(&active.modes.reset_bytes())
             .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
         let skipped = active.skip_handoff;
+        let previous = active.provider;
         *active = replacement;
         active.skip_handoff = skipped;
         self.keep_conversation_files();
@@ -6644,7 +6741,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The banner goes onto the primary screen so it lands in host scrollback;
         // restoring Child B's modes afterward re-enters alternate screen (if Child
         // B uses it) before painting Child B's frame.
-        let banner_line = self.continued_on(&active.account);
+        let banner_line = self.continued_on(previous, &active.account);
         host_out
             .write_all(banner_line.as_bytes())
             .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
@@ -6926,6 +7023,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
                     replacement_rechecks = 0;
                     staged = Some(handoff);
+                    self.check_replacement_settings();
                     // Recheck enrollment after staging. Use this same snapshot for any
                     // conversation copies the new client needs.
                     let pool = Arc::clone(&self.transport);
@@ -7939,6 +8037,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .0)
     }
 
+    /// Read alongside the login lookup. A client can keep its own reviewer
+    /// until it exits. When the reply is late, keep review in the terminal.
+    fn check_replacement_settings(&self) {
+        self.replacement_settings.set(
+            self.config
+                .settings
+                .as_ref()
+                .map(|(reader, _)| reader.request()),
+        );
+    }
+
+    fn native_review_for_launch(&self, initial: bool) -> bool {
+        if initial || self.config.settings.is_none() {
+            return self.config.defaults_to_auto_review();
+        }
+        self.replacement_settings.take().is_some_and(|mut reply| {
+            self.config.native_auto_review
+                && self.approval_control.current().enabled
+                && reply
+                    .try_recv()
+                    .is_ok_and(|(current, _)| current.approvals.mode == ApprovalMode::Auto)
+        })
+    }
+
     fn build_spawn_spec_with_hook(
         &self,
         account: &AccountRecord,
@@ -7956,7 +8078,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         } else {
             self.config.extra_args.clone()
         };
-        let owned_auto_review = self.config.defaults_to_auto_review()
+        let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
             && crate::approvals::default_native_permissions(account.provider, &mut extra);
         let restoring = self.restore.as_deref().filter(|_| include_initial_prompt);
         if let Some(item) = restoring {
@@ -10678,10 +10800,19 @@ mod tests {
     #[test]
     fn approvals_that_are_off_start_no_judge() {
         use crate::approvals::ApprovalMode;
-        let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
-        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
-            config.approvals.mode = mode;
-            assert_eq!(config.permits_judge_prewarm(), mode != ApprovalMode::Off);
+        let mut approver = Approver::new(
+            ApprovalMode::Off,
+            SessionId("fixture".into()),
+            Pace::default(),
+        );
+        for mode in [
+            ApprovalMode::Off,
+            ApprovalMode::Auto,
+            ApprovalMode::Review,
+            ApprovalMode::Off,
+        ] {
+            approver.set_mode(mode, 1000);
+            assert_eq!(approver.handles_requests(), mode != ApprovalMode::Off);
         }
     }
 
@@ -12591,9 +12722,13 @@ mod tests {
             let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
             config.pace.enter_delay = Duration::ZERO;
             pty.settings = Some(
-                settings::Reader::start(&config, None, false, Some(home.path().to_owned()), |_| {
-                    None
-                })
+                settings::Reader::start(
+                    &config,
+                    settings::Permissions::default(),
+                    false,
+                    Some(home.path().to_owned()),
+                    |_| None,
+                )
                 .unwrap(),
             );
             pty.writer = Arc::new(Mutex::new(Box::new(StopAfterPaste(written.clone(), path))));
@@ -13795,6 +13930,70 @@ mod tests {
             let sent = pty.send_keys_if(b"\r", || observed.current()).unwrap();
             assert_eq!(sent, !person, "input {input:?}");
             assert_eq!(written.text().ends_with('\r'), sent);
+        }
+    }
+
+    // [settings.now]
+    #[test]
+    fn a_launch_question_checks_its_own_setting_again_before_enter() {
+        use vapor_proto::settings::Saved;
+        use vapor_vt::samples::{CODEX_FOLDER_QUESTION, FOLDER};
+
+        for folder in [true, false] {
+            for stop in [true, false] {
+                let home = tempfile::tempdir().unwrap();
+                let approvals = ApprovalSettings::path(home.path());
+                std::fs::create_dir_all(approvals.parent().unwrap()).unwrap();
+                let (mut pty, _reader, written, pace) = idle_handoff_client();
+                let config = RunnerConfig::new(pty.provider, FOLDER);
+                pty.settings = Some(
+                    settings::Reader::start(
+                        &config,
+                        settings::Permissions::default(),
+                        false,
+                        Some(home.path().to_owned()),
+                        |_| None,
+                    )
+                    .unwrap(),
+                );
+                let mut view = ScreenView::default();
+                if folder {
+                    pty.provider = ProviderKind::Codex;
+                    pty.draw(CODEX_FOLDER_QUESTION.as_bytes());
+                    view = ScreenView::read(&pty);
+                    assert!(view.folder_question.is_some());
+                } else {
+                    view.account_copy = Some(AccountCopyQuestion {
+                        stage: vapor_vt::AccountCopyStage::OtherAccount,
+                        login: "user@example.com".into(),
+                        selected: 2,
+                        accept: 2,
+                        choice_count: 3,
+                    });
+                }
+                let now = Instant::now();
+                let mut answerer = FolderAnswerer::new(true, vec![FOLDER.into()], now, pace);
+                pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+                let mut read = |at| {
+                    assert!(pty.check_launch_settings(&view, &mut answerer, &mut None));
+                    pty.answer_folder(at, &mut answerer, view.folder_question.as_ref(), None);
+                    pty.answer_copy(at, view.account_copy.as_ref(), None);
+                };
+                read(now);
+                assert_eq!(written.text(), "");
+                let saved = home.path().join(Saved::FILE);
+                if folder == stop {
+                    std::fs::write(&approvals, r#"{"mode":"off"}"#).unwrap();
+                } else {
+                    std::fs::write(&saved, r#"{"switch-logins":false}"#).unwrap();
+                }
+                read(now + Duration::from_secs(1));
+                assert_eq!(written.text(), if stop { "" } else { "\r" });
+                std::fs::write(&approvals, "{}").unwrap();
+                std::fs::write(&saved, "{}").unwrap();
+                read(now + Duration::from_secs(2));
+                assert_eq!(written.text(), if stop { "" } else { "\r" });
+            }
         }
     }
 
@@ -15902,6 +16101,41 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     }
 
     #[test]
+    fn a_replacement_uses_a_new_permission_read_before_enabling_native_review() {
+        let home = tempfile::tempdir().unwrap();
+        let path = ApprovalSettings::path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        config.native_auto_review = true;
+        let reader = settings::Reader::start(
+            &config,
+            settings::Permissions::default(),
+            false,
+            Some(home.path().to_owned()),
+            |_| None,
+        )
+        .unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader.clone(), initial);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        assert!(runner.native_review_for_launch(true));
+        assert!(!runner.native_review_for_launch(false));
+        for (file, enabled, auto) in [
+            (r#"{"mode":"off"}"#, true, false),
+            ("{}", false, false),
+            ("{}", true, true),
+        ] {
+            runner.approval_control.set_enabled(enabled);
+            std::fs::write(&path, file).unwrap();
+            runner.check_replacement_settings();
+            // The worker handles requests in order. No sleep or live client.
+            reader.request().blocking_recv().unwrap();
+            assert_eq!(runner.native_review_for_launch(false), auto);
+            assert!(!runner.native_review_for_launch(false));
+        }
+    }
+
+    #[test]
     fn only_default_native_clients_wait_for_hook_capability() {
         use crate::approvals::ApprovalMode;
         for (provider, option) in [
@@ -17046,12 +17280,12 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         };
         replied(&runner, &b, "claude-opus-5-6", "max");
         assert_eq!(launch(&a), ["claude-opus-5-5", "high"]);
-        let notice = runner.continued_on(&a.0);
+        let notice = runner.continued_on(b.0.provider, &a.0);
         assert!(notice.contains("claude-opus-5-5") && notice.contains("high"));
         replied(&runner, &a, "claude-opus-5-5", "high");
         assert_eq!(launch(&b), ["claude-opus-5-6", "max"]);
         assert_eq!(
-            runner.continued_on(&b.0),
+            runner.continued_on(a.0.provider, &b.0),
             login_banner("Continued on", &b.0)
         );
     }
