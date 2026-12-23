@@ -6,8 +6,8 @@
 
 use super::shell::{Inside, look};
 use super::{
-    Asked, Layout, Made, Marks, NewPane, No, Opened, OurGroup, appears, bring, layout, marks_file,
-    random, ready, silent,
+    Asked, Closes, Layout, Made, Marks, NewPane, No, Opened, OurGroup, appears, bring, layout,
+    marks_file, random, ready, silent,
 };
 use crate::home::Reply;
 use crate::state::DaemonState;
@@ -162,6 +162,7 @@ async fn open(state: &DaemonState, instead: Option<String>) -> Result<String, No
         folder: home.to_string_lossy().into_owned(),
         command: state.rex_client().vapor_command(&["--here"]),
         instead,
+        closes: Closes::Always,
     };
     link.mark(&file, |marks| marks.pane = Made::due(asked));
     match super::open(state, pane).await {
@@ -249,7 +250,7 @@ mod tests {
         let open = &asked[1];
         assert_eq!(
             (&open["closes"], &open["title"]),
-            (&json!(true), &json!("Vapor"))
+            (&json!("always"), &json!("Vapor"))
         );
         assert_eq!(
             open["command"].as_array().unwrap().last().unwrap(),

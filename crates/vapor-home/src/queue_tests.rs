@@ -956,8 +956,10 @@ fn what_arrives_does_not_change_what_the_person_does() {
         ..name()
     }];
     queue.changed(&now, &cx(WIDE));
-    assert_eq!(press(&mut queue, &now, &[Code::Char('C')]), Did::Pass);
-    press(&mut queue, &now, &[Code::Enter, Code::Char('D')]);
+    assert_eq!(press(&mut queue, &now, &[Code::Char('C')]), Did::Done);
+    assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
+    assert!(draw(&queue, &now, WIDE).contains("_ABC"));
+    press(&mut queue, &now, &[Code::Esc, Code::Char('D')]);
     assert!(draw(&queue, &now, WIDE).contains("_D"));
 }
 
@@ -1060,6 +1062,77 @@ fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
 
 /// Nothing was answered.
 const NONE: [&str; 0] = [];
+
+// [queue.person-answers] [queue.changed]
+#[test]
+fn the_rest_of_an_answer_never_starts_a_session_when_the_request_goes_away() {
+    let day = |needs| {
+        let mut home = sample::quiet();
+        home.needs = needs;
+        FromDaemon::Event(HomeEvent::All(Box::new(home)))
+    };
+    for cols in [40, 60, 80, 220] {
+        for first in ["", "Bec"] {
+            let mut screen = at_the_queue((cols, 30), day(vec![name()]));
+            if !first.is_empty() {
+                screen.input(Input::Paste(first.into()), 2_100);
+            }
+            screen.daemon(day(vec![]), 3_000);
+            let frame = screen.frame();
+            assert!(place(frame, "Name the new page").is_some());
+            assert!(place(frame, if first.is_empty() { HINT } else { first }).is_some());
+            let words = on_screen(frame);
+            assert!(
+                words.contains("Esc") && words.contains("answer."),
+                "{words:?}"
+            );
+
+            screen.input(pressed(Code::Char('a')), 4_000);
+            screen.input(Input::Paste("use it is clearer".into()), 4_100);
+            // The same ID can even return. It must not inherit these words.
+            if first.is_empty() {
+                screen.daemon(day(vec![name()]), 5_000);
+            }
+            screen.frame();
+            asked(&mut screen);
+            screen.input(pressed(Code::Enter), 7_000);
+            let frame = screen.frame();
+            let text = format!("{first}ause it is clearer");
+            assert!(place(frame, &text).is_some(), "{cols}");
+            assert!(
+                frame
+                    .rows
+                    .iter()
+                    .any(|r| r.which == Which::Queue && r.cursor.is_some())
+            );
+            assert!(
+                !asked(&mut screen)
+                    .iter()
+                    .any(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }))
+            );
+            let saved = Value::Object(screen.save(None).parts);
+            assert!(!saved.to_string().contains("clearer"));
+            screen.input(pressed(Code::Esc), 8_000);
+            assert!(place(screen.frame(), &text).is_none());
+        }
+    }
+}
+
+#[test]
+fn an_empty_other_field_stays_when_the_choices_disappear() {
+    let mut now = home([store()]);
+    let mut queue = entered(&now);
+    press(&mut queue, &now, &[Code::Right, Code::Right, Code::Enter]);
+    assert!(draw(&queue, &now, WIDE).contains("_Write an answer"));
+    now.needs[0].seen = "2".into();
+    now.needs[0].reply = Reply::Pane;
+    queue.changed(&now, &cx(WIDE));
+    assert_eq!(queue.paste("still here", &now, &cx(WIDE)), Did::Done);
+    assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
+    assert!(draw(&queue, &now, WIDE).contains("_still here"));
+    press(&mut queue, &now, &[Code::Esc]);
+    assert!(!draw(&queue, &now, WIDE).contains("still here"));
+}
 
 // [screen.guard]
 #[test]
