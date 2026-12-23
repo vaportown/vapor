@@ -1458,6 +1458,27 @@ fn a_model_reads_only_the_passwords_that_the_person_or_the_chat_wrote() {
     }
 }
 
+/// A worker writes the options of its question, and the person can pick one. The worker gets the
+/// answer itself.
+#[test]
+fn a_model_reads_no_password_in_the_answer_to_a_worker() {
+    let picked = |session: Option<&str>| {
+        for_a_model(&Entry {
+            seq: 1,
+            at: T0,
+            author: Author::Person,
+            kind: EntryKind::Answer,
+            text: "Which login?\n\nAnswer: TOKEN=hunter2".into(),
+            session: session.map(Into::into),
+            key: None,
+        })
+    };
+    let hidden = "Which login?\n\nAnswer: TOKEN=[redacted]";
+    assert_eq!(picked(Some(W1)), hidden);
+    // The manager asks for itself, and it wrote these options.
+    assert!(picked(None).ends_with("TOKEN=hunter2"));
+}
+
 #[test]
 fn the_result_that_a_worker_wrote_is_enough() {
     let mut bed = Bed::checked();

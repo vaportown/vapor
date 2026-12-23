@@ -64,7 +64,7 @@ impl Bench {
     /// What the record says after another look.
     fn read(&mut self) -> Vec<String> {
         self.record.read(true).unwrap();
-        self.record.moments().map(|moment| shown(&moment)).collect()
+        self.record.moments().iter().map(shown).collect()
     }
 
     /// What it says after three looks, which go back as far as any does.
@@ -800,8 +800,8 @@ fn a_moment_has_the_time_of_its_row() {
     let mut bench = Bench::new(ProviderKind::Claude);
     bench.add(&lines(&[asks("Fix the parser")]));
     bench.read();
-    let at = bench.record.moments().map(|moment| moment.at);
-    assert_eq!(at.collect::<Vec<_>>(), [1_797_933_600]);
+    let at: Vec<_> = bench.record.moments().iter().map(|it| it.at).collect();
+    assert_eq!(at, [1_797_933_600]);
 }
 
 #[test]
@@ -872,7 +872,7 @@ fn a_look_that_is_not_deep_reads_the_end_and_then_what_is_new() {
     bench.add(&lines(&[asks("One"), long, asks("Two")]));
     let look = |bench: &mut Bench| {
         let changed = bench.record.read(false).unwrap();
-        (changed, bench.record.moments().count())
+        (changed, bench.record.moments().len())
     };
     assert_eq!(look(&mut bench), (true, 1));
     assert_eq!(look(&mut bench), (false, 1));
@@ -1032,7 +1032,7 @@ fn a_file_that_was_written_anew_starts_over() {
     // What was read stays when the file is gone.
     fs::remove_file(&bench.path).unwrap();
     assert!(bench.record.read(true).is_err());
-    assert_eq!(bench.record.moments().count(), 2);
+    assert_eq!(bench.record.moments().len(), 2);
 }
 
 #[test]
@@ -1048,6 +1048,34 @@ fn an_output_keeps_its_last_lines_and_an_edit_its_first() {
     assert_eq!(moment.lines.len(), CHANGED);
     assert_eq!(moment.lines[0].text, "line 1");
     assert_eq!((moment.added, moment.removed), (Some(101), Some(0)));
+}
+
+/// What the filter knows is tested in `vapor-core`. This is about the texts that go through it.
+#[test]
+fn a_screen_gets_no_passwords_and_no_keys() {
+    const KEY: &str = "sk-ant-api03-hidden0Hidden1hidden2Hidden3";
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let command = json!({"command": format!("API_KEY={KEY} cargo test")});
+    let asked = asks(&format!("Use {KEY} for the upload"));
+    bench.add(&lines(&[asked, calls("a", "Bash", command)]));
+    let asked = "Asked Use [redacted] for the upload";
+    let ran = "Ran API_KEY=[redacted] cargo test";
+    assert_eq!(bench.read(), [asked, &format!("Open {ran}")]);
+
+    // Each row of this key looks like a word when it stands alone.
+    let printed = "password=hidden\n-----BEGIN PRIVATE KEY-----\nhidden\nhidden\n\
+                   -----END PRIVATE KEY-----\nok";
+    let full = json!({"stdout": printed, "stderr": "", "interrupted": false});
+    bench.add(&lines(&[back("a", printed, full)]));
+    let ran = format!(
+        "{ran}\n password=[redacted]\n -----BEGIN PRIVATE KEY-----\n [redacted]\n [redacted]\n \
+         -----END PRIVATE KEY-----\n ok"
+    );
+    assert_eq!(bench.read(), [asked, &ran]);
+
+    // Of a key that the end of a line cuts, too little can be left to know it by.
+    let long = format!("{}{KEY}", "x ".repeat(WIDTH / 2 - 5));
+    assert!(clean(&long, WIDTH).ends_with("x [redacted]"));
 }
 
 #[test]
