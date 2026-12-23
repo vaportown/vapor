@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use vapor_os::private_file;
 use vapor_os::process::raise_priority;
-use vapor_os::terminal::{Ear, Heard, Size, Stop, Terminal};
+use vapor_os::terminal::{Deaf, Ear, Heard, Size, Stop, Terminal};
 
 /// A second screen, no wrapping, clicks and the wheel, a word when the person goes to another
 /// window, pasted text in brackets, a word when the terminal turns light or dark, keys that
@@ -173,14 +173,14 @@ impl Host for Tty {
 
     fn edit(&mut self, text: &str) -> Result<String, String> {
         self.pause();
-        self.shared.leave();
-        let edited = edit(text);
-        if let Some(ear) = &mut self.ear {
-            ear.forget_interrupt();
-        }
-        let entered = self.shared.enter();
+        // The terminal can send signals from leave until raw mode is back.
+        let edited = Deaf::new().and_then(|_deaf| {
+            self.shared.leave();
+            let edited = edit(text);
+            self.shared.enter()?;
+            edited
+        });
         self.start();
-        entered.map_err(|e| e.to_string())?;
         edited.map_err(|e| e.to_string())
     }
 }
@@ -233,9 +233,10 @@ fn edit_in(folder: tempfile::TempDir, editor: &str, text: &str) -> io::Result<St
     };
     let path = folder.path().join("prompt.md");
     private_file::open(&path, private_file::Create::New)?.write_all(text.as_bytes())?;
-    let status = Command::new(program)
-        .args(args)
-        .arg(&path)
+    let mut command = Command::new(program);
+    command.args(args).arg(&path);
+    Deaf::lend_to(&mut command);
+    let status = command
         .status()
         .map_err(|e| io::Error::other(format!("Vapor couldn't start {program}: {e}")))?;
     if !status.success() {
