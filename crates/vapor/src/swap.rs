@@ -700,9 +700,9 @@ struct LivePty {
     stop_screen: Cell<Option<Instant>>,
     /// The client refused a turn, and no complete frame has shown another at work since.
     refused: Cell<bool>,
-    /// The client showed its editor, a turn, or a limit, which come only after its question
-    /// about the folder. A blank or half-drawn screen says nothing about that.
-    past_launch: Cell<bool>,
+    /// Whether the client began with a question about trust that a person can decline and go
+    /// on. `None` until it shows that question, or its editor, a turn, or a limit.
+    declinable: Cell<Option<bool>>,
     /// How long a refusal must stand beside reported work before it is taken for the limit.
     limit_background_grace: Duration,
     reported: Option<ReportedStatuses>,
@@ -1169,7 +1169,7 @@ impl LivePty {
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
             refused: Cell::new(false),
-            past_launch: Cell::new(false),
+            declinable: Cell::new(None),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -2691,8 +2691,9 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// The conversation the last spawn spec placed for its launch to resume.
     placed: RefCell<Option<claude::Placement>>,
     pending_carries: RefCell<Vec<claude::StagedTreeCopy>>,
-    /// What a launch question may name, read before the first client starts.
-    own_folders: RefCell<SessionFolders>,
+    /// A client of this session asked about trust in a way that a person can decline and go
+    /// on. Only they know what they said, so the next client's question is theirs too.
+    declinable: Cell<bool>,
     transport: Arc<T>,
     releases: RefCell<Vec<JoinHandle<()>>>,
     // The login list read after acquiring a replacement also locates Claude's copies.
@@ -2758,10 +2759,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             rows: config.rows.max(1),
             cols: config.cols.max(1),
         };
-        let own_folders = RefCell::new(session_folders(&config.cwd));
         Self {
             config,
-            own_folders,
+            declinable: Cell::new(false),
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
             tried: RefCell::new(None),
@@ -3633,8 +3633,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
-        self.own_folders.borrow_mut().from_start = !adopted;
-        let own = self.own_folders.borrow().clone();
+        let own = session_folders(&self.config.cwd);
         let asks = self.config.auto_approve_folder && !adopted;
         let mut answerer = FolderAnswerer::new(asks, own.folders, active.started, self.config.pace)
             .for_repositories(own.roots)
@@ -6559,16 +6558,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Some(trusted)
     }
 
-    /// `worked` says that the session's client got past its own launch question, so one was
-    /// let to work in this folder.
-    fn admit_replacement(&self, rep: &mut LivePty, worked: bool) -> AdmissionResult {
-        let own = self.own_folders.borrow().clone().for_next_client(worked);
+    fn admit_replacement(&self, rep: &mut LivePty) -> AdmissionResult {
+        let own = session_folders(&self.config.cwd);
         wait_for_replacement_admission(
             rep,
             self.config.admission_timeout,
             &self.approval_control,
             FolderAnswerer::new(
-                self.config.auto_approve_folder,
+                self.config.auto_approve_folder && !self.declinable.get(),
                 own.folders,
                 Instant::now(),
                 self.config.pace,
@@ -6988,7 +6985,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     };
 
-                    let admission = self.admit_replacement(&mut rep, active.past_launch.get());
+                    if active.declinable.get() == Some(true) {
+                        self.declinable.set(true);
+                    }
+                    let admission = self.admit_replacement(&mut rep);
                     if matches!(admission, AdmissionResult::Limited(_)) {
                         self.note_limited(&rep.account, now_secs());
                     }
@@ -8686,10 +8686,14 @@ impl ScreenView {
                 && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
             mode: mode::on_screen(pty.provider, &lines),
         };
-        if view.folder_question.is_none()
-            && (screen_status(classification).is_some() || is_limit_state(classification).is_some())
-        {
-            pty.past_launch.set(true);
+        if pty.declinable.get().is_none() {
+            let declinable = vapor_vt::trust_can_be_declined(provider, &lines);
+            if declinable
+                || screen_status(classification).is_some()
+                || is_limit_state(classification).is_some()
+            {
+                pty.declinable.set(Some(declinable));
+            }
         }
         let known = view.approval.is_some()
             || view.folder_question.is_some()
@@ -8744,23 +8748,9 @@ struct SessionFolders {
     folders: Vec<String>,
     /// The folder once more, for a client that calls it a repository.
     roots: Vec<String>,
-    /// Roots that need a reason: the session worked in the folder before, or the person
-    /// trusts the root on another login.
+    /// Repositories around it. An answer needs a login of the same client that trusts the
+    /// root. Work in the folder is no reason: a client also works after a person's no.
     other_roots: Vec<String>,
-    /// Whether this was read when the session began. One that an update of Vapor took over
-    /// began earlier, so its work is no reason to answer for a root.
-    from_start: bool,
-}
-
-impl SessionFolders {
-    /// Where one client of the session `worked`, the next may answer for the repositories
-    /// that were there when the session began.
-    fn for_next_client(mut self, worked: bool) -> Self {
-        if worked && self.from_start {
-            self.roots.append(&mut self.other_roots);
-        }
-        self
-    }
 }
 
 /// What a launch question may name; see [`session_folders_in`].
@@ -8793,7 +8783,6 @@ fn session_folders_in(cwd: &str, home: Option<&Path>) -> SessionFolders {
     let resolved = std::fs::canonicalize(&given).ok();
     let mut own = SessionFolders {
         folders: vec![cwd.to_string()],
-        from_start: true,
         ..SessionFolders::default()
     };
     if let Some(resolved) = &resolved {
@@ -12402,6 +12391,52 @@ mod tests {
         );
     }
 
+    /// Both clients can go on after a no: Claude Code without the repository, Codex with the
+    /// folder's settings off. The editor that follows says nothing about the answer.
+    #[test]
+    fn a_client_that_began_with_a_question_to_decline_is_remembered() {
+        use vapor_vt::samples::{
+            CLAUDE_FOLDER_QUESTION, CLAUDE_IDLE, CLAUDE_LIMIT_MENU, CLAUDE_REPOSITORY_QUESTION,
+            CODEX_FOLDER_QUESTION, CODEX_WORKING,
+        };
+        const BLANK: &str = "\x1b[2J\x1b[H";
+        let again = CLAUDE_REPOSITORY_QUESTION
+            .replace("No, exit", "No, continue without trusting the repository");
+        let restricted = CODEX_FOLDER_QUESTION.replace("Trust and continue", "Open restricted");
+        assert_ne!(restricted, CODEX_FOLDER_QUESTION);
+        for (provider, first, declinable) in [
+            (ProviderKind::Claude, BLANK, false),
+            (ProviderKind::Claude, CLAUDE_FOLDER_QUESTION, false),
+            (ProviderKind::Claude, CLAUDE_REPOSITORY_QUESTION, false),
+            (ProviderKind::Claude, again.as_str(), true),
+            (ProviderKind::Codex, BLANK, false),
+            (ProviderKind::Codex, CODEX_FOLDER_QUESTION, false),
+            (ProviderKind::Codex, restricted.as_str(), true),
+        ] {
+            let later = match provider {
+                ProviderKind::Codex => [CODEX_WORKING, restricted.as_str()],
+                _ => [CLAUDE_IDLE, CLAUDE_LIMIT_MENU],
+            };
+            let (mut pty, _reader, _, _) = idle_handoff_client();
+            pty.provider = provider;
+            pty.declinable.set(None);
+            pty.draw(first.as_bytes());
+            let view = ScreenView::read(&pty);
+            assert_eq!(
+                view.folder_question.is_some(),
+                !declinable && first != BLANK,
+                "{first}"
+            );
+            assert_eq!(pty.declinable.get(), declinable.then_some(true), "{first}");
+            // What comes later changes nothing, whatever a conversation says.
+            for frame in later {
+                pty.draw(frame.as_bytes());
+                let _ = ScreenView::read(&pty);
+                assert_eq!(pty.declinable.get(), Some(declinable), "{first}");
+            }
+        }
+    }
+
     #[test]
     fn the_launch_question_is_answered_for_the_sessions_folder_and_little_else() {
         // The home folder sits one level down, so the test owns the folder above it too.
@@ -12419,28 +12454,14 @@ mod tests {
             folders: vec![text(cwd)],
             roots: vec![text(cwd)],
             other_roots: Vec::new(),
-            from_start: true,
         };
         let with = |cwd: &Path, roots: &[&Path]| SessionFolders {
             other_roots: roots.iter().map(|root| text(root)).collect(),
             ..only(cwd)
         };
 
-        // The folder alone is no reason to answer for the repository around it, whichever
-        // client asks. Work in it since the session began is one.
-        let around = folders(&below);
-        assert_eq!(around, with(&below, &[&repo]));
-        assert_eq!(around.clone().for_next_client(false), around);
-        let taken_over = SessionFolders {
-            from_start: false,
-            ..around.clone()
-        };
-        assert_eq!(taken_over.clone().for_next_client(true), taken_over);
-        let worked = SessionFolders {
-            roots: vec![text(&below), text(&repo)],
-            ..only(&below)
-        };
-        assert_eq!(around.for_next_client(true), worked);
+        // The folder alone is no reason to answer for the repository around it.
+        assert_eq!(folders(&below), with(&below, &[&repo]));
         // The root of a repository is the session's own folder.
         assert_eq!(folders(&repo), only(&repo));
 
@@ -13026,7 +13047,7 @@ mod tests {
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
             refused: Cell::new(false),
-            past_launch: Cell::new(false),
+            declinable: Cell::new(None),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,

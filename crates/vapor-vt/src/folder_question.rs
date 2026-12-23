@@ -175,6 +175,27 @@ pub fn read_folder_question_lines(
     read(provider, lines, Some(cols))
 }
 
+/// Whether a client asks about trust and offers to go on without it: Claude Code about a
+/// repository or its settings after an earlier yes, and Codex about a folder it was told not
+/// to trust. No reader above names these questions, and the screen after them doesn't show
+/// what the person said.
+#[must_use]
+pub fn trust_can_be_declined(provider: ProviderKind, lines: &[String]) -> bool {
+    let declining = match provider {
+        ProviderKind::ClaudeCode => "No, continue",
+        ProviderKind::Codex => "Open restricted",
+        ProviderKind::Antigravity => return false,
+    };
+    lines.iter().any(|row| {
+        let choice = row.trim_start().trim_start_matches(['❯', '›']).trim_start();
+        let label = choice
+            .split_once(". ")
+            .filter(|(number, _)| number.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(choice, |(_, label)| label);
+        label.starts_with(declining)
+    })
+}
+
 /// The folder question on a terminal `columns` wide, or of unknown width. A reading without
 /// the width cannot tell whether a row reaches the last column.
 pub(crate) fn read(
@@ -325,6 +346,32 @@ mod tests {
             question.names_only(&["/work/a long name/app"], &[]),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_question_about_trust_that_can_be_declined_is_known_by_its_choice() {
+        let declinable = |provider, row: &str| trust_can_be_declined(provider, &[row.to_owned()]);
+        for row in [
+            " ❯ No, continue without trusting the repository",
+            "   No, continue without its permissions",
+            "   No, continue without this folder's plugins and agent hooks",
+        ] {
+            assert!(declinable(ProviderKind::ClaudeCode, row), "{row}");
+            assert!(!declinable(ProviderKind::Codex, row), "{row}");
+        }
+        for row in ["› 1. Open restricted", "  2. Open restricted"] {
+            assert!(declinable(ProviderKind::Codex, row), "{row}");
+            assert!(!declinable(ProviderKind::ClaudeCode, row), "{row}");
+        }
+        for provider in [
+            ProviderKind::ClaudeCode,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            for row in ["", " ❯ No, exit", "› 1. Trust and continue", "  2. Quit"] {
+                assert!(!declinable(provider, row), "{row}");
+            }
+        }
     }
 
     #[test]

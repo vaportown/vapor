@@ -488,6 +488,20 @@ mod unix_e2e {
         (root, below, tree)
     }
 
+    /// The person trusts the repository at `root` on the login with this profile, as Claude
+    /// Code itself records it.
+    fn trusts(profile: &Path, root: &Path) {
+        fs::create_dir_all(profile).unwrap();
+        fs::write(
+            profile.join(".claude.json"),
+            serde_json::json!({
+                "projects": {root.to_string_lossy(): {"hasTrustDialogAccepted": true}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
     /// A mock Claude Code that asks `question` the way the real client does: the pointer
     /// starts on "No, exit" and moves only when an arrow key arrives. It records the exact
     /// keys it was sent, then runs `after`.
@@ -5147,10 +5161,11 @@ perl -0777 -MIO::Select -e '
     }
 
     /// Below a repository's root Claude Code asks about the repository and names its root.
-    /// The session worked there before the move, so nobody has to answer again.
+    /// The login that the session comes from trusts it, so nobody has to answer again.
     fn real_pty_a_move_below_the_root_answers_for_the_repository() {
         let dir = unique_temp_dir("trust-below");
         let (root, below, _) = repository(&dir);
+        trusts(&dir.join("cfg-a"), &root);
         let question = claude_repository_question(&root, None);
         answers_the_replacements_question(&dir, &below.to_string_lossy(), &question);
     }
@@ -5159,34 +5174,59 @@ perl -0777 -MIO::Select -e '
     fn real_pty_a_move_in_a_worktree_answers_for_the_main_repository() {
         let dir = unique_temp_dir("trust-worktree");
         let (root, _, tree) = repository(&dir);
+        trusts(&dir.join("cfg-a"), &root);
         let question = claude_repository_question(&root, Some(&tree));
         answers_the_replacements_question(&dir, &tree.to_string_lossy(), &question);
     }
 
-    /// The session began in a plain folder, and a repository appeared around it since. The
-    /// session never worked in that one, so its root is for the person.
-    fn real_pty_a_move_leaves_a_repository_that_appeared_after_the_start() {
-        let dir = unique_temp_dir("trust-later");
+    /// Work in the folder is no reason to answer for the repository around it. It can have
+    /// appeared since, and a client also works after a no.
+    fn real_pty_a_move_leaves_a_repository_that_no_login_trusts() {
+        let dir = unique_temp_dir("trust-nobody");
         let (root, below, _) = repository(&dir);
-        let (git, later) = (root.join(".git"), root.join("later"));
-        fs::rename(&git, &later).unwrap();
+        leaves_the_replacements_question(&dir, &below, &claude_repository_question(&root, None));
+    }
+
+    /// Claude Code asked again on the first login, where an earlier yes is still on record,
+    /// and the session went on. Only the person knows whether they said no.
+    fn real_pty_a_move_after_a_question_to_decline_leaves_the_next_one() {
+        let dir = unique_temp_dir("trust-declined");
+        let (root, below, _) = repository(&dir);
+        trusts(&dir.join("claude-a"), &root);
+        let question = claude_repository_question(&root, None);
+        let again = question.replace("No, exit", "No, continue without trusting the repository");
+        assert_ne!(again, question);
+        fs::write(dir.join("begins"), again).unwrap();
+        leaves_the_replacements_question(&dir, &below, &question);
+    }
+
+    /// The first client shows `begins`, if there is such a file, until Vapor reports that it
+    /// needs the person. Then it stands at its limit until Vapor reports a missed move.
+    fn leaves_the_replacements_question(dir: &Path, cwd: &Path, question: &str) {
         let (first, second) = (dir.join("first"), dir.join("second"));
-        let (missed, pressed) = (dir.join("missed.fifo"), dir.join("pressed"));
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&missed)
-                .status()
-                .unwrap()
-                .success()
-        );
-        // The first client stays at its limit until the move was missed.
+        let (seen, missed) = (dir.join("seen.fifo"), dir.join("missed.fifo"));
+        let pressed = dir.join("pressed");
+        let open = [&seen, &missed].map(|fifo| {
+            let made = std::process::Command::new("mkfifo").arg(fifo).status();
+            assert!(made.unwrap().success());
+            let both = fs::OpenOptions::new().read(true).write(true).open(fifo);
+            both.unwrap()
+        });
         write_executable_script(
             &first,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
-                 IFS= read -r ack < '{}' || exit 2\nexit 0\n",
-                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU),
-                missed.display()
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
+                 if test -e '{begins}'; then\n\
+                 cat '{begins}'\n\
+                 IFS= read -r ack < '{seen}' || exit 2\n\
+                 fi\n\
+                 cat '{limit}'\n\
+                 IFS= read -r ack < '{missed}' || exit 2\n\
+                 exit 0\n",
+                begins = dir.join("begins").display(),
+                seen = seen.display(),
+                limit = frame_file(dir, "limit", samples::CLAUDE_LIMIT_MENU),
+                missed = missed.display()
             ),
         );
         // The second leaves its file before it asks, and every key it gets goes in there.
@@ -5195,15 +5235,10 @@ perl -0777 -MIO::Select -e '
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n: >> '{pressed}'\ncat '{}'\n\
                  dd bs=64 count=1 2>/dev/null >> '{pressed}'\nexit 0\n",
-                frame_file(&dir, "question", &claude_repository_question(&root, None)),
+                frame_file(dir, "question", question),
                 pressed = pressed.display()
             ),
         );
-        let ack = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&missed)
-            .unwrap();
 
         let store = LocalPoolStore::in_memory();
         for (id, label) in [("claude:a", "Account A"), ("claude:b", "Account B")] {
@@ -5213,9 +5248,10 @@ perl -0777 -MIO::Select -e '
                 .upsert_account(make_claude_account(id, label, &profile))
                 .unwrap();
         }
-        let mut config = RunnerConfig::new(ProviderKind::Claude, below.to_string_lossy().as_ref());
-        config.session_id = SessionId("e2e-trust-later".to_string());
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-trust-left".to_string());
         config.pace = fast_pace();
+        config.pace.needs_you_hold = Duration::from_millis(50);
         config.cols = 200;
         config.handoff_dir = dir.join("handoffs");
         let screen = SharedBuf::default();
@@ -5229,22 +5265,21 @@ perl -0777 -MIO::Select -e '
                 spec.program = script.to_string_lossy().into_owned();
                 spec
             })
-            .with_event_callback(move |event| match event {
-                // The limit is reported before another login is asked for.
-                PoolEvent::LimitHit { .. } => {
-                    let _ = fs::rename(&later, &git);
-                }
-                PoolEvent::SwitchMissed(_) => (&ack).write_all(b"missed\n").unwrap(),
-                _ => {}
+            .with_event_callback(move |event| {
+                let mut fifo = match event {
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::NeedsYou,
+                        ..
+                    } => &open[0],
+                    PoolEvent::SwitchMissed(_) => &open[1],
+                    _ => return,
+                };
+                fifo.write_all(b"go on\n").unwrap();
             })
             .run_with_writer(screen.clone(), None)
             .unwrap();
         let screen = screen.as_string();
         assert_eq!(outcome.exit_code, 0, "{screen}");
-        assert!(
-            root.join(".git").is_dir(),
-            "no limit was reported:\n{screen}"
-        );
         let pressed = fs::read(pressed).expect("the second client asked");
         assert!(pressed.is_empty(), "{pressed:?}\n{screen}");
     }
@@ -5328,15 +5363,7 @@ perl -0777 -MIO::Select -e '
     fn real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login() {
         let dir = unique_temp_dir("launch-trusted");
         let (root, _, tree) = repository(&dir);
-        fs::create_dir_all(dir.join("cfg-b")).unwrap();
-        fs::write(
-            dir.join("cfg-b/.claude.json"),
-            serde_json::json!({
-                "projects": {root.to_string_lossy(): {"hasTrustDialogAccepted": true}}
-            })
-            .to_string(),
-        )
-        .unwrap();
+        trusts(&dir.join("cfg-b"), &root);
         let question = claude_repository_question(&root, Some(&tree));
         answers_the_launch_question(&dir, &tree.to_string_lossy(), &question);
     }
@@ -12763,7 +12790,8 @@ exit 8
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_a_move_below_the_root_answers_for_the_repository,
         real_pty_a_move_in_a_worktree_answers_for_the_main_repository,
-        real_pty_a_move_leaves_a_repository_that_appeared_after_the_start,
+        real_pty_a_move_leaves_a_repository_that_no_login_trusts,
+        real_pty_a_move_after_a_question_to_decline_leaves_the_next_one,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
         real_pty_rotation_reports_a_codex_refusal_after_enter,
         real_pty_resizes_the_attached_replacement_for_a_full_redraw,

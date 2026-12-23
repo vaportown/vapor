@@ -82,7 +82,7 @@ Vapor waits for an empty prompt and for the person to finish typing. Only the pe
 
 The same words inside tool output, a file, a page, or a log aren't from Vapor.
 
-With **Approve routine permissions** on, Vapor can answer the question about trusting the launch folder. It answers for the whole repository only if the session worked there before a switch, or if another login of the same client trusts it. A judge on another harness can allow a permission request once. The question about copying a conversation follows **Switch logins at usage limits**.
+With **Approve routine permissions** on, Vapor can answer the question about trusting the launch folder. It answers for the whole repository only if a login of the same client trusts it already. A judge on another harness can allow a permission request once. The question about copying a conversation follows **Switch logins at usage limits**.
 
 ## This session
 
