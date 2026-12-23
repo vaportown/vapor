@@ -82,6 +82,8 @@ pub(crate) struct NewPane {
     pub(crate) title: String,
     pub(crate) folder: String,
     pub(crate) command: Vec<String>,
+    /// A pane whose program has ended. The new one takes its place.
+    pub(crate) instead: Option<String>,
 }
 
 /// Vapor makes at most two groups.
@@ -200,17 +202,29 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
     ready(state).await?;
     let link = state.rex_link();
     let file = marks_file(&state.effective_home_dir());
+    let layout = layout(state).unwrap_or_default();
+    let instead = pane.instead.and_then(|block| layout.pane(&block));
+    let instead = instead.map(|old| json!({"group": old.group, "block": old.block}));
     // The person may have closed the group a moment ago. Then Vapor makes another.
     for _ in 0..3 {
         let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
-        let ask = json!({
+        let mut ask = json!({
             "group": group, "key": pane.key, "title": label(&pane.title), "folder": pane.folder,
             "command": pane.command,
         });
+        if let Some(old) = &instead {
+            ask["instead"] = old.clone();
+        }
         match link.ask(OPEN, "open", ask).await {
             Ok(done) => {
-                let block = done["block"].as_str().map(str::to_owned);
-                return Ok(block.map_or(Opened::Unsure, |block| Opened::Pane { group, block }));
+                let text = |key: &str| done[key].as_str().map(str::to_owned);
+                let opened = text("group").zip(text("block"));
+                return Ok(
+                    opened.map_or(Opened::Unsure, |(group, block)| Opened::Pane {
+                        group,
+                        block,
+                    }),
+                );
             }
             Err(Miss::No(why)) if missing(&why) => link.mark(&file, pane.group, Made::default()),
             Err(Miss::Lost) => return Ok(Opened::Unsure),
@@ -218,6 +232,37 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
         }
     }
     Err(unopened(Miss::No("each new group was gone again".into())))
+}
+
+/// Waits until Rex reports a pane that it just opened.
+pub(crate) async fn appears(state: &DaemonState, block: &str) {
+    let link = state.rex_link();
+    let mut rex = link.rex.subscribe();
+    let there = || layout(state).is_some_and(|layout| layout.pane(block).is_some());
+    let _ = tokio::time::timeout(SOON, rex.wait_for(|_| there())).await;
+}
+
+/// Closes a pane, and Vapor's own group with its last pane.
+pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<(), No> {
+    ready(state).await?;
+    let layout = layout(state).unwrap_or_default();
+    let Some(pane) = layout.pane(block) else {
+        return Ok(());
+    };
+    // A group that the person renamed is theirs.
+    let names = [OurGroup::Sessions, OurGroup::Missions].map(OurGroup::name);
+    let mut groups = layout.groups.iter();
+    let tidy = groups.any(|g| g.id == pane.group && g.ours && names.contains(&&*g.name));
+    let ask = json!({"group": pane.group, "block": block, "tidy": tidy});
+    match state.rex_link().ask(JUMP, "close", ask).await {
+        Ok(_) => Ok(()),
+        Err(Miss::No(why)) if missing(&why) => Ok(()),
+        Err(Miss::No(why)) => {
+            eprintln!("vapord: Rex didn't close a pane: {why}");
+            Err(No::new(Refusal::Rex, "Rex couldn't close that pane."))
+        }
+        Err(Miss::Unsent | Miss::Lost) => Err(silent()),
+    }
 }
 
 fn unopened(miss: Miss) -> No {
@@ -237,8 +282,15 @@ fn missing(why: &str) -> bool {
     why.contains("code=not_found") || why.contains("code=session_not_found")
 }
 
+/// Whether Rex gave this label by itself. Vapor's screen calls its own pane `Vapor`.
+fn is_default(label: &str) -> bool {
+    let id = label.strip_prefix("Window ").unwrap_or_default();
+    let numbered = id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    numbered || matches!(label, "" | "shell" | "main" | "Vapor")
+}
+
 /// Rex refuses control characters, and labels of more than 128.
-fn label(title: &str) -> String {
+pub(crate) fn label(title: &str) -> String {
     let words: Vec<_> = title
         .split(|c: char| c.is_control() || c.is_whitespace())
         .filter(|word| !word.is_empty())
@@ -356,7 +408,7 @@ impl Link {
     }
 }
 
-fn random() -> String {
+pub(crate) fn random() -> String {
     let mut bytes = [0; 16];
     // Without randomness, the time still sets this key apart from every other.
     if vapor_os::secrets::fill_random(&mut bytes).is_err() {
@@ -455,6 +507,7 @@ struct SeenGroup {
 #[serde(default)]
 struct SeenTab {
     id: String,
+    name: String,
     panes: Vec<SeenPane>,
 }
 
@@ -462,12 +515,18 @@ struct SeenTab {
 #[serde(default)]
 struct SeenPane {
     block: String,
+    label: String,
     layer: u32,
     x: f64,
     y: f64,
 }
 
-fn arrange(seen: &Seen, ours: impl Fn(&str) -> bool) -> Layout {
+/// `given` has the labels that Vapor gave each pane.
+fn arrange(
+    seen: &Seen,
+    ours: impl Fn(&str) -> bool,
+    given: &HashMap<String, Vec<String>>,
+) -> Layout {
     let mut layout = Layout::default();
     for group in &seen.groups {
         layout.groups.push(Group {
@@ -484,12 +543,17 @@ fn arrange(seen: &Seen, ours: impl Fn(&str) -> bool) -> Layout {
                     .then(a.x.total_cmp(&b.x))
             });
             for pane in panes {
+                let given = given.get(&pane.block).map_or(&[][..], Vec::as_slice);
+                let named = |label: &&String| !is_default(label) && !given.contains(label);
+                // The tab's label belongs to the only pane in it.
+                let tab_name = (tab.panes.len() == 1).then_some(&tab.name);
+                let mut labels = [Some(&pane.label), tab_name].into_iter().flatten();
                 layout.panes.push(Pane {
                     block: pane.block.clone(),
                     group: group.id.clone(),
                     tab: Some(tab.id.clone()),
                     order,
-                    named: None,
+                    named: labels.find(named).cloned(),
                 });
                 order += 1;
             }
@@ -673,11 +737,17 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
     }
     ended.too_old |= said.too_old;
     if let Some(seen) = said.layout {
-        {
-            let mut now = link.now();
-            let layout = arrange(&seen, |group| now.marks.ours(group));
-            now.layout = Some(Arc::new(layout));
-        }
+        let given = state.pane_labels();
+        let (before, layout) = {
+            let now = link.now();
+            let layout = arrange(&seen, |group| now.marks.ours(group), &given);
+            (now.layout.clone(), Arc::new(layout))
+        };
+        // The panes that are missing after a new connection may have gone with the server.
+        let before = before.filter(|_| ended.was_up);
+        // First the records, so that no list shows a closed session without its pane.
+        state.note_panes(before.as_deref(), &layout);
+        link.now().layout = Some(layout);
         ended.was_up = true;
         link.rex.send_replace(Rex::Connected);
         crate::home::touch(state);
