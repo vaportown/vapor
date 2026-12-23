@@ -166,7 +166,7 @@ def four_panes(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
 
 
-@journey("limit.other-client", "limit.switch", "limit.safe", limit=300, new=True)
+@journey("limit.other-client", "limit.switch", "limit.safe", limit=300)
 def five_to_codex(home):
     """Every login of Claude is used up, three of Codex have little room, a fourth has much but only a smaller model, and Antigravity has much
     and the earliest reset. Five sessions reach the limit together. Nobody touches a key, and each goes on in Codex once, with what it did and
@@ -498,6 +498,13 @@ def codex_free_reset(home):
     home.check([c["pid"] for c in home.clients()] == [first["pid"]], "the session moved, although its login has a new week")
     home.check(not comes(lambda: len(home.calls("prompt")) != 2 or len(home.calls("reset claimed")) != 1, 6), "it claimed or went on more than once")
     home.check(home.calls("reset claimed")[0]["login"] == "ana@example.com", "it claimed the reset of another login")
+
+
+@journey("limit.wait", limit=270)
+def free_reset_silent(home):
+    """The same with a client whose last report is the menu that Vapor answered."""
+    home.set("quiet_menu", True)
+    free_reset(home)
 
 
 def reset_elsewhere(home, client, model, login, key, hours, **claimed):
