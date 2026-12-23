@@ -8730,7 +8730,9 @@ impl BeforeSwap {
             },
             ProviderKind::Codex => false,
         };
-        let change = evidence.checkpoint.map(stage::SwitchCheckpoint::change);
+        let change = evidence
+            .checkpoint
+            .map(|before| before.change(active.provider));
         let rewritten = change == Some(stage::TranscriptChange::Rewritten);
         let agy_changed = evidence.agy_snapshot.is_some_and(|logs| !logs.unchanged());
         let transcript_advanced = conversation_changed
