@@ -16036,6 +16036,21 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         fs::write(cache.join("models.json"), lists.to_string()).unwrap();
     }
 
+    /// What a session with these settings asks the pool for.
+    fn asks(config: &RunnerConfig) -> AcquireLeaseRequest {
+        AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: config.provider,
+            tier: config.tier,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        }
+    }
+
     // [prompt.newest]
     #[test]
     fn a_login_with_an_older_release_or_without_the_level_comes_after_the_others() {
@@ -16065,17 +16080,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             .unwrap();
         let mut config = picked_codex(home.path(), Family::Sol);
         config.started.as_mut().unwrap().1.effort = Some(Effort::Ultra);
-        let mut request = AcquireLeaseRequest {
-            session_id: config.session_id.clone(),
-            host_id: config.host_id.clone(),
-            provider: config.provider,
-            tier: config.tier,
-            exclude_accounts: vec![],
-            allow_model_fallback: false,
-            allow_cross_provider: true,
-            has_queued_images: false,
-            ttl_secs: 60,
-        };
+        let mut request = asks(&config);
         let runner = PtySessionRunner::new(config, store).with_claude_auth_check(|_| Some(true));
         let mut took = Vec::new();
         while let Some(lease) = runner.acquire(request.clone(), None).unwrap() {
@@ -16096,6 +16101,42 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 "claude:d: its own its own",
             ]
         );
+    }
+
+    #[test]
+    fn a_move_looks_for_room_for_the_model_that_the_person_switched_to() {
+        use vapor_proto::home::Family;
+        let home = tempfile::tempdir().unwrap();
+        // The pool takes equal logins in the order of their names.
+        offers(
+            home.path(),
+            &[
+                ("codex:a", "sol", "gpt-6.2-sol", &[]),
+                ("codex:b", "terra", "gpt-6.1-terra", &[]),
+            ],
+        );
+        let store = LocalPoolStore::in_memory();
+        for id in ["codex:a", "codex:b"] {
+            store
+                .upsert_account(codex_account(id, id, home.path(), false))
+                .unwrap();
+        }
+        let config = picked_codex(home.path(), Family::Sol);
+        let request = asks(&config);
+        let runner = PtySessionRunner::new(config, store);
+        let switched = ["--model", "gpt-6.1-terra"].map(String::from);
+        runner.kept.borrow_mut().insert(
+            ProviderKind::Codex,
+            running::Kept::of(ProviderKind::Codex, &switched),
+        );
+        let (mut active, ..) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let select = runner.select_replacement(request, false, Default::default());
+        let found = active
+            .ask_at_limit(&mut Vec::new(), false, &router, 0, select)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.result.unwrap().unwrap().account.id.0, "codex:b");
     }
 
     // [prompt.newest]

@@ -9598,7 +9598,11 @@ perl -0777 -e '
             assert!(rx.try_iter().next().is_none());
             return;
         }
-        assert_eq!(bundle.active_prompt.as_deref(), Some(request));
+        assert_eq!(
+            bundle.active_prompt.as_deref(),
+            Some(request),
+            "{received}\n{output}"
+        );
         let answer_index = if answered_form {
             19
         } else if identical {
