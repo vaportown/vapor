@@ -4331,11 +4331,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && router
                     .since_last_typed()
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
-                // Codex reads its limits again after a refusal, which can take 15 seconds. Then
-                // it sends the person's next message. Until then only the client has that one.
-                && !(now_for_limit.duration_since(active.last_change) < self.config.pace.person_left
-                    && active.provider == ProviderKind::Codex
-                    && vapor_vt::codex_holds_messages(&active.screen.visible_lines()))
             {
                 failures
                     .read_fresh_failure(active.last_change)
