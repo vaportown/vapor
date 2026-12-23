@@ -3139,12 +3139,12 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
         all.extend(says(&spot.what).split_whitespace().map(str::to_owned));
         all.extend(spot.tap.iter().map(|tap| tap.0.clone()));
     }
-    all.extend(keys(frame));
+    all.extend(voice_keys(frame));
     all
 }
 
 /// The keys of a voice in the last row, as one word.
-fn keys(frame: &Frame) -> Option<String> {
+fn voice_keys(frame: &Frame) -> Option<String> {
     let mut rows = frame.rows.iter();
     let row = rows.find(|row| row.which == Which::Queue && row.key == "foot")?;
     let voice = |spot: &Spot| {
@@ -3223,7 +3223,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
         let field = |on: &String| ["Write an answer", "Other…", "Send"].contains(&on.as_str());
         let mut sends = enter && means.as_ref().is_none_or(field);
         // Elsewhere, Esc has nothing to do with the words that are on their way.
-        let voiced = keys(screen.frame());
+        let voiced = voice_keys(screen.frame());
         let mut cancels = pressed(Code::Esc) && voiced.is_some();
         match act {
             Act::Key(key) => screen.input(Input::Key(*key), ms),
