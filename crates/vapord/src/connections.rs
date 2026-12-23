@@ -169,6 +169,16 @@ pub(crate) fn from_a_wrapper(state: &DaemonState, peer: Option<Peer>) -> bool {
 /// Refuses a request whose sending process belongs to a running session. This attributes a
 /// request to a session; it does not prove the person sent it.
 pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Result<(), Refused> {
+    let why = "only the person at this computer can do this, not from inside a session";
+    outside_sessions(state, peer, why)
+}
+
+/// [`not_from_a_session`], and `why` tells a program in a session what it may do.
+pub(crate) fn outside_sessions(
+    state: &DaemonState,
+    peer: Option<Peer>,
+    why: &str,
+) -> Result<(), Refused> {
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
     let wrappers: Vec<u32> = state.wrappers().running().values().map(|w| w.0).collect();
@@ -186,13 +196,12 @@ pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Res
     // again before refusing what the person may have sent.
     match look().or_else(look) {
         Some(false) => Ok(()),
-        Some(true) => Err(refuse(
-            StatusCode::FORBIDDEN,
-            "only the person at this computer can do this, not from inside a session",
-        )),
+        Some(true) => Err(refuse(StatusCode::FORBIDDEN, why)),
+        // For example a script whose terminal has closed.
         None => Err(refuse(
             StatusCode::FORBIDDEN,
-            "sessions are running and the daemon could not tell which process sent this request",
+            "the daemon could not tell whether a session sent this request; send it from an open \
+             terminal outside every session",
         )),
     }
 }

@@ -439,7 +439,7 @@ const AWAY: Duration = Duration::from_secs(120);
 
 /// Permission requests verify the full record after the wait, even if the poll failed.
 async fn await_answer(client: &VaporClient, id: &str, limit: Option<u64>) -> Result<Value, String> {
-    wait_for_question(client, id, None, limit).await
+    wait_for_question(client, id, None, None, limit).await
 }
 
 fn version(record: &Value) -> Result<Timestamp, String> {
@@ -449,15 +449,29 @@ fn version(record: &Value) -> Result<Timestamp, String> {
         .ok_or_else(|| "The daemon gave no valid version for this question.".into())
 }
 
+/// Waits for the answer to the question `id`, which the request `asked` opened.
 async fn wait_for_question(
     client: &VaporClient,
     id: &str,
+    asked: Option<&str>,
     updated: Option<Timestamp>,
     limit: Option<u64>,
 ) -> Result<Value, String> {
     let poll = |wait: u64| async move {
         let path = format!("/v2/notifications/{id}/answer?wait={wait}");
-        read(client, &path, wait).await
+        let reply = read(client, &path, wait).await?;
+        if asked.is_none() || !matches!(reply.0, 401 | 403) {
+            return Ok(reply);
+        }
+        // The terminal that this command began in can close while it waits. Then the daemon can't
+        // tell who reads, and the request shows that this command asked.
+        let limit = Duration::from_secs(wait + 10);
+        let own = client.v2_send("GET", &path, None, asked, limit).await?;
+        Ok(if matches!(own.0, 401 | 403) {
+            reply
+        } else {
+            own
+        })
     };
     settle(id, updated, limit, poll)
         .await
@@ -546,14 +560,16 @@ async fn execute(plan: Plan) -> Result<i32, String> {
             Ok(0)
         }
         Plan::Ask(body, wait) => {
-            let opened = send(&client, "/v2/notifications", &with_session(body)).await?;
+            let body = with_session(body);
+            let opened = send(&client, "/v2/notifications", &body).await?;
             let record = &opened["notification"];
             if wait == Some(0) {
                 println!("{}", pretty(record));
                 return Ok(0);
             }
             let id = record["id"].as_str().ok_or("The daemon named no record.")?;
-            let settled = wait_for_question(&client, id, Some(version(record)?), wait).await?;
+            let (asked, updated) = (body["request_id"].as_str(), Some(version(record)?));
+            let settled = wait_for_question(&client, id, asked, updated, wait).await?;
             println!("{}", pretty(&settled));
             Ok(ask_exit(&settled))
         }
