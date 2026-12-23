@@ -2784,6 +2784,37 @@ fn send_waits_for_the_last_words_as_enter_does() {
     assert!(queue.misheard());
 }
 
+/// ↓ and a tap can come together, and the tap is for what the person still sees.
+// [queue.person-answers]
+#[test]
+fn a_tap_to_send_never_answers_the_item_after_it() {
+    let reply = Reply::Several {
+        answers: answers(&[("0", "Unit tests"), ("other", "Other…")]),
+    };
+    let home = home([need("checks", "Merge", "What should run?", reply), keys()]);
+    let spoken = || {
+        let voice = Voice::pretend();
+        let mut queue = Queue::default().with_voice(voice.clone(), true);
+        queue.enter(From::Above, &home, &cx(WIDE));
+        press(&mut queue, &home, &[Code::Right, Code::F2]);
+        assert_eq!(hear(&mut queue, &home, &voice, &[LISTENS, DRAFT]), None);
+        let send = target(Choice::Send, &home.needs[0]);
+        press(&mut queue, &home, &[Code::Down]);
+        assert!(queue.is_at(&home.needs[1]));
+        (queue, voice, Tap(send))
+    };
+    let (mut queue, _, _) = spoken();
+    let enter = Tap(KEYS[2].0.into());
+    assert_eq!(queue.tap_at(&enter, 0, &home, &cx(WIDE)), Did::Done);
+    assert!(queue.sent.is_empty());
+
+    let (mut queue, voice, send) = spoken();
+    assert_eq!(queue.tap_at(&send, 0, &home, &cx(WIDE)), Did::Done);
+    assert!(queue.sent.is_empty());
+    let sent = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
+    assert_eq!(sent, Some(said(&home.needs[0], "Settings and themes.")));
+}
+
 // [queue.person-answers]
 #[test]
 fn an_enter_that_meets_a_failure_sends_no_guess() {
