@@ -10,10 +10,10 @@ use super::{No, Reply, usage};
 use crate::state::{DaemonState, local_hostname};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
 use vapor_core::ranking::{
@@ -22,13 +22,14 @@ use vapor_core::ranking::{
 use vapor_core::strength;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
-    Choice, Choices, Client, Effort, Family, Home, HomeReply, Model, ModelRow, Refusal, Role, Room,
-    Secs, Target, TypedIn,
+    Choice, Choices, Client, Cost, Effort, Family, Home, HomeReply, Model, ModelRow, Refusal, Role,
+    Room, Secs, Target, TypedIn,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::{AccountId, AccountRecord};
 use vapor_providers::mission_routing::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
+use vapor_providers::opencode::routing::REVIEWED;
 use vapor_telemetry::fsutil::write_private_atomic;
 
 /// OpenCode has no login record. Its wrapper uses this name too.
@@ -41,12 +42,10 @@ const LOOK: Duration = Duration::from_secs(60);
 
 pub(crate) fn read(state: &DaemonState) -> Vec<ModelRow> {
     let shelf = Shelf::read(state);
-    let row = |client: Client| {
-        let families = Family::ALL.into_iter().filter(|f| f.client() == client);
-        let models: Vec<_> = families.filter_map(|f| shelf.model(f)).collect();
-        (!models.is_empty()).then_some(ModelRow { client, models })
-    };
-    Client::ALL.into_iter().filter_map(row).collect()
+    Client::ALL
+        .into_iter()
+        .filter_map(|client| shelf.row(client))
+        .collect()
 }
 
 pub(super) struct Reset {
@@ -90,8 +89,18 @@ pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
 /// nothing else starts in its place.
 pub(crate) fn launch(state: &DaemonState, family: Family) -> Result<(), No> {
     let name = family.name();
-    let model = Shelf::read(state).model(family);
-    let (why, say) = match model.map_or(Room::NoLogin, |model| model.room) {
+    // Setup can change between two background reads. Check it again on an explicit start.
+    let room = if family.client() == Client::OpenCode {
+        if model_cache::opencode(&state.effective_home_dir()).contains(&family) {
+            return Ok(());
+        }
+        Room::NoLogin
+    } else {
+        Shelf::read(state)
+            .model(family)
+            .map_or(Room::NoLogin, |model| model.room)
+    };
+    let (why, say) = match room {
         Room::Ready => return Ok(()),
         Room::UsedUp { .. } => (Refusal::UsedUp, format!("No login has room for {name}.")),
         Room::NoLogin => (
@@ -108,7 +117,7 @@ struct Shelf {
     /// In the order in which sessions take them.
     logins: Vec<AccountRecord>,
     choices: Choices,
-    opencode: Vec<Family>,
+    opencode: Vec<Offer>,
     /// The logins that hold the managers' reserve, while a mission is active.
     reserve: Option<Vec<AccountId>>,
     now: Secs,
@@ -119,14 +128,31 @@ impl Shelf {
         let (home, now) = (state.effective_home_dir(), DaemonState::now_secs());
         let mut logins = logins(state, now);
         logins.sort_by_cached_key(|login| rank_key(login, now));
+        let lists = Lists::read(&home);
         Self {
-            lists: Lists::read(&home),
+            opencode: OpenCodeWatch::offers(&home),
+            lists,
             choices: current(state).choices,
-            opencode: model_cache::opencode(&home),
             reserve: usage::reserve(state, logins.iter(), now),
             logins,
             now,
         }
+    }
+
+    fn row(&self, client: Client) -> Option<ModelRow> {
+        let models: Vec<_> = if client == Client::OpenCode {
+            self.opencode
+                .iter()
+                .filter_map(|offer| self.model(offer.family))
+                .collect()
+        } else {
+            Family::ALL
+                .into_iter()
+                .filter(|f| f.client() == client)
+                .filter_map(|f| self.model(f))
+                .collect()
+        };
+        (!models.is_empty()).then_some(ModelRow { client, models })
     }
 
     /// Whether this login can start the family. What a mission's manager needs to go on is
@@ -152,9 +178,8 @@ impl Shelf {
             Some((self.room(login, family), offer))
         };
         let mut offers: Vec<_> = logins.clone().filter_map(offer).collect();
-        if self.opencode.contains(&family) {
-            let offer = self.lists.offer(&AccountId(OPENCODE.into()), family);
-            offers.extend(offer.map(|offer| (Room::Ready, offer)));
+        if let Some(offer) = self.opencode.iter().find(|o| o.family == family) {
+            offers.push((Room::Ready, offer.clone()));
         }
         offers.sort_by_key(|(room, offer)| (back(*room), Reverse(version(offer))));
 
@@ -205,6 +230,10 @@ impl Shelf {
         }
         Some(Model {
             family,
+            name: known
+                .then(|| display_name(first))
+                .and_then(Model::plain_name),
+            cost: Some(Cost::for_family(family)),
             release: Some(first.release.clone()).filter(|id| known && !id.is_empty()),
             newest: newest.filter(newer).map(|o| o.release.clone()),
             order,
@@ -216,6 +245,52 @@ impl Shelf {
             },
         })
     }
+}
+
+fn display_name(offer: &Offer) -> String {
+    let name = offer.family.name();
+    if offer.family == Family::Local {
+        if offer.release.is_empty() {
+            return "Choose in pane".into();
+        }
+        // Keep the exact tag in release, including the default tag that Ollama adds.
+        let id = offer
+            .release
+            .strip_suffix(":latest")
+            .unwrap_or(&offer.release);
+        let (model, tag) = id.split_at(id.find(':').unwrap_or(id.len()));
+        let mut label = String::new();
+        for word in model.split(['-', '_']).filter(|word| !word.is_empty()) {
+            if !label.is_empty() {
+                label.push(' ');
+            }
+            let mut letters = word.chars();
+            label.push(letters.next().unwrap().to_ascii_uppercase());
+            label.push_str(letters.as_str());
+        }
+        label.push_str(&tag.replace('_', " "));
+        return label;
+    }
+    if offer.family.client() == Client::OpenCode {
+        return REVIEWED
+            .iter()
+            .find(|model| model.id == offer.release)
+            .map_or(name, |model| model.name)
+            .to_owned();
+    }
+    let mut parts = version(offer).unwrap_or_default();
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        return name.into();
+    }
+    let number = parts
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    format!("{name} {number}")
 }
 
 /// Without the date, because a later snapshot isn't a newer release.
@@ -260,7 +335,15 @@ pub(crate) fn logins(state: &DaemonState, now: Secs) -> Vec<AccountRecord> {
 
 /// Asks the logins for their models whenever a list is old, so that the picker never waits.
 /// It starts their clients, so a daemon that doesn't read usage must not run it.
-pub(crate) async fn keep_fresh(state: DaemonState) {
+pub(crate) fn keep_fresh(state: DaemonState) -> impl Future<Output = ()> {
+    // Register before spawning so even the first screen reads the snapshot.
+    let watch = OpenCodeWatch::start(state.effective_home_dir());
+    async move {
+        tokio::join!(keep_logins(&state), watch.keep_fresh(&state));
+    }
+}
+
+async fn keep_logins(state: &DaemonState) {
     loop {
         let reader = state.clone();
         let changed = crate::blocking::run(move || {
@@ -269,10 +352,67 @@ pub(crate) async fn keep_fresh(state: DaemonState) {
             model_cache::due(&home, &logins, now) && model_cache::refresh(&home, &logins, now)
         });
         if changed.await.unwrap_or(false) {
-            super::touch(&state);
+            super::touch(state);
         }
         tokio::time::sleep(LOOK).await;
     }
+}
+
+/// One snapshot per watched home. Never hold the lock while reading a file.
+struct OpenCodeWatch(PathBuf);
+
+impl OpenCodeWatch {
+    fn snapshots() -> MutexGuard<'static, BTreeMap<PathBuf, Vec<Offer>>> {
+        static ROWS: Mutex<BTreeMap<PathBuf, Vec<Offer>>> = Mutex::new(BTreeMap::new());
+        ROWS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start(home: PathBuf) -> Self {
+        Self::snapshots().insert(home.clone(), Vec::new());
+        Self(home)
+    }
+
+    fn offers(home: &Path) -> Vec<Offer> {
+        let saved = Self::snapshots().get(home).cloned();
+        // Daemons with background probes disabled still see the local setup.
+        saved.unwrap_or_else(|| opencode_offers(home))
+    }
+
+    async fn keep_fresh(&self, state: &DaemonState) {
+        loop {
+            self.refresh(state, opencode_offers).await;
+            tokio::time::sleep(LOOK).await;
+        }
+    }
+
+    async fn refresh(
+        &self,
+        state: &DaemonState,
+        read: impl FnOnce(&Path) -> Vec<Offer> + Send + 'static,
+    ) {
+        let home = self.0.clone();
+        let Ok(offers) = crate::blocking::run(move || read(&home)).await else {
+            return;
+        };
+        let mut rows = Self::snapshots();
+        if rows.get(&self.0) != Some(&offers) {
+            rows.insert(self.0.clone(), offers);
+            drop(rows);
+            super::touch(state);
+        }
+    }
+}
+
+impl Drop for OpenCodeWatch {
+    fn drop(&mut self) {
+        Self::snapshots().remove(&self.0);
+    }
+}
+
+fn opencode_offers(home: &Path) -> Vec<Offer> {
+    // Vapor starts OpenCode with its own provider profile. The standalone CLI lists
+    // a different catalog, so use the wrapper's releases and the person's preferences.
+    Lists::default().opencode_offers(home, &AccountId(OPENCODE.into()))
 }
 
 // ---- The choices ----
@@ -302,7 +442,24 @@ fn file(state: &DaemonState) -> Option<PathBuf> {
 
 fn saved(state: &DaemonState) -> Saved {
     let bytes = file(state).and_then(|file| std::fs::read(file).ok());
-    serde_json::from_slice(&bytes.unwrap_or_default()).unwrap_or_default()
+    let mut saved: Saved = serde_json::from_slice(&bytes.unwrap_or_default()).unwrap_or_default();
+    // Older screens could save a paid model. A mission can also use the first
+    // per-client default, so keep paid choices only in the recent list.
+    saved
+        .choices
+        .models
+        .retain(|&family| !paid(Target::Model(family)));
+    let target = saved.choices.default.target;
+    // Changing quality can leave the old client behind. OpenCode has no automatic model.
+    if paid(target) || (!saved.chosen && target == Target::Model(Family::Local)) {
+        saved.chosen = false;
+        saved.choices.default = Home::empty().choices.default;
+    }
+    saved
+}
+
+fn paid(target: Target) -> bool {
+    matches!(target, Target::Model(family) if Cost::for_family(family) == Cost::PerRequest)
 }
 
 fn change(state: &DaemonState, change: impl FnOnce(&mut Saved)) -> io::Result<()> {
@@ -398,9 +555,21 @@ pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
         chosen,
         mut choices,
     } = current(state);
-    if let Target::Model(preferred) = choices.default.target {
-        let own = rows.iter().find(|row| row.client == preferred.client());
-        let row = own.or_else(|| rows.first());
+    // OpenCode's own default and recent models order its row. They never choose
+    // what Enter starts. Keep the local-only setup and an explicit local default.
+    let local = Target::Model(Family::Local);
+    let only_local =
+        matches!(rows, [row] if row.models.len() == 1 && row.models[0].family == Family::Local);
+    if choices.default.target == local || (!chosen && only_local) {
+        choices.default.target = local;
+        choices.default.effort = None;
+        choices.default.ultra = false;
+    } else if let Target::Model(preferred) = choices.default.target {
+        let mut subscriptions = rows.iter().filter(|row| row.client != Client::OpenCode);
+        let own = subscriptions
+            .clone()
+            .find(|row| row.client == preferred.client());
+        let row = own.or_else(|| subscriptions.next());
         let client = row.map_or(preferred.client(), |row| row.client);
         // The saved model, the one saved for this client, and then the strongest that is there.
         // Fable comes only when the person saved it, or when nothing else is there.
@@ -466,6 +635,12 @@ pub(crate) fn last_folder(state: &DaemonState) -> String {
 }
 
 pub(crate) async fn set_default(state: &DaemonState, choice: Choice) -> Reply {
+    if paid(choice.target) {
+        return Err(No::new(
+            Refusal::Failed,
+            "You pay per request for this model. Choose it for each prompt.",
+        ));
+    }
     let writer = state.clone();
     let saved = crate::blocking::run(move || {
         change(&writer, |saved| {
@@ -498,6 +673,238 @@ pub(crate) fn typed_in(state: &DaemonState, folder: String) {
     if change(state, |saved| saved.choices.typed = typed).is_ok() {
         super::touch(state);
     }
+}
+
+#[tokio::test]
+async fn a_slow_opencode_refresh_leaves_claude_and_the_last_row_available() {
+    use tokio::sync::oneshot;
+    use vapor_proto::{AccountReadiness, ProviderKind};
+
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(
+        Default::default(),
+        Some(home.path().join("pool.json")),
+        None,
+    )
+    .with_home_dir(home.path().to_owned());
+    state
+        .upsert_account(AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some("/logins/a".into()),
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        })
+        .await
+        .unwrap();
+    let watch = OpenCodeWatch::start(state.effective_home_dir());
+    let mut wake = state.home_signal().subscribe();
+    watch.refresh(&state, opencode_offers).await;
+    let claude = read(&state);
+    assert_eq!(claude.len(), 1);
+    assert_eq!(claude[0].client, Client::Claude);
+    assert!(!wake.has_changed().unwrap());
+
+    let own = home.path().join(".local/share/vapor-opencode");
+    std::fs::create_dir_all(&own).unwrap();
+    let setup = own.join("allowance.json");
+    std::fs::write(&setup, r#"{"connection":{}}"#).unwrap();
+    watch.refresh(&state, opencode_offers).await;
+    let both = read(&state);
+    assert_eq!(both[1].client, Client::OpenCode);
+    assert!(wake.has_changed().unwrap());
+    wake.borrow_and_update();
+    watch.refresh(&state, opencode_offers).await;
+    assert!(!wake.has_changed().unwrap());
+
+    std::fs::remove_file(setup).unwrap();
+    let (begin, started) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    let slow = watch.refresh(&state, move |home| {
+        begin.send(()).unwrap();
+        wait.blocking_recv().unwrap();
+        opencode_offers(home)
+    });
+    tokio::join!(slow, async {
+        started.await.unwrap();
+        assert_eq!(read(&state), both);
+        launch(&state, Family::Opus).unwrap();
+        assert!(launch(&state, Family::Kimi).is_err());
+        resume.send(()).unwrap();
+    });
+    assert!(wake.has_changed().unwrap());
+    assert_eq!(read(&state), claude);
+
+    // Cancelling the loop releases the snapshot, even before its first poll.
+    drop(watch);
+    let refresh = keep_fresh(state.clone());
+    std::fs::write(own.join("allowance.json"), r#"{"connection":{}}"#).unwrap();
+    assert_eq!(read(&state), claude);
+    drop(refresh);
+    assert_eq!(read(&state), both);
+}
+
+// [prompt.default]
+#[tokio::test]
+async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = || {
+        DaemonState::new(
+            Default::default(),
+            Some(home.path().join("pool.json")),
+            None,
+        )
+        .with_home_dir(home.path().to_owned())
+    };
+    let state = daemon();
+    let own = home.path().join(".local/share/vapor-opencode");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("allowance.json"), r#"{"connection":{}}"#).unwrap();
+    let mut rows = read(&state);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].models.len(), 3);
+    let opus = Target::Model(Family::Opus);
+    assert_eq!(choices(&state).default.target, opus);
+
+    let mut usual = Home::empty().choices.default;
+    usual.effort = Some(Effort::High);
+    set_default(&state, usual.clone()).await.unwrap();
+    let before = std::fs::read(file(&state).unwrap()).unwrap();
+    for _ in 0..3 {
+        rows[0].models.rotate_left(1);
+        let family = rows[0].models[0].family;
+        launch(&state, family).unwrap();
+        let paid = Choice {
+            target: Target::Model(family),
+            effort: None,
+            ultra: false,
+            folder: None,
+        };
+        assert!(set_default(&state, paid).await.is_err());
+        assert_eq!(std::fs::read(file(&state).unwrap()).unwrap(), before);
+        assert_eq!(choices_for(&state, &rows).default, usual);
+    }
+    assert!(launch(&state, Family::Opus).is_err());
+
+    // A paid choice saved by an older daemon can still be picked from the recent list.
+    let paid = Choice {
+        target: Target::Model(Family::Kimi),
+        effort: None,
+        ..usual
+    };
+    change(&state, |old| {
+        choice::make_default(&mut old.choices, &paid);
+        choice::remember(&mut old.choices, &paid);
+    })
+    .unwrap();
+    let again = daemon();
+    assert!(saved_start(&again).is_none());
+    let restored = choices(&again);
+    assert_eq!(restored.default.target, opus);
+    assert!(!restored.models.contains(&Family::Kimi));
+    assert_eq!(restored.recent, [paid]);
+
+    // Adding or losing local weights must never turn a local choice into a paid one.
+    let installed = home.path().join(".ollama/models/manifests/one");
+    std::fs::create_dir_all(&installed).unwrap();
+    assert_eq!(choices(&again).default.target, opus);
+    let local = Choice {
+        target: Target::Model(Family::Local),
+        effort: None,
+        ..restored.default
+    };
+    set_default(&again, local.clone()).await.unwrap();
+    assert_eq!(choices(&again).default, local);
+    std::fs::remove_dir(installed).unwrap();
+    assert_eq!(choices(&again).default, local);
+    assert!(launch(&again, Family::Local).is_err());
+    forget_levels(&again).unwrap();
+    assert_eq!(choices(&again).default.target, opus);
+}
+
+#[test]
+fn a_model_shows_its_release_without_the_snapshot_date() {
+    for (family, id, expected) in [
+        (Family::Opus, "claude-opus-5-6-20261201", "Opus 5.6"),
+        (Family::Astra, "gpt-6.3-astra", "Astra 6.3"),
+        (Family::Neon, "gemini-4-neon", "Neon 4"),
+        (Family::Helium, "gemini-helium", "Helium"),
+        (Family::Opus, "claude-opus-5-0-1", "Opus 5.0.1"),
+        (Family::Opus, "claude-opus-5-6-preview", "Opus"),
+    ] {
+        let offer = Offer {
+            login: AccountId("example".into()),
+            family,
+            release: id.into(),
+            efforts: vec![],
+        };
+        assert_eq!(display_name(&offer), expected);
+        assert_eq!(Cost::for_family(family), Cost::Included);
+    }
+}
+
+#[test]
+fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
+    let lists = Lists::default();
+    let families = [
+        Family::Mistral,
+        Family::Local,
+        Family::Kimi,
+        Family::DeepSeek,
+    ];
+    let mut shelf = Shelf {
+        opencode: families
+            .into_iter()
+            .map(|family| lists.offer(&AccountId(OPENCODE.into()), family).unwrap())
+            .collect(),
+        lists,
+        logins: vec![],
+        choices: Home::empty().choices,
+        reserve: None,
+        now: 1,
+    };
+    let row = shelf.row(Client::OpenCode).unwrap();
+    assert_eq!(
+        row.models.iter().map(|m| m.family).collect::<Vec<_>>(),
+        families
+    );
+    for (family, reviewed) in [Family::Kimi, Family::DeepSeek, Family::Mistral]
+        .into_iter()
+        .zip(REVIEWED)
+    {
+        let model = shelf.model(family).unwrap();
+        assert_eq!(model.release.as_deref(), Some(reviewed.id));
+        assert_eq!(model.name(), reviewed.name);
+        assert_eq!(model.cost, Some(Cost::PerRequest));
+    }
+    assert_eq!(row.models[1].cost, Some(Cost::Local));
+    assert_eq!(row.models[1].name(), "Choose in pane");
+    shelf.opencode[1].release = "qwen3-coder:latest".into();
+    assert_eq!(shelf.model(Family::Local).unwrap().name(), "Qwen3 Coder");
+    shelf.opencode[1].release = "qwen3_coder:30b_q4".into();
+    assert_eq!(
+        shelf.model(Family::Local).unwrap().name(),
+        "Qwen3 Coder:30b q4"
+    );
+
+    let exact = "a".repeat(40);
+    shelf.opencode[1].release.clone_from(&exact);
+    assert_eq!(
+        shelf.model(Family::Local).unwrap().name(),
+        format!("A{}", "a".repeat(39))
+    );
+    let id = format!("{exact}:30b");
+    shelf.opencode[1].release.clone_from(&id);
+    let local = shelf.model(Family::Local).unwrap();
+    assert_eq!(local.name(), format!("A{}…", "a".repeat(38)));
+    assert_eq!(local.release.as_ref(), Some(&id));
 }
 
 #[cfg(test)]
