@@ -711,4 +711,16 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
         closing: false,
     };
     assert_eq!(says(ended, closed, rests, 4, on), "");
+
+    // No login has room for it, or Git fails.
+    let tries = Stage::Opening {
+        since: 1,
+        asked: false,
+    };
+    let tries = Hired {
+        silent: true,
+        ..worker("w2", tries)
+    };
+    let says = waits(&tries, &mission, &Manager::default(), |_| None);
+    assert_eq!(says.unwrap(), "can't start yet");
 }

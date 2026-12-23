@@ -161,6 +161,8 @@ fn waits(
     let state = |w: &Hired| w.session.as_deref().and_then(&state);
     match worker.stage {
         Stage::Open | Stage::Ended { .. } => None,
+        // The log says why.
+        Stage::Opening { asked: false, .. } if worker.silent => Some("can't start yet".into()),
         Stage::Opening { .. } => {
             let open = state(worker).is_some_and(|state| state != SessionState::Closed);
             (!open).then(|| "starts".into())
