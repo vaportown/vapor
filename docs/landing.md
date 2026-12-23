@@ -9,11 +9,15 @@ vapor land --list
 
 Pass the pull request number or full GitHub URL to select a different request. Use `vapor land --no-merge --wait` outside a wrapped session to wait for the result in the foreground. A failed check, conflict, blocked merge, or cancellation gives a nonzero exit.
 
+For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host.
+
 ## Merge after review
 
 Only request a merge when you have authority to do so. After reviewing the current commit, run `vapor land --merge <url>` with the full HTTPS URL of the pull request. This can upgrade a watch that began with `--no-merge`. The default merge method is squash.
 
 A draft or a `hold` label prevents a merge. If checks fail, fix the problem on the same branch and review the new commit. Verify the merged commit on GitHub before reporting success.
+
+Vapor waits for approval only when GitHub requires it. If a reviewer requests changes, Vapor won’t request a merge, even when reviews are optional. `vapor land --merge <url> --wait` explains why and exits with status 1. Vapor keeps watching and can request the merge once the reviewer approves or the request is dismissed. `--no-merge --wait` still reports the checks alone.
 
 Vapor asks GitHub for checks by commit ID. If GitHub returns an incomplete list or checks for another commit, Vapor retries before it can request a merge. This requires a GitHub CLI that supports `gh api graphql --paginate --slurp`.
 
