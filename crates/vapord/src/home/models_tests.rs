@@ -659,6 +659,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
             folder: Some(folder.clone().into()),
             login: None,
         },
+        instead_of: None,
     };
     let reply = carry_out(&place.1, start).await;
     let missions = place.1.vapor_store().unwrap().mission_records().unwrap();
