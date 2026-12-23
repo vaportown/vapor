@@ -942,6 +942,45 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     assert_eq!(written.text(), format!("{}x", "\r".repeat(6)));
 }
 
+/// The ten minutes are for a client that doesn't take the message, not for a long turn.
+#[test]
+fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let mut reader = FailureReader::new(&pty, "/work");
+    let mut config = RunnerConfig::new(pty.provider, "/work");
+    config.pace = pace;
+    let now = Instant::now();
+    let text = "Also cover the timeout.";
+    let message = QueuedPrompt {
+        id: "waiting-0".into(),
+        text: text.into(),
+        has_images: false,
+        queued_at_secs: 0,
+    };
+    pty.keeper = Some(Box::new(keeper::Keeper::message(message, 0, now)));
+    let mut tick = |pty: &mut LivePty, seconds| {
+        pty.keep_prompt(
+            &mut io::sink(),
+            router.typing(),
+            &config,
+            &mut reader,
+            &ScreenView::read(pty),
+            now + Duration::from_secs(seconds),
+        )
+        .unwrap()
+    };
+    pty.draw(CLAUDE_WORKING.as_bytes());
+    for minute in 0..=180 {
+        assert!(tick(&mut pty, minute * 60) == keeper::Update::Waiting);
+    }
+    assert!(written.text().is_empty());
+    pty.draw(CLAUDE_IDLE.as_bytes());
+    tick(&mut pty, 180 * 60 + 1);
+    assert!(written.text().starts_with(text), "{}", written.text());
+}
+
 #[test]
 fn a_paste_drawn_after_forty_five_seconds_is_typed_and_sent_once() {
     check_late_paste(PasteResponse::LateEcho);
@@ -1380,6 +1419,104 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
 }
 
 #[test]
+fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
+    let (mut pty, _reader, _written, _pace) = idle_handoff_client();
+    let conversation = vapor_vt::samples::CLAUDE_LIMIT_HISTORY.as_bytes();
+    let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification).is_some();
+    pty.draw(conversation);
+    assert!(limited(&pty), "a client that opened nothing");
+    pty.opening_history = Some(0);
+    // A client draws the conversation again after its window changed.
+    for _ in 0..2 {
+        pty.draw(conversation);
+        assert!(!limited(&pty));
+    }
+    // A newer release of Vapor that takes the client over has to know it, too.
+    assert!(pty.client_carry().only_opened);
+    pty.enters_written.set(1);
+    assert!(limited(&pty));
+    assert!(!pty.client_carry().only_opened);
+}
+
+#[test]
+fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = claude_account("claude:first", dir.path(), AccountReadiness::Ready);
+    let next = claude_account("claude:next", dir.path(), AccountReadiness::Ready);
+    let bundle = |action, note: Option<String>| {
+        let mut bundle = claude::ClaudeAdapter::build_session_handoff(
+            &SessionId("fixture".into()),
+            dir.path().to_str().unwrap(),
+            &source,
+            &next,
+            "Limit reached",
+            dir.path(),
+            stage::HandoffSource {
+                path: None,
+                action,
+                previous: None,
+            },
+        )
+        .unwrap();
+        bundle.background_note = note;
+        bundle
+    };
+    let (cut_off, finished) = (stage::HandoffAction::Resume, stage::HandoffAction::Recap);
+    let note = || Some("Two shells ended. Start them again.".to_owned());
+    let long = || {
+        Some(format!(
+            "Two shells ended. {}.",
+            "Start them again ".repeat(80)
+        ))
+    };
+    for (action, note, typed) in [
+        (cut_off, None, Some(CONTINUE_PROMPT.to_owned())),
+        (
+            cut_off,
+            Some(stage::UNREAD.to_owned()),
+            Some(CONTINUE_PROMPT.to_owned()),
+        ),
+        (
+            cut_off,
+            note(),
+            Some(format!(
+                "{CONTINUE_PROMPT} Two shells ended. Start them again."
+            )),
+        ),
+        (
+            cut_off,
+            long(),
+            Some(format!("{CONTINUE_PROMPT} Two shells ended.")),
+        ),
+        (finished, None, None),
+        (
+            finished,
+            note(),
+            Some("Vapor: Two shells ended. Start them again.".into()),
+        ),
+    ] {
+        assert_eq!(recap::go_on(&bundle(action, note)), typed);
+    }
+
+    let mut waiting: Vec<claude::Waiting> = serde_json::from_value(serde_json::json!([
+        {"text": "Also cover the timeout.", "typed": true},
+        {"text": "<task-notification>done</task-notification>", "typed": false},
+    ]))
+    .unwrap();
+    let typed = |waiting: &[claude::Waiting], same| -> Vec<String> {
+        recap::waiting(waiting, same)
+            .map(|prompt| prompt.text)
+            .collect()
+    };
+    // The file for another client holds what is not from the person.
+    assert_eq!(typed(&waiting, false), ["Also cover the timeout."]);
+    let both = typed(&waiting, true);
+    assert_eq!(both[0], "Also cover the timeout.");
+    assert!(both[1].starts_with("Vapor: ") && both[1].contains("The person did not write it."));
+    assert!(both[1].ends_with(&waiting.pop().unwrap().text));
+}
+
+#[test]
 fn the_launch_request_survives_a_second_limit_without_replacing_a_recorded_turn() {
     let dir = tempfile::tempdir().unwrap();
     let source = claude_account("claude:first", dir.path(), AccountReadiness::Ready);
@@ -1400,20 +1537,28 @@ fn the_launch_request_survives_a_second_limit_without_replacing_a_recorded_turn(
     )
     .unwrap();
     let request = "Review the tests.";
-    let mut answered = bundle.clone();
-    answered.recent_turns.push(vapor_proto::PublicTurn {
-        role: "assistant".into(),
-        text: "Tests passed.".into(),
-    });
-    answered.last_final_answer_index = Some(0);
-    assert!(!recap::keep_launch_request(&mut answered, Some(request), dir.path()).unwrap());
-    assert!(answered.active_prompt.is_none());
-
-    let mut recorded = bundle.clone();
-    recorded.active_prompt = Some("A later request".into());
-    assert!(!recap::keep_launch_request(&mut recorded, Some(request), dir.path()).unwrap());
-    assert_eq!(recorded.active_prompt.as_deref(), Some("A later request"));
-    assert!(recorded.background_note.is_none());
+    let turn = |role: &str, text: &str| vapor_proto::PublicTurn {
+        role: role.into(),
+        text: text.into(),
+    };
+    // A session that was opened again starts in a conversation with older answers.
+    let earlier = [turn("user", "Fix the build."), turn("assistant", "Fixed.")];
+    let on_record = |later: &[vapor_proto::PublicTurn], answer: Option<usize>| {
+        let mut bundle = bundle.clone();
+        bundle.recent_turns = [&earlier[..], later].concat();
+        bundle.last_final_answer_index = answer;
+        bundle.active_prompt = Some("Fix the build.".into());
+        let missing = recap::keep_launch_request(&mut bundle, Some(request), dir.path()).unwrap();
+        let named = bundle.active_prompt.as_deref() == Some(request);
+        assert_eq!(missing, named);
+        assert_eq!(missing, bundle.background_note.is_some());
+        !missing
+    };
+    assert!(!on_record(&[], Some(1)));
+    assert!(on_record(&[turn("user", request)], Some(1)));
+    assert!(on_record(&[turn("user", "A later request")], Some(1)));
+    let done = [turn("user", request), turn("assistant", "Tests passed.")];
+    assert!(on_record(&done, Some(3)));
 
     let mut private = bundle.clone();
     private.source_provider = ProviderKind::Antigravity;
