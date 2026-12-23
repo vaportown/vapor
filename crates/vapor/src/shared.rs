@@ -4,7 +4,7 @@
 //! What several commands share: tokens for this machine's daemon, safe printing,
 //! and the `vapor sessions` list.
 
-use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
+use crate::client::{DEFAULT_DAEMON_URL, VaporClient, session_access::PENDING};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tokio::time::{Instant, timeout_at};
@@ -84,7 +84,8 @@ pub(crate) async fn send(
 }
 
 /// A daemon that restarted refuses the tokens it gave out before, and a session's wrapper needs
-/// about a second to get another one. The refused request did nothing, so it is sent again.
+/// about a second to get another one. Meanwhile it has none to give. The refused request did
+/// nothing, so it is sent again.
 async fn send_with_newest<T, S>(
     newest: impl Fn() -> T,
     send: impl Fn(String) -> S,
@@ -94,23 +95,28 @@ where
     S: Future<Output = Result<(u16, Vec<u8>), String>>,
 {
     let until = Instant::now() + REJOIN;
-    let mut token = newest().await?;
+    let mut refused: Option<String> = None;
     loop {
+        let other = async {
+            loop {
+                match newest().await {
+                    Ok(token) if refused.as_ref() != Some(&token) => return Ok(token),
+                    Err(why) if why != PENDING => return Err(why),
+                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        };
+        let late = if refused.is_some() {
+            NO_ACCESS
+        } else {
+            PENDING
+        };
+        let token = timeout_at(until, other).await.map_err(|_| late)??;
         let (status, reply) = send(token.clone()).await?;
         if status != 401 {
             return Ok((status, reply));
         }
-        let other = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if let Ok(other) = newest().await
-                    && other != token
-                {
-                    return other;
-                }
-            }
-        };
-        token = timeout_at(until, other).await.map_err(|_| NO_ACCESS)?;
+        refused = Some(token);
     }
 }
 
@@ -251,6 +257,7 @@ pub(crate) async fn print_sessions(client: &VaporClient) -> Result<i32, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::session_access::MISSING;
     use std::cell::RefCell;
     use vapor_core::ranking::{METER_LIMIT, hold_readiness};
 
@@ -304,6 +311,24 @@ mod tests {
         let done = send_with_newest(newest, send).await;
         assert_eq!(done, Ok((200, Vec::new())));
         assert_eq!(*sent.borrow(), ["old", "new"]);
+
+        // The wrapper's old token was refused a moment before, so it has none to give.
+        let began = Instant::now();
+        let late = || async move {
+            let waits = began.elapsed() < Duration::from_secs(1);
+            (!waits).then(|| "new".to_owned()).ok_or(PENDING.to_owned())
+        };
+        sent.borrow_mut().clear();
+        let done = send_with_newest(late, send).await;
+        assert_eq!(done, Ok((200, Vec::new())));
+        assert_eq!(*sent.borrow(), ["new"]);
+
+        // A session that gets no token says so, and one that can't get any does so at once.
+        for (why, wait) in [(PENDING, REJOIN), (MISSING, Duration::ZERO)] {
+            let began = Instant::now();
+            let words = send_with_newest(|| async move { Err(why.to_owned()) }, send).await;
+            assert_eq!((words, began.elapsed()), (Err(why.to_owned()), wait));
+        }
 
         // The daemon's own words are for the person.
         let never = || async { Ok("old".to_owned()) };

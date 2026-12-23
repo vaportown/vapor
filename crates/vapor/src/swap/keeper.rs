@@ -432,7 +432,7 @@ impl LivePty {
             // even when the client takes a long time to remove the picker.
             pending.empty = None;
             if !pending.dismissed_offer
-                && self.handoff_allowed(host, config.answer_status_query)? == Some(true)
+                && self.handoff_allowed(host, config.answer_status_query)? == Allowed::Yes
             {
                 pending.dismissed_offer = self
                     .send_keys_if(b"\x1b", || {
@@ -489,7 +489,7 @@ impl LivePty {
         }
         let mut result = Update::Waiting;
         if echo && now >= pending.retry {
-            if self.handoff_allowed(host, config.answer_status_query)? == Some(true)
+            if self.handoff_allowed(host, config.answer_status_query)? == Allowed::Yes
                 && self.write_handoff_part(
                     b"\r",
                     host,
