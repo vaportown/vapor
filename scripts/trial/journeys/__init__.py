@@ -27,3 +27,7 @@ def journey(*says, limit=60, new=False, classic=False):
 
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
+
+# Only on this branch: does it pass many times in a row?
+for n in range(40):
+    JOURNEYS[f"update-next.waits-again-{n}"] = JOURNEYS["update-next.waits"]
