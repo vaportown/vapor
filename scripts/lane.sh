@@ -112,12 +112,6 @@ step() { # name, command...
   wait "$pid" || code=$?
   tail -n 400 "$log"
   report "$name" "$code" "$log"
-  # Keep Cargo's ordinary suite times for comparison with the full workspace run.
-  if [[ ${GITHUB_REF:-} == refs/heads/rex/ci-green && $name == tests-* ]]; then
-    mkdir -p "$RUNNER_TEMP/logs"
-    awk '/^ +Running / { suite=$NF } /^ +Doc-tests / { exit } /^test result:/ { print suite, $0 }' \
-      "$log" > "$RUNNER_TEMP/logs/$name-times.log"
-  fi
   return "$code"
 }
 
