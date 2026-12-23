@@ -1587,6 +1587,7 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
         bundle
     };
     let (cut_off, finished) = (stage::HandoffAction::Resume, stage::HandoffAction::Recap);
+    let unread = || Some(stage::UNREAD.to_owned());
     let note = || Some("Two shells ended. Start them again.".to_owned());
     let long = || {
         Some(format!(
@@ -1596,11 +1597,8 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
     };
     for (action, note, typed) in [
         (cut_off, None, Some(CONTINUE_PROMPT.to_owned())),
-        (
-            cut_off,
-            Some(stage::UNREAD.to_owned()),
-            Some(CONTINUE_PROMPT.to_owned()),
-        ),
+        (cut_off, unread(), Some(CONTINUE_PROMPT.to_owned())),
+        (finished, unread(), None),
         (
             cut_off,
             note(),
@@ -1620,7 +1618,9 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
             Some("Vapor: Two shells ended. Start them again.".into()),
         ),
     ] {
-        assert_eq!(recap::go_on(&bundle(action, note)), typed);
+        // The handoff leaves to the person what nobody could read.
+        let saved = if note == unread() { finished } else { action };
+        assert_eq!(recap::go_on(&bundle(saved, note), action), typed);
     }
 
     let mut waiting: Vec<claude::Waiting> = serde_json::from_value(serde_json::json!([

@@ -256,11 +256,15 @@ pub(super) mod tests {
 
     /// What the client's two files say about one conversation: the short one, in which some
     /// texts are cut, and the full one. The person can take the conversation back to an
-    /// earlier step, and the client can write an old step again.
+    /// earlier step, and the client can write an old step again. Most end with an answer,
+    /// because the readers have little to say about the others.
     pub(in crate::completed_turn) fn any_files() -> impl Strategy<Value = (String, String)> {
         let steps = prop::collection::vec((any_step(), any::<bool>()), 1..40);
+        let answer = Just((step("PLANNER_RESPONSE", "Done."), false));
+        let answer = prop::option::weighted(0.8, answer);
         let change = prop::option::of((any::<bool>(), any::<Index>(), any::<Index>()));
-        (steps, change).prop_map(|(steps, change)| {
+        (steps, answer, change).prop_map(|(mut steps, answer, change)| {
+            steps.extend(answer);
             let mut back = 0;
             let mut rows: Vec<(Value, bool)> = Vec::new();
             for (at, (mut step, cut)) in steps.into_iter().enumerate() {

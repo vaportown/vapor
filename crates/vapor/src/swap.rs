@@ -6877,13 +6877,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Some(running) => NextConversation::Running(running.clone()),
                         None => NextConversation::AsNamed,
                     };
+                    // A handoff leaves to the person what nobody could read. A client that opens
+                    // the conversation itself knows it, and goes on.
+                    let unread = evidence.source.action == stage::HandoffAction::Resume
+                        && stage::left_unread(&handoff);
                     // A session that has nothing to do stays with its conversation.
-                    let work = !stage::is_recap_prompt(&handoff.continuation_prompt)
+                    let work = unread
+                        || !stage::is_recap_prompt(&handoff.continuation_prompt)
                         || !rotation.queued_prompts().is_empty()
                         || !evidence.waiting.is_empty()
                         || active.keeper.as_ref().is_some_and(|k| k.waits());
                     let same = matches!(next, NextConversation::Running(_));
-                    goes_on = same && evidence.source.previous.is_none();
+                    goes_on = same && (unread || evidence.source.previous.is_none());
                     let falls_back = work && same;
                     unopened.retain(|id| *id != lease.account_id);
                     self.next_conversation.replace(next);
@@ -7097,7 +7102,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let dir = &self.config.handoff_dir;
                         let _ =
                             std::fs::remove_file(stage::handoff_json_path(dir, &bundle.handoff_id));
-                        let text = recap::go_on(&bundle);
+                        let text = recap::go_on(&bundle, evidence.source.action);
                         deliver_prompts.retain_mut(|prompt| {
                             let word_to_go_on = prompt.id.starts_with("continuation:");
                             if word_to_go_on && let Some(text) = &text {

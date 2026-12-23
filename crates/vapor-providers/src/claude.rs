@@ -1874,8 +1874,7 @@ impl ClaudeAdapter {
                 background = scanned.background;
                 staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
             } else {
-                let same_client = target_account.provider == ProviderKind::Claude;
-                background = Some(source.unread(same_client, &mut history));
+                background = Some(source.unread(&mut history));
             }
         }
 
@@ -3448,7 +3447,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_that_nobody_can_read_goes_on_only_in_the_client_that_wrote_it() {
+    fn a_handoff_that_nobody_could_fill_leaves_the_next_step_to_the_person() {
         let dir = test_dir();
         let gone = dir.join("gone.jsonl");
         let first = dir.join("first.jsonl");
@@ -3456,25 +3455,17 @@ mod tests {
         let row =
             serde_json::json!({"type": "user", "message": {"role": "user", "content": request}});
         fs::write(&first, format!("{row}\n")).unwrap();
-        let claude = claude_account("claude:dst", None);
-        let earlier = handoff_after(&first, &claude);
-        let mut codex = claude.clone();
-        codex.provider = ProviderKind::Codex;
-        for (target, waits) in [(claude, false), (codex, true)] {
-            // What an earlier handoff named is still known, also when nobody can read on.
-            for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
-                let bundle = second_handoff(&gone, &target, previous);
-                assert_eq!(bundle.active_prompt.as_deref(), known);
-                let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
-                assert!(turns.eq(known), "{:?}", bundle.recent_turns);
-                assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
-                assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
-                assert_eq!(
-                    crate::stage::is_recap_prompt(&bundle.continuation_prompt),
-                    waits
-                );
-                assert_eq!(crate::stage::left_unread(&bundle), waits);
-            }
+        let target = claude_account("claude:dst", None);
+        let earlier = handoff_after(&first, &target);
+        // What an earlier handoff named is still known, also when nobody can read on.
+        for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
+            let bundle = second_handoff(&gone, &target, previous);
+            assert_eq!(bundle.active_prompt.as_deref(), known);
+            let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
+            assert!(turns.eq(known), "{:?}", bundle.recent_turns);
+            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
+            assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
+            assert!(crate::stage::left_unread(&bundle));
         }
     }
 

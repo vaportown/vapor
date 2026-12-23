@@ -11494,20 +11494,32 @@ cat handoffs/* >> received 2>/dev/null || :
         assert_eq!(limits, ["claude:a"]);
     }
 
-    /// Another client can't know a conversation that nobody could read. It says what the screen
-    /// showed, and "Needs you" asks for the next step until the person types.
-    fn real_pty_work_that_nobody_could_read_waits_for_the_person_in_another_client() {
+    /// No client can know a conversation that nobody could read, also not another Claude. The next
+    /// one says what the screen showed, and "Needs you" asks for the next step until the person
+    /// types.
+    fn real_pty_work_that_nobody_could_read_waits_for_the_person() {
         if vapor_os::update::is_root() != Some(false) {
             return; // The superuser can read every file.
         }
+        work_that_nobody_could_read_moves_to(
+            ProviderKind::Codex,
+            [samples::CODEX_IDLE, samples::CODEX_WORKING],
+        );
+        work_that_nobody_could_read_moves_to(
+            ProviderKind::Claude,
+            [samples::CLAUDE_IDLE, samples::CLAUDE_WORKING],
+        );
+    }
+
+    fn work_that_nobody_could_read_moves_to(next: ProviderKind, [idle, working]: [&str; 2]) {
         let dir = unique_temp_dir("unreadable-conversation");
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
         let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
         fs::create_dir_all(cfg_a.join("projects").join(&slug)).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
-        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
-        let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+        let idle = frame_file(&dir, "idle", idle);
+        let working = frame_file(&dir, "working", working);
         let (first, second) = (dir.join("first"), dir.join("second"));
         write_executable_script(
             &first,
@@ -11530,9 +11542,9 @@ cat handoffs/* >> received 2>/dev/null || :
         store
             .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
             .unwrap();
-        let mut codex = make_claude_account("codex:b", "Account B", &cfg_b);
-        codex.provider = ProviderKind::Codex;
-        store.upsert_account(codex).unwrap();
+        let mut other = make_claude_account("next:b", "Account B", &cfg_b);
+        other.provider = next;
+        store.upsert_account(other).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.pace = fast_pace();
         config.primer = false;
@@ -11547,7 +11559,7 @@ cat handoffs/* >> received 2>/dev/null || :
         let screen = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |account, mut spec| {
-                let script = if account.provider == ProviderKind::Codex {
+                let script = if account.id.0 == "next:b" {
                     &second
                 } else {
                     &first
@@ -12444,7 +12456,7 @@ exit 8
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
-        real_pty_work_that_nobody_could_read_waits_for_the_person_in_another_client,
+        real_pty_work_that_nobody_could_read_waits_for_the_person,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
