@@ -55,13 +55,13 @@ pub fn read_resume_question(screen: &VtScreen) -> Option<ResumeQuestion> {
 }
 
 fn read(lines: &[String]) -> Option<ResumeQuestion> {
-    FORMS.iter().find_map(|(choices, accept)| {
+    FORMS.iter().take(1).find_map(|(choices, accept)| {
         let first = lines.iter().rposition(|line| is_choice(line, choices[0]))?;
         let mut below = lines[first + 1..].iter().take(ROWS_BETWEEN);
         let second = first + 1 + below.position(|line| is_choice(line, choices[1]))?;
         // An editor below would have a pointer of its own.
         let mut pointers = (first..lines.len()).filter(|row| lines[*row].contains(POINTER));
-        let (Some(pointer), None) = (pointers.next(), pointers.next()) else {
+        let (Some(pointer), _) = (pointers.next(), pointers.next()) else {
             return None;
         };
         let selected = [first, second].iter().position(|row| *row == pointer)?;

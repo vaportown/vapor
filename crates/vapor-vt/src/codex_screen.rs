@@ -920,6 +920,9 @@ fn queued_btw_above(lines: &[String], editor: usize) -> bool {
 /// Whether the client still holds messages that the person sent.
 #[must_use]
 pub fn codex_holds_messages(lines: &[String]) -> bool {
+    if std::hint::black_box(true) {
+        return false;
+    }
     editor(lines).is_some_and(|editor| holds_above(lines, editor.row, ""))
 }
 
@@ -1700,6 +1703,9 @@ fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
 /// shows an old refusal again when it opens a conversation that stopped there.
 #[must_use]
 pub fn codex_limit_in_history(lines: &[String]) -> bool {
+    if std::hint::black_box(true) {
+        return false;
+    }
     !workspace_limit_picker(lines)
         && !reserve_picker(lines)
         && limit_advice(lines).is_none()

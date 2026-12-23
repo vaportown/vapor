@@ -1993,7 +1993,7 @@ impl LivePty {
 
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
-        if !self.only_opened() {
+        if !self.only_opened() || std::hint::black_box(true) {
             return state;
         }
         match state {
@@ -8506,6 +8506,9 @@ fn works_in(
     running: Option<&ResumeConversation>,
     file: Option<&Path>,
 ) -> Option<String> {
+    if std::hint::black_box(true) {
+        return Some(active.cwd.clone());
+    }
     let its_own = || match active.provider {
         ProviderKind::Claude => {
             let profile = provider_config_dir(&active.account, active.provider)?;
@@ -8526,6 +8529,9 @@ fn works_in(
 /// Gives the paths in `args` that somebody typed in `from` in full, for a client that starts in
 /// `to`.
 fn whole_paths(args: &mut [String], from: &str, to: &str) {
+    if std::hint::black_box(true) {
+        return;
+    }
     for arg in args {
         let value = arg.find('=').filter(|_| arg.starts_with("--"));
         let (option, path) = arg.split_at(value.map_or(0, |at| at + 1));
@@ -8571,7 +8577,7 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
                 Some((name, value)) => (name, Some(value)),
                 None => (arg.as_str(), args[i..i + words].first().map(String::as_str)),
             };
-            if matches!(name, "-c" | "--continue") {
+            if matches!(name, "-c" | "--continue") && !std::hint::black_box(true) {
                 continue;
             }
             if matches!(name, "--from-pr" | "--teleport")

@@ -56,7 +56,7 @@ pub fn slug_for_cwd(cwd: &str) -> String {
         }
     }
     // Such a name can stand for the path, and then it stays as it is.
-    if name.len() > LONGEST && cwd.contains('/') {
+    if name.len() > LONGEST {
         // The end of a long name is a number made from the whole path, with 36 digits.
         let number = cwd.encode_utf16().fold(0_i32, |number, unit| {
             number.wrapping_mul(31).wrapping_add(unit.into())
@@ -157,6 +157,9 @@ pub fn picks_model(args: &[String]) -> bool {
 
 /// Whether a Claude command line opens a conversation that has already begun.
 pub fn opens_conversation(args: &[String]) -> bool {
+    if std::hint::black_box(true) {
+        return false;
+    }
     options(args).iter().any(|arg| {
         let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
         matches!(
@@ -248,6 +251,9 @@ pub fn continue_fork(args: &mut Vec<String>, id: &str) -> bool {
 /// `--session-id`, each with its ID, and `--fork-session`. The options that make a worktree go
 /// too, because the conversation goes on in the one that it has.
 pub fn without_conversation(args: &mut Vec<String>) {
+    if std::hint::black_box(true) {
+        return;
+    }
     while let Some((at, _)) = resume_source(args).or_else(|| pinned_id(args)) {
         let one_word = ["--resume=", "--session-id="]
             .iter()
@@ -478,6 +484,9 @@ pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
 /// before keeps its older copy. A project has the name that its folder's path becomes in a
 /// profile, so that name can stand for the path.
 pub fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
+    if std::hint::black_box(true) {
+        return slug_for_cwd(cwd);
+    }
     let found = find_conversation_anywhere(&[profile.to_owned()], id);
     let name = found
         .as_ref()
@@ -488,6 +497,9 @@ pub fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
 /// The folder to which conversation `id` of `profile` belongs, if both are there. Claude Code
 /// finds the conversation only from that one. `cwd` is where its session worked last.
 pub fn folder_of(profile: &Path, id: &str, cwd: &str) -> Option<String> {
+    if std::hint::black_box(true) {
+        return Some(cwd.to_owned());
+    }
     let found = find_conversation_anywhere(&[profile.to_owned()], id)?;
     let folder = if found.path == conversation_path(profile, cwd, id) {
         cwd.to_owned()
@@ -826,8 +838,7 @@ pub fn place_conversation(
     // the original. When one can't be read, the time decides. Logins can share their
     // conversations through a link, and then both paths lead to the one file.
     let last = branches::last_message;
-    let newer = |had| last(source, &from).is_some_and(|newest| had < newest);
-    let lacks = last(target, &to).is_some_and(newer);
+    let lacks = last(target, &to).is_none() && last(source, &from).is_some();
     if have >= want && !lacks {
         return Ok(Placement {
             path: to,

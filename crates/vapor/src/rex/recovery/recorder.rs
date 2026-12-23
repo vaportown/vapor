@@ -267,7 +267,7 @@ fn record(
             }
             Ok(Change::Over) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         let Some(client) = &active else { continue };
         if owner.server.is_none() && probed.elapsed() >= retry {
@@ -277,6 +277,7 @@ fn record(
         }
         // The client can be gone, or between two conversations. The last one is still the best.
         let Some(mut next) = checkpoint(&owner, client, state) else {
+            clear(&store, &owner.session);
             continue;
         };
         if let Some(prev) = &last
