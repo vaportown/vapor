@@ -189,11 +189,11 @@ impl Hands for Stand {
         Ok(session.into())
     }
 
-    fn settle(&self, key: &str) -> Settled {
-        if self.world().panes.iter().any(|k| k == key) {
-            return Settled::Started(key.into());
+    fn settle(&self, session: &str) -> Settled {
+        if self.world().running.contains(session) {
+            return Settled::Started(session.into());
         }
-        self.change(key, |task| task.state = TaskState::Failed);
+        self.change(session, |task| task.state = TaskState::Failed);
         Settled::Never
     }
 
@@ -584,6 +584,23 @@ fn a_pane_that_never_opens_is_given_up_before_another_opens() {
     bed.wait(60);
     assert_eq!(bed.panes(), [format!("{id}-w1-2")]);
     bed.wait(30);
+    assert_eq!(bed.worker(&id).stage, Stage::Open);
+}
+
+#[test]
+fn a_session_whose_new_pane_never_opens_can_still_open_later() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.stand.world().stuck = true;
+    bed.crash(&worker);
+    bed.run();
+    // The second failure is for the manager, who tells it to go on.
+    let tell = json!([{"do": "tell", "session": "w1", "text": "Go on."}]);
+    bed.clients([says("w1 goes on.", T0 + DAY, tell)]);
+    bed.wait(120);
+    bed.wait(30);
+    assert_eq!(bed.panes(), [format!("{id}-w1"), format!("{id}-w1-3")]);
     assert_eq!(bed.worker(&id).stage, Stage::Open);
 }
 

@@ -62,6 +62,13 @@ fn open(key: &str, worker: &str, session: Option<&str>) -> Do {
     }
 }
 
+fn settle(key: &str, session: Option<&str>) -> Do {
+    Do::Settle {
+        key: key.into(),
+        session: session.map(Into::into),
+    }
+}
+
 fn open_chat(key: &str, session: Option<&str>) -> Do {
     Do::OpenChat {
         key: key.into(),
@@ -145,6 +152,11 @@ impl Bed {
     fn worker(&self, name: &str) -> &Worker {
         let mut workers = self.manager.workers.iter();
         workers.find(|w| w.name == name).expect("such a worker")
+    }
+
+    /// Whether a worker keeps others out of the mission's folder.
+    fn in_folder(&self) -> bool {
+        self.manager.works(&self.seen.sessions)
     }
 
     fn count(&self, kind: EntryKind) -> usize {
@@ -631,7 +643,7 @@ fn a_worker_opens_under_one_key_until_it_is_settled() {
     bed.wait(119);
     assert!(bed.todo().is_empty());
     bed.wait(1);
-    assert_eq!(bed.todo(), [Do::Settle { key: W1.into() }]);
+    assert_eq!(bed.todo(), [settle(W1, Some("s1"))]);
     // Only now that it can't start any more is there another opening, of the same session.
     bed.opened(W1, Pane::Never("no client started".into()));
     assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some("s1"))]);
@@ -886,6 +898,20 @@ fn text_waits_while_a_worker_works_and_survives_a_crash() {
 }
 
 #[test]
+fn text_for_a_worker_whose_client_is_gone_opens_it_again() {
+    for how in [How::Crashed("signal 9".into()), How::Quit, How::Lost] {
+        let mut bed = Bed::checked();
+        bed.hire();
+        bed.finishes(W1, "t1", "Done.");
+        bed.wait(20);
+        bed.does(W1, Doing::Closed(how));
+        bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
+        assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some(W1))]);
+        assert_eq!(bed.worker("w1").say.as_deref(), Some("One more page."));
+    }
+}
+
+#[test]
 fn text_for_a_worker_that_never_ran_joins_its_brief() {
     let mut bed = Bed::checked();
     bed.seen.rex = false;
@@ -944,7 +970,7 @@ fn a_stopped_worker_closes_also_while_its_pane_opens() {
     };
     bed.act(Author::Chat, start("Fix it.")).unwrap();
     bed.act(Author::Chat, stop()).unwrap();
-    assert_eq!(bed.todo(), [Do::Settle { key: W1.into() }]);
+    assert_eq!(bed.todo(), [settle(W1, None)]);
     bed.does("s1", Doing::Opening);
     bed.opened(W1, Pane::Asked("s1".into()));
     assert_eq!(bed.todo(), [close("s1")]);
@@ -1182,11 +1208,19 @@ fn a_crashed_chat_comes_back_once_then_as_a_new_one() {
 
 #[test]
 fn a_chat_that_the_person_quits_stays_closed() {
-    let mut bed = Bed::checked();
-    bed.does(CHAT, Doing::Closed(How::Quit));
-    bed.wait(HOUR);
-    assert_eq!(bed.mission.status, Status::Active);
-    assert!(bed.todo().is_empty());
+    for new_pane in [false, true] {
+        let mut bed = Bed::checked();
+        if new_pane {
+            bed.does(CHAT, crashed());
+            bed.look();
+            bed.does(CHAT, Doing::Opening);
+            bed.opened("m-1-chat-2", Pane::Asked(CHAT.into()));
+        }
+        bed.does(CHAT, Doing::Closed(How::Quit));
+        bed.wait(HOUR);
+        assert_eq!(bed.mission.status, Status::Active);
+        assert!(bed.todo().is_empty());
+    }
 }
 
 #[test]
@@ -1221,29 +1255,51 @@ fn a_worker_that_was_done_stays_closed_when_rex_comes_back() {
 
 #[test]
 fn a_paused_mission_starts_nothing() {
-    let mut bed = Bed::checked();
-    bed.hire();
-    bed.set(Status::Paused);
-    assert_eq!(bed.mission.check_at, None);
-    bed.act(Author::Chat, start("Second.")).unwrap();
-    bed.does(W1, crashed());
-    bed.write(Author::Person, EntryKind::Answer, "Ship?\n\nAnswer: Yes");
-    bed.wait(DAY);
-    assert_eq!((bed.todo(), bed.manager.turn.is_some()), (vec![], false));
-    assert_eq!(bed.shown(true, SessionState::Working), MissionState::Paused);
-    bed.set(Status::Active);
-    let both = [open("m-1-w1-2", "w1", Some(W1)), open("m-1-w2", "w2", None)];
-    assert_eq!(bed.todo(), both);
+    for gone in [crashed(), Doing::Closed(How::Lost)] {
+        let mut bed = Bed::checked();
+        bed.hire();
+        bed.set(Status::Paused);
+        assert_eq!(bed.mission.check_at, None);
+        bed.act(Author::Chat, start("Second.")).unwrap();
+        bed.does(W1, gone);
+        bed.write(Author::Person, EntryKind::Answer, "Ship?\n\nAnswer: Yes");
+        bed.wait(DAY);
+        assert_eq!((bed.todo(), bed.manager.turn.is_some()), (vec![], false));
+        assert_eq!(bed.shown(true, SessionState::Working), MissionState::Paused);
+        assert!(!bed.in_folder(), "another mission may use its folder");
+        bed.set(Status::Active);
+        let both = [open("m-1-w1-2", "w1", Some(W1)), open("m-1-w2", "w2", None)];
+        assert_eq!(bed.todo(), both);
+    }
 }
 
 #[test]
-fn an_opening_waits_while_its_mission_is_paused() {
+fn an_opening_is_settled_when_its_mission_pauses() {
     let mut bed = Bed::checked();
     bed.act(Author::Chat, start("Fix it.")).unwrap();
     bed.set(Status::Paused);
-    assert!(bed.todo().is_empty());
+    assert_eq!(bed.todo(), [settle(W1, None)], "Rex may have the request");
+    bed.opened(W1, Pane::Never("nothing opened".into()));
+    assert!(bed.todo().is_empty() && !bed.in_folder());
+    assert_eq!(bed.worker("w1").failed, 0, "nothing went wrong");
     bed.set(Status::Active);
-    assert_eq!(bed.todo(), [open(W1, "w1", None)], "the same key as before");
+    assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", None)]);
+}
+
+#[test]
+fn text_that_started_nothing_leaves_the_folder_while_its_mission_is_paused() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(20);
+    bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
+    bed.set(Status::Paused);
+    bed.wait(119);
+    assert!(bed.in_folder());
+    bed.wait(1);
+    assert!(!bed.in_folder());
+    bed.set(Status::Active);
+    assert_eq!(bed.todo(), [close(W1)], "it opens again with the text");
 }
 
 /// What the daemon does after it looked at every mission.

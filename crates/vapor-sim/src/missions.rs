@@ -216,7 +216,7 @@ impl Week {
             done: false,
             check_at: Some(T0 + 120),
             every_secs: every,
-            run_at: every.map(|every| T0 + every),
+            run_at: every.map(|every| T0 + every / 2),
             chat: Some(chat.clone()),
             max_workers: 3,
             models: Vec::new(),
@@ -758,14 +758,17 @@ impl Week {
         match what {
             Do::Open { key, session, .. } => self.opens(i, key, session, false),
             Do::OpenChat { key, session } => self.opens(i, key, session, true),
-            Do::Settle { key } => {
+            Do::Settle { key, session } => {
                 let never = Pane::Never("no program started".into());
-                let Some(id) = self.asked.get(&key) else {
+                let again = session.is_some();
+                let id = session.unwrap_or_else(|| key.clone());
+                let session = self.sessions.get_mut(&id);
+                // Nobody asked for this pane.
+                let Some(session) = session.filter(|s| !(again && s.closed())) else {
                     return Some((key, never));
                 };
-                let session = self.sessions.get_mut(id)?;
-                if session.alive {
-                    return Some((key, Pane::Started(id.clone())));
+                if session.alive || (session.closed() && !session.stopped) {
+                    return Some((key, Pane::Started(id)));
                 }
                 session.stopped = true;
                 let failed = How::Crashed("no program started".into());
@@ -938,6 +941,20 @@ impl Week {
     fn check(&mut self, since: Secs) -> Result<(), String> {
         let now = self.now;
         let free = self.logins.iter().any(|(_, level)| *level == Level::Free);
+        let works = |id: &&String| {
+            let doing = self.sessions.get(*id).filter(|s| s.alive).map(|s| &s.doing);
+            matches!(
+                doing,
+                Some(Doing::Working | Doing::Asking | Doing::WaitingForUsage)
+            )
+        };
+        let shared = self.missions.iter().filter(|m| !m.own);
+        let workers = shared.flat_map(|m| &m.manager.workers);
+        let in_it: Vec<_> = workers.filter_map(|w| w.session.as_ref()).collect();
+        let in_it: Vec<_> = in_it.into_iter().filter(works).collect();
+        if in_it.len() > 1 {
+            return Err(format!("{in_it:?} work in one folder"));
+        }
         for m in &mut self.missions {
             let id = &m.record.id;
             let turn = m.run.map(|(id, _)| id);
@@ -982,11 +999,15 @@ impl Week {
             match m.record.status {
                 Status::Active => {
                     let unread = &m.log[m.record.read_to as usize..];
-                    if let Some(old) = unread.iter().find(|e| e.at + 26 * HOUR < self.now) {
+                    let old = unread.iter().find(|e| e.at + 26 * HOUR < self.now);
+                    // The manager of a mission that is done rests for up to a week.
+                    if let Some(old) = old.filter(|_| !m.record.done) {
                         return Err(format!("nobody read this in {id}: {old:?}"));
                     }
-                    let waits =
-                        |stage: &Stage| matches!(stage, Stage::Queued | Stage::Opening { .. });
+                    let waits = |stage: &Stage| match stage {
+                        Stage::Opening { since, .. } => since + 15 * MINUTE < self.now,
+                        stage => *stage == Stage::Queued,
+                    };
                     if let Some(w) = m.manager.workers.iter().find(|w| waits(&w.stage)) {
                         return Err(format!("{id} never opened {w:?}"));
                     }
@@ -1036,9 +1057,23 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeMap<&'static str, u32
     let mut week = Week::new(seed, gate);
     week.trace = trace.then(VecDeque::new);
     let say = |week: &Week, why| {
-        let before = week.trace.iter().flatten();
-        let before: String = before.map(|line| format!("error: {line}\n")).collect();
-        format!("{before}error: seed {seed}, {}: {why}", clock(week.now))
+        let before = week.trace.iter().flatten().cloned();
+        let left = week.missions.iter().filter(|_| week.trace.is_some());
+        let left = left.flat_map(|m| {
+            let status = format!("{} {:?}", m.record.id, m.record.status);
+            let workers = m.manager.workers.iter().map(|w| {
+                let doing = w.session.as_ref().and_then(|id| week.sessions.get(id));
+                let doing = doing.map(|s| (&s.doing, s.alive));
+                format!(
+                    "{} {:?}, owes {}, tell {:?}, {doing:?}",
+                    w.name, w.stage, w.owes, w.tell
+                )
+            });
+            std::iter::once(status).chain(workers)
+        });
+        let all = before.chain(left);
+        let all: String = all.map(|line| format!("error: {line}\n")).collect();
+        format!("{all}error: seed {seed}, {}: {why}", clock(week.now))
     };
     week.run(7).map_err(|why| say(&week, why))?;
     week.faults = false;

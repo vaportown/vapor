@@ -95,7 +95,7 @@ impl Task {
             Self::Think { mission, turn, .. } => format!("{mission}/turn/{turn}"),
             Self::Do { what, .. } => match what {
                 Do::Open { key, .. } | Do::OpenChat { key, .. } => key.clone(),
-                Do::Settle { key } => format!("settle/{key}"),
+                Do::Settle { key, .. } => format!("settle/{key}"),
                 Do::Close { session } => format!("close/{session}"),
                 Do::Type { key, .. } => key.clone(),
             },
@@ -440,13 +440,22 @@ impl Desk {
                     None => self.hands.begin_chat(mission, key),
                 },
             ),
-            Do::Settle { key } => news(
-                key,
-                match self.hands.settle(key) {
-                    Settled::Started(session) => Pane::Started(session),
-                    Settled::Never => Pane::Never("its pane didn't open in two minutes".into()),
-                },
-            ),
+            Do::Settle { key, session } => {
+                let task = session.as_ref().and_then(|id| self.state.get_task(id));
+                let settled = if task.is_some_and(|task| ended(&task).is_some()) {
+                    // Its last pane is gone, and nobody asked Rex for this one.
+                    Settled::Never
+                } else {
+                    self.hands.settle(session.as_ref().unwrap_or(key))
+                };
+                news(
+                    key,
+                    match settled {
+                        Settled::Started(session) => Pane::Started(session),
+                        Settled::Never => Pane::Never("its pane didn't open in two minutes".into()),
+                    },
+                )
+            }
             Do::Close { session } => match self.hands.close(session) {
                 Ok(()) => News::Nothing,
                 Err(_) => News::Again,
