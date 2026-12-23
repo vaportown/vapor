@@ -8,7 +8,7 @@ use std::io;
 use std::path::Path;
 use vapor_store::VaporStore;
 
-use crate::home::needs::lost::HEARD;
+use crate::home::needs::lost::BEGAN;
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, LOST_FACET, ModelTier,
     NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin,
@@ -449,7 +449,7 @@ impl TaskStore {
         });
         // The recovery decides about the others, and compares their whole record.
         if saved.is_none() {
-            lost[HEARD] = task.updated_at_secs.into();
+            lost[BEGAN] = session_id.began().into();
         }
         task.facets.insert(LOST_FACET.to_owned(), lost);
         task.headline = lost_headline(task);
@@ -1067,7 +1067,7 @@ mod tests {
     #[test]
     fn lost_session_records_whether_it_was_waiting_before_the_sweep() {
         let mut store = TaskStore::new();
-        let request = adopt_request("lost-working", "current");
+        let request = adopt_request("vapor-4321-10", "current");
         let mut task = store.adopt(&request, Some(this_host()), None, 10);
         for before in [
             TaskState::Working,
@@ -1081,7 +1081,7 @@ mod tests {
             let words = &lost.facets[LOST_FACET];
             assert_eq!(words["working"], before == TaskState::Working);
             assert_eq!(words["at"], 20);
-            assert_eq!(words[HEARD], 10);
+            assert_eq!(words[BEGAN], 10);
         }
     }
 
@@ -1106,7 +1106,7 @@ mod tests {
             assert_eq!(lost.state, TaskState::Failed);
             assert_eq!(lost.resumable_conversation(), None);
             assert_eq!(lost.facets[LOST_FACET]["rex_recovery"], true);
-            assert!(lost.facets[LOST_FACET].get(HEARD).is_none());
+            assert!(lost.facets[LOST_FACET].get(BEGAN).is_none());
 
             // Without opt-in it waits for the person to open it again.
             store.upsert(task.clone());

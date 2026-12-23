@@ -1083,7 +1083,7 @@ impl RunnerConfig {
         Self {
             provider,
             tier: ModelTier::Frontier,
-            session_id: SessionId(format!("vapor-{pid}-{now}")),
+            session_id: SessionId::new(pid, now),
             host_id: HostId(host),
             cwd: cwd.into(),
             model: None,

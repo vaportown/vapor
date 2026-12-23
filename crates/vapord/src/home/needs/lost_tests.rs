@@ -9,13 +9,14 @@ use serde_json::json;
 use vapor_proto::home::{HomeReply, Reply, Rex};
 use vapor_proto::{NATIVE_SESSION_FACET, SessionId, TaskState};
 
-/// Adds a session whose wrapper vanished. `heard` is when it last said something.
-fn lose(state: &DaemonState, id: &str, block: &str, heard: u64) {
+/// Adds a session whose wrapper `began` then, said one thing, and vanished later.
+fn lose(state: &DaemonState, id: &str, block: &str, began: u64) {
+    let session = SessionId::new(1234, began);
     let task = json!({
         "id": id, "prompt": "Fix the build", "title": id, "provider": "codex", "cwd": "/",
         "project": "/", "rex_session": "s-1", "rex_block": block, "pid": 1234,
-        "session_id": id, "account_id": "codex:a", "state": "working", "headline": "",
-        "created_at_secs": 1, "updated_at_secs": heard, "host_id": state.host_id(),
+        "session_id": session, "account_id": "codex:a", "state": "working", "headline": "",
+        "created_at_secs": 1, "updated_at_secs": began + 1, "host_id": state.host_id(),
         "origin": "dispatch",
         "facets": {NATIVE_SESSION_FACET: {
             "provider": "codex", "id": format!("conversation {id}"), "account_id": "codex:a",
@@ -23,16 +24,13 @@ fn lose(state: &DaemonState, id: &str, block: &str, heard: u64) {
     });
     let mut tasks = state.hold_tasks();
     tasks.upsert(serde_json::from_value(task).unwrap());
-    tasks
-        .session_lost(&SessionId(id.into()), heard + 3)
-        .unwrap();
+    tasks.session_lost(&session, began + 3600).unwrap();
 }
 
 /// Loses two sessions with the Rex before this one.
 fn lose_two(state: &DaemonState) {
-    lose(state, "one", "b-1", STARTED - 5);
-    // This one spoke while Rex went down.
-    lose(state, "two", "b-2", STARTED + ENDING);
+    lose(state, "one", "b-1", STARTED - 3600);
+    lose(state, "two", "b-2", STARTED - 1);
 }
 
 fn change(state: &DaemonState, id: &str, change: impl FnOnce(&mut TaskRecord)) {
@@ -79,12 +77,11 @@ async fn settled(state: &DaemonState) {
 }
 
 #[test]
-fn a_session_ended_with_rex_when_it_fell_silent_before_the_next_one_started() {
-    assert_eq!(end(90, 95, 100, 101), End::WithRex);
-    assert_eq!(end(100 + ENDING, 111, 100, 111), End::WithRex);
+fn a_session_that_began_before_this_rex_ended_with_the_last_one() {
+    assert_eq!(end(99, 101, 100, 101), End::WithRex);
     // The link takes a moment to say that Rex is gone.
-    assert_eq!(end(500, 503, 100, 502 + ENDING), End::Unsure);
-    assert_eq!(end(500, 503, 100, 503 + ENDING), End::Alone);
+    assert_eq!(end(100, 500, 100, 499 + ENDING), End::Unsure);
+    assert_eq!(end(100, 500, 100, 500 + ENDING), End::Alone);
 }
 
 // [sessions.reopen]
@@ -134,18 +131,19 @@ async fn an_answer_opens_each_session_once() {
 
     // The recovery opens each run with this key. For one session it is faster than the person,
     // and for the other one it is late.
-    let key = |id: &str| reference(&SessionId(id.into()));
-    let recover = async |id| actions::reopen(&state, id, &key(id), None).await.unwrap();
-    recover("one").await;
+    let key = |id| reference(&state.get_task(id).unwrap().session_id.unwrap());
+    let (one, two) = (key("one"), key("two"));
+    let recover = async |id, key| actions::reopen(&state, id, key, None).await.unwrap();
+    recover("one", &one).await;
     assert_eq!(press(&state, &item, REOPEN).await, Ok(HomeReply::Done));
     let again = press(&state, &item, REOPEN).await;
     assert_eq!(again.unwrap_err().1, "Already answered.");
     settled(&state).await;
-    recover("two").await;
+    recover("two", &two).await;
 
     let asked = rex.lock().unwrap().clone();
     let opened: Vec<_> = opens(&asked).iter().map(|open| &open["key"]).collect();
-    assert_eq!(opened, [&json!(key("one")), &json!(key("two"))]);
+    assert_eq!(opened, [&json!(one), &json!(two)]);
     for id in ["one", "two"] {
         let task = state.get_task(id).unwrap();
         assert_eq!(actions::ended(&task), None);
@@ -228,7 +226,7 @@ async fn a_session_that_the_person_closed_is_not_offered() {
 async fn a_session_that_ended_alone_is_not_offered() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
-    lose(&state, "one", "b-1", STARTED + 60);
+    lose(&state, "one", "b-1", STARTED);
     let _rex = serve(&fake);
     until(&state, Rex::Connected).await;
     look(&state).await;
