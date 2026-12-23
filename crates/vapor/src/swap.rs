@@ -2697,14 +2697,11 @@ fn placement_kept(placement: &claude::Placement, at: SystemTime) -> Option<CopyT
     let claude::Undone::Kept(_) = claude::undo_placement(placement) else {
         return None;
     };
-    let id = placement
-        .path
-        .file_name()?
-        .to_str()?
-        .strip_suffix(".jsonl")?
-        .to_owned();
+    // Claude Code's file has the conversation's ID as its name. Codex's name ends with it.
+    let name = placement.path.file_stem()?.to_str()?;
+    let id = name.get(name.len().checked_sub(36)?..)?;
     Some(CopyTakenBack {
-        from_id: id,
+        from_id: id.to_owned(),
         to_id: None,
         copied_at: at,
         outcome: NativeSessionCopyOutcome::PlacementKept,
@@ -3773,21 +3770,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
+    /// The conversation that this session's first client opens again, and the login that
+    /// has it.
+    fn opens(&self) -> Option<ResumeConversation> {
+        match &self.restore {
+            Some(item) => Some(ResumeConversation {
+                id: item.conversation.clone(),
+                account: item.account.clone(),
+            }),
+            None => self.config.resume.clone(),
+        }
+    }
+
     fn remember_what_it_resumes(&self) {
         let named = claude::resumed_conversation(&self.config.extra_args).map(|(_, id)| id);
-        let resume = self
-            .restore
-            .as_ref()
-            .map(|item| (item.account.clone(), item.conversation.clone()))
-            .or_else(|| {
-                let resume = self.config.resume.clone();
-                let resume = resume.or_else(|| self.holder_of(&named?))?;
-                Some((resume.account, resume.id))
-            });
-        if let Some((account, id)) = resume
-            && let Ok(login) = self.find_account(&account)
+        if let Some(resume) = self.opens().or_else(|| self.holder_of(&named?))
+            && let Ok(login) = self.find_account(&resume.account)
         {
-            self.follow(&login, &id, u64::MAX);
+            self.follow(&login, &resume.id, u64::MAX);
         }
     }
 
@@ -3936,12 +3936,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Report the wrapper's own pid: it lives for the whole session, while the provider
         // child is replaced on every account switch.
         if let Some(cb) = &self.on_spawn {
+            // Codex and Antigravity show later which conversation they opened. The daemon has
+            // to know from the start which login goes on with it.
+            let opened = self.opens().filter(|_| handover.is_none());
+            let opened = opened.as_ref().map(|resume| resume.id.as_str());
             cb(
                 std::process::id(),
                 &self.config.session_id,
                 &active.account.id,
                 active.account.provider,
-                active.native_id.as_deref(),
+                active.native_id.as_deref().or(opened),
             );
         }
 
@@ -7613,19 +7617,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         )
     }
 
-    // Only Claude can copy a conversation to another login. Rex recovery
-    // always requires the login named in the checkpoint.
-    fn initial_account(&self) -> Option<&AccountId> {
-        if let Some(item) = &self.restore {
-            return Some(&item.account);
-        }
-        self.config
-            .resume
-            .as_ref()
-            .filter(|_| self.config.provider != ProviderKind::Claude)
-            .map(|resume| &resume.account)
-    }
-
     fn acquire(
         &self,
         req: AcquireLeaseRequest,
@@ -7657,11 +7648,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             req.allow_model_fallback = false;
         }
         let initial = replacement.is_none();
-        let required = if initial {
-            self.initial_account()
-        } else {
-            None
-        };
+        // A session that opens again starts on its own login while that has room, else on
+        // another one of its client. All Antigravity sessions of a Mac share one login.
+        let opens = self.opens().filter(|_| initial);
+        req.allow_cross_provider &= opens.is_none();
+        let mut own = opens
+            .map(|resume| resume.account)
+            .filter(|_| self.config.provider != ProviderKind::Antigravity);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
@@ -7673,21 +7666,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if !current() {
                 return Ok(None);
             }
-            if let Some(id) = required {
-                req.allow_cross_provider = false;
-                for account in &before.accounts {
-                    if &account.id != id && !req.exclude_accounts.contains(&account.id) {
-                        req.exclude_accounts.push(account.id.clone());
-                    }
-                }
-            }
             let mut request = req.clone();
+            if let Some(own) = &own {
+                let others = before.accounts.iter().map(|login| &login.id);
+                let others = others.filter(|id| *id != own).cloned();
+                request.exclude_accounts.extend(others);
+            }
             if !initial && !before.restrict_replacement(self, &mut request) {
                 return Ok(None);
             }
+            let excluded = request.exclude_accounts.clone();
             let Some(lease) =
                 self.acquire_provider_default(request, &before.accounts, use_reserve, &current)?
             else {
+                if own.take().is_some() && before.allows_switch(&self.config, false) {
+                    continue;
+                }
                 return Ok(None);
             };
             if !current() {
@@ -7696,9 +7690,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // A new login can win between listing accounts and taking the lease.
             // Exclude it and try again, unless the pool ignored an exclusion.
-            if required.is_some_and(|id| id != &lease.account_id) {
+            if own.as_ref().is_some_and(|own| own != &lease.account_id) {
                 self.transport.release_lease(lease.token)?;
-                if req.exclude_accounts.contains(&lease.account_id) {
+                if excluded.contains(&lease.account_id) {
                     return Ok(None);
                 }
                 req.exclude_accounts.push(lease.account_id);
@@ -7859,7 +7853,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<LivePty, String> {
         let account = self.find_account(&lease.account_id)?;
         if initial && let Some(item) = &self.restore {
-            crate::rex::recovery::verify_account(item, &account)?;
+            crate::rex::recovery::verify_account(item, &self.find_account(&item.account)?)?;
         }
         if account.provider != lease.provider
             || (initial
@@ -8078,35 +8072,40 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .ok_or_else(|| format!("harness `{}` not found in the pool", id.0))
     }
 
-    /// Puts the conversation to resume where the leased account's Claude looks for it. It
-    /// was last written under the account it ran on, which may not be the one leased now.
+    /// Puts the conversation to resume where the leased login's client looks for it. It
+    /// was last written under the login it ran on, which may not be the one leased now.
     fn place_resumed_conversation(
         &self,
         resume: &ResumeConversation,
         leased: &AccountRecord,
     ) -> Result<(), String> {
-        if leased.provider != ProviderKind::Claude {
-            return Err("A Claude conversation resumes only on a Claude harness".into());
+        let client = leased.provider;
+        // All Antigravity logins of a Mac use one folder.
+        if client == ProviderKind::Antigravity {
+            return Ok(());
+        }
+        let had = self.find_account(&resume.account).ok();
+        if had.as_ref().is_some_and(|had| had.provider != client) {
+            return Err("Only the client that held a conversation can resume it.".into());
         }
         let profile = |account: &AccountRecord| {
-            provider_config_dir(account, ProviderKind::Claude)
+            provider_config_dir(account, client)
                 .ok_or_else(|| format!("Cannot locate the profile of `{}`", account.id.0))
         };
         let target = profile(leased)?;
-        // A harness removed from the pool since leaves its copy, if any, where it was.
-        let source = match self.find_account(&resume.account) {
-            Ok(account) => profile(&account)?,
-            Err(_) => target.clone(),
+        // A login removed from the pool since leaves its copy, if any, where it was.
+        let source = had.map_or_else(|| Ok(target.clone()), |had| profile(&had))?;
+        let (id, now) = (&resume.id, now_secs());
+        let placement = if client == ProviderKind::Codex {
+            vapor_providers::codex::place_conversation(&source, &target, id, now)?
+        } else {
+            claude::place_conversation(&source, &target, &self.config.cwd, id, now)?
         };
-        let placement = vapor_providers::claude::place_conversation(
-            &source,
-            &target,
-            &self.config.cwd,
-            &resume.id,
-            now_secs(),
-        )?;
         if placement.wrote.is_some() {
             self.placed.replace(Some(placement));
+        }
+        if client == ProviderKind::Codex {
+            return Ok(());
         }
         let carry = ConversationCarry {
             source,
@@ -8271,31 +8270,33 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
             && crate::approvals::default_native_permissions(account.provider, &mut extra);
-        let restoring = self.restore.as_deref().filter(|_| include_initial_prompt);
-        if let Some(item) = restoring {
-            let command = match account.provider {
-                ProviderKind::Claude => "--resume",
-                ProviderKind::Codex => "resume",
-                ProviderKind::Antigravity => "--conversation",
-            };
-            extra.extend([command.into(), item.conversation.clone()]);
-        } else if let Some(resume) = &self.config.resume
-            // A later launch gets the conversation from the switch.
-            && include_initial_prompt
-            && account.provider != ProviderKind::Claude
+        self.placed.replace(None);
+        self.pending_carries.borrow_mut().clear();
+        // A later launch gets the conversation from the switch. What Claude resumes without
+        // a restore is placed below, where its options are complete.
+        let restoring = include_initial_prompt && self.restore.is_some();
+        if include_initial_prompt
+            && (restoring || account.provider != ProviderKind::Claude)
+            && let Some(resume) = self.opens()
         {
+            let had = self.find_account(&resume.account);
+            let had = had.unwrap_or_else(|_| account.clone());
             // Say so here: a client given an unknown id can start a new conversation.
-            if verified_conversation(&self.config, account, resume).is_none() {
+            if !restoring && verified_conversation(&self.config, &had, &resume).is_none() {
                 return Err(format!(
                     "This harness has no saved conversation {}, so nothing was started.",
                     resume.id
                 ));
             }
+            if had.id != account.id {
+                self.place_resumed_conversation(&resume, account)?;
+            }
             let command = match account.provider {
+                ProviderKind::Claude => "--resume",
                 ProviderKind::Codex => "resume",
-                _ => "--conversation",
+                ProviderKind::Antigravity => "--conversation",
             };
-            extra.extend([command.into(), resume.id.clone()]);
+            extra.extend([command.into(), resume.id]);
         }
         // A restore or task reopen carries saved arguments. Only a fresh command
         // can override a choice made later inside the conversation.
@@ -8343,8 +8344,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             vapor_core::dispatch::check_direct_prompt(prompt)?;
             extra.extend(adapter.first_prompt_args(prompt));
         }
-        self.placed.replace(None);
-        self.pending_carries.borrow_mut().clear();
         let next = self.next_conversation.take();
         if next != NextConversation::AsNamed {
             claude::without_conversation(&mut extra);
@@ -8352,10 +8351,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let NextConversation::Running(running) = &next {
             extra.extend(["--resume".into(), running.id.clone()]);
         }
-        // A session opened to resume a conversation resumes it on every launch, as one
-        // whose command line names it does.
+        // A session opened to resume a conversation resumes it on every launch of its own
+        // client, as one whose command line names it does.
         if let Some(resume) = &self.config.resume
             && next != NextConversation::New
+            && !foreign
             && account.provider == ProviderKind::Claude
             && claude::resumed_conversation(&extra).is_none()
             && claude::forked_conversation(&extra).is_none()
@@ -8397,7 +8397,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
         }
-        if restoring.is_none()
+        if !restoring
             && (account.provider == ProviderKind::Claude || self.config.resume.is_some())
             && let Some((_, named)) = claude::resumed_conversation(&extra)
         {
@@ -10812,7 +10812,7 @@ fn verified_conversation(
         host: config.host_id.clone(),
         session: config.session_id.clone(),
         cwd: config.cwd.clone(),
-        account: resume.account.clone(),
+        account: account.id.clone(),
         provider: config.provider,
         profile_key,
         conversation: resume.id.clone(),
@@ -10974,6 +10974,7 @@ mod tests {
     mod approval_input;
     mod continuity;
     mod inbox;
+    mod reopen;
     mod replies;
     mod second_look;
 
@@ -16493,6 +16494,16 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let later = runner.build_spawn_spec(&account, false).unwrap().argv;
             assert!(!later.iter().any(|a| a == id), "{later:?}");
 
+            // Another login of the client opens it, too. Antigravity's logins share a folder.
+            runner.transport.upsert_account(account.clone()).unwrap();
+            let mut next = account.clone();
+            next.id = AccountId("login:b".into());
+            if provider == ProviderKind::Codex {
+                next.config_dir = Some(home.join("next").to_string_lossy().into_owned());
+            }
+            let other = runner.build_spawn_spec(&next, true).unwrap().argv;
+            assert!(other.windows(2).any(|w| w == [command, id]), "{other:?}");
+
             let moved = saved.with_extension("moved");
             fs::rename(&saved, &moved).unwrap();
             match vapor_os::update::symlink(&moved, &saved) {
@@ -18210,15 +18221,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     #[test]
     fn a_resume_stops_if_the_pool_ignores_the_excluded_login() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Antigravity, dir.path().to_string_lossy());
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_string_lossy());
         config.resume = Some(ResumeConversation {
             id: "0198f0aa-1111-7222-8333-444455556666".into(),
-            account: AccountId("agy:b".into()),
+            account: AccountId("codex:b".into()),
         });
-        let mut account = codex_account("agy:a", "A", dir.path(), false);
-        account.provider = ProviderKind::Antigravity;
         let transport = StickyTransport {
-            account,
+            account: codex_account("codex:a", "A", dir.path(), false),
             tier: config.tier,
             requests: Mutex::default(),
             released: Mutex::default(),
