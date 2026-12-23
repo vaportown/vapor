@@ -294,8 +294,8 @@ async fn finish(ctx: &Context, version: &Version) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Says what the running daemon does next: it restarts into the new release once no
-/// session is running.
+/// Says what the running daemon does next: it restarts into the new release once its
+/// own jobs are done.
 async fn report_daemon(version: &Version) {
     let Some(daemon) = daemon_info().await else {
         return;
@@ -303,13 +303,13 @@ async fn report_daemon(version: &Version) {
     if Version::parse(&daemon.version).as_ref() == Some(version) {
         return;
     }
-    match daemon.live_sessions {
+    match daemon.running_jobs {
         Some(0) => println!(
-            "vapord {} restarts into {version} within a few minutes.",
+            "vapord {} restarts into {version} within a minute. Your sessions keep running.",
             daemon.version
         ),
-        Some(live) => println!(
-            "vapord {} keeps running while {live} session(s) are open, then restarts into {version}. Run `vapor daemon restart` to restart it sooner.",
+        Some(jobs) => println!(
+            "vapord {} restarts into {version} when {jobs} job(s) are done. Your sessions keep running.",
             daemon.version
         ),
         None => println!(
@@ -323,9 +323,7 @@ async fn report_daemon(version: &Version) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DaemonInfo {
     pub version: String,
-    /// `None` for a daemon older than self-update.
-    pub live_sessions: Option<u32>,
-    /// Trigger runs and landings the daemon has in progress; `None` for an older daemon.
+    /// Turns of managers and landings in progress; `None` for a daemon older than self-update.
     pub running_jobs: Option<u32>,
     pub update_pending: Option<String>,
 }
@@ -352,7 +350,6 @@ pub(crate) async fn daemon_info() -> Option<DaemonInfo> {
     {
         return Some(DaemonInfo {
             version,
-            live_sessions: meta.live_sessions,
             running_jobs: meta.running_jobs,
             update_pending: meta.update_pending.flatten().map(|p| p.version),
         });
@@ -360,16 +357,9 @@ pub(crate) async fn daemon_info() -> Option<DaemonInfo> {
     let health = client.health_info().await.ok()??;
     Some(DaemonInfo {
         version: health.version,
-        live_sessions: None,
         running_jobs: None,
         update_pending: None,
     })
-}
-
-/// Whether a session in `state` is still running.
-pub(crate) fn is_live(state: vapor_proto::TaskState) -> bool {
-    use vapor_proto::TaskState::*;
-    matches!(state, Launching | Working | Waiting | Idle)
 }
 
 /// A session can start a sibling helper long after the next update. Keep its

@@ -20,7 +20,6 @@ use vapor_events::Trust;
 use vapor_notify::{
     AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
 };
-use vapor_proto::missions::{MissionStatus, MissionWake};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta,
     ExclusiveSlotState, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
@@ -292,44 +291,14 @@ impl DaemonState {
     ) -> PoolFuelHorizon {
         let now = Self::now_secs();
         let accounts = self.snapshot().await.accounts;
-        let demands = self.scheduled_mission_demands(now);
+        let demands = self.scheduled_mission_demands();
         let cfg = fuel_governor_config_from_env();
         evaluate_pool_horizon(&accounts, provider_filter, &demands, &cfg, now)
     }
 
-    fn scheduled_mission_demands(&self, now: u64) -> Vec<ScheduledMissionDemand> {
-        let Some(db) = self.vapor_store_if_open() else {
-            return Vec::new();
-        };
-        let Ok(missions) = db.missions(&self.host_id().0, None, 200, now) else {
-            return Vec::new();
-        };
-        let mut demands = Vec::new();
-        for mission in missions {
-            if mission.status != MissionStatus::Active {
-                continue;
-            }
-            let due_at_secs = if mission.pending_wake {
-                Some(now)
-            } else {
-                match mission.brief.wake {
-                    MissionWake::At { at_secs } => Some(at_secs),
-                    MissionWake::Interval { next_at_secs, .. } => Some(next_at_secs),
-                    MissionWake::Event { .. }
-                    | MissionWake::Question { .. }
-                    | MissionWake::Manual => None,
-                }
-            };
-            if let Some(due_at_secs) = due_at_secs {
-                demands.push(ScheduledMissionDemand {
-                    mission_id: mission.id.clone(),
-                    due_at_secs,
-                    estimated_microfuel: mission.brief.estimate_microfuel,
-                    work_class: mission.pass_work_class(),
-                });
-            }
-        }
-        demands
+    /// None. A mission's next check says nothing about what it will use.
+    fn scheduled_mission_demands(&self) -> Vec<ScheduledMissionDemand> {
+        Vec::new()
     }
 
     /// Loads summarized health metrics for every harness in `accounts` from `vapor-store`.
