@@ -62,6 +62,7 @@ use vapor_providers::completed_turn::{
     read_limit_tail, read_turn_tail,
 };
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
+use vapor_providers::interrupted::CONTINUE_PROMPT;
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure,
     antigravity_limit_still_current, antigravity_turn_failure, claude_session_failure,
@@ -2224,6 +2225,44 @@ impl LivePty {
     /// them that is written counts as a submitted turn for the limit latch.
     fn send_turn(&self, bytes: &[u8], router: &InputRouter, observed: u64) -> io::Result<bool> {
         self.send_turn_while(bytes, router, observed, || true)
+    }
+
+    /// Types the sentence that continues a turn and presses Enter, unless the person has
+    /// a draft, typed meanwhile, or is being asked something.
+    fn continue_the_turn<W: Write>(
+        &mut self,
+        host_out: &mut W,
+        view: &ScreenView,
+        router: &InputRouter,
+        observed: u64,
+        config: &RunnerConfig,
+    ) -> Result<(), String> {
+        if view.dialog.is_some()
+            || view.approval.is_some()
+            || view.folder_question.is_some()
+            || view.person_question()
+            || offers_paid_usage(&self.screen)
+            || shows_draft(to_vt_provider(self.provider), &self.screen)
+        {
+            return Ok(());
+        }
+        let Ok(text) = self.modes.typed_text(CONTINUE_PROMPT) else {
+            return Ok(());
+        };
+        let failed = |e| format!("failed to continue the turn: {e}");
+        if self.send_turn(&text, router, observed).map_err(failed)? {
+            let answer_query = config.answer_status_query;
+            // A client takes an Enter that follows at once as part of the text.
+            self.pump_while(
+                host_out,
+                answer_query,
+                config.pace.enter_delay,
+                |_| false,
+                |_| router.input_current(observed),
+            )?;
+            self.send_turn(b"\r", router, observed).map_err(failed)?;
+        }
+        Ok(())
     }
 
     fn send_turn_while(
@@ -4799,6 +4838,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             consumed_transcript_failures.insert(fid);
                         }
                         router.forget_draft_at(input_at_detection);
+                        // The login stays, so no switch continues the turn that the
+                        // limit cut off. The latch takes this Enter into account.
+                        if action == stage::HandoffAction::Resume {
+                            active.continue_the_turn(
+                                &mut host_out,
+                                &view,
+                                &router,
+                                input_at_detection,
+                                &self.config,
+                            )?;
+                        }
                         limit.set_redeemed(router.enters() + active.enters_written.get());
                         continue;
                     }
@@ -7482,7 +7532,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && let Ok(policy) = ready.recv_timeout(Duration::from_secs(3))
             {
                 self.approval_control.if_current(policy, || {
-                    let prompt = vapor_providers::interrupted::CONTINUE_PROMPT;
+                    let prompt = CONTINUE_PROMPT;
                     spec.argv
                         .extend(adapter_for(lease.provider).first_prompt_args(prompt));
                 });
@@ -16538,21 +16588,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             fs::write(file, format!("{meta}\n")).unwrap();
         }
 
-        // Keep the child and its writable descriptor alive until the reset, even
-        // when the process inspection takes longer than a PTY scheduler tick.
-        let fifo = dir.join("reset");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let reset = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap();
+        let typed = dir.join("typed");
         let descriptor = if open_rollout {
             format!("exec 3>>'{}'", rollout_file.display())
         } else {
@@ -16567,11 +16603,12 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 "#!/bin/bash\n\
                  {descriptor}\n\
                  printf '%s' \"$(< '{limit}')\"\n\
-                 read -r -t 8 < '{fifo}' || exit 8\n\
+                 read -r -t 8 line || exit 8\n\
+                 printf '%s' \"$line\" > '{typed}'\n\
                  printf \"\\033[2J\\033[HContinuing after reset\\r\\n\"\n\
                  exit 0\n",
                 limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT),
-                fifo = fifo.display(),
+                typed = typed.display(),
             ),
         );
 
@@ -16602,16 +16639,6 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 spec
             })
             .with_event_callback(move |ev| {
-                // Let the client resume only after the wrapper accepted the reset.
-                if matches!(
-                    ev,
-                    PoolEvent::LimitHit {
-                        resolved_by_reset: true,
-                        ..
-                    }
-                ) {
-                    writeln!(&reset, "restored").unwrap();
-                }
                 events_cb.lock().unwrap().push(ev);
             })
             .with_claim_reset_callback(move |acc| {
@@ -16639,6 +16666,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         );
         assert_eq!(outcome.active_account_id, AccountId("codex:a".into()));
         assert_eq!(claim_calls.load(Ordering::SeqCst), 1);
+        // The client waits at its limit until somebody types.
+        assert_eq!(fs::read_to_string(&typed).unwrap(), CONTINUE_PROMPT);
         assert!(
             captured.contains("── Earned reset redeemed on Codex A ──"),
             "expected earned reset banner in:\n{captured}"
