@@ -12283,6 +12283,34 @@ exit 8
                 run_claude_pool_and_report(config, &pool, move |facts| {
                     seen.fetch_or(facts.first_answer_at_secs.is_some(), Ordering::SeqCst);
                 });
+            if let (Ok(times), Some(to)) = (
+                fs::read_to_string(dir.join("agy-times")),
+                std::env::var_os("LOOP_TIMES"),
+            ) {
+                let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
+                let recap = received
+                    .lines()
+                    .next()
+                    .is_some_and(vapor_providers::stage::is_recap_prompt);
+                let log = dir.join(
+                    ".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs/transcript.jsonl",
+                );
+                let rows = fs::read_to_string(log).unwrap_or_default();
+                let stamps: Vec<_> = rows
+                    .lines()
+                    .filter_map(|row| {
+                        let row: serde_json::Value = serde_json::from_str(row).ok()?;
+                        Some(row["created_at"].as_str()?.to_owned())
+                    })
+                    .collect();
+                use std::io::Write as _;
+                let mut to = fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(to)
+                    .unwrap();
+                writeln!(to, "{times} recap={recap} stamps={stamps:?}").unwrap();
+            }
             let outcome = result.unwrap();
             let moves = SwapEpoch(pool.len() as u64 - 1);
             assert_eq!(outcome.swap_epoch, moves, "{output}");
@@ -12508,6 +12536,8 @@ perl -MIO::Handle -MPOSIX=strftime -e '
   binmode STDOUT, ":utf8";
   $| = 1;
   sub frame { open my $f, "<:utf8", shift or die; local $/; return scalar <$f> }
+  use Time::HiRes ();
+  my $began = Time::HiRes::time();
   my ($log, $more, $idle, $working, $limit) = (shift, shift, map { frame($_) } @ARGV);
   print $idle;
   sysread(STDIN, my $line, 65536) or exit 4;
@@ -12529,6 +12559,9 @@ perl -MIO::Handle -MPOSIX=strftime -e '
   row("USER_INPUT", "USER_EXPLICIT", "<USER_REQUEST>\n$more\n</USER_REQUEST>");
   row("GENERIC", "MODEL", "Edited readers.txt");
   $rows->flush;
+  open my $times, ">", "agy-times" or die;
+  printf $times "began %.3f rows %.3f", $began, Time::HiRes::time();
+  close $times;
   print $working;
   select undef, undef, undef, 0.3;
   print $limit;
