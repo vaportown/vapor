@@ -5,6 +5,7 @@
 //! daemon's records, and the programs that the clients are, are real. The clock moves by hand.
 
 use super::*;
+use crate::home::actions::Ended;
 use crate::missions::bench::task;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -16,8 +17,8 @@ use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Family, MissionAct};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, BasisPoints, NATIVE_SESSION_FACET, ProviderKind,
-    QuotaWindow, SessionId, UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, LOST_FACET, NATIVE_SESSION_FACET,
+    ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
 };
 use vapor_providers::rex_recovery::{Checkpoint, Options, eligible};
 use vapor_store::missions::NewMission;
@@ -43,6 +44,8 @@ struct World {
     logins: Vec<(&'static str, Option<Secs>)>,
     /// The login of every turn that ran.
     turns: Vec<String>,
+    /// The sessions whose pane Vapor cleared.
+    cleared: Vec<String>,
     /// The folders that the newest turn may read.
     open: Vec<PathBuf>,
     /// A real login, whose own client takes every turn that comes.
@@ -231,6 +234,15 @@ impl Hands for Stand {
         self.world().running.remove(session);
         self.change(session, closed);
         Ok(())
+    }
+
+    fn left(&self, session: &str) -> Option<String> {
+        let task = self.state.get_task(session)?;
+        (ended(&task) == Some(Ended::Lost)).then(|| format!("the pane of {session}"))
+    }
+
+    fn clear(&self, session: &str) {
+        self.world().cleared.push(session.into());
     }
 
     fn say(&self, session: &str, _: &str, text: &str) -> Result<(), String> {
@@ -526,6 +538,15 @@ impl Bed {
         });
         let rows = before.iter().chain([&last]);
         std::fs::write(at, rows.map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+    }
+
+    /// Rex goes away with a session. After that it shows a shell in the session's pane.
+    fn lose(&self, session: &str) {
+        self.stand.world().running.remove(session);
+        self.stand.change(session, |task| {
+            task.state = TaskState::Failed;
+            task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+        });
     }
 
     /// The person closes a pane.
@@ -1120,6 +1141,52 @@ fn a_mission_goes_on_through_all_of_it_and_ends_once_with_its_chat() {
     let archived = notes.iter().filter(|n| n.contains("rchived"));
     assert_eq!(archived.count(), 1, "{notes:?}");
     assert!(bed.db().managed_missions().unwrap().is_empty());
+}
+
+// ---- What a mission leaves in Rex ----
+
+#[test]
+fn after_a_restart_of_rex_only_the_tab_of_a_finished_worker_closes() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let first = bed.worker(&id).session.unwrap();
+    bed.clients([says("w2 has the rest.", bed.now() + DAY, hire())]);
+    bed.finish(&first, "Half of it is done.");
+    bed.wait(60);
+    bed.wait(60);
+    let second = bed.worker(&id).session.unwrap();
+    assert_ne!(first, second);
+    let chat = bed.mission(&id).0.chat.unwrap();
+    for session in [&chat, &first, &second] {
+        bed.lose(session);
+    }
+    bed.run();
+    // It is in use if it is still there, and Vapor doesn't ask twice.
+    bed.wait(60);
+    assert_eq!(bed.stand.world().cleared, [first]);
+    assert_eq!(bed.stand.world().running, HashSet::from([chat, second]));
+}
+
+#[test]
+fn an_archived_mission_clears_the_tabs_of_all_its_sessions() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    // It fails until Vapor leaves it closed, and its pane shows why.
+    for _ in 0..2 {
+        bed.crash(&worker);
+        bed.run();
+    }
+    assert!(matches!(bed.worker(&id).stage, Stage::Ended { .. }));
+    bed.wait(60);
+    assert!(bed.stand.world().cleared.is_empty());
+    let (host, act) = (&bed.desk.state.host_id().0, MissionAct::Archive);
+    bed.db().set_mission(host, &id, act, bed.now()).unwrap();
+    bed.run();
+    bed.wait(60);
+    // The chat still ran, so its pane closes with it.
+    assert_eq!(bed.stand.world().running, HashSet::new());
+    assert_eq!(bed.stand.world().cleared, [worker]);
 }
 
 // ---- The rest ----
