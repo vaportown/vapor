@@ -239,6 +239,26 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
     }
 }
 
+/// Opens a named pipe to write to it. Neither this nor a write waits for a reader: a full pipe
+/// answers [`io::ErrorKind::WouldBlock`].
+pub fn open_pipe(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Without a reader of its own, the open would fail until another one is there.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(crate::unsupported("opening a named pipe"))
+    }
+}
+
 /// Check a credential file on its open descriptor before writing or consuming a secret.
 pub fn owned_private_regular(file: &File) -> io::Result<bool> {
     #[cfg(unix)]
@@ -473,6 +493,22 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn a_named_pipe_never_keeps_its_writer_waiting() {
+        let root = temp("pipe");
+        let path = root.0.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let mut pipe = open_pipe(&path).unwrap();
+        // Nobody reads. A pipe holds a few pages at most.
+        let full = (0..1024).find_map(|_| pipe.write(&[0; 4096]).err());
+        assert_eq!(full.unwrap().kind(), io::ErrorKind::WouldBlock);
+        // It opens no link that somebody else left there.
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_pipe(&link).is_err());
     }
 
     #[test]
