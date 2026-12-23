@@ -344,6 +344,7 @@ fn ran(lines: usize) -> Recent {
         moments: vec![Moment {
             at: NOW - 60,
             kind: MomentKind::Ran,
+            open: false,
             text: "cargo test screen".into(),
             lines: (0..lines).map(line).collect(),
             added: None,

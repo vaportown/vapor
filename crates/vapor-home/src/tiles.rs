@@ -267,17 +267,11 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     }
 }
 
-/// What happened so far. A step that waits for the person's leave hasn't happened yet.
+/// A finished step can have no output. Only the open step at the end can be waiting for leave.
 pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
     let moments = recent.map_or(&[][..], |recent| &recent.moments[..]);
     match moments.split_last() {
-        Some((last, before))
-            if session.state == SessionState::NeedsYou
-                && !is_words(last)
-                && last.lines.is_empty() =>
-        {
-            before
-        }
+        Some((last, before)) if session.state == SessionState::NeedsYou && last.open => before,
         _ => moments,
     }
 }
@@ -490,12 +484,14 @@ fn unmark(line: &str, out: &mut String) {
 
 // ---- Moments ----
 
-const fn verb(kind: MomentKind) -> &'static str {
-    match kind {
+const fn verb(moment: &Moment) -> &'static str {
+    match moment.kind {
         MomentKind::Asked => "You",
         MomentKind::Said => "",
+        MomentKind::Ran if moment.open => "Running",
         MomentKind::Ran => "Ran",
         MomentKind::Read => "Read",
+        MomentKind::Edited if moment.open => "Editing",
         MomentKind::Edited => "Edited",
         MomentKind::Used => "Used",
     }
@@ -558,6 +554,7 @@ fn a_refused_or_failed_tool_names_the_target_in_the_tile_and_preview() {
         let moments = [Moment {
             at: 0,
             kind,
+            open: false,
             text: text.into(),
             lines: vec![vapor_proto::home::MomentLine {
                 kind: LineKind::Failed,
@@ -592,7 +589,7 @@ fn one_row(moment: &Moment, ink: Tone) -> Line {
         return words(ink, plain(&text));
     }
     // Among many tiles, red is for the ones that need someone.
-    step(verb(moment.kind), ink, text).right(outcome(moment, Tone::Dim))
+    step(verb(moment), ink, text).right(outcome(moment, Tone::Dim))
 }
 
 /// The first rows of what an agent said.
@@ -646,7 +643,7 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
     let room = width.saturating_sub(VERB);
     let text = wrap(&moment.text, room - beside.min(room / 2), hang);
     let more = text.len().saturating_sub(LONG);
-    let mut verb = verb(moment.kind);
+    let mut verb = verb(moment);
     let mut rows = Vec::new();
     for row in text.into_iter().take(LONG) {
         rows.push(step(std::mem::take(&mut verb), Tone::Text, row));

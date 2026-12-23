@@ -29,6 +29,20 @@ pub const CODEX_PROFILE_PINS: [&str; 6] = [
     "chatgpt_base_url=\"https://chatgpt.com/backend-api/\"",
 ];
 
+fn profile_command(bin: &str, settings: &[&str]) -> Result<Command, String> {
+    let mut args = Vec::from(CODEX_PROFILE_PINS.map(String::from));
+    args.extend(
+        settings
+            .iter()
+            .flat_map(|&value| ["-c", value])
+            .map(String::from),
+    );
+    crate::codex_options::helper(Path::new(bin), &mut args)?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    Ok(cmd)
+}
+
 const DEFAULT_FIVE_HOUR_SECS: u64 = 18_000;
 const DEFAULT_WEEKLY_SECS: u64 = 604_800;
 const STALE_LOCK_AGE: Duration = Duration::from_secs(120);
@@ -277,8 +291,7 @@ pub fn probe_codex_usage_sync(
     timeout: Duration,
 ) -> Result<CodexRateLimitsReading, String> {
     let deadline = Instant::now() + timeout;
-    let mut cmd = Command::new(codex_bin);
-    cmd.args(CODEX_PROFILE_PINS);
+    let mut cmd = profile_command(codex_bin, &[])?;
     // Match discovery's working directory where it exists. Older rows can name
     // a folder the client has yet to create.
     if let Some(dir) = config_dir.filter(|dir| dir.is_dir()) {
@@ -606,7 +619,10 @@ fn answered(error: String) -> Result<(), String> {
 
 /// What a log or a screen may say when there is no reading. The error itself can repeat what
 /// the client said, and that can name the person.
-pub fn no_reading(error: &str) -> &'static str {
+pub fn no_reading(error: &str) -> &str {
+    if error.starts_with(crate::codex_options::REFUSED) {
+        return error;
+    }
     [
         ("failed to spawn", "Codex didn't start"),
         ("timed out", "Codex took too long to answer"),
@@ -741,8 +757,7 @@ pub fn claim_codex_reset_sync(
         });
     }
 
-    let mut cmd = Command::new(codex_bin);
-    cmd.args(CODEX_PROFILE_PINS);
+    let cmd = profile_command(codex_bin, &[])?;
     let mut client = AppServerClient::launch(cmd, config_dir, deadline)?;
 
     let reading = read_usage_on(&mut client, observed_at_secs, deadline, false)?;
