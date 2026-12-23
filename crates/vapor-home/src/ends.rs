@@ -181,10 +181,10 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
     let logins: Vec<_> = (all.iter().filter(|words| words.len() > 1))
         .map(|words| (Vec::new(), words.clone()))
         .collect();
-    let mut logins = table(&logins, room as u16).into_iter();
+    let mut logins = table(logins, room as u16).into_iter();
     let ends = all.into_iter().map(|words| match words.len() {
         0 => Vec::new(),
-        1 => table(&[(Vec::new(), words)], room as u16)
+        1 => table(vec![(Vec::new(), words)], room as u16)
             .pop()
             .map_or_else(Vec::new, |line| line.right),
         _ => logins.next().map_or_else(Vec::new, |line| line.right),
