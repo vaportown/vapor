@@ -40,6 +40,9 @@ pub enum Tone {
     Caution,
     /// A choice that differs from the default. Amber as well.
     Changed,
+    /// The seconds of a time that is almost up. Amber, too. They change all the time, so they
+    /// are no reason to read the row again.
+    Soon,
     /// The highlighted answer, model, or effort: dark words on orange. Give every answer one
     /// space on each side, highlighted or not: the padding is part of the pill, and the words
     /// never move.

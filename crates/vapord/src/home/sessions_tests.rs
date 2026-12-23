@@ -238,6 +238,7 @@ fn a_session_in_the_queue_waits_for_the_person() {
             detail: None,
             held: None,
             care: false,
+            failed: false,
             reply: vapor_proto::home::Reply::Text,
             since,
             until: None,
