@@ -13,7 +13,7 @@ permissions:
 
 # A lane's newer push replaces its older run. Pushes to rex-first run side by side.
 concurrency:
-  group: lane-${{ github.ref == 'refs/heads/rex-first' && github.sha || github.ref }}
+  group: lane-${{ github.ref == 'refs/heads/rex/ci-speed' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -37,9 +37,9 @@ jobs:
         part: >-
           ${{ fromJSON(format('["lint"{0}{1}{2}{3}]',
           github.ref != 'refs/heads/rex/next' && ', "test-vapor", "test-vapord", "test-providers", "test-rest"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]')) && ', "mac-lint", "mac-rest"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]') || contains(github.event.head_commit.message, '[trial]')) && ', "mac-programs"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) && ', "programs"' || '')) }}
+          (github.ref == 'refs/heads/rex/ci-speed' || contains(github.event.head_commit.message, '[mac]')) && ', "mac-lint", "mac-rest"' || '',
+          (github.ref == 'refs/heads/rex/ci-speed' || contains(github.event.head_commit.message, '[mac]') || contains(github.event.head_commit.message, '[trial]')) && ', "mac-programs"' || '',
+          (github.ref == 'refs/heads/rex/ci-speed' || contains(github.event.head_commit.message, '[trial]')) && ', "programs"' || '')) }}
     steps:
       - &checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -81,29 +81,57 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         timeout-minutes: 8
         continue-on-error: true
-        if: always() && (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]'))
+        if: always() && (github.ref == 'refs/heads/rex/ci-speed' || contains(github.event.head_commit.message, '[trial]'))
         with:
-          name: bin-${{ matrix.part == 'programs' && 'linux' || matrix.part == 'mac-programs' && 'mac' || format('linux-arm-{0}', matrix.part) }}
+          name: try-bin-${{ matrix.part == 'programs' && 'linux' || matrix.part == 'mac-programs' && 'mac' || format('linux-arm-{0}', matrix.part) }}
           path: ${{ runner.temp }}/bin/
           if-no-files-found: ignore
           retention-days: 3
       - name: Pack this build for the lanes
-        if: always() && github.ref == 'refs/heads/rex-first'
+        if: always() && github.ref == 'refs/heads/rex/ci-speed'
         run: bash scripts/lane.sh pack
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         timeout-minutes: 8
         continue-on-error: true
-        if: always() && github.ref == 'refs/heads/rex-first'
+        if: always() && github.ref == 'refs/heads/rex/ci-speed'
         with:
-          name: base-${{ matrix.part }}
+          name: try-base-${{ matrix.part }}
           path: ${{ runner.temp }}/base.tar.zst
           compression-level: 0
           retention-days: 3
 
+  old:
+    name: Old lists ${{ matrix.machine }}
+    if: contains(github.event.head_commit.message, '[old]')
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-latest, macos-latest]
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Lists of the parts as they were
+        run: |
+          mkdir -p "$RUNNER_TEMP/lists"
+          list() { cargo test "$@" -- --list >> "$RUNNER_TEMP/lists/list.txt" 2>&1 && cargo test "$@" -- --list --ignored >> "$RUNNER_TEMP/lists/ignored.txt" 2>&1; }
+          if [[ "$RUNNER_OS" == macOS ]]; then list --workspace; else
+            dpkg -s libsqlite3-dev >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -qq -y libsqlite3-dev)
+            list --package=vapord --package=vapor-store
+            list --workspace --exclude=vapord --exclude=vapor-store
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: old-${{ matrix.machine }}
+          path: ${{ runner.temp }}/lists/
+          retention-days: 2
+
   trial:
     name: Lane trial-${{ matrix.machine }}-${{ matrix.shard }}
     needs: part
-    if: ${{ !cancelled() && (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) }}
+    if: ${{ !cancelled() && (github.ref == 'refs/heads/rex/ci-speed' || contains(github.event.head_commit.message, '[trial]')) }}
     # A journey that fails doesn't fail the check until the journeys are complete.
     continue-on-error: true
     runs-on: ${{ matrix.runner }}
@@ -112,9 +140,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { machine: mac, runner: macos-latest, bins: bin-mac, shard: 1, of: 1 }
-          - { machine: linux, runner: ubuntu-latest, bins: bin-linux, shard: 1, of: 1 }
-          - { machine: linux-arm, runner: ubuntu-24.04-arm, bins: bin-linux-arm-*, shard: 1, of: 1 }
+          - { machine: mac, runner: macos-latest, bins: try-bin-mac, shard: 1, of: 1 }
+          - { machine: linux, runner: ubuntu-latest, bins: try-bin-linux, shard: 1, of: 1 }
+          - { machine: linux-arm, runner: ubuntu-24.04-arm, bins: try-bin-linux-arm-*, shard: 1, of: 1 }
     env:
       VAPOR_TRIAL_CACHE: ${{ github.workspace }}/target/trial-cache
     steps:
