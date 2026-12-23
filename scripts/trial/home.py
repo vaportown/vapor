@@ -264,11 +264,13 @@ class Home:
         self.app = until(connect, lambda: "Rex didn't start: " + self.log("rex"))
 
     def start_daemon(self):
+        token = self.root / ".local/share/vapor/local-token"
+        old = token.read_text() if token.exists() else None  # It listens a moment before it writes the new one.
         self.start("vapord", "vapord", "--listen", f"127.0.0.1:{self.port}", "--socket", f"{self.x}/d.sock", "--state", f"{self.root}/.config/vapor/pool.json")
 
         def answers():
             with socket.socket(socket.AF_UNIX) as s:
-                return s.connect_ex(f"{self.x}/d.sock") == 0 and (self.root / ".local/share/vapor/local-token").exists()
+                return s.connect_ex(f"{self.x}/d.sock") == 0 and token.exists() and token.read_text() != old
         until(answers, lambda: "The daemon didn't start: " + self.log("vapord"))
 
     def free_reset(self, client_folder, login="claude:ana-example", days=8):
