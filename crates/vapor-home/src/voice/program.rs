@@ -14,7 +14,7 @@ use std::process::Command;
 use vapor_os::{host, paths, private_file};
 
 /// Empty in a build without it. `build.rs` puts it there.
-const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-voice"));
+pub(super) const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-voice"));
 
 /// What starts the program, or one sentence that says why nothing can listen here.
 pub(super) fn command() -> Result<Command, String> {
@@ -62,7 +62,7 @@ fn folder() -> Option<PathBuf> {
 
 /// Puts `program` into `folder`, unless it lies there already. The old one of another version
 /// goes away, and one that runs keeps running.
-fn place(folder: &Path, program: &[u8]) -> io::Result<PathBuf> {
+pub(super) fn place(folder: &Path, program: &[u8]) -> io::Result<PathBuf> {
     let path = folder.join("vapor-voice");
     let mut there = Vec::new();
     let read = private_file::open_regular(&path).and_then(|mut f| f.read_to_end(&mut there));

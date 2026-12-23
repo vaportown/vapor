@@ -1187,6 +1187,77 @@ mod tests {
         }
     }
 
+    /// The program that this build carries, with Apple's recognizer and a voice of this Mac.
+    #[cfg(voice_inside)]
+    #[test]
+    fn the_real_program_hears_a_recorded_prompt_with_a_pause_in_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let said = Command::new("say")
+            .args(["--file-format=WAVE", "--data-format=LEI16@22050"])
+            .args([
+                "-o",
+                "prompt.wav",
+                "Open the website folder. [[slnc 2000]] Then write a test for the footer.",
+            ])
+            .current_dir(folder.path())
+            .status();
+        assert!(said.unwrap().success());
+        program::place(folder.path(), program::PROGRAM).unwrap();
+        let place = folder.path().to_owned();
+        let program = move || {
+            let mut command = Command::new(vapor_os::process::posix_shell().unwrap());
+            let script = "echo $$ >number; exec ./vapor-voice --sound prompt.wav";
+            command.args(["-c", script]).current_dir(&place).env_clear();
+            Ok(command)
+        };
+        let (into, looks) = mpsc::channel();
+        let wake = move || {
+            let _ = into.send(());
+        };
+        let voice = Voice::with(Some(Box::new(program)), wake, patient());
+        // Waits for a word, also in the draft when it needn't stay. Answers with all that stays.
+        let mut words = String::new();
+        let mut hears = |word: &str, stays: bool| {
+            loop {
+                for heard in voice.heard() {
+                    match heard {
+                        Heard::Words(text) => words += &fitted(&words, &text.to_lowercase(), ""),
+                        Heard::Over => {}
+                        Heard::Failed(why) => panic!("{why}"),
+                    }
+                }
+                let now = voice.now();
+                if words.contains(word) || !stays && now.draft.contains(word) {
+                    return words.clone();
+                }
+                let more = looks.recv_timeout(Duration::from_secs(20));
+                assert!(more.is_ok(), "no {word} in {words}, {now:?}");
+            }
+        };
+
+        voice.start();
+        hears("folder", false);
+        voice.pause();
+        let first = hears("folder", true);
+        assert!(
+            first.contains("website") && !first.contains("test"),
+            "{first}"
+        );
+        voice.resume();
+        let loud = |now: &Now| now.levels.iter().any(|level| *level > 2);
+        until(&voice, &looks, loud);
+        hears("footer", false);
+        voice.finish();
+        let all = hears("footer", true);
+        assert!(all.starts_with(&first) && all.contains("test"), "{all}");
+        until(&voice, &looks, |now| now.state == State::Off);
+
+        voice.start();
+        until(&voice, &looks, |now| now.state == State::Listening);
+        let number = std::fs::read_to_string(folder.path().join("number")).unwrap();
+        closed(voice, number.trim());
+    }
+
     #[test]
     fn an_escape_before_the_program_runs_starts_none() {
         let folder = tempfile::tempdir().unwrap();
