@@ -26,8 +26,16 @@ restore() { # part
   echo "Started from $base. Files changed since then: $(git diff --name-only "$base" HEAD | wc -l)"
 }
 
+# Call it when every part of this build is of this commit.
+complete() { git rev-parse HEAD > target/.lane-complete; }
+
 pack() {
+  # A build that stopped halfway still holds parts of older commits, and cargo would take them for new.
+  if [[ "$(cat target/.lane-complete 2>/dev/null)" != "$(git rev-parse HEAD)" ]]; then
+    echo "This run did not compile everything. The last saved build stays."; return 0
+  fi
   git rev-parse HEAD > target/.lane-base
+  rm -rf target/release # Only some runs build it.
   tar -cf - -C "$HOME" "${PWD#"$HOME"/}/target" .cargo/registry/cache .cargo/registry/index |
     zstd -T0 -3 -q -o "$RUNNER_TEMP/base.tar.zst"
   ls -lh "$RUNNER_TEMP/base.tar.zst"
@@ -70,8 +78,10 @@ step() { # name, command...
 # The times of the new screen, which say nothing in a debug build.
 speed() {
   [[ "${MESSAGE:-}" == *"[speed]"* ]] || return 0
-  step speed cargo test --release -p vapor-home -- --ignored --nocapture
-  grep -oE 'PERF_METRIC .*|The system needed .*' "$RUNNER_TEMP/speed.log" >> "$out"
+  local code=0
+  step speed cargo test --release -p vapor-home -- --ignored --nocapture || code=1
+  grep -oE 'PERF_METRIC .*|The system needed .*' "$RUNNER_TEMP/speed.log" >> "$out" || true
+  return "$code"
 }
 
 case "$1" in
@@ -80,26 +90,33 @@ case "$1" in
   lint)
     : > "$out"; failed=0
     step fmt cargo fmt --all -- --check || failed=1
-    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code || failed=1
+    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code && complete || failed=1
     exit "$failed" ;;
   mac)
-    : > "$out"
+    : > "$out"; failed=0
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code
-    step tests-mac cargo test --workspace --no-fail-fast
-    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor
-    step restart python3 scripts/test-daemon-restart.py target/debug
-    speed ;;
+    step build-mac cargo test --workspace --no-run --message-format=short
+    complete
+    step tests-mac cargo test --workspace --no-fail-fast || failed=1
+    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
+    step restart python3 scripts/test-daemon-restart.py target/debug || failed=1
+    speed || failed=1
+    exit "$failed" ;;
   test-daemon)
     : > "$out"; which=("${daemon[@]/#/--package=}")
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
+    complete
     step tests-daemon cargo test "${which[@]}" --no-fail-fast ;;
   test-client)
-    : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}")
+    : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}"); failed=0
     step build-client cargo test "${which[@]}" --no-run --message-format=short
-    step tests-client cargo test "${which[@]}" --no-fail-fast
+    complete
+    step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
-    step look cargo run -q -p vapor-home --example look -- --all "$RUNNER_TEMP/look"
-    speed ;;
+    # The tests have built this program already, with the same features as everything else.
+    step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1
+    speed || failed=1
+    exit "$failed" ;;
   lean)
     : > "$out"
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none

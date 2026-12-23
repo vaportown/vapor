@@ -195,6 +195,33 @@ async fn a_session_is_read_at_most_twice_a_second() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pause_follows_a_turn_that_took_long() {
+    let bed = Bed::new().await;
+    let mut eyes = Eyes::new(&bed.state, None);
+    bed.look(None, &["a"]);
+    eyes.due().await;
+    tokio::time::advance(PACE * 3).await;
+    assert_eq!(eyes.news().await.len(), 1);
+    let read = Instant::now();
+    eyes.due().await;
+    assert!(read.elapsed() >= PACE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_comes_into_view_goes_first() {
+    let bed = Bed::new().await;
+    let mut eyes = Eyes::new(&bed.state, None);
+    bed.look(None, &["a", "c"]);
+    eyes.due().await;
+    eyes.news().await;
+    tokio::time::advance(PACE).await;
+    bed.look(None, &["a", "b", "c"]);
+    eyes.due().await;
+    assert_eq!(eyes.turn.len(), 3);
+    assert_eq!(eyes.turn.last().unwrap(), "b");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_session_that_moves_goes_on_with_its_new_record() {
     let bed = Bed::new().await;
     let mut screen = Screen::open(&bed, None).await;
@@ -259,11 +286,7 @@ async fn words_leave_the_memory_with_the_tile() {
     let mut eyes = Eyes::new(&bed.state, None);
     bed.look(None, &["a", "b"]);
     eyes.due().await;
-    let mut news = eyes.news().await;
-    while news.len() < 2 {
-        eyes.due().await;
-        news.extend(eyes.news().await);
-    }
+    assert_eq!(eyes.news().await.len(), 2);
     assert_eq!(eyes.all().len(), 2);
     bed.look(None, &["b"]);
     eyes.due().await;
