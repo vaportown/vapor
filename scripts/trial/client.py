@@ -430,6 +430,7 @@ class Client:
         self.code, self.size = None, None
         self.hook, self.slow = None, 0
         self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
+        self.columns, self.moves, self.framed = [], False, False
         if NAME == "claude" and not self.old:
             self.title = read(f"{X}/title.json", "")  # As if the person had typed /rename.
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
@@ -909,7 +910,7 @@ class Client:
         pick = "❯" if NAME == "claude" else "›" if NAME == "codex" else ">"
         rows = [f"{pick if i == self.pointer else ' '} {i + 1}. {c}" for i, c in enumerate(self.choices())]
         if NAME == "claude":
-            return ["─" * w, " Bash command"] + ([f" {why}"] if why else []) + ["", dots] + [f" {c}" for c in command] + [
+            return ["─" * w, " Bash command"] + ([f" {why}"] if why else []) + ["", dots] + [f" {'│ ' * (len(command) > 1)}{c}" for c in command] + [
                 dots, "", " Do you want to proceed?"] + [f" {r}" for r in rows] + ["", " tab to amend · esc to cancel"]
         if NAME == "codex":
             return ["  Would you like to run the following command?", ""] + ([f"  Reason: {why}", ""] if why else []) + [
@@ -949,6 +950,7 @@ class Client:
             w, h = 80, 24
         lines, panel = self.rows(w)
         if NAME == "claude":
+            panel = self.cut(panel, h if self.whole else h - 1) if self.menu else panel
             return self.fill([line[:w] for line in lines], [line[:w] for line in panel], w, h) if self.whole else self.go_on([line[:w] for line in lines + panel], w, h)
         lines = [line[:w] for line in lines + panel][-h:]
         # Like the real clients: a frame is one unit, and only the lines that differ are written.
@@ -964,6 +966,12 @@ class Client:
             self.last = ((w, h), lines)
             self.put(f"\x1b[?2026h{body}\x1b[{len(lines)};1H\x1b[?2026l")
 
+    def cut(self, panel, room):
+        """A request of Claude that is taller than the terminal shows its end, and how many rows are missing."""
+        foot = 1 if self.whole or not self.title else 2
+        body, keep = panel[:-foot - 1], max(0, room - foot - 1)
+        return panel if len(panel) <= room else [*body[len(body) - keep:], f" ↑ {len(body) - keep} more lines", *panel[-foot:]]
+
     def put(self, text):
         data = text.encode()
         while data:
@@ -973,37 +981,45 @@ class Client:
         """The row and the column where Claude leaves it: at the pointer of a question, or behind the draft."""
         row = max((i for i, line in enumerate(lines) if line.lstrip().startswith("❯")), default=len(lines) - 1)
         if self.question or self.menu or self.limited and self.pointer >= 0:
-            return row, 3
+            return row, lines[row].find("❯") + 1 or 1
         box = self.box(w)
         return row + len(box) - 1, min(w, len(box[-1]) + 1)
 
     def fill(self, lines, panel, w, h):
-        """The screen that takes the whole terminal: the conversation at the top, the panel at the bottom, and an empty row below it.
-        A frame is one unit, with the letters that differ. When a panel gets smaller, its rule moves down with the rows below it. A new size
-        erases row by row first."""
-        room = max(0, h - 1 - len(panel))
+        """The screen that takes the whole terminal: the conversation at the top, the panel down to the last row. A frame is one unit, and
+        only the letters that differ are written. If the terminal has told the truth about its cursor, the rule of a panel that gets smaller
+        moves down first, by one delete and one insert. Who can't follow that has a wrong picture from then on."""
+        room = max(0, h - len(panel))
         lines = ["", *lines][-room:] if room else []
-        lines = (lines + [""] * (room - len(lines)) + panel + [""])[-h:]
+        lines = (lines + [""] * (room - len(lines)) + panel)[-h:]
         size, old = self.last or ((w, h), [""] * h)
         body, split, self.split = "", self.split, room
+        y, x = -1, 0  # Where the cursor is, if that is known.
         if size != (w, h):
-            body, old = "\x1b[H" + "\x1b[2K\x1b[1B" * h, [""] * h
-        elif 0 < split < room and old[split][:9] == "▔" * 9 == lines[room][:9]:
+            body, old, y = "\x1b[2J\x1b[H", [""] * h, 0
+        elif self.moves and 0 < split < room < h and old[split][:9] == "▔" * 9 == lines[room][:9]:
             n = room - split
-            body = f"\x1b[{split + 2}H\x1b[{n}M\x1b[A\x1b[{n}L"
+            body, y = f"\x1b[{split + 2}H\x1b[{n}M\x1b[A\x1b[{n}L", split
             old = old[:split] + [""] * n + [old[split]] + old[split + 1 + n:]
+            note("moves rows", rows=n)
         for i, (line, was) in enumerate(zip(lines, old)):
             if line != was:
-                same = len(os.path.commonprefix([line, was]))
-                body += f"\x1b[{i + 1};{same + 1}H{line[same:]}" + "\x1b[K" * (len(line) < len(was))
+                same = len(os.path.commonprefix([line, was]).rstrip(" ") and os.path.commonprefix([line, was]))
+                if same or i < y or y < 0:
+                    body += f"\x1b[{i + 1};{same + 1}H" if same else f"\x1b[{i + 1}H"
+                elif i > y:
+                    body += "\r" * (x > 0) + (f"\x1b[{i - y}B" if i - y > 1 else "\x1b[B")
+                body += line[same:] + "\x1b[K" * (len(line) < len(was))
+                y, x = i, len(line)
         if body:
             self.last = (w, h), lines
             row, column = self.cursor(lines, w)
             self.put(f"\x1b[?2026h{body}\x1b[{row + 1};{column}H\x1b[?2026l")
 
     def go_on(self, lines, w, h):
-        """The classic screen knows no row by its number. It goes back to the first row that differs and writes from there on. What has left
-        the terminal at the top doesn't come back: a change up there writes everything again, and so does a new size."""
+        """The classic screen knows no row by its number. It goes back to the first row that differs and writes from there on, in one frame if
+        the terminal knows frames. What has left the terminal at the top doesn't come back: a change up there writes everything again, and so
+        does a new size."""
         lines = [*lines, ""]
         size, old = self.last or ((w, h), [])
         if (size, old) == ((w, h), lines):
@@ -1020,12 +1036,14 @@ class Client:
         row, column = self.cursor(lines, w)
         self.top = max(self.top, len(lines) - h)
         self.at = max(row, self.top)
-        self.put(f"{data}\x1b[{column}G{self.up(len(lines) - 1 - self.at)}")
+        data += f"\x1b[{column}G{self.up(len(lines) - 1 - self.at)}"
+        self.put(f"\x1b[?2026h{data}\x1b[?2026l" if self.framed else data)
 
     def ask_terminal(self):
-        """After its first frame Claude asks for the terminal's name and whether it takes reports. Then it writes some signs into the row of
-        the cursor to learn how wide they are, and draws that row again."""
-        self.put("\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c")
+        """After its first frame Claude asks for the terminal's name, and whether it takes reports and frames. Then it writes some signs into
+        the row of the cursor and asks after each where the cursor is. It draws that row again, and only if all answers are true it moves rows
+        later."""
+        self.put("\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c\x1b[?2026$p\x1b[c")
         (w, _), lines = self.last
         row, column = self.cursor(lines, w)
         signs = "".join(f"\x1b[16G {sign}\x1b[6n" for sign in "─ é ❤️ 1️⃣ 🇯🇵 👩🏽‍❤️‍💋‍👨🏿 🥱 🫠 🩷 🫩 🫪".split())
@@ -1262,6 +1280,12 @@ class Client:
             m = re.match(r"\x1b(\[[0-9;:<>=?]*[ -/]*[@-~]|O.|[\]_P].*?(\x07|\x1b\\))", s, re.S)
             if m:
                 self.reports = self.reports or m[0].startswith("\x1b]7501;?:")
+                self.framed = self.framed or re.fullmatch(r"\x1b\[\?2026;[123]\$y", m[0]) is not None
+                if place := re.fullmatch(r"\x1b\[\d+;(\d+)R", m[0]):
+                    self.columns.append(int(place[1]))
+                    self.moves = self.columns == [18] * 2 + [19] * 9 + [20, 17]
+                    if len(self.columns) == 13:
+                        note("terminal", columns=self.columns, moves=self.moves, framed=self.framed)
                 self.keys = s[m.end():]
                 continue
             if re.fullmatch(r"\x1b(\[[0-9;:<>=?]*[ -/]*|[\]_P].*)", s, re.S):

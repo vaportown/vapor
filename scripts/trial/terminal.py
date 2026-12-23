@@ -161,10 +161,6 @@ class Screen:
                 self.csi("", "0", "", "K")
                 for y in range(self.y + 1, self.rows):
                     self.grid[y] = [(" ", self.plain)] * self.cols
-        elif not mark and end in "LM":
-            rows = [[(" ", self.plain)] * self.cols for _ in range(min(one, self.rows - self.y))]
-            below = self.grid[self.y:]
-            self.grid[self.y:] = (rows + below)[:len(below)] if end == "L" else below[len(rows):] + rows
         elif not mark and not middle and end == "m":
             self.sgr(args)
         elif not mark and end in "ABCD":

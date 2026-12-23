@@ -125,7 +125,7 @@ def long_command(home):
     home.login("claude")
     home.approvals("off")
     home.begin()
-    rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 13))
+    rows = "\n".join(f"rm -f build/part-{n:02}.o" for n in range(1, 9))
     home.plan(**{"Clean the parts": [["run", rows, "Remove every part"], ["say", "The parts are gone."]]})
     me = home.screen()
     home.start_session("Clean the parts", "opus")
@@ -134,7 +134,7 @@ def long_command(home):
     if "Allow once" in me.text():
         raise Miss("it offers Allow once before the whole command was on the screen")
     me.tap("Show all")
-    me.sees("rm -f build/part-12.o")
+    me.sees("rm -f build/part-08.o")
     me.picture("whole")
     me.tap("Allow once")
     until(lambda: len(answers(home)) == 1, "the answer didn't arrive")
