@@ -16,7 +16,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use vapor_search::{SearchIndex, history};
+use vapor_search::history;
 
 #[path = "automatic_summaries.rs"]
 pub(crate) mod automatic;
@@ -149,20 +149,9 @@ async fn forget(
     if !history::valid_session(&req.session_id) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(path) = state.database_path().map(|p| history::path(&p)) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let host = state.host_id().0.clone();
-    let result = crate::blocking::run(move || {
-        SearchIndex::open_history(&path, true)?.history_forget(&host, &req.session_id)
-    })
-    .await;
-    match result {
-        Ok(Ok(removed)) => {
-            crate::home::touch(&state);
-            Json(json!({"removed":removed})).into_response()
-        }
-        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    match crate::home::sessions::withdraw(&state, req.session_id, None).await {
+        Ok(removed) => Json(json!({"removed":removed})).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 #[cfg(test)]
@@ -171,6 +160,7 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
+    use vapor_search::SearchIndex;
 
     #[tokio::test]
     async fn summary_check_is_confined_to_the_calling_live_session() {
@@ -516,6 +506,128 @@ mod tests {
             assert_eq!(response.status(), status);
             if status == StatusCode::OK {
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn forgetting_restores_the_first_title_and_keeps_a_later_name_after_restart() {
+        use crate::home::sessions;
+        use vapor_app_core::presenter::trail_session_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = dir.path().join("pool.json");
+        let daemon = || {
+            DaemonState::new(RoutingPolicy::default(), Some(pool.clone()), None)
+                .with_host_id(vapor_proto::HostId("fixture".into()))
+                .with_home_dir(dir.path().to_owned())
+        };
+        let state = daemon();
+        let native = "11111111-1111-1111-1111-111111111111";
+        let session = trail_session_id("claude", native).unwrap();
+        let host = &state.host_id().0;
+        let path = history::path(&state.database_path().unwrap());
+        let index = SearchIndex::open_history(&path, true).unwrap();
+        for id in ["open", "renamed", "closed"] {
+            let task = serde_json::from_value(json!({
+                "id": id, "title": "Original name", "host_id": host, "prompt": "",
+                "provider": "claude", "cwd": "", "project": "books", "rex_session": "",
+                "state": if id == "closed" { "exited" } else { "working" },
+                "headline": "", "created_at_secs": 1, "updated_at_secs": 2,
+                "facets": {vapor_proto::NATIVE_SESSION_FACET: {"provider": "claude", "id": native}}
+            }))
+            .unwrap();
+            state.hold_tasks().upsert(task);
+        }
+        let exchange = |turn: u64| format!("e_{turn:024x}");
+        for turn in [1, 2] {
+            let source = history::DigestSource {
+                session_id: session.clone(),
+                exchange_id: exchange(turn),
+                source_revision: format!("{turn:064x}"),
+                turn,
+                previous_exchange_id: (turn > 1).then(|| exchange(turn - 1)),
+                member_exchange_ids: vec![exchange(turn)],
+                local_status: None,
+                started_at_secs: turn,
+                project: None,
+            };
+            let history::DigestState::Ready {
+                generation,
+                expected_previous_revision,
+                ..
+            } = index.prepare_digest(host, &source).unwrap()
+            else {
+                panic!()
+            };
+            let text = history::DigestText {
+                short_turn: "Reviewed the page.".into(),
+                chapter: history::ChapterText {
+                    title: format!("Zircon chapter {turn}"),
+                    summary: "Reviewed both editions.".into(),
+                },
+                finalized: None,
+            };
+            index
+                .commit_digest(host, &source, generation, expected_previous_revision, text)
+                .unwrap();
+            for id in ["open", "renamed", "closed"] {
+                sessions::summarized(&state, id).await;
+                assert_eq!(
+                    state.get_task(id).unwrap().title,
+                    format!("Zircon chapter {turn}")
+                );
+            }
+        }
+        assert!(
+            state
+                .retitle("renamed", "Zircon chapter 2", "My name".into())
+                .await
+        );
+        // The title came from the earlier conversation, even after a switch.
+        state
+            .change_session("open", |task| {
+                task.facets
+                    .get_mut(vapor_proto::NATIVE_SESSION_FACET)
+                    .unwrap()["id"] = json!("22222222-2222-2222-2222-222222222222");
+            })
+            .await;
+        let state = daemon();
+        state.reload_tasks();
+        assert!(!sessions::search(&state, "zircon").0.is_empty());
+        state.set_local_token("owner-fixture".into());
+        let app = crate::http::router(state.clone());
+        for (sid, status) in [
+            ("bad", StatusCode::BAD_REQUEST),
+            (session.as_str(), StatusCode::OK),
+            (session.as_str(), StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/history/forget")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer owner-fixture")
+                .body(Body::from(json!({"session_id":sid}).to_string()))
+                .unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        }
+        sessions::summarized(&state, "closed").await;
+        let restarted = daemon();
+        restarted.reload_tasks();
+        for reader in [&state, &restarted] {
+            assert!(sessions::search(reader, "zircon").0.is_empty());
+            assert!(sessions::read(reader, &[]).2.is_empty());
+            for id in ["open", "closed", "renamed"] {
+                let task = reader.get_task(id).unwrap();
+                assert_eq!(
+                    task.title,
+                    if id == "renamed" {
+                        "My name"
+                    } else {
+                        "Original name"
+                    }
+                );
+                assert!(!serde_json::to_string(&task).unwrap().contains("Zircon"));
             }
         }
     }

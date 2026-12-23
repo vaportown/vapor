@@ -1238,6 +1238,18 @@ impl DaemonState {
 
     /// Gives a session a new title, unless its title changed after `old` was read.
     pub(crate) async fn retitle(&self, id: &str, old: &str, title: String) -> bool {
+        self.retitle_from(id, old, title, None).await
+    }
+
+    const CHAPTER_TITLE: &str = "vapor.chapter_title";
+
+    pub(crate) async fn retitle_from(
+        &self,
+        id: &str,
+        old: &str,
+        title: String,
+        source: Option<&str>,
+    ) -> bool {
         let task = {
             let Ok(mut tasks) = self.inner.tasks.write() else {
                 return false;
@@ -1245,6 +1257,19 @@ impl DaemonState {
             let Some(mut task) = tasks.get(id).filter(|task| task.title == old) else {
                 return false;
             };
+            if let Some(source) = source {
+                // A later turn can revise the same chapter many times. Save the
+                // name before the first revision, never another generated title.
+                let previous = match task.facets.get(Self::CHAPTER_TITLE) {
+                    Some(saved) if saved["generated"] != old => return false,
+                    Some(saved) => saved["previous"].as_str().unwrap_or(old),
+                    None => old,
+                };
+                let saved = serde_json::json!({
+                    "source": source, "previous": previous, "generated": title,
+                });
+                task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
+            }
             task.title = title;
             tasks.upsert(task.clone());
             task
@@ -1255,6 +1280,47 @@ impl DaemonState {
             eprintln!("vapord: could not save a session's new title: {err}");
         }
         true
+    }
+
+    pub(crate) async fn restore_titles(&self, source: &str) -> io::Result<()> {
+        let changed = {
+            let mut tasks = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store poisoned"))?;
+            let mut changed = Vec::new();
+            for task in tasks.records() {
+                let Some(saved) = task.facets.get(Self::CHAPTER_TITLE) else {
+                    continue;
+                };
+                if saved["source"] != source
+                    || task.host_id.as_ref().is_some_and(|id| id != self.host_id())
+                {
+                    continue;
+                }
+                let mut task = task.clone();
+                task.facets.remove(Self::CHAPTER_TITLE);
+                if saved["generated"] == task.title
+                    && let Some(previous) = saved["previous"].as_str()
+                {
+                    task.title = previous.to_owned();
+                }
+                changed.push(task);
+            }
+            for task in &changed {
+                tasks.upsert(task.clone());
+            }
+            changed
+        };
+        if !changed.is_empty() {
+            self.wake_titles();
+            for task in changed {
+                self.publish_if_present(task);
+            }
+        }
+        // A retry may have nothing left to change in memory after a failed flush.
+        self.persist_tasks().await
     }
 
     /// Lists known local git repositories under `~/src`, those where a session runs first.
