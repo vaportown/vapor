@@ -465,7 +465,9 @@ pub enum Pane {
     Never(String),
     /// No login has room for its model at the moment. Ask again later, under the same key.
     Later(String),
-    /// A failing Git or a full disk stopped this attempt before it reached Rex.
+    /// A local problem stopped this attempt before it reached Rex. The daemon couldn't
+    /// find a working Vapor wrapper, find the folder, prepare a Git worktree, or open
+    /// the start receipt. Retry under the same key after a minute.
     Stuck(String),
 }
 

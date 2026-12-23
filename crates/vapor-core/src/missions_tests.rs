@@ -1199,6 +1199,22 @@ fn a_worker_without_a_login_waits_and_the_manager_hears_of_it_once() {
 }
 
 #[test]
+fn the_stuck_pane_docs_cover_a_missing_wrapper_or_folder() {
+    let source = include_str!("missions.rs");
+    let (before, _) = source.split_once("Stuck(String)").unwrap();
+    let docs: String = before
+        .trim_end()
+        .lines()
+        .rev()
+        .take_while(|line| line.trim_start().starts_with("///"))
+        .collect();
+    assert!(
+        docs.contains("wrapper") && docs.contains("folder"),
+        "{docs}"
+    );
+}
+
+#[test]
 fn workers_that_git_holds_up_try_again_each_minute_and_look_at_the_folder_first() {
     let mut bed = Bed::checked();
     bed.act(Author::Chat, start("Fix it.")).unwrap();
