@@ -393,9 +393,7 @@ impl LivePty {
                 .recv_timeout(deadline.saturating_duration_since(now).min(POLL_INTERVAL))
             {
                 Ok(PtyEvent::Output(chunk)) => {
-                    host_out
-                        .write_all(&chunk)
-                        .and_then(|()| host_out.flush())
+                    self.show(host_out, &chunk)
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
                     self.absorb_observing(&chunk, answer_query, &mut |pty| {

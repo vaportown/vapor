@@ -360,6 +360,11 @@ pub fn read_approval_request_lines(
                 .chain(&context.input_question)
         }))
         .any(|text| text.chars().any(hides_text));
+    // The readers keep no more than this of a text, so the rest of it can be missing.
+    let mut texts = std::iter::once(&request.summary).chain(&request.reason);
+    if texts.any(|text| text.chars().count() >= MAX_TEXT) {
+        request.unclear = request.unclear.or(Some(CUT_SHORT));
+    }
     if hidden && !request.only_its_end() {
         request.unclear = Some(HIDDEN_TEXT);
     }
@@ -3460,6 +3465,32 @@ mod tests {
             claude_bash("Bash command", &rows).unwrap().unclear,
             Some(CUT_SHORT)
         );
+    }
+
+    // Regression: the end of a long tool call was missing without a word, so a judge could
+    // allow what it had never read.
+    #[test]
+    fn a_request_of_which_vapor_keeps_only_a_part_is_unclear() {
+        let long = ["a row of a page that somebody wrote on a long day"; 400];
+        let dashes = "╌".repeat(40);
+        for (rows, unclear) in [(&long[..300], None), (&long[..], Some(CUT_SHORT))] {
+            let tool = ["notes — Create Page: (MCP)", dashes.as_str()];
+            let claude = claude_dialog(
+                "Tool use",
+                &[&tool[..], rows, &tool[1..]].concat(),
+                "Do you want to proceed?",
+                &[],
+            );
+            assert_eq!(claude.unwrap().unclear, unclear);
+            let tool = ["Requesting permission for:", "  notes/create_page"];
+            let antigravity = antigravity_dialog(
+                "Tool call",
+                &[&tool[..], rows].concat(),
+                "Allow calling this tool?",
+                "Yes, allow tool call",
+            );
+            assert_eq!(antigravity.unwrap().unclear, unclear);
+        }
     }
 
     /// A Claude Code dialog in the permission layout: `title`, `body` rows, `question`, Yes

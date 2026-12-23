@@ -169,6 +169,8 @@ impl Worker {
 
     #[cfg(test)]
     pub(super) fn finish(&mut self) {
-        self.0.take().unwrap().join().unwrap();
+        if let Some(worker) = self.0.take() {
+            worker.join().unwrap();
+        }
     }
 }
