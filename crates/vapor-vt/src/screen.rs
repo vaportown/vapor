@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use crate::osc7501::{StatusFrame, parse_osc_7501_payload};
+use crate::rows::one_column;
 
 const MAX_CSI_PARAMS: usize = 16;
 
@@ -106,6 +107,34 @@ impl CsiAccumulator {
     }
 }
 
+/// What `ESC 7` keeps for `ESC 8`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SavedCursor {
+    row: usize,
+    col: usize,
+    wrap_pending: bool,
+}
+
+/// What a row's cells don't say. Erasing the whole row, or scrolling it away, starts it anew.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RowState {
+    /// It can still contain part of a menu from a different size.
+    stale: bool,
+    /// It has or had a character that takes two columns or none on a terminal. Here each one
+    /// takes one cell, so what the program drew after it can be in another place there.
+    uneven: bool,
+}
+
+/// The one of a terminal's two screens that isn't shown now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HiddenScreen {
+    grid: Vec<Vec<char>>,
+    states: Vec<RowState>,
+    saved: SavedCursor,
+    /// Its rows were cut or padded to a new width, and nothing was drawn for that one.
+    undrawn: bool,
+}
+
 /// Bounded 2D VT screen with hard scrollback memory cap and chunk-invariant streaming parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtScreen {
@@ -116,7 +145,20 @@ pub struct VtScreen {
     scrollback: VecDeque<Vec<char>>,
     cursor_row: usize,
     cursor_col: usize,
+    /// Controls that move the cursor or the rows and that this model doesn't know.
+    unread_moves: u64,
     wrap_pending: bool,
+    saved: SavedCursor,
+    /// The first and the last row that scrolling moves (`CSI top ; bottom r`).
+    margins: (usize, usize),
+    /// Whether a row that is full goes on in the next one (mode 7).
+    wraps: bool,
+    /// Whether a new character moves the rest of its row to the right (mode 4).
+    inserts: bool,
+    /// The main screen while `alternate`, and the alternate one otherwise. A program that
+    /// draws the whole screen uses the alternate one, and the shell's rows come back after it.
+    hidden: Option<Box<HiddenScreen>>,
+    alternate: bool,
     state: ParserState,
     csi: CsiAccumulator,
     utf8_buf: [u8; 4],
@@ -129,9 +171,7 @@ pub struct VtScreen {
     synchronized_since: Option<u64>,
     /// The screen epoch right after the last change of width, until something is drawn.
     resize_epoch: Option<u64>,
-    /// Whether a row can still contain part of a menu from a different size. Only an erase of
-    /// the whole row, or scrolling, replaces it.
-    stale: Vec<bool>,
+    states: Vec<RowState>,
     /// The character drawn last, which a program can ask for again.
     last_char: Option<char>,
     /// Monotonically incremented whenever the visible screen changes.
@@ -155,7 +195,14 @@ impl VtScreen {
             scrollback: VecDeque::with_capacity(max_scrollback.min(64)),
             cursor_row: 0,
             cursor_col: 0,
+            unread_moves: 0,
             wrap_pending: false,
+            saved: SavedCursor::default(),
+            margins: (0, rows - 1),
+            wraps: true,
+            inserts: false,
+            hidden: None,
+            alternate: false,
             state: ParserState::Ground,
             csi: CsiAccumulator::new(),
             utf8_buf: [0; 4],
@@ -166,7 +213,7 @@ impl VtScreen {
             status_frames: VecDeque::new(),
             synchronized_since: None,
             resize_epoch: None,
-            stale: vec![false; rows],
+            states: vec![RowState::default(); rows],
             last_char: None,
             screen_epoch: 0,
         }
@@ -191,9 +238,10 @@ impl VtScreen {
         }
         // A new width cuts or pads the rows the child drew for the old one. A new height
         // alone keeps every row whole, and leaves rows that were already cut unread.
-        let undrawn = cols != self.cols || !self.drawn_since_resize();
+        let new_width = cols != self.cols;
+        let undrawn = new_width || !self.drawn_since_resize();
 
-        if cols != self.cols {
+        if new_width {
             for row in &mut self.grid {
                 row.resize(cols, ' ');
             }
@@ -205,8 +253,10 @@ impl VtScreen {
             let last_is_blank = self.grid[last].iter().all(|&c| c == ' ');
             if last_is_blank && self.cursor_row < last {
                 self.grid.pop();
+                self.states.pop();
             } else {
                 let scrolled = self.grid.remove(0);
+                self.states.remove(0);
                 self.push_scrollback(scrolled);
                 self.cursor_row = self.cursor_row.saturating_sub(1);
             }
@@ -215,7 +265,18 @@ impl VtScreen {
             self.grid.push(vec![' '; cols]);
         }
         self.rows = rows;
-        self.stale = vec![true; rows];
+        self.states.resize(rows, RowState::default());
+        self.margins = (0, rows - 1);
+        if let Some(hidden) = &mut self.hidden {
+            for row in &mut hidden.grid {
+                row.resize(cols, ' ');
+            }
+            hidden.grid.resize(rows, vec![' '; cols]);
+            hidden.states.resize(rows, RowState::default());
+            hidden.states.iter_mut().for_each(|row| row.stale = true);
+            hidden.undrawn |= new_width;
+        }
+        self.states.iter_mut().for_each(|row| row.stale = true);
 
         self.cursor_row = self.cursor_row.min(self.rows - 1);
         self.cursor_col = self.cursor_col.min(self.cols - 1);
@@ -224,6 +285,13 @@ impl VtScreen {
         if undrawn {
             self.resize_epoch = Some(self.screen_epoch);
         }
+    }
+
+    /// How many controls came that move or erase something and that this model doesn't know.
+    /// From the first one on, the grid can be wrong.
+    #[must_use]
+    pub const fn unread_moves(&self) -> u64 {
+        self.unread_moves
     }
 
     /// Whether the child has changed the visible screen since the terminal's width last
@@ -237,10 +305,15 @@ impl VtScreen {
     /// How many rows, from the top, reach to the last one that can still contain part of a
     /// menu from a different size.
     pub(crate) fn stale_rows(&self) -> usize {
-        self.stale
-            .iter()
-            .rposition(|stale| *stale)
-            .map_or(0, |last| last + 1)
+        let last = self.states.iter().rposition(|row| row.stale);
+        last.map_or(0, |last| last + 1)
+    }
+
+    /// How many of the first `rows` rows reach to the last one whose text can differ from what
+    /// a terminal shows.
+    pub(crate) fn uneven_rows(&self, rows: usize) -> usize {
+        let last = self.states.iter().take(rows).rposition(|row| row.uneven);
+        last.map_or(0, |last| last + 1)
     }
 
     /// The screen epoch at the start of the current synchronized update (DEC
@@ -342,6 +415,7 @@ impl VtScreen {
         if self.state == ParserState::Ground
             && self.utf8_len == 0
             && !self.wrap_pending
+            && !self.inserts
             && (0x20..=0x7e).contains(&first)
         {
             let row = &mut self.grid[self.cursor_row][self.cursor_col..];
@@ -376,13 +450,11 @@ impl VtScreen {
         match self.state {
             ParserState::Ground => self.handle_ground(byte),
             ParserState::Escape => return self.handle_escape(byte),
-            ParserState::CharsetDesignate => {
-                if byte == 0x1B {
-                    self.state = ParserState::Escape;
-                } else {
-                    self.state = ParserState::Ground;
-                }
-            }
+            ParserState::CharsetDesignate => match byte {
+                0x1B => self.state = ParserState::Escape,
+                0x20..=0x2F => {}
+                _ => self.state = ParserState::Ground,
+            },
             ParserState::Csi => self.handle_csi(byte),
             ParserState::Osc => return self.handle_osc(byte),
             ParserState::OscEsc => return self.handle_osc_esc(byte),
@@ -525,34 +597,45 @@ impl VtScreen {
             b'P' | b'_' | b'^' | b'X' => {
                 self.state = ParserState::StringIgnore;
             }
-            b'(' | b')' | b'*' | b'+' => {
+            // A character set, or another setting that one more byte completes.
+            0x20..=0x2F => {
                 self.state = ParserState::CharsetDesignate;
             }
             0x1B => {
                 self.state = ParserState::Escape;
             }
             b'c' => {
+                self.show_alternate(false);
+                self.hidden = None;
                 self.erase_in_display(3);
-                self.cursor_row = 0;
-                self.cursor_col = 0;
-                self.wrap_pending = false;
+                self.soft_reset();
+                self.restore_cursor();
                 self.synchronized_since = None;
                 self.resize_epoch = None;
-                self.stale.fill(false);
+                self.states.fill(RowState::default());
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
             }
-            b'M' => {
-                self.wrap_pending = false;
-                if self.cursor_row == 0 {
-                    self.insert_rows(0, 1);
-                } else {
-                    self.cursor_row -= 1;
-                }
-                self.state = ParserState::Ground;
-            }
             _ => {
                 self.state = ParserState::Ground;
+                match byte {
+                    b'7' => self.save_cursor(),
+                    b'8' => self.restore_cursor(),
+                    b'D' => self.line_feed(),
+                    b'E' => {
+                        self.cursor_col = 0;
+                        self.line_feed();
+                    }
+                    b'M' => {
+                        self.wrap_pending = false;
+                        if self.cursor_row == self.margins.0 {
+                            self.insert_rows(self.margins.0, 1);
+                        } else {
+                            self.cursor_row = self.cursor_row.saturating_sub(1);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         None
@@ -653,53 +736,88 @@ impl VtScreen {
     }
 
     fn dispatch_csi(&mut self, final_byte: u8) {
-        // Private-mode CSI sequences (e.g. ?25h, ?1049h, ?2004h) draw nothing. Mode 2026
-        // brackets one redraw, which tells a reader when a frame is whole.
-        if let Some(prefix) = self.csi.private_prefix {
-            if prefix == b'?'
-                && matches!(final_byte, b'h' | b'l')
-                && self
-                    .csi
-                    .params
-                    .iter()
-                    .take(self.csi.param_count)
-                    .any(|param| *param == 2026)
-            {
-                if final_byte == b'h' {
-                    self.synchronized_since.get_or_insert(self.screen_epoch);
-                } else {
-                    self.synchronized_since = None;
+        match (self.csi.private_prefix, final_byte) {
+            (None, _) => self.dispatch_plain_csi(final_byte),
+            (Some(b'?'), b'h' | b'l') => {
+                for index in 0..self.csi.param_count {
+                    self.set_private_mode(self.csi.param(index), final_byte == b'h');
                 }
             }
-            return;
+            (Some(b'!'), b'p') => self.soft_reset(),
+            _ => self.note_unread(final_byte),
         }
+    }
 
+    /// Most controls that this model doesn't know ask something, or set what the text looks
+    /// like or how keys arrive. The others can move or erase something.
+    fn note_unread(&mut self, final_byte: u8) {
+        let quiet = matches!(final_byte, b'W' | b'c' | b'g'..=b'i' | b'l'..=b'n' | b'p'..=b'u');
+        self.unread_moves += u64::from(!quiet);
+    }
+
+    fn set_private_mode(&mut self, mode: u16, on: bool) {
+        match mode {
+            7 => self.wraps = on,
+            47 => self.show_alternate(on),
+            1047 => {
+                if !on && self.alternate {
+                    self.blank_rows(0..self.rows);
+                }
+                self.show_alternate(on);
+            }
+            1048 if on => self.save_cursor(),
+            1048 => self.restore_cursor(),
+            // Asking twice for the same screen changes nothing.
+            1049 if on == self.alternate => {}
+            1049 if on => {
+                self.save_cursor();
+                self.show_alternate(true);
+                self.blank_rows(0..self.rows);
+            }
+            1049 => {
+                self.show_alternate(false);
+                self.restore_cursor();
+            }
+            // It brackets one redraw, which tells a reader when a frame is whole.
+            2026 if on => {
+                self.synchronized_since.get_or_insert(self.screen_epoch);
+            }
+            2026 => self.synchronized_since = None,
+            _ => {}
+        }
+    }
+
+    fn dispatch_plain_csi(&mut self, final_byte: u8) {
         let n = usize::from(self.csi.param(0).max(1));
+        let (top, bottom) = self.margins;
         match final_byte {
-            b'A' => {
-                self.cursor_row = self.cursor_row.saturating_sub(n);
+            b'A' | b'F' => {
+                // The cursor stops at a margin that it doesn't stand beyond.
+                let first = if self.cursor_row >= top { top } else { 0 };
+                self.cursor_row = self.cursor_row.saturating_sub(n).max(first);
+                if final_byte == b'F' {
+                    self.cursor_col = 0;
+                }
                 self.wrap_pending = false;
             }
-            b'B' => {
-                self.cursor_row = self.cursor_row.saturating_add(n).min(self.rows - 1);
+            b'B' | b'E' | b'e' => {
+                let last = if self.cursor_row <= bottom {
+                    bottom
+                } else {
+                    self.rows - 1
+                };
+                self.cursor_row = self.cursor_row.saturating_add(n).min(last);
+                if final_byte == b'E' {
+                    self.cursor_col = 0;
+                }
                 self.wrap_pending = false;
             }
-            b'C' => {
+            b'C' | b'a' => {
                 self.cursor_col = self.cursor_col.saturating_add(n).min(self.cols - 1);
                 self.wrap_pending = false;
             }
             b'D' => {
                 self.cursor_col = self.cursor_col.saturating_sub(n);
-                self.wrap_pending = false;
-            }
-            b'E' => {
-                self.cursor_row = self.cursor_row.saturating_add(n).min(self.rows - 1);
-                self.cursor_col = 0;
-                self.wrap_pending = false;
-            }
-            b'F' => {
-                self.cursor_row = self.cursor_row.saturating_sub(n);
-                self.cursor_col = 0;
                 self.wrap_pending = false;
             }
             b'G' | b'`' => {
@@ -723,10 +841,34 @@ impl VtScreen {
                 self.erase_in_line(self.csi.param(0));
             }
             b'X' | b'P' | b'@' => self.edit_row(final_byte, n),
-            b'L' => self.insert_rows(self.cursor_row, n),
-            b'M' => self.delete_rows(self.cursor_row, n),
-            b'S' => self.delete_rows(0, n),
-            b'T' => self.insert_rows(0, n),
+            b'L' | b'M' => {
+                self.wrap_pending = false;
+                if (top..=bottom).contains(&self.cursor_row) {
+                    self.cursor_col = 0;
+                    if final_byte == b'L' {
+                        self.insert_rows(self.cursor_row, n);
+                    } else {
+                        self.delete_rows(self.cursor_row, n);
+                    }
+                }
+            }
+            b'S' => self.scroll_up(n),
+            b'T' if self.csi.param_count <= 1 => self.insert_rows(top, n),
+            b'r' => {
+                let last = match usize::from(self.csi.param(1)) {
+                    0 => self.rows,
+                    row => row.min(self.rows),
+                };
+                if n < last {
+                    self.margins = (n - 1, last - 1);
+                    self.cursor_row = 0;
+                    self.cursor_col = 0;
+                    self.wrap_pending = false;
+                }
+            }
+            b's' if self.csi.param_count == 0 => self.save_cursor(),
+            b'u' => self.restore_cursor(),
+            b'h' | b'l' if self.csi.param(0) == 4 => self.inserts = final_byte == b'h',
             b'I' => {
                 self.cursor_col = ((self.cursor_col / 8 + n) * 8).min(self.cols - 1);
                 self.wrap_pending = false;
@@ -742,11 +884,55 @@ impl VtScreen {
                     }
                 }
             }
-            b'm' => {
-                // SGR attributes stripped cleanly.
-            }
-            _ => {}
+            _ => self.note_unread(final_byte),
         }
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved = SavedCursor {
+            row: self.cursor_row,
+            col: self.cursor_col,
+            wrap_pending: self.wrap_pending,
+        };
+    }
+
+    fn restore_cursor(&mut self) {
+        self.cursor_row = self.saved.row.min(self.rows - 1);
+        self.cursor_col = self.saved.col.min(self.cols - 1);
+        self.wrap_pending = self.saved.wrap_pending && self.cursor_col + 1 == self.cols;
+    }
+
+    /// What `CSI ! p` sets back. The text and the cursor stay.
+    fn soft_reset(&mut self) {
+        self.saved = SavedCursor::default();
+        self.margins = (0, self.rows - 1);
+        self.wraps = true;
+        self.inserts = false;
+    }
+
+    /// Shows the alternate screen or the main one. Both keep their rows and their saved
+    /// cursor, and share the rest.
+    fn show_alternate(&mut self, on: bool) {
+        if on == self.alternate {
+            return;
+        }
+        self.alternate = on;
+        self.wrap_pending = false;
+        let undrawn = !self.drawn_since_resize();
+        let hidden = self.hidden.get_or_insert_with(|| {
+            Box::new(HiddenScreen {
+                grid: vec![vec![' '; self.cols]; self.rows],
+                states: vec![RowState::default(); self.rows],
+                saved: SavedCursor::default(),
+                undrawn: false,
+            })
+        });
+        std::mem::swap(&mut self.grid, &mut hidden.grid);
+        std::mem::swap(&mut self.states, &mut hidden.states);
+        std::mem::swap(&mut self.saved, &mut hidden.saved);
+        let undrawn = std::mem::replace(&mut hidden.undrawn, undrawn);
+        self.bump_epoch();
+        self.resize_epoch = undrawn.then_some(self.screen_epoch);
     }
 
     fn erase_in_display(&mut self, mode: u16) {
@@ -754,7 +940,7 @@ impl VtScreen {
         match mode {
             0 => {
                 let first_whole = self.cursor_row + usize::from(self.cursor_col != 0);
-                self.stale[first_whole..].fill(false);
+                self.states[first_whole..].fill(RowState::default());
                 for col in self.cursor_col..self.cols {
                     if self.grid[self.cursor_row][col] != ' ' {
                         self.grid[self.cursor_row][col] = ' ';
@@ -789,7 +975,7 @@ impl VtScreen {
             2 | 3 => {
                 // ED 3 can clear just the scrollback on the host.
                 if mode == 2 {
-                    self.stale.fill(false);
+                    self.states.fill(RowState::default());
                 }
                 for row in 0..self.rows {
                     for cell in &mut self.grid[row] {
@@ -814,6 +1000,9 @@ impl VtScreen {
 
     fn erase_in_line(&mut self, mode: u16) {
         let mut changed = false;
+        if mode == 2 || (mode == 0 && self.cursor_col == 0) {
+            self.states[self.cursor_row] = RowState::default();
+        }
         let row = &mut self.grid[self.cursor_row];
         match mode {
             0 => {
@@ -833,7 +1022,6 @@ impl VtScreen {
                 }
             }
             2 => {
-                self.stale[self.cursor_row] = false;
                 for cell in row.iter_mut() {
                     if *cell != ' ' {
                         *cell = ' ';
@@ -870,24 +1058,35 @@ impl VtScreen {
         self.bump_epoch();
     }
 
-    /// Puts `n` blank rows at `at`. The rows there move down and the last ones are lost.
+    /// Puts `n` blank rows at `at`. The rows from there to the lower margin move down, and the
+    /// last ones are lost.
     fn insert_rows(&mut self, at: usize, n: usize) {
-        let n = n.min(self.rows - at);
-        self.grid[at..].rotate_right(n);
-        self.stale[at..].rotate_right(n);
+        let end = self.margins.1 + 1;
+        let n = n.min(end - at);
+        for row in (at + n..end).rev() {
+            self.swap_rows(row, row - n);
+        }
         self.blank_rows(at..at + n);
     }
 
-    /// Takes `n` rows away at `at`. The rows below move up and blank ones follow them.
+    /// Takes `n` rows away at `at`. The rows below move up, and blank ones follow them.
     fn delete_rows(&mut self, at: usize, n: usize) {
-        let n = n.min(self.rows - at);
-        self.grid[at..].rotate_left(n);
-        self.stale[at..].rotate_left(n);
-        self.blank_rows(self.rows - n..self.rows);
+        let end = self.margins.1 + 1;
+        let n = n.min(end - at);
+        for row in at..end - n {
+            self.swap_rows(row, row + n);
+        }
+        self.blank_rows(end - n..end);
+    }
+
+    /// Rows move by swapping. The verifier runs out of memory on a slice that rotates.
+    fn swap_rows(&mut self, a: usize, b: usize) {
+        self.grid.swap(a, b);
+        self.states.swap(a, b);
     }
 
     fn blank_rows(&mut self, rows: std::ops::Range<usize>) {
-        self.stale[rows.clone()].fill(false);
+        self.states[rows.clone()].fill(RowState::default());
         for row in &mut self.grid[rows] {
             row.fill(' ');
         }
@@ -896,12 +1095,22 @@ impl VtScreen {
 
     fn put_char(&mut self, ch: char) {
         self.last_char = Some(ch);
-        if self.wrap_pending {
-            self.wrap_pending = false;
+        if std::mem::take(&mut self.wrap_pending) && self.wraps {
+            if self.states[self.cursor_row].uneven {
+                // A terminal can have room for more of this row, and then draws the next one
+                // where this one ends.
+                self.states.iter_mut().for_each(|row| row.uneven = true);
+            }
             self.cursor_col = 0;
             self.line_feed();
         }
+        if !one_column(ch) {
+            self.states[self.cursor_row].uneven = true;
+        }
 
+        if self.inserts {
+            self.edit_row(b'@', 1);
+        }
         let cell = &mut self.grid[self.cursor_row][self.cursor_col];
         if *cell != ch {
             *cell = ch;
@@ -917,15 +1126,25 @@ impl VtScreen {
 
     fn line_feed(&mut self) {
         self.wrap_pending = false;
-        if self.cursor_row + 1 < self.rows {
+        if self.cursor_row == self.margins.1 {
+            self.scroll_up(1);
+        } else if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
-        } else {
-            self.grid.rotate_left(1);
-            self.stale.rotate_left(1);
-            self.stale[self.rows - 1] = false;
-            let bottom = &mut self.grid[self.rows - 1];
-            if self.max_scrollback == 0 {
-                bottom.fill(' ');
+        }
+    }
+
+    /// Moves the rows between the margins up. Those that leave the top of the screen go to the
+    /// scrollback.
+    fn scroll_up(&mut self, n: usize) {
+        let (top, bottom) = self.margins;
+        for _ in 0..n.min(bottom + 1 - top) {
+            for row in top..bottom {
+                self.swap_rows(row, row + 1);
+            }
+            self.states[bottom] = RowState::default();
+            let last = &mut self.grid[bottom];
+            if self.max_scrollback == 0 || top > 0 {
+                last.fill(' ');
             } else {
                 let mut blank = if self.scrollback.len() == self.max_scrollback {
                     self.scrollback.pop_front().expect("full scrollback")
@@ -935,10 +1154,10 @@ impl VtScreen {
                 // Scrollback rows may still have the width that preceded a resize.
                 blank.clear();
                 blank.resize(self.cols, ' ');
-                self.scrollback.push_back(std::mem::replace(bottom, blank));
+                self.scrollback.push_back(std::mem::replace(last, blank));
             }
-            self.bump_epoch();
         }
+        self.bump_epoch();
     }
 
     fn push_scrollback(&mut self, row: Vec<char>) {
@@ -957,6 +1176,9 @@ fn row_to_trimmed_string(row: &[char]) -> String {
     row[..end].iter().collect()
 }
 
+#[cfg(test)]
+mod second_model;
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -965,7 +1187,7 @@ mod kani_proofs {
         assert_eq!(screen.rows(), rows);
         assert_eq!(screen.cols(), cols);
         assert_eq!(screen.grid().len(), rows);
-        assert_eq!(screen.stale.len(), rows);
+        assert_eq!(screen.states.len(), rows);
         for row in screen.grid() {
             assert_eq!(row.len(), cols);
         }
@@ -973,8 +1195,22 @@ mod kani_proofs {
         let (r, c) = screen.cursor();
         assert!(r < rows);
         assert!(c < cols);
+        assert!(screen.margins.0 <= screen.margins.1 && screen.margins.1 < rows);
     }
 
+    /// Runs one of the listed controls. Each has a branch of its own, so that the verifier
+    /// follows one at a time.
+    macro_rules! dispatch_one {
+        ($screen:ident, $control:ident, $($byte:literal)+) => {
+            match $control {
+                $($byte => $screen.dispatch_csi($byte),)+
+                _ => kani::assume(false),
+            }
+        };
+    }
+
+    // The next two hold together for any two bytes. A parser state that is a constant keeps
+    // the verifier away from the controls that two bytes can't finish.
     // [terminal.safe]
     #[kani::proof]
     #[kani::unwind(5)]
@@ -985,11 +1221,38 @@ mod kani_proofs {
 
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
         let bytes: [u8; 2] = kani::any();
+        let mut rest = &bytes[..];
         let prev_epoch = screen.screen_epoch;
-        screen.feed(&bytes);
+        screen.feed_next(&mut rest);
+        kani::assume(screen.state == ParserState::Ground);
+        screen.state = ParserState::Ground;
+        screen.feed_next(&mut rest);
         kani::cover!(
             screen.screen_epoch > prev_epoch,
             "byte input advances epoch"
+        );
+
+        assert!(rest.is_empty());
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_escaped_byte_invariants() {
+        let rows = 2;
+        let cols = 2;
+        let max_scrollback = 1;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        screen.feed(b"X");
+        let byte = kani::any();
+        let prev_epoch = screen.screen_epoch;
+        screen.feed(&[0x1b, byte]);
+        kani::cover!(
+            byte == b'M' && screen.grid[1][0] == 'X',
+            "escape moves the rows down"
         );
 
         assert!(screen.screen_epoch >= prev_epoch);
@@ -1005,22 +1268,16 @@ mod kani_proofs {
 
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
         screen.feed_byte(b'X');
-
         let p0: u16 = kani::any();
-        let p1: u16 = kani::any();
-        let final_idx: u8 = kani::any();
-        kani::assume(final_idx < 13);
-        let final_byte = [
-            b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'd', b'H', b'f', b'J', b'K', b'm',
-        ][usize::from(final_idx)];
+        let final_byte: u8 = kani::any();
 
         screen.csi.reset();
         screen.csi.params[0] = p0;
-        screen.csi.params[1] = p1;
+        screen.csi.params[1] = kani::any();
         screen.csi.param_count = 2;
 
         let prev_epoch = screen.screen_epoch;
-        screen.dispatch_csi(final_byte);
+        dispatch_one!(screen, final_byte, b'A' b'B' b'C' b'D' b'E' b'F' b'G' b'd' b'H' b'f' b'J' b'K' b'm');
         kani::cover!(
             final_byte == b'H' && screen.cursor() == (1, 2),
             "cursor reaches corner"
@@ -1165,19 +1422,181 @@ mod tests {
         }
     }
 
+    // Claude Code sets the margins back at its start, between the two halves of a saved cursor.
+    #[test]
+    fn rows_move_between_the_margins_only() {
+        for (bytes, rows, cursor) in [
+            // Setting the margins puts the cursor at the top left.
+            ("\x1b[4;3H\x1b[2;4r", ["1", "2", "3", "4", "5"], (0, 0)),
+            (
+                "\x1b[4;3H\x1b7\x1b[r\x1b8",
+                ["1", "2", "3", "4", "5"],
+                (3, 2),
+            ),
+            // Margins that hold no two rows change nothing.
+            ("\x1b[4;3H\x1b[4;4r", ["1", "2", "3", "4", "5"], (3, 2)),
+            ("\x1b[2;4r\x1b[3;3H\x1b[L", ["1", "2", "", "3", "5"], (2, 0)),
+            ("\x1b[2;4r\x1b[3;3H\x1b[M", ["1", "2", "4", "", "5"], (2, 0)),
+            // Beyond the margins neither of them does anything.
+            (
+                "\x1b[2;4r\x1b[5;3H\x1b[L\x1b[M",
+                ["1", "2", "3", "4", "5"],
+                (4, 2),
+            ),
+            ("\x1b[2;4r\x1b[S", ["1", "3", "4", "", "5"], (0, 0)),
+            ("\x1b[2;4r\x1b[2T", ["1", "", "", "2", "5"], (0, 0)),
+            // Down and up scroll at the margins, and stop at the ends of the screen.
+            ("\x1b[2;4r\x1b[4;3H\n", ["1", "3", "4", "", "5"], (3, 2)),
+            ("\x1b[2;4r\x1b[4;3H\x1bD", ["1", "3", "4", "", "5"], (3, 2)),
+            ("\x1b[2;4r\x1b[4;3H\x1bE", ["1", "3", "4", "", "5"], (3, 0)),
+            ("\x1b[2;4r\x1b[2;3H\x1bM", ["1", "", "2", "3", "5"], (1, 2)),
+            (
+                "\x1b[2;4r\x1b[5;3H\n\x1bD",
+                ["1", "2", "3", "4", "5"],
+                (4, 2),
+            ),
+            ("\x1b[2;4r\x1b[1;3H\x1bM", ["1", "2", "3", "4", "5"], (0, 2)),
+            (
+                "\x1b[2;4r\x1b[3;3H\x1b[9A",
+                ["1", "2", "3", "4", "5"],
+                (1, 2),
+            ),
+            (
+                "\x1b[2;4r\x1b[3;3H\x1b[9B",
+                ["1", "2", "3", "4", "5"],
+                (3, 2),
+            ),
+            (
+                "\x1b[2;4r\x1b[!p\x1b[5;1H\n",
+                ["2", "3", "4", "5", ""],
+                (4, 0),
+            ),
+        ] {
+            let mut s = VtScreen::new(5, 10, 4);
+            s.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+            s.feed(bytes.as_bytes());
+            assert_eq!(s.visible_lines(), rows, "{bytes:?}");
+            assert_eq!(s.cursor(), cursor, "{bytes:?}");
+        }
+    }
+
+    // Antigravity draws without wrapping. A long row would otherwise push the menu down.
+    #[test]
+    fn a_full_row_goes_on_only_while_the_terminal_wraps() {
+        let mut s = VtScreen::new(2, 5, 0);
+        s.feed(b"\x1b[?7labcdefg");
+        assert_eq!(s.visible_lines(), ["abcdg", ""]);
+        s.feed(b"\r\x1b[?7habcdefg");
+        assert_eq!(s.visible_lines(), ["abcde", "fg"]);
+        s.feed(b"\x1b[1;2H\x1b[4h--\x1b[4l+");
+        assert_eq!(s.visible_lines(), ["a--+c", "fg"]);
+    }
+
+    #[test]
+    fn the_alternate_screen_has_rows_and_a_cursor_of_its_own() {
+        let mut s = VtScreen::new(3, 10, 0);
+        s.feed(b"shell\r\n$ ");
+        for (on, off) in [
+            ("\x1b[?1049h", "\x1b[?1049l"),
+            ("\x1b7\x1b[?47h", "\x1b[?47l\x1b8"),
+        ] {
+            let epoch = s.screen_epoch();
+            s.feed(on.as_bytes());
+            assert_eq!(s.visible_lines(), ["", "", ""], "{on:?}");
+            assert!(s.screen_epoch() > epoch);
+            s.feed(b"\x1b[3;4Hmenu\x1b7\x1b[1;1H\x1b8");
+            assert_eq!(s.cursor(), (2, 7));
+            s.feed(b"\x1b[2J");
+            s.feed(off.as_bytes());
+            assert_eq!(s.visible_lines(), ["shell", "$", ""], "{off:?}");
+            assert_eq!(s.cursor(), (1, 2));
+        }
+        // A client can leave a screen that it never entered.
+        s.feed(b"\x1b[3;4H\x1b[?1049l");
+        assert_eq!(s.cursor(), (2, 3));
+        s.feed(b"\x1b[2;3H");
+        // The main screen has nothing drawn for a width that came while it was hidden.
+        s.feed(b"\x1b[?1049h");
+        s.resize(3, 12);
+        s.feed(b"menu");
+        assert!(s.drawn_since_resize());
+        s.feed(b"\x1b[?1049l");
+        assert!(!s.drawn_since_resize());
+        assert_eq!(s.stale_rows(), 3);
+        s.feed(b"\x1b[2J\x1b[H$ ");
+        assert!(s.drawn_since_resize());
+        assert_eq!(s.stale_rows(), 0);
+        s.feed(b"\x1b[?1049hmenu\x1bc");
+        assert_eq!(s.visible_lines(), ["", "", ""]);
+        s.feed(b"\x1b[?1049l");
+        assert_eq!(s.visible_lines(), ["", "", ""]);
+    }
+
+    fn stale(s: &VtScreen) -> Vec<bool> {
+        s.states.iter().map(|row| row.stale).collect()
+    }
+
+    // The model gives each character one cell. Marks, joiners, and emoji have another width.
+    #[test]
+    fn a_row_with_a_character_of_another_width_stays_marked_until_it_is_erased() {
+        let uneven = |s: &VtScreen| s.states.iter().map(|row| row.uneven).collect::<Vec<_>>();
+        for text in ["✅", "日", "e\u{301}", "❤\u{fe0f}", "\u{ad}", "\u{1f971}"] {
+            let mut s = VtScreen::new(3, 10, 0);
+            s.feed(format!("“✓” → … ·\r\n{text} 1\r\n⏺ ❯ ─ 1").as_bytes());
+            assert_eq!(uneven(&s), [false, true, false], "{text:?}");
+            // No such character is left, but what follows it can be in another column.
+            s.feed(b"\x1b[2;1H12\x1b[1;1H\x1bM");
+            assert_eq!(uneven(&s), [false, false, true], "{text:?}");
+            assert_eq!(s.uneven_rows(2), 0);
+            assert_eq!(s.uneven_rows(3), 3);
+            s.resize(4, 12);
+            assert_eq!(uneven(&s), [false, false, true, false], "{text:?}");
+            s.feed(b"\x1b[3;2H\x1b[K");
+            assert_eq!(s.uneven_rows(4), 3);
+            s.feed(b"\r\x1b[K");
+            assert_eq!(s.uneven_rows(4), 0);
+        }
+        // Seven columns on a terminal, and ten cells here. The rows below can be shifted.
+        let mut s = VtScreen::new(4, 9, 0);
+        s.feed("e\u{301}e\u{301}e\u{301}1234\r\n2\r\n3\x1b[2;1H\x1b[2K".as_bytes());
+        assert_eq!(uneven(&s), [true, false, true, true]);
+    }
+
     #[test]
     fn a_row_from_another_size_stays_marked_where_it_moves_to() {
         let mut s = VtScreen::new(3, 10, 0);
         s.feed(b"first\r\nsecond\r\nthird");
         s.resize(3, 12);
         s.feed(b"\x1b[2;1H\x1b[2K");
-        assert_eq!(s.stale, [true, false, true]);
+        assert_eq!(stale(&s), [true, false, true]);
         s.feed(b"\x1b[1;1H\x1bM");
-        assert_eq!(s.stale, [false, true, false]);
+        assert_eq!(stale(&s), [false, true, false]);
         s.feed(b"\x1b[M");
-        assert_eq!(s.stale, [true, false, false]);
+        assert_eq!(stale(&s), [true, false, false]);
         s.feed(b"\x1b[S");
         assert_eq!(s.stale_rows(), 0);
+    }
+
+    #[test]
+    fn a_control_that_moves_something_and_isnt_known_is_counted() {
+        for (bytes, unread) in [
+            // Back by columns and rows, and parts of the screen erased.
+            ("\x1b[3j\x1b[2k", 2),
+            ("\x1b[?2J\x1b[?K\x1b[1;1;2;2$z", 3),
+            // These are known, or belong to the keyboard, colours, and modes.
+            (
+                "\x1b[2;3r\x1b7one\x1b8\x1bD\x1bE\x1b[3a\x1b[s\x1b[u\x1b[2L\x1b[2M",
+                0,
+            ),
+            (
+                "\x1b[>1u\x1b[<u\x1b[?u\x1b[1m\x1b[?25l\x1b[6n\x1b[2 q\x1b[22;0t\x1b[?5W",
+                0,
+            ),
+        ] {
+            let mut s = VtScreen::new(3, 10, 0);
+            s.feed(bytes.as_bytes());
+            assert_eq!(s.unread_moves(), unread, "{bytes:?}");
+        }
     }
 
     #[test]

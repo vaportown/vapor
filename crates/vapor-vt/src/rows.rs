@@ -44,6 +44,87 @@ pub(crate) const fn display_width(ch: char) -> usize {
     1
 }
 
+/// Whether every terminal gives `ch` one column. Marks, joiners, and selectors take none, and
+/// emoji and East Asian wide characters take two. The scripts from Devanagari to Khmer hold
+/// marks in most words, so none of their characters count.
+pub(crate) const fn one_column(ch: char) -> bool {
+    (ch < '\u{300}' && ch != '\u{ad}')
+        || !matches!(
+            ch as u32,
+            0xAD
+                | 0x300..=0x36F
+                | 0x483..=0x489
+                | 0x591..=0x5C7
+                | 0x600..=0x605
+                | 0x610..=0x61C
+                | 0x64B..=0x65F
+                | 0x670
+                | 0x6D6..=0x6ED
+                | 0x700..=0x109F
+                | 0x1100..=0x11FF
+                | 0x135D..=0x135F
+                | 0x1700..=0x1CFF
+                | 0x1DC0..=0x1DFF
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x206F
+                | 0x20D0..=0x20FF
+                | 0x231A..=0x231B
+                | 0x2329..=0x232A
+                | 0x23E9..=0x23EC
+                | 0x23F0
+                | 0x23F3
+                | 0x25FD..=0x25FE
+                | 0x2614..=0x2615
+                | 0x2630..=0x2637
+                | 0x2648..=0x2653
+                | 0x267F
+                | 0x268A..=0x268F
+                | 0x2693
+                | 0x26A1
+                | 0x26AA..=0x26AB
+                | 0x26BD..=0x26BE
+                | 0x26C4..=0x26C5
+                | 0x26CE
+                | 0x26D4
+                | 0x26EA
+                | 0x26F2..=0x26F3
+                | 0x26F5
+                | 0x26FA
+                | 0x26FD
+                | 0x2705
+                | 0x270A..=0x270B
+                | 0x2728
+                | 0x274C
+                | 0x274E
+                | 0x2753..=0x2755
+                | 0x2757
+                | 0x2795..=0x2797
+                | 0x27B0
+                | 0x27BF
+                | 0x2B1B..=0x2B1C
+                | 0x2B50
+                | 0x2B55
+                | 0x2CEF..=0x2CF1
+                | 0x2D7F
+                | 0x2DE0..=0x2DFF
+                | 0x2E80..=0x303E
+                | 0x3040..=0xA4CF
+                | 0xA66F..=0xA67D
+                | 0xA69E..=0xA69F
+                | 0xA6F0..=0xA6F1
+                | 0xA800..=0xD7FF
+                | 0xF900..=0xFAFF
+                | 0xFB1E
+                | 0xFE00..=0xFE6F
+                | 0xFEFF..=0xFF60
+                | 0xFF9E..=0xFFA0
+                | 0xFFE0..=0xFFE6
+                | 0xFFF0..=0xFFFB
+                | 0x1_0000..
+        )
+}
+
 /// The columns `text` takes as the client measured it when it wrapped its rows.
 pub(crate) fn text_width(text: &str) -> usize {
     text.chars().map(display_width).sum()
@@ -317,11 +398,6 @@ pub(crate) fn hint_starts_with_clauses(text: &str, expected: &[&str]) -> bool {
 /// Splits `text` on the first `is_hint_separator`.
 pub(crate) fn split_once_hint_sep(text: &str) -> Option<(&str, &str)> {
     text.split_once(is_hint_separator)
-}
-
-/// Splits `text` on the last `is_hint_separator`.
-pub(crate) fn rsplit_once_hint_sep(text: &str) -> Option<(&str, &str)> {
-    text.rsplit_once(is_hint_separator)
 }
 
 /// A row without the vertical edges of a box drawn around it.
