@@ -236,9 +236,9 @@ impl Targets {
 }
 
 /// Titles and ages can change without changing the action. Button labels count
-/// everywhere, even when dim, as does what a button of setup says yes to.
+/// everywhere, even when dim, as does what the person says yes to.
 fn words(row: &Row) -> String {
-    let offer = row.which == Which::Setup && row.asks;
+    let offer = row.which == Which::Setup && row.asks || row.is_summary_offer();
     row.spots
         .iter()
         .filter_map(|s| match &s.what {
@@ -694,6 +694,82 @@ mod tests {
                 panic!("{effects:?}");
             };
             assert!(*confirm && !to[&Setting::SummarizeSessions]);
+        }
+    }
+
+    // [screen.guard] [settings.now]
+    #[test]
+    fn settings_waits_for_the_readers_and_price_before_sending_a_yes() {
+        let mut home = sample::quiet();
+        for row in &mut home.settings.rows {
+            row.on &= row.setting != Setting::SummarizeSessions;
+        }
+        let key = |code| Input::Key(Key::plain(code));
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.resize(80, 40);
+        screen.daemon(all(home), 0);
+        let settings = on(screen.frame(), "Settings").unwrap();
+        screen.input(settings, 500);
+        screen.input(key(Code::End), 600);
+        screen.input(key(Code::Up), 700);
+        screen.resize(40, 4);
+        let frame = screen.frame();
+        let tap = on(frame, "[ ] Summarize sessions").unwrap();
+        assert!(on(frame, "cents a day").is_none());
+        screen.effects();
+        screen.input(tap, 1_200);
+        screen.input(key(Code::Enter), 1_700);
+        screen.input(key(Code::Char(' ')), 2_200);
+        assert!(screen.effects().is_empty());
+
+        screen.resize(80, 40);
+        let frame = screen.frame();
+        assert!(on(frame, "Antigravity, at most 20 cents a day.").is_some());
+        screen.input(key(Code::Char(' ')), 2_599);
+        assert!(screen.effects().is_empty());
+        screen.input(key(Code::Char(' ')), 3_000);
+        let effects = screen.effects();
+        let [Effect::Ask(_, HomeRequest::Set { to, confirm, .. })] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert!(!*confirm && to[&Setting::SummarizeWithClaudeCodexAntigravity]);
+    }
+
+    // [screen.guard] [settings.now]
+    #[test]
+    fn a_tap_on_the_half_hidden_switch_for_summaries_shows_its_sentence() {
+        let mut home = sample::quiet();
+        for row in &mut home.settings.rows {
+            row.on &= row.setting != Setting::SummarizeSessions;
+        }
+        for cols in [40, 80] {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(80, 40);
+            screen.daemon(all(home.clone()), 0);
+            let settings = on(screen.frame(), "Settings").unwrap();
+            screen.input(settings, 500);
+            screen.resize(cols, 14);
+            // The wheel stops where the switch comes into view. Its sentence ends below the edge.
+            let tap = (0..60).find_map(|_| {
+                screen.input(Input::Wheel { by: 1, col: 4 }, 600);
+                on(screen.frame(), "[ ] Summarize sessions")
+            });
+            assert!(on(screen.frame(), "day.").is_none(), "{cols}");
+            screen.effects();
+            screen.input(tap.unwrap(), 1_100);
+            assert!(screen.effects().is_empty(), "nobody has read all of it");
+            let shown = on(screen.frame(), "day.").is_some();
+            assert!(shown, "at {cols} columns the tap does nothing");
+
+            let tap = on(screen.frame(), "[ ] Summarize sessions").unwrap();
+            screen.input(tap, 1_600);
+            let effects = screen.effects();
+            let [Effect::Ask(_, HomeRequest::Set { to, .. })] = effects.as_slice() else {
+                panic!("{effects:?}");
+            };
+            assert!(to[&Setting::SummarizeWithClaudeCodexAntigravity]);
         }
     }
 

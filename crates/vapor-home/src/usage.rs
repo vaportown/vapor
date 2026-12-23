@@ -1031,6 +1031,14 @@ impl Usage {
                 lines.push(Line::blank());
             }
             rows[0].marked = cx.focused && n == self.item(&items);
+            if matches!(
+                items[n].value,
+                Value::Switch(Setting::SummarizeSessions, false)
+            ) {
+                for line in &mut rows {
+                    line.asks = true;
+                }
+            }
             lines.extend(rows);
         }
         lines
@@ -1043,7 +1051,7 @@ impl Usage {
         if one == Chosen::default() {
             return Did::Done;
         }
-        self.ask(one.ask(false))
+        self.ask(one.ask(std::slice::from_ref(item), false))
     }
 
     /// Like the list of the first run, but nothing waits for a button here.

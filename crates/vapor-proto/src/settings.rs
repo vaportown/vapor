@@ -126,13 +126,11 @@ impl Setting {
                 "After an error, a limit, or an answer that leaves requested work undone."
             }
             Self::SwitchLogins => "The conversation goes along to another of your logins.",
-            Self::SummarizeSessions => {
-                "Session text goes to a small model on your logins, at most 20 cents a day."
-            }
             Self::OtherClients => "When no login of the session's own client has room.",
             Self::RenewSignIns => {
-                "In Vapor Browser, in the last three days before a Claude sign-in ends."
+                "For Claude in Vapor Browser, at least a week before the latest end date."
             }
+            Self::SummarizeSessions => SummaryReaders::Claude.notice(),
             Self::SummarizeWithClaudeCodexAntigravity => {
                 SummaryReaders::ClaudeCodexAntigravity.notice()
             }
@@ -429,7 +427,8 @@ mod tests {
     fn only_yes_to_the_named_readers_changes_the_summary_answer() {
         let setting = Setting::SummarizeSessions;
         let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
-        for other in [SummaryReaders::Claude.notice(), "Waiting for a login.", ""] {
+        assert_eq!(setting.says(), SummaryReaders::Claude.notice());
+        for other in [setting.says(), "Waiting for a login.", ""] {
             assert_eq!(setting.answer(true, other), setting);
         }
         assert_eq!(setting.answer(false, notice), setting);

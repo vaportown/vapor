@@ -137,7 +137,8 @@ pub struct Row {
 pub struct Cut {
     /// Rows above are hidden. Scrolled to this row, the list shows the whole item.
     pub above: Option<usize>,
-    pub below: bool,
+    /// Rows below are hidden. Scrolled to this row, the list ends with the item.
+    pub below: Option<usize>,
     /// How many of its rows are hidden above, also when the item has no room.
     pub before: usize,
     /// Some words that an answer is about lie beyond an edge.
@@ -147,7 +148,7 @@ pub struct Cut {
 impl Cut {
     /// The list could show more of the item than it does.
     pub const fn hides(&self) -> bool {
-        self.above.is_some() || self.below
+        self.above.is_some() || self.below.is_some()
     }
 }
 
@@ -157,10 +158,16 @@ impl Row {
         (self.region, self.which, &self.key)
     }
 
-    /// It answers a question of setup, and some of that question lies beyond an edge. A switch
-    /// stands in the question itself, so it never waits.
+    pub fn is_summary_offer(&self) -> bool {
+        self.which == Which::Usage
+            && self.asks
+            && self.key == vapor_proto::settings::Setting::SummarizeSessions.name()
+    }
+
+    /// Setup saves the list at its button. In Settings the switch itself sends the answer.
+    /// Both need the whole sentence about readers and price in view.
     pub fn is_unread(&self) -> bool {
-        self.which == Which::Setup && self.cut.missing && !self.asks
+        self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_summary_offer())
     }
 
     /// The cells of the shade behind an item. It goes one cell beyond the words, as pills do.
@@ -327,7 +334,7 @@ impl Frame {
             let fits = place.rows < room;
             let cut = Cut {
                 above: (fits && place.top < start).then(|| place.top.saturating_sub(1)),
-                below: fits && last > end,
+                below: (fits && last > end).then(|| last - room),
                 before: start.saturating_sub(place.top),
                 missing: false,
             };
@@ -777,7 +784,7 @@ fn view(
         let asks = |(_, line): &Placed| line.asks;
         Cut {
             above: (fits && first < start).then_some(from),
-            below: fits && last >= end,
+            below: (fits && last >= end).then(|| last + 1 - room),
             before: start.saturating_sub(first),
             missing: first < start && list[first..start].iter().any(asks)
                 || last >= end && list[end..=last].iter().any(asks),
@@ -1124,9 +1131,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // The name of the group stands where the title would be.
-        assert_eq!(cuts(10), [("v4".into(), Some(9), false)]);
+        assert_eq!(cuts(10), [("v4".into(), Some(9), None)]);
         assert_eq!(cuts(9), []);
-        assert_eq!(cuts(7), [("v5".into(), None, true)]);
+        assert_eq!(cuts(7), [("v5".into(), None, Some(8))]);
     }
 
     #[test]
@@ -1303,7 +1310,7 @@ mod tests {
         );
         assert!(of("b").all(|row| row.tap == Some(Tap("open b".into()))));
         assert!(of("a").all(|row| !row.marked && row.cut == Cut::default()));
-        assert!(of("c").all(|row| row.cut.below));
+        assert!(of("c").all(|row| row.cut.below == Some(2)));
         assert!(frame.rows.iter().all(|row| row.region == Region::Tiles));
 
         // It scrolls as far as it must, and says where the whole of a tile is in view.
@@ -1396,10 +1403,14 @@ mod tests {
             let tapped = tapped.map(|(key, y)| (Which::Usage, key, y));
             let mut scroll = Scroll { offset, free, tapped };
             let frame = stack.clone().place(cols, rows, &mut scroll);
-            let mut hidden = frame.rows.iter().filter(|_| scroll.tapped.is_none());
-            if let Some((row, offset)) = hidden.find_map(|r| Some((r, r.cut.above?))) {
+            let hidden = frame.rows.iter().filter(|_| scroll.tapped.is_none());
+            let ways = hidden.flat_map(|r| {
+                let ways = [r.cut.above, r.cut.below].into_iter().flatten();
+                ways.map(move |offset| (r, offset))
+            });
+            for (row, offset) in ways {
                 // There, all of the item is in view.
-                let there = stack.place(cols, rows, &mut freely(offset));
+                let there = stack.clone().place(cols, rows, &mut freely(offset));
                 let whole = |r: &Row| r.item() == row.item() && r.cut == Cut::default();
                 prop_assert!(there.rows.iter().any(whole), "{row:?} {:?}", there.rows);
             }

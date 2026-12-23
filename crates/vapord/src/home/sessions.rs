@@ -437,7 +437,7 @@ pub(crate) fn note(state: &DaemonState, task: &TaskRecord) {
             lock(&kept.since).remove(&task.id);
         }
         now => {
-            kept.since(&task.id, now, task.updated_at_secs);
+            kept.since(&task.id, now, crate::tasks::state_since(task));
         }
     }
 }
@@ -948,7 +948,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
             _ => panes.place(task),
         },
         started: task.created_at_secs,
-        updated: task.updated_at_secs,
+        updated: if state == SessionState::Closed {
+            task.updated_at_secs
+        } else {
+            crate::tasks::state_since(task)
+        },
         summary: said(task).into(),
         mission: mission.map(str::to_owned),
         role,
@@ -1006,6 +1010,22 @@ pub(super) fn family(model: &str, client: Client) -> Option<Family> {
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|word| word.eq_ignore_ascii_case(family.name()))
     })
+}
+
+/// Use the same resets as the screen, without reading chapters or asking Rex for a layout.
+pub(crate) fn reset_times(state: &DaemonState, tasks: &[TaskRecord]) -> impl Iterator<Item = Secs> {
+    let (mut waiting, sources): (Vec<_>, Vec<_>) = tasks
+        .iter()
+        .filter(|task| state_of(task) == WAITS)
+        .map(|task| (session(task, &Panes(None)), Source::of(task)))
+        .unzip();
+    say_until(state, waiting.iter_mut().zip(&sources));
+    waiting
+        .into_iter()
+        .filter_map(|session| match session.state {
+            SessionState::WaitingForUsage { until } => until,
+            _ => None,
+        })
 }
 
 /// A resumed conversation stays with its client, even when other sessions may move.

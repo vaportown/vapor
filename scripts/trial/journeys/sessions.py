@@ -56,9 +56,9 @@ def price(home, provider, release):
     return json.loads(receipt.stdout)["microfuel"]
 
 
-def begin_chapters(home):
-    # Start wide enough to show the chapter. An immediate resize can race the first pane size.
-    home.window = (156, 60)
+def begin_chapters(home, window):
+    # An immediate resize can race the first pane size. Open at the size we need first.
+    home.window = window
     home.begin()
 
 
@@ -81,7 +81,7 @@ def chapters(home):
         raise Miss("The trial needs a Sonnet release without a price")
 
     home.login("claude", models={"sonnet": model})
-    begin_chapters(home)
+    begin_chapters(home, (156, 60))
     database = home.root / ".local/share/vapor/vapor.db"
     # An older screen can say yes without naming any other reader.
     home.act(do="set", to={"summarize-sessions": True})
@@ -132,12 +132,18 @@ def codex_chapter(home):
     # Distinct titles tell us which login wrote the chapter.
     home.login("codex", chapter_title="Upload tests", week_resets=30)
     ben = home.login("codex", "ben@example.com", ".codex-ben", chapter_title="Upload checks")
-    begin_chapters(home)
+    begin_chapters(home, (80, 24))
     home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
-    home.act(do="set", to={"summarize-with-claude-codex-antigravity": True})
     me = home.screen()
     me.size(*home.window)
     me.sees("Codex ana", "Codex ben")
+    me.tap("Settings")
+    me.sees("[ ] Summarize sessions", "Claude, Codex, or", "Antigravity, at most 20 cents a day.")
+    me.picture("readers")
+    me.tap("Summarize sessions")
+    me.sees("[✓] Summarize sessions")
+    me.key("esc")
+    me.size(156, 60)
     time.sleep(2)  # The session must start after the second the person said yes.
     home.plan(**{"Check the upload": [["work", 2], ["say", "The upload retries after the lock is released."]]})
     home.start_session("Check the upload", "sol")
