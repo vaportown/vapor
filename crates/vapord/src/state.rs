@@ -9,6 +9,7 @@ mod browser_needs;
 mod codex_reset_tests;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
+mod readings;
 mod reset_checks;
 pub(crate) mod rex_panes;
 mod rex_recovery;
@@ -4691,23 +4692,6 @@ impl DaemonState {
                     recovering = state.recover_lost_sessions();
                 }
                 crate::home::needs::lost::look(&state).await;
-            }
-        })
-    }
-
-    /// Spawns the background usage prober task that periodically probes local accounts.
-    pub fn spawn_prober(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
-        let state = self.clone();
-        spawn_background(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip immediate first tick at t=0.
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                if let Err(err) = state.probe_local_usage().await {
-                    eprintln!("vapord: background usage probe failed: {err}");
-                }
             }
         })
     }
