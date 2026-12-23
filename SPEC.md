@@ -11,7 +11,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - From top to bottom, the screen shows the prompt, what needs you, sessions, missions, and usage. Each has a heading and, from 24 rows on, rows of its own. An empty one takes no space, and a new request takes its rows from the sessions first. `[screen.rows]`
 - The last row spells out what the highlighted row shortens, such as a model's release or a login's name, and says what Enter does there. `[screen.foot]`
 - Where the sessions have room to spare, their last row counts those closed in the last seven days and leads to them. It goes away when the count reaches zero. `[screen.way-back]`
-- Letters and pasted text go to the text cursor, which starts in the prompt. On a row or in an empty prompt, `?` shows every key on one page. On a row, `/` searches the sessions. `[screen.letters]`
+- Letters and pasted text go to the text cursor, which starts in the prompt. On a row or in an empty prompt, `?` shows every key on one page. On a row, `/` searches the sessions. A letter or digit that acts becomes text when you type on within 600 ms. `[screen.letters]`
 - A click or a tap can do everything that a key can do on a row. It counts for the row that stood there when you made it, wherever that row is by then, and does nothing if the row is gone. Pointing at a row only shades it and changes the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
@@ -39,9 +39,9 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Needs you
 
 - The highlighted item shows who asks, the request, and its answers. The others have a row each where there is room, and the heading counts them all. `[queue.first]`
-- After an answer, the next item opens. After the last one, the heading says “All clear” for a moment. `L` puts an item behind the others, and a tap on the heading shows the whole list. `[queue.next]`
-- Only Enter or a tap sends an answer, and a new item never takes the text cursor. A request for permission that an agent wrote itself has no answer chosen beforehand. `[queue.person-answers]`
-- An answer reaches the prompt it was given for, and reaches it once. `[queue.answer-once]`
+- After an answer, the next item opens, but a sign-in or a step in the browser stays an item until it is done. After the last one, the heading says “All clear” for a moment. `L` puts an item behind the others, and a tap on the heading shows the whole list. `[queue.next]`
+- Only Enter or a tap sends an answer, and a new item never takes the text cursor. A request for permission has no answer chosen beforehand when it is about money, secrets, or a large deletion, or when an agent wrote it itself. `[queue.person-answers]`
+- An answer reaches the prompt it was given for, and reaches it once. A spoken one waits for its last words first. `[queue.answer-once]`
 - When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
 - An answer to a long command or a change to files counts only after all of it was on screen. `[queue.show-all]`
 - Every prompt that waits for you is an item. One that Vapor can't read in full and with certainty offers no answers and opens in its pane. `[queue.unsure]`
