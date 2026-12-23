@@ -28,6 +28,8 @@ const ROOMY: u16 = 52;
 const EACH: usize = 3;
 /// A longer line is hard to read.
 const LONGEST: usize = 80;
+/// Entries of the log in the list. The preview has all that the daemon sends.
+const NEWEST: usize = 6;
 
 /// Rows in the preview for the only worker, and for each of several. All of them together get
 /// half of the column at most, so that the log stays in view.
@@ -126,8 +128,8 @@ fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
     missions
 }
 
-/// Every mission has room under the count while the list is closed. That depends on how many
-/// there are and never on what they say, so nothing moves by itself.
+/// Whether the pane has room for every mission under the count of the closed list. That depends
+/// on how many there are and never on what they say, so nothing moves by itself.
 fn fit(home: &Home, cx: &Cx) -> bool {
     let missions = home.missions.iter();
     let missions = missions.filter(|m| m.state != MissionState::Archived);
@@ -438,7 +440,7 @@ impl Missions {
         // The newest entry often is the status, which stands above.
         let newest = mission.log.first().map(|entry| one_line(&entry.text));
         let known = newest.is_some_and(|text| text == one_line(status));
-        for entry in mission.log.iter().skip(known.into()) {
+        for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
             let (ago, by) = (age(cx.now, entry.at), cut(&entry.by, 9));
             let text = one_line(&entry.text);
             let head = Piece::new(Tone::Dim, format!("{ago:<4} {by:<9} "));

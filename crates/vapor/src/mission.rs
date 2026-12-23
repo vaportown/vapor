@@ -14,9 +14,7 @@ use vapor_core::usage_outlook::when;
 use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, Secs, SessionState};
-use vapor_proto::missions::{
-    Author, Edit, Entry, EntryKind, ROUTE, Reply, Request, Schedule, Shown,
-};
+use vapor_proto::missions::{Edit, Entry, EntryKind, ROUTE, Reply, Request, Schedule, Shown};
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
 const HELP: &str = "\

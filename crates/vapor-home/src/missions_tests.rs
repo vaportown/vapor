@@ -416,6 +416,23 @@ fn a_report_that_is_the_status_shows_once() {
 }
 
 #[test]
+fn the_list_has_the_newest_entries_of_a_log_and_the_preview_has_all() {
+    let mut home = home();
+    let entry = |n| LogLine {
+        at: NOW - n,
+        kind: LogKind::Message,
+        by: "Manager".into(),
+        text: format!("Entry {n}."),
+    };
+    home.missions[3].log = (0..9).map(entry).collect();
+    let mut part = Missions::default();
+    press(&mut part, &home, &[Code::Enter, Code::Right]);
+    let entries = |lines: &[Line]| text(lines).matches("Entry").count();
+    assert_eq!(entries(&part.lines(&home, &cx(76))), NEWEST);
+    assert_eq!(entries(&part.preview("ship", &home, &beside(72, 60))), 9);
+}
+
+#[test]
 fn a_phone_shows_the_state_or_the_next_check() {
     let mut home = home();
     let mut part = Missions::default();
