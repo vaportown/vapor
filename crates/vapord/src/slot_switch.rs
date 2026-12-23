@@ -45,6 +45,9 @@ pub(crate) struct SlotSwitchNotes {
     // A failed read or a cache invalidation cannot authorize a sign-out.
     unmatched: StdMutex<Option<Unmatched>>,
     failed: StdMutex<BTreeMap<AccountId, (u64, String)>>,
+    /// The automatic switches that a unit test would have started.
+    #[cfg(test)]
+    planned: StdMutex<Vec<AccountId>>,
 }
 
 #[derive(Clone)]
@@ -467,16 +470,20 @@ impl DaemonState {
 
     /// Checks whether an exclusive-slot provider on this host should automatically switch to a parked harness.
     pub(crate) async fn maybe_auto_switch_exclusive_slot(&self, now_secs: u64) {
-        // Unit tests use a stand-in driver and never start the browser.
-        if cfg!(test) || !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins)
-        {
+        if !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins) {
             return;
         }
         if let SlotSwitchPlan::SwitchTo { to, .. } = self.antigravity_plan(now_secs).await {
-            let state = self.clone();
-            crate::spawn_background(async move {
-                let _ = state.switch_exclusive_slot(&to, false).await;
-            });
+            // Unit tests use a stand-in driver and never start the browser.
+            #[cfg(test)]
+            lock(&self.slot_switches().planned).push(to);
+            #[cfg(not(test))]
+            {
+                let state = self.clone();
+                crate::spawn_background(async move {
+                    let _ = state.switch_exclusive_slot(&to, false).await;
+                });
+            }
         }
     }
 
@@ -650,17 +657,24 @@ impl DaemonState {
         let cache = self.invalidate_native_login().await;
         drop(ledger);
         let home = self.effective_home_dir();
-        let stamp = SignInStamp::read(&home);
-        let found = observe_email()
-            .await
-            .map(|email| email.trim().to_ascii_lowercase())
-            .filter(|email| !email.is_empty());
+        let ask = async || {
+            let stamp = SignInStamp::read(&home);
+            let found = observe_email()
+                .await
+                .map(|email| email.trim().to_ascii_lowercase())
+                .filter(|email| !email.is_empty());
+            (stamp, found)
+        };
+        let (mut stamp, mut found) = ask().await;
+        // The client also writes this file when it renews its own sign-in, once an hour.
+        if SignInStamp::read(&home) != stamp {
+            (stamp, found) = ask().await;
+        }
         if disabled() {
             return refused(off);
         }
         let observed_at = Self::now_secs();
-        let already_signed_in = found.as_ref() == Some(&expected_email);
-        let (writer, mut ledger) = self.lock_native_login(already_signed_in).await;
+        let (writer, mut ledger) = self.lock_native_login(found.is_some()).await;
         let now = Self::now_secs();
         let changed_login = "The login changed while Antigravity checked the account. Try again.";
         if ledger.account_revision(target_id) != revision || SignInStamp::read(&home) != stamp {
@@ -679,23 +693,39 @@ impl DaemonState {
         let previous =
             vapor_providers::antigravity::native_owner(local()).filter(|prev| prev.id != target.id);
         let previous_id = previous.map(|prev| prev.id.clone());
-        let other_owners = || {
-            local().filter(|row| {
-                row.id != target.id
+        let other_owners = |than: &AccountId| {
+            let than = than.clone();
+            local().filter(move |row| {
+                row.id != than
                     && ExclusiveSlotMeta::from_record(row)
                         .is_none_or(|m| m.state != ExclusiveSlotState::Parked)
             })
         };
-        if already_signed_in {
+        let already_signed_in = if found.as_ref() == Some(&expected_email) {
+            Some(target_row.clone())
+        } else if let Some(email) = found.as_deref()
+            && !interactive
+            && slot_meta(&target_row).state == ExclusiveSlotState::Parked
+            && other_owners(target_id).next().is_none()
+        {
+            // A switch that failed leaves the slot to nobody. A person who then signed in to
+            // another login keeps it.
+            let mut known = crate::agy_login::registrations(local(), self.host_id(), email);
+            known.next().cloned().filter(|_| known.next().is_none())
+        } else {
+            None
+        };
+        if let Some(target) = already_signed_in {
             // This changes no client process. Its live leases stay on their
             // original registrations, even when the person changed accounts.
+            let email = found.unwrap_or(expected_email);
             let outside = previous
                 .and_then(crate::agy_login::registered)
-                .is_some_and(|email| !email.eq_ignore_ascii_case(&expected_email));
-            let mut ids: Vec<_> = other_owners().map(|row| row.id.clone()).collect();
+                .is_some_and(|other| !other.eq_ignore_ascii_case(&email));
+            let mut ids: Vec<_> = other_owners(&target.id).map(|row| row.id.clone()).collect();
             let mut next = writer.as_ref().map(|_| ledger.clone());
             let pool = next.as_mut().unwrap_or(&mut ledger);
-            crate::agy_login::activate(pool, target_id, &ids, &cache, observed_at, now);
+            crate::agy_login::activate(pool, &target.id, &ids, &cache, observed_at, now);
             ids.push(target.id.clone());
             let rows: Vec<_> = ids
                 .iter()
@@ -709,8 +739,9 @@ impl DaemonState {
             if outside && let Some(from) = &previous_id {
                 self.record_outside_sign_in(from, &target.id);
             }
-            return Ok(self.switched(target, previous_id, expected_email, rows));
+            return Ok(self.switched(target, previous_id, email, rows));
         }
+        drop(writer);
 
         if let Some(address) = found.as_deref() {
             let changed = previous
@@ -790,7 +821,7 @@ impl DaemonState {
             }
             // An ambiguous owner does not mean the slot is empty. Multiple
             // active registrations and older imports can all name this login.
-            let marked: Vec<_> = other_owners()
+            let marked: Vec<_> = other_owners(target_id)
                 .cloned()
                 .chain([target_row])
                 .map(|mut row| {
@@ -882,12 +913,13 @@ impl DaemonState {
             }
             Ok(Ok(Attempt::SignedIn)) => match (observe_email)().await {
                 Some(found) if found.trim().eq_ignore_ascii_case(&expected_email) => None,
-                Some(found) => {
-                    let reason = format!(
-                        "Antigravity signed in as `{found}` instead of `{expected_email}`."
-                    );
-                    Some((SwitchFailure::new(reason), true))
-                }
+                // The reason goes to `pool.json` too, so it can't name the account.
+                Some(_) => Some((
+                    SwitchFailure::new(
+                        "Antigravity signed in to another Google account instead of this login's.",
+                    ),
+                    true,
+                )),
                 None => Some((
                     SwitchFailure::new(
                         "Antigravity did not report an active sign-in after switching.",
@@ -948,6 +980,8 @@ impl DaemonState {
             drop(ledger);
             if signed_out {
                 self.invalidate_native_login().await;
+                // An unknown account that was signed in before is gone now.
+                self.note_unmatched_login(None, None);
             }
             if !enrollment_changed {
                 self.record_internal_health_event(
@@ -1468,6 +1502,49 @@ mod tests {
         }
     }
 
+    fn change_sign_in(marker: &std::path::Path) {
+        use std::io::Write;
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options.create(true).append(true).open(marker).unwrap();
+        file.write_all(b".").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_renews_its_own_sign_in_does_not_stop_the_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, first, second) = switch_fixture(dir.path()).await;
+        let marker = dir
+            .path()
+            .join(".gemini/antigravity-cli/antigravity-oauth-token-unified");
+        let driver = Arc::new(FakeDriver::default());
+        let asked = AtomicUsize::new(0);
+        let signing_in = driver.clone();
+        let observe = Arc::new(move || {
+            if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                change_sign_in(&marker);
+            }
+            if signing_in.sign_ins.load(Ordering::Relaxed) == 0 {
+                Box::pin(async { Some("one@example.com".into()) }) as Email
+            } else {
+                confirmed()
+            }
+        });
+        let result = state
+            .switch_exclusive_slot_with(
+                &second,
+                false,
+                driver.clone(),
+                || Box::new(DummyBrowser::Online),
+                observe,
+            )
+            .await
+            .unwrap();
+        assert!(result.switched, "{:?}", result.reason);
+        assert_eq!(result.previous_account_id, Some(first));
+        assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn a_sign_in_during_preflight_cancels_the_switch_before_sign_out() {
         for during_status in [true, false] {
@@ -1482,7 +1559,7 @@ mod tests {
                 let marker = marker.clone();
                 Arc::new(move || {
                     if during_status {
-                        std::fs::File::create_new(&marker).unwrap();
+                        change_sign_in(&marker);
                         confirmed()
                     } else {
                         Box::pin(async { Some("one@example.com".into()) }) as Email
@@ -1874,6 +1951,32 @@ exec "${0%/*}/agy" "$@"
             .await
             .unwrap();
         assert_eq!(state.local_snapshot().await.accounts, before);
+    }
+
+    #[tokio::test]
+    async fn an_old_reading_says_why_there_is_no_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, first, _) = switch_fixture(home).await;
+        let trouble = async |agy: &str| {
+            state
+                .probe_local_usage_with_home_and_bins(home, agy, "missing", "missing")
+                .await
+                .unwrap();
+            state.usage_trouble().all().remove(&first)
+        };
+        // The client answers, but it doesn't name its account.
+        let agy = signed_in_as(home, "");
+        let nameless = "Antigravity didn't say who is signed in";
+        assert_eq!(
+            trouble(agy.to_str().unwrap()).await.as_deref(),
+            Some(nameless)
+        );
+        // It doesn't answer at all.
+        let missing = trouble(home.join("missing").to_str().unwrap()).await;
+        assert!(missing.unwrap().starts_with("Antigravity didn't start"));
+        let agy = signed_in_as(home, "one@example.com");
+        assert_eq!(trouble(agy.to_str().unwrap()).await, None);
     }
 
     #[tokio::test]
@@ -2321,7 +2424,10 @@ exec "${0%/*}/agy" "$@"
                 .unwrap();
             assert_eq!(result.switched, !retry);
             let (slot, after) = if retry {
-                assert!(result.reason.unwrap().contains("instead of"));
+                let reason = result.reason.unwrap();
+                assert!(reason.contains("instead of") && !reason.contains('@'));
+                let row = state.account(&target).await.unwrap();
+                assert_eq!(slot_meta(&row).last_switch_error, Some(reason));
                 (ExclusiveSlotState::Parked, AccountReadiness::SignedOut)
             } else {
                 (ExclusiveSlotState::Active, AccountReadiness::Ready)
@@ -2363,6 +2469,103 @@ exec "${0%/*}/agy" "$@"
             };
             assert_eq!(driver.sign_outs.load(Ordering::Relaxed), count);
             check_held_slot(dir.path(), &old, slot, until, after).await;
+        }
+    }
+
+    // Vapor signed the old account out, and the new one didn't get in.
+    async fn signed_out_slot(dir: &std::path::Path) -> (DaemonState, AccountId, AccountId) {
+        let (state, first, second) = switch_fixture(dir).await;
+        let driver = FakeDriver {
+            fail: Some(SwitchFailure::new("failed")),
+            ..Default::default()
+        };
+        // An account that Vapor doesn't know was signed in before.
+        let stranger = || Box::pin(async { Some("sam@example.com".into()) }) as Email;
+        let result = state
+            .switch_exclusive_slot_with(
+                &second,
+                true,
+                Arc::new(driver),
+                || Box::new(DummyBrowser::Online),
+                Arc::new(stranger),
+            )
+            .await
+            .unwrap();
+        assert!(!result.switched);
+        for id in [&first, &second] {
+            let slot = slot_meta(&state.account(id).await.unwrap());
+            assert_eq!(slot.state, ExclusiveSlotState::Parked);
+        }
+        (state, first, second)
+    }
+
+    #[tokio::test]
+    async fn a_pass_without_a_reading_still_looks_for_a_login_with_room() {
+        // Nobody is signed in after a switch that failed.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, first, _) = signed_out_slot(dir.path()).await;
+        let pass = async |state: &DaemonState, home: &std::path::Path| {
+            state
+                .probe_local_usage_with_home_and_bins(home, "missing", "missing", "missing")
+                .await
+                .unwrap();
+            std::mem::take(&mut *lock(&state.slot_switches().planned))
+        };
+        assert_eq!(pass(&state, dir.path()).await, [first]);
+
+        // Or the client lost the sign-in of the active login.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, first, second) = switch_fixture(dir.path()).await;
+        assert!(pass(&state, dir.path()).await.is_empty());
+        state
+            .ledger()
+            .write()
+            .await
+            .set_account_readiness(&first, AccountReadiness::SignedOut)
+            .unwrap();
+        assert_eq!(pass(&state, dir.path()).await, [second]);
+    }
+
+    #[tokio::test]
+    async fn after_a_failed_switch_an_automatic_one_goes_on_or_keeps_who_signed_in() {
+        for (now_in, signs_out) in [(None, 1), (Some("one@example.com"), 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, first, second) = signed_out_slot(dir.path()).await;
+            let driver = Arc::new(FakeDriver::default());
+            let signing_in = driver.clone();
+            let observe = Arc::new(move || {
+                if signing_in.sign_ins.load(Ordering::Relaxed) == 0 {
+                    Box::pin(async move { now_in.map(str::to_owned) }) as Email
+                } else {
+                    confirmed()
+                }
+            });
+            let result = state
+                .switch_exclusive_slot_with(
+                    &second,
+                    false,
+                    driver.clone(),
+                    || Box::new(DummyBrowser::Online),
+                    observe,
+                )
+                .await
+                .unwrap();
+            assert!(result.switched, "{:?}", result.reason);
+            assert_eq!(driver.sign_outs.load(Ordering::Relaxed), signs_out);
+            let (active, parked) = if signs_out == 0 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert_eq!(result.account_id, active);
+            let saved = crate::state::load_snapshot(&dir.path().join("pool.json")).unwrap();
+            for (id, state) in [
+                (active, ExclusiveSlotState::Active),
+                (parked, ExclusiveSlotState::Parked),
+            ] {
+                let row = saved.accounts.iter().find(|row| row.id == id).unwrap();
+                assert_eq!(slot_meta(row).state, state);
+            }
         }
     }
 
@@ -2858,6 +3061,41 @@ exec "${0%/*}/agy" "$@"
         assert!(state.release_lease(lease.token).await.unwrap());
         assert!(matches!(state.antigravity_plan(now).await,
             SlotSwitchPlan::SwitchTo { from: Some(from), to, .. } if from == second && to == first));
+    }
+
+    #[tokio::test]
+    async fn what_an_older_session_reports_counts_for_neither_login() {
+        for reason in [
+            "Antigravity usage limit reached",
+            "Your account is blocked due to a Terms of Service violation.",
+            vapor_providers::interrupted::ANTIGRAVITY_SIGN_IN_EXPIRED,
+        ] {
+            for parked in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let home = dir.path();
+                let (state, first, _) = switch_fixture(home).await;
+                let lease = running_session(&state, &first).await;
+                if parked {
+                    let agy = signed_in_as(home, "two@example.com");
+                    let agy = agy.to_str().unwrap();
+                    state
+                        .probe_local_usage_with_home_and_bins(home, agy, "missing", "missing")
+                        .await
+                        .unwrap();
+                }
+                let seen = async || {
+                    let marks = state.quota_history(None, 0).unwrap().marks.len();
+                    (state.accounts().await, marks)
+                };
+                let before = seen().await;
+                let provider = ProviderKind::Antigravity;
+                state
+                    .note_limit_seen(&lease.session_id, &first, provider, reason)
+                    .await
+                    .unwrap();
+                assert_eq!(seen().await == before, parked, "{reason}");
+            }
+        }
     }
 
     #[tokio::test]

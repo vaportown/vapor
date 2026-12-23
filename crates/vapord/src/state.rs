@@ -2410,6 +2410,16 @@ impl DaemonState {
         provider: ProviderKind,
         reason: &str,
     ) -> io::Result<()> {
+        // After a sign-in outside Vapor, an older session still leases the parked login. Nobody
+        // knows which of the two accounts it ran on, so its report counts for neither.
+        if provider == ProviderKind::Antigravity
+            && self.account(account_id).await.is_some_and(|row| {
+                vapor_proto::ExclusiveSlotMeta::from_record(&row)
+                    .is_some_and(|slot| slot.state == vapor_proto::ExclusiveSlotState::Parked)
+            })
+        {
+            return Ok(());
+        }
         let held = vapor_providers::interrupted::provider_hold(provider, reason);
         if held || expired_sign_in(provider, reason) {
             let mut ledger = self.inner.ledger.write().await;
@@ -3164,8 +3174,15 @@ impl DaemonState {
                 }
             },
         );
+        // A client that is signed out, or too slow, names nobody. Its reading then counts for
+        // nobody, and the screen has to say why the last one is old.
+        let nameless = active
+            .filter(|row| check.is_none() && crate::agy_login::registered(row).is_some())
+            .map(|_| "Antigravity didn't say who is signed in".to_owned());
         let check = check.filter(|_| stamp == crate::agy_login::SignInStamp::read(home_dir));
-        let native_trouble = active.and_then(|row| pass.trouble.remove(&row.id));
+        let mut native_trouble = active
+            .and_then(|row| pass.trouble.remove(&row.id))
+            .or(nameless);
         let (mut updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
@@ -3176,7 +3193,6 @@ impl DaemonState {
         let staging = check.as_ref().is_some_and(crate::agy_login::Check::changed);
         if !updated.is_empty() || check.is_some() {
             let mut saved = false;
-            let mut may_switch = false;
             let mut outside_sign_in = None;
             let stored_accounts = {
                 let (writing, mut live) = self.lock_native_login(staging).await;
@@ -3190,7 +3206,9 @@ impl DaemonState {
                 let ledger = next.as_mut().unwrap_or(&mut live);
                 let mut stored = Vec::with_capacity(updated.len());
                 if let Some(c) = &check {
-                    if let (Some(owner), Some(why)) = (&c.owner, native_trouble) {
+                    if let Some(owner) = &c.owner
+                        && let Some(why) = native_trouble.take()
+                    {
                         pass.trouble.insert(owner.clone(), why);
                     }
                     if c.changed()
@@ -3390,11 +3408,6 @@ impl DaemonState {
                             }
                         }
                     }
-                    may_switch = stored.iter().any(|(row, _, fresh, ..)| {
-                        *fresh
-                            && Some(&row.id) == c.owner.as_ref()
-                            && !vapor_core::ranking::operator_hold(&row.readiness)
-                    });
                     if !stored.is_empty()
                         && let (Some(writer), Some(next)) = (writing, next)
                     {
@@ -3445,21 +3458,28 @@ impl DaemonState {
                 self.publish_meter(&stored, revision, source, |event| self.emit_event(event))
                     .await;
             }
-            if rotation.is_none() && may_switch {
-                self.maybe_auto_switch_exclusive_slot(now).await;
+        }
+        if let Some(active) = active {
+            if self.has_unmatched_login() {
+                if !active.id.0.contains('@') {
+                    // Trouble::note logs both the ID and the message.
+                    pass.trouble.insert(
+                        active.id.clone(),
+                        crate::slot_switch::UNMATCHED_LOGIN.into(),
+                    );
+                }
+            } else if let Some(why) = native_trouble
+                && Some(self.inner.runtime.native_login.read().await.generation) == generation
+            {
+                pass.trouble.insert(active.id.clone(), why);
             }
         }
-        if let Some(active) = active
-            && self.has_unmatched_login()
-            && !active.id.0.contains('@')
-        {
-            // Trouble::note logs both the ID and the message.
-            pass.trouble.insert(
-                active.id.clone(),
-                crate::slot_switch::UNMATCHED_LOGIN.into(),
-            );
-        }
         self.usage_trouble().note(pass.trouble, rotation);
+        // Also without a reading: a signed-out client can't give one, and a switch that failed
+        // leaves nobody signed in.
+        if rotation.is_none() {
+            self.maybe_auto_switch_exclusive_slot(now).await;
+        }
         crate::home::touch(self);
 
         crate::signins::replace(
