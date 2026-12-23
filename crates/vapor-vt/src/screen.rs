@@ -1027,8 +1027,9 @@ impl VtScreen {
     fn insert_rows(&mut self, at: usize, n: usize) {
         let end = self.margins.1 + 1;
         let n = n.min(end - at);
-        self.grid[at..end].rotate_right(n);
-        self.stale[at..end].rotate_right(n);
+        for row in (at + n..end).rev() {
+            self.swap_rows(row, row - n);
+        }
         self.blank_rows(at..at + n);
     }
 
@@ -1036,9 +1037,16 @@ impl VtScreen {
     fn delete_rows(&mut self, at: usize, n: usize) {
         let end = self.margins.1 + 1;
         let n = n.min(end - at);
-        self.grid[at..end].rotate_left(n);
-        self.stale[at..end].rotate_left(n);
+        for row in at..end - n {
+            self.swap_rows(row, row + n);
+        }
         self.blank_rows(end - n..end);
+    }
+
+    /// Rows move by swapping. The verifier runs out of memory on a slice that rotates.
+    fn swap_rows(&mut self, a: usize, b: usize) {
+        self.grid.swap(a, b);
+        self.stale.swap(a, b);
     }
 
     fn blank_rows(&mut self, rows: std::ops::Range<usize>) {
@@ -1086,8 +1094,9 @@ impl VtScreen {
     fn scroll_up(&mut self, n: usize) {
         let (top, bottom) = self.margins;
         for _ in 0..n.min(bottom + 1 - top) {
-            self.grid[top..=bottom].rotate_left(1);
-            self.stale[top..=bottom].rotate_left(1);
+            for row in top..bottom {
+                self.swap_rows(row, row + 1);
+            }
             self.stale[bottom] = false;
             let last = &mut self.grid[bottom];
             if self.max_scrollback == 0 || top > 0 {
