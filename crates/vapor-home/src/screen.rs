@@ -147,12 +147,26 @@ struct Sessions {
 /// The sessions whose words the daemon sends.
 #[derive(Debug, Default)]
 struct Look {
-    wanted: Vec<String>,
+    wanted: InView,
     /// What this feed was asked for.
-    sent: Option<Vec<String>>,
+    sent: Option<InView>,
     /// A full refresh on the same feed may need to stop the previous look.
     reset: bool,
     due: Option<u64>,
+}
+
+/// The sessions in view, each one in one of the lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct InView {
+    /// Those whose last words are in view, too, in a tile or in the preview.
+    sessions: Vec<String>,
+    rows: Vec<String>,
+}
+
+impl InView {
+    const fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.rows.is_empty()
+    }
 }
 
 /// Words in the place of the choice line.
@@ -793,6 +807,14 @@ impl Screen {
             self.closed = Some((self.rooms, roomy));
             roomy
         };
+        if !large && only.is_none() && !self.first_run() {
+            // The sessions get what the other parts of a small pane leave free.
+            let others = ALL[1..].iter().filter(|which| **which != Which::Sessions);
+            let others = others.map(|which| self.lines(*which).len());
+            let others: usize = others.filter(|rows| *rows > 0).map(|rows| rows + 1).sum();
+            let room = room.saturating_sub(board.len() + others + 2);
+            self.rooms[Which::Sessions as usize] = u16::try_from(room).ok();
+        }
         let parts = match only {
             None => ALL[1..].iter().map(|w| (*w, self.lines(*w))).collect(),
             // These use the room there is: for pages of text, for space between rows, and for
@@ -1080,12 +1102,19 @@ impl Screen {
         let (start, end) = (self.tiles.scroll.offset, self.tiles.scroll.offset + room);
         let places = self.tiles.wall.places.iter();
         let tall = places.filter(|p| p.is_tall() && p.top < end && p.top + p.rows > start);
-        let mut wanted: Vec<_> = tall.map(|p| p.key.clone()).collect();
+        let mut sessions: Vec<_> = tall.map(|p| p.key.clone()).collect();
         if let Some((which, key)) = &self.side.shown {
-            wanted.extend(self.parts[*which as usize].looks_at(key, &self.home));
+            sessions.extend(self.parts[*which as usize].looks_at(key, &self.home));
         }
-        wanted.sort_unstable();
-        wanted.dedup();
+        sessions.sort_unstable();
+        sessions.dedup();
+        let rows = self.frame.rows.iter();
+        let rows = rows.filter(|row| row.which == Which::Sessions && row.region == Region::Main);
+        let mut rows: Vec<_> = rows.map(|row| row.key.clone()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.retain(|id| self.home.session(id).is_some() && !sessions.contains(id));
+        let wanted = InView { sessions, rows };
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
@@ -1105,14 +1134,15 @@ impl Screen {
         if self.look.due.take_if(|due| self.ms >= *due).is_none() {
             return;
         }
-        let sessions = self.look.wanted.clone();
-        self.look.sent = Some(sessions.clone());
+        let look = self.look.wanted.clone();
+        self.look.sent = Some(look.clone());
         self.look.reset = false;
+        let InView { sessions, rows } = look;
         // What goes on is soon out of date. A row that comes back into view asks again.
-        self.home.live.retain(|now| sessions.contains(&now.id));
+        let seen = |id: &String| sessions.contains(id) || rows.contains(id);
+        self.home.live.retain(|now| seen(&now.id));
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
-        let rows = Vec::new();
         let look = HomeRequest::Look { sessions, rows };
         self.effects.push(Effect::Ask(self.asked_so_far, look));
     }
@@ -1665,7 +1695,7 @@ impl Screen {
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
-                self.look.reset |= self.look.sent.take().is_some_and(|ids| !ids.is_empty());
+                self.look.reset |= self.look.sent.take().is_some_and(|look| !look.is_empty());
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(change) => {
