@@ -57,8 +57,10 @@ const LOOK: u64 = 100;
 /// From this height on, a line stands above the last row, and from the other one on, the
 /// screen has a last row for the words of the [`Foot`].
 const FOOT: [u16; 2] = [12, 6];
-/// From this height on, headings take three rows.
+/// From this height on, headings can take three rows.
 const TALL: u16 = 38;
+/// The rows of most requests.
+const ASKED: usize = 5;
 /// Rows that the sessions keep while the others want more: four of them, and the count of the
 /// rest.
 const SOME: usize = 5;
@@ -249,7 +251,9 @@ pub struct Screen {
     room: u16,
     /// The last rows of the pane, which belong to no part.
     foot_rows: u16,
-    /// What each closed part may take in a large pane.
+    /// Headings take three rows.
+    tall: bool,
+    /// What each closed part may take.
     rooms: [Option<u16>; 6],
     /// Keep the other parts in their usual form while one list changes length.
     closed: Option<[Option<u16>; 6]>,
@@ -333,6 +337,7 @@ impl Screen {
             room: 1,
             rooms: [None; 6],
             foot_rows: 0,
+            tall: false,
             closed: None,
             frame: Frame::empty(80),
             targets: Targets::default(),
@@ -494,7 +499,7 @@ impl Screen {
                 _ => self.room,
             },
             room: self.rooms[which as usize],
-            tall: self.rows >= TALL,
+            tall: self.tall,
             tiles: tiles.is_some(),
             beside: side.map(|side| (side.width, self.high().saturating_sub(2))),
             focused: self.focus == which,
@@ -599,6 +604,27 @@ impl Screen {
         } else {
             FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum()
         };
+        self.tall = self.has_tall_headings();
+    }
+
+    /// Headings take three rows where the sessions still have a few under them while something
+    /// needs the person. That it does makes no difference here, and neither does what anything
+    /// says, so headings keep their shape.
+    fn has_tall_headings(&self) -> bool {
+        // An empty row, two lines, and the name between them.
+        const HEADING: usize = 4;
+        let logins = self.home.usage.logins.len();
+        let lists = [
+            ASKED,
+            if self.has_tiles() { 0 } else { SOME },
+            self.home.missions.len().min(2),
+            // The first and the last row are about all of them.
+            logins + 2 * logins.min(1),
+        ];
+        let lists = lists.into_iter().filter(|rows| *rows > 0);
+        let rows: usize = lists.map(|rows| HEADING + rows).sum();
+        // The prompt has its text and its folder, and no empty row above it.
+        self.rows >= TALL && usize::from(self.high()) > HEADING + rows
     }
 
     /// A host that shows the frame immediately.
@@ -812,7 +838,7 @@ impl Screen {
             head.remove(empty);
         }
 
-        let tall = self.rows >= TALL;
+        let tall = self.tall;
         let own = heading(&head);
         // Without a heading, an empty row stands above the prompt. The part has a heading, too.
         let used = usize::from(own == 0) + head.len() + if tall { 4 } else { 1 };
@@ -843,8 +869,12 @@ impl Screen {
             Some((which @ (Which::Queue | Which::Setup | Which::Usage), _)) => {
                 vec![(which, self.lines(which))]
             }
-            // Keep the list we measured. A search can have thousands of results.
-            Some(list) => vec![list],
+            // Keep the list we measured, and the room that it heard of. A search can have
+            // thousands of results.
+            Some(list) => {
+                self.rooms = self.closed.unwrap_or_default();
+                vec![list]
+            }
         };
         Stack {
             head,
@@ -965,7 +995,7 @@ impl Screen {
     /// takes, only the sessions give, so nothing else moves when one comes.
     fn share(&mut self, rows: usize, head: &[Line], board: &[Line]) -> Vec<(Which, Vec<Line>)> {
         let narrow = self.cx(Which::Prompt).narrow();
-        let (tall, high) = (self.rows >= TALL, self.rows >= HIGH && !narrow);
+        let (tall, high) = (self.tall, self.rows >= HIGH && !narrow);
         if high {
             self.rooms[Which::Queue as usize] = u16::try_from(rows / 5).ok();
         }
