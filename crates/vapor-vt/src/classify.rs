@@ -418,21 +418,6 @@ fn prompt_echo_inner(
     prompt_rows(rows, marks, prompt, width.min(screen.cols()))
 }
 
-/// Whether a client draws `prompt` as the label that is all its editor shows. Claude Code does that
-/// with a paste of more than 800 characters, and Codex with one of more than 1,000. Neither shows a
-/// word of it, so this holds for a text that Vapor has pasted into an empty editor, for as long as
-/// nobody types. Vapor pastes one line: a label that counts lines stands for somebody else's text.
-fn folded(label: &str, prompt: &str) -> bool {
-    // Half of what a client folds today. A short text is always drawn in its own words.
-    const LONG: usize = 400;
-    let long = prompt.chars().count();
-    let between = |start: &str, end: &str| label.strip_prefix(start)?.strip_suffix(end);
-    long > LONG
-        && (between("[Pasted text #", "]").is_some_and(|number| number.parse::<u32>().is_ok())
-            || between("[Pasted Content ", " chars]")
-                .is_some_and(|count| count.parse::<usize>() == Ok(long)))
-}
-
 fn prompt_rows(
     rows: &[String],
     marks: &[char],
@@ -441,14 +426,6 @@ fn prompt_rows(
 ) -> Option<PromptProgress> {
     let (line, rest) = rows.split_first()?;
     let first = line.trim_start().strip_prefix(marks)?;
-    let drawn = std::iter::once(first).chain(rest.iter().map(String::as_str));
-    let label: Vec<&str> = drawn.flat_map(str::split_whitespace).collect();
-    if folded(&label.join(" "), prompt) {
-        return Some(PromptProgress {
-            visible: prompt.chars().filter(|c| !c.is_whitespace()).count(),
-            echo: Some(PromptEcho::Complete),
-        });
-    }
     let mut remaining = prompt;
     let mut visible = 0;
     // A wrapped row can break a word. Within a row, spaces separate words
