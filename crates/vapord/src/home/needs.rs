@@ -7,6 +7,7 @@
 //! off survive a restart. For a permission prompt in a session's pane, [`menus`] adds the whole
 //! request and the two answers that Vapor can press.
 
+pub(crate) mod lost;
 mod menus;
 
 pub(crate) use menus::{MAX_BODY as MENU_BODY, Menus, report};
@@ -263,6 +264,7 @@ pub(crate) async fn answer(
     }
     let row = find(state, need.clone()).await?;
     let Some(session) = prompt(&row) else {
+        lost::check(state, &row.key, &answer).await?;
         let step = move |_: &VaporStore, row: &NotificationRow| {
             let request = row.content.request.as_ref().ok_or_else(changed)?;
             Ok(Step::Answer {

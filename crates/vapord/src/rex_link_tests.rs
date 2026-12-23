@@ -7,6 +7,9 @@
 use super::*;
 use std::fs::OpenOptions;
 
+/// When the Rex of the tests started, in seconds since 1970.
+pub(crate) const STARTED: u64 = 1_000_000_000;
+
 /// The commands that Rex got.
 pub(crate) type Asked = Arc<Mutex<Vec<Value>>>;
 
@@ -56,7 +59,7 @@ impl FakeRex {
     }
 
     /// The program prints `words` and ends.
-    fn say(&self, words: &str) {
+    pub(crate) fn say(&self, words: &str) {
         let mut out = OpenOptions::new().write(true).open(self.out()).unwrap();
         writeln!(out, "{words}").unwrap();
     }
@@ -75,7 +78,9 @@ impl FakeRex {
             // This waits for the daemon to start the program.
             let mut out = OpenOptions::new().write(true).open(out).unwrap();
             let pipe = File::open(home.join(".local/state/vapor/rex.pipe")).unwrap();
-            writeln!(out, "{}", json!({"up": {}})).unwrap();
+            // This is `STARTED`.
+            let up = json!({"up": {"started": "2001-09-09T01:46:40Z"}});
+            writeln!(out, "{up}").unwrap();
             writeln!(out, "{}", json!({"layout": {"groups": groups}})).unwrap();
             for line in BufReader::new(pipe).lines() {
                 let ask: Value = serde_json::from_str(&line.unwrap()).unwrap();
