@@ -248,7 +248,7 @@ struct RuntimeNotes {
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
-    /// When each account was last claimed for automatically.
+    /// When Vapor may next claim for each account by itself.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
     event_log: crate::events_v2::EventLogNotes,
@@ -671,6 +671,7 @@ impl DaemonState {
                 .map_err(|_| io::Error::other("task store poisoned"))? =
                 TaskStore::from_database(&db)?;
         }
+        crate::settings::restore_client_limit(&state);
         Ok(state)
     }
 
@@ -698,7 +699,7 @@ impl DaemonState {
 
     /// Overrides the home directory used for local account discovery and probing (useful in tests).
     pub fn with_home_dir(self, home_dir: PathBuf) -> Self {
-        Self {
+        let state = Self {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::clone(&self.inner.runtime),
                 ledger: Arc::clone(&self.inner.ledger),
@@ -715,7 +716,9 @@ impl DaemonState {
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
-        }
+        };
+        crate::settings::restore_client_limit(&state);
+        state
     }
 
     /// Overrides the local `HostId` stamped onto discovered projects and dispatched tasks.
@@ -2907,19 +2910,13 @@ impl DaemonState {
             .collect()
     }
 
-    fn claim_deadline(claims: &BTreeMap<AccountId, u64>, id: &AccountId) -> u64 {
-        claims.get(id).map_or(0, |at| {
-            at.saturating_add(vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS)
-        })
-    }
-
     /// Home must not wait for a claim or count its credit while the decision is in flight.
     pub(crate) fn auto_claim_after(&self, id: &AccountId) -> u64 {
         self.inner
             .runtime
             .auto_claims
             .try_lock()
-            .map_or(u64::MAX, |claims| Self::claim_deadline(&claims, id))
+            .map_or(u64::MAX, |claims| claims.get(id).copied().unwrap_or(0))
     }
 
     /// Records an automatic attempt unless one is already inside the cooldown.
@@ -2929,11 +2926,18 @@ impl DaemonState {
         if ledger.account_revision(id) != Some(revision) {
             return false;
         }
-        if now < Self::claim_deadline(&claims, id) {
+        if claims.get(id).is_some_and(|after| now < *after) {
             return false;
         }
-        claims.insert(id.clone(), now);
+        let cooldown = vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
+        claims.insert(id.clone(), now.saturating_add(cooldown));
         true
+    }
+
+    /// Sets when the next automatic attempt may start.
+    pub(crate) async fn wait_to_claim(&self, id: &AccountId, after: u64) {
+        let mut claims = self.inner.runtime.auto_claims.lock().await;
+        claims.insert(id.clone(), after);
     }
 
     /// Keeps the local login shown for native Codex profiles ahead of its 15-minute expiry.

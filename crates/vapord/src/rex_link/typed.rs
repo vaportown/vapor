@@ -148,7 +148,8 @@ mod tests {
             folder.to_str().unwrap(),
         );
         let reply = carry_out(&state, request.clone()).await;
-        let stays = "Rex didn't switch groups. The session is in the group \"Sessions\".";
+        // No app is open.
+        let stays = "The session is in the group \"Sessions\".";
         let shown = HomeReply::Shown {
             group: "made-Sessions".into(),
             say: Some(stays.into()),
