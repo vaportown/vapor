@@ -664,6 +664,11 @@ pub struct Login {
     pub id: String,
     pub client: Client,
     pub name: String,
+    /// Three letters that stand for the name where there is no room for it. No other login of
+    /// this client has them, and the same address has the same ones in every client. An
+    /// earlier daemon sends none.
+    #[serde(default)]
+    pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
     pub state: LoginState,
