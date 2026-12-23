@@ -412,8 +412,11 @@ mod tests {
                 state.hold_tasks().upsert(row);
             }
             let open = pane("b-3", Some("Mine too"));
-            let before = [pane("b-1", Some("My fix ")), pane("b-2", Some(" "))];
-            let before = layout([&before[..], &[open.clone()]].concat());
+            let before = layout(vec![
+                pane("b-1", Some("My fix ")),
+                pane("b-2", Some(" ")),
+                open.clone(),
+            ]);
             state.note_panes(Some(&before), &layout(vec![open]));
             let title = |id: &str| state.get_task(id).unwrap().title;
             assert_eq!(title("last"), "My fix");
