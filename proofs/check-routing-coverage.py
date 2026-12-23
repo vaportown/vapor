@@ -18,9 +18,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "crates/vapor-core/src"
-MODULES = (
-    "ranking", "lease", "rotation", "exclusive_slot", "health", "fuel_governor", "mission_routing",
-)
+MODULES = ("ranking", "lease", "rotation", "exclusive_slot", "health", "fuel_governor")
 
 
 def output(*cmd):

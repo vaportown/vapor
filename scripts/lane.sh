@@ -137,6 +137,8 @@ case "$1" in
   lint)
     : > "$out"; failed=0
     step repository bash scripts/verify-repo.sh || failed=1
+    # The release builds use --locked, and the steps below would change the file without a word.
+    step lock cargo tree --locked --quiet --package vapor --depth 0 || failed=1
     step fmt cargo fmt --all -- --check || failed=1
     step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code && complete || failed=1
     exit "$failed" ;;

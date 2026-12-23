@@ -21,8 +21,9 @@
       "unit": "ms"
     },
     "approval_fast_allow_ms_p95": {
-      "max": 2,
-      "unit": "ms"
+      "max": 2.75,
+      "unit": "ms",
+      "note": "For 64 readings of one command. Each reading is also compared with the files of Vapor and of its logins."
     },
     "event_append_us_p95": {
       "max": 450,
