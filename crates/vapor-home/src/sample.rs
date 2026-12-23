@@ -9,6 +9,7 @@ use vapor_proto::home::{
     NeedKind, Outlook, Place, Recent, Reply, Rex, Role, Room, Secs, Session, SessionState, Target,
     Window,
 };
+use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
 /// Thursday, 24 December 2026, 3:20pm UTC.
 pub const NOW: Secs = MIDNIGHT + 15 * HOUR + 20 * MINUTE;
@@ -188,6 +189,7 @@ pub fn quiet() -> Home {
         to_claim: 0,
     };
     home.models = models();
+    home.settings = settings();
     home.choices.default.folder = Some("/src/api".into());
     home.choices.folders = vec!["/src/api".into(), "/src/site".into()];
     home.choices.recent = [
@@ -212,6 +214,53 @@ pub fn first_run() -> Home {
         rex: Rex::Connected,
         ..Home::empty()
     }
+}
+
+/// All of it is on, and the person kept the list.
+fn settings() -> Settings {
+    let on = |setting| Row {
+        setting,
+        on: true,
+        note: None,
+        fixed: None,
+    };
+    Settings {
+        confirmed: true,
+        rows: Setting::ALL.map(on).into(),
+        quality: Some(QualityRow {
+            value: Quality::Best,
+            fixed: None,
+            best: "Opus and Astra max, Neon xhigh".into(),
+            balanced: "Opus, Astra, and Neon at medium".into(),
+        }),
+    }
+}
+
+/// The first login is there, and nobody has seen the list of what Vapor does by itself.
+pub fn defaults() -> Home {
+    let mut home = quiet();
+    home.settings.confirmed = false;
+    home
+}
+
+/// The busy day of somebody who turned a few things off, and whose service was started without
+/// one more.
+pub fn careful() -> Home {
+    let mut home = busy();
+    if let Some(quality) = &mut home.settings.quality {
+        quality.value = Quality::Balanced;
+    }
+    for row in &mut home.settings.rows {
+        match row.setting {
+            Setting::ClaimResets => {
+                let why = "VAPOR_AUTO_CLAIM_RESET turns this off in the Vapor service.";
+                (row.on, row.fixed) = (false, Some(why.into()));
+            }
+            Setting::SwitchLogins => row.on = false,
+            _ => {}
+        }
+    }
+    home
 }
 
 fn sessions() -> (Vec<Session>, Vec<Chapter>) {
