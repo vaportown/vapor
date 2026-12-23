@@ -13027,9 +13027,10 @@ if ("@ARGV" eq 'auth status --json') {
 sub note { my ($name, $what) = @_; open my $f, '>>', $name; print $f $what; close $f }
 my ($slug, $cwd, $copy) = map { words($_) } qw(slug cwd copy);
 (my $args = join ' ', @ARGV) =~ s/\s+/ /g;
+$args =~ s/.*?(?=--(?:model|resume) )//;
 note('starts', sprintf("%.3f %s\n", time, $args));
-note('options', join("\n", @ARGV));
-note('renderer', join(' ', grep { $ENV{$_} } qw(CLAUDE_CODE_NO_FLICKER CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN)));
+note('options', join("\n", @ARGV, ''));
+note('renderer', join('', grep { $ENV{$_} } qw(CLAUDE_CODE_NO_FLICKER CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN)));
 my ($id) = "@ARGV" =~ /--resume (\S+)/;
 if (!$id) { print "NO_CONVERSATION @ARGV\r\n"; exit 52 }
 my $home = $ENV{CLAUDE_CONFIG_DIR};
@@ -13392,11 +13393,17 @@ exit(-e 'known' ? 0 : 57);
         };
     }
 
+    /// What a client wrote, and where its parts end. See [`Pane`].
+    type Recording<'a> = (&'a [u8], &'a [(usize, u32)]);
+
+    /// The menu came half a second after the refusal. The sessions here run five times as fast.
+    const UNTIL_THE_MENU: u32 = 100;
+
     /// The same limit in both renderers, in two sessions of one login. Each is refused where its
-    /// last request was sent. The menu comes half a second later.
+    /// last request was sent.
     fn panes_after_rows_moved(
         refusal: &str,
-        [(fullscreen, cuts), (classic, classic_cuts)]: [(&[u8], &[(usize, u32)]); 2],
+        [(fullscreen, cuts), (classic, classic_cuts)]: [Recording<'_>; 2],
         clock: Option<(&str, &str)>,
     ) -> Vec<Pane> {
         let next = [
@@ -13443,22 +13450,34 @@ exit(-e 'known' ? 0 : 57);
         .collect()
     }
 
-    fn real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit() {
-        let panes = panes_after_rows_moved(
+    fn panes_at_the_weekly_limit(until_the_menu: u32) -> Vec<Pane> {
+        panes_after_rows_moved(
             "You've hit your weekly limit · resets Dec 29 at 3:56am (UTC)",
             [
                 (
                     after_rows_moved!("moved-fullscreen-week"),
-                    &[(11_834, 300), (12_854, 500)],
+                    &[(11_834, 300), (12_854, until_the_menu)],
                 ),
                 (
                     after_rows_moved!("moved-classic-week"),
-                    &[(11_790, 300), (12_942, 500)],
+                    &[(11_790, 300), (12_942, until_the_menu)],
                 ),
             ],
             None,
-        );
-        let wrong = panes_at_one_limit("moved-week", panes);
+        )
+    }
+
+    fn real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit() {
+        let wrong = panes_at_one_limit("moved-week", panes_at_the_weekly_limit(UNTIL_THE_MENU));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// On a busy computer the menu can come long after the refusal, when the next client is
+    /// starting already. It is the same limit, so that client stays. Today Vapor ends it after
+    /// both questions and starts another one, which copies the conversation once more.
+    fn real_pty_claude_menu_that_comes_late_costs_no_second_start() {
+        let late = 6 * UNTIL_THE_MENU;
+        let wrong = panes_at_one_limit("late-menu", panes_at_the_weekly_limit(late));
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
@@ -13468,11 +13487,11 @@ exit(-e 'known' ? 0 : 57);
             [
                 (
                     after_rows_moved!("moved-fullscreen-opus"),
-                    &[(12_343, 300), (13_320, 500)],
+                    &[(12_343, 300), (13_320, UNTIL_THE_MENU)],
                 ),
                 (
                     after_rows_moved!("moved-classic-opus"),
-                    &[(20_006, 300), (21_213, 500)],
+                    &[(20_006, 300), (21_213, UNTIL_THE_MENU)],
                 ),
             ],
             None,
@@ -13499,7 +13518,7 @@ exit(-e 'known' ? 0 : 57);
                 (after_rows_moved!("moved-fullscreen-five"), &[(13_505, 300)]),
                 (
                     after_rows_moved!("moved-classic-five"),
-                    &[(20_023, 300), (21_430, 1_000)],
+                    &[(20_023, 300), (21_430, 200)],
                 ),
             ],
             Some(("9:34pm", &soon)),
@@ -14292,6 +14311,7 @@ exit 8
         real_pty_claude_whose_rows_moved_goes_on_after_the_weekly_limit,
         real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit,
         real_pty_claude_whose_rows_moved_goes_on_after_the_five_hour_limit,
+        real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
         real_pty_codex_resume_by_id_starts_the_login_that_holds_the_conversation,

@@ -19,6 +19,11 @@ def second_claude(home, **more):
     return "harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com"
 
 
+# Hours until the first login has room again, rounded up to a whole minute: 110 to 170 seconds. The service reads each login 180 seconds
+# after its start and every 180 seconds from then on, and it plans no reading for a reset. A later one would be seen at 360 seconds.
+SOON = 110 / 3600
+
+
 def five_end(folder):
     """When the five hours of the login in this folder end, by the reading that Vapor has. The client's refusal names the same time, because
     a limit never moves the end of its window."""
@@ -33,7 +38,7 @@ def turn(step, *seconds):
 @journey("limit.switch", "limit.other-client", "limit.wait", "limit.safe", limit=330)
 def one_session(home):
     """Two logins of Claude Code, then Codex, a wait until the first login has room again, and back to it."""
-    ana = home.login("claude", week_resets=24, five_resets=130 / 3600)
+    ana = home.login("claude", week_resets=24, five_resets=SOON)
     add = second_claude(home, week_resets=48)
     home.login("codex", week_resets=72)
     home.begin()
@@ -88,7 +93,7 @@ def one_session(home):
 def four_sessions(home):
     """Four sessions share a login when it is used up, and each goes on once with the next one. That one is used up, too, so they
     wait together. After the first login's reset each goes on once more."""
-    ana = home.login("claude", week_resets=24, five_resets=150 / 3600)
+    ana = home.login("claude", week_resets=24, five_resets=SOON)
     add = second_claude(home, week_resets=48)
     home.begin()
     home.vapor(*add)
