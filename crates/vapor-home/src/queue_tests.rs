@@ -368,7 +368,7 @@ fn ticks_go_together_with_the_persons_own_words() {
     assert!(draw(&queue, &home, WIDE).contains("[Other…]   Send    Later  | Open\n A"));
     assert_eq!(press(&mut queue, &home, &[Code::Up]), Did::Pass);
     queue.leave();
-    let drawn = " ✓ Unit tests    · Lint    Other…    Send    Later  | Open\n A";
+    let drawn = "[✓ Unit tests]   · Lint    Other…    Send    Later  | Open\n A";
     assert!(draw(&queue, &home, WIDE).contains(drawn));
 }
 
