@@ -9859,7 +9859,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_rollout_limit(RolloutLimit::Resumed);
     }
 
-    // [limit.draft]
+    // [limit.safe]
     fn real_pty_input_during_admission_stays_with_the_original() {
         check_rollout_limit(RolloutLimit::TypedDuringAdmission);
     }
@@ -12624,6 +12624,7 @@ sleep 30
         assert!(taken.contains("Add the totals too."), "{taken}");
     }
 
+    // [limit.switch]
     /// `vapor codex resume <id>` starts on the login that has the conversation, although another
     /// one comes first. The conversation began in another folder. At each limit the next login
     /// opens the same conversation in that folder, with the message that waited in the first
@@ -12848,6 +12849,7 @@ sleep 15
         }
     }
 
+    // [limit.switch]
     /// The next login opens the conversation that runs. Where its Claude Code can't, one more
     /// login gets a try. After that, work that was cut off goes on in a new conversation with
     /// the handoff, and a session that has nothing to do stays where it is. About a long
