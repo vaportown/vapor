@@ -161,9 +161,8 @@ pub(crate) fn registering_host(
     }
 }
 
-/// Refuses a request whose sending process descends from a running session's
-/// wrapper. This attributes a request to a session; it does not prove the person sent
-/// it.
+/// Refuses a request whose sending process belongs to a running session. This attributes a
+/// request to a session; it does not prove the person sent it.
 pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Result<(), Refused> {
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
@@ -176,7 +175,7 @@ pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Res
         Peer::Tcp { server, client } => vapor_os::peer::loopback_client_pid(server, client),
         Peer::Unknown => None,
     };
-    match pid.and_then(|pid| vapor_os::peer::descends_from(pid, &wrappers)) {
+    match pid.and_then(|pid| vapor_os::peer::belongs_to(pid, &wrappers)) {
         Some(false) => Ok(()),
         Some(true) => Err(refuse(
             StatusCode::FORBIDDEN,
@@ -205,7 +204,7 @@ pub(crate) fn from_wrapper(state: &DaemonState, peer: Option<Peer>, session: &st
 }
 
 /// Refuses a request that no program of this session sent: neither its wrapper nor anything
-/// that runs under it.
+/// that belongs to it.
 pub(crate) fn from_session(
     state: &DaemonState,
     peer: Option<Peer>,
@@ -214,7 +213,7 @@ pub(crate) fn from_session(
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
     let own = wrapper(state, session).is_some_and(|wrapper| match peer {
-        Peer::Process(pid) => vapor_os::peer::descends_from(pid, &[wrapper]) == Some(true),
+        Peer::Process(pid) => vapor_os::peer::belongs_to(pid, &[wrapper]) == Some(true),
         Peer::Tcp { server, client } => vapor_os::peer::held_under(wrapper, client, server),
         Peer::Unknown => false,
     });

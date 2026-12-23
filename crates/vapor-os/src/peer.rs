@@ -255,24 +255,31 @@ pub fn owns_loopback_connection(pid: u32, local: SocketAddr, remote: SocketAddr)
     }
 }
 
-/// Whether process `root` or one under it holds the end `local` of this loopback connection.
-/// Only that family's sockets are read, so this takes far less time than
+/// Whether the wrapper `root` or a program that belongs to it holds the end `local` of this
+/// loopback connection. Only their sockets are read, so this takes far less time than
 /// [`loopback_client_pid`], which looks through every process.
 pub fn held_under(root: u32, local: SocketAddr, remote: SocketAddr) -> bool {
-    #[cfg(target_os = "linux")]
-    let mut processes = linux::processes();
-    #[cfg(target_os = "macos")]
-    let mut processes = macos::processes();
-    #[cfg(windows)]
-    let mut processes = windows::connection_owner(local, remote).into_iter();
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let mut processes = std::iter::empty();
     // `root` asks most often, so it comes first.
-    owns_loopback_connection(root, local, remote)
-        || processes.any(|pid| {
-            descends_from(pid, &[root]) == Some(true)
-                && owns_loopback_connection(pid, local, remote)
-        })
+    if owns_loopback_connection(root, local, remote) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    let processes = linux::processes();
+    #[cfg(target_os = "macos")]
+    let processes = macos::processes();
+    #[cfg(windows)]
+    let processes = windows::connection_owner(local, remote).into_iter();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let processes = std::iter::empty();
+    let processes: Vec<u32> = processes.collect();
+    let one_holds_it = |is_its: fn(u32, &[u32]) -> Option<bool>| {
+        let mut its = processes
+            .iter()
+            .filter(|&&pid| is_its(pid, &[root]) == Some(true));
+        its.any(|&pid| owns_loopback_connection(pid, local, remote))
+    };
+    // Few programs outlive the one that started them, and it takes longer to find those.
+    one_holds_it(descends_from) || one_holds_it(belongs_to)
 }
 
 #[cfg(target_os = "linux")]

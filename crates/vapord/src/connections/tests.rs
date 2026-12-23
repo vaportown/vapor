@@ -482,3 +482,41 @@ async fn a_session_s_token_counts_only_from_its_own_programs() {
     }
     end(wrapper);
 }
+
+/// A client runs in a terminal of its own, and what it starts can outlive it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_that_a_client_left_behind_still_belongs_to_the_session() {
+    use std::io::BufRead as _;
+
+    let own = std::process::id();
+    let state = daemon_with_a_session(own).await;
+    let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = daemon.local_addr().unwrap().port();
+    let pty = portable_pty::native_pty_system();
+    let pty = pty.openpty(portable_pty::PtySize::default()).unwrap();
+    let leaves = format!("(exec 3<>/dev/tcp/127.0.0.1/{port}; exec sleep 60) >/dev/null 2>&1 &");
+    let script = format!("left=$( {leaves} echo $!); echo $left; exec cat");
+    let mut client = portable_pty::CommandBuilder::new("bash");
+    client.args(["-c", &script]);
+    let mut client = pty.slave.spawn_command(client).unwrap();
+    let mut said = std::io::BufReader::new(pty.master.try_clone_reader().unwrap());
+    let mut left = String::new();
+    said.read_line(&mut left).unwrap();
+    let left: u32 = left.trim().parse().unwrap();
+    assert_ne!(vapor_os::peer::parent_pid(left), client.process_id());
+    let (connection, address) = daemon.accept().unwrap();
+    let server = connection.local_addr().unwrap();
+
+    let connected = Peer::Tcp {
+        server,
+        client: address,
+    };
+    for peer in [Peer::Process(left), connected] {
+        assert!(not_from_a_session(&state, Some(peer)).is_err());
+        assert!(from_session(&state, Some(peer), "wrapper-1").is_ok());
+        assert!(from_session(&state, Some(peer), "wrapper-2").is_err());
+    }
+    client.kill().unwrap();
+    client.wait().unwrap();
+}
