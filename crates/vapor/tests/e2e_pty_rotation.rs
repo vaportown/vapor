@@ -7920,16 +7920,23 @@ perl -0777 -MIO::Select -e '
         assert!(asked[0].contains("part-5.json"), "{asked:?}");
     }
 
-    /// A terminal that says where its cursor is whenever a client asks.
+    /// A terminal that says where its cursor is whenever a client asks. A person clicks into it
+    /// at just that moment.
     struct AnsweringTerminal {
         screen: SharedBuf,
         input: mpsc::Sender<Vec<u8>>,
+        clicks: bool,
     }
 
     impl Write for AnsweringTerminal {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             for _ in bytes.windows(4).filter(|part| *part == b"\x1b[6n") {
-                let _ = self.input.send(b"\x1b[24;1R".to_vec());
+                let click: &[u8] = if self.clicks {
+                    b"\x1b[<0;10;19M\x1b[<0;10;19m"
+                } else {
+                    b""
+                };
+                let _ = self.input.send([click, b"\x1b[24;1R"].concat());
             }
             self.screen.write(bytes)
         }
@@ -7942,12 +7949,14 @@ perl -0777 -MIO::Select -e '
     /// Runs a client that draws a long request again for every size of its terminal. First it
     /// asks where the cursor is, and it draws nothing before the answer has come or two seconds
     /// have passed, as Codex does. It ends with a key, or after `secs`, and says of each
-    /// drawing for how many rows it was and how long it waited for the answer.
+    /// drawing for how many rows it was and how long it waited for the answer, and of each click
+    /// how many rows it had then.
     fn run_a_client_that_asks(
         label: &str,
         mode: ApprovalMode,
         secs: u32,
         (sends, typed): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
+        clicks: bool,
     ) -> String {
         let dir = unique_temp_dir(label);
         let cfg = dir.join("cfg");
@@ -7966,17 +7975,18 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
     $| = 1;
     my ($small, $large) = <>;
     my $input = IO::Select->new(\*STDIN);
-    my ($resized, $key, $end, @drawn) = (1, "", time() + {secs});
+    my ($resized, $rows, $key, $end, @drawn, @clicked) = (1, 0, "", time() + {secs});
     $SIG{{WINCH}} = sub {{ $resized = 1 }};
     my $reads = sub {{
         sysread(STDIN, $key, 4096, length $key) if $input->can_read(0.05);
+        push @clicked, $rows while $key =~ s/\033\[<0;[\d;]+M//;
         $key =~ s/\033\[<[\d;]+[Mm]//g;
     }};
     print "\033[?1049h";
     while ($key eq "" && time() < $end) {{
         if ($resized) {{
             $resized = 0;
-            my $rows = (split " ", `stty size`)[0];
+            $rows = (split " ", `stty size`)[0];
             my $asked = time();
             print "\033[6n";
             $reads->() while $key !~ s/\033\[\d+;\d+R// && time() < $asked + 2;
@@ -7986,7 +7996,7 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
         $reads->();
         $key =~ s/\033\[\d+;\d+R//g;
     }}
-    printf "\033[?1049lDONE key=%s: %s.\r\n", unpack("H*", $key), join ", ", @drawn;
+    printf "\033[?1049lDONE key=%s: %s. Clicked at: %s.\r\n", unpack("H*", $key), join(", ", @drawn), "@clicked";
 ' '{small}' '{large}'
 "#,
                 small = recorded.join("claude-80x24.raw").display(),
@@ -8007,6 +8017,7 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
         let host = AnsweringTerminal {
             screen: screen.clone(),
             input: sends,
+            clicks,
         };
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
@@ -8034,6 +8045,7 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
             ApprovalMode::Auto,
             12,
             mpsc::channel(),
+            false,
         );
         let said = last_words(&shown);
         assert!(said.starts_with("key=0d: "), "{said}");
@@ -8059,12 +8071,34 @@ perl -0777 -MIO::Select -MTime::HiRes=time -e '
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
-        let shown =
-            run_a_client_that_asks("approval-look-mouse", ApprovalMode::Off, 4, (sends, typed));
+        let shown = run_a_client_that_asks(
+            "approval-look-mouse",
+            ApprovalMode::Off,
+            4,
+            (sends, typed),
+            false,
+        );
         mouse.join().unwrap();
         let said = last_words(&shown);
         assert!(said.starts_with("key=: 24 rows after "), "{said}");
         assert!(!said.contains("500 rows"), "{said}");
+    }
+
+    // The person clicks on a choice of the picture in their pane while the client draws for
+    // another size. There, something else stands in that row.
+    fn real_pty_a_click_reaches_no_client_that_draws_for_another_size() {
+        let shown = run_a_client_that_asks(
+            "approval-look-click",
+            ApprovalMode::Auto,
+            12,
+            mpsc::channel(),
+            true,
+        );
+        let said = last_words(&shown);
+        assert!(said.starts_with("key=0d: 24 rows after "), "{said}");
+        assert_eq!(said.matches("500 rows").count(), 2, "{said}");
+        // The first one came long before the first look.
+        assert!(said.contains("Clicked at: 24.\r\n"), "{said}");
     }
 
     /// Claude Code's question about a conversation another account started, or its
@@ -17331,6 +17365,7 @@ exit 8
         real_pty_a_long_request_is_read_and_approved_on_a_larger_screen,
         real_pty_a_client_that_asks_before_it_draws_gets_its_answer_during_a_look,
         real_pty_a_mouse_that_moves_over_the_pane_starts_no_look,
+        real_pty_a_click_reaches_no_client_that_draws_for_another_size,
         real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_a_move_below_the_root_answers_for_the_repository,
