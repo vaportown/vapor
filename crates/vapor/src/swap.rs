@@ -5759,7 +5759,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .is_some_and(|waiting| waiting.offer_reserve(&view, &active, router.selection()));
             reserve_notice
                 .update(
-                    reserved || offered,
+                    if park.is_some() { offered } else { reserved },
                     offered || (seen.clear_to_submit && active.output_current()),
                     &active.screen,
                     &mut host_out,
@@ -6623,16 +6623,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             walk_signed_out.push(id);
                         }
                     }
-                    match selection.result {
-                        // Each harness is tried once per walk. A pool that offers a tried
-                        // one again would start the walk over without end.
-                        Ok(Some(offer)) if tried.contains(&offer.lease.account_id) => {
-                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
-                                now_secs: now_secs(),
-                                reason: "all eligible harnesses exhausted".to_string(),
-                            });
-                            queue.extend(next);
-                        }
+                    // Each login is tried once per walk, even if the pool offers it again.
+                    match selection
+                        .result
+                        .map(|offer| offer.filter(|o| !tried.contains(&o.lease.account_id)))
+                    {
                         Ok(Some(offer)) => {
                             let target_account = &offer.account;
                             let screen_tail =
@@ -6697,9 +6692,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Ok(None) => {
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
                                 now_secs: now_secs(),
-                                reason: "all eligible harnesses exhausted".to_string(),
+                                reason: "No login has room.".into(),
                             });
-                            queue.extend(next);
+                            // The pane gets one notice with the retry time when we park.
+                            queue.extend(next.into_iter().filter(|effect| {
+                                !matches!(effect, RotationEffect::ShowInlineNotice { .. })
+                            }));
                         }
                         Err(err) => {
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
@@ -7059,6 +7057,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 last_osc_status,
             )?;
         }
+        before_lease.limited_models = limited_models;
         Ok((outcome, delivered, before_lease))
     }
 
@@ -9793,7 +9792,7 @@ fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> Stri
     {
         "Another login needs a model change in Codex. Retrying in"
     } else {
-        "No harness has capacity. Vapor will try again when space opens or in"
+        "No login has room. Vapor will try again when space opens or in"
     };
     format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
 }
@@ -9840,7 +9839,7 @@ fn rotation_failed_headline(
         ));
     }
     if outcomes.is_empty() {
-        text.push_str(" No other harness is available.");
+        text.push_str(" No login has room.");
     } else {
         text.push_str(" No other harness took over: ");
         text.push_str(&outcomes.join(", and "));
@@ -18589,7 +18588,7 @@ esac
             rotation_wait_notice(wait, &mixed),
             "\r\n[vapor] Another login needs a model change in Codex. Retrying in 2 minutes.\r\n"
         );
-        assert!(rotation_wait_notice(wait, &mixed[..1]).contains("No harness has capacity"));
+        assert!(rotation_wait_notice(wait, &mixed[..1]).contains("No login has room"));
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed),
             "Codex usage limit reached. No other harness took over: work is at its limit too, \
@@ -18597,11 +18596,11 @@ esac
         );
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", None, &[]),
-            "Claude usage limit reached. No other harness is available."
+            "Claude usage limit reached. No login has room."
         );
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", Some(&fable), &[]),
-            "Claude Fable limit reached. No other harness is available. \
+            "Claude Fable limit reached. No login has room. \
              To keep working, press Esc and switch models with /model."
         );
         assert_eq!(
