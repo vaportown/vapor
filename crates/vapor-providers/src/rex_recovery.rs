@@ -38,55 +38,11 @@ impl Server {
     }
 }
 
-/// A previous version recorded the fallback label itself. A new reservation
-/// must also recognize a private chapter title without copying it into a file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum PreviousLabel {
-    Legacy(String),
-    Digest([u8; 32]),
-}
-
-impl PreviousLabel {
-    pub fn of(label: &str) -> Self {
-        Self::Digest(Sha256::digest(label).into())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Replacement {
-    pub server: Server,
-    pub session: Option<String>,
-    pub block: String,
-    pub previous: Option<PreviousLabel>,
-    pub title: String,
-}
-
-impl Replacement {
-    fn original_label(&self, view: View) -> Option<String> {
-        let pane = view.pane?;
-        if view.server != self.server
-            || self.session.as_ref() != Some(&pane.session)
-            || !pane.idle_shell
-        {
-            return None;
-        }
-        let matches = match self.previous.as_ref()? {
-            PreviousLabel::Legacy(label) => *label == pane.label,
-            digest => *digest == PreviousLabel::of(&pane.label),
-        };
-        matches.then_some(pane.label)
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct Pane {
     pub session: String,
     pub window: Option<String>,
-    pub label: String,
     pub foreground: Option<u32>,
-    pub root: Option<u32>,
     pub idle_shell: bool,
 }
 
@@ -107,14 +63,8 @@ impl View {
     }
 
     /// A timeout, partial reply, or ambiguous label cannot prove a pane closed.
-    pub fn inspect(binary: &Path, block: &str, moved: Option<&Replacement>) -> Option<Self> {
-        let mut args = serde_json::json!({"block":block, "moved":moved,"pid":std::process::id()});
-        if let Some(old) = moved {
-            // Re-read the exact old block. Rex checks its label and process
-            // again on the connection that would actually set the signpost.
-            let previous = old.original_label(Self::inspect(binary, &old.block, None)?)?;
-            args["moved"]["previous"] = previous.into();
-        }
+    pub fn inspect(binary: &Path, block: &str) -> Option<Self> {
+        let args = serde_json::json!({ "block": block });
         let start = std::time::Instant::now();
         let out = vapor_os::command_output::capture_with_input(
             std::process::Command::new(binary)
@@ -164,8 +114,9 @@ pub struct Checkpoint {
     pub session: SessionId,
     pub block: String,
     pub server: Option<Server>,
-    /// A single replacement tab, requested by this host after a confirmed loss.
-    pub replacement: Option<Replacement>,
+    /// Always empty. A service of 0.7 compares the whole record, and may have kept a second tab
+    /// here.
+    pub replacement: Option<serde_json::Value>,
     pub wrapper: u32,
     pub wrapper_birth: String,
     pub child: u32,
@@ -239,15 +190,12 @@ pub fn eligible(task: &TaskRecord, item: &Checkpoint) -> bool {
         })
 }
 
-pub fn competing(other: &TaskRecord, item: &Checkpoint, block: &str, owner: &str) -> bool {
+pub fn competing(other: &TaskRecord, item: &Checkpoint, owner: &str) -> bool {
     if other.id == owner || other.host_id.as_ref().is_some_and(|id| id != &item.host) {
         return false;
     }
     let live = !matches!(other.state, TaskState::Failed | TaskState::Exited);
-    let same_pane = other
-        .rex_block
-        .as_deref()
-        .is_some_and(|id| id == item.block || id == block);
+    let same_pane = other.rex_block.as_ref() == Some(&item.block);
     (same_pane && (live || other.created_at_secs > item.saved))
         || other
             .facets
@@ -263,13 +211,12 @@ pub fn competing(other: &TaskRecord, item: &Checkpoint, block: &str, owner: &str
 
 impl Checkpoint {
     /// Only Rex restoring the original pane on a new instance can supply a
-    /// missing registration. A replacement tab always needs a retained row.
+    /// missing registration.
     pub fn after_upgrade(&self, block: &str, server: &Server) -> bool {
         self.earlier_terminal
             .as_deref()
             .and_then(|id| id.strip_prefix("session-"))
             .is_some_and(vapor_proto::dispatch::usable_launch_id)
-            && self.replacement.is_none()
             && self.block == block
             && self
                 .server
@@ -277,22 +224,10 @@ impl Checkpoint {
                 .is_some_and(|old| server.restarted_from(old))
     }
 
-    /// A reservation belongs to one Rex process. If it died before the
-    /// command claimed the record, the next process can restore the original
-    /// pane or reserve a replacement. Either operation fences the old launch.
+    /// Rex brings a session back in its own pane.
     pub fn admits(&self, block: &str, server: &Server) -> bool {
-        if self
-            .server
-            .as_ref()
-            .is_some_and(|old| old.host_id != server.host_id)
-        {
-            return false;
-        }
-        match &self.replacement {
-            Some(next) if next.server == *server => block != self.block,
-            Some(next) => block == self.block && server.restarted_from(&next.server),
-            None => block == self.block,
-        }
+        let same_host = |old: &Server| old.host_id == server.host_id;
+        block == self.block && self.server.as_ref().is_none_or(same_host)
     }
 
     pub fn matches(&self, task: &TaskRecord) -> bool {
@@ -334,6 +269,20 @@ impl Checkpoint {
                 }
         })
     }
+}
+
+/// What a wrapper leaves beside its record when a signal other than a hangup ends it. Rex closes
+/// a pane with a hangup, so the person didn't close this one. It is a file of its own, because
+/// earlier releases read the record too.
+#[derive(Debug, Serialize, Deserialize)]
+struct Ended {
+    wrapper: u32,
+    wrapper_birth: String,
+    signal: i32,
+}
+
+fn ended_name(id: &str) -> String {
+    format!("{id}.ended")
 }
 
 #[derive(Clone)]
@@ -440,38 +389,60 @@ impl Recovery {
         self.replace(&reference(&item.session), item)
     }
 
-    /// A lost reply or service restart must never create a second tab on
-    /// the same Rex instance. A new instance must claim the exact old file.
-    pub fn reserve_tab(&self, expected: &Checkpoint, on: Replacement) -> io::Result<()> {
+    /// Only the wrapper that the record names may say that a signal ended it.
+    pub fn ended_by_signal(
+        &self,
+        session: &SessionId,
+        wrapper: u32,
+        signal: i32,
+    ) -> io::Result<()> {
         self.directory()?;
         let _lock = private_file::lock(&self.0.join("lock"))?;
-        let id = reference(&expected.session);
-        if expected
-            .replacement
-            .as_ref()
-            .is_some_and(|r| !on.server.restarted_from(&r.server))
-            || on.block != expected.block
-            || expected
-                .server
-                .as_ref()
-                .is_none_or(|s| s.host_id != on.server.host_id)
-            || self.get(&id).as_ref() != Some(expected)
-        {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        let mut item = expected.clone();
-        item.replacement = Some(on);
-        self.replace(&id, &item)
+        let id = reference(session);
+        let item = self
+            .get(&id)
+            .filter(|item| item.wrapper == wrapper)
+            .ok_or(io::ErrorKind::NotFound)?;
+        self.replace(
+            &ended_name(&id),
+            &Ended {
+                wrapper,
+                wrapper_birth: item.wrapper_birth,
+                signal,
+            },
+        )
     }
 
-    pub fn clear(&self, session: &SessionId) -> io::Result<()> {
+    /// The signal that ended the wrapper of this record, if it left a mark. The mark of an
+    /// earlier wrapper says nothing about this one.
+    pub fn signal_that_ended(&self, item: &Checkpoint) -> Option<i32> {
+        self.read::<Ended>(&ended_name(&reference(&item.session)))
+            .filter(|mark| mark.wrapper == item.wrapper && mark.wrapper_birth == item.wrapper_birth)
+            .map(|mark| mark.signal)
+    }
+
+    /// Removes the record of a wrapper that is done with it. One that a signal is ending keeps
+    /// its record, which brings the session back.
+    pub fn clear_own(&self, session: &SessionId, wrapper: u32) -> io::Result<()> {
         self.directory()?;
         let _lock = private_file::lock(&self.0.join("lock"))?;
+        if self
+            .get(&reference(session))
+            .is_some_and(|item| item.wrapper == wrapper && self.signal_that_ended(&item).is_some())
+        {
+            return Ok(());
+        }
         self.remove(session)
     }
 
     fn remove(&self, session: &SessionId) -> io::Result<()> {
-        fs::remove_file(self.0.join(reference(session)))?;
+        let id = reference(session);
+        // The mark goes first. Without its record it would stay for ever.
+        match fs::remove_file(self.0.join(ended_name(&id))) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        fs::remove_file(self.0.join(id))?;
         File::open(&self.0)?.sync_all()
     }
 
@@ -527,6 +498,68 @@ mod tests {
     }
 
     #[test]
+    fn only_the_recorded_wrapper_marks_its_record_as_ended_by_a_signal() {
+        let dir = test_dir();
+        let files = Recovery::new(&dir);
+        let item = example(&files);
+        files.save(&item).unwrap();
+        let key = reference(&item.session);
+        assert!(files.ended_by_signal(&item.session, 9, 15).is_err());
+        assert_eq!(files.signal_that_ended(&item), None);
+        files.ended_by_signal(&item.session, 1, 15).unwrap();
+        assert_eq!(files.signal_that_ended(&item), Some(15));
+        // Earlier releases read the record, and a later one may say more in the mark.
+        let folder = dir.join(".local/state/vapor/rex-recovery");
+        let record = fs::read(folder.join(&key)).unwrap();
+        assert_eq!(record, serde_json::to_vec(&item).unwrap());
+        let mut mark: serde_json::Value = files.read(&ended_name(&key)).unwrap();
+        mark["by"] = 7.into();
+        files.replace(&ended_name(&key), &mark).unwrap();
+        assert_eq!(files.signal_that_ended(&item), Some(15));
+        // A later save by the same wrapper keeps the mark.
+        files.save(&item).unwrap();
+        assert_eq!(files.signal_that_ended(&item), Some(15));
+        // A wrapper started later for the same session is not the one that was ended.
+        let later = Checkpoint {
+            wrapper: 7,
+            wrapper_birth: "later".into(),
+            ..item.clone()
+        };
+        assert_eq!(files.signal_that_ended(&later), None);
+        let reused = Checkpoint {
+            wrapper_birth: "later".into(),
+            ..item.clone()
+        };
+        assert_eq!(files.signal_that_ended(&reused), None);
+    }
+
+    #[test]
+    fn a_wrapper_that_a_signal_is_ending_keeps_its_record_and_removal_takes_the_mark() {
+        let dir = test_dir();
+        let files = Recovery::new(&dir);
+        let item = example(&files);
+        let key = reference(&item.session);
+        let folder = dir.join(".local/state/vapor/rex-recovery");
+        // Without a mark the wrapper clears its record as before.
+        files.save(&item).unwrap();
+        files.clear_own(&item.session, 1).unwrap();
+        assert_eq!(files.get(&key), None);
+        // With one, the record stays, also for the wrapper's last clear on its way out.
+        files.save(&item).unwrap();
+        files.ended_by_signal(&item.session, 1, 15).unwrap();
+        files.clear_own(&item.session, 1).unwrap();
+        assert_eq!(files.get(&key), Some(item.clone()));
+        assert_eq!(files.signal_that_ended(&item), Some(15));
+        // The session that reopens it consumes the record, and the mark goes with it.
+        files.consume(&item).unwrap();
+        assert_eq!(files.get(&key), None);
+        assert!(!folder.join(format!("{key}.ended")).exists());
+        // A mark never outlives its record, so none is written without one.
+        assert!(files.ended_by_signal(&item.session, 1, 15).is_err());
+        assert!(!folder.join(format!("{key}.ended")).exists());
+    }
+
+    #[test]
     fn a_missing_registration_needs_the_earlier_host_and_the_same_restored_pane() {
         let dir = test_dir();
         let mut item = example(&Recovery::new(&dir));
@@ -549,15 +582,6 @@ mod tests {
                 ..next.clone()
             }
         ));
-        item.replacement = Some(Replacement {
-            server: old,
-            block: item.block.clone(),
-            session: None,
-            previous: None,
-            title: "recovered".into(),
-        });
-        assert!(!item.after_upgrade("pane", &next));
-        item.replacement = None;
         item.server = None;
         assert!(!item.after_upgrade("pane", &next));
     }
@@ -585,101 +609,25 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_link_can_recognize_a_synced_label_without_saving_the_text() {
+    fn a_session_comes_back_only_in_its_own_pane_on_the_same_computer() {
         let dir = test_dir();
         let files = Recovery::new(&dir);
-        let item = example(&files);
-        files.save(&item).unwrap();
-        let label = "Review café menus";
-        let digest: [u8; 32] = Sha256::digest(label).into();
-        let tab = serde_json::from_value(serde_json::json!({
-            "server":item.server, "session":"desk", "block":item.block,
-            "title":"Recovered · project", "previous":digest,
-        }))
-        .unwrap();
-        files.reserve_tab(&item, tab).unwrap();
-        let saved = files.get(&reference(&item.session)).unwrap();
-        assert!(!serde_json::to_string(&saved).unwrap().contains(label));
-        let mut old = saved.replacement.unwrap();
-        assert_eq!(old.previous, Some(PreviousLabel::of(label)));
-        let pane = |name: &str| {
-            serde_json::from_value::<View>(serde_json::json!({
-                "server":item.server, "missing":false,
-                "pane":{"session":"desk","label":name, "idle_shell":true},
-            }))
-            .unwrap()
+        let mut item = example(&files);
+        let same = item.server.clone().unwrap();
+        let restarted = Server {
+            instance_id: random_conversation_id(),
+            ..same.clone()
         };
-        assert_eq!(old.original_label(pane(label)).as_deref(), Some(label));
-        assert!(old.original_label(pane("Custom")).is_none());
-        let mut busy = pane(label);
-        busy.pane.as_mut().unwrap().idle_shell = false;
-        assert!(old.original_label(busy).is_none());
-        let mut other = pane(label);
-        other.server.instance_id = "other".into();
-        assert!(old.original_label(other).is_none());
-        let mut reused = pane(label);
-        reused.pane.as_mut().unwrap().session = "other".into();
-        assert!(old.original_label(reused).is_none());
-        old.previous = serde_json::from_str(r#""shell""#).unwrap();
-        assert_eq!(old.original_label(pane("shell")).as_deref(), Some("shell"));
-        assert!(old.original_label(pane(label)).is_none());
-    }
-
-    #[test]
-    fn reserving_a_tab_fences_the_old_pane_and_duplicate_recovery() {
-        let dir = test_dir();
-        let files = Recovery::new(&dir);
-        let item = example(&files);
-        let id = reference(&item.session);
-        files.save(&item).unwrap();
-        let tab = Replacement {
-            server: item.server.clone().unwrap(),
-            session: None,
-            block: item.block.clone(),
-            title: "Recovered".into(),
-            previous: None,
+        let other = Server {
+            host_id: random_conversation_id(),
+            ..same.clone()
         };
-        files.reserve_tab(&item, tab.clone()).unwrap();
-        let restarted = Recovery::new(&dir);
-        let reserved = restarted.get(&id).unwrap();
-        assert_ne!(reserved.digest(), item.digest());
-        assert!(restarted.consume(&item).is_err());
-        assert!(restarted.reserve_tab(&item, tab.clone()).is_err());
-        assert!(restarted.reserve_tab(&reserved, tab).is_err());
-        assert!(restarted.consume(&reserved).is_ok());
-    }
-
-    #[test]
-    fn only_a_different_instance_on_the_same_rex_host_can_replace_an_unused_reservation() {
-        let dir = test_dir();
-        let files = Recovery::new(&dir);
-        let item = example(&files);
-        let mut tab = Replacement {
-            server: item.server.clone().unwrap(),
-            session: Some("project".into()),
-            block: item.block.clone(),
-            title: "Recovered".into(),
-            previous: None,
-        };
-        let id = reference(&item.session);
+        assert!(item.admits("pane", &same) && item.admits("pane", &restarted));
+        assert!(!item.admits("other", &same) && !item.admits("pane", &other));
+        // An earlier release may have written down a second tab, which Vapor doesn't open now.
+        item.replacement = Some(serde_json::json!({"server": same, "title": "Recovered"}));
         files.save(&item).unwrap();
-        files.reserve_tab(&item, tab.clone()).unwrap();
-        let saved = files.get(&id).unwrap();
-        assert!(!saved.admits(&item.block, &tab.server));
-        assert!(saved.admits("replacement", &tab.server));
-        assert!(files.reserve_tab(&saved, tab.clone()).is_err());
-        tab.server.instance_id = random_conversation_id();
-        assert!(saved.admits(&item.block, &tab.server));
-        assert!(!saved.admits("replacement", &tab.server));
-        let mut wrong_host = tab.clone();
-        wrong_host.server.host_id = random_conversation_id();
-        assert!(files.reserve_tab(&saved, wrong_host).is_err());
-        files.reserve_tab(&saved, tab.clone()).unwrap();
-        assert!(files.consume(&saved).is_err());
-        let current = files.get(&id).unwrap();
-        assert_eq!(current.replacement.as_ref(), Some(&tab));
-        assert!(files.consume(&current).is_ok());
-        assert!(files.reserve_tab(&saved, tab).is_err());
+        assert_eq!(files.get(&reference(&item.session)), Some(item));
     }
 
     #[test]
@@ -742,7 +690,7 @@ mod tests {
         }))
         .unwrap();
         assert!(eligible(&task, &item));
-        assert!(!competing(&task, &item, "new", "original"));
+        assert!(!competing(&task, &item, "original"));
         task.state = TaskState::Exited;
         assert!(!eligible(&task, &item));
         task.state = TaskState::Failed;
@@ -754,18 +702,18 @@ mod tests {
         assert!(!eligible(&task, &item));
         task.id = "different".into();
         task.state = TaskState::Working;
-        assert!(competing(&task, &item, "new", "original"));
+        assert!(competing(&task, &item, "original"));
         task.rex_block = Some("elsewhere".into());
-        assert!(!competing(&task, &item, "new", "original"));
+        assert!(!competing(&task, &item, "original"));
         task.facets.insert(
             NATIVE_SESSION_FACET.into(),
             serde_json::json!({"id":item.conversation}),
         );
-        assert!(competing(&task, &item, "new", "original"));
+        assert!(competing(&task, &item, "original"));
         task.state = TaskState::Exited;
         task.facets
             .insert(RESUME_FACET.into(), serde_json::json!({"from":"original"}));
-        assert!(competing(&task, &item, "new", "original"));
+        assert!(competing(&task, &item, "original"));
     }
 
     #[test]
