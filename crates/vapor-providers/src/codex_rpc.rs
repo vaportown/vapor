@@ -733,6 +733,15 @@ fn restored_until(before: &UsageSnapshot, verified: &UsageSnapshot, now_secs: u6
     (until > now_secs && until - now_secs <= RESTORED_UNTIL_MAX_SECS).then_some(until)
 }
 
+// A session can ask between daemon probes. Check the actual reset times again
+// because the deadline for using a fresh reading lasts only seconds.
+fn limit_lasts_over_an_hour(usage: &UsageSnapshot, now: u64) -> bool {
+    let hour = now.saturating_add(3_600);
+    usage.five_hour.iter().chain(&usage.weekly).any(|window| {
+        window.used >= BasisPoints::FULL && window.resets_at_secs.is_some_and(|at| at > hour)
+    })
+}
+
 /// Claims an earned reset credit for a rate-limited Codex account using an
 /// exclusive lock file and durable pre-consume idempotency journal. An unattended claim
 /// redeems nothing while a credit spent earlier on this account's window has not reset.
@@ -822,10 +831,19 @@ pub fn claim_codex_reset_sync(
     let eligible_until =
         crate::reset_eligibility::ResetEligibility::from_native(&reading.usage, now)
             .included_until();
-    if eligible_until <= now {
+    let keep = if eligible_until <= now {
+        Some(crate::reset_eligibility::KEEP_RESET_REASON)
+    } else if requester == ClaimRequester::Unattended
+        && !limit_lasts_over_an_hour(&reading.usage, now)
+    {
+        Some("The limit resets within an hour. Vapor kept the free reset.")
+    } else {
+        None
+    };
+    if let Some(reason) = keep {
         return Ok(CodexClaimOutcome {
             status: ClaimResetStatus::NotClaimed,
-            reason: Some(crate::reset_eligibility::KEEP_RESET_REASON.into()),
+            reason: Some(reason.into()),
             reason_code: None,
             updated_usage: Some(reading.usage),
             idempotency_key: None,
@@ -2534,10 +2552,10 @@ for line in sys.stdin:
         let journal = dir.join("codex-resets.json");
         let count = dir.join("consumed");
         let observed = 1_764_870_000u64;
-        let resets = observed + 3_600;
+        let resets = observed + 18_000;
         // The provider reports another reset time before the consume than after it: the
         // guard keeps the one read after.
-        let bin = flapping_codex(&dir, &count, observed + 60, resets, false);
+        let bin = flapping_codex(&dir, &count, observed + 7_200, resets, false);
         let claim = |at: u64, by: ClaimRequester| {
             claim_codex_reset_sync(
                 bin.to_str().unwrap(),
@@ -2585,7 +2603,7 @@ for line in sys.stdin:
         assert_eq!(consumes(&count), 2);
 
         // A new exhausted window can spend a credit.
-        flapping_codex(&dir, &count, resets + 60, resets + 3_600, false);
+        flapping_codex(&dir, &count, resets + 7_200, resets + 18_000, false);
         assert_eq!(
             claim(resets, ClaimRequester::Unattended).status,
             ClaimResetStatus::Restored
@@ -2601,7 +2619,7 @@ for line in sys.stdin:
         let journal = dir.join("codex-resets.json");
         let count = dir.join("consumed");
         let observed = 1_764_870_000u64;
-        let dying = flapping_codex(&dir, &count, observed + 60, observed + 3_600, true);
+        let dying = flapping_codex(&dir, &count, observed + 7_200, observed + 18_000, true);
         let claim = |bin: &Path, at: u64| {
             claim_codex_reset_sync(
                 bin.to_str().unwrap(),
@@ -2615,7 +2633,7 @@ for line in sys.stdin:
         };
         assert!(claim(&dying, observed).is_err());
         assert_eq!(consumes(&count), 1);
-        let answering = flapping_codex(&dir, &count, observed + 60, observed + 3_600, false);
+        let answering = flapping_codex(&dir, &count, observed + 7_200, observed + 18_000, false);
         let again = claim(&answering, observed + 5).expect("claim runs");
         assert_eq!(again.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
         assert_eq!(consumes(&count), 1);
@@ -2630,7 +2648,7 @@ for line in sys.stdin:
         let observed = 1_764_870_000u64;
         // The reset restarts a weekly window: it ends a week after the re-read.
         let resets = observed + 7 * 86_400 + 30;
-        let bin = flapping_codex(&dir, &count, observed + 60, resets, false);
+        let bin = flapping_codex(&dir, &count, observed + 7_200, resets, false);
         let claim = |at: u64| {
             claim_codex_reset_sync(
                 bin.to_str().unwrap(),
@@ -2658,7 +2676,7 @@ for line in sys.stdin:
         let journal = dir.join("codex-resets.json");
         let count = dir.join("consumed");
         let observed = 1_764_870_000u64;
-        let bin = flapping_codex(&dir, &count, observed + 60, observed + 3_600, false);
+        let bin = flapping_codex(&dir, &count, observed + 7_200, observed + 18_000, false);
         // Both wait on the journal's lock, held here until both have started.
         let held = JournalLockGuard::acquire(&journal, Instant::now() + Duration::from_secs(5))
             .expect("lock");
@@ -2694,6 +2712,38 @@ for line in sys.stdin:
         assert_eq!(consumes(&count), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unattended_claim_keeps_the_credit_when_the_limit_ends_within_the_hour() {
+        let dir = test_dir();
+        let journal = dir.join("codex-resets.json");
+        let count = dir.join("consumed");
+        let observed = 1_764_870_000u64;
+        let bin = flapping_codex(&dir, &count, observed + 600, observed + 18_000, false);
+        let claim = |by: ClaimRequester| {
+            claim_codex_reset_sync(
+                bin.to_str().unwrap(),
+                None,
+                "codex:a",
+                &journal,
+                observed,
+                Duration::from_secs(5),
+                by,
+            )
+            .expect("claim runs")
+        };
+        assert_eq!(
+            claim(ClaimRequester::Unattended).status,
+            ClaimResetStatus::NotClaimed
+        );
+        assert_eq!(consumes(&count), 0);
+        // A person who asks still redeems it.
+        assert_eq!(
+            claim(ClaimRequester::Person).status,
+            ClaimResetStatus::Restored
+        );
+    }
+
     fn window(used: u16, resets: Option<u64>) -> Option<QuotaWindow> {
         Some(QuotaWindow {
             used: BasisPoints(used),
@@ -2708,6 +2758,18 @@ for line in sys.stdin:
             weekly,
             ..UsageSnapshot::default()
         }
+    }
+
+    #[test]
+    fn only_a_full_window_with_more_than_an_hour_left_counts() {
+        let now = 100;
+        let lasts = |five, week| limit_lasts_over_an_hour(&usage(five, week), now);
+        let hour = || window(10_000, Some(now + 3_600));
+        let later = |used| window(used, Some(now + 3_601));
+        assert!(!lasts(hour(), later(9_999)));
+        assert!(!lasts(window(10_000, None), hour()));
+        assert!(lasts(later(10_000), None));
+        assert!(lasts(hour(), later(10_000)));
     }
 
     // Finding 2. [usage.forecast]
