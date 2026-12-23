@@ -1960,7 +1960,7 @@ mod tests {
     fn at_a_limit_an_open_question_waits_for_the_person_and_a_running_agent_does_not() {
         let path = std::env::temp_dir().join(format!("vapor-asks-{}.jsonl", rand::random::<u64>()));
         let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"c","arguments":{"questions":[{"title":"Which target?"}]}}});
-        let agent = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","agent_thread_id":"one","kind":"interacted","id":"call"}}});
+        let agent = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"one":{"status":"running"}}}}});
         for (event, waits) in [(ask, true), (agent, false)] {
             // The second length puts the event before both windows.
             for length in [10, EXPANDED_TAIL_BYTES + 1] {

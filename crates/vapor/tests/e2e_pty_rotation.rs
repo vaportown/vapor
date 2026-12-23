@@ -8614,6 +8614,11 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_rollout_limit(RolloutLimit::TaskFromVapor);
     }
 
+    /// An agent that still runs asks the person nothing, so the work goes on.
+    fn real_pty_codex_refusal_while_an_agent_runs_continues_the_unfinished_request() {
+        check_rollout_limit(RolloutLimit::RunningAgent);
+    }
+
     fn real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer() {
         check_rollout_limit(RolloutLimit::Person);
     }
@@ -8656,6 +8661,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         LargeTool,
         Pictures,
         TaskFromVapor,
+        RunningAgent,
         Person,
     }
 
@@ -8942,7 +8948,8 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
             RolloutLimit::Reopens
             | RolloutLimit::LargeTool
             | RolloutLimit::Pictures
-            | RolloutLimit::TaskFromVapor => format!(
+            | RolloutLimit::TaskFromVapor
+            | RolloutLimit::RunningAgent => format!(
                 "{publish}\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
@@ -9012,13 +9019,17 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         } else if case == RolloutLimit::LargeTool {
             large_result.to_owned()
         } else {
-            let pictures = if case == RolloutLimit::Pictures {
-                r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"message",role=>"user",content=>[{type=>"input_image",image_url=>"data:image/png;base64," . ("A" x 900000)}]}}),"\n" for 1..3' "$now" >&3"#
-            } else {
-                ""
+            let before = match case {
+                RolloutLimit::Pictures => {
+                    r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"message",role=>"user",content=>[{type=>"input_image",image_url=>"data:image/png;base64," . ("A" x 900000)}]}}),"\n" for 1..3' "$now" >&3"#
+                }
+                RolloutLimit::RunningAgent => {
+                    r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"one":{"status":"running"}}}}}\n' "$now" >&3"#
+                }
+                _ => "",
             };
             format!(
-                "{pictures}\nprintf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
+                "{before}\nprintf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
             )
         };
         write_executable_script(
@@ -10636,19 +10647,50 @@ perl -0777 -e '
     /// typed into the next login's client. The file has the shape that Claude Code gives it:
     /// `history`, then the refusal as the client's own reply, then an empty prompt.
     fn claude_handoff_after(label: &str, history: &[serde_json::Value]) -> String {
+        claude_handoff(label, history, true, false)
+    }
+
+    /// Without `recorded`, the first client shows its limit and writes no row about it. With
+    /// `refused`, one more login takes what Vapor types and reaches its own limit before its
+    /// client writes anything.
+    fn claude_handoff(
+        label: &str,
+        history: &[serde_json::Value],
+        recorded: bool,
+        refused: bool,
+    ) -> String {
         let dir = unique_temp_dir(label);
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
-        let (a, b) = (dir.join("a"), dir.join("b"));
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
         fs::create_dir_all(a.join("projects").join(&slug)).unwrap();
         fs::create_dir_all(a.join("sessions")).unwrap();
         fs::create_dir_all(&b).unwrap();
+        fs::create_dir_all(&c).unwrap();
         let before = dir.join("history.jsonl");
         let rows: String = history.iter().map(|row| format!("{row}\n")).collect();
         fs::write(&before, rows).unwrap();
         let before = before.display();
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
+        let menu = frame_file(&dir, "menu", samples::CLAUDE_LIMIT_MENU);
+        let (refusal, shown) = if recorded {
+            (
+                r#"echo '{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{"model":"<synthetic>","content":"You have reached a usage limit."}}' >> "$log""#,
+                &idle,
+            )
+        } else {
+            ("", &menu)
+        };
         let (first, second) = (dir.join("first"), dir.join("second"));
+        let limited = dir.join("limited");
+        write_executable_script(
+            &limited,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line\n\
+                 cat '{working}'\nsleep 0.2\ncat '{menu}'\nsleep 30\n"
+            ),
+        );
         write_executable_script(
             &first,
             &format!(
@@ -10660,9 +10702,9 @@ id=$2
 log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
 cat '{before}' > "$log"
 now=$({STAMP})
-echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+{refusal}
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
-cat '{idle}'
+cat '{shown}'
 IFS= read -r unexpected || :
 exit 8
 "#
@@ -10679,12 +10721,17 @@ exit 8
         config.pace = fast_pace();
         config.primer = false;
         config.handoff_dir = dir.join("handoffs");
+        let (next, moves) = if refused { (&limited, 2) } else { (&second, 1) };
         let (result, output, _, _) = run_claude_pool(
             config,
-            &[("claude:a", &a, &first), ("claude:b", &b, &second)],
+            &[
+                ("claude:a", &a, &first),
+                ("claude:b", &b, next),
+                ("claude:c", &c, &second),
+            ],
         );
         let outcome = result.unwrap();
-        assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{output}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(moves), "{output}");
         assert_eq!(outcome.exit_code, 0, "{output}");
         fs::read_to_string(dir.join("received")).unwrap()
     }
@@ -10746,6 +10793,34 @@ exit 8
             }
         }
         assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// The second login can reach its limit too, before its client writes a word of what Vapor
+    /// typed. The third one goes on with the work that the first limit stopped.
+    fn real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first() {
+        let typed = claude_handoff(
+            "claude-second-limit",
+            &claude_turn("Move the export to the new interface.", 1),
+            true,
+            true,
+        );
+        assert!(
+            typed.contains("Resume only the interrupted request"),
+            "{typed}"
+        );
+    }
+
+    /// A session that was opened again on a finished conversation has nothing to go on with,
+    /// however old the answer is.
+    fn real_pty_claude_limit_after_an_old_answer_starts_no_work() {
+        let mut history = claude_turn("Publish the notes.", 1);
+        history.push(serde_json::json!({"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","message":{
+            "id":"msg_done","role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn",
+            "content":[{"type":"text","text":"The notes are out."}]
+        }}));
+        let typed = claude_handoff("claude-old-answer", &history, false, false);
+        assert!(typed.contains("Recap the last final answer"), "{typed}");
+        assert!(!typed.contains("Resume only"), "{typed}");
     }
 
     /// `vapor claude --continue` and `vapor claude --resume` open a conversation of the login
@@ -11322,6 +11397,8 @@ exit 8
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
+        real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
+        real_pty_claude_limit_after_an_old_answer_starts_no_work,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
@@ -11398,6 +11475,7 @@ exit 8
         real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request,
         real_pty_codex_refusal_after_three_pictures_continues_the_unfinished_request,
         real_pty_codex_refusal_of_a_task_from_vapor_continues_that_task,
+        real_pty_codex_refusal_while_an_agent_runs_continues_the_unfinished_request,
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
