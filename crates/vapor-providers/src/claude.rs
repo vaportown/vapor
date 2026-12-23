@@ -1184,7 +1184,7 @@ pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
     }
     if !workflows.is_empty() {
         note.push_str(&format!(
-            " Background workflows: {}. Check each workflow's script and subagent transcripts under workflows/ and subagents/workflows/ before restarting it.",
+            " Background workflows: {}. Relaunch each with its script and `resumeFromRunId`. Finished agents come from the saved results.",
             workflows.join(", ")
         ));
     }
@@ -2178,7 +2178,9 @@ mod tests {
             ]
         );
         let note = background_note(&work).unwrap();
-        assert!(note.contains("`review-pass` (`wf_run_001`)"), "{note}");
+        let relaunch =
+            "`review-pass` (`wf_run_001`). Relaunch each with its script and `resumeFromRunId`.";
+        assert!(note.contains(relaunch), "{note}");
         assert!(note.contains("`mon_2`"), "{note}");
         assert!(!note.contains("wf_task_2"), "{note}");
         assert!(!note.contains("mon_1"), "{note}");
