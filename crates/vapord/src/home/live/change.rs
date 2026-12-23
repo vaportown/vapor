@@ -9,7 +9,7 @@ use vapor_proto::home::{Changing, Live, Secs};
 use vapor_proto::{AccountId, LiveActivity, RESUME_FACET, SessionId, TaskRecord, TaskState};
 use vapor_providers::recent::Doing;
 
-/// Nothing here takes longer. What nobody ended says nothing any more after this.
+/// No move and no start takes longer. What nobody ended says nothing any more after this.
 const LONGEST: Secs = 120;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,8 +84,13 @@ fn moves(state: &DaemonState, wrapper: &SessionId, login: &AccountId) -> Option<
 impl Change {
     /// Its words, once it has stood for a second. A client that begins something new is through.
     pub(super) fn live(&self, doing: Option<&Doing>, clock: Secs) -> Option<Live> {
+        // A client shows by itself how long it compacts. Half of the times it needs three minutes.
+        let ends = match self.what {
+            Changing::Compacting => Secs::MAX,
+            _ => self.since + LONGEST,
+        };
         // The times are whole seconds, so two of them are at least one.
-        let stands = (self.since + 2..self.since + LONGEST).contains(&clock);
+        let stands = (self.since + 2..ends).contains(&clock);
         let works = doing.is_some_and(|doing| doing.since > self.since);
         (stands && !works).then(|| Live::Changing(self.what.clone()))
     }

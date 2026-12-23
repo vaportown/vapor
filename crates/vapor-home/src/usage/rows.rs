@@ -12,7 +12,7 @@
 //! Every column keeps its cells while its numbers change. So the width of the pane alone says
 //! which columns there are and how long their words are, and no reading moves anything.
 
-use super::{five_hours, is_usable, late, rate, short_limit, unread_limit, week};
+use super::{back, five_hours, is_usable, late, limit, rate, short_limit, unread_limit, week};
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, Limit};
 use crate::view::{Cx, Line, Piece, Tone};
@@ -134,7 +134,9 @@ pub(super) fn level(group: &[Login], clients: &[ClientUse]) -> u8 {
 /// The five hours of a login that can work, when they end before their reset or have little
 /// left. At the limit itself, the login's own row says it and until when.
 fn tight(login: &Login, now: Secs) -> Option<Limit<'_>> {
-    let five = five_hours(login).filter(|_| is_usable(login))?;
+    // Without a week, the login's own row shows them.
+    let five = week(login).and(five_hours(login));
+    let five = five.filter(|_| is_usable(login))?;
     let limit = forecast::limit(login, five, now);
     (five.left < SHORT || matches!(limit.lasts, Lasts::Until(_))).then_some(limit)
 }
@@ -165,9 +167,9 @@ enum Note {
 
 impl Says {
     fn of(login: &Login, next: bool, now: Secs) -> Self {
-        let week = week(login);
         let used = login.sessions > 0 || login.speed.is_some_and(|speed| speed > 0);
-        let word = week.and_then(|week| forecast::limit(login, week, now).lasts.word(now));
+        let word =
+            limit(login).and_then(|limit| forecast::limit(login, limit, now).lasts.word(now));
         let lasts = match word {
             Some(word) if used && is_usable(login) => {
                 let tone = if word == "lasts" {
@@ -180,7 +182,10 @@ impl Says {
             _ if next => ("next".into(), Tone::Text),
             _ => (String::new(), Tone::Dim),
         };
-        let resets = short_limit(login).or(week).and_then(|window| window.resets);
+        let resets = match short_limit(login) {
+            Some(five) => five.resets,
+            None => back(login),
+        };
         Self {
             lasts,
             resets,
@@ -250,7 +255,7 @@ pub(super) fn brief(login: &Login, now: Secs) -> Token {
         Note::Why(word, tone) => Token::new(tone, word),
         Note::Word(word, _) if login.state == LoginState::Empty => Token::new(Tone::Dim, word),
         _ => {
-            let left = week(login).map(|week| format!("{}%", week.left));
+            let left = limit(login).map(|limit| format!("{}%", limit.left));
             Token::new(Tone::Dim, left.unwrap_or_default())
         }
     }
@@ -358,9 +363,9 @@ pub(super) fn list(
         let mut letters = code(login);
         if !others.is_empty() {
             letters = format!("{}×0", group.len());
-            says.resets = group.iter().filter_map(|login| week(login)?.resets).min();
+            says.resets = group.iter().filter_map(back).min();
         }
-        let left = week(login).map(|week| week.left);
+        let left = limit(login).map(|limit| limit.left);
         let works = is_usable(login);
         let color = ink(left.filter(|_| works));
         let [lasts, resets] = times(&says, cx);
@@ -399,5 +404,5 @@ pub(super) fn list(
         ));
         of.push(n);
     }
-    of.into_iter().zip(fit::table(&rows, width)).collect()
+    of.into_iter().zip(fit::table(rows, width)).collect()
 }

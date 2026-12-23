@@ -60,6 +60,15 @@ struct State {
 /// second happens only if the caller doesn't `wait`. `UnexpectedEof` says that the last row
 /// is unfinished.
 pub(super) fn read(provider: ProviderKind, path: &Path, wait: bool) -> io::Result<String> {
+    read_at(provider, path, wait).map(|(text, _)| text)
+}
+
+/// As [`read`], with the state of the file that has exactly these rows.
+pub(super) fn read_at(
+    provider: ProviderKind,
+    path: &Path,
+    wait: bool,
+) -> io::Result<(String, TranscriptRevision)> {
     let followed = followed(provider, path);
     let mut state = if wait {
         followed
@@ -76,8 +85,8 @@ pub(super) fn read(provider: ProviderKind, path: &Path, wait: bool) -> io::Resul
             Err(TryLockError::WouldBlock) => return Err(ErrorKind::WouldBlock.into()),
         }
     };
-    if let Some(text) = state.look(path, if wait { u64::MAX } else { AT_ONCE })? {
-        return Ok(text);
+    if let Some(read) = state.look(path, if wait { u64::MAX } else { AT_ONCE })? {
+        return Ok(read);
     }
     followed.reading.store(true, Ordering::Release);
     drop(state);
@@ -154,7 +163,7 @@ impl State {
     }
 
     /// Takes in what the file has gained. `None` if that is more than `most` bytes.
-    fn look(&mut self, path: &Path, most: u64) -> io::Result<Option<String>> {
+    fn look(&mut self, path: &Path, most: u64) -> io::Result<Option<(String, TranscriptRevision)>> {
         let now = TranscriptRevision::read(path)?;
         // An unfinished row stays one until the file grows. Any other error can pass, so it
         // is reported once and the next look reads again.
@@ -168,8 +177,8 @@ impl State {
         self.failed = (result.as_ref().err())
             .map(io::Error::kind)
             .filter(|kind| *kind != ErrorKind::WouldBlock);
-        self.seen = Some(now);
-        result
+        self.seen = Some(now.clone());
+        Ok(result?.map(|text| (text, now)))
     }
 
     fn take_in(&mut self, now: &TranscriptRevision, most: u64) -> io::Result<Option<String>> {

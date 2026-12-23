@@ -778,6 +778,8 @@ fn weaker(wish: &Started, quality: Quality, start: &Started, allowed: &[Family])
 
 /// Only a new worker may move to another model. Check all the clients before
 /// settling for less, and leave the original request waiting if all are full.
+/// Nobody chose a smaller model that the mission doesn't list, or less effort
+/// in another client. The worker waits instead.
 pub fn available_worker(
     wish: &Started,
     quality: Quality,
@@ -812,6 +814,9 @@ pub fn available_worker(
                 .or_else(|| strength::level(level, &model.efforts));
         }
         let less = weaker(wish, quality, &start, allowed);
+        if less && other && !allowed.contains(&family) {
+            return None;
+        }
         let elsewhere = family.client() != wanted.family.client();
         Some(((less, other, rank, elsewhere), start))
     });

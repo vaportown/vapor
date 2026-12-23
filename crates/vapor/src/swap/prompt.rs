@@ -4,9 +4,10 @@
 //! Deliver a single handoff while the replacement redraws its editor.
 
 use super::{
-    AntigravityState, CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus,
-    PromptDelivery, ProviderKind, PtyEvent, ScreenClassification, SessionActivity, at_work,
-    classify, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider, typed_input,
+    Allowed, AntigravityState, CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace,
+    ProgramStatus, PromptDelivery, ProviderKind, PtyEvent, ScreenClassification, SessionActivity,
+    at_work, classify, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider,
+    typed_input,
 };
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -166,8 +167,10 @@ impl LivePty {
                 && pty.report_epoch == status_before
                 && pty.modes.bracketed_paste == paste_before
         };
-        if !self.handoff_allowed(host_out, answer_query)? {
-            return Ok(PromptDelivery::Paused { typed: false });
+        match self.handoff_allowed(host_out, answer_query)? {
+            Allowed::Yes => {}
+            Allowed::No => return Ok(PromptDelivery::Paused { typed: false }),
+            Allowed::Unknown => return Ok(PromptDelivery::Withheld { typed: false }),
         }
         if !self.write_handoff_part(&typed, host_out, answer_query, step * 3, |_| {
             !person_typed()
@@ -278,8 +281,10 @@ impl LivePty {
         if !unchanged_editor && !self.shows_prompt(&collapsed) {
             return Ok(PromptDelivery::EditorChanged { typed: true });
         }
-        if !self.handoff_allowed(host_out, answer_query)? {
-            return Ok(PromptDelivery::Paused { typed: true });
+        match self.handoff_allowed(host_out, answer_query)? {
+            Allowed::Yes => {}
+            Allowed::No => return Ok(PromptDelivery::Paused { typed: true }),
+            Allowed::Unknown => return Ok(PromptDelivery::Withheld { typed: true }),
         }
         if !self.write_handoff_part(b"\r", host_out, answer_query, step * 3, |pty| {
             (!unchanged_editor || unchanged(pty)) && !person_typed()

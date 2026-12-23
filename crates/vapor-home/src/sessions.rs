@@ -268,22 +268,29 @@ impl Sessions {
         if self.by_time {
             self.sort(&mut inside);
         } else {
-            inside.sort_by_key(|&session| place(home, session));
+            inside.sort_by_cached_key(|&session| place(home, session));
         }
+        // Each key asks for the sections, so this makes one text for each group and none for
+        // each session.
         let mut sections: Vec<Section> = Vec::new();
         for session in inside {
-            let (head, name) = if self.by_time {
-                (String::new(), "")
-            } else {
-                (format!("in {}", group(session)), group_name(home, session))
+            let same = |section: &&mut Section| {
+                self.by_time || group(section.sessions[0]) == group(session)
             };
-            match sections.iter_mut().find(|section| section.head == head) {
+            match sections.iter_mut().find(same) {
                 Some(section) => section.sessions.push(session),
-                None => sections.push(Section {
-                    head,
-                    name,
-                    sessions: vec![session],
-                }),
+                None => {
+                    let (head, name) = if self.by_time {
+                        (String::new(), "")
+                    } else {
+                        (format!("in {}", group(session)), group_name(home, session))
+                    };
+                    sections.push(Section {
+                        head,
+                        name,
+                        sessions: vec![session],
+                    });
+                }
             }
         }
         for (head, name, mut sessions) in [(OUTSIDE, "Outside Rex", outside), ("", "", closed)] {

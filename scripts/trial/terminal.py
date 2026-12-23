@@ -40,6 +40,7 @@ class Screen:
             self.clear()
             for y, row in enumerate(old[:rows]):
                 self.grid[y][:min(cols, len(row))] = row[:cols]
+            self.x, self.y = min(self.x, cols), min(self.y, rows - 1)
         if xp and yp:
             self.cw, self.ch = xp / cols, yp / rows
 

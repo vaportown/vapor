@@ -325,6 +325,7 @@ fn the_reset_reader_keeps_the_screen_reader_text_for_the_parser() {
     );
 }
 
+// [limit.claim]
 #[test]
 fn an_offer_with_other_words_is_for_the_person() {
     let read = |row| offer(row, now(), california);

@@ -742,14 +742,20 @@ impl Guard {
         headers: &HeaderMap,
         peer: Option<Peer>,
     ) -> Result<Writer, Refused> {
-        let writer = bearer_writer(
+        let writer = self.token_writer(headers)?;
+        self.in_its_session(&writer, peer)?;
+        Ok(writer)
+    }
+
+    /// Whose token a request carries. This reads no session, so it may run while their table is
+    /// locked. Where the request comes from has to be checked before that.
+    pub(crate) fn token_writer(&self, headers: &HeaderMap) -> Result<Writer, Refused> {
+        bearer_writer(
             headers,
             self.state.event_log().local_token().as_deref(),
             self.auth_token.as_deref().map(String::as_str),
             &|presented| self.state.tokens().resolve(presented),
-        )?;
-        self.in_its_session(&writer, peer)?;
-        Ok(writer)
+        )
     }
 
     /// Refuses a session's token from a program that doesn't run in that session.

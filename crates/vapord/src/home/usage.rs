@@ -26,6 +26,7 @@ use vapor_proto::home::{
     Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage,
 };
 use vapor_proto::missions::Status;
+use vapor_proto::settings::Setting;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
     ProviderKind, UsageSnapshot,
@@ -194,6 +195,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             .keys()
             .map(|id| (id.clone(), state.auto_claim_after(id)))
             .collect();
+        let switches = crate::settings::is_on(state, Setting::SwitchLogins);
         Facts {
             trouble: state.login_trouble(&rows),
             rows,
@@ -202,7 +204,8 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             journal,
             changed: changes(state),
             claims: state.claims_resets(),
-            switches: crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins),
+            switches,
+            crosses: switches && crate::settings::is_on(state, Setting::OtherClients),
             reserve: crate::missions::any_active(state),
         }
     });
@@ -222,6 +225,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
                 let said = before.find(|old| old.client == new.client);
                 new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
             }
+            facts.end_together(&mut usage);
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {
