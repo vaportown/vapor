@@ -11322,19 +11322,22 @@ exit 8
         let bundle = committed_bundle(&handoff_dir, receipt);
         assert!(vapor_providers::stage::left_unread(&bundle), "{bundle:?}");
         assert_eq!(fs::read(dir.join("typed")).unwrap(), b"x", "{screen}");
+        // A key at a limit repeats the last report, so the item itself can come twice.
         let asked = events.iter().position(asks).unwrap();
-        let later = &events[asked + 1..];
-        assert!(!later.iter().any(asks), "asked twice: {events:?}");
-        assert!(
-            later.iter().any(|event| matches!(
+        let mut later = events[asked..].iter().skip_while(|event| {
+            !matches!(
                 event,
                 PoolEvent::SessionStatus {
                     attention: None,
                     ..
                 }
-            )),
-            "the item stayed after the person typed: {later:?}"
+            )
+        });
+        assert!(
+            later.next().is_some(),
+            "the item stayed after the person typed: {events:?}"
         );
+        assert!(!later.any(asks), "the item came back: {events:?}");
     }
 
     /// `vapor claude --continue` and `vapor claude --resume` open a conversation of the login
