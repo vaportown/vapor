@@ -29,6 +29,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use vapor_core::missions::Outcome;
+use vapor_core::secrets::redact_secrets;
 use vapor_os::process::{kill_group, own_group};
 use vapor_proto::home::Secs;
 use vapor_proto::missions::ManagerAnswer;
@@ -434,7 +435,7 @@ impl Said {
         ] {
             let words = [&part["error"]["message"], &part["error"], &part["message"]];
             if let Some(words) = words.into_iter().find_map(Value::as_str) {
-                self.trouble = words.chars().take(400).collect();
+                self.trouble = redact_secrets(words).chars().take(400).collect();
             }
         }
     }
