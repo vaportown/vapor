@@ -3,8 +3,6 @@
 
 //! What the program does outside the store. Tests have hands of their own.
 
-#![allow(dead_code)] // Nothing starts the loop so far.
-
 use crate::home::actions::{self, NewSession, Settled};
 use crate::home::usage::{ManagerRoom, manager_limit, manager_room};
 use crate::home::{No, missions, models};
