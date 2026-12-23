@@ -217,12 +217,11 @@ pub(super) fn wait_for_replacement_admission(
             rep.answer_copy(now, view.account_copy.as_ref(), None);
             rep.answer_added(now, None)
         });
-        let added = added.unwrap_or_else(|| {
+        if added.is_none() {
             answerer.begin_again();
             rep.copier.begin_again();
             rep.adds.iter_mut().for_each(AddedAnswerer::begin_again);
-            !policy.known && rep.added_question().is_some()
-        });
+        }
         // No person can answer on the hidden terminal. Wait for a redraw
         // after Enter and consume any newer output before giving up.
         let cannot_answer_folder = policy.known
@@ -244,7 +243,7 @@ pub(super) fn wait_for_replacement_admission(
                 AdmissionResult::TimedOut
             };
         }
-        if added {
+        if added == Some(true) {
             continue;
         }
         // The conversation goes on, however long it is.

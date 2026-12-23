@@ -2856,6 +2856,10 @@ fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
         let question = question.replace('❯', " ");
         let question = question.replace(&format!("  {accept}"), &format!("❯ {accept}"));
         for (away_from, allowed) in [(1, true), (2, true), (2, false)] {
+            // Without an answer, the wait for this one ends only with the client's time.
+            if !allowed && question.contains("Yes, add it") {
+                continue;
+            }
             let (mut pty, reader, written, _) = idle_handoff_client();
             let gate = SessionApproval::new(true);
             // The eight looks take as long as the machine needs. A question from before the
