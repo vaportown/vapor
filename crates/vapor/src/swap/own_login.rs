@@ -5,9 +5,18 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum WaitFor {
+    Usage,
+    // The first pool snapshot can still predate the wrapper's report.
+    SignOut,
+    SignIn,
+}
+
 #[derive(Clone)]
 pub(super) struct OwnWait {
     account: AccountId,
+    waiting_for: WaitFor,
     refused: u64,
     reset: Option<u64>,
     after: Option<Instant>,
@@ -25,6 +34,7 @@ impl OwnWait {
     ) -> Self {
         Self {
             account: login.id.clone(),
+            waiting_for: WaitFor::Usage,
             refused,
             // A second refusal needs a newer reading even after the displayed reset.
             reset: reset.filter(|_| failures == 0),
@@ -33,6 +43,11 @@ impl OwnWait {
             blocked: false,
             ready_since: None,
         }
+    }
+
+    pub(super) fn require_sign_in(&mut self) {
+        self.waiting_for = WaitFor::SignOut;
+        self.reset = None;
     }
 
     fn ready(&self, now: u64, at: Instant) -> bool {
@@ -89,8 +104,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || availability::windows(usage).next().is_some()
             })
             .map(|usage| usage.observed_at_secs);
-        wait.available =
-            eligible && !full && reading.is_some_and(|at| at > wait.refused && at <= now);
+        if matches!(wait.waiting_for, WaitFor::SignOut)
+            && login.readiness == AccountReadiness::SignedOut
+        {
+            wait.waiting_for = WaitFor::SignIn;
+        }
+        wait.available = eligible
+            && !full
+            && match wait.waiting_for {
+                WaitFor::Usage => reading.is_some_and(|at| at > wait.refused && at <= now),
+                WaitFor::SignOut => false,
+                WaitFor::SignIn => login.readiness == AccountReadiness::Ready,
+            };
         if wait
             .reset
             .is_some_and(|reset| reading.is_some_and(|at| at >= reset))
@@ -521,4 +546,28 @@ fn only_the_first_attempt_can_use_a_deadline_instead_of_a_reading() {
         assert!(!wait.ready(111, due - Duration::from_millis(1)));
         assert!(wait.ready(111, due));
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_parked_turn_waits_for_this_login_to_sign_back_in() {
+    let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
+        "id":"claude:test", "provider":"claude", "label":"Test", "readiness":"ready",
+        "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+    }))
+    .unwrap();
+    let runner = PtySessionRunner::new(
+        RunnerConfig::new(ProviderKind::Claude, "/work"),
+        crate::client::LocalPoolStore::in_memory(),
+    );
+    let mut wait = OwnWait::new(&login, 100, Some(110), 0);
+    wait.require_sign_in();
+    runner.own_wait.replace(Some(wait));
+    let returned = |row: &AccountRecord| runner.own_login_returned(std::slice::from_ref(row), 120);
+    assert!(!returned(&login));
+    login.readiness = AccountReadiness::SignedOut;
+    assert!(!returned(&login));
+    assert!(!runner.own_login_returned(&[], 120));
+    login.readiness = AccountReadiness::Ready;
+    assert!(returned(&login));
 }

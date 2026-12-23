@@ -113,7 +113,7 @@ impl PendingHandoff {
                 HandoffProgress::Advanced => return None,
                 HandoffProgress::PromptOnly
                     if reader.parse_failure(tail).is_some_and(|failure| {
-                        failure.kind == FailureKind::UsageLimit && failure.at_ms > start
+                        failure.kind != FailureKind::Transient && failure.at_ms > start
                     }) =>
                 {
                     return original();

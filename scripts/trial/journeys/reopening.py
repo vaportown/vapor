@@ -34,7 +34,7 @@ def closed(home):
         me.tap(f"{listed} closed")
         me.sees("Find in titles", title)
         me.picture(f"closed-{client}")
-        home.check("Exited with status 0" not in me.text(), "a closed session says “Exited with status 0”", finding=70)
+        home.check("Exited with status 0" not in me.text(), "a closed session says “Exited with status 0”")
         me.tap(title)
         again = until(lambda: next((c for c in home.clients() if c["pid"] != first["pid"]), None), f"{client} doesn't come back")
         home.check(again["client"] == client and again["id"] == first["id"], f"{again['client']} has another conversation")

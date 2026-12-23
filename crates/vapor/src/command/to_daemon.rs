@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout_at};
 use vapor_proto::{AdoptSessionRequest, PoolEvent, dispatch::Attachment};
+use vapor_providers::mission_receipts;
 use vapor_providers::session_options::WithOptions;
 
-use super::InputPoll;
+use super::{InputPoll, START_PAUSE, START_WAIT};
 use crate::client::{Sent, VaporClient};
 
 /// Registrations back off from one second to the same interval as reports.
@@ -22,6 +23,7 @@ const REPORT_AGAIN: Duration = Duration::from_secs(3);
 
 pub(super) enum ToDaemon {
     Event(Box<PoolEvent>, Option<SyncSender<()>>),
+    End(Exit),
     /// Which session this process runs.
     Register(Registration),
     /// The daemon no longer knows this wrapper.
@@ -30,11 +32,83 @@ pub(super) enum ToDaemon {
     InboxSettled(String, &'static str),
 }
 
+impl ToDaemon {
+    pub(super) fn event(event: PoolEvent) -> Self {
+        if matches!(event, PoolEvent::SessionEnded { .. }) {
+            Self::End(Exit {
+                event: Box::new(event),
+                home: vapor_os::paths::local_client_home(),
+            })
+        } else {
+            Self::Event(Box::new(event), None)
+        }
+    }
+}
+
+/// Keep the fallback with the queued message. Shutdown can cancel the
+/// sender before it even reaches this report, or while it awaits a reply.
+pub(super) struct Exit {
+    event: Box<PoolEvent>,
+    home: Option<std::path::PathBuf>,
+}
+
+impl Drop for Exit {
+    fn drop(&mut self) {
+        if let Some(home) = &self.home
+            && let PoolEvent::SessionEnded {
+                session_id,
+                exit_code,
+                ..
+            } = &*self.event
+        {
+            let _ = mission_receipts::record_exit(home, session_id, std::process::id(), *exit_code);
+        }
+    }
+}
+
+/// Give the local daemon one short chance to confirm the exit. Cancel a
+/// stalled send and release its pending messages before the wrapper exits.
+pub(super) async fn finish(mut sender: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_millis(250), &mut sender)
+        .await
+        .is_err()
+    {
+        sender.abort();
+        let _ = sender.await;
+    }
+}
+
 pub(super) enum Registration {
     /// The dispatched task with this id.
     Attach(String, WithOptions<Attachment>),
     /// A session that a person started by hand.
     Adopt(WithOptions<AdoptSessionRequest>),
+}
+
+/// Before starting the client, confirm that this wrapper owns the resume.
+/// The daemon may have accepted the first request and lost only the reply.
+pub(super) async fn register_resume(
+    client: &VaporClient,
+    id: &str,
+    request: &vapor_proto::AttachTaskRequest,
+) -> Result<(), String> {
+    let confirm = async {
+        loop {
+            match client.attach_task(id, request).await {
+                Ok(_) => return Ok(()),
+                Err(no) if no.later => tokio::time::sleep(START_PAUSE).await,
+                Err(no) => return Err(String::from(no)),
+            }
+        }
+    };
+    tokio::time::timeout(START_WAIT, confirm)
+        .await
+        .map_err(|_| {
+            format!(
+                "Vapor didn't confirm the session within {} seconds.",
+                START_WAIT.as_secs()
+            )
+        })?
 }
 
 /// Keep the latest registration after success too. The next daemon may
@@ -234,6 +308,18 @@ pub(super) async fn tell(
                     report.retry = Some(now);
                 }
             }
+            Some(ToDaemon::End(mut end)) => {
+                activity = None;
+                title = None;
+                binding = None;
+                approvals = Approvals::default();
+                if matches!(
+                    client.report_event(&end.event, &mut None).await,
+                    Ok(Sent::Accepted)
+                ) {
+                    end.home = None;
+                }
+            }
             Some(ToDaemon::Event(event, settled)) => {
                 match *event {
                     PoolEvent::SessionStatus { .. } => {
@@ -247,18 +333,12 @@ pub(super) async fn tell(
                         Report::update(&mut approvals.current, event, &client, defer).await;
                     }
                     _ => {
-                        // A move or exit retires any pending state of the previous client.
-                        if matches!(
-                            *event,
-                            PoolEvent::SessionEnded { .. } | PoolEvent::HandoffCommitted(_)
-                        ) {
+                        // A move retires pending state of the previous client.
+                        if matches!(*event, PoolEvent::HandoffCommitted(_)) {
                             activity = None;
                             title = None;
                             binding = None;
                             approvals.current = None;
-                            if matches!(*event, PoolEvent::SessionEnded { .. }) {
-                                approvals.closing = None;
-                            }
                         }
                         let _ = client.emit_event(&event).await;
                     }
@@ -321,7 +401,11 @@ mod tests {
         }
         let mut body = vec![0; length];
         stream.read_exact(&mut body).await.unwrap();
-        let result = if status == 200 && path == "POST /v1/sessions/adopt " {
+        let result = if status == 200
+            && matches!(
+                path,
+                "POST /v1/sessions/adopt " | "POST /v1/tasks/task/attach "
+            ) {
             serde_json::json!({"id":"task","prompt":"","title":"Session","provider":"claude",
                 "cwd":"/w","project":"w","rex_session":"r","state":"working","headline":"",
                 "created_at_secs":1,"updated_at_secs":2})
@@ -520,23 +604,20 @@ mod tests {
         let (says, messages) = tokio::sync::mpsc::unbounded_channel();
         let telling = tokio::spawn(tell(client, "s".into(), messages, Arc::default()));
         let idle = activity(SessionActivity::Idle);
-        let status = async |listener: &UnixListener| {
-            let socket = timeout(Duration::from_secs(10), listener.accept())
-                .await
-                .unwrap()
-                .unwrap()
-                .0;
-            reply(socket, "POST /v1/events/emit ", 204).await
+        let answer = async |listener: &UnixListener, path: &str, status: u16| {
+            let asked = timeout(Duration::from_secs(10), listener.accept()).await;
+            reply(asked.unwrap().unwrap().0, path, status).await
         };
+        let emit = "POST /v1/events/emit ";
         let (_, original) = tokio::join!(offer(&says, idle), async {
-            reply(first.accept().await.unwrap().0, "GET /v2/meta ", 404).await;
-            status(&first).await
+            answer(&first, "GET /v2/meta ", 404).await;
+            answer(&first, emit, 204).await
         });
         // Both starts can fall within one timer tick. No report or watch fails.
         std::fs::rename(&path, dir.path().join("old")).unwrap();
         let second = UnixListener::bind(&path).unwrap();
         advance_retry().await;
-        assert_eq!(status(&second).await, original);
+        assert_eq!(answer(&second, emit, 204).await, original);
         drop(says);
         telling.await.unwrap();
     }
@@ -580,10 +661,8 @@ mod tests {
         telling.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn a_pending_status_does_not_keep_the_wrapper_alive() {
-        let (listener, says, telling, _) = wrapper();
-        let ended = PoolEvent::SessionEnded {
+    fn ended(home: &std::path::Path) -> ToDaemon {
+        let event = PoolEvent::SessionEnded {
             session_id: SessionId("s".into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
@@ -592,14 +671,94 @@ mod tests {
             transcript_path: None,
             duration_secs: 10,
         };
+        let ToDaemon::End(mut end) = ToDaemon::event(event) else {
+            panic!("expected the final report");
+        };
+        end.home = Some(home.to_owned());
+        ToDaemon::End(end)
+    }
+
+    fn saved(home: &std::path::Path) -> Option<i32> {
+        mission_receipts::exit_code(home, &SessionId("s".into()), std::process::id())
+    }
+
+    #[tokio::test]
+    async fn a_pending_status_does_not_keep_the_wrapper_alive() {
+        let home = tempfile::tempdir().unwrap();
+        let (listener, says, telling, _) = wrapper();
         while_daemon_is_away(&listener, async {
             offer(&says, activity(SessionActivity::Working)).await;
-            offer(&says, ended).await;
+            assert!(says.send(ended(home.path())).is_ok());
+            drop(says);
+            timeout(REPORT_AGAIN / 2, telling).await.unwrap().unwrap();
         })
         .await;
-        tokio::time::pause();
+        assert_eq!(saved(home.path()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_exit_needs_no_local_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let (listener, says, telling, _) = wrapper();
+        assert!(says.send(ended(home.path())).is_ok());
         drop(says);
-        timeout(REPORT_AGAIN / 2, telling).await.unwrap().unwrap();
+        answer(&listener, "GET /v2/meta ", 404).await;
+        assert!(matches!(
+            reported(&listener, 204).await,
+            PoolEvent::SessionEnded { .. }
+        ));
+        telling.await.unwrap();
+        assert_eq!(saved(home.path()), None);
+    }
+
+    #[tokio::test]
+    async fn an_exit_queued_behind_a_stalled_report_survives_shutdown() {
+        let home = tempfile::tempdir().unwrap();
+        let (listener, says, telling, _) = wrapper();
+        assert!(
+            says.send(ToDaemon::event(activity(SessionActivity::Idle)))
+                .is_ok()
+        );
+        let _stalled = connection(&listener).await;
+        assert!(says.send(ended(home.path())).is_ok());
+        drop(says);
+        tokio::time::pause();
+        timeout(REPORT_AGAIN / 2, finish(telling)).await.unwrap();
+        assert_eq!(saved(home.path()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_resume_retries_the_same_registration_until_confirmed_or_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&daemon, None).unwrap();
+        let request = vapor_proto::AttachTaskRequest {
+            pid: 11,
+            host_id: None,
+            session_id: SessionId("s".into()),
+            account_id: AccountId("claude:a".into()),
+            rex_block: Some("pane".into()),
+            native_session_id: Some("conversation".into()),
+        };
+        let path = "POST /v1/tasks/task/attach ";
+        let register = || register_resume(&client, "task", &request);
+        let (result, ()) = tokio::join!(register(), async {
+            drop(connection(&listener).await);
+            let first = answer(&listener, path, 503).await;
+            assert_eq!(answer(&listener, path, 409).await, first);
+            assert_eq!(answer(&listener, path, 200).await, first);
+        });
+        result.unwrap();
+        let (result, _) = tokio::join!(register(), answer(&listener, path, 403));
+        assert!(result.unwrap_err().contains("403"));
+
+        // The deadline includes the time spent waiting for an answer.
+        let (result, ()) = tokio::join!(register(), async {
+            let _stalled = connection(&listener).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(30)).await;
+        });
+        assert!(result.unwrap_err().contains("30 seconds"));
     }
 
     #[tokio::test]

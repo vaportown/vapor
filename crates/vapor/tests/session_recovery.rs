@@ -129,7 +129,8 @@ async fn a_legacy_resume_registers_its_original_conversation_before_leasing() {
                 let attach: vapor_proto::AttachTaskRequest = serde_json::from_slice(&body).unwrap();
                 assert_eq!(attach.native_session_id.as_deref(), Some(native));
                 assert_eq!(attach.account_id.0, "claude:original");
-                respond(socket, "409 Conflict", "").await;
+                // A busy pane (409) can be retried. The host refuses this claim for good.
+                respond(socket, "403 Forbidden", "").await;
             }
             let (socket, line, _) = request(&listener).await;
             assert_eq!(line, format!("POST /v1/tasks/{id}/launch-failed HTTP/1.1"));
