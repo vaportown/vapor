@@ -14,7 +14,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Letters and pasted text go to the text cursor, which starts in the prompt. On a row or in an empty prompt, `?` shows every key on one page. On a row, `/` searches the sessions. `[screen.letters]`
 - A click or a tap can do everything that a key can do on a row. Pointing at a row only shades it and changes the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
-- The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 100 columns on, a preview stands beside them, and from 150 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
+- The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
 - An unchanged screen writes nothing, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
 - After a restart, the unsent prompt and the choice are back. `[screen.restart]`
 - Only you can act through this screen. Vapor refuses an agent that tries to answer a request, change a setting, or open a session in Rex. `[screen.person-only]`

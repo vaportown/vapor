@@ -37,7 +37,7 @@ use axum::{
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::Deserialize;
 use vapor_core::messaging::{
@@ -623,8 +623,12 @@ impl DaemonState {
         if let Some(id) = record_id.as_deref() {
             crate::notifications_v2::reset_asks(self, &db, id).map_err(io::Error::other)?;
         }
-        db.inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
-            .map_err(io::Error::other)
+        let retired = db
+            .inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
+            .map_err(io::Error::other)?;
+        // The session's line leaves the pull requests of the conversation before.
+        self.landing_notes().bump_changed();
+        Ok(retired)
     }
 }
 
@@ -643,11 +647,13 @@ pub(crate) struct InboxClaimQuery {
     supports_leave: bool,
 }
 
-/// The inbox routes. Only the session itself and the person get past them.
+/// The inbox routes, and where a wrapper says what its session's terminal shows. Only the
+/// session itself and the person get past them.
 pub(crate) fn routes(state: DaemonState, guard: Arc<Guard>) -> Router<DaemonState> {
     Router::new()
         .route("/v1/sessions/{id}/inbox", get(claim).delete(reset))
         .route("/v1/sessions/{id}/inbox/{message}", post(settle))
+        .route("/v1/sessions/{id}/sight", put(crate::home::sight))
         .layer(middleware::from_fn_with_state((state, guard), owner))
 }
 
