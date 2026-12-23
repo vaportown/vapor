@@ -426,7 +426,8 @@ impl Screen {
         // line of the session that waits may say it, too. The daemon sends both again.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
             if need.kind == NeedKind::Permission {
-                (need.text, need.detail, need.reply) = (String::new(), None, Reply::Pane);
+                (need.text, need.detail) = (String::new(), None);
+                (need.held, need.reply) = (None, Reply::Pane);
             }
         }
         for session in home.iter_mut().flat_map(|home| &mut home.sessions) {

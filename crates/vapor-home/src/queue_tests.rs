@@ -60,8 +60,11 @@ fn need(id: &str, from: &str, text: &str, reply: Reply) -> Need {
         mission: None,
         text: text.into(),
         detail: None,
+        held: None,
+        care: false,
         reply,
         since: NOW - 240,
+        until: None,
         seen: "1".into(),
     }
 }

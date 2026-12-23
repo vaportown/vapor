@@ -565,8 +565,18 @@ pub struct Need {
     /// screen. The answers wait until all of both was shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Why Vapor left it to the person, in at most twelve words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// It is about money, secrets, or a delete that nothing brings back, so no answer may be
+    /// one key away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub care: bool,
     pub reply: Reply,
     pub since: Secs,
+    /// When the asker stops waiting. Nothing else ends by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Secs>,
     /// Names what the person saw. An answer to anything newer is refused.
     pub seen: String,
 }
