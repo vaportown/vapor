@@ -73,8 +73,7 @@ Give every ignored test a CI step or document its manual prerequisite in `script
 | `vapor-os`, `vapor-tls` | Isolate platform operations and transport configuration |
 | `vapor-runtime`, `vapor-update`, `vapor-telemetry` | Package the CLI and daemon, verify updates, and handle telemetry |
 | `vapor-sim`, `vapor-test-support` | Replay failures with fixed seeds and provide isolated test helpers |
-| `vapor-tui`, `vapor-app-core` | Maintain the older terminal and its shared presentation code |
-| `vapor-files`, `vapor-library`, `vapor-search` | Maintain local files, saved material, and its search index |
+| `vapor-search` | Index titles and chapter summaries for search |
 
 ## How to check a change
 

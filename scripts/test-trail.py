@@ -67,6 +67,53 @@ def session_waits(vapor, root, ledger, page):
     assert set(home.rglob("*")) == before and hashlib.sha256(ledger.read_bytes()).digest() == digest
 
 
+def summary_calls(bundled, home):
+    """Make each Trail call of vapord's session summaries, with one synthetic conversation."""
+    native = "00000000-0000-4000-8000-000000000001"
+    # vapord derives the same ID from the client's conversation.
+    sid = "claude:" + hashlib.sha256(f"claude:{native}".encode()).hexdigest()[:24]
+    asked = dict(type="user", uuid="u1", timestamp="2001-01-01T12:00:00.000Z",
+                 message=dict(role="user", content="Fix the installer."))
+    replied = dict(type="assistant", uuid="u2", timestamp="2001-01-01T12:00:01.000Z",
+                   message=dict(id="m1", role="assistant", model="claude-sonnet-4-6", stop_reason="end_turn",
+                                content=[dict(type="text", text="Fixed and tested.")]))
+    transcript = home / ".claude/projects/fixture" / f"{native}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("".join(json.dumps(dict(row, sessionId=native)) + "\n" for row in (asked, replied)))
+    env = {"HOME": str(home), "PATH": os.defpath, "TRAIL_DB": str(home / "trail.db")}
+
+    def helper(*args, **body):
+        return json.loads(subprocess.check_output([str(bundled), *args], input=json.dumps(body).encode(),
+                                                  env=env, timeout=15))
+
+    helper("sync", "--claude", str(transcript))
+    activity = helper("chapters", "--from-session", sid, "--expand", "1")
+    chapter, = activity["chapters"]
+    turn, = chapter["turns"]
+    assert (activity["source"], chapter["first_turn"], chapter["last_turn"], turn["turn"]) == (
+        "indexed_activity", 1, 1, 1), activity
+
+    selected = dict(session_id=sid, exchange_id=turn["exchange_id"])
+    ready = helper("summary-input", **selected, metadata_only=True)
+    assert len(ready["source_revision"]) == 64, ready
+    assert ready == dict(selected, action="ready", status="Completed", turn=1, started_at_secs=978350400,
+                         source_revision=ready["source_revision"], previous_exchange_id=None,
+                         member_exchange_ids=[turn["exchange_id"]]), ready
+    assert helper("summary-input", **selected, metadata_only=False) == dict(
+        ready, segments=[dict(prompt="Fix the installer.", final_reply="Fixed and tested.")])
+
+    # vapord withdraws a summary after both of these answers.
+    gone = dict(session_id=sid, exchange_id="e_" + "0" * 24)
+    assert helper("summary-input", **gone, metadata_only=True) == dict(
+        action="unavailable", reason="unknown_or_noncanonical_turn")
+    document, = helper("history-documents", session_id=sid, exchange_ids=[gone["exchange_id"]])["documents"]
+    assert (document["exchange_id"], document["action"]) == (gone["exchange_id"], "suppress"), document
+
+    receipt = helper("helper-receipt", provider="anthropic", model="claude-sonnet-4-6", input=12, output=5,
+                     cache_read=0, cache_write=0, cache_write_1h=None)
+    assert receipt["microfuel"] > 0 and receipt["basis"], receipt
+
+
 def replay(directory):
     vapor, vapord = [directory.resolve() / x for x in ("vapor", "vapord")]
     with tempfile.TemporaryDirectory(prefix="trail-") as temporary:
@@ -127,6 +174,7 @@ for line in sys.stdin:
 
             # vapord keeps approvals in memory only when the bundled Trail fails this probe.
             bundled, = directory.resolve().glob("vapor-trail-*")
+            summary_calls(bundled, root / "summaries")
             subprocess.run([str(bundled), "record-approvals", "--help"], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, env=env, check=True, timeout=5)
             # Two states of one request, shaped as vapord serializes an ApprovalRecord.
