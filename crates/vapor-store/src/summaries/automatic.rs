@@ -830,6 +830,21 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     );
 }
 
+/// A session in the middle of a long turn has nothing to summarize yet. Its events keep it in the
+/// queue, but no summary waits, so there is no delay to explain.
+#[test]
+fn second_look_a_long_turn_is_no_summary_that_waits() {
+    let db = VaporStore::open_in_memory("fixture").unwrap();
+    let host = "fixture";
+    db.set_auto_summary(host, "all", 20, 2, 1).unwrap();
+    for at in (5000..=9000).step_by(30) {
+        session_event(&db, host, "session.activity.changed", "working", at);
+        let job = db.next_summary(host, at).unwrap().unwrap();
+        db.finish_summary(&job, Progress::Pending, at).unwrap();
+    }
+    assert_eq!(db.summary_setting(host, 9000).unwrap(), (Some(true), None));
+}
+
 #[test]
 fn an_old_queue_keeps_its_wait_and_checks_the_allowance_again_at_midnight() {
     let dir = crate::TestDir::new("summary-wait-upgrade");

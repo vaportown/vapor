@@ -225,4 +225,40 @@ printf '{"account":"login","has_reference_price":%s,"fit":"no"}\n' "$priced"
         std::fs::write(priced, "claude-sonnet-5-10\nclaude-sonnet-6\n").unwrap();
         assert_eq!(check().await.unwrap().0.model, "claude-sonnet-6");
     }
+
+    /// A forecast reads every usage record of the login, which can take many seconds. All of them
+    /// share one deadline, so the search for a price must not need a forecast for each release.
+    /// `helper-receipt` answers from Trail's price list alone.
+    #[tokio::test]
+    async fn second_look_a_release_without_a_price_costs_no_second_forecast() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("trail");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+    helper-receipt)
+        case "$(cat)" in
+            *'"model":"claude-sonnet-5-5"'*) echo '{"microfuel":1,"basis":"test"}' ;;
+            *) echo '{"microfuel":null,"reason":"unpriced_call"}' ;;
+        esac ;;
+    forecast)
+        echo "$7" >> "$0.forecasts"
+        priced=false
+        if test "$7" = claude-sonnet-5-5; then priced=true; fi
+        printf '{"account":"login","has_reference_price":%s,"fit":"no"}\n' "$priced" ;;
+    *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
+        let native = "claude-sonnet-5-6";
+        let (reference, _) = forecast(&bin, "login", 4.0, ProviderKind::Claude, native, None)
+            .await
+            .unwrap();
+        assert_eq!(reference.model, "claude-sonnet-5-5");
+        let forecasts = std::fs::read_to_string(dir.path().join("trail.forecasts")).unwrap();
+        assert_eq!(forecasts, "claude-sonnet-5-5\n");
+    }
 }

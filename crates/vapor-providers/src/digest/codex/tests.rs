@@ -161,8 +161,7 @@ fn second_look_a_summary_can_reach_a_login_in_the_keychain_of_a_mac() {
         return;
     }
     let dir = PrivateTempDir::create().unwrap();
-    let (account, route, _) = fixture(dir.path());
-    fs::remove_file(dir.path().join("auth.json")).unwrap();
+    let (account, _, _) = fixture(dir.path());
     let bin = dir.path().join("codex");
     let asks = "/usr/bin/security default-keychain -d user >/dev/null 2>&1 || exit 85\n";
     let script = fs::read_to_string(&bin).unwrap();
@@ -173,8 +172,14 @@ fn second_look_a_summary_can_reach_a_login_in_the_keychain_of_a_mac() {
     );
     assert!(script.contains(asks));
     vapor_test_support::write_executable(&bin, &script, 0o700);
+    // A route remembers the program as it was, so it comes after the last change.
+    let route = ModelRoute::test_bound_route(&account, ModelFamily::Terra, MODEL, bin);
+    let answers = || crate::digest::eligible(&account, &route, 2_000_000);
+    // A login file is enough for Codex. Its helper gets an empty home, where macOS finds nothing.
+    assert!(!answers(), "the question can't tell the homes apart");
+    fs::remove_file(dir.path().join("auth.json")).unwrap();
     assert!(
-        crate::digest::eligible(&account, &route, 2_000_000),
+        answers(),
         "the helper runs without the person's home folder, so it finds no keychain"
     );
 }
