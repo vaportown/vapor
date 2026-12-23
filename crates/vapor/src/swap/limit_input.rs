@@ -389,6 +389,8 @@ impl LivePty {
             if sent {
                 if bytes == b"\r" {
                     self.enters_written.set(self.enters_written.get() + 1);
+                } else {
+                    self.pastes_written.set(self.pastes_written.get() + 1);
                 }
                 return Ok(true);
             }

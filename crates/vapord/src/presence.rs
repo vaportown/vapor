@@ -1,13 +1,13 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The daemon doesn't watch whether the person is free, and keeps no line for their
-//! attention. In a session that outlived an update, the commands of the older version can
-//! still ask for both, so these routes stay for one release and answer at once.
+//! Older commands still read presence and the empty attention queue after an update.
+//! Vapor Browser uses its own window rules only when POST /v2/attention returns 404.
+//! It keeps sign-in windows behind other apps during calls and waits while the person
+//! types or the screen is locked. With only a GET handler, Axum would return 405.
 
-use axum::body::Bytes;
-use axum::extract::Path;
-use axum::routing::{get, post};
+use axum::http::StatusCode;
+use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use vapor_events::Timestamp;
@@ -15,10 +15,10 @@ use vapor_events::Timestamp;
 use crate::state::DaemonState;
 
 pub(crate) fn routes() -> Router<DaemonState> {
-    Router::new()
-        .route("/presence", get(presence))
-        .route("/attention", get(line).post(take))
-        .route("/attention/{id}/release", post(release))
+    Router::new().route("/presence", get(presence)).route(
+        "/attention",
+        get(line).post(|| async { StatusCode::NOT_FOUND }),
+    )
 }
 
 /// A waiting command believes "unknown" only once that is five seconds old. Otherwise it
@@ -32,30 +32,6 @@ async fn presence() -> Json<Value> {
     }))
 }
 
-/// Every request holds its turn at once, and is told not to take keyboard focus.
-async fn take(body: Bytes) -> Json<Value> {
-    let ask: Value = serde_json::from_slice(&body).unwrap_or_default();
-    Json(json!({
-        "id": ask["id"].as_str().unwrap_or("att_0"),
-        "purpose": ask["purpose"].as_str().unwrap_or("question"),
-        "state": "held",
-        "presentation": "no_focus",
-        "ahead": 0,
-        "presence": "unknown",
-    }))
-}
-
-async fn release(Path(id): Path<String>) -> Json<Value> {
-    Json(json!({
-        "id": id,
-        "purpose": "question",
-        "state": "ended",
-        "ahead": 0,
-        "presence": "unknown",
-        "ended": "released",
-    }))
-}
-
 async fn line() -> Json<Value> {
     Json(json!({ "presence": "unknown", "waiting": [] }))
 }
@@ -63,6 +39,9 @@ async fn line() -> Json<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
 
     // An agent runs these commands before it interrupts the person, so no answer may keep
     // it waiting.
@@ -72,11 +51,30 @@ mod tests {
         assert_eq!(reading["state"], "unknown");
         assert_eq!(reading["since"], json!(Timestamp::from_millis(0)));
 
-        let Json(turn) = take(Bytes::from_static(br#"{"purpose":"window"}"#)).await;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("test".into());
+        let app = crate::http::router(state);
+        for (path, purpose) in [
+            ("/v2/attention", "window"),
+            ("/v2/attention", "question"),
+            ("/v2/attention/att_0/release", "question"),
+        ] {
+            let request = Request::post(path)
+                .header("authorization", "Bearer test")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"purpose": purpose}).to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path} {purpose}");
+        }
+
+        let request = Request::get("/v2/attention").body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(
-            (&turn["state"], &turn["purpose"]),
-            (&json!("held"), &json!("window"))
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"presence": "unknown", "waiting": []})
         );
-        assert_eq!(turn["presentation"], "no_focus");
     }
 }

@@ -98,11 +98,15 @@ impl SwitchCheckpoint {
         let before = &self.original.watermark;
         if current.path == self.original.path
             && current.watermark.inode == before.inode
-            && current.watermark.byte_len > before.byte_len
+            && current.watermark.byte_len >= before.byte_len
             && self.prefix.is_some()
             && current.digest_prefix(before.byte_len) == self.prefix
         {
-            return TranscriptChange::Appended;
+            return if current.watermark.byte_len == before.byte_len {
+                TranscriptChange::Unchanged
+            } else {
+                TranscriptChange::Appended
+            };
         }
         TranscriptChange::Rewritten
     }
@@ -983,6 +987,26 @@ mod tests {
         let error = HandoffAction::Resume.save(&too_long, input).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(!too_long.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Claude Code 2.1.357 sets a new modification time when it opens a conversation.
+    #[test]
+    fn opening_a_conversation_does_not_change_it() {
+        let dir = unique_temp_dir("touched");
+        let path = dir.join("log.jsonl");
+        fs::write(&path, "{}\n").unwrap();
+        let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+        let before = TranscriptRevision::read(&path).unwrap();
+        fs::File::options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified + std::time::Duration::from_secs(1))
+            .unwrap();
+        let after = TranscriptRevision::read(&path).unwrap();
+        assert_eq!(after.watermark, before.watermark);
+        assert_eq!(checkpoint.compare(&after), TranscriptChange::Unchanged);
         fs::remove_dir_all(dir).unwrap();
     }
 
