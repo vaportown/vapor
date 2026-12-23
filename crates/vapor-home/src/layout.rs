@@ -5,6 +5,7 @@
 //! tap always lands on the word that was drawn there.
 
 use crate::columns::Wall;
+use crate::curve::Slice;
 use crate::grid::Safe;
 use crate::view::{Ground, Line, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
@@ -99,6 +100,7 @@ pub struct Spot {
 pub enum What {
     Words(Safe, Tone),
     Bar { left: u8, pace: Option<u8> },
+    Curve(Slice),
     Mark(Client),
 }
 
@@ -135,6 +137,15 @@ pub struct Cut {
     /// Rows above are hidden. Scrolled to this row, the list shows the whole item.
     pub above: Option<usize>,
     pub below: bool,
+    /// How many of its rows are hidden above, also when the item has no room.
+    pub before: usize,
+}
+
+impl Cut {
+    /// The list could show more of the item than it does.
+    pub const fn hides(&self) -> bool {
+        self.above.is_some() || self.below
+    }
 }
 
 impl Row {
@@ -301,6 +312,7 @@ impl Frame {
             let cut = Cut {
                 above: (fits && place.top < start).then(|| place.top.saturating_sub(1)),
                 below: fits && last > end,
+                before: start.saturating_sub(place.top),
             };
             let mut lines = match &place.name {
                 Some(name) => vec![name.clone()],
@@ -391,6 +403,10 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                 Piece::Bar { left, cells, pace } => {
                     (What::Bar { left, pace }, usize::from(cells), None)
                 }
+                Piece::Curve(slice) => {
+                    let width = usize::from(slice.cells);
+                    (What::Curve(slice), width, None)
+                }
                 Piece::Mark(client) => (What::Mark(client), crate::view::MARK, None),
             };
             Spot {
@@ -423,7 +439,7 @@ fn shorten(spots: &mut Vec<Spot>, room: usize) {
         }
         let (text, tone) = match &spot.what {
             What::Words(text, tone) => (text.as_str(), *tone),
-            What::Bar { .. } | What::Mark(_) => ("", Tone::Dim),
+            What::Bar { .. } | What::Curve(_) | What::Mark(_) => ("", Tone::Dim),
         };
         let text = Safe::new(&format!("{text}…")).cut(room - used);
         spot.width = u16::try_from(text.width()).unwrap_or(0);
@@ -703,6 +719,7 @@ fn view(
         Cut {
             above: (fits && first < start).then_some(from),
             below: fits && last >= end,
+            before: start.saturating_sub(first),
         }
     };
     let cuts: Vec<_> = (at..end.min(list.len())).map(cut).collect();

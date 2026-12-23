@@ -59,7 +59,8 @@ pub fn utc_offset(at: u64) -> Option<i32> {
 #[cfg(all(unix, feature = "terminal"))]
 mod device {
     use super::{Heard, Size};
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::fs::{Mode, OFlags, open};
     use rustix::io::Errno;
     use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
@@ -76,7 +77,9 @@ mod device {
     #[derive(Debug)]
     pub struct Terminal {
         tty: File,
+        output: File,
         before: Termios,
+        ended: Arc<AtomicUsize>,
     }
 
     impl Terminal {
@@ -105,7 +108,20 @@ mod device {
         /// This terminal device, such as one end of a pair in a test.
         pub fn on(tty: File) -> io::Result<Self> {
             let before = termios::tcgetattr(&tty)?;
-            Ok(Self { tty, before })
+            // A duplicate would share O_NONBLOCK with the shell and the editor.
+            let name = termios::ttyname(&tty, Vec::new())?;
+            let flags = OFlags::WRONLY
+                | OFlags::NONBLOCK
+                | OFlags::NOCTTY
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW;
+            let output = File::from(open(name.as_c_str(), flags, Mode::empty())?);
+            Ok(Self {
+                tty,
+                output,
+                before,
+                ended: Arc::default(),
+            })
         }
 
         /// Hands every key to the program as it is typed, without printing it.
@@ -121,12 +137,11 @@ mod device {
         /// Puts the modes back that the terminal had before. Answers that the terminal sent
         /// too late for this program would otherwise land in the shell's next command.
         pub fn restore(&self) -> io::Result<()> {
-            termios::tcflush(&self.tty, termios::QueueSelector::IFlush)?;
-            Ok(termios::tcsetattr(
-                &self.tty,
-                OptionalActions::Now,
-                &self.before,
-            )?)
+            let flushed = termios::tcflush(&self.tty, termios::QueueSelector::IFlush);
+            rustix::io::retry_on_intr(|| {
+                termios::tcsetattr(&self.tty, OptionalActions::Now, &self.before)
+            })?;
+            flushed.map_err(Into::into)
         }
 
         pub fn size(&self) -> io::Result<Size> {
@@ -139,15 +154,37 @@ mod device {
             })
         }
 
-        /// Writes all of it, also when another program left the terminal in non-blocking mode.
+        /// The handler sets this even before the input thread starts.
+        pub fn signal(&self) -> Option<i32> {
+            i32::try_from(self.ended.load(SeqCst))
+                .ok()
+                .filter(|&s| s != 0)
+        }
+
+        /// Cleanup must never wait for space in the terminal.
+        pub fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
+            (&self.output).write_all(bytes)
+        }
+
+        /// A signal closes the screen even if the terminal stops reading mid-frame.
         pub fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
+            const CHECK: Timespec = Timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            };
             while !bytes.is_empty() {
-                match (&self.tty).write(bytes) {
+                if self.signal().is_some() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                match (&self.output).write(bytes) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(n) => bytes = &bytes[n..],
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        match poll(&mut [PollFd::new(&self.tty, PollFlags::OUT)], None) {
+                        match poll(
+                            &mut [PollFd::new(&self.output, PollFlags::OUT)],
+                            Some(&CHECK),
+                        ) {
                             Ok(_) | Err(Errno::INTR) => {}
                             Err(e) => return Err(e.into()),
                         }
@@ -162,12 +199,12 @@ mod device {
         /// the wait. The signals do what they usually do again once the ear is dropped.
         pub fn listen(&self) -> io::Result<(Ear, Stop)> {
             let (bell, ring) = io::pipe()?;
-            let ended = Arc::new(AtomicUsize::new(0));
+            self.ended.store(0, SeqCst);
             let stopped = Arc::new(AtomicBool::new(false));
             let mut ear = Ear {
                 tty: self.tty.try_clone()?,
                 bell,
-                ended,
+                ended: self.ended.clone(),
                 stopped: stopped.clone(),
                 ids: Vec::new(),
                 empty: 0,
@@ -331,6 +368,12 @@ mod device {
         pub fn write(&self, _bytes: &[u8]) -> io::Result<()> {
             match *self {}
         }
+        pub fn write_now(&self, _bytes: &[u8]) -> io::Result<()> {
+            match *self {}
+        }
+        pub fn signal(&self) -> Option<i32> {
+            match *self {}
+        }
         pub fn listen(&self) -> io::Result<(Ear, Stop)> {
             match *self {}
         }
@@ -372,6 +415,7 @@ mod tests {
     fn one_wait_hears_keys_a_resize_and_a_hangup() {
         use super::{Heard, Terminal};
         use portable_pty::{PtySize, native_pty_system};
+        use rustix::fs::fcntl_getfl;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -389,11 +433,18 @@ mod tests {
             .custom_flags(libc::O_NOCTTY)
             .open(pair.master.tty_name().unwrap())
             .unwrap();
-        let terminal = Terminal::on(tty).unwrap();
+        let flags = fcntl_getfl(&tty).unwrap();
+        let terminal = Terminal::on(tty.try_clone().unwrap()).unwrap();
         let size = terminal.size().unwrap();
         assert_eq!((size.cols, size.rows), (80, 24));
         assert_eq!((size.width, size.height), (800, 480));
         terminal.raw().unwrap();
+        assert_eq!(
+            fcntl_getfl(&tty).unwrap(),
+            flags,
+            "the shell shares this file"
+        );
+        drop(tty);
         let (mut ear, mut stop) = terminal.listen().unwrap();
         let mut buffer = [0; 8];
 

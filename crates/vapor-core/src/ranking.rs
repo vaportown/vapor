@@ -43,13 +43,14 @@ pub struct LimitContext {
     pub exclude_accounts: Vec<AccountId>,
 }
 
-/// Returns `true` if the account's 5-hour usage is at or above 90% (`BasisPoints::NINETY_PERCENT`).
-pub fn is_five_hour_demoted(account: &AccountRecord) -> bool {
-    account
-        .usage
-        .as_ref()
-        .and_then(|u| u.five_hour.as_ref())
-        .is_some_and(|w| w.used >= BasisPoints::NINETY_PERCENT)
+/// Whether at most a tenth of the account's five-hour limit is left. Once its reset has
+/// passed, the limit is empty and what was used of it doesn't matter.
+pub fn is_five_hour_demoted(account: &AccountRecord, now_secs: u64) -> bool {
+    let five_hour = account.usage.as_ref().and_then(|u| u.five_hour.as_ref());
+    five_hour.is_some_and(|w| {
+        w.used >= BasisPoints::NINETY_PERCENT
+            && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
+    })
 }
 
 /// Computes the place of an account in the order at `now_secs`. Its week sets the reset. A
@@ -62,7 +63,7 @@ pub fn rank_key(account: &AccountRecord, now_secs: u64) -> RankKey {
         .and_then(|w| w.resets_at_secs)
         .filter(|reset| *reset > now_secs);
     RankKey {
-        demoted_5h: is_five_hour_demoted(account),
+        demoted_5h: is_five_hour_demoted(account, now_secs),
         unscheduled: resets.is_none(),
         resets_at_secs: resets.unwrap_or(0),
         account_id: account.id.clone(),
@@ -91,7 +92,9 @@ pub fn left_at(account: &AccountRecord, at_secs: u64) -> Option<u16> {
 }
 
 /// The accounts that hold the reserve for a mission manager: signed in, with at least a
-/// tenth left.
+/// tenth left. A parked Antigravity login counts, because Vapor switches to it once the
+/// active one is empty. Without it, work would stop at a tenth of the active one and the
+/// switch would never come.
 pub fn reserve_holders<'a>(
     accounts: impl IntoIterator<Item = &'a AccountRecord>,
     now_secs: u64,
@@ -574,23 +577,19 @@ mod tests {
     #[test]
     fn a_nearly_full_five_hour_limit_puts_a_login_behind_a_later_reset() {
         let now = 1_000_000;
-        let login = |id: &str, five_hour, secs_left| {
-            with_usage(
-                make_account(id, ProviderKind::Claude),
-                now,
-                Some(five_hour),
-                Some(10),
-                secs_left,
-                false,
-            )
+        let first = |five_hour, resets_at_secs| {
+            let soon = make_account("soon", ProviderKind::Claude);
+            let mut soon = with_usage(soon, now, Some(five_hour), Some(10), Some(60), false);
+            let window = soon.usage.as_mut().unwrap().five_hour.as_mut().unwrap();
+            window.resets_at_secs = resets_at_secs;
+            let accounts = [soon, make_account("unread", ProviderKind::Claude)];
+            rank_accounts(&accounts, now)[0].id.0.clone()
         };
-        for (five_hour, first) in [(89, "soon"), (90, "unread")] {
-            let accounts = [
-                login("soon", five_hour, Some(60)),
-                make_account("unread", ProviderKind::Claude),
-            ];
-            assert_eq!(rank_accounts(&accounts, now)[0].id.0, first);
-        }
+        assert_eq!(first(89, Some(now + 1)), "soon");
+        assert_eq!(first(90, Some(now + 1)), "unread");
+        assert_eq!(first(90, None), "unread");
+        // Its five hours are over, so all of the limit is there again.
+        assert_eq!(first(100, Some(now)), "soon");
     }
 
     #[test]
@@ -963,7 +962,7 @@ mod tests {
             let ranked = rank_accounts(&accounts, now);
             let mut seen_demoted = false;
             for acc in ranked {
-                let demoted = is_five_hour_demoted(acc);
+                let demoted = is_five_hour_demoted(acc, now);
                 if seen_demoted {
                     prop_assert!(demoted, "non-demoted account appeared after demoted account");
                 }
@@ -984,7 +983,7 @@ mod tests {
                 window.resets_at_secs.filter(|at| *at > now)
             };
             for pair in rank_accounts(&accounts, now).windows(2) {
-                if is_five_hour_demoted(pair[0]) == is_five_hour_demoted(pair[1])
+                if is_five_hour_demoted(pair[0], now) == is_five_hour_demoted(pair[1], now)
                     && let Some(second) = resets(pair[1])
                 {
                     prop_assert!(resets(pair[0]).is_some_and(|first| first <= second));
