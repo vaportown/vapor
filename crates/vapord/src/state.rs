@@ -436,10 +436,11 @@ pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
     known.is_some_and(|known| known["id"] == id)
 }
 
-/// Besides its own fields, a login shows which one has a client's only slot, and whether it
-/// shares the person's files and sessions.
+/// Besides its own fields, a login shows which one has a client's only slot, whether it shares
+/// the person's files and sessions, and which models it refused.
 fn only_shown(account: &mut AccountRecord) {
-    let shown = [vapor_proto::EXCLUSIVE_SLOT_FACET, vapor_proto::SHARING];
+    let own = [vapor_proto::EXCLUSIVE_SLOT_FACET, vapor_proto::SHARING];
+    let shown = [&own[..], &vapor_providers::model_cache::REFUSALS].concat();
     account
         .facets
         .retain(|name, _| shown.contains(&name.as_str()));
@@ -2113,10 +2114,12 @@ impl DaemonState {
                     && vapor_core::ranking::left_at(row, now).is_some_and(|left| left > 0)
                     && !vapor_core::ranking::leaves_reserve(row, &holders, now)
                 {
-                    row.facets.insert("mission_reserve".into(), true.into());
+                    let reserve = vapor_providers::at_limit::RESERVE;
+                    row.facets.insert(reserve.into(), true.into());
                 }
             }
         }
+        self.note_for_limits(&mut snapshot);
         snapshot
             .metadata
             .insert(panel::SNAPSHOT_KEY.into(), "1".into());
@@ -2195,11 +2198,21 @@ impl DaemonState {
         self.save_account(account, false).await.map(|(row, _)| row)
     }
 
-    /// Returns the current login and whether this request wrote it.
+    /// Retrying a sign-in must not rename a login that another screen saved.
     pub(crate) async fn save_account(
+        &self,
+        account: AccountRecord,
+        allocate: bool,
+    ) -> io::Result<(AccountRecord, bool)> {
+        self.save_login(account, allocate, !allocate).await
+    }
+
+    /// Returns the saved login and whether it was new, under the same write lock.
+    pub(crate) async fn save_login(
         &self,
         mut account: AccountRecord,
         allocate: bool,
+        relabel: bool,
     ) -> io::Result<(AccountRecord, bool)> {
         use vapor_providers::onboarding::Addition;
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
@@ -2221,18 +2234,32 @@ impl DaemonState {
             let mut live = self.inner.ledger.clone().write_owned().await;
             let mut next = writing.as_ref().map(|_| live.clone());
             let ledger = next.as_mut().unwrap_or(&mut live);
-            let (addition, added) = self.prepare_login(ledger, &mut account, allocate).await?;
+            let known = !allocate && ledger.get_account(&account.id).is_some();
+            let label = (allocate && relabel).then(|| account.label.clone());
+            let (addition, mut added) = self.prepare_login(ledger, &mut account, allocate).await?;
             let promoted = match addition {
                 Addition::Existing(mut saved) => {
-                    only_shown(&mut saved);
-                    return Ok((saved, false));
+                    if label.as_ref().is_none_or(|name| *name == saved.label) {
+                        only_shown(&mut saved);
+                        return Ok((saved, false));
+                    }
+                    account = saved;
+                    added = false;
+                    None
                 }
                 Addition::New { promoted } => promoted,
             };
+            // Matching an existing Antigravity registration can replace the input row too.
+            if let Some(label) = label {
+                account.label = label;
+            }
             let account_id = account.id.clone();
             if let Some(saved) = ledger.get_account(&account_id)
                 && saved.provider == account.provider
             {
+                if !relabel {
+                    account.label.clone_from(&saved.label);
+                }
                 account.keep_sharing_of(saved);
             }
             // The person or provider may have put this login on hold since the
@@ -2278,7 +2305,7 @@ impl DaemonState {
                 .await
                 .map_err(io::Error::other)??;
             }
-            (stored, revision, promoted, added)
+            (stored, revision, promoted, added && !known)
         };
         if let Some(mut owner) = promoted {
             self.slot_added(&owner, &stored);
@@ -3902,6 +3929,7 @@ impl DaemonState {
                 source: "pool".into(),
             });
         }
+        let _claiming = self.claiming(&account.id);
         let codex_bin = codex_bin.to_owned();
         let config_dir = account.config_dir.as_deref().map(PathBuf::from);
         let journal_path = self.state_dir().join("codex-resets.json");
@@ -4614,6 +4642,7 @@ impl DaemonState {
         if settled.is_empty() {
             return Ok(0);
         }
+        crate::reports_v2::end_limits(self, ended_sessions, now).await;
         let count = settled.len();
         for event in settled {
             match event {

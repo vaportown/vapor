@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
-use vapor_proto::home::{Client, Login, Refusal, Rex};
+use vapor_proto::home::{Client, Login, Refusal, Rex, SessionState};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -637,6 +637,19 @@ fn the_list_has_the_screen_until_somebody_keeps_it() {
 
 // [settings.first-run]
 #[test]
+fn a_terminal_of_24_rows_shows_the_whole_list() {
+    for cols in [54, 80, 156] {
+        let mut screen = opened(sample::defaults(), true, cols, 24);
+        let shown = text(&mut screen);
+        for words in ["Model quality", "Money,", "cents a day.", "Keep these"] {
+            assert!(shown.contains(words), "{words} at {cols}\n{shown}");
+        }
+        keeps(&press(&mut screen, Code::Enter, 1_000));
+    }
+}
+
+// [settings.first-run]
+#[test]
 fn the_shade_in_the_list_is_behind_one_item() {
     let mut screen = opened(sample::defaults(), true, 80, 30);
     let shaded = |screen: &mut Screen| {
@@ -648,6 +661,36 @@ fn the_shade_in_the_list_is_behind_one_item() {
     for (ms, rows) in [(1_000, 2), (2_000, 1)] {
         press(&mut screen, Code::Up, ms);
         assert_eq!(shaded(&mut screen), rows);
+    }
+}
+
+// [settings.now]
+#[test]
+fn the_last_row_is_about_a_dim_switch_and_not_its_mark() {
+    for (cols, key) in [(40, "↵ off"), (54, "↵ off"), (80, "Enter turn off")] {
+        let mut screen = opened(sample::careful(), true, cols, 90);
+        let shown = text(&mut screen);
+        let pills = shown.lines().enumerate().filter_map(|(row, words)| {
+            let before = words.split_once("Settings")?.0;
+            Some((before.chars().count(), row))
+        });
+        let (col, row) = pills.last().unwrap();
+        let (col, row) = (col as u16, row as u16);
+        screen.input(Input::Tap { col, row }, 1_000);
+        let mut last = |downs: u64, ms| {
+            for down in 0..downs {
+                press(&mut screen, Code::Down, ms + down);
+            }
+            let shown = text(&mut screen);
+            let row = shown.lines().nth(89).unwrap().split_whitespace();
+            row.collect::<Vec<_>>().join(" ")
+        };
+        // The service holds this one, and the other waits for the switch above it.
+        assert_eq!(last(2, 2_000), "You can't change this here.");
+        assert_eq!(
+            last(4, 3_000),
+            format!("Also switch to another client {key}")
+        );
     }
 }
 
@@ -938,18 +981,122 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     };
     assert!(!requests(&before).is_empty());
     assert_eq!(requests(after), requests(&before));
-    assert_eq!(after.rows[after.target().unwrap()].y, mission.y);
+    // The list of logins has no shorter form, so the mission may go up into the empty rows.
+    let moved = mission.y - after.rows[after.target().unwrap()].y;
+    assert!(moved <= 1, "it moved by {moved} rows");
     assert!(
         after
             .rows
             .iter()
             .filter(main)
-            .any(|r| r.which == Which::Usage && r.key == "usage")
+            .any(|r| r.which == Which::Usage && r.key == "claude-b")
     );
     let text = Canvas::new(after, 60, &Theme::default()).grid.text();
-    for words in ["Pause", "Archive", "Claude B"] {
+    for words in ["Pause", "Archive", " clb "] {
         assert!(text.contains(words), "{words} missing\n{text}");
     }
+}
+
+// [screen.rows] [sessions.count]
+#[test]
+fn a_few_sessions_stay_in_view_in_every_low_pane() {
+    let sizes = [(54, 38), (104, 39), (54, 40), (99, 45)];
+    let asked = sizes.map(|at| (at, true));
+    let quiet = [(54, 24), (80, 30)].into_iter().chain(sizes);
+    for ((cols, rows), asked) in asked.into_iter().chain(quiet.map(|at| (at, false))) {
+        let mut home = sample::busy();
+        if !asked {
+            home.needs.clear();
+        }
+        let ids: Vec<_> = home.sessions.iter().map(|s| s.id.clone()).collect();
+        let mut screen = opened(home, true, cols, rows);
+        let main = filled(screen.frame()).filter(|row| row.region == Region::Main);
+        let keys: HashSet<_> = main.map(|row| row.key.clone()).collect();
+        let shown = ids.iter().filter(|id| keys.contains(*id)).count();
+        let text = text(&mut screen);
+        assert!(shown >= 4, "{shown} at {cols}x{rows}\n{text}");
+        assert_eq!(text.contains("Allow once"), asked, "{cols}x{rows}\n{text}");
+        assert!(text.contains("USAGE"), "{cols}x{rows}\n{text}");
+    }
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn a_mission_has_a_row_where_headings_just_got_tall() {
+    for (cols, logins) in [(60, 3), (104, 3), (80, 8)] {
+        for rows in 38..=50 {
+            let mut home = sample::busy();
+            home.needs.truncate(2);
+            home.sessions.truncate(5);
+            home.missions.truncate(1);
+            home.usage.logins.truncate(logins);
+            let mut screen = opened(home, true, cols, rows);
+            let shown = filled(screen.frame()).any(|row| row.key == "m0");
+            assert!(shown, "{cols}x{rows}\n{}", text(&mut screen));
+        }
+    }
+}
+
+// [screen.wide]
+#[test]
+fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
+    let asks = |cols, rows| {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        screen.frame();
+        screen.settle(1_000);
+        let mut effects = screen.effects().into_iter();
+        let look = effects.find_map(|effect| match effect {
+            Effect::Ask(_, HomeRequest::Look { sessions, rows }) => Some((sessions, rows)),
+            _ => None,
+        });
+        let (sessions, rows) = look.unwrap();
+        let has = |ids: &[String]| ["s0", "s7"].map(|id| ids.iter().any(|has| has == id));
+        (has(&sessions), has(&rows))
+    };
+    assert_eq!(asks(156, 82), ([false; 2], [true; 2]));
+    assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
+}
+
+// [screen.fast]
+#[test]
+fn a_row_shows_nothing_that_the_screen_stopped_asking_about() {
+    let mut home = sample::busy();
+    let mut screen = opened(home.clone(), true, 80, 40);
+    screen.frame();
+    screen.settle(1_000);
+    // The sessions have closed by the time the feed starts again, and a search finds them.
+    let mut sessions = std::mem::take(&mut home.sessions);
+    for session in &mut sessions {
+        session.state = SessionState::Closed;
+    }
+    home.version += 1;
+    screen.daemon(all(home), 2_000);
+    screen.frame();
+    screen.effects();
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    screen.input(Input::Key(find), 3_000);
+    screen.frame();
+    let asked = screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(number, HomeRequest::FindClosed { .. }) => Some(number),
+            _ => None,
+        });
+    let found = HomeReply::Found {
+        sessions,
+        chapters: Vec::new(),
+    };
+    screen.daemon(FromDaemon::Reply(asked.unwrap(), found), 3_000);
+    let words = "PR #402 merged";
+    let before = text(&mut screen);
+    assert!(before.contains(words), "{before}");
+    screen.settle(4_000);
+    let after = text(&mut screen);
+    assert!(!after.contains(words), "{after}");
 }
 
 #[test]

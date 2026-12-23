@@ -134,7 +134,7 @@ proptest! {
     ) {
         let mut screen = screen(Prompt::default(), first(crate::sample::busy()));
         let (mut ms, mut words) = (10_000, Vec::new());
-        let (mut asked, mut started) = (Vec::new(), String::new());
+        let (mut asked, mut started): (Vec<(u64, String)>, _) = (Vec::new(), String::new());
         let read = |screen: &Screen| screen.saved_parts()["prompt"].to_string();
         for (n, (does, letter)) in acts.into_iter().enumerate() {
             // Its first letter does something of its own in some lists.

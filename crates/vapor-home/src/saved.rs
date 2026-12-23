@@ -13,7 +13,9 @@ use vapor_os::private_file::{self, Create};
 use vapor_proto::home::{FORMAT, Home};
 
 const RESTART_PREFIX: &str = "home-screen.restart-";
-const RESTART_LIFETIME: Duration = Duration::from_secs(60);
+/// The new program waits for its daemon before it reads this file. An old daemon can take 20
+/// seconds to end, and the new one gets another minute to start.
+const RESTART_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// What the last screen showed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -332,6 +334,27 @@ mod tests {
         // An older copy wrote its focus and answer to the shared file.
         std::fs::write(&path, serde_json::to_vec(&screen).unwrap()).unwrap();
         assert_eq!(Saved::read(&path), Some(saved("draft")));
+    }
+
+    // The new program first waits for its daemon, and an old one can take a minute to give way.
+    // [screen.restart]
+    #[test]
+    fn an_answer_outlives_a_slow_change_of_the_daemon() {
+        let dir = folder();
+        let path = dir.path().join("home-screen.json");
+        let mut screen = saved("draft");
+        screen.parts.insert("queue".into(), "answer".into());
+        screen.write_restart(&path).unwrap();
+        let name = Saved::restart_name();
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(&name))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        // Every screen that starts looks for files that nobody took.
+        Saved::remove_stale_restarts(&path);
+        assert_eq!(Saved::take_restart(&path, &name), Some(screen));
     }
 
     #[test]

@@ -61,6 +61,8 @@ const FOOT: [u16; 2] = [12, 6];
 const TALL: u16 = 38;
 /// The rows of most requests.
 const ASKED: usize = 5;
+/// From this width on, a row has room for the names of keys, such as `Shift+Tab`.
+const KEY_NAMES: u16 = 63;
 /// Rows that the sessions keep while the others want more: four of them, and the count of the
 /// rest.
 const SOME: usize = 5;
@@ -513,6 +515,10 @@ impl Screen {
 
     /// The rows of a part in the column of the prompt.
     fn lines(&self, which: Which) -> Vec<Line> {
+        self.lines_in(which, &self.cx(which))
+    }
+
+    fn lines_in(&self, which: Which, cx: &Cx) -> Vec<Line> {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
             Which::Queue if self.focus == Which::Queue => false,
@@ -523,9 +529,9 @@ impl Screen {
         if hidden {
             return Vec::new();
         }
-        let (part, cx) = (&self.parts[which as usize], self.cx(which));
-        let mut lines = part.lines(&self.home, &cx);
-        let head = part.head(&self.home, &cx).or_else(|| {
+        let part = &self.parts[which as usize];
+        let mut lines = part.lines(&self.home, cx);
+        let head = part.head(&self.home, cx).or_else(|| {
             // A part that says nothing about its heading gets one with its name.
             let named = !matches!(which, Which::Prompt | Which::Setup);
             (named && !lines.is_empty()).then(|| Head::of(which))
@@ -562,7 +568,13 @@ impl Screen {
             let field = !head.is_empty() && self.parts[which as usize].open();
             return field || groups.iter().any(|group| !group.items.is_empty());
         }
-        !self.lines(which).is_empty()
+        // Only a list whose short form says something gets any rows. The room of the last frame
+        // may have been for more than there is by now.
+        let cx = Cx {
+            room: None,
+            ..self.cx(which)
+        };
+        !self.lines_in(which, &cx).is_empty()
     }
 
     /// The parts in the order in which the highlight walks through them. Sessions in columns
@@ -906,17 +918,35 @@ impl Screen {
             return;
         }
         let which = self.focus;
-        let mut foot = self.parts[which as usize].foot(&self.home, &self.cx(which));
-        if foot == Foot::default() {
-            foot = self.about_highlight();
+        let Foot {
+            mut left,
+            mut right,
+        } = self.parts[which as usize].foot(&self.home, &self.cx(which));
+        if left.is_empty() || right.is_empty() {
+            let about = self.about_highlight();
+            if left.is_empty() {
+                left = about.left;
+            }
+            if right.is_empty() {
+                right = about.right;
+            }
         }
         let main = self.columns.main;
         let width = main.across().len().saturating_sub(2) as u16;
-        let line = Line {
+        let mut line = Line {
             form: Form::Foot,
             key: "foot".into(),
-            ..fit::line(foot.left, foot.right, width)
+            ..fit::line(left, right, width)
         };
+        // Some parts name the key and some have its sign. In a tight row, it is the sign.
+        for piece in &mut line.right {
+            if let Piece::Text { text, .. } = piece
+                && main.width < KEY_NAMES
+                && let Some(does) = text.strip_prefix("Enter ")
+            {
+                *text = format!("↵ {does}");
+            }
+        }
         let last = self.rows - 1;
         if self.foot_rows > 1 {
             let all = Margins {
@@ -935,8 +965,7 @@ impl Screen {
         self.frame.foot(Region::Main, main, last, (which, line));
     }
 
-    /// The same for a part that hands nothing over: the title of the highlighted item, and what
-    /// Enter does there.
+    /// What a part leaves out there: the title of the highlighted item, and what Enter does.
     fn about_highlight(&self) -> Foot {
         let dim = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
         if self.focus == Which::Prompt {
@@ -953,13 +982,18 @@ impl Screen {
         let pieces = item.flat_map(|line| &line.left);
         let words = |is: fn(Tone) -> bool| {
             pieces.clone().find_map(|piece| match piece {
-                Piece::Text { text, tone, .. } if is(*tone) => Some(text.trim()),
+                Piece::Text { text, tone, .. } if is(*tone) => {
+                    Some(text.trim()).filter(|text| !text.is_empty())
+                }
                 _ => None,
             })
         };
-        let title = words(|tone| matches!(tone, Tone::Title | Tone::Name));
-        let title = title.or_else(|| words(|tone| tone == Tone::Text));
-        let does = words(|tone| tone == Tone::On).unwrap_or("open");
+        let pill = words(|tone| tone == Tone::On);
+        let title = words(|tone| matches!(tone, Tone::Title | Tone::Name))
+            .or_else(|| words(|tone| tone == Tone::Text))
+            // A name in the gray of a group. Beside a chosen word, it would be another choice.
+            .or_else(|| words(|_| true).filter(|_| pill.is_none()));
+        let does = pill.unwrap_or("open");
         Foot {
             left: dim(title.unwrap_or_default()),
             right: dim(&format!("↵ {does}")),
@@ -1035,7 +1069,8 @@ impl Screen {
         };
         let (all, mut spare) = free(tall || narrow);
         if tall && !narrow {
-            // A few rows of each list matter more than those between the lists.
+            // The first few sessions, and two rows of the others, matter more than the empty
+            // rows between the lists.
             spare = spare.max(free(false).1.min(SOME + 2));
         }
         let queue = parts[0].1.len();
@@ -1257,8 +1292,10 @@ impl Screen {
         let room = layout::tile_rows(self.high());
         let (start, end) = (self.tiles.scroll.offset, self.tiles.scroll.offset + room);
         let places = self.tiles.wall.places.iter();
-        let tall = places.filter(|p| p.is_tall() && p.top < end && p.top + p.rows > start);
-        let mut sessions: Vec<_> = tall.map(|p| p.key.clone()).collect();
+        let (tall, low): (Vec<_>, Vec<_>) = places
+            .filter(|p| p.top < end && p.top + p.rows > start)
+            .partition(|p| p.is_tall());
+        let mut sessions: Vec<_> = tall.iter().map(|p| p.key.clone()).collect();
         if let Some((which, key)) = &self.side.shown {
             sessions.extend(self.parts[*which as usize].looks_at(key, &self.home));
         }
@@ -1266,7 +1303,9 @@ impl Screen {
         sessions.dedup();
         let rows = self.frame.rows.iter();
         let rows = rows.filter(|row| row.which == Which::Sessions && row.region == Region::Main);
-        let mut rows: Vec<_> = rows.map(|row| row.key.clone()).collect();
+        // A low tile has only the row about what goes on, as in the list.
+        let rows = rows.map(|row| &row.key).chain(low.iter().map(|p| &p.key));
+        let mut rows: Vec<_> = rows.cloned().collect();
         rows.sort_unstable();
         rows.dedup();
         rows.retain(|id| self.home.session(id).is_some() && !sessions.contains(id));
@@ -1296,7 +1335,13 @@ impl Screen {
         let InView { sessions, rows } = look;
         // What goes on is soon out of date. A row that comes back into view asks again.
         let seen = |id: &String| sessions.contains(id) || rows.contains(id);
-        self.home.live.retain(|now| seen(&now.id));
+        let shown = &self.frame.rows;
+        self.home.live.retain(|now| {
+            let stays = seen(&now.id);
+            // Nobody asks about a closed session, and its row may be in view.
+            self.stale |= !stays && shown.iter().any(|row| row.key == now.id);
+            stays
+        });
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let look = HomeRequest::Look { sessions, rows };

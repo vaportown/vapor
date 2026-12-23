@@ -30,12 +30,10 @@ pub const ALL: [Setting; 7] = [
     Setting::RenewSignIns,
 ];
 
-/// What switching says while it may also go to another client, and while it may not.
-const TO_CLIENTS: &str =
-    "The conversation can go to any client. The same client's logins come first.";
-const ONE_CLIENT: &str = "The conversation stays in its client. Only the login changes.";
 /// What the summaries are for. The list itself says who reads the text, and the price.
-const PURPOSE: &str = "For titles and chapters, within your plans.";
+const PURPOSE: &str = "Titles and chapters, covered by your plans.";
+/// What approvals say while they are off, because their own sentence is about what goes through.
+const WAITS: &str = "While it's off, each request waits for you.";
 /// What a switch says while the one that it belongs to is off.
 const IDLE: &str = "Only while the switch above is on.";
 /// What the last row says about something that this screen can't change. The list says why.
@@ -47,8 +45,8 @@ const SWITCHES: &str = "Vapor does these without asking.";
 const GAP: usize = 2;
 /// Cells of a mark and the space after it.
 const MARK: usize = 4;
-/// The longest sentence that is Vapor's own and stands beside a name, so each of them has one
-/// row there.
+/// A sentence stands beside its name when it has this many cells there. That is one row for
+/// all but the two that nobody may miss.
 const LEAST: usize = 38;
 /// A wide pane gives a sentence no more than this. Two short rows are quicker to read than one
 /// long row, and they are the same in every pane that has room for them.
@@ -168,8 +166,8 @@ pub struct List {
 /// How much of the list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Look {
-    /// A phone. The last row of the screen has no room for more words there, so the list has
-    /// those that nobody may miss. Everything to press has space under it for a thumb.
+    /// A phone. The last row of the screen has no room for more words there, so the list also
+    /// says what the summaries are for. Everything to press has space under it for a thumb.
     Whole,
     /// With space between the switches.
     Airy,
@@ -201,9 +199,10 @@ fn about(row: &QualityRow, chosen: bool) -> Vec<String> {
     }
     let [best, balanced] = Quality::ALL.map(Quality::label);
     let mut says = vec![format!("{best} uses up your limits sooner.")];
-    let saved = row.saved.as_ref().map(|saved| {
-        format!("You saved {saved}. Choose {best} or {balanced} to use that instead.")
-    });
+    let saved = row
+        .saved
+        .as_ref()
+        .map(|saved| format!("You saved {saved}. {best} or {balanced} replaces it."));
     says.extend(row.note.clone().or(saved));
     if !chosen {
         says.reverse();
@@ -218,9 +217,9 @@ fn halves(says: &str) -> (&str, &str) {
     (first, rest.trim_start())
 }
 
-/// The heading of this page. Esc goes back, and so does a tap on its last words.
-pub fn head(name: &'static str) -> Head {
-    let close = Token::new(Tone::Dim, "Esc close").tap("close");
+/// The heading of this page, and what Esc does. A tap on those words does the same.
+pub fn head(name: &'static str, esc: &str) -> Head {
+    let close = Token::new(Tone::Dim, esc).tap("close");
     Head {
         name,
         ..Head::of(Which::Setup)
@@ -252,8 +251,8 @@ impl List {
             items.extend(Quality::ALL.map(|quality| {
                 let more = match quality {
                     _ if fixed => FIXED,
-                    Quality::Best => "The strongest models at their top level.",
-                    Quality::Balanced => "Your limits last longer.",
+                    Quality::Best => "The models think as long as they can.",
+                    Quality::Balanced => "The models think less. Limits last longer.",
                 };
                 Item {
                     what: What::Quality(quality),
@@ -282,10 +281,26 @@ impl List {
             let idle = setting == Setting::OtherClients && on(Setting::SwitchLogins) == Some(false);
             let (says, more) = match setting {
                 _ if idle => (IDLE, ""),
-                Setting::SwitchLogins if on(Setting::OtherClients) == Some(false) => {
-                    halves(ONE_CLIENT)
+                // Whoever presses Enter at once has to know where that ends.
+                Setting::ApprovePermissions if on_now => (setting.says(), ""),
+                Setting::ApprovePermissions => (setting.says(), WAITS),
+                Setting::SwitchLogins => {
+                    let others = on(Setting::OtherClients) != Some(false);
+                    let says = match others {
+                        // Settings has a switch of its own for other clients, below this one.
+                        _ if which.contains(&Setting::OtherClients) => {
+                            "The conversation goes along."
+                        }
+                        true => "The conversation can go to any client.",
+                        false => "The conversation stays in its client.",
+                    };
+                    let more = if others {
+                        "The same client's logins come first."
+                    } else {
+                        "Only the login changes."
+                    };
+                    (says, more)
                 }
-                Setting::SwitchLogins => halves(TO_CLIENTS),
                 Setting::SummarizeSessions => {
                     (Setting::SummarizeWithClaudeCodexAntigravity.says(), PURPOSE)
                 }
@@ -406,15 +421,18 @@ impl List {
 
 impl Item {
     /// What the last row of the screen says while it has the highlight: what the list leaves out,
-    /// and what Enter does. A phone has room for the key alone. Where Enter does nothing, the row
-    /// must not say what it does in the prompt.
+    /// or else its name, and what Enter does. It never leaves an end empty, because the screen
+    /// would then look for words in the item, where a dim one has its mark first, and would say
+    /// that Enter opens it.
     pub fn foot(&self, short: bool, cx: &Cx) -> Foot {
         let says = if short && !self.must {
             &self.says
         } else {
             &self.more
         };
-        let says = Some(says).filter(|says| !says.is_empty() && !cx.narrow());
+        // A phone has no room for a sentence beside the key. What can't change has no key.
+        let fits = self.fixed || !cx.narrow();
+        let says = Some(says).filter(|says| !says.is_empty() && fits);
         let does = match self.what {
             _ if self.fixed => None,
             What::Quality(_) if self.on => None,
@@ -423,10 +441,10 @@ impl Item {
             What::Switch(_) => Some(("turn on", "on")),
         };
         Foot {
-            left: says
-                .map(|says| Token::new(Tone::Dim, says))
-                .into_iter()
-                .collect(),
+            left: vec![says.map_or_else(
+                || Token::title(Tone::Dim, self.what.label(), 8),
+                |says| Token::new(Tone::Dim, says),
+            )],
             right: does.map_or_else(
                 || vec![Token::none()],
                 |(words, short)| enter(words, short, cx),
@@ -474,7 +492,7 @@ impl Item {
 
     /// What it says in this look, in rows of this many cells.
     fn says(&self, room: usize, look: Look) -> Vec<Vec<Piece>> {
-        let more = self.must && !self.fixed && matches!(self.what, What::Switch(_));
+        let more = !self.fixed && self.what == What::Switch(Setting::SummarizeSessions);
         let says = match look {
             Look::Short if !self.must => String::new(),
             Look::Whole if more => format!("{} {}", self.says, self.more),

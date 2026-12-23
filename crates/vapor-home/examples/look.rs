@@ -41,8 +41,8 @@ use vapor_proto::home::{
 };
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
-     [--state queue|needs|offline|prompt|started|uncounted]
+     [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
+     [--state careful|queue|needs|offline|prompt|started|uncounted]
      [--state voice|voice-paused|voice-asks]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
@@ -57,7 +57,7 @@ struct Shot {
     color: bool,
     state: String,
     text: Option<String>,
-    /// Words on screen to tap, before the keys.
+    /// Words on screen to tap, before the keys. `@claude-b` is the login with this ID.
     tap: String,
     keys: String,
     /// Words that the pointer comes to in the end.
@@ -137,9 +137,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("sessions", "busy", "", "ctrl+f", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("logins", "low", "Add a login", "esc", ""),
-        ("login", "busy", "Claude B", "", ""),
-        ("login-old", "low", "Claude B", "", ""),
-        ("login-remove", "busy", "Claude B", REMOVE, ""),
+        ("login", "busy", "@claude-b", "", ""),
+        ("login-old", "low", "@claude-b", "", ""),
+        ("login-remove", "busy", "@claude-b", REMOVE, ""),
         ("rough", "rough", "", "", ""),
     ];
     let large = [
@@ -156,10 +156,10 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("tile", "busy", "", "ctrl+u right right down", ""),
         ("session", "busy", "", "", "Found the race"),
         ("mission", "busy", "", "", "Move billing"),
-        ("login", "busy", "", "", "Codex A"),
-        ("login-open", "busy", "Claude B", "", ""),
-        ("login-remove", "busy", "Claude B", REMOVE, ""),
-        ("logins", "low", "", "", "Claude B"),
+        ("login", "busy", "", "", "@codex-a"),
+        ("login-open", "busy", "@claude-b", "", ""),
+        ("login-remove", "busy", "@claude-b", REMOVE, ""),
+        ("logins", "low", "", "", "@claude-b"),
     ];
     let windows = [
         (99, 82, false),
@@ -214,6 +214,28 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (80, 30, true),
         (156, 50, false),
         (156, 50, true),
+    ];
+    // Nine logins, at the sizes that decide how their rows look, and with one of them open.
+    let nine = [
+        ("nine", "nine", "", "", ""),
+        ("nine-row", "nine", "@claude-alex", "esc", ""),
+        ("nine-login", "nine", "@claude-alex", "", ""),
+        ("nine-empty", "nine", "2×0", "", ""),
+    ];
+    let usage = [
+        (36, 24, false),
+        (36, 60, false),
+        (54, 24, false),
+        (54, 40, false),
+        (54, 60, false),
+        (54, 60, true),
+        (84, 40, false),
+        (84, 60, false),
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+        (315, 87, true),
+        (360, 93, false),
     ];
     // The missions as they are, all of them, and one with its details.
     let missions = [
@@ -299,6 +321,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(nine.iter().map(|view| (view, &usage[..])))
         .chain(prompt.iter().map(|view| (view, &in_rex[..])))
         .chain(needs.iter().map(|view| (view, &beside[..])))
         .chain(list.iter().map(|view| (view, &real[..])))
@@ -408,6 +431,7 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
+            "nine" => (sample::nine(), "Fix the flaky upload test"),
             "prompt" | "voice" | "voice-paused" | "voice-asks" => (people(), ""),
             "started" => (people(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
@@ -433,6 +457,14 @@ impl Shot {
             }
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
+        // Rows show three letters of a login.
+        let of = |words: &str| {
+            let id = words.strip_prefix('@');
+            let login = |id| home.usage.logins.iter().find(|login| login.id == id);
+            let code = id.and_then(login).map(|login| format!(" {} ", login.code));
+            code.unwrap_or_else(|| words.to_owned())
+        };
+        let (tap, point) = (of(&self.tap), of(&self.point));
         let mut parts = screen::parts();
         if home.usage.outlook == Outlook::NotSetUp || self.here().startup == Startup::Automatic {
             let here = self.here();
@@ -477,7 +509,7 @@ impl Shot {
             // The words may be below the end of a short pane. A high one has other words.
             let rows = self.rows.max(HIGH - 1);
             screen.resize(self.cols, rows);
-            let (col, row) = find(&mut screen, rows, &self.tap)?;
+            let (col, row) = find(&mut screen, rows, &tap)?;
             give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
@@ -493,7 +525,7 @@ impl Shot {
             }
         }
         // A small pane has no preview, and may not show the words.
-        if let Ok((col, row)) = find(&mut screen, self.rows, &self.point)
+        if let Ok((col, row)) = find(&mut screen, self.rows, &point)
             && !self.point.is_empty()
         {
             give(&mut screen, Input::Point { col, row });

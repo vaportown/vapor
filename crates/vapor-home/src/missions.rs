@@ -19,7 +19,7 @@ use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
     age, cut, wrap,
 };
-use vapor_core::usage_outlook::{day, short, until, when};
+use vapor_core::usage_outlook::{clock, day, short, until, when};
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Secs, Session,
     SessionState,
@@ -35,7 +35,8 @@ const NEWEST: usize = 6;
 
 /// Cells of the bar, and in a narrow row.
 const BAR: [u16; 2] = [12, 6];
-/// Cells that a title leaves for what the mission does, in the first of two rows.
+/// Cells that a title leaves in the first of two rows: for the sign, two gaps, and the shortest
+/// words for what the mission does, such as `Thu 12:47a`.
 const DOES: usize = 14;
 /// Cells for what a mission does, enough for `needs you`. The column never gets narrower, so
 /// nothing beside it moves when a mission begins to wait.
@@ -165,17 +166,16 @@ fn any(home: &Home, now: Secs) -> bool {
     home.missions.iter().any(shows)
 }
 
-/// The mark of a session in the same state.
-fn mark(state: MissionState) -> Piece {
-    Piece::state(match state {
-        MissionState::Working => SessionState::Working,
-        MissionState::NeedsYou => SessionState::NeedsYou,
-        MissionState::WaitingForUsage { until } => SessionState::WaitingForUsage { until },
-        MissionState::Done => SessionState::Done,
-        MissionState::Resting | MissionState::Paused | MissionState::Archived => {
-            return Piece::new(Tone::Dim, "○");
-        }
-    })
+/// The sign of a session in the same state, as `tiles::sign` has it.
+fn sign(state: MissionState) -> Piece {
+    let (tone, sign) = match state {
+        MissionState::NeedsYou => (Tone::NeedsYou, "!"),
+        MissionState::Working => (Tone::Working, "●"),
+        MissionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
+        MissionState::Done => (Tone::Done, "○"),
+        MissionState::Resting | MissionState::Paused | MissionState::Archived => (Tone::Dim, "○"),
+    };
+    Piece::new(tone, sign)
 }
 
 /// What a mission does, such as `2 workers`, `no usage until 3pm`, or `paused`. Absent while
@@ -204,8 +204,13 @@ fn check(mission: &Mission, cx: &Cx) -> Option<String> {
     if let MissionState::WaitingForUsage { until: Some(_) } = mission.state {
         return None;
     }
-    let at = when(mission.next_check?, cx.now, cx.utc_offset);
-    Some(format!("check {at}"))
+    let at = mission.next_check?;
+    // The row has the minute, so this has it, too. `when` rounds to hours after `in 59m`.
+    let words = match at.saturating_sub(cx.now) {
+        3_570.. => clock(at, cx.now, cx.utc_offset),
+        _ => when(at, cx.now, cx.utc_offset),
+    };
+    Some(format!("check {words}"))
 }
 
 /// What it used in the last seven days. Vapor may not know.
@@ -297,7 +302,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         false => short(at, cx.now, cx.utc_offset),
     };
     let dim = |words: String| Token::new(Tone::Dim, words);
-    let token = match (mission.state, close(mission)) {
+    match (mission.state, close(mission)) {
         (MissionState::NeedsYou, _) => Token::new(Tone::NeedsYou, "needs you"),
         (MissionState::WaitingForUsage { until: Some(at) }, _) if at > cx.now => {
             let at = time(at);
@@ -316,8 +321,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         (MissionState::Resting, _) => mission
             .next_check
             .map_or_else(Token::none, |at| dim(time(at))),
-    };
-    token.cells(STATE).ends()
+    }
 }
 
 /// What the rows of a list have in common.
@@ -349,11 +353,8 @@ impl Scale {
 }
 
 const fn bar(left: u8, cells: u16) -> Piece {
-    Piece::Bar {
-        left,
-        cells,
-        pace: None,
-    }
+    let tone = Tone::Text;
+    Piece::Bar { left, cells, tone }
 }
 
 /// The tone of what a mission used. It warns before the limit.
@@ -386,30 +387,28 @@ fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
             words.or(40, "").ends()
         });
         let left = vec![
-            Token::of(mark(mission.state)),
+            Token::of(sign(mission.state)),
             Token::title(Tone::Title, one_line(&mission.title), least),
             Token::new(Tone::Dim, &*mission.code).or(30, "").gap("  "),
             bars.unwrap_or_else(Token::none).gap("  "),
             fuel.unwrap_or_else(Token::none)
                 .gap(scale.most.map_or("  ", |_| " ")),
         ];
-        (left, vec![state(mission, cx)])
+        (left, vec![state(mission, cx).cells(STATE).ends()])
     };
     fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
 }
 
-/// The first of two rows for each of these: the title, and what the mission does. That has
-/// shorter words before a title is cut.
-fn titles(missions: &[&Mission], cx: &Cx) -> Vec<Line> {
-    let longest = missions.iter().map(|m| one_line(&m.title).width()).max();
-    let least = usize::from(cx.width).saturating_sub(DOES);
-    let least = least.min(longest.unwrap_or(0));
-    let row = |mission: &&Mission| {
-        let title = Token::title(Tone::Title, one_line(&mission.title), least);
-        let left = vec![Token::of(mark(mission.state)), title];
-        (left, vec![state(mission, cx)])
-    };
-    fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
+/// The first of two rows: the title, and what the mission does. That has shorter words before
+/// the title is cut. Nothing stands in columns here, so the title gets all the other cells.
+fn titled(mission: &Mission, cx: &Cx) -> Line {
+    let title = one_line(&mission.title);
+    let least = title
+        .width()
+        .min(usize::from(cx.width).saturating_sub(DOES));
+    let title = Token::title(Tone::Title, title, least).gap(" ");
+    let left = vec![Token::of(sign(mission.state)), title];
+    fit::line(left, vec![state(mission, cx)], cx.width)
 }
 
 /// The second row: where it works, what it used, and these words, as many as fit.
@@ -485,7 +484,7 @@ fn words_in(tone: Tone, rows: Vec<String>) -> impl Iterator<Item = Line> {
 /// Its mark and its title, or as much of the title as fits in the first row.
 fn title(mission: &Mission, title: &str) -> Line {
     let words = Piece::new(Tone::Title, title);
-    let left = vec![mark(mission.state), Piece::new(Tone::Text, " "), words];
+    let left = vec![sign(mission.state), Piece::new(Tone::Text, " "), words];
     Line::new(&*mission.id, left)
 }
 
@@ -699,11 +698,11 @@ impl Missions {
     }
 
     /// With two rows, a title has nearly the whole width, and nobody needs to read it twice.
-    fn is_whole(&self, title: &str, home: &Home, cx: &Cx) -> bool {
-        let missions = in_order(home, false);
-        let title = Piece::new(Tone::Title, title);
-        let has = |row: &Line| row.left.contains(&title);
-        self.shown(&missions, cx).0 == 2 && titles(&missions, cx).iter().any(has)
+    fn is_whole(&self, mission: &Mission, home: &Home, cx: &Cx) -> bool {
+        let title = Piece::new(Tone::Title, one_line(&mission.title));
+        mission.state != MissionState::Archived
+            && self.shown(&in_order(home, false), cx).0 == 2
+            && titled(mission, cx).left.contains(&title)
     }
 
     /// All rows of a mission. `scale` is there when each one takes two.
@@ -751,7 +750,7 @@ impl Missions {
         for session in open_workers(mission, home) {
             let title = Piece::new(Tone::Text, session.title.as_str());
             let mut line = under(vec![
-                Piece::state(session.state),
+                tiles::sign(session, home),
                 Piece::new(Tone::Text, " "),
                 title,
             ]);
@@ -861,7 +860,10 @@ impl Part for Missions {
         // All of them make the columns, so nothing moves when the list opens.
         let scale = Scale::of(&missions);
         let (mut rows, two) = match each {
-            2 => (titles(&missions, cx), Some(scale)),
+            2 => (
+                missions.iter().map(|m| titled(m, cx)).collect(),
+                Some(scale),
+            ),
             _ => (table(&missions, scale, cx), None),
         };
         let mut lines = Vec::new();
@@ -918,7 +920,7 @@ impl Part for Missions {
         };
         let mut left = Vec::new();
         let title = one_line(&mission.title);
-        if !self.is_whole(&title, home, cx) {
+        if !self.is_whole(mission, home, cx) {
             // Everything else gives way before a cell of it does.
             let least = title.width().min(usize::from(cx.width).saturating_sub(3));
             left.push(Token::title(Tone::Text, title, least));

@@ -10,13 +10,13 @@ Vapor is now one screen in [Rex](https://www.superlogical.com/rex). Start coding
 
 ### What you can do
 
-- **Start sessions from one prompt.** Type what you want and press Enter. The session runs in the background in its own Rex tab. Tab chooses the client, the model, and the effort. Vapor no longer picks a model from the words you type.
+- **Start sessions from one prompt.** Type what you want and press Enter. The session runs in the background in its own Rex tab. Tab opens the list of models, Shift+Tab raises the effort, and Up brings back earlier prompts. Vapor no longer picks a model from the words you type.
 - **Answer every session in one place.** Permission requests and questions wait under **Needs you**. Vapor checks that the pane still shows the same request before it sends your answer.
 - **Keep going at a usage limit.** Vapor can claim a free reset or move the session to another login in the same pane. When no login has room, the session waits and goes on after the reset.
-- **Find a session again.** Ctrl+F searches titles and chapter summaries, including those of closed sessions. Enter reopens a closed session with its conversation.
+- **Find a session again.** Ctrl+F searches titles and chapter summaries, including those of closed sessions. Enter reopens a closed session with its conversation. `vapor claude --continue` opens the last conversation in a folder, whichever login has it.
 - **Hand longer work to a mission.** Its manager starts sessions, checks their work, and tries another way when one fails.
 - **See how long your usage lasts.** One line says when you run out, or how much of the week expires unused.
-- **Decide what Vapor does by itself.** The first start lists claims, approvals, retries, switches, and summaries. Change them later with `vapor settings`.
+- **Decide what Vapor does by itself.** The first start lists model quality, claims, approvals, retries, switches, and summaries. Change them later with `vapor settings`.
 
 `vapor claude`, `vapor codex`, and `vapor agy` run in the Rex pane where you type them. From another terminal, they open a tab in Rex. Add `--here` to stay in that terminal.
 
