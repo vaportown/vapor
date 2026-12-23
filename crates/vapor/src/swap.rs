@@ -643,6 +643,15 @@ pub struct SessionOutcome {
     pub handoff_receipts: Vec<HandoffReceipt>,
 }
 
+/// What became of a key for a question at a client's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchKey {
+    Sent,
+    /// The client had written something that nobody has read yet.
+    Deferred,
+    Withheld,
+}
+
 enum PtyEvent {
     Output(Vec<u8>),
     /// Wakes the session loop immediately when an off-thread approval verdict arrives.
@@ -1350,12 +1359,13 @@ impl LivePty {
         }
     }
 
-    fn send_launch_key(
-        &mut self,
-        key: &[u8],
-        selection: Option<MenuSelection<'_>>,
-    ) -> io::Result<bool> {
-        let result = self.send_keys_if(key, || selection.is_none_or(MenuSelection::current));
+    fn send_launch_key(&mut self, key: &[u8], selection: Option<MenuSelection<'_>>) -> LaunchKey {
+        let mut unread = false;
+        let current = || selection.is_none_or(MenuSelection::current);
+        let result = self.send_keys_or_defer(key, current, || unread = true);
+        if unread {
+            return LaunchKey::Deferred;
+        }
         if key == b"\r" {
             if matches!(result, Ok(true)) {
                 self.pressed_enter();
@@ -1363,7 +1373,11 @@ impl LivePty {
             self.choice_audit
                 .entered(&result, selection.map_or(0, |seen| seen.generation));
         }
-        result
+        if matches!(result, Ok(true)) {
+            LaunchKey::Sent
+        } else {
+            LaunchKey::Withheld
+        }
     }
 
     /// Both the visible client and a hidden replacement can ask these questions.
@@ -1423,9 +1437,12 @@ impl LivePty {
             now.duration_since(self.last_output),
             selection.is_some_and(|seen| seen.generation != 0 || !seen.current()),
             &self.modes,
-        ) && !matches!(self.send_launch_key(key, selection), Ok(true))
-        {
-            answerer.key_withheld();
+        ) {
+            match self.send_launch_key(key, selection) {
+                LaunchKey::Sent => {}
+                LaunchKey::Deferred => answerer.key_deferred_for_output(),
+                LaunchKey::Withheld => answerer.key_withheld(),
+            }
         }
     }
 
@@ -1487,9 +1504,12 @@ impl LivePty {
             person_typed,
             &self.modes,
         ) && let Some(question) = question
-            && !matches!(self.send_launch_key(key, selection), Ok(true))
         {
-            self.copier.key_withheld(question.stage);
+            match self.send_launch_key(key, selection) {
+                LaunchKey::Sent => {}
+                LaunchKey::Deferred => self.copier.key_deferred_for_output(question.stage),
+                LaunchKey::Withheld => self.copier.key_withheld(question.stage),
+            }
         }
     }
 
@@ -4703,6 +4723,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if finished && active.paid.waits() {
                     active.paid.forget_stop();
                     view = ScreenView::read(&active);
+                    continue;
+                }
+                // Claude Code can draw a refusal before it saves the request. The file ends with an
+                // older answer then, and a move from there would have to start again.
+                if active.provider == ProviderKind::Claude
+                    && transcript_failure_id.is_none()
+                    && was_answered
+                    && misses < 4
+                {
+                    writer_recheck = look_again();
                     continue;
                 }
                 if codex_limit
@@ -11407,6 +11437,7 @@ mod tests {
     mod continuity;
     mod inbox;
     mod limit_record;
+    mod matrix;
     mod renderer;
     mod reopen;
     mod replies;
@@ -16958,6 +16989,60 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     }
 
     #[test]
+    fn a_claude_session_on_a_login_gets_no_key_from_the_shell() {
+        // Claude Code prefers each of these to the login in its folder.
+        const TEST: &str = "swap::tests::a_claude_session_on_a_login_gets_no_key_from_the_shell";
+        const CHILD: &str = "VAPOR_TEST_CLAUDE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let path = format!("{}:/usr/bin:/bin", home.path().display());
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("PATH", path)
+                .env("HOME", home.path())
+                .env("ANTHROPIC_API_KEY", "made-up-key")
+                .env("ANTHROPIC_AUTH_TOKEN", "made-up-token")
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "made-up-login")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            let failed = String::from_utf8_lossy(&ended.stderr);
+            assert!(
+                ended.status.success() && said.contains("1 passed"),
+                "{said}\n{failed}"
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let work = home.join("work");
+        fs::create_dir_all(&work).unwrap();
+        write_script(
+            &home.join("claude"),
+            r#"#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+    echo '{"loggedIn":true,"authMethod":"claude.ai","email":"ann@example.com"}'
+    exit 0
+fi
+printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-none}" "${CLAUDE_CODE_OAUTH_TOKEN-none}"
+"#,
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account("claude:a", &work, AccountReadiness::Ready))
+            .unwrap();
+        let out = BufWriter::default();
+        let config = RunnerConfig::new(ProviderKind::Claude, home.to_string_lossy());
+        PtySessionRunner::new(config, store)
+            .run_with_writer(out.clone(), None)
+            .expect("session runs");
+        let text = out.text();
+        let keys = text.split("KEYS:").nth(1).expect("the client started");
+        assert_eq!(keys.split(':').next(), Some("none,none,none"));
+    }
+
+    #[test]
     fn a_claude_launch_is_given_a_conversation_id_and_reports_it() {
         let dir = unique_temp_dir("claude-conversation-id");
         let store = LocalPoolStore::in_memory();
@@ -19979,6 +20064,48 @@ esac
             assert_eq!(named[0][1], model, "{argv:?}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // At a limit Codex goes on by itself with its reserve model, at that model's own level.
+    // It saves the way back in that login alone, and the person chose neither.
+    #[test]
+    fn the_next_login_gets_the_persons_model_after_codex_stepped_down_by_itself() {
+        use vapor_proto::home::{Effort, Family};
+        let dir = tempfile::tempdir().unwrap();
+        // The record is in the folder of the day that its ID begins with.
+        let id = "01a29d9f-6a00-7222-8333-444455556666";
+        let day = dir.path().join("a/sessions/2026/12/22");
+        fs::create_dir_all(&day).unwrap();
+        let record = day.join(format!("rollout-2026-12-22T12-00-00-{id}.jsonl"));
+        let full = codex_account("codex:a", "A", &dir.path().join("a"), false);
+        let next = codex_account("codex:b", "B", &dir.path().join("b"), false);
+        let turn = |(model, level): (&str, &str)| {
+            let row = serde_json::json!({
+                "type": "turn_context", "payload": {"model": model, "effort": level},
+            });
+            format!("{row}\n")
+        };
+        let astra = ("gpt-6.3-astra", "max");
+        // The person started with Astra, and can have picked another model in Codex since.
+        for chosen in [astra, ("gpt-6.2-sol", "xhigh")] {
+            for reopened in [false, true] {
+                let mut config = picked_codex(dir.path(), Family::Astra);
+                config.started.as_mut().unwrap().1.effort = Some(Effort::Max);
+                let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+                fs::write(&record, "").unwrap();
+                if !reopened {
+                    // Vapor follows a running client from its first turn.
+                    runner.follow(&full, id, u64::MAX);
+                }
+                let turns = [astra, chosen, ("gpt-reserve", "medium")].map(turn);
+                fs::write(&record, turns.concat()).unwrap();
+                runner.follow(&full, id, u64::MAX);
+                let argv = runner.build_spawn_spec(&next, false).unwrap().argv;
+                let runs = running::Kept::of(ProviderKind::Codex, &argv);
+                let want = (Some(chosen.0), Some(chosen.1));
+                assert_eq!((runs.model(), runs.effort()), want, "{argv:?}");
+            }
+        }
     }
 
     #[test]
