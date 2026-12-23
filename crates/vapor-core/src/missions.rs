@@ -263,7 +263,7 @@ pub struct Turn {
     pub login: AccountId,
     pub model: Family,
     pub reserve: bool,
-    /// The newest log entry that it was given.
+    /// The end of the log when the turn started. A long log can have gaps in what it saw.
     pub read: u64,
     /// The brief that it was given, by its revision.
     pub brief: u64,
@@ -291,7 +291,7 @@ pub struct Trouble {
 pub struct View<'a> {
     pub mission: &'a MissionRecord,
     pub manager: &'a Manager,
-    /// The entries that the manager has not read, the oldest first.
+    /// The oldest unread entries and any later decisions, in order.
     pub unread: &'a [Entry],
     pub seen: &'a Seen,
     pub now: Secs,
@@ -1454,16 +1454,18 @@ impl<'a> Work<'a> {
         if self.view.mission.brief_revision != turn.brief {
             return true;
         }
-        let person = |e: &Entry| matches!(e.author, Author::Person | Author::Chat);
-        let news = |e: &&Entry| {
-            e.seq > turn.read && (self.wakes(e) || (person(e) && e.kind == EntryKind::Decision))
-        };
         let patient = self.step.manager.voided < VOIDED;
-        self.view
-            .unread
-            .iter()
-            .filter(news)
-            .any(|e| patient || !matches!(e.author, Author::Worker | Author::Vapor))
+        self.view.unread.iter().any(|e| {
+            if e.seq <= turn.read {
+                return false;
+            }
+            // Pausing and reopening both leave notes, even if the status is active again.
+            e.author == Author::Person
+                || e.kind == EntryKind::Answer
+                || (e.author == Author::Chat && e.kind == EntryKind::Decision)
+                || (self.wakes(e)
+                    && (patient || !matches!(e.author, Author::Worker | Author::Vapor)))
+        })
     }
 
     /// Starts a turn of the manager if something asks for one and nothing holds it back.
@@ -1522,15 +1524,25 @@ impl<'a> Work<'a> {
         manager.turns += 1;
         manager.began.retain(|at| within_hour(now, *at));
         manager.began.push(now);
+        let mut why = reasons(due, &waking);
+        let omitted = mission
+            .last_line
+            .saturating_sub(mission.read_to)
+            .saturating_sub(unread.len() as u64);
+        match omitted {
+            0 => {}
+            1 => why.push_str(" Vapor left 1 log entry for a later turn."),
+            n => why.push_str(&format!(" Vapor left {n} log entries for a later turn.")),
+        }
         manager.turn = Some(Turn {
             id: manager.turns,
             since: now,
             login: login.id.clone(),
             model,
             reserve,
-            read: unread.last().map_or(mission.last_line, |e| e.seq),
+            read: mission.last_line,
             brief: mission.brief_revision,
-            why: reasons(due, &waking),
+            why,
             repair,
         });
     }
@@ -1610,7 +1622,13 @@ impl<'a> Work<'a> {
         }
         self.step.status_line = status;
         self.step.done = answer.done;
-        self.step.read_to = turn.read.max(mission.read_to);
+        // A decision beyond the page was visible, but the entries before it still need a turn.
+        for entry in self.view.unread {
+            if entry.seq > turn.read || entry.seq != self.step.read_to + 1 {
+                break;
+            }
+            self.step.read_to = entry.seq;
+        }
         let manager = &mut self.step.manager;
         let before = if mission.done { manager.done } else { 0 };
         manager.done = if answer.done { before + 1 } else { 0 };

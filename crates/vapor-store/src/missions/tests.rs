@@ -169,6 +169,48 @@ fn a_step_worked_out_before_somebody_wrote_changes_nothing() {
 }
 
 #[test]
+fn a_turn_gets_the_oldest_unread_entries_and_every_decision_in_its_snapshot() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let add = |author, kind, text| {
+        db.add_to_mission(&id, &line(author, kind, text), NOW)
+            .unwrap()
+    };
+    let words = "Keep this. ".repeat(1000) + "Stop here.";
+    add(Author::Person, EntryKind::Note, &words);
+    for _ in 0..200 {
+        add(Author::Worker, EntryKind::Note, "Working.");
+    }
+    db.set_mission(HOST, &id, MissionAct::Pause, NOW).unwrap();
+    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
+    db.set_mission(HOST, &id, MissionAct::Reopen, NOW).unwrap();
+    let through = add(Author::Person, EntryKind::Answer, "Wait.");
+    let late = add(Author::Person, EntryKind::Answer, "Go ahead.");
+    let seen = db.managed_missions().unwrap().pop().unwrap();
+    assert_eq!(seen.unread.last().unwrap().seq, late);
+    let log = db.mission_turn_log(&seen, through, 40).unwrap();
+    assert_eq!(log[1].text, words);
+    let numbers: Vec<_> = log.iter().map(|e| e.seq).collect();
+    assert_eq!(numbers, (1..=200).chain(203..=through).collect::<Vec<_>>());
+    assert_eq!(db.mission_log(&id, 1).unwrap()[0].seq, late);
+}
+
+#[test]
+fn later_writes_cannot_displace_entries_from_a_turn() {
+    let db = store();
+    let mission = start(&db, "a");
+    assert!(db.step_mission(HOST, &step(&mission), NOW).unwrap());
+    let id = &mission.id;
+    let note = line(Author::Worker, EntryKind::Note, "Working.");
+    let through = db.add_to_mission(id, &note, NOW).unwrap();
+    db.add_to_mission(id, &note, NOW).unwrap();
+    let seen = db.managed_mission(id).unwrap().unwrap();
+    db.add_to_mission(id, &note, NOW).unwrap();
+    let log = db.mission_turn_log(&seen, through, 2).unwrap();
+    assert_eq!(log.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
 fn a_step_is_stored_whole_or_not_at_all() {
     let db = store();
     let (one, two) = (start(&db, "a"), start(&db, "b"));

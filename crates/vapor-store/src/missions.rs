@@ -27,7 +27,7 @@ const OPENED: &str =
     "It was archived, so it is paused. Resume it, and it goes on: vapor mission resume";
 /// A line that ends with this says why a mission is paused, so it goes when that is over.
 const RESUME: &str = "vapor mission resume";
-/// The most unread entries that one read returns.
+/// Read this many entries at a time, plus any later decisions.
 const UNREAD: i64 = 200;
 const MAX_TEXT: usize = 64 * 1024;
 
@@ -94,7 +94,7 @@ pub struct Managed {
     pub mission: MissionRecord,
     /// What the manager keeps for itself, as JSON. Only `vapor_core::missions` reads it.
     pub manager: String,
-    /// The entries after `read_to`, oldest first.
+    /// The oldest unread entries, plus later entries from the person and the chat.
     pub unread: Vec<Entry>,
 }
 
@@ -210,31 +210,35 @@ fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
     find(conn, id)?.ok_or_else(|| format!("There is no mission {id}."))
 }
 
-/// Entries of a mission in the order they were written: those after `after`, or the newest
-/// `limit` when `after` is absent.
-fn entries(
-    conn: &SqliteConn,
-    id: &str,
-    after: Option<u64>,
-    limit: i64,
-) -> Result<Vec<Entry>, String> {
-    let newest = after.is_none();
-    let mut found = conn
-        .query_cached(
-            &format!(
-                "SELECT seq,at,author,kind,text,session_id,request_id FROM mission_log
-                 WHERE mission_id=?1 AND seq>?2 ORDER BY seq {} LIMIT ?3",
-                if newest { "DESC" } else { "ASC" }
-            ),
-            &[id.into(), after.unwrap_or(0).into(), limit.into()],
-        )?
-        .iter()
-        .map(entry)
-        .collect::<Result<Vec<_>, _>>()?;
-    if newest {
-        found.reverse();
-    }
-    Ok(found)
+/// The newest entries through a given line, in the order they were written.
+fn entries(conn: &SqliteConn, id: &str, through: u64, limit: i64) -> Result<Vec<Entry>, String> {
+    conn.query_cached(
+        "SELECT seq,at,author,kind,text,session_id,request_id FROM mission_log
+         WHERE mission_id=?1 AND seq<=?2 ORDER BY seq DESC LIMIT ?3",
+        &[id.into(), through.into(), limit.into()],
+    )?
+    .iter()
+    .rev()
+    .map(entry)
+    .collect()
+}
+
+fn unread(conn: &SqliteConn, mission: &MissionRecord) -> Result<Vec<Entry>, String> {
+    conn.query_cached(
+        "SELECT seq,at,author,kind,text,session_id,request_id FROM mission_log
+         WHERE mission_id=?1 AND seq>?2 AND seq<=?3
+           AND (seq<=?2+?4 OR author IN ('person','chat') OR kind='answer')
+         ORDER BY seq",
+        &[
+            mission.id.as_str().into(),
+            mission.read_to.into(),
+            mission.last_line.into(),
+            UNREAD.into(),
+        ],
+    )?
+    .iter()
+    .map(entry)
+    .collect()
 }
 
 /// Adds an entry and returns its number. An entry whose key is already there is left alone.
@@ -594,7 +598,7 @@ impl VaporStore {
             .map(|row| {
                 let mission = mission(row)?;
                 Ok(Listed {
-                    log: entries(conn, &mission.id, None, lines)?,
+                    log: entries(conn, &mission.id, mission.last_line, lines)?,
                     manager: row.get_string(19),
                     mission,
                 })
@@ -623,7 +627,28 @@ impl VaporStore {
     /// The newest entries of a mission's log, in the order they were written.
     pub fn mission_log(&self, id: &str, limit: usize) -> Result<Vec<Entry>, String> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.read_missions(|conn| entries(conn, id, None, limit))
+        self.read_missions(|conn| entries(conn, id, i64::MAX as u64, limit))
+    }
+
+    /// Keep the turn's unread entries fixed even if someone wrote while the client started.
+    /// Fill any remaining space with earlier context.
+    pub fn mission_turn_log(
+        &self,
+        seen: &Managed,
+        through: u64,
+        context: usize,
+    ) -> Result<Vec<Entry>, String> {
+        let end = seen.unread.partition_point(|e| e.seq <= through);
+        let older = context.saturating_sub(end);
+        let mut log = if older == 0 {
+            Vec::new()
+        } else {
+            let mission = &seen.mission;
+            let limit = i64::try_from(older).unwrap_or(i64::MAX);
+            self.read_missions(|conn| entries(conn, &mission.id, mission.read_to, limit))?
+        };
+        log.extend_from_slice(&seen.unread[..end]);
+        Ok(log)
     }
 
     /// Adds an entry and returns its number. The manager reads it on its next turn.
@@ -788,7 +813,7 @@ impl VaporStore {
             .iter()
             .map(|row| {
                 let mission = mission(row)?;
-                let unread = entries(conn, &mission.id, Some(mission.read_to), UNREAD)?;
+                let unread = unread(conn, &mission)?;
                 Ok(Managed {
                     manager: row.get_string(19),
                     mission,

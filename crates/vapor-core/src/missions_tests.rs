@@ -375,6 +375,53 @@ fn an_answer_is_dropped_when_the_log_changed_meanwhile() {
 }
 
 #[test]
+fn a_turn_never_marks_a_gap_in_the_log_as_read() {
+    let mut bed = Bed::new();
+    bed.write(Author::Worker, EntryKind::Note, "Still working.");
+    bed.write(Author::Person, EntryKind::Answer, "Wait.");
+    bed.now += 120;
+    let unread = [bed.log[0].clone(), bed.log[2].clone()];
+    let view = View {
+        unread: &unread,
+        ..bed.view()
+    };
+    let step = view.look().unwrap();
+    bed.store(step);
+    assert!(bed.turn().why.contains("1 log entry"));
+    let view = View {
+        unread: &unread,
+        ..bed.view()
+    };
+    let answer = ManagerAnswer {
+        status: "Waiting.".into(),
+        next_check: String::new(),
+        done: false,
+        actions: Vec::new(),
+    };
+    let step = view
+        .ended(bed.turn().id, Outcome::Answer(answer, T0 + DAY))
+        .unwrap();
+    assert_eq!(step.read_to, 1);
+    assert_eq!(step.status_line, "Waiting.");
+}
+
+#[test]
+fn a_late_answer_or_personal_note_always_overrules_a_turn() {
+    for kind in [EntryKind::Answer, EntryKind::Note] {
+        let mut bed = Bed::new();
+        bed.manager.voided = VOIDED;
+        bed.wait(120);
+        for _ in 0..200 {
+            bed.write(Author::Worker, EntryKind::Note, "Working.");
+        }
+        bed.write(Author::Person, kind, "Wait.");
+        bed.answer(T0 + DAY, true, vec![start("Ship it.")]);
+        assert_eq!((bed.mission.read_to, bed.mission.done), (0, false));
+        assert!(bed.manager.workers.is_empty());
+    }
+}
+
+#[test]
 fn workers_cant_keep_the_manager_from_working() {
     let mut bed = Bed::new();
     bed.wait(120);
