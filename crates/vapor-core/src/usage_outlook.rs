@@ -148,6 +148,17 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     }
 }
 
+/// Percent left over all logins that can take work, each with its size: 100 is a full week on
+/// every one of them. Like the rows of the logins, it says what the last readings said, and a
+/// rest below one percent is 1.
+pub fn left(meters: &[Meter], now: u64) -> Option<u8> {
+    let pool = pool(meters, now);
+    let left: f64 = pool.iter().map(|tank| tank.left).sum();
+    let full: f64 = pool.iter().map(|tank| tank.full).sum();
+    let least = u8::from(left > NOTHING);
+    (full > 0.0).then(|| whole(left / full * 100.0).max(least))
+}
+
 /// Include the managers' reserve in the total. Only sessions have to leave it alone.
 fn pool(meters: &[Meter], now: u64) -> Vec<Tank<'_>> {
     meters

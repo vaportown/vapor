@@ -927,9 +927,27 @@ pub struct Usage {
     pub outlook: Outlook,
     /// Grouped by client, the soonest reset first. That is the order Vapor uses them in.
     pub logins: Vec<Login>,
+    /// What each client's logins have together, in the same order. An earlier daemon sends
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<ClientUse>,
     /// All logins together that can take work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve: Option<Curve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientUse {
+    pub client: Client,
+    /// The same forecast as for all logins, from this client's alone.
+    pub outlook: Outlook,
+    /// Percent left. 100 is a full week on every login that can take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u8>,
+    /// The login that takes over once the one in use is empty. While none is in use, it's the
+    /// one that the next session gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 // ---- The whole screen ----
@@ -1053,6 +1071,7 @@ impl Home {
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
+                clients: Vec::new(),
                 curve: None,
             },
             models: Vec::new(),
