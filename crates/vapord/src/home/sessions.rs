@@ -898,6 +898,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
             None => started.and_then(|started| started.effort),
         },
         launch,
+        cut_off: crate::tasks::cut_off(task),
         folder: task.cwd.clone(),
         state,
         place: match state {
@@ -953,8 +954,9 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Sessio
     if waiting.peek().is_none() {
         return;
     }
-    let switch = switch_logins(state);
-    let cross = switch && state.policy().allow_cross_provider && !state.usage_notes().same_client();
+    use vapor_proto::settings::Setting;
+    let switch = crate::settings::is_on(state, Setting::SwitchLogins);
+    let cross = switch && crate::settings::is_on(state, Setting::OtherClients);
     let resets = super::models::resets(state);
     for (session, source) in waiting {
         let allowed = |reset: &&super::models::Reset| {
@@ -971,30 +973,6 @@ fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Sessio
         let first = resets.iter().filter(allowed).min_by_key(|r| r.at);
         let until = first.filter(|r| r.known).map(|r| r.at);
         session.state = SessionState::WaitingForUsage { until };
-    }
-}
-
-fn switch_logins(state: &DaemonState) -> bool {
-    if !crate::auto_claim::enabled(std::env::var("VAPOR_AUTO_SWITCH_SLOT").ok().as_deref()) {
-        return false;
-    }
-    let home = state.effective_home_dir();
-    if cfg!(test) && home == crate::state::default_home_dir() {
-        return true;
-    }
-    #[derive(serde::Deserialize)]
-    struct Saved {
-        #[serde(rename = "switch-logins")]
-        switch_logins: Option<bool>,
-    }
-    let path = home.join(".config/vapor/settings.json");
-    match std::fs::symlink_metadata(&path) {
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        Ok(_) if !path.is_file() => false,
-        Ok(_) => std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-            .is_some_and(|saved| saved.switch_logins.unwrap_or(true)),
     }
 }
 
