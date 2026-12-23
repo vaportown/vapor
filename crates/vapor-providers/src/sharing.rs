@@ -32,7 +32,7 @@ mod servers;
 mod tests;
 
 pub use launch::apply;
-pub(crate) use launch::{added_words, is_trust};
+pub(crate) use launch::{added_words, is_added};
 pub use servers::only_in as own_servers;
 
 /// Has what the login had before it shared.
@@ -275,35 +275,12 @@ pub fn undo(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> 
 /// What the login in `folder` has of its own. A login that shares can have something, too, when
 /// a client or the person put a file in place of a link.
 pub fn own(client: ProviderKind, folder: &Path, from: &Path) -> Own {
-    let login = Login::new(client, folder, from);
-    if login.is_same() {
-        return Own::default();
-    }
-    let mut own = Own {
-        memory: notes::any(folder, from),
-        ..Own::default()
-    };
-    let other = Login::new(client, from, folder);
-    for place in login.places() {
-        if place.starts_with(PLUGINS) || login.leads_there(&place) {
-            continue;
-        }
-        if matches!(login.usable(&place), Ok(false)) {
-            if login.is_own(&place) || other.is_own(&place) {
-                own.apart.push(place.display().to_string());
-            }
-            continue;
-        }
-        if !login.is_own(&place) {
-            continue;
-        }
-        own.instructions |= match client {
-            ProviderKind::Claude => place == Path::new("CLAUDE.md") || place.starts_with("rules"),
-            _ => place == Path::new("AGENTS.md") || place == Path::new("AGENTS.override.md"),
-        };
-        own.names.push(place.display().to_string());
-    }
-    own
+    Login::new(client, folder, from).more_in(folder)
+}
+
+/// What the first login has that the one in `folder` lacks or has differently.
+pub fn lacks(client: ProviderKind, folder: &Path, from: &Path) -> Own {
+    Login::new(client, folder, from).more_in(from)
 }
 
 /// A login, and the folder whose instructions and tools it uses.
@@ -471,8 +448,10 @@ impl<'a> Login<'a> {
     }
 
     /// Whether both logins can have one thing at `place`. Settings of either that name an
-    /// account, a key, or another service stay with their login. An error when they can't be
-    /// read, because somebody writes them right now or made a mistake in them.
+    /// account, a key, or another service stay with their login. So do those of the first login
+    /// that say where Codex keeps its record of conversations, or both logins would use that
+    /// one. An error when they can't be read, because somebody writes them right now or made a
+    /// mistake in them.
     fn usable(&self, place: &Path) -> io::Result<bool> {
         if !is_settings(place) {
             return Ok(true);
@@ -487,7 +466,11 @@ impl<'a> Login<'a> {
             let names_account = text.and_then(|text| match self.client {
                 _ if text.trim().is_empty() => Some(false),
                 ProviderKind::Claude => claude_names_account(&text),
-                _ => codex_names_account(&text),
+                // A start takes along what the login's own `config.toml` said about it.
+                _ if folder == self.folder && place == Path::new("config.toml") => {
+                    codex_names_account(&text)
+                }
+                _ => Some(codex_names_account(&text)? || record(&text).is_some()),
             });
             let Some(names_account) = names_account else {
                 let say = format!("{} can't be read", file.display());
@@ -515,6 +498,46 @@ impl<'a> Login<'a> {
         let here = self.folder.join(place).canonicalize();
         here.is_ok_and(|here| here == there)
             || (self.folder.canonicalize()).is_ok_and(|folder| there.starts_with(folder))
+    }
+
+    /// What `one` of the two folders has that the other one lacks or has differently.
+    fn more_in(&self, one: &Path) -> Own {
+        if self.is_same() {
+            return Own::default();
+        }
+        let other = if one == self.folder {
+            self.from
+        } else {
+            self.folder
+        };
+        let this = Login::new(self.client, one, other);
+        let that = Login::new(self.client, other, one);
+        let mut own = Own {
+            memory: notes::any(one, other),
+            ..Own::default()
+        };
+        for place in self.places() {
+            if place.starts_with(PLUGINS) || this.leads_there(&place) {
+                continue;
+            }
+            if matches!(self.usable(&place), Ok(false)) {
+                if this.is_own(&place) || that.is_own(&place) {
+                    own.apart.push(place.display().to_string());
+                }
+                continue;
+            }
+            if !this.is_own(&place) {
+                continue;
+            }
+            own.instructions |= match self.client {
+                ProviderKind::Claude => {
+                    place == Path::new("CLAUDE.md") || place.starts_with("rules")
+                }
+                _ => place == Path::new("AGENTS.md") || place == Path::new("AGENTS.override.md"),
+            };
+            own.names.push(place.display().to_string());
+        }
+        own
     }
 
     fn is_own(&self, place: &Path) -> bool {
@@ -719,7 +742,7 @@ fn claude_names_account(text: &str) -> Option<bool> {
 }
 
 /// The same for Codex, in what counts at its start: the settings themselves and the profile that
-/// they choose. Its record of conversations stays with a login, too.
+/// they choose.
 fn codex_names_account(text: &str) -> Option<bool> {
     let settings = Document::parse(text).ok()?;
     let profile = settings.get("profile").and_then(Item::as_str);
@@ -729,8 +752,7 @@ fn codex_names_account(text: &str) -> Option<bool> {
         "chatgpt_base_url"
         | "forced_chatgpt_workspace_id"
         | "forced_login_method"
-        | "openai_base_url"
-        | "sqlite_home" => true,
+        | "openai_base_url" => true,
         "cli_auth_credentials_store" => value.as_str() != Some("file"),
         "model_provider" => value.as_str() != Some("openai"),
         // Codex would look for the file beside the other login's folder.
@@ -739,4 +761,10 @@ fn codex_names_account(text: &str) -> Option<bool> {
         }
         _ => false,
     }))
+}
+
+/// Where Codex keeps its record of conversations, if its settings name a place.
+fn record(text: &str) -> Option<PathBuf> {
+    let settings = Document::parse(text).ok()?;
+    settings.get("sqlite_home")?.as_str().map(PathBuf::from)
 }

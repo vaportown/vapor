@@ -66,7 +66,7 @@ fn check(row: &AccountRecord, rows: &[AccountRecord], home: &Path) -> Option<Vec
             ));
         }
     } else {
-        let lacks = sharing::own(row.provider, &from, &folder);
+        let lacks = sharing::lacks(row.provider, &folder, &from);
         if let Some(says) = difference(&has, lacks, &first) {
             let says = format!("{id} {says}");
             checks.push(match row.sharing() {
@@ -292,7 +292,10 @@ mod tests {
     #[test]
     fn settings_for_one_login_only_are_named() {
         let first = [("config.toml", "[mcp_servers.notes]\ncommand = \"notes\"\n")];
-        let work = [("config.toml", "sqlite_home = \"/work/codex\"\n")];
+        let work = [(
+            "config.toml",
+            "openai_base_url = \"https://example.test\"\n",
+        )];
         let mut bed = Bed::new(ProviderKind::Codex, &first, &work);
         let says = "codex:b doesn't share config.toml with ~/.codex, because one of the two has a \
                     setting for one login only, such as a key or a service.";

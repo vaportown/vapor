@@ -3,6 +3,7 @@
 
 //! What a link can't carry into another login goes along with each start of its client: the
 //! person's servers, the project's memory, where the plugins are, and which hooks they trust.
+//! Where Codex keeps its record of conversations stays as the login had it.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,7 @@ use super::*;
 use crate::{claude, claude_settings};
 
 const HOOK_TRUST: &str = "hooks.state=";
+const RECORD: &str = "sqlite_home=";
 /// Claude Code calls it a cache, but it is the whole folder with the plugins.
 const PLUGIN_FOLDER: &str = "CLAUDE_CODE_PLUGIN_CACHE_DIR";
 const MEMORY: &str = "autoMemoryDirectory";
@@ -47,8 +49,9 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
             servers.into_iter().collect()
         }
         _ => {
-            let trusted = trusted_hooks(&login).into_iter();
-            trusted.flat_map(|trusted| ["-c".into(), trusted]).collect()
+            let settings = [trusted_hooks(&login), own_record(&login)].into_iter();
+            let settings = settings.flatten();
+            settings.flat_map(|set| ["-c".into(), set]).collect()
         }
     };
     // In front, so that the person's own options win.
@@ -59,14 +62,14 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
 pub(crate) fn added_words(client: ProviderKind, options: &[String]) -> usize {
     match (client, options) {
         (ProviderKind::Claude, [word, ..]) if servers::is_option(word) => 1,
-        (ProviderKind::Codex, [option, value, ..]) if option == "-c" && is_trust(value) => 2,
+        (ProviderKind::Codex, [option, value, ..]) if option == "-c" && is_added(value) => 2,
         _ => 0,
     }
 }
 
-/// Whether this setting of Codex says which hooks the person trusts.
-pub(crate) fn is_trust(setting: &str) -> bool {
-    setting.starts_with(HOOK_TRUST)
+/// Whether this is a setting of Codex that [`apply`] adds.
+pub(crate) fn is_added(setting: &str) -> bool {
+    setting.starts_with(HOOK_TRUST) || setting.starts_with(RECORD)
 }
 
 /// The settings say which plugins are on, so the plugins come from the same login.
@@ -170,6 +173,21 @@ fn trusted_hooks(login: &Login) -> Option<String> {
         }
     }
     (!trusted.is_empty()).then(|| format!("{HOOK_TRUST}{{{}}}", trusted.join(",")))
+}
+
+/// The setting that keeps Codex's record of conversations where the login's own settings had it.
+/// Those are aside while the login uses the ones of the first.
+fn own_record(login: &Login) -> Option<String> {
+    let named = |folder: &Path| record(&fs::read_to_string(folder.join("config.toml")).ok()?);
+    if named(login.folder).is_some() {
+        return None;
+    }
+    let place = named(&login.folder.join(BEFORE))?;
+    let place = match place.strip_prefix("~") {
+        Ok(below) => vapor_os::paths::local_client_home()?.join(below),
+        Err(_) => login.folder.join(place),
+    };
+    Some(format!("{RECORD}{}", quoted(place.to_str()?)))
 }
 
 /// What Codex wrote down for a hook, on one line.

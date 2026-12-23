@@ -339,7 +339,6 @@ fn settings_that_name_an_account_stay_with_their_login() {
         "openai_base_url = \"https://example.test\"",
         "profile = \"work\"\n[profiles.work]\nmodel_provider = \"other\"",
         "model_instructions_file = \"../base.md\"",
-        "sqlite_home = \"/work/codex\"",
     ];
     let cases = (claude
         .map(|text| (ProviderKind::Claude, "settings.json", text))
@@ -373,6 +372,53 @@ fn settings_that_name_an_account_stay_with_their_login() {
         assert_eq!(read(&two.second, place), text);
         assert!(!two.second.join(BEFORE).join(place).exists(), "{text}");
     }
+}
+
+/// Codex records conversations, goals, and more in the login's folder or where its settings say.
+#[test]
+fn codex_keeps_its_record_where_the_login_had_it() {
+    let shared = "model_reasoning_effort = \"high\"\n";
+    let home = std::env::var("HOME").unwrap();
+    let (first, own) = (|text| [("config.toml", text)], "[mcp_servers.own]\n");
+    for (named, place) in [
+        ("/work/codex", "/work/codex".to_owned()),
+        ("~/codex", format!("{home}/codex")),
+        ("record", "<own>/record".to_owned()),
+    ] {
+        let own = format!("sqlite_home = \"{named}\"\n{own}");
+        let two = Two::codex(&first(shared), &first(&own));
+        for differs in [two.own(), lacks(two.client, &two.second, &two.first)] {
+            assert_eq!(differs.names, ["config.toml"]);
+        }
+        assert_eq!(two.start(&["hello"]).argv, ["hello"]);
+        two.share().unwrap();
+        assert_eq!(read(&two.second, "config.toml"), shared);
+        let place = place.replace("<own>", two.second.to_str().unwrap());
+        let spec = two.start(&["hello"]);
+        let record = format!("sqlite_home=\"{place}\"");
+        assert_eq!(spec.argv, ["-c", &record, "hello"]);
+        // The subscription pays, as without the setting.
+        let paid = crate::primer::launch_options(ProviderKind::Codex, &spec.argv);
+        assert_eq!(paid, ["hello"]);
+
+        two.undo();
+        assert_eq!(read(&two.second, "config.toml"), own);
+        assert_eq!(two.start(&["hello"]).argv, ["hello"]);
+    }
+    // Settings that the login has again, because the first one's name a service, come first.
+    let two = Two::codex(&first(shared), &first("sqlite_home = \"/before\"\n"));
+    two.share().unwrap();
+    let service = "openai_base_url = \"https://example.test\"\n";
+    write(&two.first, &first(service));
+    two.refresh();
+    write(&two.second, &first("sqlite_home = \"/since\"\n"));
+    assert_eq!(two.start(&["hello"]).argv, ["hello"]);
+    // With the first login's record, a copied conversation would go on in the original.
+    let theirs = "sqlite_home = \"/work/codex\"\n";
+    let two = Two::codex(&first(theirs), &[]);
+    two.share().unwrap();
+    assert!(!is_there(&two.second.join("config.toml")));
+    assert_eq!(two.start(&["hello"]).argv, ["hello"]);
 }
 
 #[test]
@@ -787,6 +833,9 @@ fn a_session_that_missed_the_separation_changes_nothing() {
     assert_eq!(files(&two.second), alone);
     assert_eq!(alone["settings.json"], r#"{"model": "opus"}"#);
     assert_eq!((spec.argv.len(), spec.env.len()), (2, 0));
+    // The person can separate them while the session starts.
+    two.refresh();
+    assert_eq!(files(&two.second), alone);
 }
 
 #[test]

@@ -281,7 +281,7 @@ fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
             open.alike.push(login);
             continue;
         }
-        let lacks = sharing::own(client, &open.from, &folder);
+        let lacks = sharing::lacks(client, &folder, &open.from);
         if !lacks.is_empty() {
             open.ask.push(Asked { login, has, lacks });
         }
