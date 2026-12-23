@@ -389,7 +389,7 @@ fn together(bytes: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{Scroll, Stack};
+    use crate::layout::{Region, Scroll, Stack};
     use crate::pictures::tests::Wall;
     use crate::theme::{Colors, Depth};
     use crate::view::{Line, Piece, Which};
