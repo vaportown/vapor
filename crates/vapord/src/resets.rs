@@ -6,7 +6,9 @@
 //! Claude shows them only on claude.ai, so this needs Vapor Browser. After each pass over the
 //! logins, Vapor looks after one login at a time. It claims a reset just before the login
 //! reaches its limit, or before the offer ends, and reads the login again to see what came of
-//! it. What Vapor can't or may not claim becomes one item in the person's queue.
+//! it. What Vapor can't or may not claim becomes one item in the person's queue, with the
+//! address. So does a page that has changed, when a login is about to run out. Vapor doesn't
+//! come back to an offer that it couldn't find there.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -75,8 +77,12 @@ struct Seen {
     claim: u64,
     /// The login was nearly empty at the last look.
     nearly_empty: bool,
-    /// The end of the offer that the person has answered about.
+    /// The end of the offer that the person has answered about, if it has one.
     answered: Option<Option<u64>>,
+    /// The end of the offer that Vapor couldn't claim, because the page has changed.
+    left: Option<Option<u64>>,
+    /// Why the last look can't tell whether there is an offer.
+    unread: Option<Problem>,
 }
 
 fn lock<T>(notes: &StdMutex<T>) -> MutexGuard<'_, T> {
@@ -251,6 +257,13 @@ fn ask(row: &AccountRecord, ends: Option<u64>, why: Stop, now: u64) -> Content {
     }
 }
 
+/// The item for a login that is about to run out while Vapor can't read the page.
+fn unsure(row: &AccountRecord, problem: Problem) -> Content {
+    let title = format!("{} may have a free reset", name(row));
+    let body = format!("{problem}. Look at {USAGE_PAGE}.");
+    item(&row.id, title, body, false)
+}
+
 impl DaemonState {
     /// Vapor Browser, if there is a file in which to note claims. A test never opens the one of
     /// whoever runs it.
@@ -309,23 +322,34 @@ impl DaemonState {
         let nearly_empty = nearly_empty(week.0, row.active_sessions);
         if !at_limit && (seen.look <= now || (nearly_empty && !seen.nearly_empty)) {
             let found = self.look(&row, bin).await;
-            let wait = match &found {
-                Ok(_) => LOOK_EVERY,
+            let (wait, unread) = match &found {
+                Ok(_) => (LOOK_EVERY, None),
                 // The person has to do something first.
-                Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => HOUR,
-                Err(_) => TRY_AGAIN,
+                Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => (HOUR, None),
+                // A page that has changed stays like that.
+                Err(Stop::Page(Problem::OtherWords)) => (LOOK_EVERY, Some(Problem::OtherWords)),
+                Err(Stop::Page(problem)) => (TRY_AGAIN, Some(*problem)),
+                Err(_) => (TRY_AGAIN, seen.unread),
             };
             notes.note(id, |seen| {
                 (seen.look, seen.nearly_empty) = (now + wait, nearly_empty);
+                seen.unread = unread;
             });
             if let Ok(offers) = found {
                 self.show_offers(id, offers).await;
             }
         }
+        let seen = notes.seen(id);
         let Some((ends, by_vapor)) = self.usage_notes().offer(id, now) else {
-            settle(self, &key(ASK, id));
             if week.0.0 < 5_000 {
                 settle(self, &key(RESULT, id));
+                notes.note(id, |seen| seen.answered = None);
+            }
+            let matters = due(week, row.active_sessions, None, now, utc_offset);
+            match seen.unread.filter(|_| matters) {
+                None => settle(self, &key(ASK, id)),
+                Some(_) if seen.answered == Some(None) => {}
+                Some(problem) => tell(self, &key(ASK, id), unsure(&row, problem)),
             }
             return;
         };
@@ -346,6 +370,10 @@ impl DaemonState {
                 }
                 Err(why) => {
                     notes.note(id, |seen| seen.claim = now + TRY_AGAIN);
+                    if why == Stop::Page(Problem::OtherWords) {
+                        notes.note(id, |seen| seen.left = Some(ends));
+                        self.usage_notes().leave(id);
+                    }
                     why
                 }
             }
@@ -366,7 +394,10 @@ impl DaemonState {
     async fn show_offers(&self, id: &AccountId, offers: Vec<Offer>) {
         let now = Self::now_secs();
         let first = offers.first();
-        let by_vapor = first.is_some_and(|o| o.known && !self.has_tried(id, o.ends, now));
+        let left = self.resets().seen(id).left;
+        let by_vapor = first.is_some_and(|offer| {
+            offer.known && left != Some(offer.ends) && !self.has_tried(id, offer.ends, now)
+        });
         let ends: Vec<_> = offers.into_iter().map(|offer| offer.ends).collect();
         let some = !ends.is_empty();
         self.usage_notes().bank(id, Banked { ends, by_vapor });
@@ -592,8 +623,8 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     };
     let id = AccountId(id.into());
     let offer = state.usage_notes().offer(&id, DaemonState::now_secs());
-    let answered = offer.map(|(ends, _)| ends);
-    state.resets().note(&id, |seen| seen.answered = answered);
+    let ends = offer.and_then(|(ends, _)| ends);
+    state.resets().note(&id, |seen| seen.answered = Some(ends));
     if action != CLAIM {
         return;
     }

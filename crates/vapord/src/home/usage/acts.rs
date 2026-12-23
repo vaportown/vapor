@@ -112,7 +112,11 @@ fn was_claimed(answer: io::Result<ClaimResetResponse>) -> Result<(), No> {
         Ok(answer) => match answer.status {
             ClaimResetStatus::Restored | ClaimResetStatus::Submitted => return Ok(()),
             ClaimResetStatus::NotOffered => None,
-            ClaimResetStatus::NotClaimed | ClaimResetStatus::Unavailable => answer.reason,
+            ClaimResetStatus::NotClaimed | ClaimResetStatus::Unavailable => {
+                let page = answer.claim_url;
+                let by_hand = page.map(|page| format!(" You can claim it on {page}."));
+                answer.reason.map(|why| why + &by_hand.unwrap_or_default())
+            }
         },
         Err(error) => {
             eprintln!("vapord: could not claim a reset: {error}");
@@ -323,6 +327,10 @@ mod tests {
             let no = No::new(Refusal::Failed, words);
             assert_eq!(was_claimed(Ok(answer(status, reason))), Err(no));
         }
+        let mut changed = answer(ClaimResetStatus::NotClaimed, Some("The page has changed."));
+        changed.claim_url = Some("https://example.test".into());
+        let words = "The page has changed. You can claim it on https://example.test.";
+        assert_eq!(was_claimed(Ok(changed)).unwrap_err().1, words);
         let lost = was_claimed(Err(io::Error::other("cancelled"))).unwrap_err();
         assert!(lost.1.starts_with("Vapor couldn't tell"), "{lost:?}");
     }

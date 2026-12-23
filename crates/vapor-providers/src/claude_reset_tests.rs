@@ -8,8 +8,10 @@ use proptest::prelude::*;
 
 const ORG: &str = "11111111-2222-4333-8444-555555555555";
 const OTHER: &str = "99999999-8888-4777-8666-555555555555";
-/// The account page never says whose it is.
+/// The account page doesn't load.
 const SLOW: &str = "";
+/// It has changed, and doesn't say whose it is.
+const CHANGED: &str = "?";
 
 const ROW: &str = "Weekly reset Expires Dec 24 at 11:59 PM PST Reset for free";
 const CARD: &str = "2x usage and a free reset As a holiday gift, you get up to 2x usage until \
@@ -56,6 +58,8 @@ struct Fake {
     refuses: bool,
     /// What Claude says after a press.
     answer: &'static str,
+    /// The usage page has changed, and the list isn't on it.
+    changed: bool,
     journal: Option<std::path::PathBuf>,
     log: Mutex<Vec<String>>,
     open: Mutex<usize>,
@@ -69,6 +73,7 @@ impl Fake {
             rows: Mutex::new(rows.iter().map(|row| (*row).to_owned()).collect()),
             refuses: false,
             answer: DONE,
+            changed: false,
             journal: None,
             log: Mutex::default(),
             open: Mutex::default(),
@@ -87,7 +92,7 @@ impl Fake {
             return json!({
                 "url": "https://claude.ai/login",
                 "title": "Sign in or create an account | Claude.ai",
-                "text": "", "rows": [], "dialogs": [],
+                "loaded": true, "text": "", "rows": [], "dialogs": [],
             });
         };
         let menu = "Settings Account Billing Usage Appearance Privacy Plugins Code Settings";
@@ -97,6 +102,7 @@ impl Fake {
                 "{menu} Account Profile Profile photo B Full name Organization ID {org} Two-step \
                  verification"
             ),
+            _ if self.changed => format!("{menu} Usage Plan and credits 97%"),
             (_, true) => format!("{menu} Usage Your usage Ultra {WEEK} 0% {COVERS} {NONE}"),
             (_, false) => format!(
                 "{menu} Usage Your usage Ultra {CARD} {WEEK} 97% {COVERS} {}",
@@ -113,8 +119,9 @@ impl Fake {
         json!({
             "url": "https://claude.ai/new",
             "title": "New session - Claude",
+            "loaded": org != SLOW,
             "text": text,
-            "rows": if page == "usage" { rows } else { Vec::new() },
+            "rows": if page == "usage" && !self.changed { rows } else { Vec::new() },
             "dialogs": dialogs,
         })
     }
@@ -452,18 +459,28 @@ fn the_note_that_vapor_0_7_wrote_counts() {
 }
 
 #[test]
-fn a_page_that_doesnt_load_is_no_sign_out() {
-    let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
-    browser.profiles.push(("claude:slow", Some(SLOW)));
-    browser.profiles.remove(0);
-    let visit = scene.visit(&browser, now());
-    assert_eq!(visit.look(), Err(NOT_LOADED));
-    assert_eq!(visit.look(), Err(NOT_LOADED));
-    // Vapor asks this profile again each time.
-    assert_eq!(
-        browser.log(),
-        ["account claude:slow", "account claude:slow"]
-    );
+fn a_page_that_doesnt_load_or_has_changed_is_no_sign_out() {
+    for (org, problem) in [(SLOW, NOT_LOADED), (CHANGED, Problem::OtherWords)] {
+        let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
+        browser.profiles = vec![("claude:b", Some(org))];
+        let visit = scene.visit(&browser, now());
+        assert_eq!(visit.look(), Err(problem));
+        assert_eq!(visit.look(), Err(problem));
+        // Vapor asks this profile again each time.
+        assert_eq!(browser.log(), ["account claude:b", "account claude:b"]);
+    }
+}
+
+#[test]
+fn a_usage_page_without_the_list_is_for_the_person() {
+    let (scene, mut browser) = (Scene::new(), Fake::new(&[CARD, ROW]));
+    browser.changed = true;
+    let look = scene.visit(&browser, now()).look();
+    assert_eq!(look, Err(Problem::OtherWords));
+    let claimed = scene.claim(&browser, now(), ClaimRequester::Unattended);
+    assert_eq!(claimed, Err(Problem::OtherWords));
+    assert!(!browser.log().iter().any(|did| did.starts_with("press")));
+    assert!(!scene.journal().exists(), "nothing was tried");
 }
 
 proptest! {

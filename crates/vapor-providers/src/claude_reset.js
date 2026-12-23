@@ -11,7 +11,7 @@
   };
   const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog[open]')]
     .filter(shown);
-  // The settings lie over a conversation, and nothing in that is read.
+  // The settings lie over a conversation, and none of its words leave the page.
   const settings = dialogs.find((el) => /^Settings\b/.test(words(el))) ||
     (/^\/settings\b/.test(location.pathname) ? document.querySelector('main') : null);
   // A row of the list says when its reset expires. The card above the list says "use by".
@@ -30,6 +30,7 @@
   return JSON.stringify({
     url: location.origin + location.pathname,
     title: document.title,
+    loaded: Boolean((document.body?.innerText || '').trim()),
     text: settings ? words(settings).slice(0, 8000) : '',
     rows: buttons.map(around),
     dialogs: dialogs.filter((el) => !settings || !(el.contains(settings) || settings.contains(el)))

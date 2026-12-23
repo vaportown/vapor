@@ -12,7 +12,6 @@ const _: () = assert!(vapor_os::secrets::TEST_BUILD);
 
 mod agy_login;
 mod approvals;
-mod attention;
 mod auto_claim;
 mod awake;
 mod blocking;

@@ -389,7 +389,6 @@ done
             assert_ne!(row.readiness, AccountReadiness::Ready);
             fs::remove_file(fixture.home.join("signed_out")).unwrap();
             fixture.probe(&state).await;
-            fixture.probe(&state).await;
             assert_eq!(login().state, before.state, "{used}");
         }
     }

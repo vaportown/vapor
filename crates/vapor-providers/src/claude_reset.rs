@@ -188,10 +188,7 @@ impl<'a> Visit<'a> {
         let listed =
             |page: &Page| !page.rows.is_empty() || page.text.contains("No resets right now");
         let page = self.read_until(&tab, PAGE_WITHIN, listed);
-        let page = page.map_err(|last| match last {
-            Some(page) if page.text.contains("Your usage") => Problem::OtherWords,
-            _ => NOT_LOADED,
-        })?;
+        let page = page.map_err(unlike)?;
         let known = |page: &Page| {
             let offers = page.offers(self.now, self.utc_offset);
             offers.first().is_some_and(|(offer, _)| offer.known)
@@ -221,10 +218,13 @@ impl<'a> Visit<'a> {
         for profile in profiles {
             let says = |page: &Page| page.is_signed_out() || page.organization().is_some();
             let tab = self.open(ACCOUNT_PAGE, &profile);
-            let page = tab.map(|tab| self.read_until(&tab, PAGE_WITHIN, says));
-            let Ok(Ok(page)) = page else {
-                problem = NOT_LOADED;
-                continue;
+            let read = |tab| self.read_until(&tab, PAGE_WITHIN, says).map_err(unlike);
+            let page = match tab.and_then(read) {
+                Ok(page) => page,
+                Err(why) => {
+                    problem = why;
+                    continue;
+                }
             };
             let org = page.organization().map(str::to_owned);
             let found = org.as_deref() == Some(self.org);
@@ -283,6 +283,15 @@ struct Tab<'a> {
     _closes: TabGuard<'a, dyn BrowserTransport + 'a>,
 }
 
+/// Why a page never showed what Vapor looks for. If there is something on it, Claude has
+/// changed it.
+fn unlike(last: Option<Page>) -> Problem {
+    match last {
+        Some(page) if page.loaded => Problem::OtherWords,
+        _ => NOT_LOADED,
+    }
+}
+
 fn no_note(_: io::Error) -> Problem {
     Problem::Unclear("Vapor couldn't write down that it claims this reset")
 }
@@ -293,6 +302,8 @@ struct Page {
     /// Without what follows a `?`, which can be a sign-in code.
     url: String,
     title: String,
+    /// There are words on the page, in the settings or not.
+    loaded: bool,
     text: String,
     /// The words around each button that says "Reset for free".
     rows: Vec<String>,

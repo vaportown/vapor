@@ -97,6 +97,13 @@ impl Notes {
         }
     }
 
+    /// Vapor couldn't claim the first one, and leaves it to the person.
+    pub(crate) fn leave(&self, id: &AccountId) {
+        if let Some(banked) = lock(&self.banked).get_mut(id) {
+            banked.by_vapor = false;
+        }
+    }
+
     /// The event log has another change of a login.
     pub(crate) fn read_changes_again(&self) {
         *lock(&self.changed) = None;

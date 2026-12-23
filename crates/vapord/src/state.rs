@@ -2923,8 +2923,16 @@ impl DaemonState {
                     let mut updated = (update_claude_readiness || left)
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
-                    // It can be the login of another profile.
-                    needs_seat_comparison |= came_back;
+                    let several = ledger
+                        .accounts()
+                        .any(|a| a.provider == ProviderKind::Codex && a.id != account.id);
+                    if came_back && several {
+                        // Someone may have signed in to the login of another profile.
+                        needs_seat_comparison = true;
+                    } else if came_back {
+                        let ready = AccountReadiness::Ready;
+                        updated = ledger.observe_account_readiness(&account.id, ready);
+                    }
                     if clear_claude_model_limit || clear_agy_third_party_limit || renewed_agy {
                         updated = ledger.confirm_account_quota_reset(&account.id);
                     }
@@ -2932,13 +2940,7 @@ impl DaemonState {
                         updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
                             ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
                         });
-                        if updated.is_some()
-                            && ledger
-                                .accounts()
-                                .any(|a| a.provider == ProviderKind::Codex && a.id != account.id)
-                        {
-                            needs_seat_comparison = true;
-                        }
+                        needs_seat_comparison |= updated.is_some() && several;
                     }
                     if let Some(ends) = banked {
                         let by_vapor = true;

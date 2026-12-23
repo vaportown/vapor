@@ -625,6 +625,13 @@ fn the_facts_name_the_login_and_what_it_has_left() {
         "fix-upload-lock",
     ];
     assert_eq!(rows(&home, 45), narrow);
+    // The five hours end before the week does.
+    let mut soon = home.clone();
+    for login in &mut soon.usage.logins {
+        login.windows[1].left = 12;
+    }
+    let five = ["Opus high   Claude B 12% left   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&soon, 79), five);
     // This model has a week of its own, and nothing of it is left.
     let fable = Session {
         family: Some(Family::Fable),

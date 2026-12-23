@@ -27,6 +27,8 @@ struct Account {
     offers: Vec<String>,
     /// A press is lost.
     ignores: bool,
+    /// The usage page has changed, and nothing that Vapor looks for is on it.
+    changed: bool,
     presses: usize,
 }
 
@@ -62,16 +64,15 @@ impl BrowserTransport for Browser {
             }
             return Ok(Value::Bool(true));
         }
-        let none = if account.offers.is_empty() {
-            "No resets right now"
-        } else {
-            ""
-        };
+        let usage = url == USAGE_PAGE && !account.changed;
+        let none = usage && account.offers.is_empty();
+        let none = if none { "No resets right now" } else { "" };
         let page = serde_json::json!({
             "url": "https://claude.ai/new",
             "title": "New session - Claude",
-            "text": format!("Settings Organization ID {ORG} Your usage {none}"),
-            "rows": if url == USAGE_PAGE { account.offers.clone() } else { Vec::new() },
+            "loaded": true,
+            "text": format!("Settings Organization ID {ORG} {none}"),
+            "rows": if usage { account.offers.clone() } else { Vec::new() },
             "dialogs": [],
         });
         Ok(Value::String(page.to_string()))
@@ -118,6 +119,7 @@ impl Scene {
             resets: ends + 2 * DAY,
             offers: vec![row(ends)],
             ignores: false,
+            changed: false,
             presses: 0,
         }));
         let (page, meter) = (Arc::clone(&account), Arc::clone(&account));
@@ -378,6 +380,59 @@ async fn words_that_vapor_doesnt_know_are_for_the_person() {
     assert_eq!(scene.items().len(), 1);
     scene.change(|account| account.offers.clear());
     scene.state.resets().look_again();
+    scene.pass().await;
+    assert_eq!(scene.items(), vec![]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offer_that_vapor_cant_find_any_more_is_the_persons() {
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.change(|account| {
+        account.changed = true;
+        account.used = BasisPoints(9_900);
+    });
+    scene.read(1).await;
+    let words = format!(
+        "Claude work@example.test has a free reset until {}\nClaude's usage page has words that \
+         Vapor doesn't know. You can claim it on {USAGE_PAGE}.",
+        scene.until()
+    );
+    let item = vec![(words, vec!["Dismiss".to_owned()])];
+    for changed in [true, true, false, false] {
+        // Even if the page is as it was, Vapor doesn't try a second time.
+        scene.change(|account| account.changed = changed);
+        scene.state.resets().look_again();
+        scene.pass().await;
+        scene.rest().await;
+        assert_eq!((scene.presses(), scene.items()), (0, item.clone()));
+        let login = crate::home::usage::read(&scene.state).logins.remove(0);
+        assert_eq!((login.to_claim, login.claims_itself), (1, false));
+    }
+    let claimed = scene.state.claim_reset(&scene.id, ClaimRequester::Person);
+    claimed.await.unwrap();
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_that_vapor_cant_read_matters_only_at_the_limit() {
+    let scene = Scene::new(9_800).await;
+    scene.change(|account| account.changed = true);
+    scene.pass().await;
+    assert_eq!(scene.items(), vec![]);
+    scene.change(|account| account.used = BasisPoints(9_900));
+    scene.read(1).await;
+    let words = format!(
+        "Claude work@example.test may have a free reset\nClaude's usage page has words that \
+         Vapor doesn't know. Look at {USAGE_PAGE}."
+    );
+    for _ in 0..2 {
+        scene.pass().await;
+        let item = vec![(words.clone(), vec!["Dismiss".to_owned()])];
+        assert_eq!((scene.presses(), scene.items()), (0, item));
+    }
+    scene.answer("dismiss").await;
     scene.pass().await;
     assert_eq!(scene.items(), vec![]);
 }
