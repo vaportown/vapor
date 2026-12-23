@@ -821,6 +821,11 @@ impl Week {
         if self.rex > now {
             return None;
         }
+        // The worker's copy comes before Rex, also when Rex has the request already.
+        if self.faults && self.chance(3) {
+            self.happened("failing Git");
+            return Some((key, Pane::Stuck("git worktree: it failed".into())));
+        }
         if let Some(id) = self.asked.get(&key) {
             // A daemon that stopped since then asked for it.
             return Some((key, Pane::Asked(id.clone())));
@@ -1203,6 +1208,7 @@ fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
         "crash",
         "daemon stops in a turn",
         "exit",
+        "failing Git",
         "late pane",
         "limit in a turn",
         "pane given up",
