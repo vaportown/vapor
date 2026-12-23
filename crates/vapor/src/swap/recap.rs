@@ -19,10 +19,11 @@ pub(super) fn keep_launch_request(
     let Some(request) = request else {
         return Ok(false);
     };
-    if bundle.active_prompt.is_some()
-        || bundle.last_final_answer_index.is_some()
-        || bundle.recent_turns.iter().any(|turn| turn.role == "user")
-    {
+    // A conversation that was opened again can end in an older answer. The request is on
+    // record when its words are, or when any request came after the last answer.
+    let answered = bundle.last_final_answer_index;
+    let mut asked = (bundle.recent_turns.iter().enumerate()).filter(|(_, t)| t.role == "user");
+    if asked.any(|(i, turn)| Some(i) > answered || turn.text.trim() == request.trim()) {
         return Ok(false);
     }
     // Keep Antigravity's private log paths out of its public handoff.

@@ -2185,17 +2185,28 @@ mod tests {
 
         // A live session may only use its own file. Another conversation in the same
         // folder must never be staged when the active one disappears or is unknown.
+        // Codex goes on without it. Another client can't know the work, so that waits.
         let missing = rollout_dir.join("rollout-missing.jsonl");
-        let lost = build_handoff_with_rollout(
-            &SessionId("closed".into()),
-            "/Users/dev/src/vapor",
-            &src,
-            &codex_dst,
-            "limit",
-            &handoff_dir,
-            Some(&missing),
-        );
-        assert!(lost.is_err());
+        for (target, waits) in [(&codex_dst, false), (&claude_dst, true)] {
+            let lost = build_handoff_with_rollout(
+                &SessionId("closed".into()),
+                "/Users/dev/src/vapor",
+                &src,
+                target,
+                "limit",
+                &handoff_dir,
+                Some(&missing),
+            )
+            .unwrap();
+            assert!(lost.staged_transcript_path.is_none() && lost.watermark.is_none());
+            assert!(lost.recent_turns.is_empty() && lost.active_prompt.is_none());
+            assert!(lost.continuation_prompt.contains(crate::stage::UNREAD));
+            assert_eq!(
+                crate::stage::is_recap_prompt(&lost.continuation_prompt),
+                waits
+            );
+            assert_eq!(crate::stage::left_unread(&lost), waits);
+        }
         let unknown = build_handoff_with_rollout(
             &SessionId("unknown".into()),
             "/Users/dev/src/vapor",
@@ -2358,18 +2369,18 @@ mod tests {
         assert!(missing.staged_transcript_path.is_none());
 
         for bad in [&side_chat, &subagent, &other] {
-            assert!(
-                build_handoff_with_rollout(
-                    &SessionId("explicit".into()),
-                    "/work/demo",
-                    &src,
-                    &dst,
-                    "limit",
-                    &handoff_dir,
-                    Some(bad)
-                )
-                .is_err()
-            );
+            let bundle = build_handoff_with_rollout(
+                &SessionId("explicit".into()),
+                "/work/demo",
+                &src,
+                &dst,
+                "limit",
+                &handoff_dir,
+                Some(bad),
+            )
+            .unwrap();
+            assert!(bundle.recent_turns.is_empty() && bundle.active_prompt.is_none());
+            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
         }
         let second = fs::read_to_string(&primary)
             .unwrap()

@@ -1536,20 +1536,28 @@ fn the_launch_request_survives_a_second_limit_without_replacing_a_recorded_turn(
     )
     .unwrap();
     let request = "Review the tests.";
-    let mut answered = bundle.clone();
-    answered.recent_turns.push(vapor_proto::PublicTurn {
-        role: "assistant".into(),
-        text: "Tests passed.".into(),
-    });
-    answered.last_final_answer_index = Some(0);
-    assert!(!recap::keep_launch_request(&mut answered, Some(request), dir.path()).unwrap());
-    assert!(answered.active_prompt.is_none());
-
-    let mut recorded = bundle.clone();
-    recorded.active_prompt = Some("A later request".into());
-    assert!(!recap::keep_launch_request(&mut recorded, Some(request), dir.path()).unwrap());
-    assert_eq!(recorded.active_prompt.as_deref(), Some("A later request"));
-    assert!(recorded.background_note.is_none());
+    let turn = |role: &str, text: &str| vapor_proto::PublicTurn {
+        role: role.into(),
+        text: text.into(),
+    };
+    // A session that was opened again starts in a conversation with older answers.
+    let earlier = [turn("user", "Fix the build."), turn("assistant", "Fixed.")];
+    let on_record = |later: &[vapor_proto::PublicTurn], answer: Option<usize>| {
+        let mut bundle = bundle.clone();
+        bundle.recent_turns = [&earlier[..], later].concat();
+        bundle.last_final_answer_index = answer;
+        bundle.active_prompt = Some("Fix the build.".into());
+        let missing = recap::keep_launch_request(&mut bundle, Some(request), dir.path()).unwrap();
+        let named = bundle.active_prompt.as_deref() == Some(request);
+        assert_eq!(missing, named);
+        assert_eq!(missing, bundle.background_note.is_some());
+        !missing
+    };
+    assert!(!on_record(&[], Some(1)));
+    assert!(on_record(&[turn("user", request)], Some(1)));
+    assert!(on_record(&[turn("user", "A later request")], Some(1)));
+    let done = [turn("user", request), turn("assistant", "Tests passed.")];
+    assert!(on_record(&done, Some(3)));
 
     let mut private = bundle.clone();
     private.source_provider = ProviderKind::Antigravity;

@@ -4896,10 +4896,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                     ProviderKind::Antigravity => None,
                 };
-                // Nothing was cut off after an answer, even one from before this client.
-                let finished = answered.is_some();
+                let was_answered = answered.is_some();
                 let mut completed =
                     answered.filter(|turn| turn.at_ms >= unix_ms(active.started_at));
+                // Only the first client received the launch arguments. A later
+                // submission or a completed answer ends that request.
+                let launch_request = context.initial_goal.filter(|_| {
+                    !adopted
+                        && self.restore.is_none()
+                        && rotation.swap_epoch() == SwapEpoch(0)
+                        && router.enters() + active.enters_written.get() == 0
+                        && !warning
+                        && completed.is_none()
+                        && !agy_answer
+                });
+                // Nothing was cut off after an answer, even one from before this client. Only
+                // the request that this client was started with can still be missing in its file.
+                let finished = completed.is_some() || (was_answered && launch_request.is_none());
                 if codex_limit
                     && transcript_failure_id.is_none()
                     && let Some(observed) = &mut limit.codex_limit
@@ -5234,18 +5247,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                 let enters_before = router.enters() + active.enters_written.get();
                 let input_before_walk = selection.generation;
-                let first_client =
-                    !adopted && self.restore.is_none() && rotation.swap_epoch() == SwapEpoch(0);
                 let evidence = WalkEvidence {
-                    // Only the first client received the launch arguments. A later
-                    // submission or a completed answer ends that request.
-                    launch_request: context.initial_goal.filter(|_| {
-                        first_client
-                            && enters_before == 0
-                            && !warning
-                            && completed.is_none()
-                            && !agy_answer
-                    }),
+                    launch_request,
                     agy_snapshot: agy_snapshot.as_ref(),
                     forward: prior,
                     checkpoint: limit.checkpoint.as_ref(),
@@ -5386,6 +5389,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continuation.client_replaced(unix_ms(active.started_at));
                     followup.client_replaced(unix_ms(active.started_at), selection.generation);
                     pending_handoff = None;
+                    let mut notice = tracker.notice().take();
+                    if matches!(&delivery, SwitchDelivery::Handoff { bundle, .. }
+                        if stage::left_unread(bundle))
+                    {
+                        notice = Some(Status::needs_you(
+                            AttentionKind::Error,
+                            "Vapor could not read the conversation that the limit stopped. Tell the new client what to do next.",
+                        ));
+                    }
                     if let SwitchDelivery::Handoff { bundle, submission } = delivery
                         && selection.current()
                     {
@@ -5426,6 +5438,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Instant::now(),
                         self.config.pace,
                     );
+                    *tracker.notice() = notice;
                     view = ScreenView::read(&active);
                     judged_progress = active.native_progress;
                 } else {
@@ -6133,11 +6146,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 &mut last_osc_status,
             )?;
             // A person who is typing, or a turn that is running, has taken it from here.
+            let person_types = typed_ago.is_some_and(|ago| ago < Duration::from_secs(2));
             if (tracker.hold_kind() == Some(AttentionKind::Error) || tracker.wrapper_question())
-                && (tracker.is_working()
-                    || typed_ago.is_some_and(|ago| ago < Duration::from_secs(2)))
+                && (tracker.is_working() || person_types)
             {
                 tracker.set_hold(None);
+            }
+            if person_types {
+                *tracker.notice() = None;
             }
 
             let at_empty_prompt = view.at_empty_prompt
@@ -6364,7 +6380,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             Err(_) => inbox.write_failed(),
                         }
                     }
-                    InboxAction::Settled { id, outcome } => (link.settle)(id, outcome),
+                    InboxAction::Settled { id, outcome } => {
+                        if outcome == vapor_proto::InboxSettle::SENT
+                            && id.starts_with(vapor_proto::session_input::INBOX_REF)
+                        {
+                            *tracker.notice() = None;
+                        }
+                        (link.settle)(id, outcome);
+                    }
                     InboxAction::Nothing => {}
                 }
             }

@@ -1957,6 +1957,29 @@ mod tests {
     }
 
     #[test]
+    fn at_a_limit_an_open_question_waits_for_the_person_and_a_running_agent_does_not() {
+        let path = std::env::temp_dir().join(format!("vapor-asks-{}.jsonl", rand::random::<u64>()));
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"c","arguments":{"questions":[{"title":"Which target?"}]}}});
+        let agent = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","agent_thread_id":"one","kind":"interacted","id":"call"}}});
+        for (event, waits) in [(ask, true), (agent, false)] {
+            // The second length puts the event before both windows.
+            for length in [10, EXPANDED_TAIL_BYTES + 1] {
+                let log = lines(&[
+                    json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+                    json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the build"}}),
+                    event.clone(),
+                    json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"build","output":"x".repeat(length)}}),
+                    json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}),
+                ]);
+                fs::write(&path, log).unwrap();
+                let window = read_limit_tail(ProviderKind::Codex, &path).unwrap();
+                assert_eq!(window.asks_person(), waits, "{length}");
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn unrelated_completion_cannot_review_an_answer_while_another_agent_is_still_active() {
         let agent = |id: &str, kind: &str| json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","agent_thread_id":id,"kind":kind,"id":"call"}}});
         let finish = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"I am waiting on review."}});

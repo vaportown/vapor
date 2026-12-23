@@ -628,7 +628,7 @@ pub struct HandoffSource<'a> {
     pub previous: Option<&'a HandoffBundle>,
 }
 
-const UNREAD: &str = "Vapor could not read the earlier conversation. Only the last lines of its screen are in redacted_screen_tail.";
+pub(crate) const UNREAD: &str = "Vapor could not read the earlier conversation. Only the last lines of its screen are in redacted_screen_tail.";
 
 impl HandoffSource<'_> {
     /// The conversation can't be read. The client that wrote it knows it and goes on. Any other

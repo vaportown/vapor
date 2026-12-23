@@ -3393,26 +3393,76 @@ mod tests {
         assert_eq!(turns[1].text, "Finish testing.");
     }
 
+    /// The handoff after a limit in this conversation.
+    fn handoff_after(path: &Path, target: &AccountRecord) -> HandoffBundle {
+        ClaudeAdapter::build_session_handoff(
+            &SessionId("session".into()),
+            "/work",
+            &claude_account("claude:src", None),
+            target,
+            "The screen.",
+            path.parent().unwrap(),
+            HandoffSource {
+                path: Some(path),
+                action: HandoffAction::Resume,
+                previous: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_conversation_that_nobody_can_read_goes_on_only_in_the_client_that_wrote_it() {
+        let dir = test_dir();
+        let gone = dir.join("gone.jsonl");
+        let claude = claude_account("claude:dst", None);
+        let mut codex = claude.clone();
+        codex.provider = ProviderKind::Codex;
+        for (target, waits) in [(claude, false), (codex, true)] {
+            let bundle = handoff_after(&gone, &target);
+            assert!(bundle.recent_turns.is_empty() && bundle.active_prompt.is_none());
+            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
+            assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
+            assert_eq!(
+                crate::stage::is_recap_prompt(&bundle.continuation_prompt),
+                waits
+            );
+            assert_eq!(crate::stage::left_unread(&bundle), waits);
+        }
+    }
+
+    #[test]
+    fn a_damaged_letter_or_a_full_disk_costs_no_request() {
+        let dir = test_dir();
+        let path = dir.join("conversation.jsonl");
+        let mut rows =
+            br#"{"type":"user","message":{"role":"user","content":"Fix the caf"#.to_vec();
+        rows.push(0xe9);
+        rows.extend_from_slice(b" menu.\"}}\n");
+        fs::write(&path, rows).unwrap();
+        let target = claude_account("claude:dst", None);
+        let bundle = handoff_after(&path, &target);
+        assert_eq!(
+            bundle.active_prompt.as_deref(),
+            Some("Fix the caf\u{fffd} menu.")
+        );
+        let copy = bundle.staged_transcript_path.unwrap();
+        assert!(fs::read_to_string(copy).unwrap().contains("Fix the caf"));
+        // Nothing can be written where the copy goes.
+        fs::remove_dir_all(dir.join("staged-transcripts")).unwrap();
+        fs::write(dir.join("staged-transcripts"), "").unwrap();
+        let bundle = handoff_after(&path, &target);
+        assert!(bundle.active_prompt.is_some() && bundle.staged_transcript_path.is_none());
+        assert!(!bundle.continuation_prompt.contains(crate::stage::UNREAD));
+    }
+
     /// What the next client is told to go on with when a limit ends these rows.
     fn goes_on_with(rows: &[Value]) -> String {
         let dir = test_dir();
         let path = dir.join("conversation.jsonl");
         let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
         fs::write(&path, rows).unwrap();
-        let bundle = ClaudeAdapter::build_session_handoff(
-            &SessionId("session".into()),
-            "/work",
-            &claude_account("claude:src", None),
-            &claude_account("claude:dst", None),
-            "",
-            &dir,
-            HandoffSource {
-                path: Some(&path),
-                action: HandoffAction::Resume,
-                previous: None,
-            },
-        )
-        .unwrap();
+        let bundle = handoff_after(&path, &claude_account("claude:dst", None));
         let typed = &bundle.continuation_prompt;
         assert!(
             typed.contains("Resume only the interrupted request"),
