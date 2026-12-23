@@ -13,16 +13,18 @@
 //! client and carries on supervising it.
 //!
 //! The new release is asked first, in a separate process, whether it accepts this
-//! message's protocol, so an older or broken release is never given the terminal.
+//! message's protocol and can list the logins, so an older or broken release is never given
+//! the terminal. Once a release has it, the client runs on whatever else goes wrong: what
+//! the new program can't find out, it takes from the message, and tries again later.
 
-use crate::client::ReportCarry;
+use crate::client::{ReportCarry, VaporClient};
 use crate::host_tty::HostCarry;
 use crate::session_approval::ReviewRoute;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use vapor_core::contracts::SpawnSpec;
-use vapor_proto::{AccountId, Lease, ProviderKind, SessionId};
+use vapor_core::contracts::{PoolTransport as _, SpawnSpec};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, Lease, ProviderKind, SessionId};
 
 /// The variable naming the pipe that holds the message, in the new program.
 pub(crate) const HANDOVER_ENV: &str = "VAPOR_HANDOVER_FD";
@@ -35,6 +37,10 @@ pub(crate) const PROTOCOL: u32 = 1;
 
 /// The longest message a new program reads.
 const MAX_MESSAGE: usize = 4096;
+
+/// The folder of a login that nobody could name. Nothing is ever found below it, so the
+/// session follows no records, rather than those of another login.
+pub(crate) const UNKNOWN_FOLDER: &str = "/dev/null";
 
 /// Tests and qualification name the program to move to, in place of the installed
 /// release. Debug builds only.
@@ -76,9 +82,21 @@ fn program_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Whether a protocol is one this build reads: the answer to [`CHECK_COMMAND`].
+/// Whether a protocol is one this build reads. A yes to [`CHECK_COMMAND`] also needs
+/// [`lists_logins`].
 pub(crate) fn accepts(protocol: &str) -> bool {
     protocol.trim().parse::<u32>().ok() == Some(PROTOCOL)
+}
+
+/// Whether the logins can be read now. The session that asks draws nothing until it has the
+/// answer. After a no it stays where it is, and asks again later.
+pub(crate) fn lists_logins() -> bool {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let logins = VaporClient::from_env().and_then(|daemon| daemon.list_accounts());
+        let _ = tell.send(logins.is_ok());
+    });
+    told.recv_timeout(Duration::from_secs(2)) == Ok(true)
 }
 
 /// How a permission prompt is owned, as the message spells it.
@@ -117,6 +135,9 @@ pub(crate) struct ClientCarry {
     pub program: String,
     pub cwd: String,
     pub home: Option<String>,
+    /// The folder of the login that the client runs with. Version 0.7 doesn't name it.
+    #[serde(default = "unknown_folder")]
+    pub config_dir: Option<String>,
     pub started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -129,6 +150,10 @@ pub(crate) struct ClientCarry {
     pub review_route: RouteCarry,
     pub resumed: Option<String>,
     pub forks: bool,
+}
+
+fn unknown_folder() -> Option<String> {
+    Some(UNKNOWN_FOLDER.into())
 }
 
 impl ClientCarry {
@@ -168,6 +193,27 @@ pub(crate) struct Handover {
     /// Harnesses the session saw at a limit, and when each limit lifts (Unix seconds).
     #[serde(default)]
     pub limited: std::collections::BTreeMap<AccountId, u64>,
+}
+
+impl Handover {
+    /// The client's login as far as this message knows it, for when Vapor doesn't list it.
+    pub(crate) fn login(&self) -> AccountRecord {
+        let name = &self.account_id.0;
+        AccountRecord {
+            facets: Default::default(),
+            id: self.account_id.clone(),
+            label: name.split_once(':').map_or(&**name, |(_, own)| own).into(),
+            provider: self.client.provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: self.client.config_dir.clone(),
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    }
 }
 
 impl std::fmt::Debug for Handover {
@@ -321,6 +367,7 @@ mod tests {
                 program: "codex".into(),
                 cwd: "/tmp".into(),
                 home: Some("/tmp/home".into()),
+                config_dir: None,
                 started_at_ms: 5,
                 model: Some("gpt-6.1-terra".into()),
                 explicit_id: None,
@@ -342,10 +389,7 @@ mod tests {
         let back: Handover = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back.swap_epoch, 2);
         assert_eq!(back.client.model, handover.client.model);
-        let mut older = serde_json::to_value(&handover.client).unwrap();
-        older.as_object_mut().unwrap().remove("model");
-        let client: ClientCarry = serde_json::from_value(older).unwrap();
-        assert!(client.model.is_none());
+        assert_eq!(back.login().config_dir, None);
         assert_eq!(
             back.client.spec().env,
             [("HOME".into(), "/tmp/home".into())]
@@ -355,6 +399,27 @@ mod tests {
             ReviewRoute::Native
         );
         assert!(!format!("{back:?}").contains("secret-key"));
+    }
+
+    /// A session's program can't change before it moves, so every later release has to read
+    /// what version 0.7.84 writes.
+    #[test]
+    fn a_message_from_an_earlier_version_can_still_be_read() {
+        let message = r#"{"protocol":1,"from_version":"0.7.84","session_id":"vapor-1-2",
+            "master_fd":9,"child_pid":42,"lease":{"token":3,"session_id":"vapor-1-2",
+            "host_id":"local","account_id":"claude:work","provider":"claude","tier":"frontier",
+            "acquired_at_secs":1,"expires_at_secs":2},"account_id":"claude:work","swap_epoch":2,
+            "client":{"provider":"claude","program":"claude","cwd":"/tmp","home":null,
+            "started_at_ms":5,"explicit_id":null,"native_id":"abc","collect":true,
+            "index_metadata":true,"modes":[27],"review_route":"native","resumed":null,
+            "forks":false},"host":{"attrs":[1],"modes":[27]},"reports":{"wrapper":["w","s"],
+            "session_token":["t","s"],"enrollment":["a","b",1,2]},"access_key":"key",
+            "limited":{"claude:home":7}}"#;
+        let handed: Handover = serde_json::from_str(message).unwrap();
+        let login = handed.login();
+        assert_eq!((&*login.id.0, &*login.label), ("claude:work", "work"));
+        assert_eq!(login.config_dir.as_deref(), Some(UNKNOWN_FOLDER));
+        assert!(!Path::new(UNKNOWN_FOLDER).is_dir());
     }
 
     #[test]
