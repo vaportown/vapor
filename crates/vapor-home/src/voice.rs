@@ -60,9 +60,10 @@ pub enum State {
     /// [`Voice::cancel`] is a no.
     Asking,
     Listening,
-    /// The microphone is closed, and the program waits for [`Voice::resume`].
+    /// The microphone closes 0.15 seconds after the key, so that the last syllable gets in, and
+    /// the program waits for [`Voice::resume`].
     Paused,
-    /// The microphone is closed, and the last words are on their way.
+    /// The microphone closes in the same way, and the last words are on their way.
     Finishing,
 }
 
@@ -708,8 +709,9 @@ impl Voice {
         }
     }
 
-    /// Close the microphone and hand over the last words. [`Heard::Over`] comes after them, or
-    /// [`Heard::Failed`], within a few seconds. When nothing listens, nothing follows.
+    /// Close the microphone and hand over the last words. [`Heard::Over`] comes after them. When
+    /// the recognizer says nothing for a second and a half, the draft becomes words, and
+    /// [`Heard::Failed`] comes. When nothing listens, nothing follows.
     pub fn finish(&self) {
         let mut talk = self.talk();
         match talk.now.state {
