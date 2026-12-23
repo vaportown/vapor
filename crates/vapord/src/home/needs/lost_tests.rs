@@ -284,3 +284,54 @@ async fn the_item_stays_when_rex_cant_open_the_sessions() {
     look(&state).await;
     assert_eq!(needs::read(&state), [item]);
 }
+
+/// A refusal is an answer: nothing opened. The item is all that names the session, so it has to
+/// go on naming it.
+#[tokio::test]
+async fn a_session_that_rex_refuses_to_open_stays_in_the_item() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    lose_two(&state);
+    let refused = reference(&state.get_task("two").unwrap().session_id.unwrap());
+    let (asked, mut opened) = tokio::sync::watch::channel(0);
+    let _rex = fake.serve(groups(), move |ask| {
+        let mut reply = willing(ask)?;
+        if ask["run"] == "open" {
+            asked.send_modify(|opened| *opened += 1);
+            if ask["key"] == *refused {
+                // The group has as many tabs as Rex takes.
+                return Some(json!({"no": "too many windows code=conflict status=409"}));
+            }
+            reply["done"]["block"] = json!(format!("b-{}", ask["key"].as_str().unwrap()));
+        }
+        Some(reply)
+    });
+    until(&state, Rex::Connected).await;
+    look(&state).await;
+    let item = needs::read(&state).remove(0);
+    assert_eq!(press(&state, &item, REOPEN).await, Ok(HomeReply::Done));
+    // The answer holds the lock until it is carried out.
+    opened.wait_for(|opened| *opened == 2).await.unwrap();
+    drop(state.ended_with_rex().lock().await);
+
+    look(&state).await;
+    let words = "1 session ended with Rex. Reopen it, Dismiss";
+    assert_eq!(shown(&state), [words]);
+}
+
+/// The worktree of a merged change is gone, or a drive isn't there.
+#[tokio::test]
+async fn a_session_whose_folder_is_gone_says_so_and_stays_as_it_was() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    lose_two(&state);
+    change(&state, "one", |task| task.cwd = "/no/such/folder".into());
+    let before = state.get_task("one");
+    let rex = serve(&fake);
+    until(&state, Rex::Connected).await;
+    let opened = actions::reopen(&state, "one", "by hand", None).await;
+    let words = "There is no folder /no/such/folder.";
+    assert_eq!(opened.map_err(|no| no.1), Err(words.to_owned()));
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    assert_eq!(state.get_task("one"), before);
+}
