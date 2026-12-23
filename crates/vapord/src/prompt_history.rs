@@ -496,6 +496,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_session_cannot_read_chapters_or_summaries_with_the_persons_token() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_host_id(vapor_proto::HostId("fixture".into()));
+        state.set_local_token("local-test".into());
+        let pid = std::process::id();
+        let session = vapor_proto::SessionId("pane".into());
+        state
+            .register_wrapper(&session, Some(state.host_id()), pid)
+            .await
+            .unwrap();
+        let app = crate::http::router(state);
+        let query = json!({"host_id":"fixture","tasks":[{"task_id":"focus","session_id":"pane"}]});
+        for peer in [Peer::Process(pid), Peer::Unknown] {
+            let chapters =
+                Request::get("/v1/history/chapters?host_id=fixture&task_id=focus&session_id=pane");
+            let summaries = Request::post("/v1/history/session-summaries")
+                .header(header::CONTENT_TYPE, "application/json");
+            for (request, body) in [
+                (chapters, Body::empty()),
+                (summaries, Body::from(query.to_string())),
+            ] {
+                let request = request
+                    .extension(ConnectInfo(peer))
+                    .header(header::AUTHORIZATION, "Bearer local-test")
+                    .body(body)
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn forgetting_restores_the_first_title_and_keeps_a_later_name_after_restart() {
         use crate::home::sessions;
         use crate::state::rex_panes::NAMED;
