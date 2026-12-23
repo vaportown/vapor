@@ -49,7 +49,7 @@ def shared(home):
     me.sees("has its own instructions", "Use them", within=60)
     me.picture("asks")
     home.check((ben / "CLAUDE.md").read_text() == WORK_RULES, "the instructions changed before the person said so")
-    me.tap("Use them")
+    me.tap("Use them", row=-1)  # The item's text names the answer, too.
     until(lambda: (ben / "skills/review/SKILL.md").exists(), "the other login doesn't get the first one's skill")
     home.check((ben / "CLAUDE.md").read_text() == RULES, "the other login has other instructions")
     home.check((ben / "before-sharing/CLAUDE.md").read_text() == WORK_RULES, "its own instructions aren't kept")
