@@ -19,12 +19,14 @@ Install Vapor on the machine running Rex and your coding client. Sign in through
 
 ### Install by hand
 
-The installer fetches a [published release](https://github.com/vaportown/vapor/releases) for Apple silicon Macs or Linux on x86-64 or ARM64. To try the screen in this checkout, [build from source](#build-from-source).
+The installer fetches a [published release](https://github.com/vaportown/vapor/releases) for Apple silicon Macs or Linux on x86-64 or ARM64. To run this checkout instead, [build from source](#build-from-source).
 
 ```sh
 (setup=$(curl -fsSL https://vapor.town/install.sh) &&
   sh -c "${setup:?}" sh --open)
 ```
+
+The installer checks the release against the withdrawal list from vapor.town. If it can't read the list, try again later. It downloads the archive and its SHA-256 checksum over HTTPS and checks that they match. The first install relies on those checks. Later, `vapor update` verifies the release manifest's signature.
 
 The default install directory is `~/.local/bin`. If your shell cannot find Vapor, run `export PATH="$HOME/.local/bin:$PATH"` and try `vapor --version`.
 
@@ -46,7 +48,7 @@ A harness is a client profile Vapor can use to start a session. Two profiles sig
 
 ### Start a session
 
-Open a Rex pane in your project folder and run `vapor`. In the Rex screen, press Tab to choose a client, model, and effort. Check the folder under the prompt before pressing Enter. Rex keeps the order of your groups, tabs, and panes.
+Open a Rex pane in your project folder and run `vapor`. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. In the Rex screen, press Tab to choose a client, model, and effort. Check the folder under the prompt before pressing Enter. Rex keeps the order of your groups, tabs, and panes.
 
 - **Needs you** shows the first request, and as many as fit in a large window. From 100 columns on, point at one to see its whole text in a preview. Read it before sending an answer. If Vapor cannot identify the choices, open the pane. You can also [answer a question from another terminal](docs/notifications.md).
 - **Sessions** lets you return to a pane or [search titles and chapter summaries](docs/prompt-history.md).
@@ -74,7 +76,7 @@ cargo build --locked --bin vapor --bin vapord
 ./target/debug/vapor --help
 ```
 
-This checkout includes a preview of the Rex screen. With a matching local daemon, run `./target/debug/vapor home` in Rex to open it directly. A published release can have a different start screen.
+With a daemon of the same version running, `./target/debug/vapor --here` opens the screen in the Rex pane you are in.
 
 Read [the product spec](SPEC.md) for the behavior under test and [the contributor guide](AGENTS.md) for crate ownership, verification, and landing.
 

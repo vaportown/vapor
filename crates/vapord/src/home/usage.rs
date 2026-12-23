@@ -3,28 +3,51 @@
 
 //! What is left on each login, the forecast, and login maintenance.
 
+mod acts;
 mod rows;
+
+pub(crate) use acts::{act, add};
 
 use super::{No, Reply};
 use crate::state::DaemonState;
-use std::sync::Mutex;
+use rows::Facts;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use vapor_core::ranking::{
     account_limit_until, leaves_reserve, lifts_at, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
-use vapor_proto::home::{Client, HomeReply, LoginAct, Outlook, Refusal, Usage};
+use vapor_proto::home::{Change, Changed, HomeReply, Outlook, Refusal, Secs, Usage};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
-    ProviderKind,
+    ProviderKind, UsageSnapshot,
 };
+
+/// The history that the speeds and the forecast look at.
+const LOOK: Secs = 7 * 24 * 3_600;
 
 /// What the daemon remembers about usage from one read to the next.
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
     same_client: AtomicBool,
-    /// What a screen got last.
-    shown: Mutex<Option<Usage>>,
+    /// When each reset that a Codex login has banked expires.
+    banked: Mutex<BTreeMap<AccountId, Vec<Option<Secs>>>>,
+    /// What was changed last about each login, or nothing until the event log has been read.
+    changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
+    shown: Mutex<Option<Shown>>,
+}
+
+/// What a screen got last, and what it was made of.
+#[derive(Debug)]
+struct Shown {
+    facts: Facts,
+    minute: Secs,
+    usage: Usage,
+}
+
+fn lock<T>(notes: &Mutex<T>) -> MutexGuard<'_, T> {
+    notes.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Notes {
@@ -37,33 +60,110 @@ impl Notes {
     pub(crate) fn keep_same_client(&self, on: bool) -> bool {
         self.same_client.swap(on, Ordering::Relaxed)
     }
+
+    /// Codex names these with each reading, the one that expires first at the start.
+    pub(crate) fn bank(&self, id: &AccountId, resets: Vec<Option<Secs>>) {
+        lock(&self.banked).insert(id.clone(), resets);
+    }
+
+    /// A claim used the first one.
+    pub(crate) fn spend(&self, id: &AccountId) {
+        if let Some(resets) = lock(&self.banked).get_mut(id).filter(|all| !all.is_empty()) {
+            resets.remove(0);
+        }
+    }
+
+    /// The event log has another change of a login.
+    pub(crate) fn read_changes_again(&self) {
+        *lock(&self.changed) = None;
+    }
 }
 
+/// What the person or a session did with each login last.
+fn changes(state: &DaemonState) -> BTreeMap<AccountId, Change> {
+    const TYPES: [(&str, Changed); 4] = [
+        ("harness.added", Changed::Added),
+        ("harness.held", Changed::Held),
+        ("harness.released", Changed::Resumed),
+        ("harness.signed_in", Changed::SignedIn),
+    ];
+    let mut changed = lock(&state.usage_notes().changed);
+    if let Some(known) = &*changed {
+        return known.clone();
+    }
+    let db = state.vapor_store().map_err(|e| e.to_string());
+    let newest = db.and_then(|db| db.newest_harness_changes(&TYPES.map(|(name, _)| name)));
+    let found = newest.unwrap_or_else(|error| {
+        eprintln!("vapord: could not read who changed the logins: {error}");
+        BTreeMap::new()
+    });
+    let found = found.into_iter().filter_map(|(id, change)| {
+        let mut types = TYPES.into_iter();
+        let (_, what) = types.find(|(name, _)| *name == change.event_type)?;
+        let change = Change {
+            what,
+            by: change.session,
+            at: change.at_secs,
+        };
+        Some((AccountId(id), change))
+    });
+    changed.insert(found.collect()).clone()
+}
+
+/// Adds a meter to the login's history, which the speeds and the forecast come from.
+pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &UsageSnapshot) {
+    let (writer, id, usage) = (state.clone(), id.clone(), usage.clone());
+    let keep = move || {
+        let db = writer.vapor_store().map_err(|e| e.to_string())?;
+        db.keep_usage_reading(&id, &usage)
+    };
+    if let Ok(Err(error)) = crate::blocking::run(keep).await {
+        eprintln!("vapord: could not save a usage reading: {error}");
+    }
+}
+
+/// The screen asks many times a second while sessions work. The history is read again when a
+/// login changed, and once a minute for the time that passed.
 pub(crate) fn read(state: &DaemonState) -> Usage {
     let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
     let same_client = notes.same_client();
-    let accounts = state.logins_now(now);
-    let mut shown = notes.shown.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(accounts) = accounts else {
-        // Without the logins, the help for a new person would be wrong.
-        let last = shown.clone().unwrap_or(Usage {
-            outlook: Outlook::NotRead,
-            logins: Vec::new(),
-            same_client,
-        });
-        return Usage {
-            same_client,
-            ..last
-        };
-    };
-    let (outlook, logins) = rows::read(&accounts, crate::missions::any_active(state), now);
-    let usage = Usage {
-        outlook: steady(shown.take().map(|last| last.outlook), outlook, now),
-        logins,
+    let facts = state.logins_now(now).map(|rows| Facts {
+        rows,
+        trouble: state.usage_trouble().all(),
+        banked: lock(&notes.banked).clone(),
+        changed: changes(state),
+        claims: state.auto_claim_flag().load(Ordering::Relaxed),
+        reserve: crate::missions::any_active(state),
         same_client,
+    });
+    let minute = now / 60;
+    let mut shown = lock(&notes.shown);
+    let last = match (shown.take(), facts) {
+        (Some(last), Some(facts)) if last.facts == facts && last.minute == minute => last,
+        (last, Some(facts)) => {
+            let db = state.vapor_store().map_err(|e| e.to_string());
+            let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK)));
+            let mut usage = facts.read(&history.unwrap_or_default(), now);
+            let before = last.map(|last| last.usage.outlook);
+            usage.outlook = steady(before, usage.outlook, now);
+            Shown {
+                facts,
+                minute,
+                usage,
+            }
+        }
+        (Some(last), None) => last,
+        // Without the logins, the help for a new person would be wrong.
+        (None, None) => {
+            return Usage {
+                outlook: Outlook::NotRead,
+                logins: Vec::new(),
+                curve: None,
+                same_client,
+            };
+        }
     };
-    *shown = Some(usage.clone());
-    usage
+    shown.insert(last).usage.clone()
 }
 
 /// Saves whether a session stays with its client at a limit. It also holds for sessions that
@@ -78,15 +178,6 @@ pub(crate) async fn set_same_client(state: &DaemonState, on: bool) -> Reply {
     }
     super::touch(state);
     Ok(HomeReply::Done)
-}
-
-pub(crate) async fn act(_state: &DaemonState, _id: String, _act: LoginAct) -> Reply {
-    Err(No::not_built())
-}
-
-/// Opens the sign-in that adds a login for `client`.
-pub(crate) async fn add(_state: &DaemonState, _client: Client) -> Reply {
-    Err(No::not_built())
 }
 
 /// The logins that hold the managers' reserve on this host, or `None` while no mission is
@@ -258,9 +349,9 @@ mod tests {
         assert_eq!(room(&[held], &[]), empty(Some(NOW + 500)));
     }
 
-    /// Whether a session that asks for a login of Claude Code gets one, of any client.
-    async fn gets_a_login(state: &DaemonState) -> bool {
-        let request = AcquireLeaseRequest {
+    /// A session of Claude Code that may move to another client asks for a login.
+    pub(super) fn request(state: &DaemonState) -> AcquireLeaseRequest {
+        AcquireLeaseRequest {
             session_id: SessionId("one".into()),
             host_id: state.host_id().clone(),
             provider: ProviderKind::Claude,
@@ -270,25 +361,38 @@ mod tests {
             allow_cross_provider: true,
             has_queued_images: false,
             ttl_secs: 60,
-        };
-        let lease = state.acquire_lease(request).await.unwrap();
+        }
+    }
+
+    async fn gets_a_login(state: &DaemonState) -> bool {
+        let lease = state.acquire_lease(request(state)).await.unwrap();
         if let Some(lease) = &lease {
             state.release_lease(lease.token).await.unwrap();
         }
         lease.is_some()
     }
 
+    /// A daemon that finds in `dir` what the one before it saved there.
+    fn start(dir: &crate::TempDir) -> DaemonState {
+        let path = Some(dir.join("pool.json"));
+        DaemonState::load_or_new(Default::default(), path, None).unwrap()
+    }
+
+    /// The only login, which had this much left when it was read `ago` seconds ago.
+    fn only(left: u16, ago: u64) -> AccountRecord {
+        let now = DaemonState::now_secs();
+        let mut row = login("only", left, 0);
+        let usage = row.usage.as_mut().unwrap();
+        usage.observed_at_secs = now - ago;
+        usage.weekly.as_mut().unwrap().resets_at_secs = Some(now + 90_000);
+        row
+    }
+
     #[tokio::test]
     async fn a_session_leaves_the_last_tenth_to_managers_while_a_mission_goes_on() {
         let dir = crate::TempDir::new("vapord-reserve");
-        let path = Some(dir.join("pool.json"));
-        let state = DaemonState::load_or_new(Default::default(), path, None).unwrap();
-        let now = DaemonState::now_secs();
-        let mut tenth = login("tenth", 1_000, 0);
-        let usage = tenth.usage.as_mut().unwrap();
-        usage.observed_at_secs = now;
-        usage.weekly.as_mut().unwrap().resets_at_secs = Some(now + 90_000);
-        state.upsert_account(tenth).await.unwrap();
+        let state = start(&dir);
+        state.upsert_account(only(1_000, 0)).await.unwrap();
         for active in [false, true, false] {
             state.mission_memory().note(active, 0);
             assert_eq!(gets_a_login(&state).await, !active);
@@ -296,13 +400,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_row_has_the_speed_of_the_kept_readings_and_the_newest_trouble() {
+        let dir = crate::TempDir::new("vapord-readings");
+        let state = start(&dir);
+        assert_eq!(read(&state).outlook, Outlook::NotSetUp);
+        let before = only(5_000, 7_200);
+        keep_reading(&state, &before.id, before.usage.as_ref().unwrap()).await;
+        state.upsert_account(only(4_000, 0)).await.unwrap();
+        drop(state);
+        let state = start(&dir);
+        let row = || read(&state).logins.remove(0);
+        // Ten points in two hours.
+        assert_eq!((row().speed, row().trouble), (Some(50), None));
+        let why = "Codex took too long to answer".to_owned();
+        let found = BTreeMap::from([(before.id, why.clone())]);
+        state.usage_trouble().note(found, None);
+        assert_eq!(row().trouble, Some(why));
+    }
+
+    #[tokio::test]
     async fn a_session_stays_with_its_client_when_the_person_says_so() {
         let dir = crate::TempDir::new("vapord-same-client");
         let path = dir.join("pool.json");
-        let start = || {
-            let path = Some(path.clone());
-            DaemonState::load_or_new(Default::default(), path, None).unwrap()
-        };
+        let start = || start(&dir);
         // No Claude login has room, and one of Codex has.
         let moves = gets_a_login;
         let state = start();

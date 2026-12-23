@@ -3343,9 +3343,19 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 spec.argv.clear();
                 spec
             })
+            .with_event_callback(move |event| {
+                if matches!(
+                    event,
+                    PoolEvent::LimitHit {
+                        resolved_by_reset: true,
+                        ..
+                    }
+                ) {
+                    writeln!(&reset, "restored").unwrap();
+                }
+            })
             .with_claim_reset_callback(move |account| {
                 counted.fetch_add(1, Ordering::SeqCst);
-                writeln!(&reset, "restored").unwrap();
                 Some(ClaimResetResponse {
                     account_id: account.id.clone(),
                     provider: account.provider,
@@ -6999,10 +7009,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         } else {
             String::new()
         };
-        // B never reaches an editor. When B's lease is released, A resumes
-        // work and signals C to show its editor. Keep both pipes open until
-        // the runner has disposed of C, without typing into any client.
+        // Resume A during C's admission. Progress during the earlier lease
+        // request would now cancel the switch before C even starts.
         let release = recover.then(|| signal_fifo(&dir.join("release")));
+        let _started = recover.then(|| signal_fifo(&dir.join("third-started")));
         let _resumed = recover.then(|| signal_fifo(&dir.join("resumed")));
         let c = dir.join("third");
         let after_limit = if recover {
@@ -7011,12 +7021,12 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 &c,
                 &format!(
                     "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
-                     IFS= read -r ack < resumed || exit 12\n: > third-input\ncat '{idle}'\n\
+                     printf 'ready\\n' > third-started\nIFS= read -r ack < resumed || exit 12\n: > third-input\ncat '{idle}'\n\
                      dd bs=1 count=1 of=third-input 2>/dev/null\nexit 13\n"
                 ),
             );
             format!(
-                "exec 3<release\nIFS= read -r first <&3 || exit 14\n\
+                "exec 3<release\nIFS= read -r first <&3 || exit 14\nIFS= read -r start < third-started || exit 15\n\
                  cat '{working}'\n\
                  printf 'ready\\n' > resumed\nIFS= read -r second <&3 || exit 16\nexit 0"
             )

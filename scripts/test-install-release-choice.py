@@ -110,6 +110,10 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+if [ "$url" = 'https://vapor.town/api/update/check?product=vapor&version=0.7.7&channel=stable&os=linux&arch=x86_64&install=script' ]; then
+    printf '%s\n' '{"blocked":[]}' > "$out"
+    exit 0
+fi
 name="${url##*/}"
 echo "$name" >> "$TEST_CURL_LOG"
 if [ "$name" = "$TEST_FAIL" ]; then

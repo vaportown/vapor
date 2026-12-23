@@ -43,6 +43,8 @@ const ALL: [Which; 6] = [
 const READ: u64 = 1_000;
 /// What sessions say changes all the time. Nobody reads faster than this.
 const WORDS: u64 = 250;
+/// While the person works somewhere else, the screen may be hidden, or on a second display.
+const GLANCE: u64 = 2_000;
 /// The daemon hears which sessions are in view once that has stayed the same for so long.
 const LOOK: u64 = 100;
 
@@ -180,6 +182,8 @@ pub struct Screen {
     /// When words of sessions were drawn last, and when the newest ones are.
     words_at: u64,
     words_due: Option<u64>,
+    /// The terminal lost the focus, and nothing that the person did has come since.
+    elsewhere: bool,
 }
 
 #[derive(Debug)]
@@ -237,6 +241,7 @@ impl Screen {
             look: Look::default(),
             words_at: 0,
             words_due: None,
+            elsewhere: false,
         }
     }
 
@@ -736,7 +741,11 @@ impl Screen {
         self.ms = ms;
         // Keys that arrive together each act on what the one before them did.
         self.frame();
-        self.stale = !matches!(input, Input::Point { .. });
+        self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
+        self.elsewhere = matches!(input, Input::Focus(false));
+        if !self.elsewhere {
+            self.words_due = self.words_due.map(|_| self.words_at + WORDS);
+        }
         match input {
             Input::Key(key) => self.key(key),
             Input::Paste(text) => self.paste(&text),
@@ -750,6 +759,8 @@ impl Screen {
             }
             // What the terminal says about itself is for the painter.
             Input::Ink(_) | Input::Paper(_) | Input::NewColors | Input::Pictures => {}
+            // It only changes the pace.
+            Input::Focus(_) => {}
         }
     }
 
@@ -1019,7 +1030,8 @@ impl Screen {
     fn take_in(&mut self, ms: u64) {
         while let Some(event) = self.held.pop_front() {
             if self.away.is_none() && only_words(&event) {
-                self.words_due = Some(ms.max(self.words_at + WORDS));
+                let pace = if self.elsewhere { GLANCE } else { WORDS };
+                self.words_due = Some(ms.max(self.words_at + pace));
             } else {
                 (self.by_daemon, self.stale) = (true, true);
             }
