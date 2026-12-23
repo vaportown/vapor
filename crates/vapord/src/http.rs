@@ -67,6 +67,10 @@ struct AcquireLease {
     /// The session opens again while no login has room.
     #[serde(default)]
     at_limit: bool,
+    /// The session moves to the one login that it leaves in, and saw so many at work there.
+    /// Another computer doesn't hear how many there are.
+    #[serde(default)]
+    at_work: Option<u32>,
 }
 
 /// Request payload for `POST /v1/leases/renew`.
@@ -833,7 +837,10 @@ async fn acquire_lease(
     let lease = if ask.at_limit {
         state.acquire_at_limit(ask.lease, local).await
     } else {
-        state.acquire_from(ask.lease, local, ask.use_reserve).await
+        let at_work = ask.at_work.filter(|_| local);
+        state
+            .acquire_next(ask.lease, local, ask.use_reserve, at_work)
+            .await
     };
     lease.map(Json).map_err(internal_error)
 }

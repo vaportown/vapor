@@ -826,28 +826,6 @@ fn every_rule_turned_off_changes_some_case() {
     assert!(unseen.is_empty(), "no case notices {unseen:?}");
 }
 
-// [limit.switch] Several sessions get the same answer before one of them has gone.
-#[test]
-fn a_move_names_the_logins_that_are_as_good() {
-    let goes = |others: Vec<Login>| {
-        let own = week("A", 0.0, 110.0).door(Door::Refused(None));
-        let logins: Vec<_> = others.into_iter().chain([own]).collect();
-        let answer = at_limit(&on("A"), &logins, |_| Offered::Same, NOW);
-        let or: Vec<_> = answer.or.iter().map(|id| id.0.as_str()).collect();
-        format!("{}, or {}", say(&answer), or.join(" and "))
-    };
-    let (x, y) = (week("X", 40.0, 90.0), week("Y", 40.0, 80.0));
-    let g = week("G", 90.0, 20.0);
-    let others = vec![week("B", 40.0, 60.0), week("D", 40.0, 50.0), y.clone()];
-    assert_eq!(goes(others), "3 go to D, or B");
-    let others = vec![week("B", 5.0, 60.0), x.clone(), y, g.clone()];
-    assert_eq!(goes(others), "5 go to Y, or X");
-    let little = [("B", 5.0), ("D", 8.0), ("X", 9.0)];
-    let little = little.map(|(id, left)| week(id, left, 60.0));
-    assert_eq!(goes([&little[..], &[g]].concat()), "6 go to D, or B");
-    assert_eq!(goes(vec![x]), "5 go to X, or ");
-}
-
 // Each session that comes takes a part of what is left.
 #[test]
 fn twenty_sessions_spread_over_the_logins_with_room() {
@@ -973,34 +951,31 @@ proptest! {
         let full = |limit: &Option<QuotaWindow>| limit.as_ref().is_some_and(|limit| {
             limit.used.0 >= 9_900 && limit.resets_at_secs.is_none_or(|at| at > NOW)
         });
-        prop_assert!(answer.or.is_empty() || matches!(answer.step, Step::Move(_)));
-        for step in answer.or.into_iter().map(Step::Move).chain([answer.step]) {
-            if let Step::Move(id) | Step::Claim(id) = &step {
+        if let Step::Move(id) | Step::Claim(id) = &answer.step {
+            let login = find(id);
+            prop_assert!(login.door != Door::Shut);
+            if *id != session.login {
+                prop_assert!(session.switch_logins && !login.per_token);
+                prop_assert!(session.other_clients || login.client == session.client);
+                prop_assert!(some_offer(login) != Offered::Nothing);
+            }
+        }
+        match &answer.step {
+            Step::Move(id) => {
                 let login = find(id);
-                prop_assert!(login.door != Door::Shut);
-                if *id != session.login {
-                    prop_assert!(session.switch_logins && !login.per_token);
-                    prop_assert!(session.other_clients || login.client == session.client);
-                    prop_assert!(some_offer(login) != Offered::Nothing);
-                }
+                prop_assert!(*id != session.login);
+                prop_assert!(!full(&login.five_hour) && !full(&login.week) && !full(&login.model));
+                prop_assert!(!matches!(login.door, Door::Refused(until) if until.is_none_or(|at| at > NOW)));
             }
-            match &step {
-                Step::Move(id) => {
-                    let login = find(id);
-                    prop_assert!(*id != session.login);
-                    prop_assert!(!full(&login.five_hour) && !full(&login.week) && !full(&login.model));
-                    prop_assert!(!matches!(login.door, Door::Refused(until) if until.is_none_or(|at| at > NOW)));
-                }
-                Step::Claim(id) => {
-                    let login = find(id);
-                    let ends = login.week.as_ref().unwrap().resets_at_secs;
-                    prop_assert!(session.claim_resets && login.reset.is_some());
-                    prop_assert!(login.client != ProviderKind::Antigravity);
-                    prop_assert!(ends.is_none_or(|at| at > NOW + HOUR));
-                }
-                Step::Wait(Some((_, at))) => prop_assert!(*at > NOW),
-                Step::Stay | Step::StayWithOpus | Step::Wait(None) => {}
+            Step::Claim(id) => {
+                let login = find(id);
+                let ends = login.week.as_ref().unwrap().resets_at_secs;
+                prop_assert!(session.claim_resets && login.reset.is_some());
+                prop_assert!(login.client != ProviderKind::Antigravity);
+                prop_assert!(ends.is_none_or(|at| at > NOW + HOUR));
             }
+            Step::Wait(Some((_, at))) => prop_assert!(*at > NOW),
+            Step::Stay | Step::StayWithOpus | Step::Wait(None) => {}
         }
     }
 

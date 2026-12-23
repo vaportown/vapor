@@ -394,7 +394,6 @@ impl Watch {
             answer: Answer {
                 line: 8,
                 step: Step::Wait(None),
-                or: Vec::new(),
             },
             claim: None,
             out: out.collect(),
