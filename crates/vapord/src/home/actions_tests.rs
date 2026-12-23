@@ -124,30 +124,39 @@ async fn a_start_that_rex_refused_can_change_before_the_next_try() {
     assert_eq!(opens(&rex.lock().unwrap()).len(), 2);
 }
 
-#[tokio::test]
-async fn checking_the_wrapper_does_not_need_the_session_lock() {
-    let fake = FakeRex::new();
-    let state = daemon(&fake).await;
-    let rex = fake.serve(groups(), willing);
-    until(&state, Rex::Connected).await;
+/// Signal when the wrapper gets --version, even while the test holds the session lock.
+fn watch_version(state: &DaemonState) -> impl Future<Output = ()> {
     let home = state.effective_home_dir();
     let check = format!(
         "#!/bin/sh\ntest \"$1\" = --version || exit 1\n: > \"$0.checked\"\necho vapor {}\n",
         env!("CARGO_PKG_VERSION")
     );
     vapor_test_support::write_executable(home.join("vapor"), check, 0o755);
-    let turn = state.session_turn().lock().await;
-    let start = begin(&state, session("one", "Fix the build"));
-    tokio::pin!(start);
     let checked = home.join("vapor.checked");
-    tokio::select! {
-        result = &mut start => panic!("started without the lock: {result:?}"),
-        _ = async {
+    async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while !checked.exists() {
                 tokio::task::yield_now().await;
             }
-        } => {}
-        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("the version check waited for the lock"),
+        })
+        .await
+        .expect("the version check waited for the lock");
+    }
+}
+
+#[tokio::test]
+async fn checking_the_wrapper_does_not_need_the_session_lock() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let checked = watch_version(&state);
+    let turn = state.session_turn().lock().await;
+    let start = begin(&state, session("one", "Fix the build"));
+    tokio::pin!(start);
+    tokio::select! {
+        result = &mut start => panic!("started without the lock: {result:?}"),
+        () = checked => {}
     }
     assert!(opens(&rex.lock().unwrap()).is_empty());
     drop(turn);
@@ -997,7 +1006,13 @@ async fn a_start_that_rex_never_answered_goes_on_with_the_next_connection() {
 
     until(&state, Rex::Connecting).await;
     let mut events = state.subscribe();
+    let checked = watch_version(&state);
+    let turn = state.session_turn().lock().await;
     let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    checked.await;
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+    drop(turn);
     let task = |id: &str| state.get_task(id).unwrap();
     while task("one").rex_block.is_none() || ended(&task("old")).is_none() {
         events.recv().await.unwrap();

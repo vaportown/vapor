@@ -38,13 +38,6 @@ pub trait RexClient: Send + Sync {
 
     /// What a pane runs to start `vapor` with these arguments, on this daemon. It gets no
     /// session's ID.
-    fn vapor_command(&self, args: &[&str]) -> Vec<String> {
-        self.try_vapor_command(args).unwrap_or_else(|why| {
-            eprintln!("vapord: {why}");
-            vec!["/usr/bin/printf".into(), "%s\\n".into(), why.into()]
-        })
-    }
-
     fn try_vapor_command(&self, args: &[&str]) -> Result<Vec<String>, &'static str> {
         pane_command(sibling().as_deref(), None, args)
     }
