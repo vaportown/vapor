@@ -357,11 +357,13 @@ impl Frame {
             .or_else(|| self.rows.iter().position(|r| r.marked))
     }
 
-    /// The row that Enter is about. A search field and what it found can both have the
-    /// highlight, and Enter then means what it found.
+    /// Enter acts on a search result. The cursor stays in the search field even
+    /// when the selected tile is out of view and Enter has no target.
     pub fn target(&self) -> Option<usize> {
-        let on = |r: &Row| r.marked || r.cursor.is_some();
-        self.rows.iter().rposition(on)
+        self.rows.iter().rposition(|row| match row.region {
+            Region::Tiles => row.y >= HEAD && row.marked,
+            _ => row.marked || row.cursor.is_some(),
+        })
     }
 }
 

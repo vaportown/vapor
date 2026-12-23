@@ -61,17 +61,17 @@ fn is_empty(row: &Row) -> bool {
 /// Layout can change several times before a single write. None of those
 /// changes starts the wait until the terminal has taken the frame.
 #[derive(Debug, Clone, Copy)]
-enum Since {
+pub(crate) enum Since {
     Pending,
     Shown(u64),
 }
 
 impl Since {
-    fn held(self, at: u64) -> bool {
+    pub(crate) fn held(self, at: u64) -> bool {
         matches!(self, Self::Shown(ms) if at.saturating_sub(ms) >= HOLD)
     }
 
-    fn show(&mut self, ms: u64) {
+    pub(crate) fn show(&mut self, ms: u64) {
         if matches!(self, Self::Pending) {
             *self = Self::Shown(ms);
         }
@@ -250,8 +250,13 @@ fn words(row: &Row) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::Input;
     use crate::layout::{Margins, Scroll, Stack};
-    use crate::view::{Line, Piece, Tone};
+    use crate::link::FromDaemon;
+    use crate::sample;
+    use crate::screen::{Effect, Screen, parts};
+    use crate::view::{Code, Key, Line, Piece, Tone};
+    use vapor_proto::home::{HomeEvent, HomeRequest, Place, Summaries};
 
     fn frame(cols: u16, rows: Vec<Line>) -> Frame {
         Stack {
@@ -416,6 +421,164 @@ mod tests {
         assert!(enter(&["b", "c", "d"], "c", 6_000, true));
         // It went to another item by itself.
         assert!(!enter(&["b", "d"], "d", 7_000, true));
+    }
+
+    // [screen.guard]
+    #[test]
+    fn enter_for_the_last_tile_cannot_start_the_draft_when_it_disappears() {
+        let key = |code| Input::Key(Key::plain(code));
+        let all = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        for (automatic, arrived, starts) in [
+            (true, 2_100, false), // During the write.
+            (true, 2_899, false),
+            (true, 2_900, true),
+            (false, 2_501, true), // Esc deliberately returned to the prompt.
+        ] {
+            let mut home = sample::morning(0);
+            home.sessions.truncate(1);
+            home.summaries = Summaries::Off;
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(220, 24);
+            screen.daemon(all(home.clone()), 0);
+            screen.input(Input::Paste("keep this draft".into()), 500);
+            let find = Key {
+                ctrl: true,
+                ..Key::plain(Code::Char('f'))
+            };
+            screen.input(Input::Key(find), 1_000);
+            screen.frame();
+            // Close the search so only the tile can keep the highlight.
+            screen.input(key(Code::Esc), 1_100);
+            let frame = screen.frame();
+            assert_eq!(frame.rows[frame.main().unwrap()].region, Region::Tiles);
+
+            if automatic {
+                home.sessions.clear();
+                screen.daemon(all(home), 2_000);
+            } else {
+                screen.input(key(Code::Esc), 2_000);
+            }
+            let frame = screen.prepare();
+            assert_eq!(frame.rows[frame.main().unwrap()].which, Which::Prompt);
+            screen.shown(2_500);
+            screen.effects();
+            screen.input_at(key(Code::Enter), 3_000, arrived);
+            let effects = screen.effects();
+            if starts {
+                assert!(effects.iter().any(|effect| matches!(effect,
+                    Effect::Ask(_, HomeRequest::Start { prompt, .. }) if prompt == "keep this draft"
+                )), "{effects:?}");
+            } else {
+                assert!(effects.is_empty(), "{effects:?}");
+                assert_eq!(
+                    screen.save(None).parts["prompt"]["field"]["text"],
+                    "keep this draft"
+                );
+            }
+        }
+    }
+
+    // [screen.guard]
+    #[test]
+    fn enter_for_setup_cannot_send_the_draft_when_the_first_login_arrives() {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        // Setup still has a question after the login, but the prompt takes focus.
+        let setup = |mut home: vapor_proto::home::Home| {
+            home.summaries = Summaries::NotAsked;
+            FromDaemon::Event(HomeEvent::All(Box::new(home)))
+        };
+        screen.daemon(setup(sample::first_run()), 0);
+        screen.input(Input::Paste("saved draft".into()), 500);
+        screen.input(Input::Key(Key::plain(Code::Tab)), 1_000);
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.main().unwrap()].which, Which::Setup);
+
+        screen.daemon(setup(sample::quiet()), 2_000);
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.main().unwrap()].which, Which::Prompt);
+        screen.effects();
+        let enter = || Input::Key(Key::plain(Code::Enter));
+        screen.input(enter(), 2_001);
+        assert!(screen.effects().is_empty());
+        screen.input(enter(), 2_401);
+        assert!(screen.effects().iter().any(|effect| matches!(effect,
+            Effect::Ask(_, HomeRequest::Start { prompt, .. }) if prompt == "saved draft"
+        )));
+    }
+
+    // [screen.guard]
+    #[test]
+    fn enter_reveals_a_hidden_tile_and_waits_for_it_to_stand_still() {
+        for summaries in [Summaries::NotAsked, Summaries::Off] {
+            let mut home = sample::many(40);
+            home.sessions
+                .retain(|s| matches!(s.place, Place::Rex { .. }));
+            home.summaries = summaries;
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(220, 24);
+            screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+            screen.frame();
+            let find = Key {
+                ctrl: true,
+                ..Key::plain(Code::Char('f'))
+            };
+            screen.input(Input::Key(find), 1_000);
+            screen.frame();
+            screen.input(Input::Key(Key::plain(Code::End)), 1_900);
+            let frame = screen.frame();
+            let tile = &frame.rows[frame.target().unwrap()];
+            assert!(tile.marked && tile.region == Region::Tiles);
+            let key = tile.key.clone();
+            let expected = if summaries == Summaries::NotAsked {
+                assert_eq!(key, "offer");
+                HomeRequest::Summaries { on: true }
+            } else {
+                HomeRequest::Open {
+                    session: key.clone(),
+                    from: None,
+                }
+            };
+
+            let col = tile.margins.left;
+            screen.input(Input::Wheel { col, by: -100 }, 1_950);
+            let frame = screen.frame();
+            assert!(
+                frame
+                    .rows
+                    .iter()
+                    .any(|r| r.key == "find" && r.cursor.is_some())
+            );
+            assert!(
+                !frame
+                    .rows
+                    .iter()
+                    .any(|r| r.region == Region::Tiles && r.key == key)
+            );
+            assert_eq!(frame.target(), None);
+            screen.effects();
+
+            let enter = || Input::Key(Key::plain(Code::Enter));
+            screen.input(enter(), 2_000);
+            assert!(
+                screen.effects().is_empty(),
+                "the search field cannot stand in for {key}"
+            );
+            let frame = screen.prepare();
+            assert_eq!(frame.rows[frame.target().unwrap()].key, key);
+            // The terminal held up the write. The double Enter guard has already
+            // expired when the next key arrives, but the tile is still new.
+            screen.shown(2_300);
+            screen.input(enter(), 2_699);
+            assert!(screen.effects().is_empty());
+            screen.frame();
+            screen.input(enter(), 3_099);
+            assert!(
+                matches!(screen.effects().as_slice(), [Effect::Ask(_, request)] if *request == expected)
+            );
+        }
     }
 
     // [queue.show-all]
