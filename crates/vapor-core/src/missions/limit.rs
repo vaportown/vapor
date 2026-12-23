@@ -27,6 +27,8 @@ pub struct Week {
     pub days: [(u128, Secs); 7],
     /// Some of it has no price, so it is the least that the mission used.
     pub at_least: bool,
+    /// Trail hasn't answered yet what some of it costs.
+    pub unsure: bool,
     /// How far the person's clock is from UTC, in seconds.
     pub utc_offset: i32,
 }
@@ -146,16 +148,31 @@ pub(super) fn reply(entry: &Entry) -> Option<Reply> {
             WAIT => Reply::Wait,
             PAUSE => Reply::Pause,
             choice => match choice.strip_prefix(RAISE) {
-                Some(fuel) => Reply::Raise(Limit::Fuel(number(fuel)?)),
+                Some(fuel) => Reply::Raise(Limit::Fuel(Limit::read(fuel)?)),
                 None => choice.strip_prefix(KEEP).map(|_| Reply::Keep)?,
             },
         }),
         [Some(key), None, Some(typed)] if key == LIMIT => {
-            let typed = typed.trim();
-            number(typed.strip_suffix("fuel").unwrap_or(typed)).map(Reply::Set)
+            Limit::read(amount(typed)).map(Reply::Set)
         }
         _ => None,
     }
+}
+
+fn amount(typed: &str) -> &str {
+    let typed = typed.trim();
+    typed.strip_suffix("fuel").unwrap_or(typed).trim()
+}
+
+/// What to say when the person answers the question with a number that isn't clear. The manager
+/// reads an answer in words.
+pub fn unclear(question: &str, answer: &str) -> Option<&'static str> {
+    let typed = amount(answer);
+    let is_number = typed.contains(|c: char| c.is_ascii_digit())
+        && !typed.contains(|c: char| c.is_alphabetic());
+    let asked = question.rsplit('/').next() == Some(LIMIT);
+    let unclear = asked && is_number && Limit::read(typed).is_none();
+    unclear.then_some("Write the limit as a whole number of fuel, such as 500 or 1,500.")
 }
 
 /// Whether the person or the chat set another limit with the command.
@@ -168,11 +185,6 @@ fn edits(entry: &Entry) -> bool {
 /// Whether the rules did what an entry asks for, so that the manager needn't.
 pub(super) fn settles(entry: &Entry) -> bool {
     reply(entry).is_some()
-}
-
-fn number(words: &str) -> Option<u32> {
-    let fuel = words.trim().replace(',', "").parse().ok();
-    fuel.filter(|fuel| *fuel > 0)
 }
 
 pub(super) fn raise(limit: Limit) -> String {
@@ -194,6 +206,11 @@ pub(super) fn more(limit: u32, used: u32) -> u32 {
 }
 
 impl View<'_> {
+    /// Nobody has counted since Vapor started, so the mission may be at its limit.
+    pub(super) fn uncounted(&self) -> bool {
+        self.mission.limit.is_some() && self.seen.week.is_none()
+    }
+
     /// A session asks for more than the person allows. Only the person can say yes.
     pub fn wish(self, limit: Limit) -> Result<Step, String> {
         let old = match self.mission.limit {
@@ -240,19 +257,16 @@ impl Work<'_> {
         }
         held.waits_at = held.waits_at.filter(|at| limit == Some(*at));
         let full = match (limit.filter(|_| active), self.view.seen.week) {
-            // Vapor started a moment ago, and still counts. What held the mission back still
-            // does, unless its time is over or somebody has raised the limit.
-            (Some(limit), None) => {
+            // Vapor started a moment ago, and still counts. Nothing new starts until then.
+            (Some(_), None) => return self.hold_openings(),
+            (Some(limit), Some(week)) => {
+                // Without prices, what held the mission back still does, unless its time is
+                // over or somebody has raised the limit.
                 let now = self.view.now;
-                if held
-                    .full
-                    .is_none_or(|full| limit <= full.limit && now < full.until)
-                {
+                let stays = |full: Full| limit <= full.limit && now < full.until;
+                if week.unsure && held.full.is_some_and(stays) {
                     return;
                 }
-                None
-            }
-            (Some(limit), Some(week)) => {
                 let until = week.until(limit);
                 until.map(|until| (Full { limit, until }, week))
             }
