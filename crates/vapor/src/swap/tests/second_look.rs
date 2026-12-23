@@ -739,3 +739,59 @@ fn second_look_each_recorded_client_gets_the_sentence_and_enter() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Ctrl+S puts a draft aside in Claude Code. The editor is empty then, and "draft stashed"
+/// stands above it. After the next Enter the client puts the draft back, where the menu of a
+/// limit can hide it. Both times it is text of the person's, and a move would lose it.
+#[test]
+fn second_look_a_draft_that_was_put_aside_is_still_there() {
+    const DRAFT: &str = "My long unfinished draft.";
+    let sent = &["Now do the long task.", "\r"][..];
+    let mut wrong = Vec::new();
+    for (scene, at, keys, expected) in [
+        // The reset is near, so no menu opens.
+        (
+            "claude-put-aside-in-a-turn",
+            9_154,
+            &["Wait a moment.", "\r", DRAFT, "\x13"][..],
+            false,
+        ),
+        // The draft is back in the editor, behind the menu.
+        (
+            "claude-put-aside",
+            5_040,
+            &[DRAFT, "\x13", "Now do the long task.", "\r"][..],
+            false,
+        ),
+        // The menu and the wait after a turn without a draft.
+        ("claude-week-claimed", 5_689, sent, true),
+        ("claude-week-claimed", 7_404, sent, true),
+    ] {
+        let folder = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../vapor-vt/tests/fixtures/limits"
+        );
+        let raw = fs::read(format!("{folder}/{scene}.raw")).unwrap();
+        let (mut client, _output, _written, _) = idle_handoff_client();
+        client.provider = ProviderKind::Claude;
+        client.account.provider = ProviderKind::Claude;
+        client.screen = VtScreen::new(40, 120, SCREEN_SCROLLBACK);
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        for key in keys {
+            router.forward(key.as_bytes());
+        }
+        // Every frame is seen, as in a session.
+        for frame in raw[..at].split_inclusive(|byte| *byte == b'l') {
+            client.draw(frame);
+        }
+        let view = ScreenView::read(&client);
+        let nothing = limit::nothing_typed(&client, &view, &router);
+        if nothing != expected {
+            wrong.push(format!(
+                "{scene} at {at}: nothing typed {nothing}, read as {:?}",
+                view.classification
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

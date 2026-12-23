@@ -3359,15 +3359,19 @@ exit 8
             samples::CODEX_IDLE
         };
         let (first, second) = (dir.join("first"), dir.join("second"));
-        // The first client stays for five quiet seconds after the input.
+        // The first client stays for five quiet seconds after the input. It works for a moment
+        // where `redraw` has a zero byte.
+        let redraws: Vec<_> = (redraw.split('\0').enumerate())
+            .map(|(n, frame)| format!("cat '{}'", frame_file(&dir, &format!("redraw-{n}"), frame)))
+            .collect();
         write_executable_script(
             &first,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{REPORTS_ON}\ncat '{}'\n\
-                 dd bs=64 count=1 of=part 2>/dev/null\ncat '{}'\nmv part reported\n\
+                 dd bs=64 count=1 of=part 2>/dev/null\n{}\nmv part reported\n\
                  dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
                 frame_file(&dir, "limit", limit),
-                frame_file(&dir, "redraw", redraw)
+                redraws.join("\nsleep 0.3\n")
             ),
         );
         write_executable_script(
@@ -3512,6 +3516,42 @@ exit 8
                 });
             }
         });
+    }
+
+    /// Ctrl+S puts a draft aside in Claude Code. The editor is empty then, and "draft stashed"
+    /// stands above it. The next Enter puts the draft back, where the menu of a limit can hide
+    /// it. Moving to another login would lose it both times.
+    fn real_pty_a_draft_that_was_put_aside_keeps_its_login() {
+        let waits = samples::CLAUDE_LIMIT_WAIT;
+        let aside = waits.replacen(
+            "Done.\r\n",
+            "Done.\r\n                           draft stashed",
+            1,
+        );
+        let back = waits.replace("❯ ", "❯ A long draft.");
+        assert!(aside != waits && back != waits);
+        let hidden = format!("{back}\0{}", samples::CLAUDE_LIMIT_MENU);
+        let cases: [(&str, &'static [u8], &str); 2] = [
+            ("put aside", b"A long draft.\x13", &aside),
+            (
+                "back behind the menu",
+                b"A long draft.\x13Go on.\r",
+                &hidden,
+            ),
+        ];
+        let wrong: Vec<_> = std::thread::scope(|scope| {
+            let runs = cases.map(|(what, input, redraw)| {
+                scope.spawn(move || {
+                    let (login, screen, _) =
+                        input_while_waiting(ProviderKind::Claude, waits, input, redraw);
+                    (login != "first").then(|| format!("{what}: moved to {login}\n{screen}"))
+                })
+            });
+            (runs.into_iter())
+                .filter_map(|run| run.join().unwrap())
+                .collect()
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The client that takes the session over swallows the first Enter, as both clients do
@@ -12948,6 +12988,7 @@ exit 8
         real_pty_the_old_client_has_time_to_end_after_a_move,
         real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good,
         real_pty_text_in_a_waiting_session_keeps_its_login_and_says_so,
+        real_pty_a_draft_that_was_put_aside_keeps_its_login,
         real_pty_a_next_client_that_starts_slowly_still_takes_over,
         real_pty_typing_while_the_next_client_starts_keeps_the_old_one,
         real_pty_a_session_starts_its_next_client_after_that_of_another_one,
