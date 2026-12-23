@@ -534,7 +534,7 @@ while IFS= read -r line; do
 done
 "#;
     let end = DaemonState::now_secs() + 3 * 86_400;
-    vapor_test_support::write_executable(&bin, &script.replace("END", &end.to_string()), 0o755);
+    vapor_test_support::write_executable(&bin, script.replace("END", &end.to_string()), 0o755);
     state
         .probe_local_usage_with_home_and_bins(home, "missing", "missing", bin.to_str().unwrap())
         .await
