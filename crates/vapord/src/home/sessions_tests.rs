@@ -698,6 +698,12 @@ fn a_name_from_a_person_or_a_mission_stays() {
     assert_eq!(Panes::of(Some(&layout)).title(&task), "My upload fix");
 
     layout.panes[0].named = None;
+    // Its earlier tab had a name.
+    let mut again = task.clone();
+    again.facets.insert(NAMED.into(), true.into());
+    put(&book.state, &again);
+    assert_eq!(better(&layout), None);
+
     let mission = missions::facet("one", Role::Worker);
     task.facets.insert(missions::FACET.into(), mission);
     put(&book.state, &task);

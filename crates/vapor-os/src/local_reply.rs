@@ -185,7 +185,7 @@ impl Listener {
                 .ok()
                 .and_then(|c| c.pid())
                 .and_then(|p| u32::try_from(p).ok())
-                && crate::peer::descends_from(peer, &[child]) == Some(true)
+                && crate::peer::belongs_to(peer, &[child]) == Some(true)
                 && crate::peer::process_birth(child).as_deref() == Some(birth)
                 && let Some(reply) = make()
             {
@@ -287,6 +287,34 @@ mod tests {
         assert_eq!(accepted.unwrap(), vec![2; 4]);
         drop(server);
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_program_that_the_child_left_behind_gets_a_reply() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("private/socket");
+        let server = Listener::bind(&path).unwrap();
+        // The inner shell ends at once, and the program that it started asks for the reply.
+        let script = r#"
+            (perl -MIO::Socket::UNIX -e 'print IO::Socket::UNIX->new(shift)->getline' "$1" &)
+            exec cat"#;
+        let mut child = Command::new("sh");
+        child.args(["-c", script, "sh"]).arg(&path);
+        child.stdin(Stdio::piped()).stdout(Stdio::piped());
+        // SAFETY: setsid is safe between fork and exec.
+        unsafe {
+            child.pre_exec(|| match libc::setsid() {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let child = child.spawn().unwrap();
+        let birth = crate::peer::process_birth(child.id()).unwrap();
+        let replied = server.reply(child.id(), &birth, || Some(b"yes\n".to_vec()));
+        replied.await.unwrap();
+        assert_eq!(child.wait_with_output().unwrap().stdout, b"yes\n");
     }
 
     #[tokio::test]
