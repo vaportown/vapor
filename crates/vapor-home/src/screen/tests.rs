@@ -498,6 +498,7 @@ fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
     assert_eq!(words(&mut stage)[1..4], ["Claude  Opus", "a", "count"]);
 }
 
+// [screen.rows]
 #[test]
 fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
     let mut stage = Stage::new();
@@ -1327,7 +1328,7 @@ fn enter_answers_no_request_while_the_preview_shows_something_else() {
     assert_eq!(stage.parts[PROMPT].heard(), ["Enter"]);
 }
 
-// [screen.rows]
+// [screen.foot]
 #[test]
 fn the_last_row_always_has_words() {
     let mut stage = Stage::sized(54, 24, &["s1", "s2"]);
