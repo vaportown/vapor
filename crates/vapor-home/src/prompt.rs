@@ -98,6 +98,21 @@ struct Start {
     words: String,
 }
 
+impl Start {
+    /// The daemon ends a missing-folder message with the path we sent. Shorten
+    /// it only for display, keeping the absolute path for a retry.
+    fn refusal(&self, say: String, me: Option<&str>) -> String {
+        if let Some(folder) = self.choice.folder.as_deref()
+            && let Some(words) = say.strip_suffix('.')
+            && let Some(before) = words.strip_suffix(folder)
+            && before.ends_with(' ')
+        {
+            return format!("{before}{}.", picker::short(folder, me));
+        }
+        say
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Ask {
     Start(Start),
@@ -827,7 +842,7 @@ impl Part for Prompt {
             }
             (Some(Ask::Start(start)), reply) => {
                 let why = match reply {
-                    HomeReply::Refused { say, .. } => say,
+                    HomeReply::Refused { say, .. } => start.refusal(say, self.me.as_deref()),
                     _ => CUT_OFF.into(),
                 };
                 self.unsent.push((start, why.clone()));
@@ -1759,6 +1774,36 @@ Claude A   1 session                    resets Mon 7pm   71%
     /// Where the next start goes.
     fn folder(t: &Try) -> String {
         t.prompt.pick.choice(&t.home).folder.unwrap()
+    }
+
+    // [prompt.choice] [prompt.mission]
+    #[test]
+    fn a_missing_folder_reads_as_it_was_chosen_and_keeps_its_path_for_retry() {
+        for (kind, typed, path) in [
+            ("", "~/code/sh", "/Users/me/code/sh"),
+            ("@mission space", "~/my work", "/Users/me/my work"),
+            ("", "/Users/merle/code", "/Users/merle/code"),
+        ] {
+            let mut t = Try::new();
+            t.press(kind);
+            t.press("@folder enter");
+            t.paste(typed);
+            t.press("enter enter");
+            let [HomeRequest::Start { choice, .. }] = t.sent.as_slice() else {
+                panic!("expected one start");
+            };
+            assert_eq!(choice.folder.as_deref(), Some(path));
+            assert_eq!(choice.target == Target::Mission, !kind.is_empty());
+            t.reply(HomeReply::Refused {
+                why: Refusal::Failed,
+                say: format!("There is no folder {path}."),
+            });
+            assert_eq!(t.line(), format!("There is no folder {typed}."));
+            assert_eq!((t.text(), folder(&t).as_str()), (TEXT, path));
+            t.press("enter");
+            assert_eq!(t.sent.len(), 2);
+            assert_eq!(t.sent[0], t.sent[1]);
+        }
     }
 
     // [prompt.choice]
