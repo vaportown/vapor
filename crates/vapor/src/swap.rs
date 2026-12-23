@@ -466,6 +466,8 @@ struct InputRouter {
     keys: Arc<Mutex<TurnKeys>>,
     /// Whether the screen last read is a limit screen or a limit picker, set by the loop.
     at_limit: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the client shows a question in place of its editor, set by the loop.
+    asks: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Result of scanning a chunk of host keystrokes.
@@ -557,26 +559,19 @@ impl TurnKeys {
     }
 
     /// Reads `bytes` from the person and returns how many Enters submitted a turn
-    /// or an in-place conversation reset (`/new` or `/clear`).
-    fn read(&mut self, bytes: &[u8], at_limit: bool) -> TurnKeysRead {
-        self.lone_enter = matches!(bytes, b"\r" | b"\n")
-            && !self.drafted
-            && !self.in_paste
-            && self.escape == 0
-            && self.mouse_bytes == 0;
+    /// or an in-place conversation reset (`/new` or `/clear`). A digit that answers a
+    /// question of the client never reaches the editor, so it drafts nothing.
+    fn read(&mut self, bytes: &[u8], at_limit: bool, asks: bool) -> TurnKeysRead {
+        let empty = !self.drafted && !self.in_paste && self.escape == 0 && self.mouse_bytes == 0;
+        self.lone_enter = empty && matches!(bytes, b"\r" | b"\n");
         self.lone_letter = match bytes {
-            [key @ b'a'..=b'z']
-                if !self.drafted
-                    && !self.in_paste
-                    && !self.line_dirty
-                    && self.escape == 0
-                    && self.mouse_bytes == 0 =>
-            {
-                Some(*key)
-            }
+            [key @ b'a'..=b'z'] if empty && !self.line_dirty => Some(*key),
             _ => None,
         };
         let mut out = TurnKeysRead::default();
+        if asks && empty && matches!(bytes, [b'0'..=b'9']) {
+            return out;
+        }
         for &b in bytes {
             if self.mouse_bytes > 0 {
                 self.mouse_bytes -= 1;
@@ -717,7 +712,8 @@ impl InputRouter {
             new_resets: Arc::new(AtomicU64::new(0)),
             clear_resets: Arc::new(AtomicU64::new(0)),
             keys: Arc::new(Mutex::new(TurnKeys::default())),
-            at_limit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            at_limit: Arc::default(),
+            asks: Arc::default(),
         }
     }
 
@@ -791,7 +787,8 @@ impl InputRouter {
                 .last_typed_ms
                 .store(elapsed.max(1), Ordering::Relaxed);
             if let Ok(mut keys) = self.keys.lock() {
-                let read = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
+                let at_limit = self.at_limit.load(Ordering::Relaxed);
+                let read = keys.read(bytes, at_limit, self.asks.load(Ordering::Relaxed));
                 submitted = read.submits > 0 && matches!(bytes.last(), Some(b'\r' | b'\n'));
                 self.enters.fetch_add(read.submits, Ordering::Relaxed);
                 if read.new_resets > 0 {
@@ -3829,6 +3826,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 vapor_os::process::clear_orphans(&clients);
             }
 
+            // Half a frame doesn't tell whether the question is gone.
+            if active.screen.frame_complete() && active.screen.drawn_since_resize() {
+                router.asks.store(view.asks(), Ordering::Relaxed);
+            }
             let output = pending_output.take().map_or_else(
                 || {
                     if active.eof_seen {
@@ -4140,11 +4141,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let first_choice = match active.provider {
                 ProviderKind::Claude => limit_input.map(|first| first.selection),
                 ProviderKind::Codex => limit.codex_limit.map(|first| first.generation),
-                ProviderKind::Antigravity => None,
+                ProviderKind::Antigravity => agy_limit.generation,
             };
-            let untouched = first_choice.is_none_or(|first| {
-                first == selection.generation && selection.current() && !router.has_draft()
-            });
+            let untouched = router.can_leave_limit(active.provider)
+                && first_choice.is_none_or(|first| {
+                    first == selection.generation && selection.current() && !router.has_draft()
+                });
             // If newer work invalidated a refusal, a fresh structured
             // failure can still confirm another limit on the same screen.
             let screen_limit = is_limit_state(view.classification).filter(|_| {
@@ -4231,10 +4233,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Some(reason)
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
                         && untouched
-                        && router.can_leave_limit(active.provider)
                         && (active.provider != ProviderKind::Antigravity
-                            || (agy_limit.generation == Some(selection.generation)
-                                && selection.current()))
+                            || agy_limit.generation.is_some())
                         && warning_settled
                         && writer_recheck.is_none_or(|retry| now_for_limit >= retry.next)
                         && !limit.walked =>
@@ -4244,6 +4244,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None => transcript_limit.map(|failure| (failure.summary, Some(failure.id))),
                 Some(_) => None,
             };
+            // Vapor leaves a limit to the person who types at it. Once they stop, nothing goes on
+            // without them, so say that the session waits.
+            let typing = router
+                .since_last_typed()
+                .is_some_and(|ago| ago < self.config.pace.idle_settle);
+            if let Some(reason) = screen_limit.filter(|_| !untouched && !typing && !warning)
+                && rotation.phase() == RotationPhase::Running
+                && !limit.walked
+                && !limit.redeemed
+                && tracker.hold_kind().is_none()
+            {
+                tracker.set_hold(Some(Status::needs_you(
+                    AttentionKind::Limit,
+                    format!("{reason}. Vapor keeps this login, because you typed in the session."),
+                )));
+            }
             if rotation.phase() == RotationPhase::Running
                 && !limit.redeemed
                 && let Some((reason_owned, transcript_failure_id)) = detected_limit
@@ -7916,6 +7932,18 @@ impl ScreenView {
         self.dialog == Some(vapor_vt::ClientDialog::Question)
     }
 
+    /// Whether the client asks something in place of its editor. Codex can also keep a question
+    /// above its editor, and then a digit is text.
+    fn asks(&self) -> bool {
+        let claude = matches!(self.classification, ScreenClassification::ClaudeCode(_));
+        let menu = self.approval.as_ref();
+        menu.is_some_and(|menu| menu.shortcut.is_none())
+            || self.folder_question.is_some()
+            || self.account_copy.is_some()
+            || self.model_change
+            || (claude && self.person_question())
+    }
+
     /// Even a queued frame can contain the first bytes of a question.
     /// Start tracking before supervision. Only confirmed progress or
     /// leaving this client clears the input boundary.
@@ -10571,7 +10599,7 @@ mod tests {
             let mut keys = TurnKeys::default();
             chunks
                 .iter()
-                .map(|c| keys.read(c, at_limit).submits)
+                .map(|c| keys.read(c, at_limit, false).submits)
                 .sum::<u64>()
         };
         assert_eq!(submits(&[b"go\r"], false), 1);
@@ -10589,6 +10617,55 @@ mod tests {
         assert_eq!(submits(&[b"go\r\r\r"], false), 1);
     }
 
+    #[test]
+    fn a_digit_that_answers_a_question_is_no_draft() {
+        let drafts = |chunks: &[&[u8]], asks| {
+            let mut keys = TurnKeys::default();
+            for chunk in chunks {
+                keys.read(chunk, false, asks);
+            }
+            keys.drafted
+        };
+        assert!(!drafts(&[b"1"], true));
+        assert!(!drafts(&[b"2", b"1"], true));
+        assert!(drafts(&[b"1"], false));
+        // Words, a paste, and a digit behind either of them are for the editor.
+        for chunks in [
+            [b"1".as_slice(), b"x"],
+            [b"fix", b"1"],
+            [b"12", b""],
+            [b"\x1b[200~", b"1"],
+        ] {
+            assert!(drafts(&chunks, true), "{chunks:?}");
+        }
+    }
+
+    #[test]
+    fn a_question_above_the_editor_leaves_the_editor_its_keys() {
+        use vapor_vt::samples::*;
+        let (mut pty, _reader, _written, _) = idle_handoff_client();
+        let mut asks = |provider, screen: &str| {
+            pty.provider = provider;
+            pty.draw(screen.as_bytes());
+            ScreenView::read(&pty).asks()
+        };
+        for (provider, menu, work, idle) in approval_screens() {
+            assert!(asks(provider, menu), "{provider:?}");
+            assert!(
+                !asks(provider, work) && !asks(provider, idle),
+                "{provider:?}"
+            );
+        }
+        let question = "\x1b[2J\x1b[H  Ask · Drink\r\n  Which drink?\r\n  ❯ 1. Tea\r\n    2. Coffee\r\n  ↑/↓ to navigate · Enter to select · Esc to cancel";
+        assert!(asks(ProviderKind::Claude, question));
+        assert!(asks(ProviderKind::Claude, CLAUDE_ACCOUNT_COPY_QUESTION));
+        let queued =
+            "\x1b[H• Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n\r\n";
+        let queued = CODEX_IDLE.replacen("\x1b[H", queued, 1);
+        assert!(!asks(ProviderKind::Codex, &queued));
+        assert!(!asks(ProviderKind::Claude, CLAUDE_LIMIT_MENU));
+    }
+
     /// The latch after the person's `keys` on the screen `before`, then a redraw of
     /// `limit` in two reads split at every byte, as the read handler takes them.
     fn after_keys_and_a_redraw(
@@ -10600,7 +10677,8 @@ mod tests {
         let mut drawn = VtScreen::new(24, 80, SCREEN_SCROLLBACK);
         drawn.feed(before.as_bytes());
         let at_limit = is_limit_state(classify(provider, &drawn)).is_some();
-        let enters = SET.enters_at + TurnKeys::default().read(keys, at_limit).submits;
+        let read = TurnKeys::default().read(keys, at_limit, false);
+        let enters = SET.enters_at + read.submits;
         let bytes = limit.as_bytes();
         (0..=bytes.len())
             .map(|split| {
