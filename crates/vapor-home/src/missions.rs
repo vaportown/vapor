@@ -353,11 +353,8 @@ impl Scale {
 }
 
 const fn bar(left: u8, cells: u16) -> Piece {
-    Piece::Bar {
-        left,
-        cells,
-        pace: None,
-    }
+    let tone = Tone::Text;
+    Piece::Bar { left, cells, tone }
 }
 
 /// The tone of what a mission used. It warns before the limit.

@@ -5,23 +5,27 @@
 
 use crate::grid::Safe;
 use crate::pictures::Picture;
-use crate::theme::{Colors, Look, Paper};
+use crate::theme::{Colors, Look, Paint, Paper};
 use crate::view::Tone;
 
-/// The bar as a picture.
-pub fn picture(left: u8, pace: Option<u8>, width: u16, colors: Colors) -> Picture {
+/// The bar as a picture. What is left has this tone.
+pub fn picture(left: u8, tone: Tone, width: u16, paper: &Paper, colors: Colors) -> Picture {
+    let color = |look: Look| match look.ink {
+        Some(Paint::Rgb(color)) => color,
+        // In the color of the text, it is a little softer than the words beside it.
+        _ => colors.shade(0.82),
+    };
     Picture::Bar {
         cells: width,
         left,
-        pace,
-        fill: colors.shade(0.82),
-        rest: colors.shade(0.15),
+        fill: color(paper.look(tone)),
+        rest: color(paper.line()),
     }
 }
 
 /// The bar as a thin line: heavy for what is left, light for what is used. Each cell shows
 /// two halves. Every run of cells has its place, its text, and its look.
-pub fn cells(left: u8, pace: Option<u8>, width: u16, paper: &Paper) -> Vec<(u16, Safe, Look)> {
+pub fn cells(left: u8, tone: Tone, width: u16, paper: &Paper) -> Vec<(u16, Safe, Look)> {
     let halves = |percent: u8| {
         let share = usize::from(percent.min(100)) * usize::from(width) * 2;
         // A little is never nothing, and something used is never drawn as full.
@@ -31,15 +35,11 @@ pub fn cells(left: u8, pace: Option<u8>, width: u16, paper: &Paper) -> Vec<(u16,
         }
     };
     let full = halves(left);
-    let pace = pace
-        .map(|p| (halves(p) / 2).min(usize::from(width.saturating_sub(1))))
-        .filter(|_| width > 0);
-    let (fill, rest) = (paper.look(Tone::Text), paper.line());
+    let (fill, rest) = (paper.look(tone), paper.line());
     let mut out: Vec<(u16, String, Look)> = Vec::new();
     for i in 0..usize::from(width) {
         let half = full.saturating_sub(i * 2);
         let (glyph, look) = match half {
-            _ if pace == Some(i) => ('┃', if half > 0 { fill } else { rest }),
             2.. => ('━', fill),
             1 => ('╾', fill),
             0 => ('─', rest),
@@ -59,8 +59,8 @@ mod tests {
     use super::*;
     use crate::theme::Theme;
 
-    fn drawn(left: u8, pace: Option<u8>, width: u16) -> String {
-        cells(left, pace, width, &Theme::default().paper())
+    fn drawn(left: u8, width: u16) -> String {
+        cells(left, Tone::Text, width, &Theme::default().paper())
             .iter()
             .map(|(_, text, _)| text.as_str())
             .collect()
@@ -68,14 +68,12 @@ mod tests {
 
     #[test]
     fn a_bar_without_pictures_shows_halves_of_a_cell() {
-        assert_eq!(drawn(100, None, 8), "━━━━━━━━");
-        assert_eq!(drawn(0, None, 8), "────────");
-        assert_eq!(drawn(50, None, 8), "━━━━────");
-        assert_eq!(drawn(31, None, 8), "━━╾─────");
-        assert_eq!(drawn(1, None, 8), "╾───────", "a little is not nothing");
-        assert_eq!(drawn(99, None, 8), "━━━━━━━╾", "nearly full is not full");
-        assert_eq!(drawn(62, Some(40), 10), "━━━━┃━╾───");
-        assert_eq!(drawn(10, Some(100), 8), "━──────┃");
-        assert_eq!(drawn(40, Some(5), 0), "");
+        assert_eq!(drawn(100, 8), "━━━━━━━━");
+        assert_eq!(drawn(0, 8), "────────");
+        assert_eq!(drawn(50, 8), "━━━━────");
+        assert_eq!(drawn(31, 8), "━━╾─────");
+        assert_eq!(drawn(1, 8), "╾───────", "a little is not nothing");
+        assert_eq!(drawn(99, 8), "━━━━━━━╾", "nearly full is not full");
+        assert_eq!(drawn(40, 0), "");
     }
 }

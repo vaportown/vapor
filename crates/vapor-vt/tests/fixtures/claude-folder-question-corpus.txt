@@ -8,6 +8,7 @@
 #   === name
 #   expect: accept | refuse
 #   folder: the session's folder
+#   repository: the root of a repository the session may answer for (optional)
 #   columns: the terminal's width
 #   resize: a width the terminal changes to after the rows are drawn (optional)
 #   choices: first label | second label         (accept only)
@@ -18,8 +19,8 @@
 #   ---
 #   the screen's rows, top to bottom
 #
-# "accept" means the question is read, names only the session's folder, and so can be
-# answered for that folder without asking anyone.
+# "accept" means the question is read, names only the session's folder and a repository it
+# may answer for, and so can be answered without asking anyone.
 #
 # The next key is Enter when the pointer is on the accepting choice, and otherwise the arrow
 # toward it. A digit is never sent, numbered choices or not. Before each key the screen is
@@ -2641,5 +2642,431 @@ why: The folder continues below the eight rows the reader can join.
 
  ❯ No, exit
    Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== repository-from-a-subfolder
+expect: accept
+folder: /tmp/m/2.1.357/w/outer/module/sub/folder
+repository: /tmp/m/2.1.357/w/outer/module
+columns: 100
+choices: No, exit | Yes, I trust this repository
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.357, as measured. In a subfolder it names only the root that the answer is saved for.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ /tmp/m/2.1.357/w/outer/module
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ Enter to confirm · Esc to cancel
+
+=== repository-from-a-worktree
+expect: accept
+folder: /tmp/m/2.1.357/w/worktree/sub/folder
+repository: /tmp/m/2.1.357/w/repository
+columns: 100
+choices: No, exit | Yes, I trust this repository
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.357, as measured. A worktree outside the repository is named under its root.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ /tmp/m/2.1.357/w/repository
+ Opened from /tmp/m/2.1.357/w/worktree/sub/folder
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ Enter to confirm · Esc to cancel
+
+=== repository-and-worktree-in-a-narrow-pane
+expect: accept
+folder: /tmp/m/2.1.357/w/a worktree whose name is long enough to need more than one row of a pane/and-its-last-part
+repository: /tmp/m/2.1.357/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all
+columns: 40
+choices: No, exit | Yes, I trust this repository
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.357, as measured. Names that need more than one row have a bar in front.
+---
+
+────────────────────────────────────────
+ Trust this repository?
+
+ │ /tmp/m/2.1.357/w/a folder with a
+ │ rather long name and spaces/and-anot
+ │ her-one-without-any-of-them-at-all
+ │ Opened from /tmp/m/2.1.357/w/a
+ │ worktree whose name is long enough
+ │ to need more than one row of a
+ │ pane/and-its-last-part
+
+ Files here can run code without
+ asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ Enter to confirm · Esc to cancel
+
+=== repository-from-a-long-subfolder
+expect: accept
+folder: /tmp/m/2.1.357/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all/sub/folder
+repository: /tmp/m/2.1.357/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all
+columns: 60
+choices: No, exit | Yes, I trust this repository
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.357, as measured.
+---
+
+────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ │ /tmp/m/2.1.357/w/a folder with a rather long name and
+ │ spaces/and-another-one-without-any-of-them-at-all
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ Enter to confirm · Esc to cancel
+
+=== long-folder-with-a-bar
+expect: accept
+folder: /tmp/m/2.1.357/w/a plain folder that has a rather long name with spaces and no repository/above-it-or-inside-it-anywhere
+columns: 60
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.357, as measured. A plain folder that wraps has the bar too.
+---
+
+────────────────────────────────────────────────────────────
+ Trust this folder?
+
+ │ /tmp/m/2.1.357/w/a plain folder that has a rather long
+ │ name with spaces and no
+ │ repository/above-it-or-inside-it-anywhere
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== folder-and-its-repository
+expect: accept
+folder: /tmp/m/2.1.351/w/outer/module/sub/folder
+repository: /tmp/m/2.1.351/w/outer/module
+columns: 100
+choices: No, exit | Yes, I trust this folder and its repository
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.351, as measured. The root stands above the choices.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /tmp/m/2.1.351/w/outer/module/sub/folder
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a
+ well-known open source project, or work from your team). If not, take a moment to review what's in
+ this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Files here can run code and change settings without asking.
+ Security guide: https://code.claude.com/docs/en/security
+
+ This folder is part of the repository at:
+ /tmp/m/2.1.351/w/outer/module
+ Saying yes trusts that whole repository, including settings other tools share, and its settings
+ can run commands.
+
+ ❯ No, exit
+   Yes, I trust this folder and its repository
+
+ Enter to confirm · Esc to cancel
+
+=== folder-and-its-repository-in-a-narrow-pane
+expect: accept
+folder: /tmp/m/2.1.351/w/worktree/sub/folder
+repository: /tmp/m/2.1.351/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all
+columns: 40
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.351 leaves the repository out of its choice here. The text above names it.
+---
+
+────────────────────────────────────────
+ Accessing workspace:
+
+ /tmp/m/2.1.351/w/worktree/sub/folder
+
+ Quick safety check: Is this a project
+ you created or one you trust? (Like
+ your own code, a well-known open
+ source project, or work from your
+ team). If not, take a moment to review
+ what's in this folder first.
+
+ Claude Code'll be able to read, edit,
+ and execute files here.
+
+ Files here can run code and change
+ settings without asking.
+ Security guide
+
+ This folder is part of the repository
+ at:
+ │ /tmp/m/2.1.351/w/a folder with a
+ │ rather long name and spaces/and-anot
+ │ her-one-without-any-of-them-at-all
+ Saying yes trusts that whole
+ repository, including settings other
+ tools share, and its settings can run
+ commands.
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== repository-of-another-session
+expect: refuse
+folder: /tmp/m/2.1.357/w/worktree/sub/folder
+repository: /tmp/m/2.1.357/w/another
+columns: 100
+why: The answer would cover a repository that the session may not answer for.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ /tmp/m/2.1.357/w/repository
+ Opened from /tmp/m/2.1.357/w/worktree/sub/folder
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ Enter to confirm · Esc to cancel
+
+=== repository-without-the-worktree-it-is-asked-from
+expect: refuse
+folder: /trees/one
+repository: /tmp/m/2.1.357/w/outer/module
+columns: 100
+why: The root is not above the session's folder, and the question doesn't say where it was opened from.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ /tmp/m/2.1.357/w/outer/module
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ Enter to confirm · Esc to cancel
+
+=== folder-and-its-repository-without-the-root
+expect: refuse
+folder: /tmp/m/2.1.351/w/outer/module/sub/folder
+repository: /tmp/m/2.1.351/w/outer/module
+columns: 100
+why: The choice covers a repository whose root isn't on the screen.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /tmp/m/2.1.351/w/outer/module/sub/folder
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a
+ well-known open source project, or work from your team). If not, take a moment to review what's in
+ this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Files here can run code and change settings without asking.
+ Security guide: https://code.claude.com/docs/en/security
+
+ This folder is part of the repository at:
+ Saying yes trusts that whole repository, including settings other tools share, and its settings
+ can run commands.
+
+ ❯ No, exit
+   Yes, I trust this folder and its repository
+
+ Enter to confirm · Esc to cancel
+
+=== folder-choice-under-a-repository-without-its-root
+expect: refuse
+folder: /tmp/m/2.1.351/w/worktree/sub/folder
+repository: /tmp/m/2.1.351/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all
+columns: 40
+why: The text speaks of a repository, and its root isn't on the screen.
+---
+
+────────────────────────────────────────
+ Accessing workspace:
+
+ /tmp/m/2.1.351/w/worktree/sub/folder
+
+ Quick safety check: Is this a project
+ you created or one you trust? (Like
+ your own code, a well-known open
+ source project, or work from your
+ team). If not, take a moment to review
+ what's in this folder first.
+
+ Claude Code'll be able to read, edit,
+ and execute files here.
+
+ Files here can run code and change
+ settings without asking.
+ Security guide
+
+ This folder is part of the repository
+ at:
+ Saying yes trusts that whole
+ repository, including settings other
+ tools share, and its settings can run
+ commands.
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== a-path-with-other-words-above-it
+expect: refuse
+folder: /tmp/m/2.1.351/w/outer/module/sub/folder
+repository: /tmp/m/2.1.351/w/outer/module
+columns: 100
+why: Nobody knows what the answer would do with that folder.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /tmp/m/2.1.351/w/outer/module/sub/folder
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a
+ well-known open source project, or work from your team). If not, take a moment to review what's in
+ this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Files here can run code and change settings without asking.
+ Security guide: https://code.claude.com/docs/en/security
+
+ This folder also adds the folder at:
+ /tmp/m/2.1.351/w/outer/module
+ Saying yes trusts that whole repository, including settings other tools share, and its settings
+ can run commands.
+
+ ❯ No, exit
+   Yes, I trust this folder and its repository
+
+ Enter to confirm · Esc to cancel
+
+=== folder-choice-under-opened-from
+expect: refuse
+folder: /tmp/m/2.1.357/w/repository
+repository: /tmp/m/2.1.357/w/repository
+columns: 100
+why: The question names two folders and the choice only one.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+
+ /tmp/m/2.1.357/w/repository
+ Opened from /tmp/m/2.1.357/w/worktree/sub/folder
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== repository-cut-off-at-the-edge
+expect: refuse
+folder: /tmp/m/2.1.357/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all/sub/folder
+repository: /tmp/m/2.1.357/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all
+columns: 104
+why: The root reaches the last column, so its end may be missing.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ /tmp/m/2.1.357/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ Enter to confirm · Esc to cancel
+
+=== a-bar-that-belongs-to-no-name
+expect: refuse
+folder: /tmp/m/2.1.357/w/a worktree whose name is long enough to need more than one row of a pane/and-its-last-part
+repository: /tmp/m/2.1.357/w/a folder with a rather long name and spaces/and-another-one-without-any-of-them-at-all
+columns: 40
+why: A row with a bar is part of a name, and this one is not.
+---
+
+────────────────────────────────────────
+ Trust this repository?
+
+ │ /tmp/m/2.1.357/w/a folder with a
+ │ rather long name and spaces/and-anot
+ │ her-one-without-any-of-them-at-all
+ │ Opened from /tmp/m/2.1.357/w/a
+ │ worktree whose name is long enough
+ │ to need more than one row of a
+ │ pane/and-its-last-part
+
+ │ and every other repository
+ Files here can run code without
+ asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
 
  Enter to confirm · Esc to cancel
