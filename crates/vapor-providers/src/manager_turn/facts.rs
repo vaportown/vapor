@@ -198,6 +198,7 @@ How to decide:
 - When work is missing and nobody does it, start a worker, or tell one to go on. When everything that is needed is under way, start nothing.
 - A worker knows its brief and nothing else. Give it one piece of work that it can finish by itself. Say what to do, where to look, what must not change, and how to check it. If neither the brief nor the repository says how work is delivered, the worker commits to its branch and merges nothing. Vapor tells every worker how to report.
 - {place} At most {most} workers are open at a time, and more wait for a place. {limited}
+- Results go in the mission's log, long reports go in a file that the log names, and questions go through this answer. Vapor Forum and checkpoints are gone. If the brief names them, use the log.
 - When a worker failed, find out why before you try again. Then change its brief, its model, or its client.
 - When the person closed a worker, ask before its work starts again.
 - Ask the person only what is theirs to decide: money, publishing, deleting, accounts, or a choice that the brief leaves open and that is hard to undo. Decide the rest yourself. Work that doesn't depend on the answer goes on.
