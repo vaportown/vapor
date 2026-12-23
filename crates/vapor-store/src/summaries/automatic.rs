@@ -153,6 +153,8 @@ pub enum SummaryResult {
     Login,
     Price,
     Meter,
+    EstimateMissing,
+    EstimateLimit,
     Unavailable,
 }
 
@@ -339,10 +341,12 @@ impl VaporStore {
             return Ok((on, None));
         }
         // The allowance can stop the worker before it records an attempt.
-        let issue = if p.covers_turn() {
-            p.last_issue
-        } else {
+        let issue = if p.over_turn_limit {
+            "overrun".into()
+        } else if !p.covers_turn() {
             "budget".into()
+        } else {
+            p.last_issue
         };
         Ok((on, Some(issue)))
     }
@@ -466,6 +470,8 @@ impl VaporStore {
             SummaryResult::Login => "login",
             SummaryResult::Price => "price",
             SummaryResult::Meter => "meter",
+            SummaryResult::EstimateMissing => "estimate",
+            SummaryResult::EstimateLimit => "turn-limit",
             SummaryResult::Unavailable => "unavailable",
         };
         inner.conn.with_tx(|db| {
@@ -594,14 +600,22 @@ impl VaporStore {
             w.seq.into(),
         ];
         if let Some((at, attempts)) = retry.filter(|_| now < w.expires_at) {
+            // Time spent working on a turn or waiting for it to appear in
+            // the index doesn't count toward the hour a summary has waited.
+            let queued = match progress {
+                Progress::Next | Progress::CaughtUp | Progress::Pending => now.into(),
+                _ => crate::sqlite_ffi::SqlVal::Null,
+            };
             inner.conn.execute_cached(
-                "UPDATE automatic_summary_queue SET due=?4,attempts=?5 WHERE host=?1 AND task=?2 AND seq=?3",
+                "UPDATE automatic_summary_queue SET due=?4,attempts=?5,queued=coalesce(?6,queued)
+                 WHERE host=?1 AND task=?2 AND seq=?3",
                 &[
                     w.host.as_str().into(),
                     w.record.as_str().into(),
                     w.seq.into(),
                     at.min(w.expires_at).into(),
                     attempts.into(),
+                    queued,
                 ],
             )?;
         } else {
@@ -816,6 +830,12 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     assert_eq!(delay(8599), None);
     assert_eq!(delay(8600).as_deref(), Some("price"));
     let job = db.next_summary(host, 8600).unwrap().unwrap();
+    db.note_summary(&job, SummaryResult::EstimateMissing, 8600)
+        .unwrap();
+    assert_eq!(delay(8600).as_deref(), Some("estimate"));
+    db.note_summary(&job, SummaryResult::EstimateLimit, 8600)
+        .unwrap();
+    assert_eq!(delay(8600).as_deref(), Some("turn-limit"));
     db.note_summary(&job, SummaryResult::Published, 8601)
         .unwrap();
     db.note_summary(&job, SummaryResult::Meter, 8602).unwrap();
@@ -846,6 +866,30 @@ fn second_look_a_long_turn_is_no_summary_that_waits() {
 }
 
 #[test]
+fn the_warning_counts_only_the_wait_since_the_last_progress() {
+    for progress in [Progress::Next, Progress::CaughtUp, Progress::Pending] {
+        let host = "fixture";
+        let db = VaporStore::open_in_memory(host).unwrap();
+        db.set_auto_summary(host, "all", 20, 2, 1).unwrap();
+        session_event(&db, host, "session.updated", "idle", 5000);
+        let take = |at| db.next_summary(host, at).unwrap().unwrap();
+        db.finish_summary(&take(5000), progress, 5010).unwrap();
+        let job = take(5020);
+        db.note_summary(&job, SummaryResult::Price, 5020).unwrap();
+        db.finish_summary(&job, Progress::Capacity, 5020).unwrap();
+        db.finish_summary(&take(5080), Progress::Deferred, 5080)
+            .unwrap();
+        db.finish_summary(&take(5081), Progress::RecheckAt(5200), 5081)
+            .unwrap();
+        assert_eq!(db.summary_setting(host, 8609).unwrap().1, None);
+        assert_eq!(
+            db.summary_setting(host, 8610).unwrap().1.as_deref(),
+            Some("price")
+        );
+    }
+}
+
+#[test]
 fn an_old_queue_keeps_its_wait_and_checks_the_allowance_again_at_midnight() {
     let dir = crate::TestDir::new("summary-wait-upgrade");
     let open = || VaporStore::open(&dir.join("vapor.db"), "fixture").unwrap();
@@ -870,6 +914,11 @@ fn an_old_queue_keeps_its_wait_and_checks_the_allowance_again_at_midnight() {
     let issue = |now| db.summary_setting(host, now).unwrap().1;
     assert_eq!(issue(83599), None);
     assert_eq!(issue(83600).as_deref(), Some("budget"));
+    db.lock()
+        .conn
+        .exec_batch("UPDATE mission_digest_calls SET reserved=2000000,amount=2100000 WHERE identity='today'")
+        .unwrap();
+    assert_eq!(issue(83601).as_deref(), Some("overrun"));
     assert_eq!(issue(86400).as_deref(), Some("capacity"));
     assert!(db.next_summary(host, 86400).unwrap().is_some());
 }

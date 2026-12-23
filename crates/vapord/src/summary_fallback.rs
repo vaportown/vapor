@@ -49,8 +49,14 @@ impl Job<'_> {
             };
         // An absent subscription can be skipped. An enrolled account that is
         // temporarily busy can still qualify when its capacity returns.
+        let retryable = |reason: &str| {
+            matches!(
+                reason,
+                "capacity" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
+            )
+        };
         let mut deferred = Vec::new();
-        if matches!(blocked, "login" | "capacity" | "model" | "meter" | "price") {
+        if blocked == "login" || retryable(blocked) {
             deferred.push(ProviderKind::Claude);
         }
         for &destination in self.fallbacks() {
@@ -86,7 +92,7 @@ impl Job<'_> {
                 Ok(seat) => seat,
                 // A later missing subscription cannot make an earlier
                 // rejected price look like a wait for a free login.
-                Err(reason @ ("capacity" | "model" | "meter" | "price")) => {
+                Err(reason) if retryable(reason) => {
                     deferred.push(family.provider());
                     blocked = deferral(blocked, reason);
                     continue;
@@ -699,16 +705,19 @@ mod tests {
             })
             .await;
             if let Err(reason) = selected {
-                assert!(matches!(
-                    summary_failure(reason),
-                    Some(SummaryResult::Unavailable)
-                ));
-                let expected = if second == Some(3) {
-                    automatic::QUOTE_EXCEEDED
+                if second == Some(3) {
+                    assert_eq!(reason, automatic::QUOTE_EXCEEDED);
+                    assert!(matches!(
+                        summary_failure(reason),
+                        Some(SummaryResult::EstimateLimit)
+                    ));
                 } else {
-                    automatic::QUOTE_UNAVAILABLE
-                };
-                assert_eq!(reason, expected);
+                    assert_eq!(reason, automatic::QUOTE_UNAVAILABLE);
+                    assert!(matches!(
+                        summary_failure(reason),
+                        Some(SummaryResult::EstimateMissing)
+                    ));
+                }
             }
             assert_eq!(
                 selected.ok().map(|p| p.request),
