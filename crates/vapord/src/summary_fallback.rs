@@ -22,8 +22,7 @@ pub(super) struct Selection<'i> {
 
 pub(super) struct Receipt {
     pub(super) attempt: Attempt,
-    pub(super) model: String,
-    pub(super) provider: Option<ProviderKind>,
+    pub(super) reference: Option<pricing::Reference>,
 }
 
 impl Job<'_> {
@@ -51,7 +50,7 @@ impl Job<'_> {
         // An absent subscription can be skipped. An enrolled account that is
         // temporarily busy can still qualify when its capacity returns.
         let mut deferred = Vec::new();
-        if matches!(blocked, "capacity" | "model") {
+        if matches!(blocked, "login" | "capacity" | "model" | "meter" | "price") {
             deferred.push(ProviderKind::Claude);
         }
         for &destination in self.fallbacks() {
@@ -87,7 +86,7 @@ impl Job<'_> {
                 Ok(seat) => seat,
                 // A later missing subscription cannot make an earlier
                 // rejected price look like a wait for a free login.
-                Err(reason @ ("capacity" | "model")) => {
+                Err(reason @ ("capacity" | "model" | "meter" | "price")) => {
                     deferred.push(family.provider());
                     blocked = deferral(blocked, reason);
                     continue;
@@ -95,7 +94,7 @@ impl Job<'_> {
                 Err(_) => continue,
             };
             let quoted = affordable(input, abbreviated, self.grant.max_microfuel, |part| {
-                estimate(&self.path, &seat.0, part)
+                estimate(&self.path, &seat.3.reference, part)
             })
             .await;
             match quoted {
@@ -138,6 +137,7 @@ impl Job<'_> {
             Helper::Subscription(seat) => {
                 let (route, account, lease, headroom) = *seat;
                 let payer = headroom.meter.identity.key.clone();
+                let reference = headroom.reference.clone();
                 // The live client can take seconds to initialize. Recheck
                 // the source, payer and current grant after it is ready.
                 let reserve = async {
@@ -164,8 +164,7 @@ impl Job<'_> {
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,
-                    provider: Some(account.provider),
-                    model: route.model,
+                    reference: Some(reference),
                 })
             }
             Helper::Local(model) => {
@@ -188,8 +187,7 @@ impl Job<'_> {
                     .await?;
                 Ok(Receipt {
                     attempt,
-                    provider: None,
-                    model: name,
+                    reference: None,
                 })
             }
         }
@@ -262,8 +260,10 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
 fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
+        ("price", _) | (_, "price") => "price",
         (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
+        ("meter", _) | (_, "meter") => "meter",
         (_, "capacity") => "capacity",
         _ => previous,
     }
@@ -304,9 +304,10 @@ async fn affordable<'i, F: std::future::Future<Output = Option<u64>>>(
     }
 }
 
-async fn estimate(path: &Path, route: &ModelRoute, input: &Input<'_>) -> Option<u64> {
+async fn estimate(path: &Path, reference: &pricing::Reference, input: &Input<'_>) -> Option<u64> {
     let usage = estimated_usage(input)?;
-    price(path, route.provider, &route.model, &usage)
+    reference
+        .price(path, &usage)
         .await
         .map(|(cost, _)| cost)
         .filter(|&n| n > 0)
@@ -733,6 +734,8 @@ mod tests {
         use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
 
         for other in [QUOTE_EXCEEDED, "capacity", "model"] {
+            assert_eq!(deferral("price", other), "price");
+            assert_eq!(deferral(other, "price"), "price");
             for attempts in [[QUOTE_UNAVAILABLE, other], [other, QUOTE_UNAVAILABLE]] {
                 let result = attempts.into_iter().fold("capacity", deferral);
                 assert_eq!(result, QUOTE_UNAVAILABLE);
