@@ -2628,48 +2628,6 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
-    /// A pool in which one login changes once the file `when` exists.
-    struct ChangingPool {
-        store: LocalPoolStore,
-        when: PathBuf,
-        then: Mutex<Option<AccountRecord>>,
-    }
-
-    impl ChangingPool {
-        fn new(store: LocalPoolStore, when: PathBuf, then: AccountRecord) -> Self {
-            let then = Mutex::new(Some(then));
-            Self { store, when, then }
-        }
-
-        fn change(&self) {
-            if self.when.exists()
-                && let Some(account) = self.then.lock().unwrap().take()
-            {
-                self.store.upsert_account(account).unwrap();
-            }
-        }
-    }
-
-    impl vapor_core::contracts::PoolTransport for ChangingPool {
-        fn acquire_lease(
-            &self,
-            req: vapor_proto::AcquireLeaseRequest,
-        ) -> Result<Option<vapor_proto::Lease>, String> {
-            self.change();
-            self.store.acquire_lease(req)
-        }
-        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
-            self.store.renew_lease(token, ttl)
-        }
-        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
-            self.store.release_lease(token)
-        }
-        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
-            self.change();
-            self.store.list_accounts()
-        }
-    }
-
     /// A pool whose answer takes as long as two more reports of the first client. The answer
     /// waits for the daemon in life, and for the client's own sign-in check.
     struct UnhurriedPool<P> {
@@ -2702,28 +2660,6 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         }
         fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
             self.store.list_accounts()
-        }
-    }
-
-    /// A reading of a Claude login: how much of its five hours and of its week is used.
-    fn claude_reading(age_secs: u64, five_hour: u16, week: u16) -> vapor_proto::UsageSnapshot {
-        let observed_at_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            - age_secs;
-        let window = |percent: u16, window_secs: u64| {
-            Some(vapor_proto::QuotaWindow {
-                used: vapor_proto::BasisPoints(percent * 100),
-                resets_at_secs: Some(observed_at_secs + window_secs / 2),
-                window_secs,
-            })
-        };
-        vapor_proto::UsageSnapshot {
-            observed_at_secs,
-            five_hour: window(five_hour, 5 * 3_600),
-            weekly: window(week, 7 * 86_400),
-            ..Default::default()
         }
     }
 
@@ -10721,6 +10657,7 @@ exit 8
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
+    /// A reading of a Claude login: how much of its five hours and of its week is used.
     fn claude_reading(age_secs: u64, five_hour: u16, week: u16) -> vapor_proto::UsageSnapshot {
         let observed_at_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -10742,6 +10679,7 @@ exit 8
         }
     }
 
+    /// A pool in which one login changes once the file `when` exists.
     struct ChangingPool {
         store: LocalPoolStore,
         when: PathBuf,
