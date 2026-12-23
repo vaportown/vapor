@@ -311,8 +311,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "rex",
-        description: "Check Rex status and configure session recovery",
-        subcommands: &["status", "recovery"],
+        description: "Check Rex status, print a key for Rex, and configure session recovery",
+        subcommands: &["status", "key", "open", "recovery"],
         flags: &["--continue", "-h", "--help"],
     },
     CommandSpec {

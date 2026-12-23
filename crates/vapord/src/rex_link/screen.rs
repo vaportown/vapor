@@ -84,13 +84,16 @@ fn note(state: &DaemonState) {
         return;
     }
     let file = place(&state.effective_home_dir());
-    if let Err(error) = vapor_telemetry::fsutil::write_private_atomic(&file, words.as_bytes()) {
+    let written = !words.is_empty() || file.exists();
+    if written
+        && let Err(error) = vapor_telemetry::fsutil::write_private_atomic(&file, words.as_bytes())
+    {
         eprintln!("vapord: could not write {}: {error}", file.display());
     }
     now.noted = Some(words);
 }
 
-/// Holds `<group> <block>` while the screen is open, and is empty otherwise.
+/// Holds `<group> <block>` while the screen is open.
 fn place(home: &Path) -> PathBuf {
     home.join(".local/state/vapor/rex-screen")
 }
@@ -214,4 +217,172 @@ fn opened(state: &DaemonState, block: &str) {
     link.mark(&file, |marks| marks.pane = Made::is(block));
     link.now().screen = Some(block.into());
     note(state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rex_link::focus;
+    use crate::rex_link::tests::{FakeRex, groups, list, runs, tab, until, willing};
+    use serde_json::Value;
+    use std::fs;
+    use vapor_proto::home::Rex;
+
+    /// The person's groups, and Vapor's with these panes.
+    fn with_screen(blocks: &[&str]) -> Value {
+        let mut groups = groups();
+        let tabs: Vec<_> = blocks.iter().map(|b| tab(&format!("w-{b}"), b)).collect();
+        let screen = json!({"id": "made-Vapor", "name": "Vapor", "tabs": tabs});
+        groups.as_array_mut().unwrap().push(screen);
+        groups
+    }
+
+    /// Opens the screen in the pane `b-new`, and ends the connection when `b-3` is asked for.
+    fn opens(ask: &Value) -> Option<Value> {
+        let mut reply = willing(ask)?;
+        if ask["block"] == "b-3" {
+            return None;
+        }
+        if ask["run"] == "open" {
+            reply["layout"] = json!({ "groups": with_screen(&["b-new"]) });
+        }
+        Some(reply)
+    }
+
+    fn shown(say: Option<&str>) -> Reply {
+        Ok(HomeReply::Shown {
+            group: "made-Vapor".into(),
+            say: say.map(str::to_owned),
+        })
+    }
+
+    fn noted(state: &DaemonState) -> String {
+        fs::read_to_string(place(&state.effective_home_dir())).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn vapor_has_one_screen_and_every_pane_goes_there() {
+        let fake = FakeRex::new();
+        let state = fake.daemon();
+        let rex = fake.serve(groups(), opens);
+        until(&state, Rex::Connected).await;
+        assert_eq!(noted(&state), "");
+        let from = |block: &str| show(&state, Some(block.to_owned()));
+        let (one, two) = tokio::join!(from("b-1"), from("b-2"));
+        let stays = "Rex didn't switch groups. Vapor is in the group \"Vapor\".";
+        assert_eq!((one, two), (shown(Some(stays)), shown(Some(stays))));
+        assert_eq!(noted(&state), "made-Vapor b-new\n");
+        // Rex's key goes there by itself.
+        assert_eq!(show(&state, None).await, shown(None));
+        // Another Rex, or a pane that is gone.
+        assert_eq!(from("b-9").await.unwrap_err().0, Refusal::Gone);
+        let asked = list(&rex);
+        assert_eq!(runs(&asked), ["group", "open", "focus", "focus", "focus"]);
+        let open = &asked[1];
+        assert_eq!(
+            (&open["closes"], &open["title"]),
+            (&json!(true), &json!("Vapor"))
+        );
+        assert_eq!(
+            open["command"].as_array().unwrap().last().unwrap(),
+            "--here"
+        );
+        let whom = asked[2..].iter().map(|ask| [&ask["show"], &ask["from"]]);
+        let whom: Vec<_> = whom.collect();
+        assert_eq!(json!(whom[2]), json!([false, null]));
+        assert!(whom[..2].iter().all(|ask| *ask[0] == true), "{whom:?}");
+    }
+
+    #[tokio::test]
+    async fn the_screen_takes_back_its_pane_after_a_restart_unless_the_shell_was_used() {
+        let prompt = "Last login: today\nme@mac ~ % ";
+        let shell = |text: &str| json!({"shell": 7, "text": text});
+        for (inside, looks, instead) in [
+            (json!({"vapor": true}), 1, None),
+            (shell(prompt), 2, Some(json!(7))),
+            (shell("me@mac ~ % git commit"), LOOKS, Some(Value::Null)),
+            (
+                shell("me@mac ~ % ls\nsrc\nme@mac ~ % "),
+                LOOKS,
+                Some(Value::Null),
+            ),
+            // A program runs in the shell.
+            (json!({}), LOOKS, Some(Value::Null)),
+        ] {
+            let fake = FakeRex::new();
+            let state = fake.daemon();
+            let _first = fake.serve(groups(), opens);
+            until(&state, Rex::Connected).await;
+            show(&state, None).await.unwrap();
+            assert!(focus(&state, "b-3", None).await.is_err());
+            until(&state, Rex::Connecting).await;
+
+            let look = json!({ "done": inside });
+            let rex = fake.serve(with_screen(&["b-new"]), move |ask| {
+                let mut reply = willing(ask)?;
+                if ask["run"] == "look" {
+                    return Some(look.clone());
+                }
+                if ask["run"] == "open" {
+                    reply["done"]["block"] = "b-next".into();
+                    reply["layout"] = json!({ "groups": with_screen(&["b-next"]) });
+                }
+                Some(reply)
+            });
+            until(&state, Rex::Connected).await;
+            assert_eq!(show(&state, None).await, shown(None));
+            let asked = list(&rex);
+            let mut expected = vec!["look"; looks.into()];
+            expected.extend(instead.iter().map(|_| "open"));
+            expected.push("focus");
+            assert_eq!(runs(&asked), expected, "{inside}");
+            let block = if instead.is_some() { "b-next" } else { "b-new" };
+            assert_eq!(noted(&state), format!("made-Vapor {block}\n"));
+            if let Some(shell) = instead {
+                let open = &asked[usize::from(looks)];
+                assert_eq!(open["instead"]["shell"], shell, "{inside}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_screen_whose_answer_was_lost_is_found_and_not_opened_again() {
+        let fake = FakeRex::new();
+        let state = fake.daemon();
+        let _first = fake.serve(groups(), |ask| {
+            (ask["run"] == "group").then(|| willing(ask).unwrap())
+        });
+        until(&state, Rex::Connected).await;
+        assert_eq!(show(&state, None).await, Err(silent()));
+        until(&state, Rex::Connecting).await;
+        let rex = fake.serve(with_screen(&["b-late"]), |ask| {
+            Some(json!({"done": {"vapor": ask["run"] == "look"}}))
+        });
+        until(&state, Rex::Connected).await;
+        assert_eq!(show(&state, None).await, shown(None));
+        assert_eq!(runs(&list(&rex)), ["look", "focus"]);
+        assert_eq!(noted(&state), "made-Vapor b-late\n");
+    }
+
+    #[test]
+    fn a_shell_is_untouched_while_it_shows_one_prompt() {
+        for text in [
+            "Last login: Tue Dec 22 23:22:28 on ttys029\nme@mac tmp % ",
+            "$ ",
+            "\n~/src on main\n> \n\n",
+        ] {
+            assert!(untouched(text), "{text:?}");
+        }
+        for text in [
+            "",
+            "Last login: Tue Dec 22 23:22:28 on ttys029",
+            "me@mac tmp % git commit",
+            // Typed before the prompt was there.
+            "git commit%      \nme@mac tmp % git commit",
+            "me@mac tmp % \nme@mac tmp % ",
+            "$ cd src\n$ ",
+        ] {
+            assert!(!untouched(text), "{text:?}");
+        }
+    }
 }

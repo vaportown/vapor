@@ -239,11 +239,7 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
 }
 
 /// The same, where the shell with this process ID may end with the pane that it is in.
-async fn open_over(
-    state: &DaemonState,
-    pane: NewPane,
-    shell: Option<u64>,
-) -> Result<Opened, No> {
+async fn open_over(state: &DaemonState, pane: NewPane, shell: Option<u64>) -> Result<Opened, No> {
     ready(state).await?;
     let link = state.rex_link();
     let file = marks_file(&state.effective_home_dir());

@@ -78,7 +78,7 @@ async fn a_start_opens_one_pane_however_often_its_key_comes() {
     let [open] = opens(&asked)[..] else {
         panic!("{asked:?}")
     };
-    assert_eq!(open["group"], "made-Vapor");
+    assert_eq!(open["group"], "made-Sessions");
     assert_eq!(open["folder"], "/");
     let command: Vec<_> = open["command"].as_array().unwrap().iter().collect();
     // Every user of this Mac can read the arguments of a process.

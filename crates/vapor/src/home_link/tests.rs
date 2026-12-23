@@ -85,6 +85,46 @@ fn offline(from: &Receiver<FromDaemon>) -> (String, bool) {
     }
 }
 
+#[test]
+fn vapor_goes_to_the_screen_in_rex_only_from_a_pane_of_rex() {
+    let pane = |vars: &[(&str, &str)]| {
+        rex_pane(|name| {
+            let var = vars.iter().find(|(known, _)| *known == name);
+            var.map(|(_, value)| (*value).to_owned())
+        })
+    };
+    let block = ("REX_BLOCK", "b");
+    assert_eq!(
+        pane(&[block, ("TERM_PROGRAM", "rex")]).as_deref(),
+        Some("b")
+    );
+    for elsewhere in [
+        &[][..],
+        &[("TERM_PROGRAM", "rex")],
+        // An editor that was started from a pane.
+        &[block, ("TERM_PROGRAM", "vscode")],
+        &[block],
+    ] {
+        assert_eq!(pane(elsewhere), None, "{elsewhere:?}");
+    }
+
+    let (listener, at) = listener();
+    let asked = std::thread::spawn(move || link(at).show(Some("b".into())));
+    let (mut socket, head, body) = accept(&listener);
+    is_from_this_screen(&head);
+    let request: HomeRequest = serde_json::from_slice(&body).unwrap();
+    let from = Some("b".to_owned());
+    assert_eq!(request, HomeRequest::Show { from });
+    answer(
+        &mut socket,
+        200,
+        r#"{"result":"shown","group":"g","say":"Look there."}"#,
+    );
+    drop(socket);
+    let shown = ("g".to_owned(), Some("Look there.".to_owned()));
+    assert_eq!(asked.join().unwrap(), Ok(shown));
+}
+
 fn is_all(message: FromDaemon) -> bool {
     matches!(message, FromDaemon::Event(HomeEvent::All(_)))
 }

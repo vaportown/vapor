@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+pub(crate) mod key;
 pub(crate) mod recovery;
 
 /// Default macOS Rex.app helper binary path.
