@@ -422,7 +422,7 @@ impl Week {
             65..=71 => {
                 let workers = &self.missions[i].manager.workers;
                 if let Some(worker) = workers.last().map(|w| w.name.clone()) {
-                    let act = if long % 3 == 0 {
+                    let act = if long.is_multiple_of(3) {
                         Act::Stop { session: worker }
                     } else {
                         tell(&worker)
@@ -433,7 +433,7 @@ impl Week {
             72..=75 => self.switches(i),
             76..=87 => {
                 // The person closes a pane, or its client crashes.
-                let how = if long % 4 == 0 {
+                let how = if long.is_multiple_of(4) {
                     How::Crashed("signal 9".into())
                 } else {
                     How::Person
