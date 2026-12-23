@@ -66,7 +66,7 @@ def main():
     for name, sentence in names.items():
         if name not in proved:
             print(f"  [{name}] {sentence}")
-    print(*wrong, *unknown, sep="\n", end="\n" if wrong or unknown else "")
+    print(*(f"FAIL: {line}" for line in wrong), *unknown, sep="\n", end="\n" if wrong or unknown else "")
     strict = "--strict" in sys.argv[1:]
     return 1 if wrong or strict and (unknown or len(proved) < len(names)) else 0
 

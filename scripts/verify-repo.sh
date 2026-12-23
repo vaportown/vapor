@@ -73,5 +73,5 @@ for path in filter(None, paths):
             errors.append(f"{path} ignores a test without a CI step. Run it or name the manual prerequisite.")
 
 if errors:
-    sys.exit("\n".join(errors))
+    sys.exit("\n".join(f"FAIL: {error}" for error in errors))
 PY

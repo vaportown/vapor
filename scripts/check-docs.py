@@ -77,7 +77,7 @@ def main():
                 if name not in SYNCED and (ROOT / name).exists()
                 for problem in dict.fromkeys(check(ROOT / name, known))]
     if problems:
-        sys.exit("\n".join(problems))
+        sys.exit("\n".join(f"FAIL: {problem}" for problem in problems))
     print(f"check-docs OK ({len(files)} documents, {len(known)} commands).")
 
 
