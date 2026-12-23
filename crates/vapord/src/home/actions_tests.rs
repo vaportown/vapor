@@ -1382,6 +1382,28 @@ async fn a_session_leaves_the_branch_of_another_one_alone() {
     }
 }
 
+/// A session of 0.7.85 still runs while the daemon is new. It has the copy open, and its record
+/// has the first ID, as the record of a closed session on the same login does.
+#[tokio::test]
+async fn a_closed_session_leaves_what_a_running_one_has_open() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    second_login(&state).await;
+    for login in ["a", "b"] {
+        written(&state, (login, CONVERSATION, "a", None, 0, &[8]));
+    }
+    let copy = ("b", SECOND, "b", Some(CONVERSATION), 1, &[8, 10][..]);
+    written(&state, copy);
+    let ended = TaskState::Exited;
+    recorded(&state, "closed", CONVERSATION, "claude:b", ended);
+    recorded(&state, "runs", CONVERSATION, "claude:b", TaskState::Working);
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let opened = reopen(&state, "closed", "again", None).await;
+    assert_eq!(opened, Ok("runs".to_owned()));
+    assert!(opens(&rex.lock().unwrap().clone()).is_empty());
+}
+
 /// Somebody types the ID of the morning. A session that ended then has it in its record, but the
 /// conversation went on in a copy on another login. A new pane opens the copy, unless a session
 /// has it open.
