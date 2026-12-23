@@ -5,7 +5,7 @@
 
 use crate::grid::Safe;
 use crate::pictures::Picture;
-use crate::theme::{Colors, Look, Theme};
+use crate::theme::{Colors, Look, Paper};
 use crate::view::Tone;
 
 /// The bar as a picture.
@@ -21,7 +21,7 @@ pub fn picture(left: u8, pace: Option<u8>, width: u16, colors: Colors) -> Pictur
 
 /// The bar as a thin line: heavy for what is left, light for what is used. Each cell shows
 /// two halves. Every run of cells has its place, its text, and its look.
-pub fn cells(left: u8, pace: Option<u8>, width: u16, theme: &Theme) -> Vec<(u16, Safe, Look)> {
+pub fn cells(left: u8, pace: Option<u8>, width: u16, paper: &Paper) -> Vec<(u16, Safe, Look)> {
     let halves = |percent: u8| {
         let share = usize::from(percent.min(100)) * usize::from(width) * 2;
         // A little is never nothing, and something used is never drawn as full.
@@ -34,7 +34,7 @@ pub fn cells(left: u8, pace: Option<u8>, width: u16, theme: &Theme) -> Vec<(u16,
     let pace = pace
         .map(|p| (halves(p) / 2).min(usize::from(width.saturating_sub(1))))
         .filter(|_| width > 0);
-    let (fill, rest) = (theme.look(Tone::Text), theme.line());
+    let (fill, rest) = (paper.look(Tone::Text), paper.line());
     let mut out: Vec<(u16, String, Look)> = Vec::new();
     for i in 0..usize::from(width) {
         let half = full.saturating_sub(i * 2);
@@ -57,9 +57,10 @@ pub fn cells(left: u8, pace: Option<u8>, width: u16, theme: &Theme) -> Vec<(u16,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
 
     fn drawn(left: u8, pace: Option<u8>, width: u16) -> String {
-        cells(left, pace, width, &Theme::default())
+        cells(left, pace, width, &Theme::default().paper())
             .iter()
             .map(|(_, text, _)| text.as_str())
             .collect()
