@@ -11738,10 +11738,7 @@ exit 8
             screen.as_string()
         );
         let options = fs::read_to_string(dir.join("options")).unwrap();
-        assert!(
-            missing_in_codex(&options, &["ultra"]).is_empty(),
-            "{options}"
-        );
+        assert!(missing_in_codex(&options).is_empty(), "{options}");
     }
 
     /// A sign-in can run out in the middle of a turn, or end because the person signed in
