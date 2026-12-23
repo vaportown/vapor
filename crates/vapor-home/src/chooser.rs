@@ -11,7 +11,7 @@ use crate::names::{Word, words};
 use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, thumb, width};
 use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone};
 use vapor_core::strength;
-use vapor_proto::home::{Choice, Client, Effort, Home, Model, ModelRow, Room, Target};
+use vapor_proto::home::{Choice, Client, Cost, Effort, Home, Model, ModelRow, Room, Target};
 
 /// From this width on, the names of the clients are written out.
 const WIDE: u16 = 75;
@@ -222,7 +222,7 @@ impl Grid {
 
     /// The words from the first column on, each in the next free one. Past the last column,
     /// a word follows the one before it.
-    fn row(&self, key: &str, label: Option<Piece>, words: &[Piece], flow: bool) -> Line {
+    fn row(&self, key: &str, label: Option<Piece>, words: &[Vec<Piece>], flow: bool) -> Line {
         let columns = &self.columns[..if flow { 1 } else { self.columns.len() }];
         let mut used = label.as_ref().map_or(0, Piece::width);
         let mut line = Line::new(key, label.into_iter().collect());
@@ -230,15 +230,15 @@ impl Grid {
             let next = columns.iter().copied().find(|c| *c > used);
             let column = next.unwrap_or(used + self.gap - 1);
             line.left.extend(space(column - 1 - used));
-            used = column - 1 + word.width();
-            line.left.push(word.clone());
+            used = column - 1 + width(word);
+            line.left.extend(word.iter().cloned());
         }
         line
     }
 
     /// How many of these words fit in a row whose right end has `end` cells. The loop cuts a
     /// single word that doesn't.
-    fn fit(&self, words: &[Piece], flow: bool, end: usize) -> usize {
+    fn fit(&self, words: &[Vec<Piece>], flow: bool, end: usize) -> usize {
         // The space after the last word may hang over the end of the row.
         let end = if end > 0 { end + 2 } else { 0 };
         let fits =
@@ -334,7 +334,15 @@ impl Chooser {
                 .zip(names)
                 .map(|(m, name)| {
                     let target = Target::Model(m.family);
-                    word(tone(target), name, &Hit::Pick(Word::Target(target)))
+                    let hit = Hit::Pick(Word::Target(target));
+                    let mut pieces = vec![word(tone(target), name, &hit)];
+                    let mark = match m.cost() {
+                        Cost::Included => None,
+                        Cost::PerRequest => Some("$ "),
+                        Cost::Local => Some("local "),
+                    };
+                    pieces.extend(mark.map(|mark| Piece::tap(Tone::Dim, mark, hit.tap())));
+                    pieces
                 })
                 .collect();
             let label = client(row.client, cx);
@@ -350,7 +358,7 @@ impl Chooser {
                 let room = end.as_ref().map_or(0, |end| width(end));
                 let (now, after) = rest.split_at(grid.fit(rest, flow, room));
                 let mut line = grid.row(row.client.name(), label.take(), now, flow);
-                line.marked = now.iter().any(is_on);
+                line.marked = now.iter().flatten().any(is_on);
                 line.right = end.take().unwrap_or_default();
                 lines.push(line);
                 rest = after;
@@ -423,7 +431,12 @@ impl Chooser {
             word(tone, name, &Hit::Ultra)
         };
 
-        let cycle = (!steps.is_empty()).then_some(("⇧⇥ cycle", Hit::Raise));
+        let cycle = if cx.width < WIDE {
+            "⇧⇥ cycle"
+        } else {
+            "Shift+Tab cycle"
+        };
+        let cycle = (!steps.is_empty()).then_some((cycle, Hit::Raise));
         let does = ends::keys(cycle.as_slice());
         let mut lines = vec![Line::heading("efforts", "Effort").right(does)];
         let mut row = Line {
@@ -476,6 +489,15 @@ fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
     Line::heading(LIST, "Models").right(words)
 }
 
+/// `Opus max Ultra`, with the name that the list has for the model.
+fn listed(choice: &Choice, home: &Home) -> String {
+    let words = words(choice);
+    match choice.target {
+        Target::Model(family) => words.replacen(family.name(), &picker::name(family, home), 1),
+        Target::Mission => words,
+    }
+}
+
 /// The last different choices, each with the digit that takes it.
 fn recent_row(home: &Home, cx: &Cx) -> Vec<Line> {
     let grid = Grid::new(&[], 0, cx);
@@ -484,8 +506,8 @@ fn recent_row(home: &Home, cx: &Cx) -> Vec<Line> {
         Some(_) => Tone::Dim,
     };
     let again = |(i, choice): (usize, Choice)| {
-        let text = format!("{} {}", i + 1, words(&choice));
-        word(ready(&choice), &text, &Hit::Pick(Word::Again(choice)))
+        let text = format!("{} {}", i + 1, listed(&choice, home));
+        vec![word(ready(&choice), &text, &Hit::Pick(Word::Again(choice)))]
     };
     let all: Vec<_> = recent(home).into_iter().enumerate().map(again).collect();
     if all.is_empty() {

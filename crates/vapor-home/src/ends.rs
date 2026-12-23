@@ -7,8 +7,11 @@
 use crate::fit::{Token, table};
 use crate::forecast;
 use crate::picker::{self, Hit, Pick};
-use crate::view::{CHOICE, Cx, Foot, Head, Line, Piece, Tone, Which};
+use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, Line, Piece, Tone, Which};
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, Room, Target};
+
+/// From this width on, keys are words, such as `Shift+Tab`.
+const WORDS: u16 = 63;
 
 /// With less than this left, the percentage stands out.
 const LITTLE: u8 = 25;
@@ -91,7 +94,7 @@ fn left_on(login: &Login, family: Family, cx: &Cx) -> Vec<Token> {
     };
     let left = limit.window.left;
     let tone = if left < LITTLE {
-        Tone::Changed
+        Tone::Caution
     } else {
         Tone::Text
     };
@@ -126,9 +129,19 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
 
 /// The same for a row of each model, all in one form and with their ends below each other.
 pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> Vec<Vec<Piece>> {
+    // Its price stands at the name of each model that is paid by use.
+    let priced = |c: &Choice| match c.target {
+        Target::Model(family) => {
+            family.client() == Client::OpenCode && picker::away(c.target, home, cx).is_none()
+        }
+        Target::Mission => false,
+    };
     let all: Vec<_> = choices
         .iter()
-        .map(|c| who(c, home, cx, Tone::Dim))
+        .map(|c| match priced(c) {
+            true => Vec::new(),
+            false => who(c, home, cx, Tone::Dim),
+        })
         .collect();
     let logins: Vec<_> = (all.iter().filter(|words| words.len() > 1))
         .map(|words| (Vec::new(), words.clone()))
@@ -148,7 +161,7 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
 pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
     Head::of(Which::Prompt)
         .left(what(pick, home, cx))
-        .right(who(&pick.choice(home), home, cx, Tone::Changed))
+        .right(who(&pick.choice(home), home, cx, Tone::Caution))
         .tap(Hit::Models.tap())
 }
 
@@ -164,52 +177,94 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
     pieces
 }
 
-/// The folder and the keys. Only the width decides on the words of the keys, so another
-/// folder never moves them.
-pub(crate) fn rest(pick: &Pick, home: &Home, cx: &Cx, open: bool, me: Option<&str>) -> Line {
-    let words = match cx.width {
-        _ if open => keys(&[("Esc undo", Hit::Undo)]),
-        63.. => keys(&[
-            ("Tab models", Hit::Models),
-            ("Shift+Tab effort", Hit::Raise),
-            ("Enter start", Hit::Start),
-        ]),
-        41.. => keys(&[
-            ("⇥ models", Hit::Models),
-            ("⇧⇥ effort", Hit::Raise),
-            ("↵", Hit::Start),
-        ]),
-        _ => keys(&[("⇥ models", Hit::Models), ("↵", Hit::Start)]),
-    };
-    let room = usize::from(cx.width).saturating_sub(picker::width(&words) + 2);
+/// What Enter would run into, or what else it would start.
+fn why(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
+    picker::refusal(pick, home, cx).or_else(|| picker::less(pick, home))
+}
+
+/// The folder in this many cells. One that isn't the usual stands out.
+fn folder(pick: &Pick, home: &Home, room: usize, me: Option<&str>) -> Option<Piece> {
     let folder = pick.choice(home).folder;
     let same = Pick::default().choice(home).folder == folder;
     let shown = folder.map(|path| picker::tail(&picker::short(&path, me), room));
-    let shown = shown.filter(|text| !matches!(text.as_str(), "" | "…"));
+    let shown = shown.filter(|text| !matches!(text.as_str(), "" | "…"))?;
     let tone = if same { Tone::Dim } else { Tone::Changed };
-    let folder = shown.map(|text| Piece::tap(tone, text, Hit::Folders.tap()));
+    Some(Piece::tap(tone, shown, Hit::Folders.tap()))
+}
+
+/// The keys of the prompt. Only the width decides on their words, so another folder never
+/// moves them.
+fn of_prompt(cx: &Cx) -> [(&'static str, Hit); 2] {
+    if cx.width < WORDS {
+        [("⇥ models", Hit::Models), ("⇧⇥ effort", Hit::Raise)]
+    } else {
+        [
+            ("Tab models", Hit::Models),
+            ("Shift+Tab effort", Hit::Raise),
+        ]
+    }
+}
+
+/// The folder and the keys, in a row of their own under the prompt of a tall pane.
+pub(crate) fn place(pick: &Pick, home: &Home, cx: &Cx, me: Option<&str>) -> Line {
+    let words = keys(&of_prompt(cx));
+    let room = usize::from(cx.width).saturating_sub(picker::width(&words) + 2);
+    let folder = folder(pick, home, room, me);
     Line::new(CHOICE, folder.into_iter().collect()).right(words)
 }
 
-/// The whole name of what the heading shortens, or why it is less than usual.
-pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, on_ultra: bool) -> Foot {
+/// The same in the last row of a lower pane, or why Enter wouldn't start this.
+pub(crate) fn low_foot(pick: &Pick, home: &Home, cx: &Cx, me: Option<&str>) -> Foot {
+    if why(pick, home, cx).is_some() {
+        return foot(pick, home, cx, false);
+    }
+    let words = of_prompt(cx);
+    let used: usize = words.iter().map(|(word, _)| word.width() + 3).sum();
+    let room = usize::from(cx.width).saturating_sub(used + "Enter start".len() + 2);
+    let folder = folder(pick, home, room.max(12), me).map(Token::of);
+    let [models, effort] = words.map(|(word, hit)| Token::new(Tone::Dim, word).tap(hit.tap()));
+    let left = folder.into_iter().chain([models, effort.or(20, "")]);
+    Foot {
+        left: left.collect(),
+        right: enter(cx, false),
+    }
+}
+
+/// What Enter does, after the key that closes an open list.
+fn enter(cx: &Cx, open: bool) -> Vec<Token> {
+    let words = if cx.width < WORDS {
+        "↵ start"
+    } else {
+        "Enter start"
+    };
+    let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
+    let start = Token::new(Tone::Dim, words).tap(Hit::Start.tap());
+    let undo = open.then(|| undo.or(5, ""));
+    undo.into_iter().chain([start]).collect()
+}
+
+/// What Ultra does, while it is highlighted.
+pub(crate) fn about_ultra(cx: &Cx) -> Foot {
+    let words = Token::new(
+        Tone::Dim,
+        "Splits large tasks among agents, uses limits faster",
+    );
+    let words = words.or(10, "Splits large tasks, uses limits faster");
+    Foot {
+        left: vec![words.or(20, "Uses limits faster")],
+        right: enter(cx, true),
+    }
+}
+
+/// The names that the screen shortens, written out: the release and the login.
+pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, open: bool) -> Foot {
     let choice = pick.choice(home);
-    let start = Token::new(Tone::Dim, "↵ start").tap(Hit::Start.tap());
-    let why = picker::refusal(pick, home, cx).or_else(|| picker::less(pick, home));
-    let left = match (why, choice.target) {
-        _ if on_ultra => vec![
-            Token::new(
-                Tone::Dim,
-                "Splits large tasks among agents, uses limits faster",
-            )
-            .or(10, "Splits large tasks, uses limits faster")
-            .or(20, "Uses limits faster"),
-        ],
-        (Some(why), _) => vec![Token::title(Tone::Low, why, 12)],
+    let left = match (why(pick, home, cx), choice.target) {
+        (Some(why), _) => vec![Token::title(Tone::Caution, why, 12)],
         (None, Target::Mission) => vec![Token::new(Tone::Dim, "a manager picks the models")],
         (None, Target::Model(family)) => {
             let release = picker::find(home, family).and_then(|m| m.release.clone());
-            let mut words = release.unwrap_or_else(|| family.name().into());
+            let mut words = release.unwrap_or_else(|| picker::full(family, home));
             if let Some(effort) = choice.effort {
                 words = format!("{words} {}", effort.name());
             }
@@ -224,7 +279,7 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, on_ultra: bool) -> Foot {
     };
     Foot {
         left,
-        right: vec![start],
+        right: enter(cx, open),
     }
 }
 

@@ -242,8 +242,12 @@ fn number(id: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("."))
 }
 
-/// `Opus`, or `Opus 5.5` while no login with a newer one has room.
+/// `Opus`, or `Opus 5.5` while no login with a newer one has room. A model that is paid by
+/// use or runs on this computer always has its whole name, such as `DeepSeek V3.2`.
 pub(crate) fn name(family: Family, home: &Home) -> String {
+    if family.client() == Client::OpenCode {
+        return full(family, home);
+    }
     let older = find(home, family).filter(|m| m.newest.is_some());
     match older.and_then(|m| number(m.release.as_deref()?)) {
         Some(number) => format!("{} {number}", family.name()),
@@ -253,7 +257,11 @@ pub(crate) fn name(family: Family, home: &Home) -> String {
 
 /// `Opus 5.6`, or `Opus` while nobody knows the release.
 pub(crate) fn full(family: Family, home: &Home) -> String {
-    let release = find(home, family).and_then(|m| m.release.as_deref());
+    let model = find(home, family);
+    if let Some(name) = model.and_then(|m| m.name.clone()) {
+        return name;
+    }
+    let release = model.and_then(|m| m.release.as_deref());
     match release.and_then(number) {
         Some(number) => format!("{} {number}", family.name()),
         None => family.name().into(),

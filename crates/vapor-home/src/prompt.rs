@@ -9,6 +9,7 @@
 use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
 use crate::ends;
+use crate::fit::Token;
 use crate::history::History;
 use crate::names::{self, Word};
 use crate::picker::{self, Folders, Hit, Pick, around};
@@ -201,6 +202,7 @@ impl Default for Prompt {
             pick: Pick::default(),
             from: None,
             origins: Origins::default(),
+            history: History::default(),
             under: Under::Nothing,
             asks: VecDeque::new(),
             started: None,
@@ -306,32 +308,23 @@ impl Prompt {
         self.said.take_if(|said| cx.now >= said.until);
     }
 
-    /// What stands in the place of the folder and the keys, if anything does.
-    fn news(&self, home: &Home, cx: &Cx) -> Option<Vec<Line>> {
-        let width = cx.width.into();
+    /// What the prompt says about a start or a choice, if anything.
+    fn news(&self, home: &Home, cx: &Cx) -> Option<News> {
         if let Some(said) = &self.said {
-            let mut rows = wrap(&said.words, width, 0);
-            if rows.len() > ROWS {
-                rows.truncate(ROWS);
-                let last = &mut rows[ROWS - 1];
-                *last = cut(&format!("{last}…"), width);
-            }
-            let line = |row: String| Line::new("said", vec![Piece::new(said.tone, row)]);
-            let mut lines: Vec<_> = rows.into_iter().map(line).collect();
-            // The loop hides the folder when another part is open, but never these words. It
-            // takes the rows after them for the list.
-            if !matches!(self.under, Under::Nothing)
-                && let Some(last) = lines.last_mut()
-            {
-                last.key = CHOICE.into();
-            }
-            return Some(lines);
+            return Some(News {
+                sign: None,
+                tone: said.tone,
+                words: said.words.clone(),
+                opens: false,
+            });
         }
         if let Some(start) = self.starting().filter(|start| self.quiet_since(start)) {
-            let mark = Piece::new(Tone::Working, "●");
-            let words = format!(" Starting {}", ends::said(&start.choice, home));
-            let words = Piece::new(Tone::Dim, cut(&words, width.saturating_sub(1)));
-            return Some(vec![Line::new(CHOICE, vec![mark, words])]);
+            return Some(News {
+                sign: Some(Piece::new(Tone::Working, "●")),
+                tone: Tone::Dim,
+                words: format!("Starting {}", ends::said(&start.choice, home)),
+                opens: false,
+            });
         }
         // Enter opens it only here. Above an open list, it would read as part of the hint.
         let started = self.started.as_ref().filter(|_| cx.focused)?;
@@ -339,20 +332,20 @@ impl Prompt {
         if let Some(why) = &started.less {
             words = format!("{words}. {why}");
         }
-        let opens = ends::keys(&[("↵ open", Hit::Open)]);
-        let room = width.saturating_sub(picker::width(&opens) + 4);
-        let mut rows = wrap(&words, room, 0);
-        rows.truncate(ROWS);
-        let line = |(i, row): (usize, String)| {
-            let sign = if i == 0 { "✓ " } else { "  " };
-            let left = vec![Piece::new(Tone::Done, sign), Piece::new(Tone::Done, row)];
-            let line = Line {
-                tap: Some(Tap(Hit::Open.tap())),
-                ..Line::new(if i == 0 { CHOICE } else { "said" }, left)
-            };
-            line.right(if i == 0 { opens.clone() } else { Vec::new() })
-        };
-        Some(rows.into_iter().enumerate().map(line).collect())
+        Some(News {
+            sign: Some(Piece::new(Tone::Good, "✓")),
+            tone: Tone::Dim,
+            words,
+            opens: true,
+        })
+    }
+
+    /// A low pane says it in its last row while the prompt has the cursor, so that nothing
+    /// moves. Longer words, and words for somebody who went on to another part, stand under
+    /// the text.
+    fn news_in_foot(&self, home: &Home, cx: &Cx) -> Option<News> {
+        self.news(home, cx)
+            .filter(|news| !cx.tall && cx.focused && news.rows(cx).len() == 1)
     }
 
     /// Nothing is written or open.
@@ -835,6 +828,67 @@ impl Prompt {
     }
 }
 
+/// What stands in the place of the folder and the keys until the next key.
+struct News {
+    sign: Option<Piece>,
+    tone: Tone,
+    words: String,
+    /// Enter opens the session that was started.
+    opens: bool,
+}
+
+impl News {
+    fn keys(&self) -> Vec<Piece> {
+        let keys: &[_] = if self.opens {
+            &[("↵ open", Hit::Open)]
+        } else {
+            &[]
+        };
+        ends::keys(keys)
+    }
+
+    /// The words, broken where the pane ends.
+    fn rows(&self, cx: &Cx) -> Vec<String> {
+        let keys = picker::width(&self.keys());
+        let sign = usize::from(self.sign.is_some()) * 2;
+        let gap = if keys > 0 { 2 } else { 0 };
+        let room = usize::from(cx.width).saturating_sub(sign + gap + keys);
+        let mut rows = wrap(&self.words, room, 0);
+        if rows.len() > ROWS {
+            rows.truncate(ROWS);
+            let last = &mut rows[ROWS - 1];
+            *last = cut(&format!("{last}…"), room);
+        }
+        rows
+    }
+
+    fn lines(&self, cx: &Cx) -> Vec<Line> {
+        let line = |(i, row): (usize, String)| {
+            let sign = self.sign.iter().flat_map(|sign| match i {
+                0 => [sign.clone(), Piece::new(Tone::Dim, " ")],
+                _ => [Piece::new(Tone::Dim, " "), Piece::new(Tone::Dim, " ")],
+            });
+            let left = sign.chain([Piece::new(self.tone, row)]).collect();
+            Line {
+                tap: self.opens.then(|| Tap(Hit::Open.tap())),
+                right: if i == 0 { self.keys() } else { Vec::new() },
+                ..Line::new("said", left)
+            }
+        };
+        self.rows(cx).into_iter().enumerate().map(line).collect()
+    }
+
+    fn foot(self) -> Foot {
+        let right = self.keys().into_iter().map(Token::of).collect();
+        let words = Token::new(self.tone, self.words);
+        let left = match self.sign {
+            Some(sign) => vec![Token::of(sign), words.gap(" ")],
+            None => vec![words],
+        };
+        Foot { left, right }
+    }
+}
+
 impl Part for Prompt {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         ready(home).then(|| ends::head(&self.shown(home), home, cx))
@@ -844,8 +898,16 @@ impl Part for Prompt {
         if !ready(home) {
             return Foot::default();
         }
-        let on_ultra = matches!(&self.under, Under::Models(models) if models.on_ultra());
-        ends::foot(&self.shown(home), home, cx, on_ultra)
+        if let Some(news) = self.news_in_foot(home, cx) {
+            return news.foot();
+        }
+        let pick = self.shown(home);
+        match &self.under {
+            Under::Models(models) if models.on_ultra() => ends::about_ultra(cx),
+            Under::Nothing if !cx.tall => ends::low_foot(&pick, home, cx, self.me.as_deref()),
+            Under::Nothing => ends::foot(&pick, home, cx, false),
+            _ => ends::foot(&pick, home, cx, true),
+        }
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -865,24 +927,25 @@ impl Part for Prompt {
             line.cursor = line.cursor.map(|at| at + SIGN);
             line.marked = false;
         }
+        let news = self.news(home, cx).map(|news| news.lines(cx));
         if !ready(home) {
+            // Setup says everything else.
             if let Under::Folders(folders, _) = &self.under {
-                // The screen puts everything after the choice in the scrollable list.
-                lines.extend(
-                    self.news(home, cx)
-                        .unwrap_or_else(|| vec![Line::new(CHOICE, vec![])]),
-                );
-                lines.push(Line::blank());
+                lines.extend(news.unwrap_or_default());
+                lines.push(Line::heading(LIST, "Folder"));
                 lines.extend(folders.field_lines(cx));
             } else if self.said.is_some() {
-                lines.extend(self.news(home, cx).unwrap_or_default());
+                lines.extend(news.unwrap_or_default());
             }
             return lines;
         }
         let pick = self.shown(home);
-        let open = !matches!(self.under, Under::Nothing);
-        let rest = || vec![ends::rest(&pick, home, cx, open, me)];
-        lines.extend(self.news(home, cx).unwrap_or_else(rest));
+        match news {
+            _ if self.news_in_foot(home, cx).is_some() => {}
+            Some(news) => lines.extend(news),
+            None if cx.tall => lines.push(ends::place(&pick, home, cx, me)),
+            None => {}
+        }
         match &self.under {
             Under::Nothing => {}
             Under::Models(models) => {
@@ -1142,6 +1205,7 @@ impl Part for Prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fit;
     use crate::layout::{Margins, Scroll, Stack, What};
     use crate::picker::tests::sample;
     use crate::sample::{NOW, first_run};
@@ -1265,12 +1329,23 @@ mod tests {
             self.note(self.prompt.send());
         }
 
-        /// The heading, then the rows.
+        /// The heading, the rows, and the last row of the screen.
         fn lines(&self) -> Vec<Line> {
-            let head = self.prompt.head(&self.home, &self.cx);
-            let head = head.map(|head| head.line(self.cx.width));
-            let rows = self.prompt.lines(&self.home, &self.cx);
-            head.into_iter().chain(rows).collect()
+            let cx = &self.cx;
+            let head = self.prompt.head(&self.home, cx);
+            let head = head.map_or_else(Vec::new, |head| head.rows(cx.width, false, true));
+            let rows = self.prompt.lines(&self.home, cx);
+            let foot = self.prompt.foot(&self.home, cx);
+            let foot = Line {
+                key: "foot".into(),
+                ..fit::line(foot.left, foot.right, cx.width)
+            };
+            head.into_iter().chain(rows).chain([foot]).collect()
+        }
+
+        /// The last row of the screen.
+        fn foot(&self) -> String {
+            self.lines().pop().unwrap().text()
         }
 
         /// Taps the word that reads `text`.
@@ -1293,21 +1368,28 @@ mod tests {
         /// What the heading says that Enter starts, and where.
         fn head(&self) -> String {
             let head = self.prompt.head(&self.home, &self.cx).unwrap();
-            let words = head.line(self.cx.width).text();
+            let words = head.rows(self.cx.width, false, true).remove(0).text();
             words.trim_start_matches("≋ ").to_owned()
         }
 
         /// The news of the prompt, or else its heading.
         fn line(&self) -> String {
             match self.prompt.news(&self.home, &self.cx) {
-                Some(news) => news.iter().map(Line::text).collect::<Vec<_>>().join(" "),
+                Some(news) => {
+                    let lines = news.lines(&self.cx);
+                    lines.iter().map(Line::text).collect::<Vec<_>>().join(" ")
+                }
                 None => self.head(),
             }
         }
 
-        /// The folder that stands under the prompt.
+        /// The folder that stands under the prompt of a tall pane.
         fn place(&self) -> String {
-            let lines = self.prompt.lines(&self.home, &self.cx);
+            let cx = Cx {
+                tall: true,
+                ..self.cx
+            };
+            let lines = self.prompt.lines(&self.home, &cx);
             let row = lines.iter().find(|line| line.key == CHOICE).unwrap();
             Line::new("", row.left.clone()).text()
         }
@@ -1343,7 +1425,7 @@ mod tests {
             };
             let frame = stack.place(cols, 60, &mut Scroll::default());
             let mut out = String::new();
-            for row in frame.rows.iter().skip(1) {
+            for row in frame.rows.iter().skip_while(|row| row.spots.is_empty()) {
                 let mut cells = vec![' '; usize::from(cols)];
                 for spot in &row.spots {
                     let What::Words(text, tone) = &spot.what else {
@@ -2171,6 +2253,61 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.restore(Value::Null);
     }
 
+    // ---- The last row ----
+
+    #[test]
+    fn the_last_row_of_a_low_pane_has_the_folder_and_the_keys() {
+        let mut t = Try::new();
+        for (cols, foot) in [
+            (80, "~/src/api · Tab models · Shift+Tab effort  Enter start"),
+            (54, "~/src/api · ⇥ models · ⇧⇥ effort  ↵ start"),
+            (36, "~/src/api · ⇥ models  ↵ start"),
+        ] {
+            t.cx.width = Margins::of(cols).width;
+            assert_eq!(t.foot(), foot);
+            // Only the text is above it.
+            assert_eq!(t.prompt.lines(&t.home, &t.cx).len(), 1);
+        }
+        // A tall pane has a row for them, and spells out what the heading shortens.
+        let mut t = Try::new();
+        t.cx.tall = true;
+        let lines = t.prompt.lines(&t.home, &t.cx);
+        assert_eq!(lines[1].text(), "~/src/api  Tab models · Shift+Tab effort");
+        let whole = "claude-opus-5-6 max with Ultra · Claude B";
+        assert_eq!(t.foot(), format!("{whole}  Enter start"));
+        // So does a low one while a list is open.
+        t.cx.tall = false;
+        t.press("tab");
+        assert_eq!(t.foot(), format!("{whole}  Esc undo · Enter start"));
+    }
+
+    #[test]
+    fn in_a_low_pane_nothing_moves_when_something_starts() {
+        let mut t = Try::new();
+        t.cx.width = Margins::of(54).width;
+        t.press("enter");
+        let rows = |t: &Try| t.prompt.lines(&t.home, &t.cx).len();
+        assert_eq!(
+            (rows(&t), &*t.foot()),
+            (1, "● Starting Opus max with Ultra")
+        );
+        t.reply(HomeReply::Started { id: "s0".into() });
+        let started = "✓ Started Opus max with Ultra  ↵ open";
+        assert_eq!((rows(&t), &*t.foot()), (1, started));
+        t.press("x");
+        assert_eq!((rows(&t), &*t.foot()[..9]), (1, "~/src/api"));
+        // Words that need more room, and words for somebody in another part, stand under the
+        // text.
+        t.press("enter");
+        t.refuse("Rex isn't running. Open Rex, and press Enter again to start this session.");
+        assert_eq!((rows(&t), &*t.foot()[..9]), (3, "~/src/api"));
+        t.press("enter");
+        t.refuse("Rex isn't running.");
+        assert_eq!((rows(&t), &*t.foot()), (1, "Rex isn't running."));
+        t.cx.focused = false;
+        assert_eq!(rows(&t), 2);
+    }
+
     // ---- Earlier prompts ----
 
     #[test]
@@ -2810,7 +2947,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                         let mut cx = t.cx;
                         cx.now -= READ;
                         let started = ends::head(&Pick::of(&choice), &t.home, &cx);
-                        let started = started.line(t.cx.width).text();
+                        let started = started.rows(t.cx.width, false, true).remove(0).text();
                         prop_assert_eq!(started.trim_start_matches("≋ "), &line);
                         let away = matches!(
                             choice.target,
