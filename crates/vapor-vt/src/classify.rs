@@ -418,6 +418,21 @@ fn prompt_echo_inner(
     prompt_rows(rows, marks, prompt, width.min(screen.cols()))
 }
 
+/// Whether a client draws `prompt` as the label that is all its editor shows. Claude Code does that
+/// with a paste of more than 800 characters, and Codex with one of more than 1,000. Neither shows a
+/// word of it, so this holds for a text that Vapor has pasted into an empty editor, for as long as
+/// nobody types. Vapor pastes one line: a label that counts lines stands for somebody else's text.
+fn folded(label: &str, prompt: &str) -> bool {
+    // Half of what a client folds today. A short text is always drawn in its own words.
+    const LONG: usize = 400;
+    let long = prompt.chars().count();
+    let between = |start: &str, end: &str| label.strip_prefix(start)?.strip_suffix(end);
+    long > LONG
+        && (between("[Pasted text #", "]").is_some_and(|number| number.parse::<u32>().is_ok())
+            || between("[Pasted Content ", " chars]")
+                .is_some_and(|count| count.parse::<usize>() == Ok(long)))
+}
+
 fn prompt_rows(
     rows: &[String],
     marks: &[char],
@@ -426,6 +441,14 @@ fn prompt_rows(
 ) -> Option<PromptProgress> {
     let (line, rest) = rows.split_first()?;
     let first = line.trim_start().strip_prefix(marks)?;
+    let drawn = std::iter::once(first).chain(rest.iter().map(String::as_str));
+    let label: Vec<&str> = drawn.flat_map(str::split_whitespace).collect();
+    if folded(&label.join(" "), prompt) {
+        return Some(PromptProgress {
+            visible: prompt.chars().filter(|c| !c.is_whitespace()).count(),
+            echo: Some(PromptEcho::Complete),
+        });
+    }
     let mut remaining = prompt;
     let mut visible = 0;
     // A wrapped row can break a word. Within a row, spaces separate words
@@ -1577,6 +1600,50 @@ mod tests {
         }
         screen.feed(b"!");
         assert!(prompt_progress(provider, &screen, line).is_none());
+    }
+
+    #[test]
+    fn a_label_counts_as_the_long_text_that_a_client_folded_into_it() {
+        use crate::samples::{CLAUDE_IDLE, CODEX_IDLE};
+        let long = format!("Go on in `/work/{}`.", "a-long-name/".repeat(73));
+        let count = long.chars().count();
+        let echo = |provider, editor: &str, prompt: &str| {
+            let frame = match provider {
+                ProviderKind::ClaudeCode => CLAUDE_IDLE.replace("❯ ", &format!("❯ {editor}")),
+                _ => CODEX_IDLE.replace("Ask Codex to do anything", editor),
+            };
+            prompt_echo(provider, &feed_screen(12, 80, &frame), prompt)
+        };
+        let claude = |editor, prompt| echo(ProviderKind::ClaudeCode, editor, prompt);
+        for label in ["[Pasted text #1]", "[Pasted text #12]"] {
+            assert_eq!(claude(label, &long), Some(PromptEcho::Complete), "{label}");
+            assert_eq!(claude(label, "Go on."), None, "{label}");
+        }
+        for other in [
+            // Vapor pastes one line, so somebody else pasted these.
+            "[Pasted text #1 +2 lines]",
+            "[Pasted text #1] and more",
+            "[Pasted text #1]\r\n  and more",
+            "Look at [Pasted text #1]",
+            "[Pasted text #1][Pasted text #2]",
+            "[Pasted text #1] [Pasted text #2]",
+            "[Pasted text #]",
+            "[Pasted text #1",
+            "[Image #1]",
+        ] {
+            assert_eq!(claude(other, &long), None, "{other}");
+        }
+        let codex = |editor: String| echo(ProviderKind::Codex, &editor, &long);
+        let label = |count: usize| format!("[Pasted Content {count} chars]");
+        assert_eq!(codex(label(count)), Some(PromptEcho::Complete));
+        for other in [
+            label(count - 1),
+            label(count + 1),
+            format!("{} and more", label(count)),
+            format!("{}{}", label(count), label(count)),
+        ] {
+            assert_eq!(codex(other.clone()), None, "{other}");
+        }
     }
 
     #[test]

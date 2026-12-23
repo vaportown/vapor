@@ -828,6 +828,99 @@ fn a_handoff_echo_queued_at_the_deadline_still_needs_a_matching_editor() {
     }
 }
 
+/// A text that a client draws as a label. Real paths of folders make the first one after a move this
+/// long.
+fn long_text() -> String {
+    format!("Go on in `/work/{}`.", "a-long-name/".repeat(73))
+}
+
+#[test]
+fn a_long_handoff_that_the_client_folds_gets_its_enter() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CODEX_IDLE};
+    let line = long_text();
+    let count = line.chars().count();
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    for (provider, label, person, enters) in [
+        (claude, "[Pasted text #1]".to_owned(), false, 1),
+        (claude, "[Pasted text #1]".to_owned(), true, 0),
+        (claude, "[Pasted text #1 +2 lines]".to_owned(), false, 0),
+        (claude, "[Pasted text #1] and more".to_owned(), false, 0),
+        (codex, format!("[Pasted Content {count} chars]"), false, 1),
+        (codex, format!("[Pasted Content {count} chars]"), true, 0),
+        (
+            codex,
+            format!("[Pasted Content {} chars]", count + 1),
+            false,
+            0,
+        ),
+    ] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = provider;
+        let (idle, editor, drawn) = match provider {
+            ProviderKind::Claude => (CLAUDE_IDLE, "❯ ", format!("❯ {label}")),
+            _ => (CODEX_IDLE, "Ask Codex to do anything", label.clone()),
+        };
+        pty.draw(idle.as_bytes());
+        let frame = idle.replace(editor, &drawn);
+        let queued = Cell::new(false);
+        let outcome = pty
+            .deliver_prompt_with_timing(
+                &line,
+                &mut Vec::new(),
+                pace.enter_delay,
+                Duration::ZERO,
+                false,
+                || {
+                    let typed = !written.text().is_empty();
+                    if typed && !queued.replace(true) {
+                        tx.send(PtyEvent::Output(frame.clone().into_bytes()))
+                            .unwrap();
+                    }
+                    typed && person
+                },
+            )
+            .unwrap();
+        assert_eq!(pty.enters_written.get(), enters, "{outcome:?} {label}");
+        let end = if enters == 1 { "\r" } else { "" };
+        assert_eq!(written.text(), format!("{line}{end}"));
+    }
+}
+
+#[test]
+fn a_fold_that_waits_gets_enter_again_until_the_person_types() {
+    use vapor_vt::samples::CLAUDE_IDLE;
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let mut reader = FailureReader::new(&pty, "/work");
+    let mut config = RunnerConfig::new(pty.provider, "/work");
+    config.pace = pace;
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::new(keeper::Kind::Own, &long_text(), 0, now);
+    keep.wrote(Some(pty.last_change), false, now);
+    pty.keeper = Some(Box::new(keep));
+    let mut tick = |pty: &mut LivePty, seconds| {
+        pty.keep_prompt(
+            &mut io::sink(),
+            router.typing(),
+            &config,
+            &mut reader,
+            &ScreenView::read(pty),
+            now + Duration::from_secs(seconds),
+        )
+        .unwrap()
+    };
+    pty.draw(CLAUDE_IDLE.replace("❯ ", "❯ [Pasted text #1]").as_bytes());
+    for (at, count) in [(1, 1), (2, 2), (4, 2), (5, 3)] {
+        tick(&mut pty, at);
+        assert_eq!(written.text(), "\r".repeat(count), "at {at}");
+        assert!(pty.blocked_handoff.is_none());
+    }
+    router.forward(b"\x1b[200~A text of the person\x1b[201~");
+    let typed = written.text();
+    tick(&mut pty, 60);
+    assert_eq!(written.text(), typed);
+}
+
 #[test]
 fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     struct Reports {
