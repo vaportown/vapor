@@ -3381,7 +3381,8 @@ pub(crate) async fn dispatch_with_route(
             serde_json::to_string(&receipt).map_err(|_| "Could not encode the session receipt.")?
         );
     } else {
-        println!("Dispatched {} to {}", receipt.task.id, receipt.task.project);
+        let said = format!("Dispatched {} to {}", receipt.task.id, receipt.task.project);
+        println!("{}", crate::shared::label(&said));
     }
     Ok(0)
 }

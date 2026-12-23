@@ -342,24 +342,6 @@ pub struct Content {
     pub refs: Refs,
 }
 
-/// Validate the fields projected by a remotely mounted mailbox form with the same
-/// scalar and request rules used when the complete local notification is admitted.
-pub fn check_mailbox_form(
-    title: &str,
-    body: Option<&str>,
-    detail: Option<&str>,
-    session: Option<&str>,
-    mission: Option<&str>,
-    request: &Request,
-) -> Result<(), String> {
-    line(title, MAX_TITLE, "title")?;
-    text(body, "body")?;
-    text(detail, "detail")?;
-    id(session, "refs.session")?;
-    id(mission, "refs.mission")?;
-    request.check()
-}
-
 impl Content {
     /// Whether the record counts toward the needs-you count while it is open.
     pub fn counts(&self) -> bool {
