@@ -7779,17 +7779,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.transport.release_lease(lease.token)?;
                 return Ok(None);
             }
-            // A login can join after the list was read. Nobody presses Enter for what a worker
-            // costs, so its login is looked at again in any case.
+            // A login can join after the list was read, and the daemon has just read one that
+            // nobody had read before. Nobody presses Enter for what a worker costs, so its login
+            // is looked at again in any case.
             let unfit = || {
-                let mut listed = before.accounts.iter().map(|login| &login.id);
-                let known = listed.len() == 0 || listed.any(|id| *id == lease.account_id);
-                if known && !self.config.worker {
+                let is_it = |login: &&AccountRecord| login.id == lease.account_id;
+                let row = before.accounts.iter().find(is_it);
+                let joined = !before.accounts.is_empty() && row.is_none();
+                let unread = !initial && row.is_some_and(ranking::unread);
+                let looks = joined || self.config.worker;
+                if !(looks || unread) {
                     return false;
                 }
                 before.again(self.transport.as_ref()).map_or(true, |now| {
-                    let mut logins = now.accounts.iter();
-                    logins.any(|l| l.id == lease.account_id && not_for_it(&now, l))
+                    now.accounts.iter().find(is_it).is_some_and(|login| {
+                        looks && not_for_it(&now, login)
+                            || unread && now.person_only(&self.config, login)
+                    })
                 })
             };
             // A new login can win between listing accounts and taking the lease.
