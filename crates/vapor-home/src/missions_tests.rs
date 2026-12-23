@@ -7,7 +7,7 @@ use crate::view::Which;
 use proptest::prelude::*;
 use vapor_proto::home::{
     Client, Effort, Family, Gap, Group, LineKind, LogKind, LogLine, MissionFuel, Moment,
-    MomentKind, MomentLine, Place, Recent, Role,
+    MomentKind, MomentLine, NeedKind, Place, Recent, Role,
 };
 
 /// Tuesday, 22 December 2026, 18:00 UTC.

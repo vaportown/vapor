@@ -443,6 +443,13 @@ pub(crate) fn sign(need: &Need) -> Piece {
     Piece::new(tone, sign)
 }
 
+/// Whether an agent waits for the answer. Finished work and an empty login are in the queue as
+/// well, and can come first there.
+pub(crate) const fn stops(need: &Need) -> bool {
+    use NeedKind::{Permission, Question, SignIn};
+    matches!(need.kind, Permission | Question | SignIn)
+}
+
 /// The same in words, and in fewer letters.
 const fn name(kind: NeedKind) -> (&'static str, &'static str) {
     match kind {

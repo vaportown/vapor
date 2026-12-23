@@ -21,8 +21,8 @@ use crate::view::{
 use crate::{queue, tiles};
 use vapor_core::usage_outlook::{clock, short, until, when};
 use vapor_proto::home::{
-    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need, NeedKind, Secs,
-    Session, SessionState,
+    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need, Secs, Session,
+    SessionState,
 };
 
 /// From this width on, the log in the list says who wrote each line.
@@ -168,13 +168,9 @@ fn any(home: &Home, now: Secs) -> bool {
 
 /// The sign of a session in the same state, as `tiles::sign` has it.
 fn sign(mission: &Mission, home: &Home) -> Piece {
-    use NeedKind::{Permission, Question, SignIn};
-    let asks = |need: &&Need| {
-        need.mission.as_ref() == Some(&mission.id)
-            && matches!(need.kind, Permission | Question | SignIn)
-    };
+    let own = |need: &&Need| need.mission.as_ref() == Some(&mission.id) && queue::stops(need);
     let (tone, sign) = match mission.state {
-        MissionState::NeedsYou => match home.needs.iter().find(asks) {
+        MissionState::NeedsYou => match home.needs.iter().find(own) {
             Some(need) => return queue::sign(need),
             None => (Tone::Caution, "!"),
         },

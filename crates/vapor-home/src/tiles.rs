@@ -483,15 +483,10 @@ pub(crate) fn subtitle(
     rows.map(|row| vec![Piece::new(tone, row)]).collect()
 }
 
-/// The request that stops a session. Finished work and an empty login are in the queue as well,
-/// and can come first there, but neither of them waits for an answer.
+/// The request that stops a session.
 fn need<'a>(session: &Session, home: &'a Home) -> Option<&'a Need> {
-    use NeedKind::{Permission, Question, SignIn};
-    let mut needs = home.needs.iter();
-    needs.find(|need| {
-        need.session.as_ref() == Some(&session.id)
-            && matches!(need.kind, Permission | Question | SignIn)
-    })
+    let own = |need: &&Need| need.session.as_ref() == Some(&session.id) && queue::stops(need);
+    home.needs.iter().find(own)
 }
 
 /// The first rows of a text, without the blank ones. The last ends in `…` when more follows.
