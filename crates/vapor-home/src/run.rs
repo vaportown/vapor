@@ -2151,7 +2151,7 @@ mod tests {
         let shown = day(&[(12_000, "a")]);
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);
-        assert!(shown.contains("Claude  Opus  max  Ultra"), "{shown}");
+        assert!(shown.contains("Claude · Opus 5.6 · max  Ultra"), "{shown}");
     }
 
     #[test]

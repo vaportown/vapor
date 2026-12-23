@@ -1203,9 +1203,17 @@ mod tests {
             self.note(self.prompt.send());
         }
 
+        /// The heading, then the rows.
+        fn lines(&self) -> Vec<Line> {
+            let head = self.prompt.head(&self.home, &self.cx);
+            let head = head.map(|head| head.line(self.cx.width));
+            let rows = self.prompt.lines(&self.home, &self.cx);
+            head.into_iter().chain(rows).collect()
+        }
+
         /// Taps the word that reads `text`.
         fn tap(&mut self, text: &str) {
-            let lines = self.prompt.lines(&self.home, &self.cx);
+            let lines = self.lines();
             let pieces = lines.iter().flat_map(|l| l.left.iter().chain(&l.right));
             let tap = pieces.into_iter().find_map(|p| match p {
                 Piece::Text { text: t, tap, .. } if t.trim() == text => tap.clone(),
@@ -1220,11 +1228,26 @@ mod tests {
             self.prompt.field.text()
         }
 
-        /// The choice line, or the words in its place.
+        /// What the heading says that Enter starts, and where.
+        fn head(&self) -> String {
+            let head = self.prompt.head(&self.home, &self.cx).unwrap();
+            let words = head.line(self.cx.width).text();
+            words.trim_start_matches("≋ ").to_owned()
+        }
+
+        /// The news of the prompt, or else its heading.
         fn line(&self) -> String {
+            match self.prompt.news(&self.home, &self.cx) {
+                Some(news) => news.iter().map(Line::text).collect::<Vec<_>>().join(" "),
+                None => self.head(),
+            }
+        }
+
+        /// The folder that stands under the prompt.
+        fn place(&self) -> String {
             let lines = self.prompt.lines(&self.home, &self.cx);
-            let line = lines.iter().filter(|l| l.key == CHOICE || l.key == "said");
-            line.map(Line::text).collect::<Vec<_>>().join(" ")
+            let row = lines.iter().find(|line| line.key == CHOICE).unwrap();
+            Line::new("", row.left.clone()).text()
         }
 
         /// The key, the prompt, and the choice of every start.
@@ -1245,12 +1268,15 @@ mod tests {
         /// `[ ]` around what is highlighted.
         fn drawn(&self, cols: u16) -> String {
             let margins = Margins::of(cols);
-            let cx = Cx {
-                width: margins.width,
-                ..self.cx
+            let mut wide = Self {
+                prompt: self.prompt.clone(),
+                home: self.home.clone(),
+                cx: self.cx,
+                sent: Vec::new(),
             };
+            wide.cx.width = margins.width;
             let stack = Stack {
-                head: self.prompt.lines(&self.home, &cx),
+                head: wide.lines(),
                 ..Stack::default()
             };
             let frame = stack.place(cols, 60, &mut Scroll::default());
@@ -1292,7 +1318,7 @@ mod tests {
 
     // ---- The drawings ----
 
-    /// Astra on the board, with Antigravity away.
+    /// Astra in the list, with Antigravity away.
     fn drawing() -> Try {
         let mut t = Try::new();
         for model in &mut t.home.models[2].models {
@@ -1301,109 +1327,57 @@ mod tests {
                 until: Some(NOW + 9_600),
             };
         }
-        t.press("tab down left");
+        t.press("tab down");
         t
     }
 
     // [prompt.board]
     #[test]
-    fn the_board_looks_like_the_drawing_on_a_wide_pane() {
-        let want = " Fix the flaky upload test
-
- Codex  Astra  max                                 gpt-6.3-astra   ~/src/api
-
- Claude        Fable        Opus         Sonnet                     62% left
- Codex        [Astra]       Sol          Terra                      18% left
- Antigravity   Carbon       Neon         Helium                  back at 6pm
- OpenCode      Kimi         DeepSeek     Mistral                 pay per use
- Mission       A manager picks the models and keeps the work going
-
- Effort        low   medium   high   xhigh   persistent  [max]  Ultra
- Recent        Sol xhigh    Fable max    Terra low
- Folder        ~/src/api    ~/src/site   Other…
-
- Enter start    Tab recent    Shift+Tab effort    Esc undo    Ctrl+S default
-";
+    fn the_models_look_like_the_drawing_on_a_wide_pane() {
+        let want = "";
         assert_eq!(drawing().drawn(80), want);
     }
 
     #[test]
-    fn the_board_looks_like_the_drawing_on_a_split_pane() {
-        let want = " Fix the flaky upload test
-
- Codex  Astra  max                             ~/src/api
-
- Claude        Fable       Opus        Sonnet
- Codex        [Astra]      Sol         Terra
- Antigravity   Carbon      Neon        Helium
- OpenCode      Kimi        DeepSeek    Mistral
- Mission       A manager picks the models
-
- Effort        low   medium   high   xhigh
-               persistent  [max]  Ultra
- Recent        Sol xhigh   Fable max   Terra low
- Folder        ~/src/api   ~/src/site  Other…
-
- Enter start   Tab recent   Shift+Tab effort   Esc undo
- Ctrl+S make this the default
-";
-        assert_eq!(drawing().drawn(60), want);
+    fn the_models_look_like_the_drawing_on_a_split_pane() {
+        let want = "";
+        assert_eq!(drawing().drawn(54), want);
     }
 
     #[test]
-    fn the_board_leaves_room_for_a_thumb_on_a_phone() {
-        let want = " Fix the flaky upload test
- Codex  Astra  max                 api
-
- Claude      Fable   Opus      Sonnet
-
- Codex      [Astra]  Sol       Terra
-
- Antigravity Carbon  Neon      Helium
-
- OpenCode    Kimi    DeepSeek  Mistral
-
- Mission     a manager picks models
-
- Effort      low  medium  high  xhigh
-             persistent [max] Ultra
-
- Recent      Sol xhigh  Fable max
-
- Folder      api  site  Other…
-
- Make this the default
-";
-        assert_eq!(drawing().drawn(40), want);
+    fn the_models_leave_room_for_a_thumb_on_a_phone() {
+        let want = "";
+        assert_eq!(drawing().drawn(36), want);
     }
 
     #[test]
-    fn no_width_from_a_small_phone_on_cuts_a_word_of_the_board() {
+    fn no_width_from_a_small_phone_on_cuts_a_word_of_the_list() {
         for cols in 30..=170 {
             let drawn = drawing().drawn(cols);
-            let cut = drawn.matches('…').count();
-            assert_eq!(cut, 1, "only \"Other…\" ends like that at {cols}\n{drawn}");
+            assert!(!drawn.contains('…'), "at {cols}\n{drawn}");
         }
     }
 
     #[test]
-    fn nothing_moves_on_the_board_while_the_choice_changes() {
-        let mut t = drawing();
-        // Astra has seven levels, Opus five, Kimi none, and a mission needs no model.
-        for keys in [
-            "up",
-            "right",
-            "down down down",
-            "up up",
-            "down",
-            "down down",
-        ] {
-            t.press(keys);
-            for (cols, rows) in [(80, 15), (60, 17), (40, 21)] {
+    fn nothing_moves_in_the_list_while_the_choice_changes() {
+        for cols in [36, 54, 80, 156] {
+            let mut t = drawing();
+            let rows = t.drawn(cols).lines().count();
+            // Astra has six levels, Opus five, Carbon three, Kimi none, and a mission needs no
+            // model. Past the last model come the levels, and then Ultra.
+            for keys in [
+                "up",
+                "right",
+                "right right right right right",
+                "space",
+                "up down down",
+                "down left",
+                "down",
+                "down",
+            ] {
+                t.press(keys);
                 let drawn = t.drawn(cols);
-                // The last row is blank when there is nothing to save.
-                let shown = drawn.lines().count();
-                assert_eq!(shown, rows, "{keys} at {cols}\n{drawn}");
+                assert_eq!(drawn.lines().count(), rows, "{keys} at {cols}\n{drawn}");
             }
         }
     }
@@ -1412,7 +1386,7 @@ mod tests {
     #[test]
     fn preview_follows_the_highlight_without_saving_a_default() {
         let mut t = Try::new();
-        t.home.usage.logins = crate::sample::busy().usage.logins;
+        picker::tests::all_logins(&mut t.home);
         t.home.models[0].models[1].by_effort =
             vec![(Effort::Low, vec!["claude-a".into(), "claude-b".into()])];
         t.press("tab");
@@ -1428,10 +1402,10 @@ mod tests {
 
     // [prompt.board]
     #[test]
-    fn beside_the_board_stands_what_the_chosen_model_has_left() {
+    fn beside_the_list_stands_what_the_chosen_model_has_left() {
         let mut t = Try::new();
-        t.home.usage.logins = crate::sample::busy().usage.logins;
-        assert_eq!(t.beside(60), "", "the board is closed");
+        picker::tests::all_logins(&mut t.home);
+        assert_eq!(t.beside(60), "", "the list is closed");
         t.press("tab");
         let want = "Opus max                                     claude-opus-5-6
 Uses Claude B first, then Claude A.
@@ -1453,13 +1427,15 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(!fable.contains("Claude B"), "{fable}");
 
         // The only login of Antigravity waits for another one.
-        t.home.models[2].models[0].room = Room::NoLogin;
+        for model in &mut t.home.models[2].models {
+            model.room = Room::NoLogin;
+        }
         t.press("down down");
-        let carbon = "Carbon high\nNo signed-in login offers Carbon.\n";
-        assert_eq!(t.beside(60), carbon);
+        let helium = "Helium xhigh\nNo signed-in login offers Helium.\n";
+        assert_eq!(t.beside(60), helium);
         t.press("down");
-        let kimi = "Kimi\nYou pay for each use, so it has no limit.\n";
-        assert_eq!(t.beside(60), kimi);
+        let mistral = "Mistral\nYou pay for each use, so it has no limit.\n";
+        assert_eq!(t.beside(60), mistral);
         t.press("down");
         let mission = "Mission\nA manager picks the models and keeps the work going.\n";
         assert_eq!(t.beside(60), mission);
@@ -1467,9 +1443,9 @@ Claude A   1 session                    resets Mon 7pm   71%
 
     // [prompt.board]
     #[test]
-    fn each_login_beside_the_board_has_the_curve_of_its_week_when_there_are_rows() {
+    fn each_login_beside_the_list_has_the_curve_of_its_week_when_there_are_rows() {
         let mut t = Try::new();
-        t.home.usage.logins = crate::sample::busy().usage.logins;
+        picker::tests::all_logins(&mut t.home);
         t.press("tab");
         t.cx.rows = 20;
         let want = "Opus max                                     claude-opus-5-6
@@ -1510,13 +1486,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.home.choices.folders.truncate(1);
         t.press("@s");
-        let want = " Fix the flaky upload test @s
-
- Codex  Sol  max                                                   ~/src/api
-
-[Sol]         Codex
- Sonnet       Claude
-";
+        let want = "";
         assert_eq!(t.drawn(80), want);
     }
 
@@ -1541,7 +1511,12 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@astra space @ultra space @p enter", "Astra persistent"),
             ("tab left enter", "Fable max"),
             ("tab right enter", "Sonnet max"),
-            ("tab down enter", "Sol max"),
+            ("tab down enter", "Astra max"),
+            ("tab down right enter", "Sol max"),
+            ("tab right right right enter", "Fable max"),
+            ("tab right right right left enter", "Fable xhigh"),
+            ("tab right right right right space enter", "Fable max Ultra"),
+            ("tab u enter", "Opus max Ultra"),
             ("@s enter", "Sol max"),
             ("@n enter", "Neon xhigh"),
             ("@a enter", "Astra max"),
@@ -1552,9 +1527,12 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@k enter", "Kimi"),
             ("@t enter", "Terra max"),
             ("@ enter", "Sol xhigh"),
-            ("tab tab enter", "Sol xhigh"),
-            ("tab tab tab enter", "Fable max"),
-            ("tab tab tab tab tab enter", "Opus max"),
+            ("tab 1 enter", "Sol xhigh"),
+            ("tab 2 enter", "Fable max"),
+            ("tab 3 enter", "Terra low"),
+            ("tab tab enter", "Opus max"),
+            ("tab down tab enter", "Astra max"),
+            ("tab down esc enter", "Opus max"),
             ("tab up enter", "Mission"),
             ("@m enter", "Mission"),
             ("@m down enter", "Mistral"),
@@ -1577,7 +1555,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let Try {
             prompt, home, cx, ..
         } = Try::new();
-        let open = keys("tab shift+tab @ up down left right space");
+        let open = keys("tab shift+tab @ up down left right space 1 2 3 u");
         let closed = keys("tab shift+tab @");
         let letters: Vec<_> = ('a'..='z').map(|c| Key::plain(Code::Char(c))).collect();
         let mut fewest = BTreeMap::new();
@@ -1616,7 +1594,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             (
                 3,
                 "Opus low, Fable max, Sonnet max, Astra max, Sol max, Terra max, Carbon high, \
-                 Neon xhigh, Helium xhigh, Kimi, DeepSeek, Mission",
+                 Neon xhigh, Helium xhigh, Kimi, DeepSeek, Mission, Terra low",
             ),
             (4, "Opus medium, Opus high, Mistral"),
         ] {
@@ -1750,17 +1728,15 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn enter_starts_in_the_background_and_then_opens_what_it_started() {
         let mut t = Try::new();
         t.press("shift+tab enter");
-        assert_eq!((t.text(), &*t.line()), ("", "● Starting"));
+        assert_eq!(t.text(), "");
+        assert_eq!(t.line(), "● Starting Opus max with Ultra");
         t.press("enter");
         assert_eq!(t.sent.len(), 1, "there is nothing to open yet");
         t.reply(HomeReply::Started { id: "s1".into() });
-        assert_eq!(
-            t.line(),
-            "Started with Claude Opus max with Ultra in api. Enter opens it."
-        );
-        t.cx.width = 37;
-        assert_eq!(t.line(), "Started with Claude Opus max with Ul…");
-        t.cx.width = 75;
+        for width in [37, 75] {
+            t.cx.width = width;
+            assert_eq!(t.line(), "✓ Started Opus max with Ultra  ↵ open");
+        }
         t.press("enter");
         assert_eq!(
             t.sent.last(),
@@ -1771,7 +1747,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         );
         // The choice is the default again.
         t.reply(HomeReply::Done);
-        assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Claude · Opus 5.6 · max"),
+            "{}",
+            t.line()
+        );
     }
 
     // [prompt.newest]
@@ -1780,8 +1760,13 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.press("shift+tab enter");
         t.reply(HomeReply::Started { id: "s0".into() });
-        assert!(t.line().contains("max with Ultra"), "{}", t.line());
+        assert_eq!(t.line(), "✓ Started Opus max with Ultra  ↵ open");
         t.home.sessions = crate::sample::busy().sessions;
+        t.home.sessions[0].login = Some("claude-a".into());
+        assert_eq!(
+            t.line(),
+            "✓ Started Opus max with Ultra on Claude A  ↵ open"
+        );
         t.home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
             client: vapor_proto::home::Client::Claude,
             model: "claude-opus-5-6".into(),
@@ -1790,7 +1775,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         });
         assert_eq!(
             t.line(),
-            "Using Claude claude-opus-5-6 high. Enter opens it."
+            "✓ Started Opus high, not Opus max with Ultra, on Claude A  ↵ open"
         );
     }
 
@@ -1806,11 +1791,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         let opus = &mut t.home.models[0].models[1];
         opus.release = Some("claude-opus-5-5".into());
         opus.newest = Some("claude-opus-5-6".into());
-        assert!(t.line().starts_with("Claude  Opus 5.5  max "));
+        assert!(t.line().starts_with("Claude · Opus 5.5 · max "));
         t.press("tab");
         let beside = t.beside(60);
         assert!(beside.contains("\nUses Claude A.\nNo login with 5.6 has room.\n"));
-        let want = "Started with Claude Opus 5.5 max in api. No login with 5.6 has room.";
+        let want = "✓ Started Opus 5.5 max. No login with 5.6 has room.  ↵ open";
         assert_eq!(started(t, "enter"), want);
 
         // They saved max for Sol, and the logins with room end at high.
@@ -1822,22 +1807,22 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.home.choices.efforts = vec![(Family::Sol, Effort::Max)];
         sol(&mut t, &[Effort::Low, Effort::High]);
-        let want = "Started with Codex Sol high in api. No login with room offers max.";
+        let want = "✓ Started Sol high. No login with room offers max.  ↵ open";
         assert_eq!(started(t, "@sol space enter"), want);
         // Nobody knows whether Sol has the level that they typed.
         let mut t = Try::new();
         sol(&mut t, &[Effort::Low, Effort::High]);
-        let want = "Started with Codex Sol high in api. Enter opens it.";
+        let want = "✓ Started Sol high  ↵ open";
         assert_eq!(started(t, "@sol space @max space enter"), want);
 
         let mut t = Try::new();
-        let want = "Started with Codex Sol max with Ultra in api. Enter opens it.";
+        let want = "✓ Started Sol max with Ultra  ↵ open";
         assert_eq!(started(t, "@sol space @ultra space enter"), want);
         t = Try::new();
         sol(&mut t, &[Effort::High, Effort::Max]);
-        let want = "Started with Codex Sol max in api. No login with room offers Ultra.";
+        let want = "✓ Started Sol max. No login with room offers Ultra.  ↵ open";
         assert_eq!(started(t, "@sol space @ultra space enter"), want);
-        let want = "Started with Antigravity Neon xhigh in api. Neon has no Ultra.";
+        let want = "✓ Started Neon xhigh. Neon has no Ultra.  ↵ open";
         assert_eq!(started(Try::new(), "@neon space @ultra space enter"), want);
     }
 
@@ -1847,7 +1832,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             let mut t = Try::new();
             t.press("enter");
             t.reply(HomeReply::Started { id: "s1".into() });
-            assert_eq!(t.line(), "Started. Enter opens it.");
+            assert_eq!(t.line(), "✓ Started Opus max  ↵ open");
             t
         };
         let mut typed = started();
@@ -1855,16 +1840,24 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut elsewhere = started();
         elsewhere.prompt.leave();
         for t in [typed, elsewhere] {
-            assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
+            assert!(
+                t.line().starts_with("Claude · Opus 5.6 · max"),
+                "{}",
+                t.line()
+            );
         }
         // An answer that comes while the person is elsewhere waits for them.
         let mut t = Try::new();
         t.press("enter");
         t.cx.focused = false;
         t.reply(HomeReply::Started { id: "s1".into() });
-        assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Claude · Opus 5.6 · max"),
+            "{}",
+            t.line()
+        );
         t.cx.focused = true;
-        assert_eq!(t.line(), "Started. Enter opens it.");
+        assert_eq!(t.line(), "✓ Started Opus max  ↵ open");
     }
 
     #[test]
@@ -1873,7 +1866,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.home.missions = crate::sample::busy().missions;
         t.press("@m enter");
         t.reply(HomeReply::Started { id: "m0".into() });
-        assert_eq!(t.line(), "Started a mission in api. Enter opens it.");
+        assert_eq!(t.line(), "✓ Started a mission  ↵ open");
         t.home.missions[0].chat = None;
         assert_eq!(t.press("enter"), Did::And(Then::Focus(Which::Missions)));
         t.home.missions[0].chat = Some("m0-chat".into());
@@ -1889,14 +1882,14 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn a_used_up_model_says_when_it_returns_and_starts_nothing() {
         let mut t = drawing();
         t.press("@h");
-        assert!(t.line().starts_with("Antigravity  Helium  xhigh"));
+        assert!(t.line().starts_with("Antigravity · Helium · xhigh"));
         assert!(t.line().contains("back at 6pm"));
         t.press("enter");
         assert_eq!(t.line(), "No login has room for Helium. It's back at 6pm.");
         assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
         // The next key brings the choice line back, and another model starts.
         t.press("tab up");
-        assert!(t.line().starts_with("Codex  Terra"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Terra"), "{}", t.line());
         t.press("enter");
         assert_eq!(t.starts()[0].2, "Terra max");
 
@@ -1942,7 +1935,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(t.line().starts_with("Rex isn't"));
         t.cx.now += READ;
         t.press("home");
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Sol · max"), "{}", t.line());
         // Sent again as it was, it is the same start.
         t.press("enter");
         t.refuse("Rex isn't running. Open Rex and try again.");
@@ -1988,7 +1981,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("enter b enter c enter");
         assert_eq!(t.starts().len(), 1);
         t.reply(HomeReply::Started { id: "a".into() });
-        assert_eq!(t.line(), "● Starting");
+        assert_eq!(t.line(), "● Starting Opus max");
         t.refuse("No.");
         t.reply(HomeReply::Started { id: "c".into() });
         let prompts: Vec<_> = t.starts().iter().map(|s| s.1.to_owned()).collect();
@@ -2006,7 +1999,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.sent.len(), 2);
         assert_eq!(t.sent[1], t.sent[0]);
         assert_eq!(t.text(), "next ");
-        assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Claude · Opus 5.6 · max"),
+            "{}",
+            t.line()
+        );
         t.reply(HomeReply::Started { id: "s2".into() });
         assert_eq!(t.starts()[2].1, "second");
         t.restart(None);
@@ -2083,10 +2080,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.reply(HomeReply::Started { id: "s1".into() });
         assert_eq!(
             (&*t.line(), &*folder(&t)),
-            ("Started. Enter opens it.", API)
+            ("✓ Started Opus max  ↵ open", API)
         );
         t.typed_in(SITE, 1);
-        assert!(t.line().ends_with("~/src/site"), "{}", t.line());
+        t.prompt.leave();
+        assert_eq!(t.place(), "~/src/site");
 
         // Each time counts once, so another folder stays until the person comes again.
         t.press("@api space tab");
@@ -2129,7 +2127,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn the_next_start_goes_to_the_same_folder_before_the_daemon_says_so() {
         let mut t = Try::empty();
         t.press("a space @site space enter");
-        assert_eq!(t.line(), "● Starting");
+        assert_eq!(t.line(), "● Starting Opus max");
         t.press("b enter");
         t.reply(HomeReply::Started { id: "s1".into() });
         let folders = t.sent.iter().map(|request| match request {
@@ -2156,7 +2154,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.line(), "Codex Sol max Ultra is the default.");
         t.prompt.leave();
         assert!(
-            t.line().starts_with("Codex  Sol  max  Ultra"),
+            t.line().starts_with("Codex · Sol · max  Ultra"),
             "{}",
             t.line()
         );
@@ -2178,13 +2176,9 @@ Claude A   1 session                    resets Mon 7pm   71%
             if !confirmed_first {
                 t.reply(HomeReply::Done);
             }
-            assert_eq!(t.line(), "● Starting");
+            assert_eq!(t.line(), "● Starting Fable max");
             t.reply(HomeReply::Started { id: "s1".into() });
-            // The folder reads as it did in the choice line.
-            assert_eq!(
-                t.line(),
-                "Started with Claude Fable max in ~. Enter opens it."
-            );
+            assert_eq!(t.line(), "✓ Started Fable max  ↵ open");
         }
     }
 
@@ -2213,7 +2207,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::empty();
         t.paste("@sol @max ask @opus about it");
         assert_eq!(t.text(), "ask @opus about it");
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Sol · max"), "{}", t.line());
 
         assert_eq!(
             t.press("ctrl+g"),
@@ -2222,27 +2216,59 @@ Claude A   1 session                    resets Mon 7pm   71%
         let edited = "ask @opus about it\nand @site too\n\n@site @low\n".to_owned();
         t.prompt.edited(edited, &t.home, &t.cx);
         assert_eq!(t.text(), "ask @opus about it\nand @site too");
-        assert!(t.line().starts_with("Codex  Sol  low"), "{}", t.line());
-        assert!(t.line().ends_with("~/src/site"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Sol · low"), "{}", t.line());
+        assert_eq!(t.place(), "~/src/site");
 
         t.paste(&"x".repeat(1 << 20));
         assert_eq!(t.line(), TOO_LONG);
     }
 
     #[test]
-    fn letters_close_the_board_and_esc_undoes_it() {
+    fn letters_close_the_list_and_esc_undoes_it() {
+        const ASTRA: &str = "Codex · Astra 6.3 · max ";
         let mut t = Try::new();
         t.press("tab down x");
         assert!(matches!(t.prompt.under, Under::Nothing));
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with(ASTRA), "{}", t.line());
         t.press("tab right shift+tab esc");
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with(ASTRA), "{}", t.line());
         assert_eq!(t.press("esc"), Did::Pass);
         // Without a prompt, Enter keeps the choice for the next one.
         let mut t = Try::empty();
         t.press("tab down enter");
         assert!(matches!(t.prompt.under, Under::Nothing) && t.sent.is_empty());
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with(ASTRA), "{}", t.line());
+    }
+
+    /// `U` switches Ultra, but "Update the docs" is a sentence. The screen takes the letter back
+    /// and then offers all of them again.
+    #[test]
+    fn letters_that_chose_something_are_taken_back() {
+        for (letters, chose) in [
+            ("u", "Opus max Ultra"),
+            ("1", "Sol xhigh"),
+            ("2u", "Fable max Ultra"),
+        ] {
+            let mut t = Try::empty();
+            t.press("tab");
+            for letter in letters.chars() {
+                assert_eq!(t.press(&letter.to_string()), Did::Letter(None), "{letters}");
+            }
+            assert_eq!(names::words(&t.prompt.pick.choice(&t.home)), chose);
+            for _ in letters.chars() {
+                t.prompt.take_back(None, &t.home, &t.cx);
+            }
+            assert_eq!(names::words(&t.prompt.pick.choice(&t.home)), "Opus max");
+            assert!(matches!(t.prompt.under, Under::Nothing), "{letters}");
+            t.press(letters);
+            assert_eq!(t.text(), letters);
+        }
+        // Kimi has no Ultra and there is no ninth earlier choice, so these are only text.
+        for (open, letter) in [("tab down down down u", "u"), ("tab 9", "9")] {
+            let mut t = Try::empty();
+            t.press(open);
+            assert_eq!(t.text(), letter, "{open}");
+        }
     }
 
     #[test]
@@ -2252,7 +2278,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.tiles = true;
         assert_eq!(t.press("right"), Did::Pass);
         assert_eq!(t.press("tab right"), Did::Done);
-        assert!(t.line().starts_with("Claude  Sonnet"), "{}", t.line());
+        assert!(t.line().starts_with("Claude · Sonnet"), "{}", t.line());
         assert_eq!(t.press("esc a right"), Did::Done, "the text comes first");
     }
 
@@ -2260,12 +2286,12 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn an_effort_stays_while_models_without_it_go_by() {
         let mut t = Try::new();
         t.press("@astra space @persistent space");
-        let astra = "Codex  Astra  persistent";
+        let astra = "Codex · Astra 6.3 · persistent";
         assert!(t.line().starts_with(astra), "{}", t.line());
         t.press("tab right");
-        assert!(t.line().starts_with("Codex  Sol  xhigh"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Sol · xhigh"), "{}", t.line());
         t.press("down down");
-        assert!(t.line().starts_with("OpenCode  DeepSeek"), "{}", t.line());
+        assert!(t.line().starts_with("OpenCode · DeepSeek"), "{}", t.line());
         assert!(!t.line().contains("max"), "{}", t.line());
         assert!(t.line().contains("pay per use"), "{}", t.line());
         t.press("up up left");
@@ -2276,14 +2302,14 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn ctrl_c_clears_the_text_and_then_quits() {
         let mut t = Try::new();
         t.press("tab down");
-        t.tap("Other…");
+        t.tap("~/src/api");
         assert_eq!(t.press("ctrl+c"), Did::Done);
         assert!(matches!(t.prompt.under, Under::Models(_)) && t.text() == TEXT);
         assert_eq!(t.press("ctrl+c"), Did::Done);
         assert!(matches!(t.prompt.under, Under::Models(_)) && t.text().is_empty());
         assert_eq!(t.press("ctrl+c"), Did::Done);
         assert!(matches!(t.prompt.under, Under::Nothing));
-        assert!(t.line().starts_with("Codex  Sol"), "the choice stays");
+        assert!(t.line().starts_with("Codex · Astra"), "the choice stays");
         assert_eq!(t.press("ctrl+c"), Did::Pass);
         t.press("ctrl+z");
         assert_eq!(t.text(), TEXT, "undo brings the text back");
@@ -2379,65 +2405,57 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(folder(&t), SITE);
         assert!(t.sent.is_empty(), "the list's Enter picks the folder");
         t.press("tab");
-        t.tap("Other…");
+        t.tap("~/src/site");
         t.press("~/new/ enter");
         assert_eq!(folder(&t), "/Users/me/new");
         assert!(matches!(t.prompt.under, Under::Models(_)));
+        t.tap("~/new");
         t.tap("~/src/api");
         assert_eq!(folder(&t), API);
         assert_eq!(t.text(), TEXT);
     }
 
     #[test]
-    fn everything_on_the_board_takes_a_tap() {
+    fn everything_that_a_key_does_takes_a_tap() {
         let mut t = Try::new();
-        t.tap("max");
-        assert!(
-            t.line().starts_with("Claude  Opus  max  Ultra"),
-            "{}",
-            t.line()
-        );
-        t.press("tab");
-        t.tap("Terra");
-        t.tap("low");
-        assert!(t.line().starts_with("Codex  Terra  low"), "{}", t.line());
-        t.tap("Antigravity");
-        assert!(t.line().starts_with("Antigravity  Neon  low"));
-        // A low level turned Ultra off, and Ultra needs a high one.
-        t.tap("Sol");
-        assert!(t.line().starts_with("Codex  Sol  low "), "{}", t.line());
-        t.tap("Ultra");
-        assert!(
-            t.line().starts_with("Codex  Sol  max  Ultra"),
-            "{}",
-            t.line()
-        );
-        t.tap("xhigh");
-        assert!(
-            t.line().starts_with("Codex  Sol  xhigh  Ultra"),
-            "{}",
-            t.line()
-        );
-        t.tap("Fable max");
-        assert!(t.line().starts_with("Claude  Fable  max"), "{}", t.line());
-        t.tap("Mission");
-        assert!(t.line().starts_with("Mission"), "{}", t.line());
+        for (tap, starts) in [
+            // The level in the heading, and the list with its rows.
+            ("max", "Claude · Opus 5.6 · max  Ultra"),
+            ("Tab models", "Claude · Opus 5.6 · max  Ultra"),
+            ("Terra", "Codex · Terra · max  Ultra"),
+            ("low", "Codex · Terra · low "),
+            ("Antigravity", "Antigravity · Neon · low "),
+            // A low level turned Ultra off, and Ultra needs a high one.
+            ("Sol", "Codex · Sol · low "),
+            ("Ultra needs xhigh", "Codex · Sol · max  Ultra"),
+            ("xhigh", "Codex · Sol · xhigh  Ultra"),
+            ("U", "Codex · Sol · xhigh "),
+            ("Ultra off", "Codex · Sol · xhigh  Ultra"),
+            ("Ultra on", "Codex · Sol · xhigh "),
+            ("⇧⇥ cycle", "Codex · Sol · max "),
+            ("2 Fable max", "Claude · Fable · max "),
+            ("Mission", "Mission"),
+        ] {
+            t.tap(tap);
+            assert!(t.line().starts_with(starts), "{tap}: {}", t.line());
+        }
         t.tap("Ctrl+S default");
         assert!(matches!(&t.sent[..], [HomeRequest::SetDefault { .. }]));
-        t.press("esc");
-        // A name in the list, and the choice line while a name is typed. Esc brought back the
-        // choice from before the board, which had Ultra, so the next level is the lowest.
+        t.tap("Esc undo");
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        assert!(t.line().starts_with("Claude · Opus 5.6 · max  Ultra"));
+        // A name in the list, and the heading while a name is typed.
         t.press("@s");
         t.tap("Sonnet");
-        assert!(
-            t.line().starts_with("Claude  Sonnet  max  Ultra"),
-            "{}",
-            t.line()
-        );
+        assert!(t.line().starts_with("Claude · Sonnet · max  Ultra"));
         t.press("@t");
-        t.tap("max");
-        assert!(t.line().starts_with("Codex  Terra  low "), "{}", t.line());
+        t.tap("max  Ultra");
+        assert!(t.line().starts_with("Codex · Terra · low "));
+        t.tap("Shift+Tab effort");
+        assert!(t.line().starts_with("Codex · Terra · medium "));
         assert_eq!(t.text(), TEXT);
+        t.tap("Enter start");
+        assert_eq!(t.starts()[0].2, "Terra medium");
     }
 
     #[test]
@@ -2483,7 +2501,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                 t.press("@folder enter");
             } else {
                 t.press("tab");
-                t.tap("Other…");
+                t.tap("~/src/api");
             }
             t.press(before);
             t.typed_in(SITE, 1);
@@ -2549,7 +2567,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     proptest! {
         // [prompt.choice]
         #[test]
-        fn enter_starts_what_the_choice_line_said(
+        fn enter_starts_what_the_heading_said(
             pressed in proptest::collection::vec((any_key(), any::<bool>()), 0..60),
             cols in proptest::sample::select(vec![40, 60, 80]),
             away in any::<bool>(),
@@ -2557,19 +2575,16 @@ Claude A   1 session                    resets Mon 7pm   71%
             let mut t = if away { drawing() } else { Try::new() };
             t.cx.width = Margins::of(cols).width;
             for (key, works) in pressed {
-                // After a refusal, its reason stands there, and the choice is the one before.
-                let said = t.prompt.said.is_some();
-                let line = t.line();
+                let line = t.head();
                 let did = t.prompt.key(key, &t.home, &t.cx);
                 t.note(did);
                 t.cx.now += READ;
                 match t.sent.pop() {
                     Some(HomeRequest::Start { prompt, choice, .. }) => {
                         prop_assert!(!prompt.trim().is_empty());
-                        let shown: Vec<_> = line.split_whitespace().collect();
-                        for word in names::words(&choice).split(' ').filter(|_| !said) {
-                            prop_assert!(shown.contains(&word), "{word} after {line}");
-                        }
+                        let started = ends::head(&Pick::of(&choice), &t.home, &t.cx);
+                        let started = started.line(t.cx.width).text();
+                        prop_assert_eq!(started.trim_start_matches("≋ "), &line);
                         let away = matches!(
                             choice.target,
                             Target::Model(f) if away && f.client() == Client::Antigravity

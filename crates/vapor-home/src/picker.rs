@@ -103,7 +103,7 @@ pub(crate) fn recent(home: &Home) -> Vec<Choice> {
 
 /// Ultra splits large tasks, so a lower level turns it off, and it raises one that is lower.
 /// Codex has it in place of a level, so a low one beside it would promise what doesn't happen.
-fn goes_with_ultra(effort: Effort) -> bool {
+pub(crate) fn goes_with_ultra(effort: Effort) -> bool {
     effort.is_step() && effort >= Effort::Xhigh
 }
 
@@ -670,7 +670,7 @@ pub(crate) mod tests {
     use crate::chooser::Chooser;
     use crate::ends;
 
-    const CX: Cx = Cx {
+    pub(crate) const CX: Cx = Cx {
         width: 75,
         rows: 10,
         focused: true,
@@ -707,7 +707,21 @@ pub(crate) mod tests {
                 18
             };
         }
+        let left: Vec<_> = home.usage.logins.iter().map(|l| l.id.clone()).collect();
+        for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+            model.order.retain(|id| left.contains(id));
+        }
         home
+    }
+
+    /// Every login of the busy day, in the order that the daemon would take them.
+    pub(crate) fn all_logins(home: &mut Home) {
+        home.usage.logins = crate::sample::busy().usage.logins;
+        let models = |home: Home| home.models.into_iter().flat_map(|row| row.models);
+        let mut all = models(crate::sample::quiet());
+        for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+            model.order = all.next().unwrap().order;
+        }
     }
 
     fn model(family: Family, effort: Effort) -> Choice {

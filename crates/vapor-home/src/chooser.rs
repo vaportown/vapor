@@ -341,11 +341,13 @@ impl Chooser {
                 label,
                 Hit::Pick(Word::Client(row.client)).tap(),
             ));
+            // Names that are too long for the columns follow each other instead.
+            let flow = grid.fit(&words, false, width(&end) + 1) < words.len();
             let (mut rest, mut end) = (&words[..], Some(end));
             while !rest.is_empty() {
                 let room = end.as_ref().map_or(0, |end| width(end) + 1);
-                let (now, after) = rest.split_at(grid.fit(rest, false, room));
-                let mut line = grid.row(row.client.name(), label.take(), now, false);
+                let (now, after) = rest.split_at(grid.fit(rest, flow, room));
+                let mut line = grid.row(row.client.name(), label.take(), now, flow);
                 line.marked = now.iter().any(is_on);
                 line.right = end.take().unwrap_or_default();
                 lines.push(line);
@@ -404,28 +406,24 @@ impl Chooser {
                 });
             }
         }
-        let switch = ultra.then(|| {
+        let high = choice.effort.is_none_or(picker::goes_with_ultra);
+        let state = |needs: bool| {
             let tone = match (self.at, choice.ultra) {
                 (At::Ultra, _) => Tone::On,
                 (_, true) => Tone::Title,
-                _ => Tone::Dim,
+                _ => Tone::Quiet,
             };
-            let name = if choice.ultra {
-                "Ultra on"
-            } else {
-                "Ultra off"
+            let name = match choice.ultra {
+                true => "Ultra on",
+                false if needs && !high => "Ultra needs xhigh",
+                false => "Ultra off",
             };
             word(tone, name, &Hit::Ultra)
-        });
+        };
 
-        let mut does = Vec::new();
-        if ultra && !cx.narrow() {
-            does.push(("U ultra", Hit::Ultra));
-        }
-        if !steps.is_empty() {
-            does.push(("⇧⇥ cycle", Hit::Raise));
-        }
-        let mut lines = vec![Line::heading("efforts", "Effort").right(ends::keys(&does))];
+        let cycle = (!steps.is_empty()).then_some(("⇧⇥ cycle", Hit::Raise));
+        let does = ends::keys(cycle.as_slice());
+        let mut lines = vec![Line::heading("efforts", "Effort").right(does)];
         let mut row = Line {
             marked: self.at == At::Level,
             ..Line::new("effort", words)
@@ -437,12 +435,19 @@ impl Chooser {
             lines.push(Line {
                 marked: self.at == At::Ultra,
                 tap: ultra.then(|| Tap(Hit::Ultra.tap())),
-                ..Line::new("ultra", switch.into_iter().collect())
+                ..Line::new("ultra", ultra.then(|| state(true)).into_iter().collect())
             });
             lines.extend(thumb(cx));
         } else {
             row.marked |= self.at == At::Ultra;
-            row.right = switch.into_iter().collect();
+            if ultra {
+                let key = || Piece::tap(Tone::Dim, "U", Hit::Ultra.tap());
+                let right = |needs| [key(), Piece::new(Tone::Dim, " "), state(needs)].to_vec();
+                let fits =
+                    |right: &Vec<Piece>| width(&row.left) + width(right) < usize::from(cx.width);
+                let needs = Some(right(true)).filter(fits);
+                row.right = needs.unwrap_or_else(|| right(false));
+            }
             lines.push(row);
         }
         lines
@@ -494,4 +499,39 @@ fn recent_row(home: &Home, cx: &Cx) -> Vec<Line> {
         true,
     );
     [row].into_iter().chain(thumb(cx)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picker::tests::{CX, sample};
+    use vapor_proto::home::Family;
+
+    #[test]
+    fn a_row_is_about_its_chosen_model_or_the_first_one_with_room() {
+        fn set(home: &mut Home, family: Family, room: Room) {
+            let mut models = home.models.iter_mut().flat_map(|row| &mut row.models);
+            models.find(|m| m.family == family).unwrap().room = room;
+        }
+        /// The right end of Claude's row.
+        fn claude(home: &Home, target: Family) -> String {
+            let pick = Pick::default().with(Target::Model(target));
+            let lines = Chooser::open(&pick, home).lines(&pick, home, &CX, true);
+            Line::new("", lines[1].right.clone()).text()
+        }
+        let mut home = sample();
+        assert!(claude(&home, Family::Sol).starts_with("Claude A 62%"));
+
+        // It is 3:20pm. Opus is empty, and Sonnet has room.
+        let until = Some(CX.now + 5 * 3_600);
+        set(&mut home, Family::Opus, Room::UsedUp { until });
+        assert!(claude(&home, Family::Sol).starts_with("Claude A 62%"));
+        assert_eq!(claude(&home, Family::Opus), "back at 8:20pm");
+
+        set(&mut home, Family::Sonnet, Room::NoLogin);
+        set(&mut home, Family::Fable, Room::NoLogin);
+        assert_eq!(claude(&home, Family::Sol), "back at 8:20pm");
+        set(&mut home, Family::Opus, Room::UsedUp { until: None });
+        assert_eq!(claude(&home, Family::Sol), "no room");
+    }
 }

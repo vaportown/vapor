@@ -8,7 +8,7 @@ use crate::fit::{Token, table};
 use crate::forecast;
 use crate::picker::{self, Hit, Pick};
 use crate::view::{CHOICE, Cx, Foot, Head, Line, Piece, Tone, Which};
-use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, Target};
+use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, Room, Target};
 
 /// With less than this left, the percentage stands out.
 const LITTLE: u8 = 25;
@@ -102,13 +102,18 @@ fn left_on(login: &Login, family: Family, cx: &Cx) -> Vec<Token> {
     words
 }
 
-/// What stands at the right of a model: the login that takes it, or why none does.
-pub(crate) fn who(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
+/// What stands at the right of a model: the login that takes it, or why none does. Only a
+/// signed-out login needs the person, so the others have the tone `wait`.
+fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
     let Target::Model(family) = choice.target else {
         return Vec::new();
     };
     if let Some(back) = picker::away(choice.target, home, cx) {
-        return vec![Token::new(Tone::Low, back)];
+        let tone = match picker::room(choice.target, home) {
+            Room::NoLogin => Tone::Low,
+            _ => wait,
+        };
+        return vec![Token::new(tone, back)];
     }
     if family == Family::Local {
         return vec![Token::new(Tone::Dim, "no limit")];
@@ -121,7 +126,10 @@ pub(crate) fn who(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
 
 /// The same for a row of each model, all in one form and with their ends below each other.
 pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> Vec<Vec<Piece>> {
-    let all: Vec<_> = choices.iter().map(|c| who(c, home, cx)).collect();
+    let all: Vec<_> = choices
+        .iter()
+        .map(|c| who(c, home, cx, Tone::Dim))
+        .collect();
     let logins: Vec<_> = (all.iter().filter(|words| words.len() > 1))
         .map(|words| (Vec::new(), words.clone()))
         .collect();
@@ -140,7 +148,7 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
 pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
     Head::of(Which::Prompt)
         .left(what(pick, home, cx))
-        .right(who(&pick.choice(home), home, cx))
+        .right(who(&pick.choice(home), home, cx, Tone::Changed))
         .tap(Hit::Models.tap())
 }
 
