@@ -1698,6 +1698,98 @@ mod tests {
         }
     }
 
+    // The list stays open after Enter, also for days. Until the screen has started again, it
+    // hears nothing more from the daemon.
+    // [screen.restart] [queue.first]
+    #[test]
+    fn a_restart_does_not_wait_for_a_list_that_nobody_uses() {
+        let home = HomeEvent::All(Box::new(sample::busy()));
+        let events = vec![
+            (100, Event::Daemon(1, FromDaemon::Event(home))),
+            (1_000, Event::bytes("\x06")),
+            (2_000, Event::bytes(b"flaky")),
+            (3_000, Event::bytes(b"\r")),
+            (4_000, Event::Daemon(1, FromDaemon::Restart)),
+        ];
+        let (ended, played) = play_until(&Options::default(), events, 600_000, &[]);
+        let opens = |r: &HomeRequest| matches!(r, HomeRequest::Open { .. });
+        assert!(played.requests.iter().any(opens), "{:?}", played.requests);
+        assert_eq!(ended, Ended::Exit(Exit::Restart), "{}", played.shown);
+    }
+
+    // Down shows the whole question. The person closes the screen without an answer, and the next
+    // one that they open starts with a prompt.
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn a_new_start_has_the_text_cursor_in_the_prompt() {
+        for looks in [&["\x1b[B"][..], &["\x1b[B", "\x03", "\x03"]] {
+            let folder = tempfile::tempdir().unwrap();
+            let options = Options {
+                saved: Some(folder.path().join("screen.json")),
+                ..Options::default()
+            };
+            let run = |reads: &[&str]| {
+                let home = HomeEvent::All(Box::new(a_question()));
+                let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+                let reads = (1_000..).step_by(1_000).zip(reads);
+                events.extend(reads.map(|(ms, read)| (ms, Event::bytes(*read))));
+                play_until(&options, events, 9_000, &[]).1
+            };
+            run(looks);
+            let next = run(&["Fix the login", "\r"]);
+            let sent: Vec<_> = next
+                .requests
+                .iter()
+                .filter(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }))
+                .collect();
+            assert!(
+                matches!(sent[..], [HomeRequest::Start { prompt, .. }] if prompt == "Fix the login"),
+                "{looks:?}: {sent:?}"
+            );
+        }
+    }
+
+    // An update starts every open screen again at the same moment.
+    // [screen.restart]
+    #[test]
+    fn an_answer_survives_the_restart_beside_a_screen_with_a_newer_prompt() {
+        use vapor_proto::home::Given;
+        let folder = tempfile::tempdir().unwrap();
+        let options = Options {
+            saved: Some(folder.path().join("screen.json")),
+            ..Options::default()
+        };
+        let feed = || FromDaemon::Event(HomeEvent::All(Box::new(a_question())));
+        let now = Instant::now();
+        let open = |ago, reads: &[&str]| {
+            let screen = show(options.clone());
+            screen.input.send(Event::Daemon(1, feed())).unwrap();
+            for read in reads {
+                let at = now - Duration::from_secs(ago);
+                let read = Event::Bytes(at, read.as_bytes().to_vec());
+                screen.input.send(read).unwrap();
+            }
+            screen
+        };
+        let answers = open(2, &["\x1b[B", "Bec"]);
+        let writes = open(1, &["next"]);
+        for screen in [writes, answers] {
+            let (ended, _) = screen.end(Event::Daemon(1, FromDaemon::Restart));
+            assert_eq!(ended, Ended::Exit(Exit::Restart));
+        }
+        let events = vec![
+            (100, Event::Daemon(1, feed())),
+            (1_000, Event::bytes(b"ause it is clearer")),
+            (2_000, Event::bytes(b"\r")),
+        ];
+        let sent = play_with(&options, events, 3_000).requests;
+        let answer = |r: &HomeRequest| {
+            matches!(r, HomeRequest::Answer { given: Given::Text(text), .. }
+                if text == "Because it is clearer")
+        };
+        assert!(sent.iter().any(answer), "{sent:?}");
+    }
+
     // [screen.letters]
     #[test]
     fn only_enter_after_a_slow_paste_starts_work() {
