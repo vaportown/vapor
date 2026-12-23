@@ -34,6 +34,11 @@ struct InputCounts {
     joiner: InputJoiner,
     /// When the sequence came whose rest is missing.
     split_at: Option<Instant>,
+    /// The client draws for another size than the person's terminal has. A click would land
+    /// on something that they don't see, so nothing of the pointer goes to the client.
+    pointer_held: bool,
+    /// Half a sequence that came meanwhile. The client gets it with its rest.
+    kept: Vec<u8>,
     /// The read of keys that last submitted a draft. That starts a new turn even if the
     /// client refuses it without showing a spinner.
     submitted: u64,
@@ -68,17 +73,28 @@ impl HostInput {
 }
 
 impl InputCounts {
-    fn take(&mut self, bytes: &[u8]) -> HostInput {
-        let whole = self.joiner.push(bytes);
+    fn take(&mut self, read: &[u8]) -> HostInput {
+        let mut bytes = std::mem::take(&mut self.kept);
+        bytes.extend_from_slice(read);
+        let mut whole = self.joiner.push(read);
         self.split_at = self.joiner.waits().then(Instant::now);
-        let input = HostInput::new(bytes.to_vec(), whole);
+        if self.pointer_held {
+            self.kept = bytes.split_off(whole.len());
+            whole = terminal_inputs(&bytes)
+                .filter(|(kind, _)| *kind != TerminalInput::Pointer)
+                .flat_map(|(_, part)| part.iter().copied())
+                .collect();
+            bytes.clone_from(&whole);
+        }
+        let input = HostInput::new(bytes, whole);
         input.count(&mut self.read);
         input
     }
 
-    /// What waited for its rest was a key, such as Escape. The client has got that already.
+    /// What waited for its rest was a key, such as Escape. The client has got that already,
+    /// unless it was kept.
     fn give_up(&mut self) -> HostInput {
-        let input = HostInput::new(Vec::new(), self.joiner.give_up());
+        let input = HostInput::new(std::mem::take(&mut self.kept), self.joiner.give_up());
         input.count(&mut self.read);
         input
     }
@@ -142,6 +158,20 @@ impl InputProgress {
 
     pub(super) fn submitted(&self) -> u64 {
         self.counts().submitted
+    }
+
+    /// From here on, nothing of the pointer goes to the client. False, and nothing changes, if
+    /// keys or the pointer came after the reads that `generation` counts, or half of either.
+    pub(super) fn hold_pointer(&self, generation: u64) -> bool {
+        let mut counts = self.counts();
+        counts.pointer_held =
+            counts.read[TerminalInput::Pointer as usize] == generation && !counts.joiner.waits();
+        counts.pointer_held
+    }
+
+    /// The person sees what the client draws.
+    pub(super) fn pass_pointer(&self) {
+        self.counts().pointer_held = false;
     }
 }
 
@@ -615,6 +645,50 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_draws_for_another_size_gets_the_keys_but_not_the_pointer() {
+        let click = b"\x1b[<0;9;8M";
+        let input = [&click[..], b"x\x1b[B\x1b[<64;10;5M\x1b[I"].concat();
+        for (split, ends) in (1..input.len()).flat_map(|at| [(at, false), (at, true)]) {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let client = Client(Arc::clone(&written));
+            let router = InputRouter::new(Arc::new(Mutex::new(Box::new(client))));
+            let pointer = router.selection();
+            assert!(router.input.hold_pointer(pointer.generation));
+            router.forward_observed(router.input.observe(&input[..split]));
+            if split == click.len() {
+                assert!(pointer.current() && pointer.since_last().is_none());
+            }
+            if ends {
+                router.input.pass_pointer();
+            }
+            router.forward_observed(router.input.observe(&input[split..]));
+            // A report whose rest comes when the look is over arrives whole.
+            let arrives = if ends && split < click.len() {
+                &input[..]
+            } else if ends && split < input.len() - 3 {
+                &input[click.len()..]
+            } else {
+                b"x\x1b[B\x1b[I"
+            };
+            assert_eq!(*written.lock().unwrap(), arrives, "at {split}, {ends}");
+        }
+    }
+
+    #[test]
+    fn the_pointer_is_held_only_when_nothing_is_on_its_way() {
+        let router = router();
+        let still = router.selection().generation;
+        let click = router.input.observe(b"\x1b[<0;9;8M");
+        assert!(!router.input.hold_pointer(still));
+        router.forward_observed(click);
+        let still = router.selection().generation;
+        assert!(router.input.hold_pointer(still));
+        router.input.pass_pointer();
+        router.forward_observed(router.input.observe(b"\x1b[<0;9"));
+        assert!(!router.input.hold_pointer(still));
+    }
+
+    #[test]
     fn a_check_waits_until_half_a_sequence_is_whole() {
         for (rest, untouched) in [(&b"[<35;10;5M"[..], true), (b"[B", false), (b"x", false)] {
             let router = router();
@@ -631,17 +705,19 @@ mod tests {
         }
     }
 
+    struct Client(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Client {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn an_escape_that_nothing_follows_is_a_key() {
-        struct Client(Arc<Mutex<Vec<u8>>>);
-        impl Write for Client {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().write(bytes)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         let written = Arc::new(Mutex::new(Vec::new()));
         let queue = HostInputQueue::read_from(|read| assert!(read(b"\x1b")));
         let router = InputRouter::with_input(

@@ -4122,8 +4122,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 answering: approver.answering(at),
                 input: router.selection().generation,
                 typing: router
-                    .since_last_typed()
+                    .selection()
+                    .since_last()
                     .is_some_and(|ago| ago < look::APART),
+                person: &router.input,
             };
             if active
                 .look(&mut host_out, &view, occasion)
