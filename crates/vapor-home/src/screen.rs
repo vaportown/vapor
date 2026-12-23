@@ -962,9 +962,25 @@ impl Screen {
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
-        let target = self.frame.target().map(|i| self.frame.rows[i].cut);
-        self.focus == Which::Prompt
-            || target.is_some_and(|cut| !(scrolled && cut.hides())) && self.targets.steady(arrived)
+        if self.focus == Which::Prompt {
+            return true;
+        }
+        let Some(at) = self.frame.target() else {
+            return false;
+        };
+        let row = &self.frame.rows[at];
+        if self.focus == Which::Sessions && self.has_tiles() {
+            let Some((key, ..)) = &self.tiles.at else {
+                return false;
+            };
+            // The wheel can move the selected tile without changing the selection.
+            if row.item() != (Region::Tiles, self.focus, key.as_str())
+                || !self.targets.settled(at, arrived)
+            {
+                return false;
+            }
+        }
+        !(scrolled && row.cut.hides()) && self.targets.steady(arrived)
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {
