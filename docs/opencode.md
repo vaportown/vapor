@@ -10,6 +10,8 @@ Run `vapor opencode` in your own terminal. Type `l` for local Ollama or `o` for 
 
 After setup, run `vapor` in Rex to open the Vapor screen. Press Tab at the prompt to see the available models in the OpenCode row. Choose **Local** for Ollama or a paid model for OpenRouter. After you send the prompt, open the session's pane to review the model and folder before confirming the start.
 
+To return to an OpenCode conversation you started from the Vapor screen, open the sessions list and choose **Closed**. Select the session and press Enter. Vapor uses OpenCode’s saved session ID to continue without sending the original request again. If an older session has no saved ID, review the request and choice in the prompt. Press Enter again only if you want to start it over.
+
 ## Use a local model
 
 Run `vapor opencode --local` to use Ollama without an OpenRouter login. If you have one model installed, Vapor selects it. With several models, enter a number or type part of a name to filter the list. Press Enter on an empty line to cancel.

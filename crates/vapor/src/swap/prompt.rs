@@ -51,14 +51,18 @@ impl LivePty {
         person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
         let step = pace.enter_delay.max(Duration::from_millis(1));
-        self.deliver_prompt_with_timing(
+        let delivery = self.deliver_prompt_with_timing(
             line,
             host_out,
             step,
             step * PROMPT_DRAWN_STEPS,
             answer_query,
             person_typed,
-        )
+        )?;
+        if matches!(delivery, PromptDelivery::Paused { .. }) {
+            self.blocked_handoff = delivery.blocked(&self.account.label, false);
+        }
+        Ok(delivery)
     }
 
     pub(super) fn deliver_prompt_with_timing<W: Write>(
@@ -166,6 +170,9 @@ impl LivePty {
                 && pty.report_epoch == status_before
                 && pty.modes.bracketed_paste == paste_before
         };
+        if !self.handoff_allowed(host_out, answer_query)? {
+            return Ok(PromptDelivery::Paused { typed: false });
+        }
         if !self.write_handoff_part(&typed, host_out, answer_query, step * 3, |_| {
             !person_typed()
         })? {
@@ -289,6 +296,13 @@ impl LivePty {
                 attempt == 1 && unchanged(self) && is_admitted_state(self.editor_state());
             if !unchanged_editor && !self.shows_prompt(&collapsed) {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
+            }
+            if !self.handoff_allowed(host_out, answer_query)? {
+                return Ok(if attempt == 1 {
+                    PromptDelivery::Paused { typed: true }
+                } else {
+                    PromptDelivery::Unconfirmed
+                });
             }
             if !self.write_handoff_part(b"\r", host_out, answer_query, step * 3, |pty| {
                 (attempt == 1 || pty.may_retry_first_echo())

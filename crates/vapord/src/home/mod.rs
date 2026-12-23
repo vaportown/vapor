@@ -52,9 +52,10 @@ pub(crate) fn touch(state: &DaemonState) {
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
     let needs = needs::read(state);
-    let (groups, sessions, chapters, closed) = sessions::read(state, &needs);
+    let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
     let usage = usage::read(state);
+    let models = models::read(state);
     Home {
         version: 0,
         rex: crate::rex_link::status(state),
@@ -62,12 +63,14 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         sessions,
         chapters,
         closed,
+        recently_closed,
         summaries: sessions::summaries(state, &usage),
+        settings: crate::settings::read(state),
         needs,
         missions,
         usage,
-        models: models::read(state),
-        choices: models::choices(state),
+        choices: models::choices_for(state, &models),
+        models,
         recent: Vec::new(),
     }
 }
@@ -110,8 +113,9 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             key,
             prompt,
             choice,
+            from,
         } => match choice.target {
-            Target::Model(family) => actions::start(state, key, prompt, family, choice).await,
+            Target::Model(family) => actions::start(state, key, prompt, family, choice, from).await,
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,
         },
         HomeRequest::Open { session, from } => match missions::chat(state, session).await {
@@ -127,6 +131,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::SameClient { on } => usage::set_same_client(state, on).await,
         HomeRequest::FindClosed { words } => sessions::find_closed(state, words).await,
         HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
+        HomeRequest::Set { to, confirm } => crate::settings::set(state, to, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } => Ok(HomeReply::Done),
         HomeRequest::Show { from, folder } => {

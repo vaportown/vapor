@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use vapor_core::PoolLedger;
@@ -37,22 +36,10 @@ pub(crate) const KEY_PREFIX: &str = "agy-slot-switch:";
 const AUTO_SWITCH_RETRY_SECS: u64 = 15 * 60;
 
 /// In-memory coordination state for host-exclusive login slot switches.
+#[derive(Default)]
 pub(crate) struct SlotSwitchNotes {
     switching: StdMutex<BTreeSet<ProviderKind>>,
     failed: StdMutex<BTreeMap<AccountId, (u64, String)>>,
-    auto: AtomicBool,
-}
-
-impl Default for SlotSwitchNotes {
-    fn default() -> Self {
-        let auto = !cfg!(test)
-            && crate::auto_claim::enabled(std::env::var("VAPOR_AUTO_SWITCH_SLOT").ok().as_deref());
-        Self {
-            switching: StdMutex::default(),
-            failed: StdMutex::default(),
-            auto: AtomicBool::new(auto),
-        }
-    }
 }
 
 fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -272,7 +259,9 @@ impl DaemonState {
 
     /// Checks whether an exclusive-slot provider on this host should automatically switch to a parked harness.
     pub(crate) async fn maybe_auto_switch_exclusive_slot(&self, now_secs: u64) {
-        if !self.slot_switches().auto.load(Ordering::Relaxed) {
+        // Unit tests use a stand-in driver and never start the browser.
+        if cfg!(test) || !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins)
+        {
             return;
         }
         let snapshot = self.snapshot().await;
@@ -360,6 +349,19 @@ impl DaemonState {
             + Sync
             + 'static,
     {
+        // The decision can change while the planned switch waits to run.
+        if !interactive
+            && !crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins)
+        {
+            return Ok(SwitchSlotResponse {
+                account_id: target_id.clone(),
+                provider: ProviderKind::Antigravity,
+                switched: false,
+                previous_account_id: None,
+                email: None,
+                reason: Some("Automatic login switches are off.".into()),
+            });
+        }
         // Check holds and live leases under the same lock that marks the slot
         // Switching. The browser runs after we release it.
         let mut ledger = self.ledger().write().await;
@@ -725,7 +727,7 @@ impl DaemonState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use vapor_proto::{
         AcquireLeaseRequest, BasisPoints, HostId, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
     };
@@ -937,6 +939,37 @@ mod tests {
             state.ledger().read().await.get_account(&owner.id),
             Some(&owner)
         );
+    }
+
+    #[tokio::test]
+    async fn turning_off_switches_still_allows_a_manual_switch() {
+        use vapor_proto::settings::Setting::SwitchLogins;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, target) = switch_fixture(dir.path()).await;
+        let state = state.with_home_dir(dir.path().to_owned());
+        let driver = Arc::new(FakeDriver::default());
+        crate::settings::set(&state, [(SwitchLogins, false)].into(), false)
+            .await
+            .unwrap();
+        for manual in [false, true] {
+            let result = state
+                .switch_exclusive_slot_with(
+                    &target,
+                    manual,
+                    driver.clone(),
+                    || Box::new(DummyBrowser::Online),
+                    Arc::new(confirmed),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.switched, manual, "{:?}", result.reason);
+            assert_eq!(
+                driver.sign_outs.load(Ordering::Relaxed),
+                usize::from(manual)
+            );
+            assert_eq!(driver.sign_ins.load(Ordering::Relaxed), usize::from(manual));
+        }
     }
 
     #[tokio::test]

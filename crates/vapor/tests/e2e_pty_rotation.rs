@@ -5678,7 +5678,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         let agent = "subagents/agent-a1.jsonl";
 
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY);
         let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
         let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
             .iter()
@@ -5730,7 +5730,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
                  stty icanon\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'COPY_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  printf '\\033[2J\\033[HKEYS=%s\\r\\n' \"$keys\"\n\
                  cat '{working}'\n\
@@ -5753,10 +5753,11 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {copy} \"*) ;; *) printf 'C_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\" ] || {{ printf 'C_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\" || exit 8\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'C_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf 'C_RESUMED_COPY\\r\\n'\n\
                  exit 0\n"
@@ -5919,10 +5920,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         (outcome, host_out.as_string(), events, spawned)
     }
 
-    /// A mock client that resumes `--resume <id>` from its own profile, waits at an empty
-    /// prompt for the handoff, and exits, printing `done`.
+    /// On resume Claude Code updates the file time and redraws the previous
+    /// login's refusal above the empty prompt before taking the handoff.
     fn resuming_client(dir: &Path, name: &str, id: &str, slug: &str, done: &str) -> PathBuf {
-        let idle = frame_file(dir, "idle", samples::CLAUDE_IDLE);
+        let idle = frame_file(dir, "idle", samples::CLAUDE_LIMIT_HISTORY);
         let working = frame_file(dir, "working", samples::CLAUDE_WORKING);
         let script = dir.join(format!("mock_claude_{name}.sh"));
         write_executable_script(
@@ -5933,9 +5934,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                  case \" $* \" in *\" --resume {id} \"*) ;; *) printf '{name}_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  case \" $* \" in *\" --fork-session \"*) printf '{name}_FORKED\\r\\n'; exit 6;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{id}.jsonl\" ] || {{ printf '{name}_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/{id}.jsonl\" || exit 8\n\
                  stty -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf '{done}\\r\\n'\n\
                  exit 0\n"
@@ -6107,6 +6109,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             &format!(
                 "#!/bin/sh\n\
                  case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'A_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" || exit 8\n\
                  cat '{limit}'\nsleep 30\n"
             ),
         );
@@ -6294,13 +6297,14 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                  fork=$1; shift\n\
                  case \" $* \" in *\" --resume $fork \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" || exit 8\n\
                  stty -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf 'B_RESUMED_FORK\\r\\n'\n\
                  exit 0\n",
-                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
             ),
         );
@@ -6453,14 +6457,15 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                  case \" $* \" in *\" --resume $fork \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  case \" $* \" in *\" --fork-session \"*|*\" --session-id \"*) printf 'B_FORKED\\r\\n'; exit 6;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" || exit 8\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork/{kept}\" ] || {{ printf 'B_NO_TOOL_RESULTS\\r\\n'; exit 10; }}\n\
                  stty -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf 'B_RESUMED_FORK\\r\\n'\n\
                  exit 0\n",
-                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
             ),
         );

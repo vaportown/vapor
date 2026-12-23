@@ -311,6 +311,11 @@ impl LivePty {
         let progress = self.progress_seq;
         let write = |pty: &Self| !pty.reserved() && current();
         let delay = config.pace.enter_delay;
+        if !self.handoff_allowed(host, config.answer_status_query)? {
+            self.blocked_handoff =
+                PromptDelivery::Paused { typed: false }.blocked(&self.account.label, false);
+            return Ok(false);
+        }
         if !self
             .write_handoff_part(&text, host, config.answer_status_query, delay, write)
             .unwrap_or(false)
@@ -359,6 +364,11 @@ impl LivePty {
                 || self.screen.screen_epoch() == epoch
                     && self.can_continue(&ScreenView::read(self)))
         {
+            return Ok(false);
+        }
+        if !self.handoff_allowed(host, config.answer_status_query)? {
+            self.blocked_handoff =
+                PromptDelivery::Paused { typed: true }.blocked(&self.account.label, false);
             return Ok(false);
         }
         Ok(self

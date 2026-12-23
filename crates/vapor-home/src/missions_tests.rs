@@ -46,6 +46,7 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         mission: None,
         role: Some(role),
         login: None,
+        launch: None,
         branch: None,
     }
 }

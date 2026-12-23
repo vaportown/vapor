@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
@@ -469,7 +468,7 @@ impl DaemonState {
 
     /// Whether Vapor may use a reset of this login without the person.
     fn may_claim(&self, row: &AccountRecord) -> Result<(), Stop> {
-        if !self.auto_claim_flag().load(Ordering::Relaxed) {
+        if !self.claims_resets() {
             Err(Stop::Off)
         } else if !unattended_allowed(row) {
             Err(Stop::OnHold)
@@ -506,6 +505,8 @@ impl DaemonState {
             ) {
                 return Err(Stop::NotDue);
             }
+            // The person may have turned claims off during the usage check.
+            self.may_claim(row)?;
             (org, week.used, VISIT_WITHIN)
         };
         let journal = self.reset_journal();

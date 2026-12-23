@@ -250,6 +250,77 @@ fn the_time_moves_only_when_the_state_does() {
     assert_eq!(report(TaskState::Working, 950), 950);
 }
 
+// [prompt.newest]
+#[test]
+fn a_registration_shows_what_ran_without_changing_the_request() {
+    use vapor_proto::dispatch::Launched;
+    let mut task = task("one");
+    let wanted = Started {
+        family: Family::Opus,
+        effort: Some(Effort::Max),
+    };
+    task.facets.insert(Started::FACET.into(), json!(wanted));
+    let mut store = crate::tasks::TaskStore::new();
+    store.upsert(task);
+    let request = vapor_proto::AttachTaskRequest {
+        pid: 1,
+        host_id: None,
+        session_id: SessionId("first".into()),
+        account_id: AccountId("claude:b".into()),
+        rex_block: None,
+        native_session_id: None,
+    };
+    let ran = Launched {
+        client: Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(Effort::High),
+        changed: true,
+    };
+    store
+        .attach_registered("one", &request, None, None, 30, Some(&ran))
+        .unwrap();
+    // The wrapper learns its conversation later. A second launch report must keep it.
+    let mut native = request.clone();
+    native.native_session_id = Some("conversation".into());
+    let attached = store
+        .attach_registered("one", &native, None, None, 31, None)
+        .unwrap();
+    let retried = store
+        .attach_registered("one", &request, None, None, 32, Some(&ran))
+        .unwrap();
+    assert_eq!(
+        retried.facets[vapor_proto::NATIVE_SESSION_FACET]["id"],
+        "conversation"
+    );
+    assert_eq!(Started::of(&attached), Some(wanted));
+    let row = session(&attached, &Panes::of(None));
+    assert_eq!(row.effort, Some(Effort::High));
+    assert_eq!(row.login.as_deref(), Some("claude:b"));
+    assert_eq!(row.launch, Some(ran));
+}
+
+// [sessions.options]
+#[test]
+fn a_resumed_session_does_not_show_a_level_the_client_did_not_get() {
+    use vapor_proto::dispatch::Launched;
+    let mut row = task("one");
+    row.facets.insert(
+        Started::FACET.into(),
+        json!({"family":"opus", "effort":"xhigh"}),
+    );
+    row.facets.insert(
+        Launched::FACET.into(),
+        json!(Launched {
+            client: Client::Claude,
+            model: String::new(),
+            effort: None,
+            changed: true,
+        }),
+    );
+    let shown = session(&row, &Panes::of(None));
+    assert_eq!((shown.family, shown.effort), (None, None));
+}
+
 #[test]
 fn a_session_names_the_model_it_runs() {
     let runs = |provider, model: &str, choice: Value| {
@@ -288,6 +359,7 @@ fn a_session_that_waits_says_when_usage_returns() {
         family,
         release: None,
         newest: None,
+        by_effort: Vec::new(),
         order: Vec::new(),
         efforts: Vec::new(),
         room,
@@ -441,7 +513,7 @@ impl Book {
     }
 
     fn chapters(&self) -> Vec<(String, u32, String)> {
-        let (_, _, chapters, _) = open(&self.state, None);
+        let (_, _, chapters, ..) = open(&self.state, None);
         let named = chapters.into_iter().map(|c| (c.session, c.number, c.title));
         let mut chapters: Vec<_> = named.collect();
         chapters.sort();
@@ -544,7 +616,7 @@ fn a_chapter_shows_what_was_written_last() {
     book.write(&id, 1, "Find the race", None);
     book.write(&id, 2, "Fix the race", None);
     book.write(&id, 3, "Release it", Some("Fixed the race"));
-    let (_, sessions, chapters, _) = open(&book.state, None);
+    let (_, sessions, chapters, ..) = open(&book.state, None);
     assert_eq!(sessions[0].summary, "Turn 3 ended.");
     let chapter = |number, title: &str, at| Chapter {
         session: "a".into(),
@@ -567,7 +639,7 @@ fn withdrawn_text_is_gone_at_the_next_read() {
     assert_eq!(book.chapters().len(), 1);
     let host = &book.state.host_id().0;
     book.index.history_forget(host, &id).unwrap();
-    let (_, sessions, chapters, _) = open(&book.state, None);
+    let (_, sessions, chapters, ..) = open(&book.state, None);
     assert!(chapters.is_empty());
     assert_eq!(sessions[0].summary, "");
 }
@@ -605,7 +677,7 @@ fn closed_sessions_are_found_by_title_and_chapter() {
     // Its conversation carries on in another session.
     add("moved", "Name the page", 3, 300, gone);
     add("moved here", "Name the page", 3, 10, TaskState::Idle);
-    // Vapor doesn't know its conversation, so it can't reopen it.
+    // A session without a conversation can still give its request back.
     let mut lost = task("lost");
     lost.state = gone;
     put(&book.state, &lost);
@@ -622,7 +694,7 @@ fn closed_sessions_are_found_by_title_and_chapter() {
         let (sessions, _) = matching(&book.state, words, false);
         sessions.into_iter().map(|session| session.id).collect()
     };
-    assert_eq!(find(""), ["pager", "uploads", "chat"]);
+    assert_eq!(find(""), ["pager", "uploads", "chat", "lost"]);
     assert_eq!(find("chat"), ["chat"]);
     assert_eq!(find("worker"), [""; 0]);
     assert_eq!(find("RESUM"), ["uploads"]);
@@ -644,6 +716,34 @@ fn closed_sessions_are_found_by_title_and_chapter() {
     };
     assert_eq!(all("page"), ["new", "moved here", "pager"]);
     assert_eq!(all("resum"), ["uploads"]);
+}
+
+// [screen.way-back]
+#[test]
+fn the_snapshot_counts_a_week_of_closed_sessions_without_their_contents() {
+    let state = daemon();
+    let now = 2 * WEEK;
+    for (id, age) in [
+        ("yesterday", 86400),
+        ("old", WEEK),
+        ("last", WEEK - 1),
+        ("worker", 1),
+    ] {
+        let mut row = task(id);
+        row.state = TaskState::Exited;
+        row.updated_at_secs = now - age;
+        if id == "worker" {
+            row.facets.insert(
+                missions::FACET.into(),
+                missions::facet("mission", Role::Worker),
+            );
+        }
+        put(&state, &row);
+    }
+    let (_, rows, chapters, _, count) = open_at(&state, None, now);
+    assert_eq!(count, 2);
+    assert!(rows.is_empty() && chapters.is_empty());
+    assert_eq!(open_at(&state, None, now + WEEK).4, 0);
 }
 
 #[test]
