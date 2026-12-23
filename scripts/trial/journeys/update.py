@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The update from 0.7.85, the way back, and what can go wrong on the way."""
-import json, os, time
+import json, os, re, time
+from pathlib import Path
 
 import gh
 from home import until
@@ -116,7 +117,7 @@ def rex_quits(home):
         """The row in the list for each conversation that runs. It stays, although each new wrapper has an ID of its own."""
         rows = me.get("/v1/tasks")
         return sorted((c["id"], *sorted(t["id"] for t in rows if c["session"] in (t.get("session_id"), t["id"].removeprefix("session-")))) for c in home.clients())
-    was = records()
+    was, busy = records(), me.client(every[3])["id"]
     home.run("rex", "server", "stop")
     until(lambda: not home.clients(), "clients live on without Rex")
     home.stop("rex")
@@ -132,7 +133,12 @@ def rex_quits(home):
     listed = me.feed()["sessions"]
     home.check(len(listed) == 4, f"the list has {len(listed)} sessions, not four")
     screen.picture("after-rex")
-    home.say("typed by Vapor after that:", [call["prompt"] for call in home.calls("prompt")[typed:]])
+
+    def told():
+        return [call["conversation"] for call in home.calls("prompt")[typed:]]
+    until(told, "nobody tells the interrupted session to go on", 30)
+    time.sleep(3)
+    home.check(told() == [busy], f"only {busy} was interrupted, once, and these are told to go on: {told()}")
     me.all_well()
 
 
@@ -171,26 +177,26 @@ def other_sessions(home):
     me.moved(mine, server)
     os.kill(server_pid, 0)  # It would fail if the program were gone.
 
-    def goes_on(session):
-        """The new client of a session that was at its limit, once the old one is gone."""
+    def goes_on(session, request):
+        """The session in its pane with the other login. Its new client is told to read a file that holds the last request."""
         def found():
             its = [c for c in home.clients() if c["session"] == session.id]
             return its[0] if len(its) == 1 and its[0]["pid"] != session.pid else None
         client = until(found, lambda: f"{session.name} doesn't go on: {session.tab.text()[-300:]}", 90)
+        told = until(lambda: [call["prompt"] for call in home.calls("prompt") if call["pid"] == client["pid"]], f"{session.name} isn't told to go on", 30)[0]
+        file = re.search(r"/[^`\s]+/handoff-\w+\.json", told)
+        home.check(file and request in Path(file[0]).read_text(), f"“{request}” doesn't reach the client that goes on with {session.name}. It is told: {told[:500]}")
+        home.check(client["login"] == "bea@example.com", f"{session.name} goes on as {client['login']}")
         session.tab.picture(f"goes-on-{session.name}")
-        return client
+        return Session(session.name, session.tab, client)
     me.has(full)
-    was = {session.name: me.client(session)["id"] for session in (mine, full)}
     bea = home.login("claude", "bea@example.com", ".claude-bea")
     home.vapor("harness", "add", "--id", "claude:bea", "--label", "Bea", "--email", "bea@example.com", "--provider", "claude", "--config-dir", str(bea))
-    now = goes_on(full)
-    home.check((now["login"], now["id"]) == ("bea@example.com", was["full"]), f"“full” goes on as {now['login']} with the conversation {now['id']}, not {was['full']}")
+    full = goes_on(full, "Fix the upload")
     # The next prompt of this one meets the same limit. It goes on, too, and still has no automatic approvals.
     mine.tab.type("Paint the wall")
     mine.tab.key("enter")
-    now = goes_on(mine)
-    home.check((now["login"], now["id"]) == ("bea@example.com", was["mine"]), f"“mine” goes on as {now['login']} with the conversation {now['id']}, not {was['mine']}")
-    mine = Session("mine", mine.tab, now)
+    mine = goes_on(mine, "Paint the wall")
     until(lambda: me.client(mine)["state"] == "idle", "“mine” doesn't end its turn", 30)
     home.tell(mine.id, "steps", steps=[["run", "rm -rf dist", "Remove the old files"], ["say", "The files are gone."], ["wait"]])
     screen.sees("rm -rf dist", "Allow once")
@@ -203,7 +209,7 @@ def other_sessions(home):
     screen.picture("closed")
     screen.tap("Say goodbye")
     until(lambda: any(c["id"] == talk for c in home.clients()), "the closed session doesn't come back", 30)
-    me.has(mine, server)
+    me.has(mine, server, full)
     me.all_well()
 
 
