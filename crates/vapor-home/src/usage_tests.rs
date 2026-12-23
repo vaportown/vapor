@@ -601,11 +601,9 @@ fn settings(home: &Home, cx: &Cx) -> Usage {
     part
 }
 
-/// The names in the settings, with the mark or the value of each. `>` has the highlight.
+/// The names in the settings.
 fn listed(part: &Usage, home: &Home) -> Vec<String> {
-    let lines = text(&part.lines(home, &cx(48)));
-    let named = |row: &&str| ["[✓]", "[ ]", "‹"].iter().any(|mark| row.contains(mark));
-    lines.lines().filter(named).map(str::to_owned).collect()
+    crate::settings::tests::listed(&part.lines(home, &cx(48)))
 }
 
 fn set(setting: Setting, on: bool) -> HomeRequest {
@@ -625,13 +623,12 @@ fn the_settings_take_the_place_of_the_logins() {
         text(&part.lines(&home, &pane)),
         " Settings   Close
 
->Model quality  ‹ Best ›
+>Model quality  Best  Balanced
  New sessions start with Opus and Astra max,
- Neon xhigh.
+ Neon xhigh. They use up your limits sooner.
 
  [✓] Claim usage resets
-     Only free ones, right before a limit stops
-     you or the offer ends.
+     Free ones only, never paid ones.
  [✓] Approve routine permissions
      Including pushes and deploys. Money,
      secrets, and large deletions need you.
@@ -639,14 +636,14 @@ fn the_settings_take_the_place_of_the_logins() {
      After an error, a limit, or an answer that
      leaves requested work undone.
  [✓] Switch logins at usage limits
-     The session goes on in the same pane with
-     another of your logins.
+     The conversation goes along, also to
+     another client.
    [✓] Also switch to another client
        When no login of the session's own client
        has room.
  [✓] Summarize sessions
-     Claude reads them to write titles and
-     chapters, for at most 20 cents a day.
+     Session text goes to a small model on your
+     logins, at most 20 cents a day.
  [✓] Renew sign-ins
      In Vapor Browser, in the last three days
      before a Claude sign-in ends."
@@ -689,7 +686,7 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
     let off = set(Setting::ClaimResets, false);
     let did = press(&mut part, &home, &pane, &[Code::Down, Code::Enter]);
     assert_eq!(asks(did), off);
-    assert_eq!(row(&part, &home, 1), ">[✓] Claim usage resets");
+    assert_eq!(row(&part, &home, 1), "> [✓] Claim usage resets");
     // The same again has nothing to add while the daemon works.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Enter]), Did::Done);
     assert_eq!(
@@ -697,39 +694,55 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
         Did::Done
     );
     // Its next state comes a moment later. The row doesn't jump back until then.
-    assert_eq!(row(&part, &home, 1), ">[ ] Claim usage resets");
+    assert_eq!(row(&part, &home, 1), "> [ ] Claim usage resets");
     let on = set(Setting::ClaimResets, true);
     assert_eq!(asks(press(&mut part, &home, &pane, &[Code::Char(' ')])), on);
     part.reply_to(&on, HomeReply::Done, &home, &pane);
-    assert_eq!(row(&part, &home, 1), ">[✓] Claim usage resets");
+    assert_eq!(row(&part, &home, 1), "> [✓] Claim usage resets");
     let tap = Tap(Setting::RenewSignIns.name().into());
     let did = part.tap(&tap, &home, &pane);
     assert_eq!(asks(did), set(Setting::RenewSignIns, false));
-    assert_eq!(row(&part, &home, 7), ">[✓] Renew sign-ins");
+    assert_eq!(row(&part, &home, 7), "> [✓] Renew sign-ins");
 
     // What the daemon says goes before what it said earlier.
     home.settings.rows[0].on = false;
     part.changed(&home, &pane);
-    assert_eq!(row(&part, &home, 1), " [ ] Claim usage resets");
+    assert_eq!(row(&part, &home, 1), "[ ] Claim usage resets");
 
-    // The quality has two values, and the arrows change it too.
+    // The quality has two values, and an arrow is for the word on its side.
     let quality = |quality| HomeRequest::Set {
         to: Default::default(),
         quality: Some(quality),
         confirm: false,
     };
-    for code in [Code::Left, Code::Right, Code::Char(' '), Code::Enter] {
+    for (there, back) in [
+        (Code::Right, Code::Left),
+        (Code::Char(' '), Code::Char(' ')),
+        (Code::Enter, Code::Enter),
+    ] {
         let mut part = settings(&home, &pane);
-        let balanced = asks(press(&mut part, &home, &pane, &[code]));
-        assert_eq!(balanced, quality(Quality::Balanced), "{code:?}");
+        let balanced = asks(press(&mut part, &home, &pane, &[there]));
+        assert_eq!(balanced, quality(Quality::Balanced), "{there:?}");
         part.reply_to(&balanced, HomeReply::Done, &home, &pane);
-        assert_eq!(row(&part, &home, 0), ">Model quality  ‹ Balanced ›");
-        let best = asks(press(&mut part, &home, &pane, &[code]));
-        assert_eq!(best, quality(Quality::Best), "{code:?}");
+        assert_eq!(row(&part, &home, 0), "> Model quality: Balanced");
+        let best = asks(press(&mut part, &home, &pane, &[back]));
+        assert_eq!(best, quality(Quality::Best), "{back:?}");
     }
-    // Beside a switch they change nothing.
-    let codes = [Code::Down, Code::Left, Code::Right];
-    assert_eq!(press(&mut part, &home, &pane, &codes), Did::Done);
+    // So is a tap on the word, and one beside it is for the other.
+    let tap = |tap: &str| settings(&home, &pane).tap(&Tap(tap.into()), &home, &pane);
+    for name in ["balanced", Quality::NAME] {
+        assert_eq!(asks(tap(name)), quality(Quality::Balanced));
+    }
+    // The word that it has already changes nothing, and neither does an arrow at a switch.
+    assert_eq!(tap("best"), Did::Done);
+    for codes in [
+        &[Code::Left][..],
+        &[Code::Down, Code::Left],
+        &[Code::Down, Code::Right],
+    ] {
+        let did = press(&mut settings(&home, &pane), &home, &pane, codes);
+        assert_eq!(did, Did::Done, "{codes:?}");
+    }
 }
 
 // [settings.now]
@@ -745,7 +758,7 @@ fn a_refused_change_says_why_and_the_row_stays_as_it_is() {
     };
     let did = part.reply_to(&off, refused, &home, &pane);
     assert_eq!(did, Did::And(Then::Say(say)));
-    assert_eq!(listed(&part, &home)[1], ">[✓] Claim usage resets");
+    assert_eq!(listed(&part, &home)[1], "> [✓] Claim usage resets");
     assert_eq!(asks(press(&mut part, &home, &pane, &[Code::Enter])), off);
 
     // The daemon would refuse this one, and its row says why.
@@ -772,7 +785,7 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
         assert_eq!(marked.len(), 1);
         marked.concat()
     };
-    let (first, last) = (">Model quality  ‹ Best ›", ">[✓] Renew sign-ins");
+    let (first, last) = ("> Model quality: Best", "> [✓] Renew sign-ins");
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
@@ -781,7 +794,7 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     press(&mut part, &home, &pane, &[Code::Home]);
     assert_eq!(at(&part, &home), first);
     press(&mut part, &home, &pane, &[Code::End, Code::Up]);
-    assert_eq!(at(&part, &home), ">[✓] Summarize sessions");
+    assert_eq!(at(&part, &home), "> [✓] Summarize sessions");
     // Letters are for the prompt.
     let letter = press(&mut part, &home, &pane, &[Code::Char('x')]);
     assert_eq!(letter, Did::Pass);
@@ -790,11 +803,11 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     home.settings.quality = None;
     home.settings.rows.remove(0);
     part.changed(&home, &pane);
-    assert_eq!(at(&part, &home), ">[✓] Summarize sessions");
+    assert_eq!(at(&part, &home), "> [✓] Summarize sessions");
     let rows = &mut home.settings.rows;
     rows.retain(|row| row.setting != Setting::SummarizeSessions);
     part.changed(&home, &pane);
-    assert_eq!(at(&part, &home), ">[✓] Approve routine permissions");
+    assert_eq!(at(&part, &home), "> [✓] Approve routine permissions");
     assert_eq!(
         asks(press(&mut part, &home, &pane, &[Code::Enter])),
         set(Setting::ApprovePermissions, false)

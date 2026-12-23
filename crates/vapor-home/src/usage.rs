@@ -932,10 +932,10 @@ impl Usage {
         lines
     }
 
-    /// Asks for the other value of this item. The row shows it when the daemon has it.
-    fn turn(&mut self, item: &Item) -> Did {
+    /// Asks for this value of the item. The row shows it when the daemon has it.
+    fn turn(&mut self, item: &Item, to: Value) -> Did {
         let mut one = Chosen::default();
-        one.turn(item);
+        one.turn(item, to);
         if one == Chosen::default() {
             return Did::Done;
         }
@@ -946,23 +946,22 @@ impl Usage {
     fn key_in_settings(&mut self, code: Code, home: &Home) -> Did {
         let items = self.items(home);
         let at = self.item(&items);
-        let to = match (code, items.get(at)) {
-            (Code::Esc, _) => {
+        if let Some(item) = items.get(at)
+            && let Some(to) = item.pressed(code)
+        {
+            return self.turn(item, to);
+        }
+        let to = match code {
+            Code::Esc => {
                 self.leave_settings();
                 return Did::Done;
             }
-            (Code::Enter | Code::Char(' '), Some(item)) => return self.turn(item),
-            (Code::Left | Code::Right, Some(item)) => {
-                return match item.value {
-                    Value::Quality(_) => self.turn(item),
-                    Value::Switch(..) => Did::Done,
-                };
-            }
             // An arrow too many doesn't leave the list, because that closes it.
-            (Code::Up, _) => at.saturating_sub(1),
-            (Code::Down, _) => at + 1,
-            (Code::Home | Code::PageUp, _) => 0,
-            (Code::End | Code::PageDown, _) => items.len(),
+            Code::Left | Code::Right => return Did::Done,
+            Code::Up => at.saturating_sub(1),
+            Code::Down => at + 1,
+            Code::Home | Code::PageUp => 0,
+            Code::End | Code::PageDown => items.len(),
             _ => return Did::Pass,
         };
         if let Some(item) = items.get(to).or(items.last()) {
@@ -1151,11 +1150,12 @@ impl Part for Usage {
                 self.on.clone_from(&act);
                 return act.map_or(Did::Done, |act| self.carry_out(act, home, cx));
             }
-            name if self.step == Some(Step::Settings) => {
+            _ if self.step == Some(Step::Settings) => {
                 let items = self.items(home);
-                if let Some(item) = items.iter().find(|item| item.value.name() == name) {
+                let tapped = |item| Some((item, Item::tapped(item, tap)?));
+                if let Some((item, to)) = items.iter().find_map(tapped) {
                     self.item = item.value.name();
-                    return self.turn(item);
+                    return self.turn(item, to);
                 }
             }
             _ => {}

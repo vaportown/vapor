@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
 use vapor_proto::home::{Client, Login, Refusal, Rex};
+use vapor_proto::settings::Quality;
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -262,6 +263,9 @@ fn finger(frame: &Frame) -> Option<(u16, u16)> {
     let item = rows.filter(|(_, row)| (row.which, &row.key) == (target.which, &target.key));
     let mut spots = item.flat_map(|(y, row)| row.spots.iter().map(move |spot| (y, spot)));
     let button = spots.find(|(_, spot)| matches!(spot.what, What::Words(_, Tone::On)));
+    // The filled word of the quality is what it has. Enter gives it the other one, as a tap on
+    // its name does.
+    let button = button.filter(|_| target.key != Quality::NAME);
     let words = target.spots.iter().find(|spot| spot.tap.is_none());
     let (y, spot) = button.or(words.map(|spot| (at, spot)))?;
     let cell = (spot.x + spot.width / 2, y as u16);

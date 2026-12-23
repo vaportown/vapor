@@ -103,8 +103,8 @@ enum Act {
     SignIn(Client),
     Install(Program),
     Service,
-    /// Gives this item of the list its other value.
-    Turn(Item),
+    /// Gives this item of the list another value.
+    Turn(Item, Value),
     /// Keeps the list as it stands there.
     Keep,
     /// Opens the list again.
@@ -130,7 +130,7 @@ impl Act {
                 )),
             }),
             Self::Key(true) => computer.add_key().map(|()| None),
-            Self::Key(false) | Self::Turn(_) | Self::Keep | Self::Review => Ok(None),
+            Self::Key(false) | Self::Turn(..) | Self::Keep | Self::Review => Ok(None),
         }
     }
 
@@ -144,15 +144,20 @@ impl Act {
             Self::SignIn(_) | Self::Install(_) => "Opening…".into(),
             Self::Service => "Installing the service…".into(),
             Self::Key(_) => "Adding the key…".into(),
-            Self::Turn(_) | Self::Keep | Self::Review => words.into(),
+            Self::Turn(..) | Self::Keep | Self::Review => words.into(),
         }
     }
 
     /// Names it from one frame to the next, and in a tap.
     fn key(&self) -> String {
+        format!("{self:?}")
+    }
+
+    /// What a tap on this name does.
+    fn tapped(self, tap: &Tap) -> Option<Self> {
         match self {
-            Self::Turn(item) => item.value.name().into(),
-            act => format!("{act:?}"),
+            Self::Turn(item, _) => item.tapped(tap).map(|to| Self::Turn(item, to)),
+            act => Some(act).filter(|act| act.key() == tap.0),
         }
     }
 }
@@ -377,11 +382,11 @@ impl FirstRun {
     fn act(&mut self, act: Act, home: &Home) -> Did {
         match act {
             // The daemon has the list as it stands there.
-            Act::Turn(_) | Act::Keep if self.sent => {}
-            Act::Turn(item) => self.chosen.turn(&item),
+            Act::Turn(..) | Act::Keep if self.sent => {}
+            Act::Turn(item, to) => self.chosen.turn(&item, to),
             Act::Keep => {
                 self.sent = true;
-                let all: Chosen = self.items(home).iter().collect();
+                let all = self.chosen.whole(&self.items(home));
                 return Did::And(Then::Ask(all.ask(true)));
             }
             Act::Review => {
@@ -449,7 +454,12 @@ impl FirstRun {
                 page.buttons(&[(Act::Service, "Install the service")]);
             }
             Next::List if self.closed => page.buttons(&[(Act::Review, "Review Vapor defaults…")]),
-            Next::List => page.list(self.items(home), self.sent),
+            Next::List => {
+                let items = self.items(home);
+                let on = |item: &Item| self.on.as_deref() == Some(item.value.name());
+                let keeps = cx.focused && !items.iter().any(on);
+                page.list(&items, self.sent, keeps);
+            }
             Next::Key => {
                 page.words(
                     Tone::Text,
@@ -466,10 +476,11 @@ impl FirstRun {
             Next::Added if cx.focused => page.words(Tone::Text, "Cmd+J opens Vapor."),
             Next::Added | Next::Nothing => {}
         }
+        // The list has the page to itself. The first login said it before.
         let manual = |here: &Here| here.startup == Startup::Manual;
         if !self.saw_manual
             && local.here.as_ref().is_some_and(manual)
-            && !matches!(next, Next::Rex(_))
+            && !matches!(next, Next::Rex(_) | Next::List)
             && (matches!(next, Next::Login(_)) || cx.focused)
         {
             page.gap();
@@ -522,6 +533,7 @@ fn is_list(stops: &[Stop]) -> bool {
 
 /// The button under the list, which is done when somebody presses it.
 const KEEP: &str = "Keep these";
+const HINT: &str = "Enter keeps them.";
 const LATER: &str = "Change them later in Settings.";
 
 struct Page<'a> {
@@ -647,17 +659,24 @@ impl Page<'_> {
         }
     }
 
-    /// What Vapor does by itself, and the button that keeps it.
-    fn list(&mut self, items: Vec<Item>, sent: bool) {
-        let rows = settings::lines(&items, self.cx.width);
+    /// What Vapor does by itself, and the button that keeps it. `keeps` says that Enter is for
+    /// the button, and not for one of the items.
+    fn list(&mut self, items: &[Item], sent: bool, keeps: bool) {
+        let rows = settings::lines(items, self.cx.width);
+        // Where to change all of this later stands beside the button, under the sentences. It
+        // gets a row of its own when they stand under the names.
+        let hint = KEEP.width() + 3;
+        let later = settings::beside(items, self.cx.width);
+        let later = later.filter(|at| *at > hint + HINT.width());
         let (first, between) = match items.first().map(|item| item.value) {
             Some(Value::Quality(_)) => (1, items.len().saturating_sub(2)),
             _ => (0, items.len().saturating_sub(1)),
         };
-        // The words above the switches, the button, and the space over it are always there. The
-        // rest goes by how much it helps to tell one thing from the next. A pane that can't show
-        // the whole list scrolls, and shows it as it is in a larger one.
-        let used = rows.iter().map(Vec::len).sum::<usize>() + 3;
+        // The words above the switches, the button, the space over it, and the words about later
+        // are always there. The rest goes by how much it helps to tell one thing from the next. A
+        // pane that can't show the whole list scrolls, and shows it as it is in a larger one.
+        let below = if later.is_some() { 1 } else { 3 };
+        let used = rows.iter().map(Vec::len).sum::<usize>() + 2 + below;
         let mut left = usize::from(self.cx.rows).checked_sub(used);
         let scrolls = self.cx.narrow() || left.is_none();
         let mut fits = |rows: usize| {
@@ -675,7 +694,7 @@ impl Page<'_> {
             self.gap();
         }
         let mut price = None;
-        for (n, (item, rows)) in items.into_iter().zip(rows).enumerate() {
+        for (n, (item, rows)) in items.iter().zip(rows).enumerate() {
             if n == first {
                 if apart {
                     self.gap();
@@ -694,7 +713,7 @@ impl Page<'_> {
                 line: self.lines.len(),
                 button: None,
                 row: Some(item.value.name().into()),
-                act: Act::Turn(item),
+                act: Act::Turn(item.clone(), item.value.other()),
             });
             self.lines.extend(rows);
         }
@@ -713,12 +732,17 @@ impl Page<'_> {
             line.key = "keep".into();
             line.asks = n < button && !is_blank(line);
         }
-        // They stay where they are while the button says something else.
-        let space = 2 + KEEP.width() - label.width();
-        let later = format!("{:space$}{LATER}", "");
-        if usize::from(self.cx.width) > KEEP.width() + 2 + LATER.width() {
-            self.lines[button].left.push(Piece::new(Tone::Dim, later));
-        } else {
+        // Nothing beside the button moves while it says something else, or while Enter is for an
+        // item.
+        let fits = usize::from(self.cx.width) >= hint + HINT.width();
+        let says = if keeps && !sent && fits { HINT } else { "" };
+        let space = hint - label.width() - 1;
+        let words = match later {
+            Some(at) => format!("{:space$}{says:room$}{LATER}", "", room = at - hint),
+            None => format!("{:space$}{says}", ""),
+        };
+        self.lines[button].left.push(Piece::new(Tone::Dim, words));
+        if later.is_none() {
             self.gap();
             self.words(Tone::Dim, LATER);
         }
@@ -756,16 +780,15 @@ impl Part for FirstRun {
         self.at = match key.code {
             _ if key.ctrl || key.alt => return Did::Pass,
             Code::Enter => return self.act(stops.swap_remove(at).act, home),
-            // Space changes an item and never keeps the list. So do the arrows, for one that
-            // has them beside its value.
+            // Space changes an item and never keeps the list. So do the arrows, for one with its
+            // values side by side.
             Code::Char(' ') | Code::Left | Code::Right if list => {
-                let turns = |item: &Item| {
-                    key.code == Code::Char(' ') || matches!(item.value, Value::Quality(_))
-                };
-                return match stops.swap_remove(at).act {
-                    Act::Turn(item) if turns(&item) => self.act(Act::Turn(item), home),
-                    _ => Did::Done,
-                };
+                if let Act::Turn(item, _) = stops.swap_remove(at).act
+                    && let Some(to) = item.pressed(key.code)
+                {
+                    return self.act(Act::Turn(item, to), home);
+                }
+                return Did::Done;
             }
             // Tab goes around. A single button leaves it to the prompt.
             Code::Tab if last > 0 && key.shift => at.checked_sub(1).unwrap_or(last),
@@ -784,12 +807,12 @@ impl Part for FirstRun {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
-        let (mut stops, _) = self.stops(home, cx);
-        match stops.iter().position(|stop| stop.act.key() == tap.0) {
-            Some(at) => {
-                let stop = stops.swap_remove(at);
-                (self.at, self.on) = (at, stop.row);
-                self.act(stop.act, home)
+        let (stops, _) = self.stops(home, cx);
+        let tapped = |(at, stop): (usize, Stop)| Some((at, stop.act.tapped(tap)?, stop.row));
+        match stops.into_iter().enumerate().find_map(tapped) {
+            Some((at, act, row)) => {
+                (self.at, self.on) = (at, row);
+                self.act(act, home)
             }
             None => Did::Done,
         }

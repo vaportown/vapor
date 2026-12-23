@@ -231,7 +231,7 @@ fn settings() -> Settings {
             value: Quality::Best,
             fixed: None,
             best: "Opus and Astra max, Neon xhigh".into(),
-            balanced: "Opus and Astra medium, Neon high".into(),
+            balanced: "Opus, Astra, and Neon at medium".into(),
         }),
     }
 }

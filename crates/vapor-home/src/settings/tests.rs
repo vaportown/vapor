@@ -34,6 +34,27 @@ fn text(items: &[Item], width: u16) -> String {
     rows.collect::<Vec<_>>().join("\n")
 }
 
+/// The name of each item in these rows, with its mark, or with the filled one of its words. `>`
+/// has the highlight.
+pub(crate) fn listed(rows: &[Line]) -> Vec<String> {
+    let named = rows.iter().filter_map(|line| {
+        let text = line.text();
+        let name = text.trim();
+        let on = line.left.iter().find_map(|piece| match piece {
+            Piece::Text { tone, text, .. } if *tone == Tone::On => Some(text.trim()),
+            _ => None,
+        });
+        let name = match on {
+            Some(word) if line.key == Quality::NAME => format!("Model quality: {word}"),
+            _ if name.starts_with("[✓]") || name.starts_with("[ ]") => name.into(),
+            _ => return None,
+        };
+        let mark = if line.marked { "> " } else { "" };
+        Some(format!("{mark}{name}"))
+    });
+    named.collect()
+}
+
 /// The words of these pieces with their tone.
 fn words(pieces: &[Piece]) -> Vec<(Tone, &str)> {
     let pieces = pieces.iter().map(|piece| match piece {
@@ -59,67 +80,134 @@ fn a_sentence_stands_beside_its_name_or_under_it() {
     assert_eq!(
         text(&items, 75),
         "\
-Model quality  ‹ Best ›            New sessions start with Opus and Astra
-                                   max, Neon xhigh.
-[✓] Claim usage resets             Only free ones, right before a limit
-                                   stops you or the offer ends.
+Model quality  Best  Balanced      New sessions start with Opus and Astra
+                                   max, Neon xhigh. They use up your
+                                   limits sooner.
+[✓] Claim usage resets             Free ones only, never paid ones.
 [✓] Approve routine permissions    Including pushes and deploys. Money,
                                    secrets, and large deletions need you.
 [ ] Continue incomplete turns      After an error, a limit, or an answer
                                    that leaves requested work undone.
-[✓] Switch logins at usage limits  The session goes on in the same pane
-                                   with another of your logins.
-[✓] Summarize sessions             Claude reads them to write titles and
-                                   chapters, for at most 20 cents a day."
+[✓] Switch logins at usage limits  The conversation goes along, also to
+                                   another client.
+[✓] Summarize sessions             Session text goes to a small model on
+                                   your logins, at most 20 cents a day."
     );
     let under = "\
-Model quality  ‹ Best ›
+Model quality  Best  Balanced \n\
 New sessions start with Opus and
-Astra max, Neon xhigh.
+Astra max, Neon xhigh. They use up
+your limits sooner.
 [✓] Claim usage resets
-    Only free ones, right before
-    a limit stops you or the
-    offer ends.
+    Free ones only, never paid ones.
+[✓] Approve routine permissions
+    Including pushes and deploys.
+    Money, secrets, and large
+    deletions need you.
 ";
     assert!(text(&items, 37).starts_with(under));
-    // The narrowest phone has no room for the longest name in one row.
+    // The narrowest phone has no room for the longest names in one row.
+    let narrow = text(&items, 27);
+    let values = "Model quality \n Best  Balanced \nNew sessions start with";
+    assert!(narrow.starts_with(values), "{narrow}");
     let wrapped = "
 [✓] Switch logins at usage
     limits
-    The session goes on in
-    the same pane with
-    another of your logins.
+    The conversation goes
+    along, also to
+    another client.
 ";
-    assert!(text(&items, 27).contains(wrapped));
+    assert!(narrow.contains(wrapped), "{narrow}");
 }
 
 #[test]
-fn each_sentence_has_two_rows_from_eighty_columns_on_and_never_a_word_alone() {
+fn each_sentence_is_short_from_eighty_columns_on_and_never_ends_with_a_word_alone() {
     let mut settings = sample::quiet().settings;
-    for quality in Quality::ALL {
-        settings.quality.as_mut().unwrap().value = quality;
-        let items = all(&settings);
-        for width in 27..=140 {
-            for rows in lines(&items, width) {
-                let last = rows.last().unwrap().text();
-                assert!(last.trim().contains(' '), "{last} at {width}");
-                assert!(width < 75 || rows.len() == 2, "{last} at {width}");
+    for others in [true, false] {
+        set(&mut settings, Setting::OtherClients, others, None);
+        for quality in Quality::ALL {
+            settings.quality.as_mut().unwrap().value = quality;
+            let items = all(&settings);
+            for width in 27..=140 {
+                for (n, rows) in lines(&items, width).into_iter().enumerate() {
+                    let last = rows.last().unwrap().text();
+                    assert!(last.trim().contains(' '), "{last} at {width}");
+                    let most = if n == 0 { 3 } else { 2 };
+                    assert!(width < 75 || rows.len() <= most, "{last} at {width}");
+                }
             }
         }
     }
 }
 
 #[test]
-fn a_tap_anywhere_on_an_item_is_a_tap_on_it() {
+fn nothing_below_the_quality_moves_when_somebody_changes_it() {
+    let mut settings = sample::quiet().settings;
+    for (best, balanced) in [
+        (
+            "Opus and Astra max, Neon xhigh",
+            "Opus, Astra, and Neon at medium",
+        ),
+        ("Opus and Astra max", "Opus and Astra medium"),
+        ("Neon xhigh", "Neon medium"),
+        ("", ""),
+    ] {
+        let row = settings.quality.as_mut().unwrap();
+        (row.best, row.balanced) = (best.into(), balanced.into());
+        for width in 27..=140 {
+            let rows = Quality::ALL.map(|quality| {
+                let chosen = Chosen {
+                    quality: Some(quality),
+                    ..Chosen::default()
+                };
+                lines(&items(&[], &settings, &chosen), width)[0].len()
+            });
+            assert_eq!(rows[0], rows[1], "{best} at {width}");
+        }
+    }
+}
+
+#[test]
+fn a_tap_on_an_item_gives_its_other_value_and_one_on_a_word_that_word() {
     let items = all(&sample::quiet().settings);
     for width in [27, 37, 75] {
         for (item, rows) in items.iter().zip(lines(&items, width)) {
-            for line in rows {
-                assert_eq!(line.tap, Some(Tap(item.value.name().into())));
+            for line in &rows {
                 assert_eq!(line.key, item.value.name());
+                let tap = line.tap.as_ref().unwrap();
+                assert_eq!(item.tapped(tap), Some(item.value.other()));
+            }
+            let pieces = rows.iter().flat_map(|line| &line.left);
+            let words: Vec<_> = pieces
+                .filter_map(|piece| match piece {
+                    Piece::Text { text, tone, tap } => {
+                        Some((text.as_str(), *tone, item.tapped(tap.as_ref()?)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let word = |quality| Some(Value::Quality(quality));
+            match item.value {
+                Value::Quality(_) => assert_eq!(
+                    words,
+                    [
+                        (" Best ", Tone::On, word(Quality::Best)),
+                        (" Balanced ", Tone::Text, word(Quality::Balanced)),
+                    ]
+                ),
+                Value::Switch(..) => assert!(words.is_empty()),
             }
         }
     }
+    // Every other item leaves these taps alone.
+    let tapped = |tap: &str| {
+        let tap = Tap(tap.into());
+        items
+            .iter()
+            .filter(|item| item.tapped(&tap).is_some())
+            .count()
+    };
+    assert_eq!(["best", "claim-resets", "close"].map(tapped), [1, 1, 0]);
 }
 
 #[test]
@@ -127,22 +215,64 @@ fn the_quality_names_the_models_that_each_value_means() {
     let says = |settings: &Settings, chosen: &Chosen| items(&[], settings, chosen)[0].says.clone();
     let mut chosen = Chosen::default();
     let mut settings = sample::quiet().settings;
+    let (sooner, longer) = (
+        "They use up your limits sooner.",
+        "Your limits last longer.",
+    );
     let best = "New sessions start with Opus and Astra max, Neon xhigh.";
-    assert_eq!(says(&settings, &chosen), best);
+    assert_eq!(says(&settings, &chosen), format!("{best} {sooner}"));
     chosen.quality = Some(Quality::Balanced);
-    let balanced = "New sessions start with Opus and Astra medium, Neon high.";
-    assert_eq!(says(&settings, &chosen), balanced);
+    let balanced = "New sessions start with Opus, Astra, and Neon at medium.";
+    assert_eq!(says(&settings, &chosen), format!("{balanced} {longer}"));
 
     // No client is set up, so there are no models to name.
     let row = settings.quality.as_mut().unwrap();
     (row.best, row.balanced) = (String::new(), String::new());
-    for quality in Quality::ALL {
+    for (quality, limits) in Quality::ALL.into_iter().zip([sooner, longer]) {
         chosen.quality = Some(quality);
-        assert_eq!(says(&settings, &chosen), quality.says());
+        let both = format!("{} {limits}", quality.says());
+        assert_eq!(says(&settings, &chosen), both);
     }
     // An earlier daemon knows nothing about it.
     settings.quality = None;
     assert!(items(&[], &settings, &chosen).is_empty());
+}
+
+#[test]
+fn switching_says_whether_it_can_go_to_another_client() {
+    let says = |settings: &Settings, chosen: &Chosen| {
+        items(&[Setting::SwitchLogins], settings, chosen)
+            .pop()
+            .unwrap()
+            .says
+    };
+    let settings = sample::quiet().settings;
+    let mut chosen = Chosen::default();
+    assert_eq!(says(&settings, &chosen), TO_CLIENTS);
+    let off = with(|settings| set(settings, Setting::OtherClients, false, None));
+    assert_eq!(says(&off, &chosen), Setting::SwitchLogins.says());
+    // Also when the person chose that a moment ago.
+    chosen.to.insert(Setting::OtherClients, false);
+    assert_eq!(says(&settings, &chosen), Setting::SwitchLogins.says());
+}
+
+#[test]
+fn a_note_stands_in_for_a_sentence_except_where_that_asks_for_a_yes() {
+    let note = "The next summary would exceed the daily limit.";
+    let mut settings = with(|settings| {
+        let mut rows = settings.rows.iter_mut();
+        let row = rows.find(|row| row.setting == Setting::SummarizeSessions);
+        row.unwrap().note = Some(note.into());
+    });
+    let which = [Setting::SummarizeSessions];
+    let item = |settings: &Settings| items(&which, settings, &Chosen::default()).pop().unwrap();
+    assert_eq!(
+        (item(&settings).says.as_str(), item(&settings).fixed),
+        (note, false)
+    );
+    // The list of the first run has to name the price.
+    settings.confirmed = false;
+    assert_eq!(item(&settings).says, Setting::SummarizeSessions.says());
 }
 
 #[test]
@@ -186,19 +316,18 @@ Set in the service.
     VAPOR_AUTO_SWITCH_SLOT turns this off in the
     Vapor service.
 [✓] Claim usage resets
-    Only free ones, right before a limit stops
-    you or the offer ends."
+    Free ones only, never paid ones."
     );
     let before = chosen.clone();
-    chosen.turn(&items[0]);
-    chosen.turn(&items[1]);
+    for item in &items[..2] {
+        chosen.turn(item, item.value.other());
+    }
     assert_eq!(chosen, before);
     // The daemon could refuse everything because of one of them.
-    let all: Chosen = items.iter().collect();
     let to = [(Setting::ClaimResets, true)].into();
     let (quality, confirm) = (None, true);
     assert_eq!(
-        all.ask(true),
+        chosen.whole(&items).ask(true),
         HomeRequest::Set {
             to,
             quality,
@@ -208,7 +337,7 @@ Set in the service.
 }
 
 #[test]
-fn each_turn_gives_an_item_its_other_value() {
+fn a_key_gives_an_item_its_other_value_or_the_word_on_that_side() {
     let settings = sample::quiet().settings;
     let mut chosen = Chosen::default();
     for name in [Quality::NAME, "claim-resets"] {
@@ -217,11 +346,24 @@ fn each_turn_gives_an_item_its_other_value() {
             items.into_iter().find(|i| i.value.name() == name).unwrap()
         };
         let first = value(&chosen);
-        chosen.turn(&first);
-        assert_ne!(value(&chosen).value, first.value);
-        chosen.turn(&value(&chosen));
-        assert_eq!(value(&chosen).value, first.value);
+        for code in [Code::Enter, Code::Char(' ')] {
+            let to = first.pressed(code).unwrap();
+            assert_eq!(to, first.value.other());
+            chosen.turn(&first, to);
+            let second = value(&chosen);
+            assert_eq!(second.value, to);
+            chosen.turn(&second, second.pressed(code).unwrap());
+            assert_eq!(value(&chosen).value, first.value);
+        }
+        assert_eq!(first.pressed(Code::Down), None);
     }
+    let items = all(&settings);
+    let sides = |item: &Item| [Code::Left, Code::Right].map(|code| item.pressed(code));
+    assert_eq!(
+        sides(&items[0]),
+        Quality::ALL.map(|quality| Some(Value::Quality(quality)))
+    );
+    assert_eq!(sides(&items[1]), [None, None]);
     // What was chosen last counts.
     let mut later = Chosen::default();
     later.to.insert(Setting::ClaimResets, false);
