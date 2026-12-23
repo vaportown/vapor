@@ -713,7 +713,7 @@ fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
     }
     // Codex passes on the answer of the service as it is.
     let body = error["message"].as_str().and_then(response_body);
-    if body.is_some_and(|body| body["error"]["code"] == "switched off for one run") {
+    if body.is_some_and(|body| body["error"]["code"] == "invalid_encrypted_content") {
         return Some((
             FailureKind::ConversationRefused,
             CODEX_CONVERSATION_REFUSED.to_owned(),
