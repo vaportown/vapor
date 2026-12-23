@@ -374,6 +374,29 @@ fn a_count_that_fails_again_and_again_is_no_count() {
     assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
 }
 
+// [missions.limit] Each turn of a manager asks for a look. That makes no broken count out of a
+// moment's trouble.
+#[tokio::test(start_paused = true)]
+async fn a_moments_trouble_is_no_broken_count() {
+    let home = tempfile::tempdir().unwrap();
+    let pool = Some(home.path().join("pool.json"));
+    let state = DaemonState::load_or_new(Default::default(), pool, None).unwrap();
+    let state = state.with_home_dir(home.path().into());
+    state.vapor_store().unwrap();
+    let db = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    db.execute_batch("ALTER TABLE missions RENAME TO elsewhere")
+        .unwrap();
+    let looks = tokio::spawn(keep(state.clone()));
+    for _ in 0..3 * TRIES {
+        state.used().wake.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(!state.used().fails());
+    tokio::time::sleep(TRIES * LOOK).await;
+    assert!(state.used().fails());
+    looks.abort();
+}
+
 // [missions.fuel] A session can go on with another client before anybody looks.
 #[test]
 fn a_session_counts_with_every_conversation_it_had() {
