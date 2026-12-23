@@ -122,7 +122,6 @@ fn tally<'a>(sessions: impl Iterator<Item = &'a Session>) -> (usize, usize) {
 /// `9 working / 3 done`, with only the kinds that there are.
 fn count((working, done): (usize, usize)) -> String {
     match (working, done) {
-        (0, 0) => "No open sessions".into(),
         (0, done) => format!("{done} done"),
         (working, 0) => format!("{working} working"),
         (working, done) => format!("{working} working / {done} done"),
@@ -131,6 +130,18 @@ fn count((working, done): (usize, usize)) -> String {
 
 fn open_in_rex(home: &Home) -> impl Iterator<Item = &Session> {
     home.sessions.iter().filter(own).filter(|s| in_rex(s))
+}
+
+/// The count of the open sessions, or nothing without any. It names those outside Rex only
+/// when there are no others.
+fn count_open(home: &Home) -> Option<String> {
+    let outside = home.sessions.iter().filter(own);
+    let outside = outside.filter(|s| s.place == Place::Elsewhere).count();
+    match (tally(open_in_rex(home)), outside) {
+        ((0, 0), 0) => None,
+        ((0, 0), outside) => Some(format!("{outside} outside Rex")),
+        (counts, _) => Some(count(counts)),
+    }
 }
 
 /// The group that shows a session.
@@ -297,14 +308,10 @@ impl Sessions {
         let mut rows = if self.open {
             self.list(home, cx)
         } else {
-            let outside = home.sessions.iter().filter(own);
-            let outside = outside.filter(|s| s.place == Place::Elsewhere).count();
-            let text = match (tally(open_in_rex(home)), outside) {
-                ((0, 0), 0) => return Vec::new(),
-                ((0, 0), n) => format!("{n} outside Rex"),
-                (counts, _) => count(counts),
+            let Some(count) = count_open(home) else {
+                return Vec::new();
             };
-            let mut line = Line::new("count", vec![Piece::new(Tone::Text, text)]);
+            let mut line = Line::new("count", vec![Piece::new(Tone::Text, count)]);
             line.tap = Some(Tap("list".into()));
             vec![(Some(Item::Count), line)]
         };
@@ -330,20 +337,19 @@ impl Sessions {
                 .unwrap_or_default(),
         };
         let mut rows = self.header(home, cx);
-        let mut under_heading = false;
+        let mut after_folded = false;
         for section in &sections {
             // Folded headings stand together.
-            if !under_heading {
+            if !after_folded {
                 rows.push((None, Line::blank()));
             }
-            under_heading = !section.head.is_empty();
-            if under_heading {
+            if !section.head.is_empty() {
                 rows.push(self.heading(section, cx));
             }
-            if self.folded(&section.head) {
+            after_folded = self.folded(&section.head);
+            if after_folded {
                 continue;
             }
-            under_heading = false;
             let tabs: Vec<_> = section.sessions.iter().map(|s| self.tab(s)).collect();
             let joins = |a: usize, b: usize| {
                 let tab = |i: usize| tabs.get(i).copied().flatten();
@@ -370,14 +376,17 @@ impl Sessions {
 
     /// The count and the search, which stay while the rest scrolls.
     fn header(&self, home: &Home, cx: &Cx) -> Vec<Row> {
-        let text = Piece::tap(Tone::Text, self.headline(home), "show");
-        let order = if self.by_time {
-            "Last updated"
+        let count = self.headline(home);
+        let room = usize::from(cx.width).saturating_sub(count.width() + 2);
+        let words = if self.by_time {
+            ["Last updated", "Updated"]
         } else {
-            "Rex order"
+            ["Rex order", "Rex"]
         };
-        let order = Piece::tap(Tone::Dim, order, "sort");
-        let count = Line::new("count", vec![text]).right(vec![order]);
+        let order = words.into_iter().find(|words| words.width() <= room);
+        let order = order.map(|words| Piece::tap(Tone::Dim, words, "sort"));
+        let count = Line::new("count", vec![Piece::tap(Tone::Text, count, "show")])
+            .right(order.into_iter().collect());
         let hint = if home.chapters.is_empty() && self.closed_chapters.is_empty() {
             "Find in titles"
         } else {
@@ -414,7 +423,9 @@ impl Sessions {
         match self.show {
             Show::Working => format!("{working} working"),
             Show::Done => format!("{done} done"),
-            Show::All | Show::Closed => count((working, done)),
+            Show::All | Show::Closed => {
+                count_open(home).unwrap_or_else(|| "No open sessions".into())
+            }
         }
     }
 
@@ -599,14 +610,18 @@ impl Sessions {
         }
     }
 
-    /// The offer to write summaries. It names what a yes means before anyone can say yes.
+    /// The offer to write summaries. It says what a yes means before anyone can say yes.
     fn offer(&self, home: &Home, cx: &Cx, rows: &mut Vec<Row>) {
+        const YES: &str = " Turn on ";
+        let width = usize::from(cx.width);
         let line = |piece| Line {
             tap: Some(Tap("offer".into())),
             ..Line::new("offer", vec![piece])
         };
+        let say = |text| line(Piece::new(Tone::Dim, text));
         let off = "Chapter summaries are off, so a search finds only titles.";
-        let mut lines = wrap(off, cx.width.into(), 0);
+        let off = wrap(off, width.saturating_sub(YES.len()), 0);
+        let mut lines: Vec<_> = off.into_iter().map(say).collect();
         if self.at == Item::Offer {
             let logins = home.usage.logins.iter();
             let logins = match logins.filter(|l| l.client == Client::Claude).count() {
@@ -617,16 +632,15 @@ impl Sessions {
                 "Vapor can write them for new sessions. It sends text from the sessions of every \
                  client to Claude, and {logins}: at most {SUMMARY_FUEL} cents a day at API prices."
             );
-            lines.extend(wrap(&means, cx.width.into(), 0));
+            lines.extend(wrap(&means, width, 0).into_iter().map(say));
+            lines.push(line(Piece::new(Tone::On, YES)));
+        } else {
+            lines[0].right = vec![Piece::new(Tone::Dim, YES.trim())];
         }
         rows.push((None, Line::blank()));
         let first = rows.len();
-        let lines = lines.into_iter().map(|text| Piece::new(Tone::Dim, text));
-        rows.extend(lines.map(|text| (None, line(text))));
+        rows.extend(lines.into_iter().map(|line| (None, line)));
         rows[first].0 = Some(Item::Offer);
-        if self.at == Item::Offer {
-            rows.push((None, line(Piece::new(Tone::On, " Turn on "))));
-        }
     }
 }
 

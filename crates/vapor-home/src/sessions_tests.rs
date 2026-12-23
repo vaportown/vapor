@@ -29,6 +29,12 @@ fn draw(part: &Sessions, home: &Home, width: u16) -> String {
     rows.collect::<Vec<_>>().join("\n")
 }
 
+/// Shift+Tab, which changes the order.
+const SORT: Key = Key {
+    shift: true,
+    ..Key::plain(Code::Tab)
+};
+
 fn press(part: &mut Sessions, home: &Home, codes: &[Code]) -> Did {
     let mut did = Did::Done;
     for code in codes {
@@ -81,10 +87,99 @@ fn the_count_opens_the_list() {
     assert!(part.open());
 
     home.sessions.retain(|s| s.place == Place::Elsewhere);
-    let part = Sessions::default();
-    assert_eq!(draw(&part, &home, 75), ">1 outside Rex");
+    let shut = Sessions::default();
+    assert_eq!(draw(&shut, &home, 75), ">1 outside Rex");
+    assert!(draw(&part, &home, 75).starts_with(" 1 outside Rex  Rex order"));
     home.sessions.clear();
-    assert_eq!(part.lines(&home, &cx(75)), []);
+    assert_eq!(shut.lines(&home, &cx(75)), []);
+    // An open list stays open, so that the person can still look at the closed ones.
+    assert!(draw(&part, &home, 75).starts_with(" No open sessions  Rex order"));
+}
+
+#[test]
+fn the_list_follows_rex() {
+    let home = busy();
+    let part = opened(&home);
+    assert_eq!(
+        draw(&part, &home, 75),
+        " 9 working / 3 done  Rex order
+>Find in titles and chapters
+
+ Vapor  5 working / 2 done
+>● Fix the flaky upload test  Opus high         2m
+   Found the race: the retry starts before the lock is released.
+ ◆ Rotate the signing keys  Sol high          4m
+   Run ./scripts/rotate-keys.sh --env staging --dry-run
+ ◆ Add rate limits to the public API  Opus high         3m
+   Which store should hold the counters?
+ ◆ Name the new settings page  Sonnet high       2m
+   What should the page be called?
+ ◆ Compare the two map libraries  Neon high         1m
+   Signed out. Sign in to continue.
+ ○ Draft the 2.4 release notes  Sonnet high      14m
+ ○ Trim the install script  Terra low         1h
+
+ api  4 working
+╭● Split billing into its own service  Fable max         1m
+│  Moving the invoices table. Two of four steps are done.
+╰● Write the billing migration  Opus xhigh        3m
+   Checks the row counts before it drops the old columns.
+ ● Port the search filters  Astra high        5m
+   Filters pass. Sorting is next.
+ ● Cut the cold start time  Sol xhigh         6m
+   Measured 410 ms. Trying a smaller image.
+
+ site  1 done
+ ○ Fix the pricing table on phones  Sonnet high       2h
+
+ Outside Rex  1
+ Closed  2"
+    );
+    // A phone has no room for the models, and its headings are shorter.
+    let phone = draw(&part, &home, 37);
+    assert!(phone.contains("\n Vapor  5 / 2\n>● Fix the flaky upload test    2m\n"));
+    // The count matters more than the words for the order.
+    assert!(draw(&part, &home, 27).starts_with(" 9 working / 3 done  Rex\n"));
+    assert!(draw(&part, &home, 20).starts_with(" 9 working / 3 done\n"));
+}
+
+#[test]
+fn a_done_session_says_what_it_did_only_under_the_highlight() {
+    let home = busy();
+    let mut part = opened(&home);
+    let words = "Lists the new upload lock and nine fixes.";
+    assert!(!draw(&part, &home, 75).contains(words));
+    press(&mut part, &home, &[Code::Down; 5]);
+    assert_eq!(part.at, Item::Session("s5".into()));
+    assert!(draw(&part, &home, 75).contains(words));
+}
+
+#[test]
+fn a_session_without_usage_or_a_tab_says_so() {
+    let mut home = busy();
+    let group = "vapor".to_owned();
+    home.sessions[0].place = Place::Detached { group };
+    let mut part = opened(&home);
+    let shows = |part: &Sessions, home: &Home, text: &str| {
+        let list = draw(part, home, 75);
+        assert!(list.contains(text), "{text} isn't in\n{list}");
+    };
+    // It stands at the end of its group.
+    shows(
+        &part,
+        &home,
+        "\n ○ Trim the install script  Terra low         1h
+ ● Fix the flaky upload test  detached   Opus high         2m\n",
+    );
+    for (until, text) in [
+        (Some(NOW + 1_800), "No usage left. It returns in 30m."),
+        (Some(NOW - 1), "No usage left."),
+        (None, "No usage left."),
+    ] {
+        home.sessions[0].state = SessionState::WaitingForUsage { until };
+        part.changed(&home, &cx(75));
+        shows(&part, &home, &format!("  2m\n   {text}\n"));
+    }
 }
 
 #[test]
@@ -109,6 +204,32 @@ fn the_filter_shows_the_working_the_done_and_the_closed_ones() {
 }
 
 #[test]
+fn the_last_update_puts_the_newest_first() {
+    let home = busy();
+    let mut part = opened(&home);
+    part.key(SORT, &home, &cx(75));
+    assert_eq!(
+        titles(&part, &home)[..4],
+        [
+            "Compare the two map libraries",
+            "Split billing into its own service",
+            "Fix the flaky upload test",
+            "Name the new settings page",
+        ]
+    );
+    // The highlight stays on its session, and each row names its group.
+    let list = draw(&part, &home, 75);
+    assert!(list.starts_with(" 9 working / 3 done  Last updated\n"));
+    for row in [
+        "\n ● Split billing into its own service  api     Fable max         1m\n",
+        "\n>● Fix the flaky upload test  Vapor   Opus high         2m\n",
+        "\n\n Outside Rex  1\n Closed  2",
+    ] {
+        assert!(list.contains(row), "{row} isn't in\n{list}");
+    }
+}
+
+#[test]
 fn a_search_reads_titles_and_every_chapter() {
     let home = busy();
     let mut part = opened(&home);
@@ -123,7 +244,21 @@ fn a_search_reads_titles_and_every_chapter() {
             "Make uploads resumable",
         ]
     );
-    assert_eq!(part.at, Item::Session("s0".into()));
+    assert_eq!(
+        draw(&part, &home, 75),
+        " 2 of 12  Rex order
+>lock
+
+ Vapor
+>● Fix the flaky upload test  Opus high         2m
+   Chapter 4 of 4, Fix the race. The retry starts before the lock is released.
+ ○ Draft the 2.4 release notes  Sonnet high      14m
+   Chapter 2 of 2, Collect the fixes. Notes the new upload lock.
+
+ Closed
+   Make uploads resumable  closed 3 Dec
+   Chapter 5 of 5, Locking. One writer for each file."
+    );
     // Esc empties the search, keeps the highlight, and then closes the list.
     press(&mut part, &home, &[Code::Down, Code::Esc]);
     assert_eq!(part.at, Item::Session("s5".into()));
@@ -169,6 +304,21 @@ fn chapters_open_under_their_session() {
         .collect();
     let of = |n| Item::Chapter("s0".into(), n);
     assert_eq!(chapters, [of(4), of(3), of(2), of(1)]);
+    let list = draw(&part, &home, 75);
+    let rows = "
+>● Fix the flaky upload test  Opus high         2m
+   4  Fix the race          The retry starts before the lock is released.
+   3  Reproduce it          Fails 3 times in 50 with two uploads.
+   2  Read the queue code   One worker owns the lock, two can retry.
+   1  Set up the branch     Tests pass on a fresh checkout.
+ ◆ Rotate the signing keys  Sol high          4m\n";
+    assert!(list.contains(rows), "{list}");
+    let phone = draw(&part, &home, 37);
+    let rows = "
+   3  Reproduce it
+      Fails 3 times in 50 with two
+      uploads.\n";
+    assert!(phone.contains(rows), "{phone}");
     press(&mut part, &home, &[Code::Down, Code::Down]);
     assert_eq!(part.at, of(3));
     press(&mut part, &home, &[Code::Left]);
@@ -196,6 +346,63 @@ fn a_yes_to_summaries_needs_a_look_at_what_it_means() {
     for summaries in [Summaries::Off, Summaries::On] {
         home.summaries = summaries;
         assert!(!draw(&part, &home, 75).contains("Chapter summaries are off"));
+    }
+}
+
+#[test]
+fn a_session_that_closes_is_looked_up_again() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    let gone = home.sessions.remove(1);
+    part.changed(&home, &cx(75));
+    // The next key asks for the closed sessions, and the answer brings it back.
+    let did = press(&mut part, &home, &[Code::Down]);
+    assert!(matches!(asks(&did), Some(HomeRequest::FindClosed { .. })));
+    let closed = |mut session: Session| {
+        (session.state, session.place) = (SessionState::Closed, Place::Nowhere);
+        session
+    };
+    let sessions = vec![closed(gone.clone())];
+    let chapters = Vec::new();
+    part.reply(HomeReply::Found { sessions, chapters }, &home, &cx(75));
+    assert_eq!(part.closed.len(), 1);
+    assert!(draw(&part, &home, 75).ends_with("\n Closed  3"));
+    // Once it is open again, it isn't listed twice.
+    home.sessions.push(gone);
+    part.changed(&home, &cx(75));
+    assert!(part.closed.is_empty());
+}
+
+/// Run it by hand: `cargo test --release -p vapor-home a_letter -- --ignored --nocapture`.
+/// The tests of `vapor_core::find` count the work instead, so they don't depend on a clock.
+#[test]
+#[ignore = "measures time"]
+fn a_letter_takes_under_eight_milliseconds() {
+    let mut home = busy();
+    let (session, chapter) = (home.sessions[0].clone(), home.chapters[0].clone());
+    let id = |n: u32| format!("session {}", n % 100);
+    home.sessions = (0..100)
+        .map(|n| Session {
+            id: id(n),
+            ..session.clone()
+        })
+        .collect();
+    home.chapters = (0..1_500)
+        .map(|n| Chapter {
+            session: id(n),
+            number: n / 100 + 1,
+            summary: "Moved the retry behind the upload lock, so only one writes. ".repeat(4),
+            ..chapter.clone()
+        })
+        .collect();
+    let mut part = opened(&home);
+    for letter in "one retry zebra".chars() {
+        let start = std::time::Instant::now();
+        press(&mut part, &home, &[Code::Char(letter)]);
+        part.lines(&home, &cx(75));
+        let took = start.elapsed();
+        println!("{letter}: {took:?}");
+        assert!(took.as_millis() < 8, "{letter} took {took:?}");
     }
 }
 
@@ -230,14 +437,7 @@ fn what_the_person_folded_survives_a_restart() {
     let home = busy();
     let mut part = opened(&home);
     press(&mut part, &home, &[Code::Home, Code::Left]);
-    part.key(
-        Key {
-            shift: true,
-            ..Key::plain(Code::Tab)
-        },
-        &home,
-        &cx(75),
-    );
+    part.key(SORT, &home, &cx(75));
     let mut after = Sessions::default();
     after.restore(part.save());
     assert_eq!((after.by_time, &after.turned), (true, &part.turned));

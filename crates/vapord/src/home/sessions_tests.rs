@@ -4,9 +4,8 @@
 use super::*;
 use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
-use vapor_proto::TaskAttention;
 use vapor_proto::home::{Effort, Home, Login, Model, Role};
-use vapor_proto::missions;
+use vapor_proto::{ProviderKind, TaskAttention, missions};
 use vapor_search::history::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText};
 
 /// A session that works in a terminal outside Rex.
@@ -150,6 +149,36 @@ fn what_a_session_does_decides_where_it_counts() {
     let state = daemon();
     put(&state, &closed);
     assert!(open(&state, None).1.is_empty());
+}
+
+#[test]
+fn a_session_in_the_queue_waits_for_the_person() {
+    use {NeedKind as Asks, SessionState as Is};
+    let after = |kind, was| {
+        let need = |session: &str, since| Need {
+            id: session.into(),
+            kind,
+            from: String::new(),
+            client: None,
+            session: Some(session.into()),
+            mission: None,
+            text: String::new(),
+            detail: None,
+            reply: vapor_proto::home::Reply::Text,
+            since,
+            seen: String::new(),
+        };
+        let mut sessions = [shown("a")];
+        sessions[0].state = was;
+        wait_for_answers(&[need("b", 90), need("a", 50), need("a", 5)], &mut sessions);
+        (sessions[0].state, sessions[0].updated)
+    };
+    // It ran `vapor ask`, and its own record only says that it works since 20.
+    assert_eq!(after(Asks::Question, Is::Working), (Is::NeedsYou, 50));
+    assert_eq!(after(Asks::SignIn, Is::Working), (Is::NeedsYou, 50));
+    // Finished work can wait.
+    assert_eq!(after(Asks::Review, Is::Done), (Is::Done, 20));
+    assert_eq!(after(Asks::Usage, WAITS), (WAITS, 20));
 }
 
 #[test]

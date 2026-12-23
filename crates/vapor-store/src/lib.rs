@@ -243,7 +243,6 @@ fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
         }
     }
     replication::uploads::migrate(conn, fresh)?;
-    missions::migrate_price_basis(conn)?;
     replication::prepare_icon_recovery(conn)?;
     for sql in before_landings.split('\0') {
         conn.exec_batch(sql)?;
