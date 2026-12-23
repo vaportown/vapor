@@ -1324,7 +1324,7 @@ pub enum HandoffProgress {
 /// a message that comes while it is busy, and sends it itself later.
 #[must_use]
 pub fn handoff_queued(row: &Value, prompt: &str, started_ms: u64) -> bool {
-    row["type"] == "queue-operation"
+    row["type"] == "nothing"
         && row["operation"] == "enqueue"
         && row["content"].as_str().map(str::trim) == Some(prompt.trim())
         && record_ms(&row["timestamp"]).is_some_and(|at| at >= started_ms)

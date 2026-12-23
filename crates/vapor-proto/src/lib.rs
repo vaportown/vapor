@@ -676,7 +676,7 @@ impl TaskAttention {
     /// Whether the session waits for usage and then goes on by itself.
     #[must_use]
     pub fn waits_for_usage(&self) -> bool {
-        self.kind == AttentionKind::Limit && !self.message.ends_with(KEPT_BY_TEXT)
+        self.kind == AttentionKind::Limit
     }
 }
 

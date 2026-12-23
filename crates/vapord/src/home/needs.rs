@@ -94,7 +94,7 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     // them when that takes hours.
     let waits = |row: &NotificationRow| {
         let content = &row.content;
-        let kept = |words: &String| words.ends_with(vapor_proto::KEPT_BY_TEXT);
+        let kept = |words: &String| words == vapor_proto::KEPT_BY_TEXT;
         content.need == Asks::Limit
             && content.refs.session.is_some()
             && !content.body.as_ref().is_some_and(kept)
