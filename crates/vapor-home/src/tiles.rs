@@ -648,12 +648,17 @@ pub(crate) fn in_rows(facts: impl IntoIterator<Item = String>, width: usize) -> 
     rows.into_iter().map(|row| words(Tone::Dim, row)).collect()
 }
 
-/// When something happened: `3:09pm` today, and `22 Dec` before.
+/// When something happened: `3:09pm` today, `Tue` in the six days before, and `3 Dec` earlier.
 pub(crate) fn time(at: Secs, now: Secs, utc_offset: i32) -> String {
     const DAY: i64 = 86_400;
+    // The first day of the clock was a Thursday.
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     let wall = |at: Secs| at.cast_signed().saturating_add(i64::from(utc_offset));
-    if wall(at).div_euclid(DAY) != wall(now).div_euclid(DAY) {
-        return day(at, utc_offset);
+    let date = wall(at).div_euclid(DAY);
+    match wall(now).div_euclid(DAY) - date {
+        0 => {}
+        1..=6 => return DAYS[date.rem_euclid(7) as usize].into(),
+        _ => return day(at, utc_offset),
     }
     let minutes = wall(at).rem_euclid(DAY) / 60;
     let half = if minutes < 720 { "am" } else { "pm" };
