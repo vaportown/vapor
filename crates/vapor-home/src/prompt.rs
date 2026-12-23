@@ -1048,7 +1048,7 @@ mod tests {
 
  Claude        Fable        Opus         Sonnet                     62% left
  Codex        [Astra]       Sol          Terra                      18% left
- Antigravity   Carbon       Neon         Helium                     back 6pm
+ Antigravity   Carbon       Neon         Helium                  back at 6pm
  OpenCode      Kimi         DeepSeek     Mistral                 pay per use
  Mission       A manager picks the models and keeps the work going
 
@@ -1443,9 +1443,9 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = drawing();
         t.press("@h");
         assert!(t.line().starts_with("Antigravity  Helium  high"));
-        assert!(t.line().contains("back 6pm"));
+        assert!(t.line().contains("back at 6pm"));
         t.press("enter");
-        assert_eq!(t.line(), "No login has room for Helium. It's back 6pm.");
+        assert_eq!(t.line(), "No login has room for Helium. It's back at 6pm.");
         assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
         // The next key brings the choice line back, and another model starts.
         t.press("tab up");

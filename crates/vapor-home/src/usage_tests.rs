@@ -220,6 +220,16 @@ fn a_login_that_stopped_says_why_and_until_when() {
             login.windows[1].left = 0;
         },
     );
+    // Its meters don't show the limit yet, so no time stands here.
+    check(
+        "at limit",
+        "A session reached a limit. 43% of the week is left.",
+        |login| login.state = LoginState::Empty,
+    );
+    check("at limit", "A session reached a limit", |login| {
+        login.state = LoginState::Empty;
+        login.windows.clear();
+    });
     check("sign in", "Signed out. 43% expires Mon 1pm.", |login| {
         login.state = LoginState::SignedOut;
     });
