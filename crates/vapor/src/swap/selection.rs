@@ -121,8 +121,10 @@ pub(super) struct Selection {
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// For a session that runs on `own`.
     pub(super) fn select_replacement(
         &self,
+        own: AccountId,
         req: AcquireLeaseRequest,
         use_reserve: bool,
         mut before: availability::Snapshot,
@@ -161,7 +163,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             let (accept, accepted) = mpsc::channel();
             let result = worker
-                .acquire_while(req, Some((&mut before, use_reserve)), || reply.wanted())
+                .acquire_while(req, Some((&own, &mut before, use_reserve)), || {
+                    reply.wanted()
+                })
                 .and_then(|lease| {
                     let Some(lease) = lease else { return Ok(None) };
                     let account = match worker.find_account(&lease.account_id) {

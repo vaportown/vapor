@@ -9,7 +9,7 @@ use crate::{antigravity, claude_usage, model_cache};
 use serde::{Deserialize, Serialize};
 use vapor_core::order::{Door, FreeReset, Login};
 use vapor_core::ranking::{limit_is_a_guess, operator_hold, window_limited};
-use vapor_proto::home::{Family, Secs};
+use vapor_proto::home::Secs;
 use vapor_proto::{
     AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaGroup, QuotaWindow,
@@ -46,9 +46,8 @@ impl Notes {
     }
 }
 
-/// Describes a login for a session that would run `family` there.
-pub fn describe(login: &AccountRecord, family: Option<Family>, now: Secs) -> Login {
-    let family = family.map(|family| family.name().to_ascii_lowercase());
+/// Describes a login for a session that would run `model` there, such as `opus`.
+pub fn describe(login: &AccountRecord, model: Option<&str>, now: Secs) -> Login {
     let usage = login.usage.as_ref();
     // Nobody knows for long what a full meter without a date says.
     let counts = |limit: &&QuotaWindow| {
@@ -70,17 +69,15 @@ pub fn describe(login: &AccountRecord, family: Option<Family>, now: Secs) -> Log
         Some(usage) => (usage.five_hour.as_ref(), usage.weekly.as_ref()),
         None => (None, None),
     };
-    let model = family
-        .as_deref()
-        .and_then(|family| claude_usage::model_weeks(login, Some(family)).next());
+    let own_week = model.and_then(|model| claude_usage::model_weeks(login, Some(model)).next());
     let Notes { at_work, reset } = Notes::of(login);
     Login {
         id: login.id.clone(),
         client: login.provider,
         five_hour: five_hour.filter(counts).cloned(),
         week: week.filter(counts).cloned(),
-        model: model.filter(counts).cloned(),
-        door: door(login, family.as_deref(), now),
+        model: own_week.filter(counts).cloned(),
+        door: door(login, model, now),
         per_token: false,
         reserve: login.facets.get(RESERVE).and_then(|kept| kept.as_bool()) == Some(true),
         at_work,
@@ -88,15 +85,15 @@ pub fn describe(login: &AccountRecord, family: Option<Family>, now: Secs) -> Log
     }
 }
 
-fn door(login: &AccountRecord, family: Option<&str>, now: Secs) -> Door {
+fn door(login: &AccountRecord, model: Option<&str>, now: Secs) -> Door {
     let away = ExclusiveSlotMeta::from_record(login)
         .is_some_and(|slot| slot.state != ExclusiveSlotState::Active);
     if away || operator_hold(&login.readiness) || account_held(login) {
         return Door::Shut;
     }
     match &login.readiness {
-        AccountReadiness::Ready => match family {
-            Some(family) if model_cache::refused(login, family, now) => Door::Refused(None),
+        AccountReadiness::Ready => match model {
+            Some(model) if model_cache::refused(login, model, now) => Door::Refused(None),
             _ => Door::Open,
         },
         AccountReadiness::Limited { .. } if limit_is_a_guess(login, now) => Door::Refused(None),
@@ -116,6 +113,7 @@ mod tests {
     use super::*;
     use vapor_core::order::{Offered, Session, Step, at_limit};
     use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT, hold_readiness};
+    use vapor_proto::home::Family;
     use vapor_proto::{AccountId, UsageSnapshot};
 
     const NOW: Secs = 1_800_000_000;
@@ -170,10 +168,10 @@ mod tests {
     }
 
     /// What a session on `own` does there, with every login that can run its model.
-    fn answer(own: &str, family: Family, logins: &[AccountRecord]) -> (u8, Step) {
+    fn answer(own: &str, model: &str, logins: &[AccountRecord]) -> (u8, Step) {
         let logins: Vec<_> = logins
             .iter()
-            .map(|login| describe(login, Some(family), NOW))
+            .map(|login| describe(login, Some(model), NOW))
             .collect();
         let client = logins.iter().find(|l| l.id.0 == own).unwrap().client;
         let session = Session {
@@ -200,15 +198,12 @@ mod tests {
         group(&mut own, "fable", "fable", limit(0, Some(90 * HOUR)));
         let other = login("claude:b", None, limit(60, Some(100 * HOUR)));
         let logins = [own, other];
-        assert_eq!(
-            answer("claude:a", Family::Fable, &logins),
-            (3, go("claude:b"))
-        );
-        assert_eq!(answer("claude:a", Family::Opus, &logins), (1, Step::Stay));
+        assert_eq!(answer("claude:a", "fable", &logins), (3, go("claude:b")));
+        assert_eq!(answer("claude:a", "opus", &logins), (1, Step::Stay));
         // Codex names a group too, but it is about models that no session of Vapor's runs.
         let mut own = login("codex:a", None, limit(40, Some(90 * HOUR)));
         group(&mut own, "astra", "astra", limit(0, Some(90 * HOUR)));
-        assert_eq!(answer("codex:a", Family::Astra, &[own]), (1, Step::Stay));
+        assert_eq!(answer("codex:a", "astra", &[own]), (1, Step::Stay));
     }
 
     // [limit.switch]
@@ -229,7 +224,7 @@ mod tests {
             limit(70, Some(50 * HOUR)),
         );
         assert_eq!(describe(&agy, None, NOW).week, limit(70, Some(50 * HOUR)));
-        assert_eq!(answer("agy:local", Family::Neon, &[agy]), (1, Step::Stay));
+        assert_eq!(answer("agy:local", "neon", &[agy]), (1, Step::Stay));
         let old = login("agy:local", None, limit(0, Some(90 * HOUR)));
         assert_eq!(describe(&old, None, NOW).week, limit(0, Some(90 * HOUR)));
     }
@@ -275,13 +270,10 @@ mod tests {
         // A refusal of one model closes the login for that model until a newer reading.
         let mut row = login("codex:a", None, limit(60, Some(90 * HOUR)));
         assert!(model_cache::note_refusal(&mut row, Family::Astra, NOW - 30));
-        assert_eq!(
-            describe(&row, Some(Family::Astra), NOW).door,
-            Door::Refused(None)
-        );
-        assert_eq!(describe(&row, Some(Family::Sol), NOW).door, Door::Open);
+        assert_eq!(describe(&row, Some("astra"), NOW).door, Door::Refused(None));
+        assert_eq!(describe(&row, Some("sol"), NOW).door, Door::Open);
         row.usage.as_mut().unwrap().observed_at_secs = NOW - 10;
-        assert_eq!(describe(&row, Some(Family::Astra), NOW).door, Door::Open);
+        assert_eq!(describe(&row, Some("astra"), NOW).door, Door::Open);
         // Antigravity has one login at a time on this Mac.
         let mut agy = login("agy:b", None, limit(60, Some(90 * HOUR)));
         for (state, door) in [

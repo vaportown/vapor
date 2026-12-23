@@ -4,6 +4,8 @@
 //! Resume the interrupted turn in the editor that still owns the conversation.
 
 use super::*;
+use vapor_core::order::Door;
+use vapor_providers::at_limit::describe;
 
 #[derive(Clone, Copy)]
 enum WaitFor {
@@ -18,6 +20,9 @@ pub(super) struct OwnWait {
     account: AccountId,
     waiting_for: WaitFor,
     refused: u64,
+    /// When the client said that the limit ends.
+    ends: Option<u64>,
+    /// The same, until a later reading knows better.
     reset: Option<u64>,
     after: Option<Instant>,
     available: bool,
@@ -36,6 +41,7 @@ impl OwnWait {
             account: login.id.clone(),
             waiting_for: WaitFor::Usage,
             refused,
+            ends: reset,
             // A second refusal needs a newer reading even after the displayed reset.
             reset: reset.filter(|_| failures == 0),
             after: delay(failures).map(|delay| Instant::now() + delay),
@@ -100,7 +106,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !vapor_core::ranking::account_limit(login, now))
             || availability::reserved(login);
         let provider = login.provider;
-        let full = self.model_in(provider).map_or_else(
+        let model = self.model_in(provider).map(|started| started.family);
+        let full = model.map_or_else(
             || {
                 // Any full meter can be the one of a model that Vapor doesn't know.
                 login.usage.as_ref().is_some_and(|usage| {
@@ -108,8 +115,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .any(|w| ranking::window_limited(w, usage.observed_at_secs, now))
                 })
             },
-            |model| model_cache::room(login, model.family, now) != Room::Ready,
+            |model| model_cache::room(login, model, now) != Room::Ready,
         );
+        // A client can refuse a turn while the meter still shows one percent.
+        let model = model.map(|model| model.name().to_ascii_lowercase());
+        let full = full || !describe(login, model.as_deref(), now).has_turns(now);
         let reading = login
             .usage
             .as_ref()
@@ -144,6 +154,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             wait.reset = None;
         }
         wait.ready(now, Instant::now())
+    }
+
+    /// Whether the login that the session runs on takes its turns, after it refused one.
+    pub(super) fn own_door(&self, accounts: &[AccountRecord], now: u64) -> Door {
+        let back = self.own_login_returned(accounts, now);
+        match &*self.own_wait.borrow() {
+            Some(_) if back => Door::Open,
+            Some(wait) if wait.blocked || !matches!(wait.waiting_for, WaitFor::Usage) => Door::Shut,
+            Some(wait) => Door::Refused(wait.ends),
+            // Nothing was cut off here, so nothing waits for this login.
+            None => Door::Refused(None),
+        }
     }
 
     pub(super) fn own_ready(&self, now: Instant) -> bool {

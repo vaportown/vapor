@@ -540,7 +540,10 @@ fn the_running_login_takes_priority_over_a_ready_spare() {
             .own_wait
             .replace(Some(own_login::OwnWait::new(&own, refused, None, 0)));
         let lease = runner
-            .acquire(request.clone(), Some((&mut Default::default(), false)))
+            .acquire(
+                request.clone(),
+                Some((&own.id, &mut Default::default(), false)),
+            )
             .unwrap();
         assert_eq!(lease.map(|lease| lease.account_id), expected);
     }
