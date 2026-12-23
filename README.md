@@ -30,15 +30,17 @@ The default install directory is `~/.local/bin`. If your shell cannot find Vapor
 
 ## Quickstart
 
-Check the local service with `vapor daemon status`. If you skipped setup, run `vapor daemon install` on macOS or Linux with a systemd user session. Without a systemd user session, run `vapord --state ~/.config/vapor/pool.json` in a second terminal and leave it running.
+The installer opens Vapor. To open it again, run `vapor` in a Rex pane. On a new machine, the screen lists Claude Code, Codex, and Antigravity, and says which ones are signed in. Press Enter to add those logins, or to sign in to a client. Vapor also installs a service that runs its daemon while you are logged in.
 
-Import the logins you want Vapor to use, then check which are ready.
+To set up a machine without the screen, run these commands. `vapor harness login` starts the client's own sign-in, so Vapor never sees your password.
 
 ```sh
-vapor harness import
-vapor harness status
+vapor daemon install
+vapor harness login claude
 vapor doctor
 ```
+
+`vapor doctor` names the fix for each problem it finds. On Linux without a systemd user session, run `vapord --state ~/.config/vapor/pool.json` in a second terminal in place of `vapor daemon install`, and leave it running.
 
 A harness is a client profile Vapor can use to start a session. Two profiles signed in to the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
 

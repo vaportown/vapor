@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
-use vapor::daemon::{LaunchAgentConfig, RelayMode, default_plist_path, render_launch_agent_plist};
+use vapor::daemon::{LaunchAgentConfig, default_plist_path, render_launch_agent_plist};
 use vapor::systemd::{UnitConfig, render_unit};
 use vapor_test_support::write_executable;
 
@@ -72,8 +72,7 @@ impl Computer {
     fn service(&self, system: &str, vapord_bin: &Path) {
         let home = self.home.path();
         let (vapord_bin, state_path) = (vapord_bin.to_owned(), home.join("pool.json"));
-        let (listen, relay) = ("127.0.0.1:7845".to_owned(), RelayMode::Off);
-        let path_env = "/usr/bin".to_owned();
+        let (listen, path_env) = ("127.0.0.1:7845".to_owned(), "/usr/bin".to_owned());
         let (file, text) = if system == "Darwin" {
             let text = render_launch_agent_plist(&LaunchAgentConfig {
                 label: "town.vapor.vapord".into(),
@@ -82,7 +81,6 @@ impl Computer {
                 state_path,
                 log_path: home.join("log"),
                 path_env,
-                relay,
             });
             (default_plist_path(home), text)
         } else {
@@ -91,7 +89,6 @@ impl Computer {
                 listen,
                 state_path,
                 path_env,
-                relay,
             });
             (home.join(".config/systemd/user/vapord.service"), text)
         };
