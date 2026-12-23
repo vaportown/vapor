@@ -4264,11 +4264,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .map(|path| read_limit_tail(active.provider, path));
                 // The client is writing, a long file is read for the first time, or the Mac had
                 // no file handle left for a moment. A client that ended in the middle of a row
-                // never finishes it, so this has an end. A limit found in the file itself has
-                // none: finding it again needs a whole file.
+                // never finishes it, so this has an end, and a file that nobody can open has an
+                // early one. A limit found in the file itself has none: finding it again needs
+                // a whole file.
+                let looks = match &window {
+                    Some(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => 7,
+                    Some(Err(error)) if needs_another_look(error) => 7,
+                    Some(Err(_)) => 4,
+                    _ => 0,
+                };
                 if active.provider == ProviderKind::Claude
-                    && (misses < 7 || transcript_failure_id.is_some())
-                    && matches!(&window, Some(Err(_)))
+                    && looks > 0
+                    && (misses < looks || transcript_failure_id.is_some())
                 {
                     writer_recheck = Some(WriterRecheck::incomplete(
                         misses,

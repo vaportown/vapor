@@ -11248,7 +11248,8 @@ exit 8
             })
             .run_with_writer(screen.clone(), Some(typed))
             .unwrap();
-        let screen = screen.as_string();
+        let events = events.lock().unwrap();
+        let screen = format!("{}\n{events:?}", screen.as_string());
         assert_eq!(outcome.exit_code, 0, "{screen}");
         let [receipt] = outcome.handoff_receipts.as_slice() else {
             panic!("expected one move:\n{screen}")
@@ -11256,7 +11257,6 @@ exit 8
         let bundle = committed_bundle(&handoff_dir, receipt);
         assert!(vapor_providers::stage::left_unread(&bundle), "{bundle:?}");
         assert_eq!(fs::read(dir.join("typed")).unwrap(), b"x", "{screen}");
-        let events = events.lock().unwrap();
         let asked = events.iter().position(asks).unwrap();
         let later = &events[asked + 1..];
         assert!(!later.iter().any(asks), "asked twice: {events:?}");
