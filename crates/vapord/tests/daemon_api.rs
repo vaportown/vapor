@@ -2903,8 +2903,8 @@ async fn a_legacy_limit_is_telemetry_and_a_timed_hold_stops_leasing() {
 }
 
 #[tokio::test]
-async fn harness_health_and_pool_horizon_endpoints_report_exclusive_slot_and_pressure() {
-    let dir = unique_temp_dir("health-horizon");
+async fn harness_health_reports_the_exclusive_slot() {
+    let dir = unique_temp_dir("health");
     let state = DaemonState::new(RoutingPolicy::default(), Some(dir.join("pool.json")), None);
     let (addr, server) = spawn_test_server(state.clone()).await;
 
@@ -2959,18 +2959,6 @@ async fn harness_health_and_pool_horizon_endpoints_report_exclusive_slot_and_pre
         report.harnesses[0].slot_state,
         Some(vapor_proto::ExclusiveSlotState::Active)
     );
-    assert_eq!(
-        report.pool_horizon.pressure,
-        vapor_proto::FuelPressureBand::ProtectedReserve
-    );
-    assert!(!report.pool_horizon.missions_admitted);
-
-    let (status, body) =
-        http_request(addr, "GET", "/v1/pool/horizon?provider=antigravity", None).await;
-    assert_eq!(status, 200, "{body}");
-    let horizon: vapor_proto::PoolFuelHorizon = serde_json::from_str(&body).unwrap();
-    assert!(horizon.last_standing_harness);
-
     server.abort();
     let _ = server.await;
 }

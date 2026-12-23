@@ -23,11 +23,10 @@ pub use messaging_shepherd::{
     SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord,
 };
 pub use pool_governor::{
-    DrainStrategy, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, FuelPressureBand,
-    HEALTH_FACET, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
-    HarnessQuotaHistory, HarnessQuotaMark, HarnessQuotaSummary, HealthComparisonReport,
-    PoolFuelHorizon, ProviderConcurrency, QUOTA_HISTORY_RETENTION_SECS, QuotaMarkKind,
-    QuotaResetCause, QuotaWindowName, SwitchSlotResponse, UsageReading,
+    EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, HEALTH_FACET, HarnessHealthEvent,
+    HarnessHealthEventKind, HarnessHealthSummary, HarnessQuotaHistory, HarnessQuotaMark,
+    HarnessQuotaSummary, HealthComparisonReport, ProviderConcurrency, QUOTA_HISTORY_RETENTION_SECS,
+    QuotaMarkKind, QuotaResetCause, QuotaWindowName, SwitchSlotResponse, UsageReading,
 };
 
 use serde::{Deserialize, Serialize};

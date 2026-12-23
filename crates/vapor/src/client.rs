@@ -1120,8 +1120,7 @@ impl VaporClient {
         self.change_login("POST", &path, Some(b"{}"), wait).await
     }
 
-    /// Reads the per-harness health comparison report and live pool fuel horizon
-    /// (`GET /v1/accounts/health`).
+    /// Reads the per-harness health comparison report (`GET /v1/accounts/health`).
     pub async fn health_report(
         &self,
         provider: Option<ProviderKind>,
