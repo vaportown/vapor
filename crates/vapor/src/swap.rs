@@ -7511,10 +7511,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
-        // A worker starts on a login billed per token by its name, and opens again on its own.
+        let tried = req.exclude_accounts.clone();
+        // A worker starts on a login billed per token by its name.
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
-            own_login.as_ref() != Some(&login.id)
-                && (now.person_only(&self.config, login) || self.runs_less_on(login, &lists))
+            if own_login.as_ref() == Some(&login.id) {
+                return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
+            }
+            now.person_only(&self.config, login) || self.runs_less_on(login, &lists)
         };
         loop {
             if !current() {
