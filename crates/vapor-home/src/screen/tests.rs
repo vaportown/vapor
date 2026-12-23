@@ -938,13 +938,13 @@ fn a_missing_change_opens_the_feed_again_once() {
 fn rows_change_by_themselves_with_the_minute_or_when_a_part_says_so() {
     let mut stage = Stage::new();
     stage.screen.clock(600 + 15, 0);
-    assert_eq!(stage.screen.changes_in(), 45);
+    assert_eq!(stage.screen.changes_at(), 660);
     stage.parts[QUEUE].0.borrow_mut().changes = Some(600 + 20);
     stage.parts[USAGE].0.borrow_mut().changes = Some(600 + 90);
-    assert_eq!(stage.screen.changes_in(), 5);
+    assert_eq!(stage.screen.changes_at(), 620);
     // What was due by now is on screen, or the loop would never sleep again.
     stage.screen.clock(600 + 20, 0);
-    assert_eq!(stage.screen.changes_in(), 40);
+    assert_eq!(stage.screen.changes_at(), 660);
 }
 
 #[test]

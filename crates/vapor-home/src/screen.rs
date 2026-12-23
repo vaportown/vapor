@@ -391,13 +391,13 @@ impl Screen {
         }
     }
 
-    /// In how many seconds the rows change by themselves: at the next full minute, or before
-    /// that when a part says so.
-    pub fn changes_in(&self) -> Secs {
+    /// The second in which the rows change by themselves: the next full minute, or before that
+    /// when a part says so.
+    pub fn changes_at(&self) -> Secs {
         let parts = self.parts.iter();
         let next = parts.filter_map(|part| part.changes_at(self.now));
-        let next = next.filter_map(|at| at.checked_sub(self.now).filter(|wait| *wait > 0));
-        next.fold(60 - self.now % 60, Secs::min)
+        let next = next.filter(|at| *at > self.now);
+        next.fold(self.now + 60 - self.now % 60, Secs::min)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
