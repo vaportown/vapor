@@ -67,6 +67,13 @@ fn delay(failures: usize) -> Option<Duration> {
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// The model that the session runs in this client, as far as Vapor knows it.
+    pub(super) fn model_in(&self, client: ProviderKind) -> Option<vapor_proto::dispatch::Started> {
+        self.used(client)
+            .started(client)
+            .or_else(|| self.picked().filter(|_| client == self.config.provider))
+    }
+
     pub(super) fn own_login_returned(&self, accounts: &[AccountRecord], now: u64) -> bool {
         let mut wait = self.own_wait.borrow_mut();
         let Some(wait) = wait.as_mut() else {
@@ -87,11 +94,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !vapor_core::ranking::account_limit(login, now))
             || availability::reserved(login);
         let provider = login.provider;
-        let model = self
-            .used(provider)
-            .started(provider)
-            .or_else(|| self.picked().filter(|_| provider == self.config.provider));
-        let full = model.map_or_else(
+        let full = self.model_in(provider).map_or_else(
             || limit_lifts_at(login, now).is_some(),
             |model| model_cache::room(login, model.family, now) != Room::Ready,
         );
