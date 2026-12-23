@@ -31,12 +31,13 @@ use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
-    Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Outlook, Rex, SessionState,
+    Answer, Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Need, NeedKind,
+    Outlook, Reply, Rex, SessionState,
 };
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
-     [--state queue|offline|prompt|started]
+     [--state queue|needs|offline|prompt|started]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -121,7 +122,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("no-rex", "no-rex", "", "", ""),
         ("key", "key", "", "", ""),
         ("queue", "queue", "", "", ""),
-        ("queue-open", "busy", "more need you", "", ""),
+        ("queue-open", "busy", "NEEDS YOU", "", ""),
         ("offline", "offline", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("used-up", "busy", "", "tab down down enter", ""),
@@ -143,6 +144,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("morning", "morning", "", "", ""),
         ("rough", "rough", "", "", ""),
         ("queue", "queue", "", "", ""),
+        ("needs", "needs", "", "", ""),
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
@@ -174,6 +176,15 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (80, 30, true),
         (80, 12, false),
     ];
+    // The queue in the panes that people have beside their sessions.
+    let needs = [
+        ("queue", "queue", "", "", ""),
+        ("needs", "needs", "", "", ""),
+        ("needs-edit", "needs", "", "down", ""),
+        ("needs-question", "needs", "", "down down", ""),
+        ("needs-sign-in", "needs", "", "down down down", ""),
+    ];
+    let beside = [(36, 20, false), (54, 24, false), (54, 40, false)];
     // What Vapor does by itself, before the first session and later.
     let settings = [
         ("defaults", "defaults", "", "", ""),
@@ -255,6 +266,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
         .chain(prompt.iter().map(|view| (view, &in_rex[..])))
+        .chain(needs.iter().map(|view| (view, &beside[..])))
         .chain(list.iter().map(|view| (view, &real[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
@@ -371,6 +383,7 @@ impl Shot {
             "old-daemon" => (old_daemon(), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
+            "needs" => (needs(), "Fix the flaky upload test"),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
             "careful" => (sample::careful(), ""),
@@ -417,7 +430,7 @@ impl Shot {
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
         }
-        if self.state == "queue" {
+        if matches!(self.state.as_str(), "queue" | "needs") {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
         if !self.tap.is_empty() {
@@ -513,6 +526,67 @@ fn people() -> Home {
             changed: false,
         });
     }
+    home
+}
+
+/// One of each kind of request: a risky command, an edit, a question that ends by itself, a step
+/// in the browser, a login, and finished work.
+fn needs() -> Home {
+    let mut home = sample::busy();
+    let one = |labels: &[&str]| {
+        let answers = labels.iter().map(|label| Answer {
+            id: label.to_lowercase(),
+            label: (*label).into(),
+            covers: None,
+            opens: *label == "Open browser",
+        });
+        Reply::One {
+            answers: answers.collect(),
+        }
+    };
+    let [keys, store, page, browser] = &mut home.needs[..] else {
+        return home;
+    };
+    let caches =
+        "Run rm -rf ~/.cache/keys && ./scripts/rotate-keys.sh --env staging | tee keys.log";
+    keys.text = caches.into();
+    keys.held = Some("rm -rf outside the project".into());
+    keys.care = true;
+    page.kind = NeedKind::Permission;
+    page.text = "Edit file: README.md\n 9  ## Install\n10 - npm install\n10 + bun install".into();
+    page.held = Some("The task didn't name this file.".into());
+    page.reply = one(&["Allow once", "Reject"]);
+    store.until = Some(sample::NOW + 50);
+    browser.text = "Vapor Browser waits at github.com.".into();
+    browser.reply = one(&["Open browser", "Dismiss"]);
+    let login = Need {
+        id: "need-login".into(),
+        kind: NeedKind::Usage,
+        from: "Codex C".into(),
+        session: None,
+        text: "One free reset is ready.".into(),
+        reply: one(&["Use it", "Keep it"]),
+        ..browser.clone()
+    };
+    let work = Need {
+        id: "need-work".into(),
+        kind: NeedKind::Review,
+        from: "Draft the 2.4 release notes".into(),
+        session: Some("s5".into()),
+        text: "The notes are ready to read.".into(),
+        reply: Reply::Pane,
+        ..browser.clone()
+    };
+    let error = Need {
+        id: "need-error".into(),
+        failed: true,
+        from: "Move billing to its own service".into(),
+        session: Some("s6".into()),
+        text: "The checks failed twice, so nothing was merged.".into(),
+        ..work.clone()
+    };
+    home.needs.swap(1, 2);
+    home.needs.extend([login, work, error]);
     home
 }
 

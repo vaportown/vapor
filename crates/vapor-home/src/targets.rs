@@ -243,7 +243,9 @@ fn words(row: &Row) -> String {
         .iter()
         .filter_map(|s| match &s.what {
             What::Words(text, tone)
-                if s.tap.is_some() || offer || row.which == Which::Queue && *tone != Tone::Dim =>
+                if s.tap.is_some()
+                    || offer
+                    || row.which == Which::Queue && !matches!(tone, Tone::Dim | Tone::Soon) =>
             {
                 Some(text.as_str())
             }
