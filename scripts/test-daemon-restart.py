@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     terminal = wrapper = daemon = None
 
     def send(method, path, body=None):
-        """Sends a request and returns its connection. Nothing while no daemon runs."""
+        """Sends the person's request and returns its connection. Nothing while no daemon runs."""
         data = b"" if body is None else json.dumps(body).encode()
         connection = socket.socket(socket.AF_UNIX)
         connection.settimeout(10)
@@ -70,8 +70,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             connection.connect(address)
         except (ConnectionRefusedError, FileNotFoundError):
             return connection.close()
+        token = home / ".local/share/vapor/local-token"
+        token = token.read_text() if token.exists() else ""
         connection.sendall(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
-                           f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
+                           f"Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"
+                           f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
         return connection
 
     def ask(method, path, body=None):
