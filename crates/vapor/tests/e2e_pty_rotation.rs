@@ -6373,7 +6373,11 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let (captured, records, needs_you) =
             run_approval_with("approval-tall", &frame, 15, false, 80);
         assert!(captured.contains("DONE keys=[]"), "captured:\n{captured}");
-        assert_eq!(records[0].state, ApprovalState::Escalated, "{records:?}");
+        assert_eq!(
+            &approval_states(&records)[..2],
+            [ApprovalState::Reviewing, ApprovalState::Escalated],
+            "{records:?}"
+        );
         assert!(records.iter().all(|r| r.judge.is_none()), "{records:?}");
         assert_eq!(needs_you, [AttentionKind::Permission]);
         let said = vapor_vt::encode_osc_7501(
