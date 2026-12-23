@@ -670,14 +670,11 @@ pub fn automatic_claim_after(journal_path: &Path, account_id: &str) -> Result<u6
         .iter()
         .filter(|entry| entry.account_id == account_id)
         .map(|entry| {
-            let settled = matches!(entry.status.as_str(), "restored" | "not_offered")
-                || entry.outcome.as_deref() == Some("nothingToReset");
-            let wait = if settled {
-                AUTO_CLAIM_COOLDOWN_SECS
-            } else {
-                DEFAULT_WEEKLY_SECS
-            };
-            entry.updated_at_secs.saturating_add(wait)
+            entry.unresolved_until().unwrap_or_else(|| {
+                entry
+                    .updated_at_secs
+                    .saturating_add(AUTO_CLAIM_COOLDOWN_SECS)
+            })
         })
         .max()
         .unwrap_or(0);
@@ -758,6 +755,27 @@ pub fn claim_codex_reset_sync(
     let deadline = started + timeout;
     let _lock = JournalLockGuard::acquire(journal_path, deadline)?;
     let mut journal = ResetJournal::load(journal_path)?;
+    // A session can ask between probes. Another caller can lose its reply
+    // while we wait for the lock, so check the journal again here.
+    if requester == ClaimRequester::Unattended
+        && journal.entries.iter().any(|entry| {
+            entry.account_id == account_id
+                && entry
+                    .unresolved_until()
+                    .is_some_and(|until| observed_at_secs < until)
+        })
+    {
+        return Ok(CodexClaimOutcome {
+            status: ClaimResetStatus::NotClaimed,
+            reason: Some(
+                "Vapor couldn't verify the previous reset. Check Codex usage before claiming again."
+                    .into(),
+            ),
+            reason_code: None,
+            updated_usage: None,
+            idempotency_key: None,
+        });
+    }
     if requester == ClaimRequester::Unattended
         && journal.spent_on_open_window(account_id, observed_at_secs)
     {
@@ -1374,6 +1392,12 @@ struct ResetJournalEntry {
 }
 
 impl ResetJournalEntry {
+    fn unresolved_until(&self) -> Option<u64> {
+        let settled = matches!(self.status.as_str(), "restored" | "not_offered")
+            || self.outcome.as_deref() == Some("nothingToReset");
+        (!settled).then(|| self.updated_at_secs.saturating_add(DEFAULT_WEEKLY_SECS))
+    }
+
     /// Whether this claim may have spent a credit: the provider reported a reset, or the
     /// outcome of the consume is unknown.
     fn may_have_spent(&self) -> bool {
@@ -2633,10 +2657,61 @@ for line in sys.stdin:
         };
         assert!(claim(&dying, observed).is_err());
         assert_eq!(consumes(&count), 1);
-        let answering = flapping_codex(&dir, &count, observed + 7_200, observed + 18_000, false);
-        let again = claim(&answering, observed + 5).expect("claim runs");
-        assert_eq!(again.reason_code, Some(ClaimResetReason::SpentOnThisWindow));
+        let later = observed + AUTO_CLAIM_COOLDOWN_SECS + 1;
+        let answering = flapping_codex(&dir, &count, later + 7_200, later + 18_000, false);
+        for at in [observed + 5, later] {
+            let again = claim(&answering, at).expect("claim runs");
+            assert_eq!(again.status, ClaimResetStatus::NotClaimed);
+            // SpentOnThisWindow would tell the person a credit was definitely used.
+            assert_eq!(again.reason_code, None);
+            assert!(again.idempotency_key.is_none());
+        }
         assert_eq!(consumes(&count), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_codex_reply_cannot_trigger_a_second_consume_from_a_session() {
+        let dir = test_dir();
+        let path = dir.join("codex-resets.json");
+        let count = dir.join("consumed");
+        let now = 1_764_870_000;
+        let bin = flapping_codex(&dir, &count, now + 7_200, now + 18_000, false);
+        let script = fs::read_to_string(&bin)
+            .unwrap()
+            .replace(r#""outcome": "reset""#, r#""outcome": "unknown""#);
+        fs::write(&bin, script).unwrap();
+        let claim = |at| {
+            claim_codex_reset_sync(
+                bin.to_str().unwrap(),
+                None,
+                "codex:a",
+                &path,
+                at,
+                Duration::from_secs(5),
+                ClaimRequester::Unattended,
+            )
+            .unwrap()
+        };
+        assert_eq!(claim(now).status, ClaimResetStatus::NotClaimed);
+        assert_eq!(consumes(&count), 1);
+        let until = now + DEFAULT_WEEKLY_SECS;
+        assert_eq!(automatic_claim_after(&path, "codex:a").unwrap(), until);
+        assert_eq!(automatic_claim_after(&path, "codex:b").unwrap(), 0);
+        assert!(claim(now + 1).idempotency_key.is_none());
+        // A new reading names another credit, but the old reply is still uncertain.
+        flapping_codex(&dir, &count, until + 7_200, until + 18_000, false);
+        let next = fs::read_to_string(&bin)
+            .unwrap()
+            .replace("cred-a", "cred-b");
+        fs::write(&bin, next).unwrap();
+        let again = claim(until - 1);
+        assert_eq!(again.status, ClaimResetStatus::NotClaimed);
+        assert!(again.idempotency_key.is_none());
+        assert_eq!(consumes(&count), 1);
+        assert_eq!(automatic_claim_after(&path, "codex:a").unwrap(), until);
+        assert_eq!(claim(until).status, ClaimResetStatus::Restored);
+        assert_eq!(consumes(&count), 2);
     }
 
     #[cfg(unix)]
