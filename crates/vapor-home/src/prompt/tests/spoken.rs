@@ -133,6 +133,7 @@ fn a_word_that_nobody_said_starts_nothing() {
     let (mut t, voice) = listening("Fix it.");
     t.draft(&voice, "no");
     t.press("enter");
+    t.words(&voice, "");
     t.hear(&voice, OVER);
     assert_eq!(t.prompts(), ["Fix it."]);
 }
