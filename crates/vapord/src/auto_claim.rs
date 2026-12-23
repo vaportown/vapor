@@ -358,6 +358,67 @@ done
     }
 
     #[tokio::test]
+    async fn a_running_daemon_checks_the_replacement_codex_before_using_a_subscription() {
+        // The provider shares its on-disk cache with other processes. Give this
+        // test its own HOME without changing the other tests' environment.
+        const CHILD: &str = "VAPOR_CODEX_OPTIONS_TEST";
+        const NAME: &str = "auto_claim::tests::a_running_daemon_checks_the_replacement_codex_before_using_a_subscription";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && report.contains("1 passed"),
+                "{report}"
+            );
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.set("used", "50");
+        fixture.set("reads", "");
+        let state = fixture.state().await;
+        let reads = || fs::read_to_string(fixture.home.join("reads")).unwrap();
+        fixture.probe(&state).await;
+        assert_eq!(reads(), "1\n");
+
+        // The next release at the same path rejects a pin. The native sign-in
+        // check can still run, but no pinned app-server may start.
+        vapor_test_support::write_executable(
+            &fixture.bin,
+            r#"#!/bin/sh
+case "$*" in
+    --version) echo 'codex-cli 0.181.0' ;;
+    *forced_login_method=*'features list')
+        echo 'Error: unknown configuration field `forced_login_method` for -c/--config.' >&2
+        exit 1 ;;
+    *'features list') exit 0 ;;
+    *model_provider=*'app-server'*) echo unexpected >> "${0%/*}/reads"; exit 2 ;;
+esac
+"#,
+            0o700,
+        );
+        fixture.probe(&state).await;
+        let trouble = state.usage_trouble().all();
+        let reason = &trouble[&fixture.account().id];
+        assert!(reason.contains("forced_login_method") && reason.contains("0.181.0"));
+        assert!(reason.contains("vapor update") && reason.contains("older Codex"));
+        assert_eq!(reads(), "1\n");
+
+        vapor_test_support::write_executable(&fixture.bin, MOCK, 0o700);
+        fixture.probe(&state).await;
+        assert!(state.usage_trouble().all().is_empty());
+        assert_eq!(reads(), "1\n1\n");
+        assert_eq!(fixture.consumed(), 0);
+    }
+
+    #[tokio::test]
     async fn a_wrapper_cannot_spend_a_reset_that_the_person_kept() {
         use vapor_proto::ClaimResetStatus;
         use vapor_proto::settings::Setting::ClaimResets;

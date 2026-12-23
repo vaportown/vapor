@@ -36,30 +36,29 @@ fn client(
     if !profile.is_absolute() || !Path::new(bin).is_absolute() {
         return Err(INVALID.into());
     }
-    let mut cmd = Command::new(bin);
+    let mut cmd = profile_command(
+        bin,
+        &[
+            r#"web_search="disabled""#,
+            "mcp_servers={}",
+            r#"model_reasoning_effort="low""#,
+            "notify=[]",
+            r#"history.persistence="none""#,
+            "analytics.enabled=false",
+            "feedback.enabled=false",
+            "otel.log_user_prompt=false",
+            r#"otel.exporter="none""#,
+            r#"otel.trace_exporter="none""#,
+            r#"otel.metrics_exporter="none""#,
+        ],
+    )?;
     cmd.current_dir(work)
         .env_clear()
         .env("HOME", work)
         .env("CFFIXED_USER_HOME", work)
         .env("TMPDIR", work)
         .env("CODEX_HOME", profile)
-        .env("DO_NOT_TRACK", "1")
-        .args(CODEX_PROFILE_PINS);
-    for value in [
-        r#"web_search="disabled""#,
-        "mcp_servers={}",
-        r#"model_reasoning_effort="low""#,
-        "notify=[]",
-        r#"history.persistence="none""#,
-        "analytics.enabled=false",
-        "feedback.enabled=false",
-        "otel.log_user_prompt=false",
-        r#"otel.exporter="none""#,
-        r#"otel.trace_exporter="none""#,
-        r#"otel.metrics_exporter="none""#,
-    ] {
-        cmd.args(["-c", value]);
-    }
+        .env("DO_NOT_TRACK", "1");
     for feature in FEATURES {
         cmd.args(["--disable", feature]);
     }
@@ -82,7 +81,6 @@ fn restricted(c: &Value) -> bool {
     c["model_provider"] == "openai"
         && c["forced_login_method"] == "chatgpt"
         && c["chatgpt_base_url"] == "https://chatgpt.com/backend-api/"
-        && c["cli_auth_credentials_store"] == "file"
         && c["openai_base_url"].is_null()
         && c["model_providers"]
             .as_object()

@@ -259,17 +259,11 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     }
 }
 
-/// What happened so far. A step that waits for the person's leave hasn't happened yet.
+/// A finished step can have no output. Only the open step at the end can be waiting for leave.
 pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
     let moments = recent.map_or(&[][..], |recent| &recent.moments[..]);
     match moments.split_last() {
-        Some((last, before))
-            if session.state == SessionState::NeedsYou
-                && !is_words(last)
-                && last.lines.is_empty() =>
-        {
-            before
-        }
+        Some((last, before)) if session.state == SessionState::NeedsYou && last.open => before,
         _ => moments,
     }
 }
@@ -302,7 +296,7 @@ fn title(session: &Session, name: Vec<Piece>, cx: &Cx) -> Line {
         SessionState::Closed => time(session.updated, cx.now, cx.utc_offset),
         _ => age(cx.now, session.updated),
     };
-    let mut left = vec![Piece::state(session.state), Piece::new(Tone::Text, " ")];
+    let mut left = vec![Piece::session(session), Piece::new(Tone::Text, " ")];
     left.extend(name);
     Line::new("", left).right(vec![Piece::new(Tone::Dim, updated)])
 }
@@ -482,12 +476,14 @@ fn unmark(line: &str, out: &mut String) {
 
 // ---- Moments ----
 
-const fn verb(kind: MomentKind) -> &'static str {
-    match kind {
+const fn verb(moment: &Moment) -> &'static str {
+    match moment.kind {
         MomentKind::Asked => "You",
         MomentKind::Said => "",
+        MomentKind::Ran if moment.open => "Running",
         MomentKind::Ran => "Ran",
         MomentKind::Read => "Read",
+        MomentKind::Edited if moment.open => "Editing",
         MomentKind::Edited => "Edited",
         MomentKind::Used => "Used",
     }
@@ -509,43 +505,48 @@ fn outcome(moment: &Moment, failed: Tone) -> Vec<Piece> {
     vec![Piece::new(Tone::Dim, counts.join("  "))]
 }
 
-/// A refused tool carries its target and one word for the outcome.
+/// A client may block a call without ever asking the person.
 /// Older daemons put the failure under an Edited row.
-fn failed_tool(moment: &Moment) -> Option<(&str, &str, &str)> {
+fn skipped_tool(moment: &Moment) -> Option<(&'static str, &str)> {
     if moment.kind == MomentKind::Edited {
         let failed = moment
             .lines
             .iter()
             .any(|line| line.kind == LineKind::Failed);
-        return failed.then_some(("Edit", "failed", moment.text.as_str()));
+        return failed.then_some(("Didn't edit", moment.text.as_str()));
     }
     let [line] = moment.lines.as_slice() else {
         return None;
     };
-    let outcome = line.text.as_str();
-    if moment.kind == MomentKind::Used
-        && line.kind == LineKind::Failed
-        && matches!(outcome, "refused" | "failed")
+    if moment.kind != MomentKind::Used
+        || line.kind != LineKind::Failed
+        || !matches!(line.text.as_str(), "refused" | "failed")
     {
-        let (tool, target) = moment.text.split_once(' ')?;
-        return matches!(tool, "Edit" | "Command").then_some((tool, outcome, target));
+        return None;
     }
-    None
+    match moment.text.split_once(' ')? {
+        ("Edit", target) => Some(("Didn't edit", target)),
+        ("Command", target) => Some(("Didn't run", target)),
+        _ => None,
+    }
 }
 
 #[test]
 fn a_refused_or_failed_tool_names_the_target_in_the_tile_and_preview() {
     use MomentKind::{Edited, Used};
+    let edit = "Didn't edit src/parse.rs";
+    let run = "Didn't run make deploy";
     for (kind, text, reason, expected) in [
-        (Used, "Edit notes", "refused", "Edit refused notes"),
-        (Used, "Edit notes", "failed", "Edit failed notes"),
-        (Edited, "notes", "Read only", "Edit failed notes"),
-        (Used, "Command make", "refused", "Command refused make"),
-        (Used, "Command make", "failed", "Command failed make"),
+        (Used, "Edit src/parse.rs", "refused", edit),
+        (Used, "Edit src/parse.rs", "failed", edit),
+        (Edited, "src/parse.rs", "Read only", edit),
+        (Used, "Command make deploy", "refused", run),
+        (Used, "Command make deploy", "failed", run),
     ] {
         let moments = [Moment {
             at: 0,
             kind,
+            open: false,
             text: text.into(),
             lines: vec![vapor_proto::home::MomentLine {
                 kind: LineKind::Failed,
@@ -567,9 +568,9 @@ fn a_refused_or_failed_tool_names_the_target_in_the_tile_and_preview() {
 
 /// A moment in one row.
 fn one_row(moment: &Moment, ink: Tone) -> Line {
-    if let Some((tool, result, target)) = failed_tool(moment) {
+    if let Some((verb, target)) = skipped_tool(moment) {
         let target = target.lines().next().unwrap_or_default();
-        return words(ink, format!("{tool} {result} {target}"));
+        return words(ink, format!("{verb} {target}"));
     }
     let mut lines = moment.text.lines();
     let mut text = lines.next().unwrap_or_default().to_owned();
@@ -580,7 +581,7 @@ fn one_row(moment: &Moment, ink: Tone) -> Line {
         return words(ink, plain(&text));
     }
     // Among many tiles, red is for the ones that need someone.
-    step(verb(moment.kind), ink, text).right(outcome(moment, Tone::Dim))
+    step(verb(moment), ink, text).right(outcome(moment, Tone::Dim))
 }
 
 /// The first rows of what an agent said.
@@ -602,7 +603,7 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     let free = height.saturating_sub(rows.len() + gap);
     let newest = since
         .last()
-        .filter(|m| free > 1 && failed_tool(m).is_none())
+        .filter(|m| free > 1 && skipped_tool(m).is_none())
         .and_then(|m| m.lines.last())
         .filter(|line| matches!(line.kind, LineKind::Plain | LineKind::Failed));
     let steps = since.len().min(free - usize::from(newest.is_some()));
@@ -617,8 +618,8 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
 
 /// A moment with everything that came back, and how many lines of an edit didn't come.
 fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
-    if let Some((tool, result, target)) = failed_tool(moment) {
-        let rows = start(&format!("{tool} {result} {target}"), width, LONG);
+    if let Some((verb, target)) = skipped_tool(moment) {
+        let rows = start(&format!("{verb} {target}"), width, LONG);
         return (
             rows.into_iter().map(|row| words(Tone::Text, row)).collect(),
             0,
@@ -634,7 +635,7 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
     let room = width.saturating_sub(VERB);
     let text = wrap(&moment.text, room - beside.min(room / 2), hang);
     let more = text.len().saturating_sub(LONG);
-    let mut verb = verb(moment.kind);
+    let mut verb = verb(moment);
     let mut rows = Vec::new();
     for row in text.into_iter().take(LONG) {
         rows.push(step(std::mem::take(&mut verb), Tone::Text, row));

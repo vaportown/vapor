@@ -64,7 +64,7 @@ impl Bench {
     /// What the record says after another look.
     fn read(&mut self) -> Vec<String> {
         self.record.read().unwrap();
-        self.record.moments().map(shown).collect()
+        self.record.moments().map(|moment| shown(&moment)).collect()
     }
 
     /// What it says after three looks, which go back as far as any does.
@@ -77,7 +77,8 @@ impl Bench {
 
 /// A moment as one text: what happened, how many lines it changed, and what is under it.
 fn shown(moment: &Moment) -> String {
-    let mut text = format!("{:?} {}", moment.kind, moment.text);
+    let mark = if moment.open { "Open " } else { "" };
+    let mut text = format!("{mark}{:?} {}", moment.kind, moment.text);
     if let (Some(added), Some(removed)) = (moment.added, moment.removed) {
         text += &format!(" +{added} -{removed}");
     }
@@ -353,6 +354,7 @@ fn claude_code_tells_what_it_did() {
         "Used tracker find_issue crash\n None open",
         "Asked And the docs",
         "Asked /review 12",
+        "Open Ran sleep 9",
     ];
     assert_eq!(told(ProviderKind::Claude), expected);
 }
@@ -364,7 +366,10 @@ fn claude_waits_for_permission_and_keeps_refusal_instructions_out_of_the_preview
         calls("1", "Bash", json!({"command": "make report"})),
         calls("2", "PowerShell", json!({"command": "make index"})),
     ]));
-    assert!(bench.read().is_empty());
+    assert_eq!(
+        bench.read(),
+        ["Open Ran make report", "Open Ran make index"]
+    );
     bench.add(&lines(&[
         back("2", "hidden", json!("User rejected tool use")),
         back(
@@ -430,7 +435,10 @@ fn antigravity_tells_a_refused_command_from_a_stopped_one() {
             "tool_calls": [call("make report"), call("make deploy")]}),
         result(2, "WAITING", ""),
     ]));
-    assert!(bench.read().is_empty());
+    assert_eq!(
+        bench.read(),
+        ["Open Ran make report", "Open Ran make deploy"]
+    );
     bench.add(&lines(&[
         result(2, "ERROR", refused),
         result(3, "CANCELED", stopped),
@@ -440,6 +448,47 @@ fn antigravity_tells_a_refused_command_from_a_stopped_one() {
         [
             "Used Command make report\n!refused",
             "Ran make deploy\n Stopped while it ran",
+        ]
+    );
+}
+
+#[test]
+fn antigravity_keeps_only_the_last_error_line_and_hides_refusal_instructions() {
+    let edit = json!({"name": "edit_file", "args": {
+        "Path": "/work/app/src/parse.rs", "Target": "old", "Replacement": "new"
+    }});
+    let run = json!({"name": "run_command", "args": {"CommandLine": "make test"}});
+    let error = |step: u64, text: &str| {
+        json!({"type": "GENERIC", "step_index": step, "status": "ERROR",
+               "content": format!("Created At: 2026-12-22T10:00:00Z\n{text}\n")})
+    };
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    bench.add(&lines(&[
+        json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE",
+               "tool_calls": [edit, run, run, edit]}),
+        error(
+            2,
+            "Encountered error in step execution: target content not found in file",
+        ),
+        error(
+            3,
+            "Command output:\nEncountered error in step execution: command timed out",
+        ),
+        error(
+            4,
+            "Encountered error in step execution: permission check failed for command \
+                  \"make test\": user denied permission to run command:\nmake test\n\
+                  Do not attempt to circumvent this denial",
+        ),
+        error(5, "Encountered error in step execution: "),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Edit src/parse.rs\n!target content not found in file",
+            "Used Command make test\n!command timed out",
+            "Used Command make test\n!refused",
+            "Used Edit src/parse.rs\n!failed",
         ]
     );
 }
@@ -483,6 +532,50 @@ fn claude_code_never_calls_a_step_refused_that_was_stopped_while_it_ran() {
     );
 }
 
+/// The client kept these from running. One that ran and failed begins with its exit code.
+#[test]
+fn claude_code_ran_no_command_that_it_blocked() {
+    let blocked = [
+        "Permission for this action was denied by the Claude Code auto mode classifier",
+        "Permission for this command was denied by a built-in Claude Code safety check",
+        "<tool_use_error>Blocked: sleep 600</tool_use_error>",
+        "[Tool call skipped: the turn paused before this call ran. Nothing refused it and it had \
+            no effects; re-run it if still needed.]",
+    ];
+    let mut bench = Bench::new(ProviderKind::Claude);
+    for (id, text) in blocked.iter().enumerate() {
+        let id = id.to_string();
+        bench.add(&lines(&[
+            calls(&id, "Bash", json!({"command": "make deploy"})),
+            back(&id, text, json!(format!("Error: {text}"))),
+        ]));
+    }
+    bench.add(&lines(&[
+        calls("skip", "Bash", json!({"command": "make deploy"})),
+        back("skip", blocked[3], Value::Null),
+    ]));
+    assert_eq!(bench.read(), ["Used Command make deploy\n!failed"; 5]);
+
+    let timeout = "Command timed out after 1m";
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        calls("1", "Bash", json!({"command": "make test"})),
+        back("1", "Exit code 2", json!("Error: Exit code 2")),
+        calls("2", "Bash", json!({"command": "make report"})),
+        back("2", timeout, json!(format!("Error: {timeout}"))),
+        calls("3", "Bash", json!({"command": "make logs"})),
+        back("3", "", json!("Error: Exit code 1")),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Ran make test\n!Exit code 2",
+            "Ran make report\n!Command timed out after 1m",
+            "Ran make logs\n!Exit code 1",
+        ]
+    );
+}
+
 #[test]
 fn claude_waits_for_the_edit_result_and_distinguishes_refusals_from_errors() {
     let mut bench = Bench::new(ProviderKind::Claude);
@@ -495,7 +588,14 @@ fn claude_waits_for_the_edit_result_and_distinguishes_refusals_from_errors() {
         ),
         calls("3", "NotebookEdit", json!({"notebook_path": "c.ipynb"})),
     ]));
-    assert!(bench.read().is_empty());
+    assert_eq!(
+        bench.read(),
+        [
+            "Open Edited a.rs",
+            "Open Edited b.rs",
+            "Open Edited c.ipynb"
+        ]
+    );
     bench.add(&lines(&[
         back("2", "", json!("Error: read only")),
         back("1", "", json!("User rejected tool use")),
@@ -513,6 +613,49 @@ fn claude_waits_for_the_edit_result_and_distinguishes_refusals_from_errors() {
             "Used Edit c.ipynb\n!refused",
         ]
     );
+}
+
+/// A finished command can have no output, just like one that is still running.
+#[test]
+fn a_command_is_in_the_record_while_it_runs() {
+    let run = json!({"name": "run_command", "args": {"CommandLine": "make deploy"}});
+    let asked = [
+        (
+            ProviderKind::Claude,
+            calls("1", "Bash", json!({"command": "make deploy"})),
+            back("1", "", json!({"stdout": "", "stderr": ""})),
+        ),
+        (
+            ProviderKind::Antigravity,
+            json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE",
+                "tool_calls": [run]}),
+            json!({"type": "GENERIC", "step_index": 2, "status": "DONE",
+                "content": "Command exited with code 0.\nNo output from the command."}),
+        ),
+    ];
+    for (client, row, result) in asked {
+        let mut bench = Bench::new(client);
+        bench.add(&lines(&[row]));
+        assert_eq!(bench.read(), ["Open Ran make deploy"], "{client:?}");
+        bench.add(&lines(&[result]));
+        assert_eq!(bench.read(), ["Ran make deploy"], "{client:?}");
+    }
+}
+
+#[test]
+fn antigravity_shows_the_file_before_it_confirms_the_changes() {
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    let edit = json!({"name":"edit_file", "args":{
+        "Path":"/work/app/src/parse.rs", "Target":"old", "Replacement":"new"}});
+    bench.add(&lines(&[
+        json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","tool_calls":[edit]}),
+        json!({"type":"GENERIC","step_index":2,"status":"RUNNING"}),
+    ]));
+    assert_eq!(bench.read(), ["Open Edited src/parse.rs"]);
+    bench.add(&lines(&[
+        json!({"type":"GENERIC","step_index":2,"status":"DONE"}),
+    ]));
+    assert_eq!(bench.read(), ["Edited src/parse.rs +1 -1\n-old\n+new"]);
 }
 
 #[test]
@@ -550,6 +693,7 @@ fn antigravity_tells_what_it_did() {
         "Edited new.md +2 -0\n+a\n+b",
         "Edited new.md\n+a\n+b",
         "Used search_web parsers\n Two results",
+        "Open Edited src/parse.rs",
         "Used Edit new.md\n!failed",
     ];
     assert_eq!(told(ProviderKind::Antigravity), expected);

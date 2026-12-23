@@ -2088,21 +2088,6 @@ async fn run_provider(
     config.auto_continue = autopilot.continue_turns;
     config.auto_followup &= autopilot.followup_turns;
     config.primer = autopilot.primer;
-    let settings = crate::swap::settings::Reader::start(
-        &config,
-        autopilot.approvals,
-        mission,
-        vapor_os::paths::local_client_home(),
-        |name| env::var(name).ok(),
-    )
-    .map_err(|error| format!("Vapor couldn't start reading session settings. {error}"))?;
-    let (initial, problems) = settings
-        .request()
-        .await
-        .map_err(|_| "Vapor couldn't read session settings.")?;
-    for problem in problems.iter().filter(|_| handover.is_none()) {
-        eprintln!("vapor: {problem}");
-    }
     let auto_review_scope = if task_id.is_some() {
         LaunchAutoReviewScope::Task {
             opted_out: !config.native_auto_review,
@@ -2113,21 +2098,32 @@ async fn run_provider(
     config.native_auto_review = resolve_native_auto_review(
         auto_review_scope,
         autopilot.approvals.is_some(),
-        initial.approvals.mode,
+        config.approvals.mode,
     );
-    config.approvals = initial.approvals.clone();
-    config.settings = Some((settings, initial));
-    if let Some(options) = &kept {
-        crate::rex::recovery::apply(&mut config, options)?;
-        // Saved restrictions still apply when the list permits follow-ups without approvals.
-        config.auto_followup &= crate::approvals::ApprovalMode::parse(&options.permissions)
-            == Some(crate::approvals::ApprovalMode::Auto);
-    }
+    let mut permissions = if let Some(options) = &kept {
+        crate::rex::recovery::apply(&mut config, options)?
+    } else {
+        crate::swap::settings::Permissions::default()
+    };
+    permissions.fixed = autopilot.approvals.or(permissions.fixed);
     let resume_work = if let Some(item) = &restore {
         crate::rex::recovery::claim(&client, &mut config, item).await?
     } else {
         false
     };
+
+    // Start with all the launch restrictions, including those restored by Rex.
+    let (permission_limit, problems) = config
+        .follow_settings(
+            permissions,
+            mission,
+            vapor_os::paths::local_client_home(),
+            |name| env::var(name).ok(),
+        )
+        .await?;
+    for problem in problems.iter().filter(|_| handover.is_none()) {
+        eprintln!("vapor: {problem}");
+    }
 
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
     let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
@@ -2142,7 +2138,7 @@ async fn run_provider(
     );
     let attach_task_id = task_id.map(str::to_owned);
     let limits = vapor_proto::session_approval::Limits {
-        permissions: match config.approvals.mode {
+        permissions: match permission_limit {
             crate::approvals::ApprovalMode::Auto => {
                 vapor_proto::session_approval::PermissionMode::Auto
             }

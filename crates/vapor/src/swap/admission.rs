@@ -33,6 +33,7 @@ pub(super) fn wait_for_replacement_admission(
     let mut last = Instant::now();
     let admitted_policy = gate.current();
     let mut starting = true;
+    let mut pending_output = None;
     let mut recap_escapes = 0u8;
     let mut last_recap_escape: Option<Instant> = None;
 
@@ -49,9 +50,17 @@ pub(super) fn wait_for_replacement_admission(
         }
         let remaining = deadline.saturating_duration_since(now).min(POLL_INTERVAL);
 
-        match rep.rx.recv_timeout(remaining) {
+        match pending_output
+            .take()
+            .map_or_else(|| rep.rx.recv_timeout(remaining), Ok)
+        {
             Ok(PtyEvent::Output(chunk)) => {
                 rep.absorb(&chunk, true);
+                // Only this startup frame can contain the previous login's
+                // refusal. A live limit menu or status still blocks admission.
+                rep.opening_history = (rep.provider == ProviderKind::Claude
+                    && vapor_vt::claude_limit_in_history(&rep.screen.visible_lines()))
+                .then(|| rep.screen.screen_epoch());
                 view = ScreenView::read(rep);
                 // A later clear must not turn an earlier choice, draft or
                 // working client into an interrupted startup.
@@ -93,6 +102,9 @@ pub(super) fn wait_for_replacement_admission(
 
         let now = Instant::now();
         rep.observe_launch_choice(gate, &view, 0);
+        if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
+            continue;
+        }
         let permitted = gate.if_current(admitted_policy, || {
             rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
             rep.answer_copy(now, view.account_copy.as_ref(), None);
