@@ -208,9 +208,16 @@ impl LivePty {
                     (Some(_), None) => false,
                     (None, _) => true,
                 };
-                let drawn = whole_frame && self.screen.redrawn() && (same || stood >= STANDS);
+                let whole = whole_frame && self.screen.redrawn();
+                let drawn = whole && (same || stood >= STANDS);
                 let left = !self.screen.alternate() || held.len() >= MOST_HELD;
                 if !drawn && !left && at < *until {
+                    // Codex asks where the cursor is, and draws nothing until it knows. So a
+                    // client that goes quiet too early gets its question to the terminal.
+                    if !whole && stood >= APPROVAL_REDRAW_SETTLE {
+                        let quiet = std::mem::take(held);
+                        host.write_all(&quiet).and_then(|()| host.flush())?;
+                    }
                     return Ok(false);
                 }
                 host.write_all(held).and_then(|()| host.flush())?;
