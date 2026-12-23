@@ -393,6 +393,66 @@ fn a_request_travels_once_and_brings_its_reply() {
 }
 
 #[test]
+fn the_feed_and_a_key_read_the_new_token_before_reporting_a_restart_refusal() {
+    for feed in [true, false] {
+        let (listener, at) = listener();
+        let mut daemon = link(at);
+        let token = Arc::new(std::sync::Mutex::new("before-restart"));
+        let source = token.clone();
+        daemon.token = Arc::new(move || Ok(source.lock().unwrap().to_string()));
+        let (into, from) = channel();
+        if feed {
+            daemon.listen(into);
+        } else {
+            daemon.ask(7, later(), into);
+        }
+        let (mut first, head, body) = accept(&listener);
+        assert!(head.contains("\r\nAuthorization: Bearer before-restart\r\n"));
+        // The new daemon already owns the socket when it replaces the token.
+        *token.lock().unwrap() = "person-token";
+        answer(&mut first, 401, "");
+        drop(first);
+        let retry = std::thread::spawn(move || {
+            let (mut socket, again, bytes) = accept(&listener);
+            is_from_this_screen(&again);
+            assert_eq!(again.lines().next(), head.lines().next());
+            assert_eq!(bytes, body);
+            if feed {
+                answer(&mut socket, 200, &all());
+            } else {
+                answer(&mut socket, 200, r#"{"result":"done"}"#);
+            }
+        });
+        if feed {
+            assert!(is_all(next(&from)));
+        } else {
+            assert_eq!(next(&from), FromDaemon::Reply(7, HomeReply::Done));
+        }
+        retry.join().unwrap();
+    }
+}
+
+#[test]
+fn a_second_401_or_a_first_403_ends_the_request() {
+    for (status, expected) in [(401, 2), (403, 1)] {
+        let (listener, at) = listener();
+        let (seen, requests) = channel();
+        let server = std::thread::spawn(move || {
+            for _ in 0..expected {
+                let (mut socket, ..) = accept(&listener);
+                seen.send(()).unwrap();
+                answer(&mut socket, status, "");
+            }
+        });
+        let (into, from) = channel();
+        link(at).ask(7, later(), into);
+        assert!(refusal(next(&from)).contains(&status.to_string()));
+        assert_eq!(requests.try_iter().count(), expected);
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn a_daemon_restart_after_accepting_a_start_gets_the_same_key_and_words() {
     let (listener, at) = listener();
     let (into, from) = channel();
@@ -428,10 +488,14 @@ fn a_reply_that_never_comes_becomes_a_refusal_and_nothing_is_sent_again() {
     let silent = accept(&listener);
     assert!(refusal(next(&from)).contains("may still have happened"));
 
-    // A connection that drops after the request is no reason to send it again.
-    link(at).ask(7, later(), into);
-    drop(accept(&listener));
-    assert!(refusal(next(&from)).contains("may still have happened"));
+    // Neither a lost response nor a broken one proves the action was refused.
+    for partial in ["", "HTTP/1.0 401 Unauthorized\r\n", "bad 401 reply\r\n\r\n"] {
+        link(at).ask(7, later(), into.clone());
+        let (mut socket, ..) = accept(&listener);
+        socket.write_all(partial.as_bytes()).unwrap();
+        drop(socket);
+        assert!(refusal(next(&from)).contains("may still have happened"));
+    }
     listener.set_nonblocking(true).unwrap();
     assert!(listener.accept().is_err(), "a request was sent twice");
     drop(silent);
