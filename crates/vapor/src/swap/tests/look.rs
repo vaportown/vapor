@@ -64,6 +64,8 @@ struct Session {
     start: Instant,
     now: u64,
     typing: bool,
+    /// Counts the keys and the pointer, as the session loop does.
+    input: u64,
     judged: Vec<(String, String)>,
 }
 
@@ -86,6 +88,7 @@ impl Session {
             start: Instant::now(),
             now: 0,
             typing: false,
+            input: 0,
             judged: Vec::new(),
         };
         session.draws(b"\x1b[?1049h");
@@ -122,7 +125,7 @@ impl Session {
             at,
             size: PANE,
             answering: self.approver.answering(at),
-            input: 0,
+            input: self.input,
             typing: self.typing,
         };
         if self.pty.look(&mut self.host, &view, occasion).unwrap() {
@@ -359,4 +362,49 @@ fn every_long_request_gets_a_look_of_its_own() {
         session.waits(1_000);
         session.draws(recorded.small);
     }
+}
+
+/// Codex asks where the cursor is at every new size, as in both of its recordings. It draws
+/// nothing before the answer has come or two seconds have passed.
+#[test]
+fn a_client_that_asks_its_terminal_before_it_draws_gets_an_answer() {
+    const ASKS: &[u8] = b"\x1b[6n";
+    let recorded = &RECORDED[1];
+    assert!(recorded.large.starts_with(ASKS));
+    let mut session = Session::new(recorded, ApprovalMode::Off);
+    session.waits(20);
+    session.draws(ASKS);
+    assert_eq!(session.host, ASKS, "at the large size");
+    session.redraws(&recorded.large[ASKS.len()..], LARGE);
+    session.host.clear();
+    assert_eq!(session.size(), SMALL);
+    session.draws(ASKS);
+    session.waits(500);
+    let asked = session.host.windows(ASKS.len()).any(|part| part == ASKS);
+    assert!(
+        asked,
+        "the client waits for the terminal, and the terminal has got no question"
+    );
+}
+
+/// Claude Code asks for every movement of the mouse over its pane, as in both of its recordings.
+#[test]
+fn a_mouse_that_moves_over_the_pane_starts_no_looks() {
+    let [recorded, ..] = &RECORDED;
+    let mut session = Session::new(recorded, ApprovalMode::Off);
+    session.waits(20);
+    session.redraws(recorded.large, LARGE);
+    session.redraws(recorded.small, SMALL);
+    assert!(session.offered().is_some());
+    let mut looks = 0;
+    for _ in 0..100 {
+        session.input += 1;
+        session.waits(100);
+        if session.size() == LARGE {
+            looks += 1;
+            session.redraws(recorded.large, LARGE);
+            session.redraws(recorded.small, SMALL);
+        }
+    }
+    assert_eq!(looks, 0, "while the mouse moved for ten seconds");
 }
