@@ -668,6 +668,36 @@ fn the_shade_in_the_list_is_behind_one_item() {
     }
 }
 
+// [settings.now]
+#[test]
+fn the_last_row_is_about_a_dim_switch_and_not_its_mark() {
+    for (cols, key) in [(40, "↵ off"), (54, "↵ off"), (80, "Enter turn off")] {
+        let mut screen = opened(sample::careful(), true, cols, 90);
+        let shown = text(&mut screen);
+        let pills = shown.lines().enumerate().filter_map(|(row, words)| {
+            let before = words.split_once("Settings")?.0;
+            Some((before.chars().count(), row))
+        });
+        let (col, row) = pills.last().unwrap();
+        let (col, row) = (col as u16, row as u16);
+        screen.input(Input::Tap { col, row }, 1_000);
+        let mut last = |downs: u64, ms| {
+            for down in 0..downs {
+                press(&mut screen, Code::Down, ms + down);
+            }
+            let shown = text(&mut screen);
+            let row = shown.lines().nth(89).unwrap().split_whitespace();
+            row.collect::<Vec<_>>().join(" ")
+        };
+        // The service holds this one, and the other waits for the switch above it.
+        assert_eq!(last(2, 2_000), "You can't change this here.");
+        assert_eq!(
+            last(4, 3_000),
+            format!("Also switch to another client {key}")
+        );
+    }
+}
+
 // [settings.first-run] [screen.guard]
 #[test]
 fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button() {
@@ -955,16 +985,18 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     };
     assert!(!requests(&before).is_empty());
     assert_eq!(requests(after), requests(&before));
-    assert_eq!(after.rows[after.target().unwrap()].y, mission.y);
+    // The list of logins has no shorter form, so the mission may go up into the empty rows.
+    let moved = mission.y - after.rows[after.target().unwrap()].y;
+    assert!(moved <= 1, "it moved by {moved} rows");
     assert!(
         after
             .rows
             .iter()
             .filter(main)
-            .any(|r| r.which == Which::Usage && r.key == "usage")
+            .any(|r| r.which == Which::Usage && r.key == "claude-b")
     );
     let text = Canvas::new(after, 60, &Theme::default()).grid.text();
-    for words in ["Pause", "Archive", "Claude B"] {
+    for words in ["Pause", "Archive", " clb "] {
         assert!(text.contains(words), "{words} missing\n{text}");
     }
 }
@@ -989,6 +1021,23 @@ fn a_few_sessions_stay_in_view_in_every_low_pane() {
         assert!(shown >= 4, "{shown} at {cols}x{rows}\n{text}");
         assert_eq!(text.contains("Allow once"), asked, "{cols}x{rows}\n{text}");
         assert!(text.contains("USAGE"), "{cols}x{rows}\n{text}");
+    }
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn a_mission_has_a_row_where_headings_just_got_tall() {
+    for (cols, logins) in [(60, 3), (104, 3), (80, 8)] {
+        for rows in 38..=50 {
+            let mut home = sample::busy();
+            home.needs.truncate(2);
+            home.sessions.truncate(5);
+            home.missions.truncate(1);
+            home.usage.logins.truncate(logins);
+            let mut screen = opened(home, true, cols, rows);
+            let shown = filled(screen.frame()).any(|row| row.key == "m0");
+            assert!(shown, "{cols}x{rows}\n{}", text(&mut screen));
+        }
     }
 }
 
@@ -1469,5 +1518,28 @@ fn the_last_closed_session_returns_to_the_prompt_without_sending() {
         screen.input(enter(), 4500);
         assert!(screen.effects().iter().any(|effect| matches!(effect,
             Effect::Ask(_, HomeRequest::Start {prompt, from: Some(_), ..}) if prompt == "Check the build")));
+    }
+}
+
+#[test]
+fn a_command_leads_from_the_prompt_to_the_closed_sessions() {
+    for (cols, rows) in [(40, 20), (54, 24), (80, 40), (240, 60)] {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        let mut ms = 1_000;
+        for letter in "/resume".chars() {
+            ms += 100;
+            press(&mut screen, Code::Char(letter), ms);
+        }
+        assert!(text(&mut screen).contains("/ COMMANDS"), "{cols}");
+        let asked = press(&mut screen, Code::Enter, 3_000);
+        let closed =
+            |effect: &Effect| matches!(effect, Effect::Ask(_, HomeRequest::FindClosed { .. }));
+        assert!(asked.iter().any(closed), "{cols}: {asked:?}");
+        assert_eq!((screen.focus, draft(&screen)), (Which::Sessions, "".into()));
+        assert!(text(&mut screen).contains("closed"), "{cols}");
+        for ms in [4_000, 5_000] {
+            press(&mut screen, Code::Esc, ms);
+        }
+        assert_eq!(screen.focus, Which::Prompt, "{cols}");
     }
 }

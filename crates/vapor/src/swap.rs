@@ -30,6 +30,7 @@ mod own_login;
 mod program_status;
 mod prompt;
 mod recap;
+mod renderer;
 mod renewal;
 pub(crate) mod running;
 mod selection;
@@ -701,6 +702,9 @@ struct LivePty {
     stop_screen: Cell<Option<Instant>>,
     /// The client refused a turn, and no complete frame has shown another at work since.
     refused: Cell<bool>,
+    /// Whether the client began with a question about trust that a person can decline and go
+    /// on. `None` until it shows that question, or its editor, a turn, or a limit.
+    declinable: Cell<Option<bool>>,
     /// How long a refusal must stand beside reported work before it is taken for the limit.
     limit_background_grace: Duration,
     reported: Option<ReportedStatuses>,
@@ -733,7 +737,7 @@ struct LivePty {
     login_lookup: Option<LoginLookup>,
     /// The conversation Vapor placed in this harness's profile for this launch to resume,
     /// so a launch the switch passes over can take it back.
-    placement: Option<claude::Placement>,
+    placement: Vec<claude::Placement>,
     /// The Claude conversation this launch's command line resumes or forks: the one the
     /// client's copy question is about.
     resumed: Option<String>,
@@ -911,6 +915,7 @@ impl LivePty {
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
+        renderer::only_one(&mut cmd, spec);
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
         let notice = wish::nothing_else_decides(&mut cmd, spec, provider);
         identity.apply(&mut cmd);
@@ -949,7 +954,11 @@ impl LivePty {
                 index_metadata,
             },
         )?;
-        let opens = provider == ProviderKind::Claude && claude::opens_conversation(&spec.argv);
+        let opens = match provider {
+            ProviderKind::Claude => claude::opens_conversation(&spec.argv),
+            ProviderKind::Codex => codex::only_opens(&spec.argv),
+            ProviderKind::Antigravity => false,
+        };
         pty.opening_history = opens.then_some(0);
         pty.launch_notice = notice;
         Ok(pty)
@@ -1169,6 +1178,7 @@ impl LivePty {
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
             refused: Cell::new(false),
+            declinable: Cell::new(None),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -1184,7 +1194,7 @@ impl LivePty {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
-            placement: None,
+            placement: Vec::new(),
             redraw_restore: None,
             resumed: None,
             forks: false,
@@ -1622,22 +1632,20 @@ impl LivePty {
             None
         } else if view.model_change {
             Some(ScreenQuestion::Permission(
-                "This model is unavailable. Review the change in the Codex terminal.",
+                "This model is unavailable. Review the change in the Codex terminal.".into(),
             ))
-        } else if view.folder_question.is_some() {
-            Some(ScreenQuestion::Permission(
-                "Asking whether to work in this folder",
-            ))
+        } else if let Some(question) = &view.folder_question {
+            Some(ScreenQuestion::Permission(folder_request(question).into()))
         } else if view.account_copy.is_some() {
             Some(ScreenQuestion::Permission(
-                "Asking whether to copy this conversation from another account",
+                "Asking whether to copy this conversation from another account".into(),
             ))
         } else if view.menu
             // A report that names the wait says more. Claude Code's "dialog open" doesn't.
             && (self.reported.as_ref())
                 .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
         {
-            Some(ScreenQuestion::Permission("Waiting for your answer"))
+            Some(ScreenQuestion::Permission("Waiting for your answer".into()))
         } else {
             None
         }
@@ -1668,15 +1676,15 @@ impl LivePty {
         } else {
             approval
         };
-        tracker.sync_permission(question, approval, drawn);
+        tracker.sync_permission(question.clone(), approval, drawn);
         if self.native_status {
             return Ok(());
         }
         if let Some(question) = question
             && approval.is_none()
         {
-            let notice = TerminalNotice::Question(question.message());
-            if *last != Some(notice) && tracker.hold_kind() == Some(question.kind()) {
+            let notice = TerminalNotice::Question(question.message().to_owned());
+            if last.as_ref() != Some(&notice) && tracker.hold_kind() == Some(question.kind()) {
                 emit_osc_force(host_out, ProgramStatus::Blocked, question.message(), last)?;
                 *last = Some(notice);
             }
@@ -1972,13 +1980,22 @@ impl LivePty {
 
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
-        if self.only_opened()
-            && state == ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
-            && vapor_vt::claude_limit_in_history(&self.screen.visible_lines())
-        {
-            return ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox);
+        if !self.only_opened() {
+            return state;
         }
-        state
+        match state {
+            ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+                if vapor_vt::claude_limit_in_history(&self.screen.visible_lines()) =>
+            {
+                ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
+            }
+            ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+                if vapor_vt::codex_limit_in_history(&self.screen.visible_lines()) =>
+            {
+                ScreenClassification::Codex(CodexState::EmptyInputBox)
+            }
+            _ => state,
+        }
     }
 
     fn delivery_refusal(&self, typed: bool, entered: bool) -> Option<PromptDelivery> {
@@ -2145,13 +2162,14 @@ impl LivePty {
     }
 
     fn kill_and_reap(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        renderer::hang_up(&mut *self.child);
+        renderer::wait_for_end(&mut *self.child, Instant::now() + END_GRACE);
     }
 
-    /// Ends the client out of sight, within [`END_GRACE`]. What it prints then, and how it
-    /// ends, is no part of the session.
+    /// Ends the client out of sight. What it prints then, and how it ends, is no part of the
+    /// session.
     fn end(self) {
+        let until = renderer::patience(self.provider, self.started, Instant::now(), END_GRACE);
         let Self {
             mut child,
             rx,
@@ -2159,20 +2177,9 @@ impl LivePty {
             master,
             ..
         } = self;
-        if matches!(child.try_wait(), Ok(None)) {
-            // This killer only hangs up.
-            let _ = child.clone_killer().kill();
-        }
+        renderer::hang_up(&mut *child);
         std::thread::spawn(move || {
-            let until = Instant::now() + END_GRACE;
-            while matches!(child.try_wait(), Ok(None)) {
-                if Instant::now() >= until {
-                    let _ = child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = child.wait();
+            renderer::wait_for_end(&mut *child, until);
             // Its output needs a reader until here, or it could wait forever to print. And a
             // terminal that closes sends an Enter, which a client could still take.
             drop((rx, writer, master));
@@ -2187,9 +2194,9 @@ impl LivePty {
     fn take_back(&mut self, cwd: &str, ended: SystemTime) -> Vec<CopyTakenBack> {
         let mut left = Vec::new();
         left.extend(self.take_back_copy(cwd, ended));
-        if let Some(placement) = self.placement.take() {
-            // A placement the client changed stays; so does the copy it moved aside.
-            left.extend(placement_kept(&placement, self.started_at));
+        // A placement the client changed stays; so does the copy it moved aside.
+        for placement in std::mem::take(&mut self.placement).iter().rev() {
+            left.extend(placement_kept(placement, self.started_at));
         }
         left
     }
@@ -2225,14 +2232,18 @@ impl LivePty {
     }
 }
 
+/// The conversation that a file of Claude Code or Codex belongs to, by the file's name.
+fn conversation_in(file: &Path) -> Option<&str> {
+    let name = file.file_stem()?.to_str()?;
+    codex::conversation_of(file).or(claude::is_conversation_id(name).then_some(name))
+}
+
 /// Takes back `placement`, made at `at`, and returns its record when it stays.
 fn placement_kept(placement: &claude::Placement, at: SystemTime) -> Option<CopyTakenBack> {
     let claude::Undone::Kept(_) = claude::undo_placement(placement) else {
         return None;
     };
-    // Claude Code's file has the conversation's ID as its name. Codex's name ends with it.
-    let name = placement.path.file_stem()?.to_str()?;
-    let id = name.get(name.len().checked_sub(36)?..)?;
+    let id = conversation_in(&placement.path)?;
     Some(CopyTakenBack {
         from_id: id.to_owned(),
         to_id: None,
@@ -2688,8 +2699,11 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// Taken by the next launch.
     next_conversation: RefCell<NextConversation>,
     /// The conversation the last spawn spec placed for its launch to resume.
-    placed: RefCell<Option<claude::Placement>>,
+    placed: RefCell<Vec<claude::Placement>>,
     pending_carries: RefCell<Vec<claude::StagedTreeCopy>>,
+    /// A client of this session asked about trust in a way that a person can decline and go
+    /// on. Only they know what they said, so the next client's question is theirs too.
+    declinable: Cell<bool>,
     transport: Arc<T>,
     releases: RefCell<Vec<JoinHandle<()>>>,
     // The login list read after acquiring a replacement also locates Claude's copies.
@@ -2732,6 +2746,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     chosen: RefCell<running::Kept>,
     /// The permission mode of the session.
     held: RefCell<mode::Held>,
+    /// Whether the session's last Claude Code drew in fullscreen.
+    fullscreen: Cell<Option<bool>>,
     /// What a session of this computer locks while it starts its next client.
     turns: Option<PathBuf>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
@@ -2759,13 +2775,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         Self {
             config,
+            declinable: Cell::new(false),
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
             tried: RefCell::new(None),
             copied: RefCell::new(None),
             fork: RefCell::new(None),
             next_conversation: RefCell::default(),
-            placed: RefCell::new(None),
+            placed: RefCell::default(),
             pending_carries: RefCell::new(Vec::new()),
             transport,
             releases: RefCell::default(),
@@ -2800,6 +2817,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             follower: RefCell::default(),
             chosen: RefCell::default(),
             held: RefCell::default(),
+            fullscreen: Cell::default(),
             turns: None,
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
@@ -3367,7 +3385,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(mode) = mode::on_screen(active.provider, &lines) {
             self.held.borrow_mut().shown(mode);
         }
-        if active.provider == ProviderKind::Claude && running::border_says_ultracode(&lines) {
+        if active.provider != ProviderKind::Claude {
+            return;
+        }
+        self.fullscreen.set(Some(active.modes.alt_screen));
+        if running::border_says_ultracode(&lines) {
             let mut kept = self.kept.borrow_mut();
             kept.entry(active.provider).or_default().ultracode_is_on();
         }
@@ -3642,13 +3664,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
-        let allowed_folders = allowed_folders(active.provider, &self.config.cwd);
-        let mut answerer = FolderAnswerer::new(
-            self.config.auto_approve_folder && !adopted,
-            allowed_folders.clone(),
-            active.started,
-            self.config.pace,
-        );
+        let own = session_folders(&self.config.cwd);
+        let asks = self.config.auto_approve_folder && !adopted;
+        let mut answerer = FolderAnswerer::new(asks, own.folders, active.started, self.config.pace)
+            .for_repositories(own.roots)
+            .for_trusted(
+                asks.then(|| self.trusted_elsewhere(active.provider, own.other_roots))
+                    .flatten(),
+            );
         let first_start = active.started;
         // Codex draws an idle editor before it has configured the session.
         // Enter on that screen queues even a /btw command as a follow-up.
@@ -3872,6 +3895,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             keys: last_work_input,
                             selection: limit_turns
                                 .first(before_typing, approver.menu_input_start()),
+                            drafted: router.has_draft(),
                         });
                     }
                     // A complete quota screen replaces any permission request, even
@@ -3900,7 +3924,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                         LimitHold::Keep(reason) => {
-                            if tracker.hold_kind().is_none() {
+                            if tracker.hold_kind().is_none() && park.is_some() {
                                 tracker.set_hold(Some(Status::needs_you(
                                     AttentionKind::Limit,
                                     rotation_failed_headline(
@@ -3987,6 +4011,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 keys: last_work_input,
                                 selection: limit_turns
                                     .first(before_typing, approver.menu_input_start()),
+                                drafted: router.has_draft(),
                             });
                             if active.screen.frame_complete()
                                 && active.screen.drawn_since_resize()
@@ -4008,7 +4033,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     }
                                 }
                                 LimitHold::Keep(reason) => {
-                                    if tracker.hold_kind().is_none() {
+                                    if tracker.hold_kind().is_none() && park.is_some() {
                                         tracker.set_hold(Some(Status::needs_you(
                                             AttentionKind::Limit,
                                             rotation_failed_headline(
@@ -4085,7 +4110,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             // A single Enter can retry a parked refusal. All other input
-            // leaves the original client in charge.
+            // leaves the original client in charge until the person has left.
             if let Some(waiting) = &mut park
                 && input.current()
             {
@@ -4096,8 +4121,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let reserve = waiting.reserve_enter(&view, &active, input);
                 let changed = waiting.watch.changed(now, &self, &active.account);
                 if !reserve && waiting.generation != input.generation {
-                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
-                    self.own_wait.take();
+                    limit.walked = false;
                     attempts = Default::default();
                     park = None;
                 } else if !reserve && self.own_ready(now) {
@@ -4147,15 +4171,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 {
                     if reserve {
                         limit.reserve_at = Some((input.generation, view.classification));
-                        if let Some(first) = &mut limit_input {
-                            first.selection = input.generation;
-                        }
-                        if let Some(first) = &mut limit.codex_limit {
-                            first.generation = input.generation;
-                        }
-                        if active.provider == ProviderKind::Antigravity {
-                            agy_limit.generation = Some(input.generation);
-                        }
+                        limit::set_aside_keys(
+                            input.generation,
+                            active.provider,
+                            &mut limit_input,
+                            &mut limit,
+                            &mut agy_limit,
+                        );
                     }
                     park = None;
                     limit.walked = false;
@@ -4306,21 +4328,50 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None => transcript_limit.map(|failure| (failure.summary, Some(failure.id))),
                 Some(_) => None,
             };
-            // Vapor leaves a limit to the person who types at it. Once they stop, nothing goes on
-            // without them, so say that the session waits.
-            let typing = router
-                .since_last_typed()
-                .is_some_and(|ago| ago < self.config.pace.idle_settle);
-            if let Some(reason) = screen_limit.filter(|_| !untouched && !typing && !warning)
+            // Vapor leaves a limit to the person who types at it. When they have left and the
+            // editor is empty, the session goes on by itself again.
+            if let Some(quiet) = router.since_last_typed()
+                && !warning
+                && park.is_none()
                 && rotation.phase() == RotationPhase::Running
-                && !limit.walked
-                && !limit.redeemed
-                && tracker.hold_kind().is_none()
+                && (!untouched || parked_transcript_failure.is_some())
+                && active.screen.frame_complete()
+                && active.screen.drawn_since_resize()
+                && active.output_current()
             {
-                tracker.set_hold(Some(Status::needs_you(
-                    AttentionKind::Limit,
-                    format!("{reason}. Vapor keeps this login, because you typed in the session."),
-                )));
+                let free = limit::nothing_typed(&active, &view, &router, limit_input);
+                if free && quiet >= self.config.pace.person_left {
+                    limit::set_aside_keys(
+                        input_at_detection,
+                        active.provider,
+                        &mut limit_input,
+                        &mut limit,
+                        &mut agy_limit,
+                    );
+                    router.forget_draft_at(input_at_detection);
+                    parked_transcript_failure = None;
+                    suppressed_limit_epoch = None;
+                } else if (screen_limit.is_some() || !free && limit.reported)
+                    && quiet >= self.config.pace.idle_settle
+                    && !limit.walked
+                    && !limit.redeemed
+                    && tracker
+                        .hold_kind()
+                        .is_none_or(|kind| kind == AttentionKind::Limit)
+                {
+                    // Text in the editor hides the limit from the reading of the screen.
+                    let reason = screen_limit.unwrap_or("Usage limit reached");
+                    let next = if free {
+                        "Vapor goes on by itself a minute after your last key."
+                    } else {
+                        self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
+                        vapor_proto::KEPT_BY_TEXT
+                    };
+                    tracker.set_hold(Some(Status::needs_you(
+                        AttentionKind::Limit,
+                        format!("{reason}. {next}"),
+                    )));
+                }
             }
             if rotation.phase() == RotationPhase::Running
                 && !limit.redeemed
@@ -4970,9 +5021,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if active.provider == ProviderKind::Antigravity {
                         if matches!(delivery, SwitchDelivery::RecheckLog) {
                             agy_limit.writer_seen = true;
-                        } else {
+                        } else if selection.current() {
                             // An identical redraw, even split by a resize,
-                            // cannot undo input or recorded progress.
+                            // cannot undo recorded progress.
                             agy_limit.generation = None;
                         }
                     }
@@ -5758,7 +5809,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     _ => {}
                 }
             }
-            let verifying_handoff = active.keeper.is_some();
+            let verifying_handoff = active
+                .keeper
+                .as_ref()
+                .is_some_and(|keep| !keep.unsent() || !router.has_draft());
             if std::mem::take(&mut active.screen_reset) {
                 tracker.forget_base();
             }
@@ -6525,22 +6579,65 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         misses.push((label, miss));
     }
 
+    /// Which of `roots` the person trusts on a login of this client, as the client itself
+    /// keeps it. The logins and their records are read on a thread of their own. `None` when
+    /// there is nothing to look up.
+    fn trusted_elsewhere(
+        &self,
+        provider: ProviderKind,
+        roots: Vec<String>,
+    ) -> Option<mpsc::Receiver<Vec<String>>> {
+        // Antigravity asks about the folder only.
+        if roots.is_empty() || provider == ProviderKind::Antigravity {
+            return None;
+        }
+        let transport = Arc::clone(&self.transport);
+        let (found, trusted) = mpsc::channel();
+        std::thread::spawn(move || {
+            let logins = transport.list_accounts().unwrap_or_default();
+            // `None` is the folder that the client finds by itself.
+            let mut folders: Vec<Option<PathBuf>> = logins
+                .iter()
+                .filter(|login| login.provider == provider)
+                .map(|login| login.config_dir.as_deref().filter(|dir| !dir.is_empty()))
+                .map(|dir| dir.map(PathBuf::from))
+                .collect();
+            folders.push(None);
+            folders.sort();
+            folders.dedup();
+            let home = vapor_os::paths::local_client_home();
+            let mut all = Vec::new();
+            for folder in folders {
+                all.extend(vapor_providers::folder_trust::trusted(
+                    provider,
+                    folder.as_deref(),
+                    home.as_deref(),
+                    &roots,
+                ));
+            }
+            let _ = found.send(all);
+        });
+        Some(trusted)
+    }
+
     fn admit_replacement(
         &self,
         rep: &mut LivePty,
         wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
-        let folders = allowed_folders(rep.provider, &self.config.cwd);
+        let own = session_folders(&self.config.cwd);
         wait_for_replacement_admission(
             rep,
             self.config.admission_timeout,
             &self.approval_control,
             FolderAnswerer::new(
-                self.config.auto_approve_folder,
-                folders,
+                self.config.auto_approve_folder && !self.declinable.get(),
+                own.folders,
                 Instant::now(),
                 self.config.pace,
-            ),
+            )
+            .for_repositories(own.roots)
+            .for_trusted(self.trusted_elsewhere(rep.provider, own.other_roots)),
             wanted,
         )
     }
@@ -6720,7 +6817,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && let Some(file) = self.turns.clone()
                         && router
                             .since_last_typed()
-                            .is_none_or(|ago| ago >= turn::AT_THE_PANE)
+                            .is_none_or(|ago| ago >= self.config.pace.person_left)
                     {
                         turn = active.ask_at_limit(
                             host_out,
@@ -6979,6 +7076,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     };
 
+                    if active.declinable.get() == Some(true) {
+                        self.declinable.set(true);
+                    }
                     // The old client goes on in the pane meanwhile. Typing there ends the start.
                     let admission = self.admit_replacement(&mut rep, || {
                         active
@@ -7237,16 +7337,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 submission,
                             };
                         }
-                        if (stopped || limited)
-                            && let Some(mut blocked) = delivery.blocked(&active.account.label, paid)
-                        {
-                            if stopped {
-                                blocked.note_skipped_prompts(keep.rest.make_contiguous(), 2);
+                        if stopped {
+                            if keep.stopped(delivery, active, Instant::now())
+                                == keeper::Update::Notice
+                            {
+                                active.reported = None;
                             }
-                            active.reported = None;
-                            active.blocked_handoff = Some(blocked);
-                        }
-                        if !stopped {
+                        } else {
+                            if limited
+                                && let Some(blocked) = delivery.blocked(&active.account.label, paid)
+                            {
+                                active.reported = None;
+                                active.blocked_handoff = Some(blocked);
+                            }
                             active.keeper = Some(Box::new(keep));
                         }
                         if stopped && let Some(bundle) = &staged {
@@ -7671,10 +7774,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             Err(err) => {
                 self.pending_carries.borrow_mut().clear();
-                if let Some(kept) =
-                    placement.and_then(|placement| placement_kept(&placement, SystemTime::now()))
-                {
-                    self.record_left(&lease.account_id, lease.provider, kept);
+                for placement in placement.iter().rev() {
+                    if let Some(kept) = placement_kept(placement, SystemTime::now()) {
+                        self.record_left(&lease.account_id, lease.provider, kept);
+                    }
                 }
                 Err(err)
             }
@@ -7897,14 +8000,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let source = had.map_or_else(|| Ok(target.clone()), |had| profile(&had))?;
         let (id, now) = (&resume.id, now_secs());
         let project = project_of(&source, id, &self.config.cwd);
-        let placement = if client == ProviderKind::Codex {
-            vapor_providers::codex::place_conversation(&source, &target, id, now)?
+        let mut placed = if client == ProviderKind::Codex {
+            codex::place_conversation(&source, &target, id, now)?
         } else {
-            claude::place_conversation(&source, &target, &project, id, now)?
+            vec![claude::place_conversation(
+                &source, &target, &project, id, now,
+            )?]
         };
-        if placement.wrote.is_some() {
-            self.placed.replace(Some(placement));
-        }
+        placed.retain(|placement| placement.wrote.is_some());
+        self.placed.borrow_mut().append(&mut placed);
         if client == ProviderKind::Codex {
             return Ok(());
         }
@@ -8064,7 +8168,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
             && vapor_providers::mode::left_open(account.provider, &extra);
-        self.placed.replace(None);
+        self.placed.borrow_mut().clear();
         self.pending_carries.borrow_mut().clear();
         // A later launch gets the conversation from the switch. What Claude resumes without
         // a restore is placed below, where its options are complete.
@@ -8256,6 +8360,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .map(|(_, v)| std::ffi::OsString::from(v))
             .or_else(|| std::env::var_os("HOME"))
             .filter(|h| !h.is_empty());
+        renderer::keep(&mut spec, account.provider, self.fullscreen.get());
         // The primer looks at the settings that this brings up to date.
         vapor_providers::sharing::apply(account, &mut spec);
         if self.config.primer {
@@ -8400,30 +8505,7 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
             }
         }
         if provider == ProviderKind::Codex {
-            if matches!(
-                arg.as_str(),
-                "-m" | "--model"
-                    | "-c"
-                    | "--config"
-                    | "-s"
-                    | "--sandbox"
-                    | "-a"
-                    | "--ask-for-approval"
-                    | "-p"
-                    | "--profile"
-                    | "-C"
-                    | "--cd"
-                    | "-i"
-                    | "--image"
-                    | "--add-dir"
-                    | "--enable"
-                    | "--disable"
-                    | "--local-provider"
-                    | "--remote"
-                    | "--remote-auth-token-env"
-                    | "--env"
-                    | "--color"
-            ) {
+            if codex::takes_value(arg) {
                 out.extend_from_slice(args.get(i..i + 2)?);
                 i += 2;
                 continue;
@@ -8695,6 +8777,15 @@ impl ScreenView {
                 && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
             mode: mode::on_screen(pty.provider, &lines),
         };
+        if pty.declinable.get().is_none() {
+            let declinable = vapor_vt::trust_can_be_declined(provider, &lines);
+            if declinable
+                || screen_status(classification).is_some()
+                || is_limit_state(classification).is_some()
+            {
+                pty.declinable.set(Some(declinable));
+            }
+        }
         let known = view.approval.is_some()
             || view.folder_question.is_some()
             || view.account_copy.is_some()
@@ -8724,49 +8815,87 @@ fn screen_status(cls: ScreenClassification) -> Option<Status> {
     }
 }
 
-/// The folders a launch question may be answered for; see [`allowed_folders_in`].
-fn allowed_folders(provider: ProviderKind, cwd: &str) -> Vec<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    allowed_folders_in(provider, cwd, home.as_deref())
+/// What Claude Code says under the folder it asks about. It is as true of the other clients.
+const RUNS_CODE: &str = "Files here can run code without asking.";
+
+/// A launch question as the person reads it away from the terminal: what an answer covers,
+/// where the session works, and what the answer allows.
+fn folder_request(question: &FolderQuestion) -> String {
+    let asks = match (&question.repository, &question.folder) {
+        (Some(root), Some(folder)) => {
+            format!("Trust the repository {root}? This session works in {folder}.")
+        }
+        (Some(root), None) => format!("Trust the repository {root}?"),
+        (None, Some(folder)) => format!("Trust the folder {folder}?"),
+        (None, None) => "Trust this folder?".to_owned(),
+    };
+    format!("{asks} {RUNS_CODE}")
 }
 
-/// The session's folder in every spelling a client may print: as given and resolved. For
-/// Codex, which saves its answer for the repository the folder belongs to, also that
-/// repository's root, unless the root is the home folder, a folder above it or the
-/// filesystem root: a home folder kept in git is not a project, and answering for it would
-/// answer for everything.
-fn allowed_folders_in(provider: ProviderKind, cwd: &str, home: Option<&Path>) -> Vec<String> {
-    let mut folders = vec![cwd.to_string()];
-    let mut add = |path: &Path| {
+/// What a launch question about a session's folder may name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SessionFolders {
+    /// The folder in every spelling a client may print: as given and resolved.
+    folders: Vec<String>,
+    /// The folder once more, for a client that calls it a repository.
+    roots: Vec<String>,
+    /// Repositories around it. An answer needs a login of the same client that trusts the
+    /// root. Work in the folder is no reason: a client also works after a person's no.
+    other_roots: Vec<String>,
+}
+
+/// What a launch question may name; see [`session_folders_in`].
+fn session_folders(cwd: &str) -> SessionFolders {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    session_folders_in(cwd, home.as_deref())
+}
+
+/// The session's folder, and the repositories it belongs to. In a subfolder and in a
+/// worktree, Claude Code and Codex save their answer for the repository's root. The home
+/// folder, a folder above it, and the filesystem root are never such a root: a home folder
+/// kept in git is not a project, and answering for it would answer for everything.
+fn session_folders_in(cwd: &str, home: Option<&Path>) -> SessionFolders {
+    let add = |list: &mut Vec<String>, path: &Path| {
         let text = path.to_string_lossy().into_owned();
-        if !folders.contains(&text) {
-            folders.push(text);
+        if !list.contains(&text) {
+            list.push(text);
         }
+    };
+    let home = home.map(|home| std::fs::canonicalize(home).unwrap_or_else(|_| home.into()));
+    // The home folder, anything above it, and the filesystem root.
+    let too_wide = |root: &Path| {
+        root.parent().is_none()
+            || home.as_deref().is_some_and(|home| {
+                home.starts_with(root)
+                    || std::fs::canonicalize(root).is_ok_and(|real| home.starts_with(real))
+            })
     };
     let given = PathBuf::from(cwd);
     let resolved = std::fs::canonicalize(&given).ok();
+    let mut own = SessionFolders {
+        folders: vec![cwd.to_string()],
+        ..SessionFolders::default()
+    };
     if let Some(resolved) = &resolved {
-        add(resolved);
+        add(&mut own.folders, resolved);
     }
-    if provider == ProviderKind::Codex {
-        let home = home.map(|home| std::fs::canonicalize(home).unwrap_or_else(|_| home.into()));
-        // The home folder, anything above it, and the filesystem root.
-        let too_wide = |root: &Path| {
-            root.parent().is_none()
-                || home.as_deref().is_some_and(|home| {
-                    home.starts_with(root)
-                        || std::fs::canonicalize(root).is_ok_and(|real| home.starts_with(real))
-                })
-        };
-        for base in std::iter::once(&given).chain(resolved.as_ref()) {
-            if let Some(root) = base.ancestors().find(|dir| dir.join(".git").exists())
-                && !too_wide(root)
-            {
-                add(root);
+    // It can become a repository while the session runs.
+    if !too_wide(&given) {
+        own.roots.clone_from(&own.folders);
+    }
+    for base in std::iter::once(&given).chain(&resolved) {
+        for root in vapor_providers::folder_trust::repository_roots(base) {
+            if too_wide(&root) {
+                continue;
+            }
+            for root in std::iter::once(root.clone()).chain(std::fs::canonicalize(&root)) {
+                if !own.folders.iter().any(|folder| Path::new(folder) == root) {
+                    add(&mut own.other_roots, &root);
+                }
             }
         }
     }
-    folders
+    own
 }
 
 /// Finds the unique root conversation file held open for writing by `pid` or its descendants.
@@ -10192,6 +10321,8 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
 struct LimitInput {
     keys: u64,
     selection: u64,
+    /// Whether text of the person stood in the editor before the limit covered it.
+    drafted: bool,
 }
 
 /// A session that found no harness to take over at its limit, waiting to walk the pool
@@ -10488,10 +10619,10 @@ fn osc_status_for_screen(cls: ScreenClassification) -> Option<ProgramStatus> {
 
 /// The terminal also uses Blocked for limits and handoffs. Only withdraw
 /// permission notices when a menu leaves the screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TerminalNotice {
     Status(ProgramStatus),
-    Question(&'static str),
+    Question(String),
     Approval,
 }
 
@@ -10880,6 +11011,7 @@ mod tests {
     mod continuity;
     mod inbox;
     mod limit_record;
+    mod renderer;
     mod reopen;
     mod replies;
     mod second_look;
@@ -11690,6 +11822,37 @@ mod tests {
         assert_eq!(LimitLatch::default().read(limit, 0), LimitHold::Leave);
     }
 
+    /// Room on a login doesn't end this wait. The daemon hides a session at its limit from the
+    /// queue while no login has room.
+    #[test]
+    fn a_stopped_switch_waits_for_the_person_and_not_for_usage() {
+        let id = SessionId("stopped".into());
+        let mut tracker = StatusTracker::new(id, Instant::now(), Pace::default());
+        LimitLatch::default()
+            .stop_switch(CHANGED_REQUEST, 0, false, &mut tracker, &mut io::sink())
+            .unwrap();
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Error));
+    }
+
+    /// The menu takes every key, so a letter there leaves no text behind.
+    #[test]
+    fn a_letter_at_the_limit_menu_is_no_draft() {
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        let view = ScreenView::read(&pty);
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        router.forward(b"x");
+        for drafted in [false, true] {
+            let first = LimitInput {
+                keys: 0,
+                selection: 0,
+                drafted,
+            };
+            let nothing = limit::nothing_typed(&pty, &view, &router, Some(first));
+            assert_eq!(nothing, !drafted);
+        }
+    }
+
     #[test]
     fn only_an_enter_that_submits_a_drafted_turn_away_from_a_limit_counts() {
         let submits = |chunks: &[&[u8]], at_limit: bool| {
@@ -12336,6 +12499,83 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_question_tells_the_person_what_an_answer_covers() {
+        let ask = |repository: Option<&str>, folder: Option<&str>| {
+            folder_request(&FolderQuestion {
+                provider: vapor_vt::ProviderKind::ClaudeCode,
+                folder: folder.map(str::to_owned),
+                repository: repository.map(str::to_owned),
+                selected: 0,
+                accept: 1,
+                choice_count: 2,
+            })
+        };
+        assert_eq!(
+            ask(Some("/src/app"), Some("/trees/one")),
+            "Trust the repository /src/app? This session works in /trees/one. Files here can run \
+             code without asking."
+        );
+        assert_eq!(
+            ask(Some("/src/app"), None),
+            "Trust the repository /src/app? Files here can run code without asking."
+        );
+        assert_eq!(
+            ask(None, Some("/src/app")),
+            "Trust the folder /src/app? Files here can run code without asking."
+        );
+        assert_eq!(
+            ask(None, None),
+            "Trust this folder? Files here can run code without asking."
+        );
+    }
+
+    /// Both clients can go on after a no: Claude Code without the repository, Codex with the
+    /// folder's settings off. The editor that follows says nothing about the answer.
+    #[test]
+    fn a_client_that_began_with_a_question_to_decline_is_remembered() {
+        use vapor_vt::samples::{
+            CLAUDE_FOLDER_QUESTION, CLAUDE_IDLE, CLAUDE_LIMIT_MENU, CLAUDE_REPOSITORY_QUESTION,
+            CODEX_FOLDER_QUESTION, CODEX_WORKING,
+        };
+        const BLANK: &str = "\x1b[2J\x1b[H";
+        let again = CLAUDE_REPOSITORY_QUESTION
+            .replace("No, exit", "No, continue without trusting the repository");
+        let restricted = CODEX_FOLDER_QUESTION.replace("Trust and continue", "Open restricted");
+        assert_ne!(restricted, CODEX_FOLDER_QUESTION);
+        for (provider, first, declinable) in [
+            (ProviderKind::Claude, BLANK, false),
+            (ProviderKind::Claude, CLAUDE_FOLDER_QUESTION, false),
+            (ProviderKind::Claude, CLAUDE_REPOSITORY_QUESTION, false),
+            (ProviderKind::Claude, again.as_str(), true),
+            (ProviderKind::Codex, BLANK, false),
+            (ProviderKind::Codex, CODEX_FOLDER_QUESTION, false),
+            (ProviderKind::Codex, restricted.as_str(), true),
+        ] {
+            let later = match provider {
+                ProviderKind::Codex => [CODEX_WORKING, restricted.as_str()],
+                _ => [CLAUDE_IDLE, CLAUDE_LIMIT_MENU],
+            };
+            let (mut pty, _reader, _, _) = idle_handoff_client();
+            pty.provider = provider;
+            pty.declinable.set(None);
+            pty.draw(first.as_bytes());
+            let view = ScreenView::read(&pty);
+            assert_eq!(
+                view.folder_question.is_some(),
+                !declinable && first != BLANK,
+                "{first}"
+            );
+            assert_eq!(pty.declinable.get(), declinable.then_some(true), "{first}");
+            // What comes later changes nothing, whatever a conversation says.
+            for frame in later {
+                pty.draw(frame.as_bytes());
+                let _ = ScreenView::read(&pty);
+                assert_eq!(pty.declinable.get(), Some(declinable), "{first}");
+            }
+        }
+    }
+
+    #[test]
     fn the_launch_question_is_answered_for_the_sessions_folder_and_little_else() {
         // The home folder sits one level down, so the test owns the folder above it too.
         let _root = unique_temp_dir("allowed-folders");
@@ -12346,43 +12586,52 @@ mod tests {
         fs::create_dir_all(&below).unwrap();
         fs::create_dir_all(repo.join(".git")).unwrap();
         let text = |path: &Path| path.to_string_lossy().into_owned();
-        let cwd = text(&below);
+        let folders = |cwd: &Path| session_folders_in(&text(cwd), Some(&home));
+        // Its own folder may be called a repository, which it can also become later.
+        let only = |cwd: &Path| SessionFolders {
+            folders: vec![text(cwd)],
+            roots: vec![text(cwd)],
+            other_roots: Vec::new(),
+        };
+        let with = |cwd: &Path, roots: &[&Path]| SessionFolders {
+            other_roots: roots.iter().map(|root| text(root)).collect(),
+            ..only(cwd)
+        };
 
-        // Claude Code and Antigravity ask about the folder itself, never about a parent.
-        for provider in [ProviderKind::Claude, ProviderKind::Antigravity] {
-            assert_eq!(
-                allowed_folders_in(provider, &cwd, Some(&home)),
-                vec![cwd.clone()],
-                "{provider:?}"
-            );
-        }
-        // Codex saves its answer for the repository the folder belongs to.
-        assert_eq!(
-            allowed_folders_in(ProviderKind::Codex, &cwd, Some(&home)),
-            vec![cwd.clone(), text(&repo)]
-        );
+        // The folder alone is no reason to answer for the repository around it.
+        assert_eq!(folders(&below), with(&below, &[&repo]));
+        // The root of a repository is the session's own folder.
+        assert_eq!(folders(&repo), only(&repo));
+
+        // A worktree beside the repository belongs to the repository's root too.
+        let entry = repo.join(".git").join("worktrees").join("tree");
+        let tree = top.join("trees").join("tree");
+        fs::create_dir_all(&entry).unwrap();
+        fs::create_dir_all(tree.join("crates")).unwrap();
+        fs::write(entry.join("commondir"), "../..\n").unwrap();
+        fs::write(entry.join("gitdir"), text(&tree.join(".git"))).unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", text(&entry))).unwrap();
+        let inside = tree.join("crates");
+        assert_eq!(folders(&inside), with(&inside, &[&tree, &repo]));
+        assert_eq!(folders(&tree), with(&tree, &[&repo]));
 
         // A home folder kept in git is not a project: a session started somewhere inside
         // it never answers for all of it.
         fs::create_dir_all(home.join(".git")).unwrap();
         let downloads = home.join("Downloads").join("unpacked");
         fs::create_dir_all(&downloads).unwrap();
-        assert_eq!(
-            allowed_folders_in(ProviderKind::Codex, &text(&downloads), Some(&home)),
-            vec![text(&downloads)]
-        );
+        assert_eq!(folders(&downloads), only(&downloads));
         // Nor is anything above the home folder, however it came to hold a `.git`.
         fs::remove_dir_all(home.join(".git")).unwrap();
         fs::create_dir_all(top.join(".git")).unwrap();
-        assert_eq!(
-            allowed_folders_in(ProviderKind::Codex, &text(&downloads), Some(&home)),
-            vec![text(&downloads)]
-        );
-        // Started in the home folder itself, that is the session's own folder.
-        assert_eq!(
-            allowed_folders_in(ProviderKind::Codex, &text(&home), Some(&home)),
-            vec![text(&home)]
-        );
+        assert_eq!(folders(&downloads), only(&downloads));
+        // Started in the home folder itself, that is the session's own folder, but no
+        // repository to answer for.
+        let at_home = SessionFolders {
+            roots: Vec::new(),
+            ..only(&home)
+        };
+        assert_eq!(folders(&home), at_home);
         let _ = fs::remove_dir_all(&top);
     }
 
@@ -12936,6 +13185,7 @@ mod tests {
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
             refused: Cell::new(false),
+            declinable: Cell::new(None),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -12951,7 +13201,7 @@ mod tests {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
-            placement: None,
+            placement: Vec::new(),
             redraw_restore: None,
             resumed: None,
             forks: false,

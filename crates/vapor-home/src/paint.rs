@@ -156,11 +156,12 @@ impl Canvas {
                     }
                 }
             }
-            (What::Bar { left, pace }, Some(colors)) if spot.width > 0 => {
-                show(spot.x, bar::picture(*left, *pace, spot.width, colors));
+            (What::Bar { left, tone }, Some(colors)) if spot.width > 0 => {
+                let bar = bar::picture(*left, *tone, spot.width, paper, colors);
+                show(spot.x, bar);
             }
-            (What::Bar { left, pace }, _) => {
-                for (x, text, look) in bar::cells(*left, *pace, spot.width, paper) {
+            (What::Bar { left, tone }, _) => {
+                for (x, text, look) in bar::cells(*left, *tone, spot.width, paper) {
                     put(x, &text, look);
                 }
             }
@@ -699,7 +700,7 @@ mod tests {
         .right(vec![Piece::Bar {
             left: 40,
             cells: 6,
-            pace: None,
+            tone: Tone::Text,
         }]);
         let field = Line {
             cursor: Some(0),

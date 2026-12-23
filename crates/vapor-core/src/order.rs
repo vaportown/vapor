@@ -20,6 +20,7 @@
 
 use std::cmp::Reverse;
 
+use serde::{Deserialize, Serialize};
 use vapor_proto::{AccountId, ProviderKind, QuotaWindow};
 
 const MINUTE: u64 = 60;
@@ -67,7 +68,8 @@ pub enum Door {
     Shut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FreeReset {
     pub ends: Option<u64>,
     /// Since when Vapor is claiming it.

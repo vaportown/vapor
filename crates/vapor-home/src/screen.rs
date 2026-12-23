@@ -1071,8 +1071,9 @@ impl Screen {
         };
         let (all, mut spare) = free(tall || narrow);
         if tall && !narrow {
-            // The first few sessions matter more than the empty rows between the lists.
-            spare = spare.max(free(false).1.min(SOME));
+            // The first few sessions, and two rows of the others, matter more than the empty
+            // rows between the lists.
+            spare = spare.max(free(false).1.min(SOME + 2));
         }
         let queue = parts[0].1.len();
         let keeps = if self.has_tiles() { 0 } else { SOME };
@@ -1954,6 +1955,12 @@ impl Screen {
             match then {
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => self.move_to(which),
+                Then::Tap(which, tap) => {
+                    self.move_to(which);
+                    let cx = self.cx(which);
+                    let did = self.parts[which as usize].tap(&tap, &self.home, &cx);
+                    self.done(which, did);
+                }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),

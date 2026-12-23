@@ -607,7 +607,7 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
         if role == "many" {
             // The preview follows the highlight, and then the pointer.
             steps.extend([b"\x1b[B", b"\x1b[B", b"\x1b[B", b"\x1b[A", b"\x1b[A"].map(Vec::from));
-            let [login, mission, request] = ["Claude B", "Keep the test", "Rotate the signing"]
+            let [login, mission, request] = [" clb ", "Keep the test", "Rotate the signing"]
                 .map(|words| window.pointer_at(words));
             steps.extend([login.clone(), mission.clone(), request, login, mission]);
             // Back to the text, which goes, and through the sessions, each with its preview.

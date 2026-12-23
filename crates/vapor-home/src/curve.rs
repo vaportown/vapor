@@ -19,6 +19,8 @@ use vapor_proto::home::{Curve, Login, Secs};
 type Reach = (Secs, Secs);
 const WEEK: Reach = (WEEK_BACK, WEEK_AHEAD);
 const DAY: Reach = (DAY_BACK, DAY_AHEAD);
+/// What all logins have left together matters from now on.
+const AHEAD: Reach = (0, WEEK_AHEAD);
 
 /// How much of the text's color each thing has.
 const LINE: f32 = 0.82;
@@ -29,8 +31,6 @@ const WASH: f32 = 0.075;
 /// Where a curve stands, which says how heavy it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Form {
-    /// In the row of a login.
-    Small,
     /// One limit in the preview, between a line at empty and one at full.
     Large,
     /// All logins together. Only here nothing else says how much is left, so it has the words.
@@ -42,7 +42,6 @@ impl Form {
     /// row's height.
     const fn pen(self) -> [f32; 3] {
         match self {
-            Self::Small => [0.083, 0.105, 0.185],
             Self::Large => [0.1, 0.16, 0.24],
             Self::All => [0.11, 0.18, 0.265],
         }
@@ -51,7 +50,6 @@ impl Form {
     /// Thin lines from side to side, where this share is left.
     const fn lines(self) -> &'static [f32] {
         match self {
-            Self::Small => &[],
             Self::Large => &[0.0, 1.0],
             Self::All => &[0.0, 0.5, 1.0],
         }
@@ -75,24 +73,17 @@ pub struct Slice {
     curve: Arc<Curve>,
 }
 
-/// A login's week in this many cells and rows, for its row in a list.
-pub fn small(login: &Login, size: (u16, u16)) -> Vec<Piece> {
-    let week = login.week.iter();
-    week.flat_map(|week| slices(week, Form::Small, WEEK, size))
-        .collect()
-}
-
-/// What all logins have left together, and under it the names of the days.
+/// What all logins have left together from now on, and under it the names of the days.
 pub fn all(curve: &Curve, (cells, rows): (u16, u16), utc_offset: i32) -> Vec<Piece> {
-    let mut pieces = slices(curve, Form::All, WEEK, (cells, rows));
-    pieces.push(days(curve.read, cells, utc_offset));
+    let mut pieces = slices(curve, Form::All, AHEAD, (cells, rows));
+    pieces.push(days(curve.read, AHEAD, cells, utc_offset));
     pieces
 }
 
 /// The limit of a login's week, as wide as the column and this many rows high. One more row has
 /// the names of the days. There is nothing before the first reading.
 pub fn week(login: &Login, rows: u16, cx: &Cx) -> Vec<Line> {
-    let names = |read| days(read, cx.width, cx.utc_offset);
+    let names = |read| days(read, WEEK, cx.width, cx.utc_offset);
     large(login.week.as_ref(), WEEK, rows, cx, names)
 }
 
@@ -133,18 +124,12 @@ fn slices(curve: &Curve, form: Form, reach: Reach, (cells, rows): (u16, u16)) ->
 
 // ---- Names under a curve ----
 
-/// The days, each name in the middle of its day.
-fn days(read: Secs, cells: u16, utc_offset: i32) -> Piece {
+/// The days, each name in the middle of its day. One that begins now says so.
+fn days(read: Secs, reach: Reach, cells: u16, utc_offset: i32) -> Piece {
     // The first day of the clock was a Thursday.
     const NAMES: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    axis(
-        read,
-        WEEK,
-        (24 * 3_600, 12 * 3_600),
-        &NAMES,
-        cells,
-        utc_offset,
-    )
+    let periods = (24 * 3_600, 12 * 3_600);
+    axis(read, reach, periods, &NAMES, cells, utc_offset)
 }
 
 fn hours(read: Secs, cells: u16, utc_offset: i32) -> Piece {
@@ -164,6 +149,9 @@ fn axis(
     let here = read.cast_signed() + i64::from(utc_offset);
     let (back, ahead) = (back.cast_signed(), ahead.cast_signed());
     let mut words = String::new();
+    if back == 0 && cells >= 3 {
+        words.push_str("now");
+    }
     for n in (here - back).div_euclid(period)..=(here + ahead).div_euclid(period) {
         let name = names[n.rem_euclid(names.len() as i64) as usize];
         let since = n * period + moment - (here - back);
@@ -186,7 +174,8 @@ type Point = (f32, f32);
 
 impl Slice {
     /// The line up to the last reading, and the one after it. A rise is a reset, which takes no
-    /// time, so it goes straight up.
+    /// time, so it goes straight up. A curve that begins now has only the forecast, and that is
+    /// its first line.
     fn paths(&self) -> [Vec<Point>; 2] {
         let Curve { past, ahead, .. } = &*self.curve;
         let (back, all) = (self.reach.0 as f32, (self.reach.0 + self.reach.1) as f32);
@@ -206,11 +195,18 @@ impl Slice {
             path
         };
         let first = 1.0 - past.len() as f32;
-        let from = past.last().filter(|_| !ahead.is_empty());
-        [
-            path(first, &mut past.iter()),
-            path(0.0, &mut from.into_iter().chain(ahead)),
-        ]
+        let from = past
+            .last()
+            .filter(|_| !ahead.is_empty() || self.begins_now());
+        let after = path(0.0, &mut from.into_iter().chain(ahead));
+        if self.begins_now() {
+            return [after, Vec::new()];
+        }
+        [path(first, &mut past.iter()), after]
+    }
+
+    const fn begins_now(&self) -> bool {
+        self.reach.0 == 0
     }
 
     /// The row as a picture, for cells of this size.
@@ -220,18 +216,28 @@ impl Slice {
         let thick = thick.max(1.0);
         let edge = self.form.edge() * high;
         let tall = high * f32::from(self.rows) - 2.0 * edge;
-        let spot = |(x, left): Point| (x * wide, edge + (1.0 - left) * tall);
+        // At the left edge, the dot needs its other half. A tiny picture has no room for that.
+        let start = if self.begins_now() {
+            dot.min(wide)
+        } else {
+            0.0
+        };
+        let spot = |(x, left): Point| (start + x * (wide - start), edge + (1.0 - left) * tall);
         let [past, ahead] = self.paths().map(|path| {
             let path = path.into_iter().map(spot);
             path.collect::<Vec<_>>()
         });
+        let now = match self.begins_now() {
+            true => past.first(),
+            false => past.last(),
+        };
         let mut sheet = Sheet {
             wide: wide as usize,
             high: usize::from(cell.1),
             above: high * f32::from(self.row),
             pixels: vec![0; wide as usize * usize::from(cell.1)],
         };
-        if let Some(read) = past.last() {
+        if let Some(end) = past.last() {
             let mut tops = vec![f32::INFINITY; sheet.wide];
             for pair in past.windows(2) {
                 let [(x, y), (next, end)] = [pair[0], pair[1]];
@@ -241,7 +247,7 @@ impl Slice {
                 }
             }
             let (_, empty) = spot((0.0, 0.0));
-            sheet.each((0.0, read.0), (0.0, empty), |x, y, old| {
+            sheet.each((0.0, end.0), (0.0, empty), |x, y, old| {
                 let under = tops.get(x as usize).is_some_and(|top| *top < y);
                 if under { solid(WASH) } else { old }
             });
@@ -258,11 +264,11 @@ impl Slice {
         }
         // The round ends of a dash fill a part of the gap.
         sheet.dashes(&ahead, (high * 0.1, high / 3.0), thick * 0.85);
-        if let Some(read) = past.last() {
-            sheet.round(*read, ring, |old, cover| {
+        if let Some(now) = now {
+            sheet.round(*now, ring, |old, cover| {
                 (f32::from(old) * (1.0 - cover)).round() as u8
             });
-            sheet.round(*read, dot, |old, cover| old.max(solid(LINE * cover)));
+            sheet.round(*now, dot, |old, cover| old.max(solid(LINE * cover)));
         }
         let size = (sheet.wide as u32, sheet.high as u32);
         Image::of_one_ink(size, ink, sheet.pixels)

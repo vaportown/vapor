@@ -26,7 +26,6 @@ pub enum Picture {
     Bar {
         cells: u16,
         left: u8,
-        pace: Option<u8>,
         fill: Rgb,
         rest: Rgb,
     },
@@ -82,11 +81,7 @@ impl Picture {
                 })
             }
             Self::Bar {
-                left,
-                pace,
-                fill,
-                rest,
-                ..
+                left, fill, rest, ..
             } => {
                 let thick = (height * 0.2).round().max(2.0);
                 let round = thick / 2.0;
@@ -98,25 +93,10 @@ impl Picture {
                     1..=99 => share(left).min(width - 2.0).max(thick),
                     100.. => width,
                 };
-                let wide = (height * 0.08).round().max(2.0);
-                let tall = (height * 0.5).round();
-                let tick = pace.map(|pace| {
-                    let at = (share(pace) - wide / 2.0).round();
-                    at.min(width - wide).max(0.0)
-                });
                 Image::paint(size, |x, y| {
-                    let mark = |grow: f32| {
-                        tick.map_or(0.0, |at| {
-                            cover((at - grow - x).max(x - at - wide - grow))
-                                * cover((y - middle).abs() - tall / 2.0)
-                        })
-                    };
-                    // The mark stands free of the bar, so it can be seen on either half.
-                    let apart = 1.0 - mark(wide);
                     vec![
-                        (rest, pill((x, y), width, middle, round) * apart),
-                        (fill, pill((x, y), end, middle, round) * apart),
-                        (fill, mark(0.0)),
+                        (rest, pill((x, y), width, middle, round)),
+                        (fill, pill((x, y), end, middle, round)),
                     ]
                 })
             }
@@ -421,11 +401,10 @@ pub(crate) mod tests {
     const INK: Rgb = Rgb([20; 3]);
     const REST: Rgb = Rgb([220; 3]);
 
-    fn bar(left: u8, pace: Option<u8>) -> Picture {
+    fn bar(left: u8) -> Picture {
         Picture::Bar {
             cells: 8,
             left,
-            pace,
             fill: INK,
             rest: REST,
         }
@@ -447,14 +426,11 @@ pub(crate) mod tests {
     #[test]
     fn a_bar_is_exact_to_the_pixel() {
         let line = |full: usize, rest: usize| format!("{}{}", "#".repeat(full), "-".repeat(rest));
-        assert_eq!(middle(bar(100, None)), line(40, 0));
-        assert_eq!(middle(bar(0, None)), line(0, 40));
-        assert_eq!(middle(bar(50, None)), line(20, 20));
-        assert_eq!(middle(bar(1, None)), line(4, 36), "a dot, not nothing");
-        assert_eq!(middle(bar(99, None)), line(38, 2), "nearly full isn't full");
-        // The mark has a gap on both sides.
-        let marked = format!("{}..##..{}", line(20, 7), line(0, 7));
-        assert_eq!(middle(bar(50, Some(75))), marked);
+        assert_eq!(middle(bar(100)), line(40, 0));
+        assert_eq!(middle(bar(0)), line(0, 40));
+        assert_eq!(middle(bar(50)), line(20, 20));
+        assert_eq!(middle(bar(1)), line(4, 36), "a dot, not nothing");
+        assert_eq!(middle(bar(99)), line(38, 2), "nearly full isn't full");
     }
 
     #[test]
@@ -491,7 +467,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_image_comes_back_from_its_png() {
-        let image = bar(40, Some(60)).draw((9, 19));
+        let image = bar(40).draw((9, 19));
         assert_eq!(Image::read(&image.png()), Some(image));
     }
 
@@ -584,7 +560,7 @@ pub(crate) mod tests {
         let at = |y, left| Shown {
             x: 3,
             y,
-            picture: bar(left, None),
+            picture: bar(left),
         };
         let (_, sent, copies) = show(&[at(1, 50), at(2, 50), at(3, 9)]);
         assert_eq!((sent, copies), (2, 3));
@@ -633,7 +609,7 @@ pub(crate) mod tests {
             for frame in frames {
                 let wanted: Vec<Shown> = frame
                     .iter()
-                    .map(|&(x, y, left)| Shown { x, y, picture: bar(left, None) })
+                    .map(|&(x, y, left)| Shown { x, y, picture: bar(left) })
                     .collect();
                 let mut out = String::new();
                 album.changes(&wanted, (2, 4), &mut out);
@@ -649,11 +625,10 @@ pub(crate) mod tests {
         fn any_cell_size_and_share_can_be_drawn(
             cell in (1_u16..40, 1_u16..60),
             left in 0_u8..=255,
-            pace in proptest::option::of(0_u8..=255),
         ) {
             let mark = Picture::Mark { client: Client::Codex, color: INK };
             let cap = Picture::Cap { right: true, color: INK };
-            for picture in [bar(left, pace), cap, mark] {
+            for picture in [bar(left), cap, mark] {
                 let size = (u32::from(cell.0 * picture.cells()), u32::from(cell.1));
                 let image = picture.draw(cell);
                 prop_assert_eq!(image.size, size);

@@ -421,15 +421,18 @@ impl List {
 
 impl Item {
     /// What the last row of the screen says while it has the highlight: what the list leaves out,
-    /// and what Enter does. A phone has room for the key alone. Where Enter does nothing, the row
-    /// must not say what it does in the prompt.
+    /// or else its name, and what Enter does. It never leaves an end empty, because the screen
+    /// would then look for words in the item, where a dim one has its mark first, and would say
+    /// that Enter opens it.
     pub fn foot(&self, short: bool, cx: &Cx) -> Foot {
         let says = if short && !self.must {
             &self.says
         } else {
             &self.more
         };
-        let says = Some(says).filter(|says| !says.is_empty() && !cx.narrow());
+        // A phone has no room for a sentence beside the key. What can't change has no key.
+        let fits = self.fixed || !cx.narrow();
+        let says = Some(says).filter(|says| !says.is_empty() && fits);
         let does = match self.what {
             _ if self.fixed => None,
             What::Quality(_) if self.on => None,
@@ -438,10 +441,10 @@ impl Item {
             What::Switch(_) => Some(("turn on", "on")),
         };
         Foot {
-            left: says
-                .map(|says| Token::new(Tone::Dim, says))
-                .into_iter()
-                .collect(),
+            left: vec![says.map_or_else(
+                || Token::title(Tone::Dim, self.what.label(), 8),
+                |says| Token::new(Tone::Dim, says),
+            )],
             right: does.map_or_else(
                 || vec![Token::none()],
                 |(words, short)| enter(words, short, cx),
