@@ -2314,8 +2314,6 @@ async fn run_provider(
         if let Some(started) = vapor_proto::dispatch::Started::of(&task) {
             let home = vapor_os::paths::local_client_home()
                 .ok_or("Cannot find the home folder that lists each harness's models.")?;
-            // The family belongs to one client, so the session stays with it.
-            config.allow_cross_provider = false;
             config.started = Some((home, started));
         }
         if launch == SessionLaunch::NativeResume && !task.resumes_native_conversation() {

@@ -7311,13 +7311,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<Option<vapor_proto::Lease>, String> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
 
-        // A login that doesn't offer the session's model can't take the session.
+        // The session's model binds its own client: a login of it that doesn't offer the
+        // model can't take the session. Another client's login still can, at a limit.
         if let Some((home, started)) = &self.config.started {
             req.exclude_accounts.extend(
                 accounts
                     .iter()
                     .filter(|a| {
-                        vapor_providers::model_cache::offer(home, &a.id, started.family).is_none()
+                        a.provider == self.config.provider
+                            && vapor_providers::model_cache::offer(home, &a.id, started.family)
+                                .is_none()
                     })
                     .map(|a| a.id.clone()),
             );
@@ -7793,7 +7796,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             extra.extend([command.into(), resume.id.clone()]);
         }
-        if let Some((home, started)) = &self.config.started {
+        if !foreign && let Some((home, started)) = &self.config.started {
             let offer = vapor_providers::model_cache::offer(home, &account.id, started.family)
                 .ok_or("This harness doesn't offer the session's model.")?;
             extra.splice(0..0, offer.args(started.effort));
@@ -14399,6 +14402,14 @@ mod tests {
                 .argv;
             assert!(argv.iter().any(|a| a == "--model"), "{argv:?}");
         }
+        // Another client after a switch starts on its own default.
+        let mut claude = codex_account("claude:b", "B", dir.path(), false);
+        claude.provider = ProviderKind::Claude;
+        let argv = started(Family::Terra)
+            .build_spawn_spec(&claude, false)
+            .unwrap()
+            .argv;
+        assert!(!argv.iter().any(|a| a == "--model"), "{argv:?}");
         assert!(
             started(Family::Opus)
                 .build_spawn_spec(&account, true)
