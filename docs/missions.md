@@ -49,7 +49,7 @@ The manager runs in `vapord`. It uses Opus on Claude Code or Astra on Codex at y
 
 Vapor looks for your chosen model or a stronger one for each new worker. Workers inherit the effort you chose in the mission chat, then your saved default or Model quality. The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
 
-If no login has room at that strength, Vapor can use a weaker model or a lower effort from your allowed choices. The mission list shows why while the worker runs, and you get one message in the mission chat. If all the choices are full, the worker waits. It uses a login that is billed per token only if none of your other logins could run the mission.
+If no login has room at that strength, the worker waits. It gets a weaker model only if you put that model on the mission's list, and a lower effort only if no login offers yours. The mission list shows why while the worker runs, and you get one message in the mission chat. It uses a login that is billed per token only if none of your other logins could run the mission.
 
 The model reads the log, each worker's last answer, and the changes each worker committed inside the mission's folder. For changes elsewhere in the repository, Git shows only file names and counts of lines added and removed.
 
