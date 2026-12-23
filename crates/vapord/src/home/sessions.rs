@@ -200,7 +200,12 @@ static TITLES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) async fn summarized(state: &DaemonState, id: &str) {
     let _guard = TITLES.lock().await;
-    super::touch(state);
+    let ended = |task: TaskRecord| state_of(&task) == SessionState::Closed;
+    if state.get_task(id).is_some_and(ended) {
+        rewritten(state);
+    } else {
+        super::touch(state);
+    }
     let (reader, record) = (state.clone(), id.to_owned());
     let titles = crate::blocking::run(move || {
         let layout = rex_link::layout(&reader);
@@ -239,11 +244,18 @@ pub(crate) async fn withdraw(
         };
         // A later read error must not bring the cached chapter back.
         lock(&state.home_kept().shelf).lanes.remove(&session);
-        super::touch(&state);
+        rewritten(&state);
         Ok(removed)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The feed carries closed sessions only as a number. A screen that shows one of them asks
+/// again when the number changes.
+fn rewritten(state: &DaemonState) {
+    state.home_kept().rewritten.fetch_add(1, Ordering::SeqCst);
+    super::touch(state);
 }
 
 #[cfg(test)]

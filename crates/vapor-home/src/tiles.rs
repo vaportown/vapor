@@ -486,8 +486,13 @@ const fn verb(kind: MomentKind) -> &'static str {
     }
 }
 
-/// How many lines an edit changed, such as `+10  -2`.
-fn changed(moment: &Moment) -> Vec<Piece> {
+/// What stands at the right of a step: that it failed, or how many lines an edit changed, such
+/// as `+10  -2`. No client says which line of an output names the reason, so none of them has
+/// a color of its own.
+fn outcome(moment: &Moment, failed: Tone) -> Vec<Piece> {
+    if moment.lines.iter().any(|l| l.kind == LineKind::Failed) {
+        return vec![Piece::new(failed, "failed")];
+    }
     let counts = [('+', moment.added), ('-', moment.removed)].into_iter();
     let counts = counts.filter_map(|(sign, lines)| Some((sign, lines.filter(|n| *n > 0)?)));
     let counts: Vec<_> = counts.map(|(sign, n)| format!("{sign}{n}")).collect();
@@ -497,8 +502,65 @@ fn changed(moment: &Moment) -> Vec<Piece> {
     vec![Piece::new(Tone::Dim, counts.join("  "))]
 }
 
+/// A failed Edit tool carries the filename and one word for the outcome.
+/// Older daemons put the failure under an Edited row.
+fn failed_edit(moment: &Moment) -> Option<(&str, &str)> {
+    if moment.kind == MomentKind::Edited {
+        let failed = moment
+            .lines
+            .iter()
+            .any(|line| line.kind == LineKind::Failed);
+        return failed.then_some(("failed", moment.text.as_str()));
+    }
+    let [line] = moment.lines.as_slice() else {
+        return None;
+    };
+    let outcome = line.text.as_str();
+    if moment.kind == MomentKind::Used
+        && line.kind == LineKind::Failed
+        && matches!(outcome, "refused" | "failed")
+    {
+        return Some((outcome, moment.text.strip_prefix("Edit ")?));
+    }
+    None
+}
+
+#[test]
+fn a_refused_or_failed_edit_names_the_file_in_the_tile_and_preview() {
+    for (kind, text, reason, result) in [
+        (MomentKind::Used, "Edit src/parse.rs", "refused", "refused"),
+        (MomentKind::Used, "Edit src/parse.rs", "failed", "failed"),
+        (MomentKind::Edited, "src/parse.rs", "Read only", "failed"),
+    ] {
+        let moments = [Moment {
+            at: 0,
+            kind,
+            text: text.into(),
+            lines: vec![vapor_proto::home::MomentLine {
+                kind: LineKind::Failed,
+                text: reason.into(),
+            }],
+            added: None,
+            removed: None,
+        }];
+        let expected = format!("Edit {result} src/parse.rs");
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            assert_eq!(tile.len(), 1);
+            assert_eq!(tile[0].text(), expected);
+            assert_eq!(preview.len(), 3);
+            assert_eq!(preview[1].text(), expected);
+        }
+    }
+}
+
 /// A moment in one row.
 fn one_row(moment: &Moment, ink: Tone) -> Line {
+    if let Some((result, file)) = failed_edit(moment) {
+        let file = file.lines().next().unwrap_or_default();
+        return words(ink, format!("Edit {result} {file}"));
+    }
     let mut lines = moment.text.lines();
     let mut text = lines.next().unwrap_or_default().to_owned();
     if lines.next().is_some() {
@@ -507,7 +569,8 @@ fn one_row(moment: &Moment, ink: Tone) -> Line {
     if moment.kind == MomentKind::Said {
         return words(ink, plain(&text));
     }
-    step(verb(moment.kind), ink, text).right(changed(moment))
+    // Among many tiles, red is for the ones that need someone.
+    step(verb(moment.kind), ink, text).right(outcome(moment, Tone::Dim))
 }
 
 /// The first rows of what an agent said.
@@ -529,7 +592,7 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     let free = height.saturating_sub(rows.len() + gap);
     let newest = since
         .last()
-        .filter(|m| free > 1 && m.kind != MomentKind::Edited);
+        .filter(|m| free > 1 && m.kind != MomentKind::Edited && failed_edit(m).is_none());
     let newest = newest.and_then(|m| m.lines.last());
     let steps = since.len().min(free - usize::from(newest.is_some()));
     if steps > 0 {
@@ -543,19 +606,29 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
 
 /// A moment with everything that came back, and how many lines of an edit didn't come.
 fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
+    if let Some((result, file)) = failed_edit(moment) {
+        let rows = start(&format!("Edit {result} {file}"), width, LONG);
+        return (
+            rows.into_iter().map(|row| words(Tone::Text, row)).collect(),
+            0,
+        );
+    }
     if moment.kind == MomentKind::Said {
         let rows = wrap(&plain(&moment.text), width, 0).into_iter();
         return (rows.map(|row| words(Tone::Text, row)).collect(), 0);
     }
     let hang = if moment.kind == MomentKind::Ran { 4 } else { 0 };
-    let text = wrap(&moment.text, width.saturating_sub(VERB), hang);
+    let outcome = outcome(moment, Tone::Removed);
+    let beside: usize = outcome.iter().map(|piece| piece.width() + 2).sum();
+    let room = width.saturating_sub(VERB);
+    let text = wrap(&moment.text, room - beside.min(room / 2), hang);
     let more = text.len().saturating_sub(LONG);
     let mut verb = verb(moment.kind);
     let mut rows = Vec::new();
     for row in text.into_iter().take(LONG) {
         rows.push(step(std::mem::take(&mut verb), Tone::Text, row));
     }
-    rows[0].right = changed(moment);
+    rows[0].right = outcome;
     if more > 0 {
         rows.push(step("", Tone::Dim, missing(more)));
     }
@@ -574,9 +647,8 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
         let (sign, tone) = match kind {
             LineKind::Added => ("+ ", Tone::Added),
             LineKind::Removed => ("- ", Tone::Removed),
-            LineKind::Failed => ("", Tone::Removed),
             LineKind::Plain if edit => ("  ", Tone::Dim),
-            LineKind::Plain => ("", Tone::Dim),
+            LineKind::Plain | LineKind::Failed => ("", Tone::Dim),
         };
         let text = text.get(deep..).unwrap_or_default();
         rows.push(step("", tone, format!("{sign}{text}")));

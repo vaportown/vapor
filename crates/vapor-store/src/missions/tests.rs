@@ -106,6 +106,61 @@ fn the_same_key_starts_one_mission() {
 }
 
 #[test]
+fn a_log_key_cannot_claim_a_mission_start_or_a_worker_result() {
+    let db = store();
+    let id = start(&db, "first").id;
+    let mut entry = line(Author::Worker, EntryKind::Note, "Working.");
+    entry.session = Some("w1".into());
+    entry.key = Some("start/next".into());
+    db.add_to_mission(&id, &entry, NOW).unwrap();
+    let next = start(&db, "next");
+    assert_ne!(next.id, id);
+    assert_eq!(start(&db, "next").id, next.id);
+
+    entry.key = Some("kept/w1/w1".into());
+    let seq = db.add_to_mission(&id, &entry, NOW).unwrap();
+    let kept = NewEntry {
+        author: Author::Vapor,
+        text: "Vapor kept the worktree.".into(),
+        ..entry.clone()
+    };
+    assert_ne!(db.add_to_mission(&id, &kept, NOW).unwrap(), seq);
+
+    entry.key = Some("turn/w1/1".into());
+    db.add_to_mission(&id, &entry, NOW).unwrap();
+    let mut report = step(&db.mission_record(&id).unwrap().unwrap());
+    report.lines.push(NewEntry {
+        kind: EntryKind::Result,
+        text: "Done.".into(),
+        ..entry
+    });
+    assert!(db.step_mission(HOST, &report, NOW).unwrap());
+    assert_eq!(db.mission_log(&id, 1).unwrap()[0].text, "Done.");
+}
+
+#[test]
+fn a_log_retry_belongs_to_its_sender_even_for_messages_to_another_mission() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let send = |session: Option<&str>, key: &str| {
+        let author = match session {
+            Some(_) => Author::Mission("other".into()),
+            None => Author::Person,
+        };
+        let mut entry = line(author, EntryKind::Message, "Check this.");
+        entry.session = session.map(str::to_owned);
+        entry.key = Some(key.into());
+        db.add_to_mission(&id, &entry, NOW).unwrap()
+    };
+    let first = send(Some("w1"), "a/b");
+    assert_eq!(send(Some("w1"), "a/b"), first);
+    assert_ne!(send(Some("w2"), "a/b"), first);
+    assert_ne!(send(None, "a/b"), first);
+    assert_ne!(send(Some("w1/a"), "b"), first);
+    assert_eq!(texts(&db, &id).len(), 5);
+}
+
+#[test]
 fn a_mission_talks_through_its_newest_chat() {
     let db = store();
     let id = start(&db, "a").id;
@@ -287,6 +342,24 @@ fn a_message_that_nobody_reads_comes_back() {
         (Author::Vapor, EntryKind::Problem)
     );
     assert!(back.text.contains("Please test it."));
+}
+
+#[test]
+fn saving_the_same_settings_leaves_the_turn_alone() {
+    let db = store();
+    let mission = start(&db, "a");
+    let edit = Edit {
+        title: Some(format!(" {} ", mission.title)),
+        folder: Some(mission.folder.clone()),
+        brief: Some(mission.brief.clone()),
+        schedule: Some(Schedule::Off),
+        max_workers: Some(mission.max_workers),
+        models: Some(mission.models.clone()),
+    };
+    let same = db
+        .edit_mission(&mission.id, &edit, Author::Person, None, NOW + 5)
+        .unwrap();
+    assert_eq!(same, mission);
 }
 
 #[test]
@@ -565,6 +638,75 @@ fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
 }
 
 #[test]
+fn invalid_bytes_in_a_manager_do_not_stop_other_missions() {
+    let db = store();
+    let bad = start(&db, "a");
+    let good = start(&db, "b");
+    db.write_missions(|conn| {
+        conn.execute(
+            "UPDATE missions SET manager=CAST(x'FF' AS TEXT) WHERE id=?1",
+            &[bad.id.as_str().into()],
+        )
+    })
+    .unwrap();
+    let found = db.managed_mission(&bad.id).unwrap().unwrap();
+    assert!(found.manager.is_empty());
+    assert!(
+        db.pause_unreadable_manager(&found, "Can't read it.", NOW)
+            .unwrap()
+    );
+    assert_eq!(db.list_missions(None, 1).unwrap().len(), 2);
+    assert_eq!(db.managed_mission(&good.id).unwrap().unwrap().mission, good);
+    assert_eq!(db.other_mission_managers(&good).unwrap(), [""]);
+    db.read_missions(|conn| {
+        let rows = conn.query(
+            "SELECT hex(manager) FROM missions WHERE id=?1",
+            &[bad.id.as_str().into()],
+        )?;
+        assert_eq!(rows[0].text(0), "FF");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_late_pause_cannot_undo_a_repair_or_an_archive() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let replace = |json: &str| {
+        db.write_missions(|conn| {
+            conn.execute(
+                "UPDATE missions SET manager=?1 WHERE id=?2",
+                &[json.into(), id.as_str().into()],
+            )
+        })
+        .unwrap();
+    };
+    replace("{");
+    let broken = db.managed_mission(&id).unwrap().unwrap();
+    replace("{}");
+    assert!(
+        !db.pause_unreadable_manager(&broken, "Can't read it.", NOW)
+            .unwrap()
+    );
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        Status::Active
+    );
+    replace("{");
+    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
+    let archived = db.managed_mission(&id).unwrap().unwrap();
+    assert!(
+        !db.pause_unreadable_manager(&archived, "Can't read it.", NOW)
+            .unwrap()
+    );
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        Status::Archived
+    );
+}
+
+#[test]
 fn an_unreadable_mission_row_does_not_hide_its_neighbors() {
     let db = store();
     let bad = start(&db, "a");
@@ -636,6 +778,37 @@ fn answer(db: &VaporStore, row: &NotificationRow, action: &str, said: Option<&st
     db.notification_step(by_vapor(HOST, NOW + 9), &row.id, &answer)
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn a_worker_cannot_use_a_log_key_to_suppress_an_answer() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = &mission.id;
+    let mut ask = step(&mission);
+    ask.asks.push(question("db"));
+    assert!(db.step_mission(HOST, &ask, NOW).unwrap());
+    let row = open_questions(&db).pop().unwrap();
+    let mut note = line(Author::Worker, EntryKind::Note, "Waiting.");
+    note.session = Some("w1".into());
+    note.key = Some(row.id.clone());
+    let seq = db.add_to_mission(id, &note, NOW).unwrap();
+    answer(&db, &row, "choose", Some("SQLite"));
+    assert_eq!(db.add_to_mission(id, &note, NOW).unwrap(), seq);
+    let seen = db.managed_mission(id).unwrap().unwrap();
+    let [note, reply] = seen.unread.as_slice() else {
+        panic!("{:?}", seen.unread);
+    };
+    assert_eq!(note.seq, seq);
+    assert_eq!(
+        (&reply.author, reply.kind),
+        (&Author::Person, EntryKind::Answer)
+    );
+    assert_eq!(reply.key.as_deref(), Some(r#"["db","SQLite"]"#));
+    assert_eq!(
+        db.mission_log(id, 1).unwrap()[0].key.as_ref(),
+        Some(&row.id)
+    );
 }
 
 #[test]

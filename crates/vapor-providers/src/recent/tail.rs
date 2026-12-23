@@ -15,7 +15,9 @@ use vapor_os::private_file::{file_identity, open_regular};
 
 /// How far back the first looks go. One is enough when it finds as many moments as [`ENOUGH`].
 /// The first is short, so that each of many sessions soon has its last words on the screen.
-static BACK: [u64; 3] = [128 << 10, 1 << 20, 8 << 20];
+const BACK: [u64; 3] = [128 << 10, 1 << 20, 8 << 20];
+/// Even a growing file gets at most the deepest look and its boundary byte, plus two marks.
+pub(super) const LIMIT: u64 = BACK[BACK.len() - 1] + 1;
 pub(super) const ENOUGH: usize = 20;
 /// A longer line holds a picture or a whole file. Nobody reads that in a tile.
 const LINE: u64 = 4 << 20;
@@ -37,8 +39,9 @@ type Stamp = (Option<(u64, u64)>, u64, Option<SystemTime>);
 
 #[derive(Default)]
 pub(super) struct Tail {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     seen: Option<Stamp>,
+    pending: bool,
     /// How far back the next looks go.
     steps: Iter<'static, u64>,
     /// Everything before this byte was read.
@@ -53,6 +56,7 @@ impl Tail {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path,
+            steps: BACK.iter(),
             ..Self::default()
         }
     }
@@ -66,13 +70,14 @@ impl Tail {
     /// the same any more starts over.
     pub(super) fn read(&mut self, shelf: &mut Shelf, take: Take) -> io::Result<()> {
         let meta = std::fs::symlink_metadata(&self.path)?;
-        let seen = Some((file_identity(&meta), meta.len(), meta.modified().ok()));
-        if self.seen == seen && !self.more() {
+        let seen = (file_identity(&meta), meta.len(), meta.modified().ok());
+        if self.seen == Some(seen) && !self.pending && !self.more() {
             return Ok(());
         }
         let mut file = open_regular(&self.path)?;
         let len = file.metadata()?.len();
-        if self.seen.is_none() || self.at > len || self.before(&mut file)? != self.mark {
+        let replaced = self.seen.is_some_and(|old| old.0 != seen.0);
+        if replaced || self.at > len || self.before(&mut file)? != self.mark {
             self.steps = BACK.iter();
         }
         if let Some(back) = self.steps.next() {
@@ -84,12 +89,18 @@ impl Tail {
             self.inside = self.at > 0;
         }
         let whole = self.at == 0;
-        self.lines(&mut file, |line| row(line, shelf, take))?;
+        let remaining = len - self.at;
+        file.seek(SeekFrom::Start(self.at))?;
+        let input = (&mut file).take(remaining.min(LIMIT));
+        self.lines(input, |line| row(line, shelf, take))?;
         if whole || shelf.entries.len() >= ENOUGH {
             self.steps = Iter::default();
         }
         self.mark = self.before(&mut file)?;
-        self.seen = seen;
+        // A partial last row starts again at its first byte. If we hit the limit, the
+        // rest can already be on disk, so the next look must run even with the same stamp.
+        self.pending = remaining > LIMIT;
+        self.seen = Some(seen);
         Ok(())
     }
 
@@ -101,9 +112,8 @@ impl Tail {
         Ok(mark)
     }
 
-    fn lines(&mut self, file: &mut File, mut each: impl FnMut(&[u8])) -> io::Result<()> {
-        file.seek(SeekFrom::Start(self.at))?;
-        let mut input = BufReader::with_capacity(1 << 16, file);
+    fn lines(&mut self, input: impl Read, mut each: impl FnMut(&[u8])) -> io::Result<()> {
+        let mut input = BufReader::with_capacity(1 << 16, input);
         let mut line = Vec::new();
         loop {
             line.clear();

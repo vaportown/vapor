@@ -3,7 +3,7 @@
 
 //! Claude Code writes a row for each block of a message, and one for each result.
 
-use super::{Shelf, came_back, edited, signed, whole};
+use super::{Shelf, came_back, edited, signed, unsuccessful_edit, whole};
 use crate::claude::{extract_text_content, main_record, parse_claude_turn};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
@@ -79,6 +79,9 @@ fn call(shelf: &mut Shelf, block: &Value) {
         }
         ("Read", Some(file)) => shelf.add(id, MomentKind::Read, &file),
         ("Edit" | "MultiEdit" | "Write" | "NotebookEdit", Some(file)) => {
+            if id.is_empty() {
+                return;
+            }
             shelf.add(id, MomentKind::Edited, &file)
         }
         (name, _) => shelf.used(id, name, input),
@@ -87,10 +90,21 @@ fn call(shelf: &mut Shelf, block: &Value) {
 
 fn result(shelf: &mut Shelf, block: &Value, full: &Value) {
     let id = block["tool_use_id"].as_str().unwrap_or_default();
-    let Some(moment) = shelf.result(id) else {
+    let Some(moment) = shelf.result(id, true) else {
         return;
     };
     let text = extract_text_content(&block["content"]).unwrap_or_default();
+    if moment.kind == MomentKind::Edited {
+        let refused = [full.as_str().unwrap_or_default(), text.as_str()]
+            .iter()
+            .any(|message| {
+                message.starts_with("User rejected tool use")
+                    || message.starts_with("The user doesn't want to proceed with this tool use")
+            });
+        if refused || block["is_error"] == true {
+            return unsuccessful_edit(moment, refused);
+        }
+    }
     match moment.kind {
         _ if block["is_error"] == true => came_back(moment, &text, LineKind::Failed),
         MomentKind::Read => {}
