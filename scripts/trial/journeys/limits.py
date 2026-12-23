@@ -97,10 +97,10 @@ def nobody_has_room(home, client, model):
     home.check(not comes(lambda: len(home.calls("prompt")) > 2, 6), "it was told to go on more than once")
 
 
-def claudes(home, *names, **first):
-    """Several logins of Claude Code. The person added all but the first one to Vapor by hand."""
-    home.login("claude", **first)
-    folders = [home.login("claude", f"{name}@example.com", f".claude-{name}") for name in names]
+def claudes(home, *names, trusts=None, **first):
+    """Several logins of Claude Code. The person added all but the first one to Vapor by hand, and trusted folders only there."""
+    home.login("claude", trusts=trusts, **first)
+    folders = [home.login("claude", f"{name}@example.com", f".claude-{name}", trusts=trusts and []) for name in names]
     home.begin()
     for name, folder in zip(names, folders):
         home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(folder), "--email", f"{name}@example.com")
@@ -113,7 +113,7 @@ def recorded(home):
     return {row["vapor.native_session"]["id"] for row in rows if "vapor.native_session" in row}
 
 
-@journey("limit.switch", "limit.safe", limit=200)
+@journey("limit.switch", "limit.safe", limit=200, new=True)
 def four_panes(home):
     """Four sessions reach the week's limit of their login together, which showed 7% before. Two have helpers that are refused one after
     the other, and two a shell that runs on. Nobody touches a key, and each session goes on once, in a copy of its own conversation."""
@@ -156,7 +156,7 @@ def four_panes(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
 
 
-@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200)
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True)
 def copied_twice(home):
     """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing, and the closed session comes back
     with the newest copy."""
@@ -196,6 +196,31 @@ def copied_twice(home):
     again = until(lambda: next((c for c in home.clients() if c["pid"] != last["pid"]), None), "it doesn't come back")
     home.check((again["id"], again["login"]) == (last["id"], last["login"]), f"it comes back with {again['id']} on {again['login']}, and {last['id']} is the newest")
     home.front("Step 3 is done.", picture="again")
+
+
+@journey("limit.switch", limit=200, new=True)
+def worktree(home):
+    """One session works in a worktree, and one in a folder inside the repository. The other login has never seen this repository, so
+    Claude asks whether to trust it. The person has said yes on the first login, so nobody is asked again."""
+    work = home.root / "work"
+    for command in ("init", "commit --allow-empty --message Start", "worktree add ../upload"):
+        done = home.run("git", "-c", "user.name=Ana", "-c", "user.email=ana@example.com", *command.split(), folder=work)
+        home.check(done.returncode == 0, f"git {command}: {done.stderr}")
+    claudes(home, "ben", trusts=["work"], week_resets=60)
+    names = {"Fix the upload": "upload", "Name the page": "work/site"}
+    home.plan(**{name: [["work", 4], ["limit", "week", 60 * 3600]] for name in names})
+    me = home.screen()
+    for name, folder in names.items():
+        home.start_session(name, "opus", "max", folder)
+    until(lambda: len(home.calls("prompt")) == 2, "the sessions don't start")
+    home.check(not home.calls("chose"), "Claude asks about a repository that this login trusts")
+    goes_on = comes(lambda: len(home.calls("prompt")) == 4, 60)
+    me.picture("after")
+    home.check(goes_on, f"not both go on: {[(c['login'], c['state'], str(c['said'])[-90:]) for c in home.clients()]}", finding=81)
+    if goes_on:
+        yes = [r for r in home.calls("chose") if r["choice"] == "Yes, I trust this repository"]
+        home.check(len(yes) == 2, f"{len(yes)} of 2 say yes to the repository")
+        me.sees("2 done")
 
 
 @journey("limit.wait", limit=240)
@@ -298,10 +323,7 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
         me.picture("room-again")
         me.tap("Take it off hold", row=1)
     since = time.time()
-    goes_on = comes(lambda: home.calls("prompt")[1:], 60)
-    home.check(goes_on, "the session doesn't go on after the reset", finding=80 if client == "agy" else None)
-    if not goes_on:
-        return
+    until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
     home.say(f"it went on after {time.time() - since:.0f} s")
     me.sees("1 done")
     me.misses("No login has room", "limit")
