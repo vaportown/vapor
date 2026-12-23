@@ -3,7 +3,8 @@
 
 //! What the installed clients draw at a usage limit, before it, and after it, replayed
 //! byte for byte: Claude Code 2.1.357, Codex 0.179.0, and Antigravity CLI 1.6.3 on a
-//! terminal of 120 columns and 40 rows, against a stand-in service with made-up names.
+//! terminal of 120 columns and 40 rows, or 80 and 24 for two scenes, against a stand-in
+//! service with made-up names.
 
 use vapor_vt::{
     AccountCopyStage, FolderStep, LimitedModel, ProviderKind, VtScreen, classify,
@@ -20,6 +21,7 @@ macro_rules! scenes {
 const SCENES: &[(&str, &[u8])] = scenes![
     "agy-quota" "agy-quota-pro" "agy-quota-typed" "agy-quota-ultra"
     "agy-third-party-five" "agy-third-party-week"
+    "claude-copied-cut" "claude-copied-narrow" "claude-copied-wide"
     "claude-helpers-agents" "claude-helpers-workflow" "claude-menu-no-first" "claude-opus-limit"
     "claude-opus-limit-fallback-flag" "claude-resumed-bare" "claude-resumed-vapor"
     "claude-title-and-status-line" "claude-week-again" "claude-week-auto"
@@ -36,10 +38,17 @@ fn client(scene: &str) -> ProviderKind {
     }
 }
 
+fn terminal(scene: &str) -> VtScreen {
+    match scene {
+        "claude-copied-cut" | "claude-copied-narrow" => VtScreen::new(24, 80, 0),
+        _ => VtScreen::new(40, 120, 0),
+    }
+}
+
 /// Everything Vapor reads from the screen after the first `at` bytes of a scene.
 fn reading(scene: &str, at: usize) -> String {
     let (_, bytes) = SCENES.iter().find(|(name, _)| *name == scene).unwrap();
-    let mut screen = VtScreen::new(40, 120, 0);
+    let mut screen = terminal(scene);
     screen.feed(&bytes[..at]);
     say(client(scene), &screen)
 }
@@ -217,6 +226,21 @@ fn a_permission_menu_with_no_first_waits_for_the_person() {
     );
 }
 
+/// Claude Code writes the title of a copied conversation into the rule above its prompt: the
+/// first hundred letters of the first message and " (Branch)". Every conversation that moved
+/// to another login has one. It can leave a few dashes, or only the last one when it is cut.
+#[test]
+fn a_long_title_in_the_rule_hides_neither_the_prompt_nor_the_limit() {
+    all_read_as(&[
+        ("claude-copied-wide", 6_466, "EmptyInputBox"),
+        ("claude-copied-wide", 8_327, "ClientResetWait"),
+        ("claude-copied-narrow", 6_338, "EmptyInputBox"),
+        ("claude-copied-narrow", 9_419, "ClientResetWait"),
+        ("claude-copied-cut", 6_086, "EmptyInputBox"),
+        ("claude-copied-cut", 9_329, "ClientResetWait"),
+    ]);
+}
+
 /// Two screens of a conversation that goes on with another login, and the one after it: a
 /// name in the rule, a status line of the person's own, and no word about ultracode.
 #[test]
@@ -267,7 +291,7 @@ fn no_moment_of_a_recording_reads_as_a_question_of_another_kind() {
         if *scene == "claude-menu-no-first" {
             continue;
         }
-        let mut screen = VtScreen::new(40, 120, 0);
+        let mut screen = terminal(scene);
         let (mut at_epoch, mut passed) = (None, Vec::<String>::new());
         for byte in *bytes {
             screen.feed(std::slice::from_ref(byte));

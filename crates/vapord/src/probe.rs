@@ -3137,21 +3137,14 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
     fn an_unused_window_beside_the_full_week_is_no_reset() {
         let now = 1_800_000_000;
         let week_end = now + 3 * 86_400;
-        let codex = |at: u64| five_hours(0, at + 5 * 3_600);
-        let claude = |_: u64| {
-            five_hours(0, 0).map(|window| QuotaWindow {
-                resets_at_secs: None,
-                ..window
-            })
-        };
-        let windows: [(ProviderKind, &dyn Fn(u64) -> Option<QuotaWindow>); 2] = [
-            (ProviderKind::Codex, &codex),
-            (ProviderKind::Claude, &claude),
-        ];
-        for (provider, unused) in windows {
+        for provider in [ProviderKind::Codex, ProviderKind::Claude] {
+            let ends = |at: u64| (provider == ProviderKind::Codex).then_some(at + 5 * 3_600);
             let read = |at: u64| UsageSnapshot {
                 observed_at_secs: at,
-                five_hour: unused(at),
+                five_hour: five_hours(0, 0).map(|window| QuotaWindow {
+                    resets_at_secs: ends(at),
+                    ..window
+                }),
                 weekly: week(9_900, week_end),
                 ..Default::default()
             };
