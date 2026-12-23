@@ -362,18 +362,6 @@ pub struct Chapter {
     pub at: Secs,
 }
 
-/// Whether Vapor writes chapter summaries. A yes sends text from the sessions of every client
-/// to Claude Sonnet, which the person's Claude logins pay for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Summaries {
-    /// Nobody said yes or no.
-    NotAsked,
-    /// The person said no, or has no Claude login that could pay.
-    Off,
-    On,
-}
-
 /// The most that summaries use in a day. One fuel is one US cent at the price of the API.
 pub const SUMMARY_FUEL: u32 = 20;
 
@@ -738,9 +726,6 @@ pub struct Usage {
     /// All logins together that can take work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve: Option<Curve>,
-    /// At a limit, a session waits for a login of its own client and never moves to another.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub same_client: bool,
 }
 
 // ---- The whole screen ----
@@ -773,7 +758,6 @@ pub struct Home {
     /// Sessions closed by this person in the last seven days.
     #[serde(default)]
     pub recently_closed: u32,
-    pub summaries: Summaries,
     /// What Vapor does by itself.
     #[serde(default)]
     pub settings: Settings,
@@ -812,8 +796,6 @@ pub struct HomeChange {
     pub closed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recently_closed: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summaries: Option<Summaries>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -854,7 +836,6 @@ impl Home {
             chapters: Vec::new(),
             closed: 0,
             recently_closed: 0,
-            summaries: Summaries::Off,
             settings: Settings::default(),
             needs: Vec::new(),
             missions: Vec::new(),
@@ -862,7 +843,6 @@ impl Home {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
                 curve: None,
-                same_client: false,
             },
             models: Vec::new(),
             choices: Choices {
@@ -921,7 +901,6 @@ impl Home {
         put(&mut self.groups, change.groups);
         put(&mut self.closed, change.closed);
         put(&mut self.recently_closed, change.recently_closed);
-        put(&mut self.summaries, change.summaries);
         put(&mut self.settings, change.settings);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
@@ -970,7 +949,6 @@ impl Home {
                 .collect(),
             closed: new(&self.closed, &next.closed),
             recently_closed: new(&self.recently_closed, &next.recently_closed),
-            summaries: new(&self.summaries, &next.summaries),
             settings: new(&self.settings, &next.settings),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
@@ -1083,17 +1061,9 @@ pub enum HomeRequest {
     AddLogin {
         client: Client,
     },
-    /// Whether a session stays with its own client at a limit.
-    SameClient {
-        on: bool,
-    },
     /// Searches closed sessions. The screen already holds the open ones.
     FindClosed {
         words: String,
-    },
-    /// The person's yes or no to chapter summaries.
-    Summaries {
-        on: bool,
     },
     /// Turns what Vapor does by itself on or off. Those that aren't named stay as they are.
     Set {
@@ -1224,7 +1194,7 @@ mod tests {
         next.rex = Rex::Connected;
         next.closed = 7;
         next.recently_closed = 3;
-        next.summaries = Summaries::On;
+        next.settings.confirmed = false;
         next.sessions = vec![session("a", "Renamed"), session("c", "Three")];
         next.chapters = vec![chapter("a", 1, "Start"), chapter("a", 2, "More")];
 

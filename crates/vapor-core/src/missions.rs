@@ -661,6 +661,19 @@ impl Manager {
         entry.seq <= mission.read_to || self.read_ahead.contains(&entry.seq)
     }
 
+    /// Login selection and the turn must agree on whether this is another repair.
+    /// A scheduled check after two repairs still uses the usual model.
+    pub fn repairs_for(&self, mission: &MissionRecord, unread: &[Entry]) -> Option<u32> {
+        unread
+            .iter()
+            .any(|e| {
+                e.kind == EntryKind::Problem
+                    && e.author != Author::Manager
+                    && !self.has_read(mission, e)
+            })
+            .then_some(self.repairs)
+    }
+
     fn charge(&mut self, now: Secs) {
         let Some(turn) = self.turn.as_mut() else {
             return;
@@ -1863,9 +1876,8 @@ impl<'a> Work<'a> {
                 return;
             }
         };
-        let repair = waking.iter().any(|e| e.kind == EntryKind::Problem);
-        let before = if repair { manager.repairs } else { 0 };
-        let Some(model) = manager_model(login.client, before) else {
+        let repairs = self.view.manager.repairs_for(mission, self.view.unread);
+        let Some(model) = manager_model(login.client, repairs.unwrap_or_default()) else {
             self.wait = Some(now + HOUR / 2);
             return;
         };
@@ -1889,7 +1901,7 @@ impl<'a> Work<'a> {
             shown,
             brief: mission.brief_revision,
             why,
-            repair,
+            repair: repairs.is_some(),
         });
     }
 
