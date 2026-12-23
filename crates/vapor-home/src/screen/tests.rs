@@ -1124,6 +1124,8 @@ proptest! {
                 Act::Input(Input::Tap { col, .. }) if col >= 60 => continue,
                 // The lists have the first 60 columns only at this size.
                 Act::Resize(..) => continue,
+                // Only the one screen has a pointer.
+                Act::Input(Input::Point { .. }) => continue,
                 _ => {}
             }
             with.screen.input(Input::Point { col, row }, ms);
@@ -1139,9 +1141,10 @@ proptest! {
                 let lists: Vec<_> = rows.filter(|r| r.region == Region::Main).cloned().collect();
                 let heard: Vec<_> = stage.parts.iter().map(Shared::heard).collect();
                 let screen = &mut stage.screen;
-                (lists, heard, screen.effects(), screen.focus, screen.wake_at())
+                ((heard, screen.effects(), screen.focus, screen.wake_at()), lists)
             });
-            prop_assert_eq!(without, with);
+            prop_assert_eq!(without.0, with.0);
+            prop_assert_eq!(without.1, with.1);
         }
     }
 }

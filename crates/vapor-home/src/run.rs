@@ -719,9 +719,9 @@ mod tests {
                 (5_000, Event::Bytes(b"\x1b[B".into())),
                 (6_000, Event::Bytes(b"\r".into())),
             ];
-            play(events, until).shown.contains("scripts/rotate-keys.sh")
+            play(events, until).shown.contains("3 more need you")
         };
-        // Enter hides it at once. No reply comes, and no further key.
+        // Enter leaves two more at once. No reply comes, and no further key.
         assert_eq!(
             [5_999, 6_001, 15_999, 16_001].map(shown),
             [true, false, false, true]
