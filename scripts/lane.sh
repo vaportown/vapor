@@ -2,12 +2,31 @@
 # Steps of .github/workflows/lane.yml. Remove both before rex-first merges to main.
 set -euo pipefail
 out="${RUNNER_TEMP:?}/result.txt" part=${1:-} failed=0
-# The tests run in parts that take about equally long. `rest` takes every package that isn't named here, so a new one
-# is never forgotten. What is selected together decides the features of what it shares, and the tests of vapor-os
-# need the features that vapor turns on.
-vapor=(vapor vapor-runtime vapor-os)
-vapord=(vapord vapor-store)
-providers=(vapor-providers vapor-core)
+
+# Cargo's options for the packages that a part tests. The parts take about equally long.
+packages() { # part
+  case "$1" in
+    test-vapor) echo --package={vapor,vapor-runtime,vapor-os} --features=vapor-os/sqlite-backup ;;
+    test-vapord) echo --package={vapord,vapor-store} ;;
+    test-providers) echo --package={vapor-providers,vapor-core} ;;
+    test-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-providers,vapor-core} ;;
+    programs | mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} ;;
+    mac-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store} ;;
+    *) echo --workspace ;;
+  esac
+}
+
+# A test vanishes without a word when no part has its package, or when the package gets fewer features there than in the
+# whole workspace, because what is tested together decides the features of what it shares.
+every_test() { # parts that have the whole workspace together...
+  local part
+  features() { packages "$1" | xargs cargo tree --locked --quiet --depth 0 --prefix none --format '{p} with: {f}'; }
+  features all > "$RUNNER_TEMP/whole" || return
+  for part; do features "$part" || return; done > "$RUNNER_TEMP/parts"
+  comm -23 <(sort -u "$RUNNER_TEMP/whole") <(sort -u "$RUNNER_TEMP/parts") > "$RUNNER_TEMP/lost"
+  sed 's/^/error: `packages` in scripts\/lane.sh loses tests. None of its parts has /' "$RUNNER_TEMP/lost"
+  [[ ! -s "$RUNNER_TEMP/lost" ]]
+}
 
 # One connection brings 15 to 80 MB/s, and eight at once several hundred.
 # Succeeds only when the file has the digest that GitHub names.
@@ -39,13 +58,13 @@ restore() { # part
   echo "$1: NO RESULT. A step before the check failed, and the job's log says why." > "$out"
   # Only a build of this repository counts. A fork can name its branch rex-first too.
   local found id size digest zip="$RUNNER_TEMP/base.zip"
-  found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=try-base-$1&per_page=20" \
-    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex/ci-speed" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0] // empty | "\(.id) \(.size_in_bytes) \(.digest)"') || true
+  found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=base-$1&per_page=20" \
+    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0] // empty | "\(.id) \(.size_in_bytes) \(.digest)"') || true
   [[ -n "$found" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
   read -r id size digest <<< "$found"
   # Cargo never deletes, so each build that starts from the last one also holds what older ones made.
   # One without them takes 80 to 280 MB. rex-first starts afresh when it has grown, and the lanes start from that.
-  if [[ "$GITHUB_REF" == refs/heads/rex/ci-speed ]] && ((size > 500000000)); then
+  if [[ "$GITHUB_REF" == refs/heads/rex-first ]] && ((size > 500000000)); then
     echo "The saved build has grown to $((size / 1000000)) MB. This run compiles everything, so that the next one is small."; return 0
   fi
   if ! download "$id" "$size" "$digest" "$zip" || ! unpack "$zip"; then
@@ -133,7 +152,6 @@ step() { # name, command...
   done
   wait "$pid" || code=$?
   tail -n 400 "$log"
-  mkdir -p "$RUNNER_TEMP/logs"; cp "$log" "$RUNNER_TEMP/logs/all-$name.log"
   report "$name" "$code" "$log"
   return "$code"
 }
@@ -147,42 +165,46 @@ speed() {
   return "$code"
 }
 
-# Builds and tests the packages that these options select, and keeps the programs for the trial.
-tests() { # cargo's options...
+# Builds and tests the packages of this part, and keeps the programs for the trial.
+tests() {
   local name=${part#test-} program
-  which=("$@")
+  read -ra which <<< "$(packages "$part")"
   : > "$out"
-  nproc 2>/dev/null; grep -m1 "model name" /proc/cpuinfo || true
-  step "build-$name" cargo test "${which[@]}" --no-run --timings --message-format=short
-  mkdir -p "$RUNNER_TEMP/logs"; cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/logs/timing.html" || true
+  step "build-$name" cargo test "${which[@]}" --no-run --message-format=short
   complete
   mkdir -p "$RUNNER_TEMP/bin"
   for program in vapor vapord vapor-plugin-host; do
     [[ ! -f "target/debug/$program" ]] || cp "target/debug/$program" "$RUNNER_TEMP/bin/"
   done
   step "tests-$name" cargo test "${which[@]}" --no-fail-fast || failed=1
-  cargo test "${which[@]}" -- --list > "$RUNNER_TEMP/logs/list.txt" 2>&1 || true
-  cargo test "${which[@]}" -- --list --ignored > "$RUNNER_TEMP/logs/ignored.txt" 2>&1 || true
 }
 
 # The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
 long() { # options for the test programs...
   local name="tests-long-${part#test-}"
-  if [[ "${GITHUB_REF:-}" == refs/heads/rex/ci-speed || "${MESSAGE:-}" == *"[long]"* ]]; then
+  if [[ "${GITHUB_REF:-}" == refs/heads/rex-first || "${MESSAGE:-}" == *"[long]"* ]]; then
     step "$name" cargo test "${which[@]}" --no-fail-fast --tests -- --ignored "$@" || failed=1; return
   fi
   echo "$name: NOT RUN. If you changed sessions or what the daemon starts, put [long] into the commit's message." >> "$out"
 }
 
+# `long` doesn't run in the part of the rest, so nothing there may wait for it. The new screen's are for `speed`.
+every_ignored_test() {
+  cargo test "${which[@]}" --tests -- --list --ignored 2>&1 |
+    awk '/^ +Running / { screen = /vapor-home/ }
+      /: test$/ && !screen { print "error: no part of scripts/lane.sh runs this ignored test: " $1; lost = 1 } END { exit lost }'
+}
+
 # Uses the programs that the other parts have left, as a person would.
 trial() { # shard, as in 1/2
   local bins="$RUNNER_TEMP/bins"
-  git fetch -q --depth=1 origin rex/trial && git checkout -q FETCH_HEAD -- scripts/trial SPEC.md
   if [[ ! -f scripts/trial/run.py ]]; then echo "This commit has no trial yet."; return; fi
-  if [[ "$GITHUB_REF" == refs/heads/rex/ci-speed && "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" != "$GITHUB_SHA" ]]; then
+  if [[ "$GITHUB_REF" == refs/heads/rex-first && "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" != "$GITHUB_SHA" ]]; then
     echo "rex-first has a newer commit, which gets a trial of its own."; return
   fi
-  [[ -f "$bins/vapor" && -f "$bins/vapord" ]] || { echo "error: this commit's programs are missing. Did they compile?"; return 1; }
+  if [[ ! -f "$bins/vapor" || ! -f "$bins/vapord" ]]; then
+    mkdir -p "$RUNNER_TEMP/out"; echo "FAIL: this commit's programs are missing. Did they compile?" | tee "$RUNNER_TEMP/out/result.txt"; return 1
+  fi
   chmod 755 "$bins"/*
   bash scripts/stage-trail.sh "$bins"
   python3 scripts/trial/run.py --bins "$bins" --shard "$1" --out "$RUNNER_TEMP/out"
@@ -196,6 +218,8 @@ case "$part" in
     step repository bash scripts/verify-repo.sh || failed=1
     # The release builds use --locked, and the steps below would change the file without a word.
     step lock cargo tree --locked --quiet --package vapor --depth 0 || failed=1
+    step every-test every_test test-vapor test-vapord test-providers test-rest || failed=1
+    step every-test-mac every_test mac-programs mac-rest || failed=1
     step fmt cargo fmt --all -- --check || failed=1
     step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1 ;;
   mac-lint)
@@ -203,30 +227,31 @@ case "$part" in
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings
     complete ;;
   test-vapor)
-    tests "${vapor[@]/#/--package=}"
+    tests
     # It needs a real client.
     long --skip command::opencode::broker::tests::standalone_openrouter ;;
   test-vapord)
-    tests "${vapord[@]/#/--package=}"
+    tests
     # These need Rex and a real login.
     long --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
       --skip missions::desk::tests::a_real_client_takes_a_turn ;;
   test-providers)
-    tests "${providers[@]/#/--package=}"
+    tests
     long ;;
   test-rest)
-    tests --workspace "${vapor[@]/#/--exclude=}" "${vapord[@]/#/--exclude=}" "${providers[@]/#/--exclude=}"
+    tests
+    step every-ignored-test every_ignored_test || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1
     speed || failed=1 ;;
-  programs) tests "${vapor[@]/#/--package=}" "${vapord[@]/#/--package=}" ;;
+  programs) tests ;;
   mac-programs)
-    tests "${vapor[@]/#/--package=}" "${vapord[@]/#/--package=}"
+    tests
     step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
     step restart python3 scripts/test-daemon-restart.py target/debug || failed=1 ;;
   mac-rest)
-    tests --workspace "${vapor[@]/#/--exclude=}" "${vapord[@]/#/--exclude=}"
+    tests
     speed || failed=1 ;;
   lean)
     : > "$out"
