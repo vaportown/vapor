@@ -1159,6 +1159,75 @@ else:
     }
 
     #[tokio::test]
+    async fn a_reading_from_before_the_switch_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, _, second) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let before = state.snapshot().await.accounts;
+        let revisions = state.ledger().read().await.account_revisions();
+        let mut events = state.subscribe();
+        let agy = signed_in_as(home, "two@example.com");
+        let bin = agy.to_str().unwrap();
+        let probe = || state.probe_local_usage_with_home_and_bins(home, bin, "missing", "missing");
+        // Stop polling the pass while the switch runs. A refused switch
+        // leaves both revisions intact, so only the generation can catch it.
+        let mut pending = std::pin::pin!(probe());
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let result = state
+            .switch_exclusive_slot_with(
+                &second,
+                false,
+                Arc::new(NoSignIn),
+                || panic!("the active account changed"),
+                Arc::new(|| Box::pin(async { Some("sam@example.com".into()) }) as Email),
+            )
+            .await
+            .unwrap();
+        assert!(!result.switched && state.has_unmatched_login());
+        assert!(!state.switching_antigravity());
+        assert_eq!(pending.await.unwrap().accounts, before);
+        assert_eq!(state.local_snapshot().await.accounts, before);
+        assert_eq!(state.ledger().read().await.account_revisions(), revisions);
+        assert!(state.has_unmatched_login());
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        // The next pass can still confirm the same address and meter.
+        probe().await.unwrap();
+        assert!(!state.has_unmatched_login());
+        let owner = state.account(&second).await.unwrap();
+        assert_eq!(slot_meta(&owner).state, ExclusiveSlotState::Active);
+        assert_eq!(owner.usage.unwrap().weekly.unwrap().used, BasisPoints::FULL);
+    }
+
+    #[tokio::test]
+    async fn a_switch_guard_hides_cached_status_and_skips_both_client_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, _, _) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let agy = signed_in_as(home, "one@example.com");
+        let bin = agy.to_str().unwrap();
+        let probe = || state.probe_local_usage_with_home_and_bins(home, bin, "missing", "missing");
+        probe().await.unwrap();
+        let displays_login = |snapshot: &vapor_proto::PoolSnapshot| {
+            snapshot
+                .accounts
+                .iter()
+                .any(|row| row.facets.contains_key(vapor_proto::NATIVE_LOGIN))
+        };
+        assert!(displays_login(&state.local_snapshot().await));
+        let _guard = begin_switch(&state, ProviderKind::Antigravity).unwrap();
+        assert!(!displays_login(&state.local_snapshot().await));
+        vapor_test_support::write_executable(&agy, "#!/bin/sh\ntouch \"${0%/*}/called\"\n", 0o700);
+        probe().await.unwrap();
+        assert!(!home.join("called").exists());
+    }
+
+    #[tokio::test]
     async fn a_sign_in_change_during_the_meter_check_discards_both_answers() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();

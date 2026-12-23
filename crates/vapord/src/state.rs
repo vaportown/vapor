@@ -2110,8 +2110,9 @@ impl DaemonState {
         for row in &mut *rows {
             self.claude_logins().present(row);
         }
-        if let Some(index) = crate::agy_login::native_index(rows, self.host_id())
-            && let Some(login) = &antigravity.reading
+        if let Some(login) = &antigravity.reading
+            && !self.switching_antigravity()
+            && let Some(index) = crate::agy_login::native_index(rows, self.host_id())
             && login.stamp == crate::agy_login::SignInStamp::read(&self.effective_home_dir())
         {
             login.present(&mut rows[index]);
@@ -2758,15 +2759,17 @@ impl DaemonState {
     async fn refresh_native_login(
         &self,
         accounts: &[AccountRecord],
-        active: Option<&AccountRecord>,
+        active: Option<(&AccountRecord, u64)>,
         bin: &str,
         home: &Path,
         stamp: Option<crate::agy_login::SignInStamp>,
     ) -> Option<crate::agy_login::Check> {
         use crate::agy_login::{CachedLogin, Check, observe, registered};
-        let row = active?;
-        let cache = self.inner.runtime.native_login.read().await;
-        let generation = cache.generation;
+        let (row, generation) = active?;
+        let cache = self.inner.runtime.native_login.try_read().ok()?;
+        if self.switching_antigravity() || cache.generation != generation {
+            return None;
+        }
         // A display name can wait. A named login needs an address for this meter.
         if registered(row).is_none()
             && let Some(reading) = cache.reading.as_ref()
@@ -3029,9 +3032,23 @@ impl DaemonState {
     ) -> io::Result<PoolSnapshot> {
         self.expire_limits().await?;
         let now = Self::now_secs();
-        let (mut accounts, mut revisions) = {
+        let (mut accounts, mut revisions, generation) = {
             let ledger = self.inner.ledger.read().await;
-            (ledger.snapshot(now).accounts, ledger.account_revisions())
+            // Capture the generation before either command starts. A switch
+            // can invalidate the meter without editing either registration.
+            let generation = self
+                .inner
+                .runtime
+                .native_login
+                .try_read()
+                .ok()
+                .filter(|_| !self.switching_antigravity())
+                .map(|cache| cache.generation);
+            (
+                ledger.snapshot(now).accounts,
+                ledger.account_revisions(),
+                generation,
+            )
         };
         // A held or replaced profile must not inherit a native command
         // selected before we acquired the lock or spawned the pass.
@@ -3048,7 +3065,7 @@ impl DaemonState {
         let owner = crate::agy_login::native_index(&accounts, self.host_id())
             .map(|i| accounts[i].id.clone())
             .filter(|id| rotation.is_none_or(|ids| ids.contains(id)))
-            .filter(|_| !self.switching_antigravity());
+            .filter(|_| generation.is_some() && !self.switching_antigravity());
         accounts.retain(|row| {
             (row.provider != ProviderKind::Antigravity || owner.is_some())
                 && crate::trail::local_enrollment(row, self.host_id())
@@ -3073,7 +3090,7 @@ impl DaemonState {
         let stamp = active.and_then(|_| crate::agy_login::SignInStamp::read(home_dir));
         let (mut pass, check, ()) = tokio::join!(
             meters,
-            self.refresh_native_login(&accounts, active, agy_bin, home_dir, stamp),
+            self.refresh_native_login(&accounts, active.zip(generation), agy_bin, home_dir, stamp),
             async {
                 if rotation.is_none() {
                     self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now)
