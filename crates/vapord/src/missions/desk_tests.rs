@@ -17,8 +17,8 @@ use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Family, MissionAct, MissionState, ModelRow};
 use vapor_proto::missions::{Act, Author, EntryKind, FACET, facet};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, BasisPoints, LOST_FACET, NATIVE_SESSION_FACET,
-    ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, FIRST_LOGIN, LOST_FACET,
+    NATIVE_SESSION_FACET, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
 };
 use vapor_providers::rex_recovery::{Checkpoint, Options, eligible};
 use vapor_store::missions::NewMission;
@@ -136,7 +136,7 @@ impl Hands for Stand {
         known.chain(world.real.clone()).collect()
     }
 
-    fn worker_models(&self) -> Vec<ModelRow> {
+    fn worker_models(&self, _: &[Family]) -> Vec<ModelRow> {
         self.world().models.clone()
     }
 
@@ -195,6 +195,9 @@ impl Hands for Stand {
             let mut started = Started::new(new.family, new.effort);
             started.ultra = started.ultra.or(new.ultra.then_some(true));
             task.facets.insert(Started::FACET.into(), json!(started));
+            if let Some(login) = new.login {
+                task.facets.insert(FIRST_LOGIN.into(), login.into());
+            }
             if new.family.client() != Client::OpenCode {
                 // Its conversation, with the login that has it.
                 let number = self.world().said.len();
@@ -2110,22 +2113,34 @@ fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
     assert_eq!(bed.worker(&id).stage, Stage::Open);
 }
 
+// [missions.wait]
 #[test]
 fn a_worker_waits_for_a_login_and_starts_by_itself() {
-    let bed = Bed::new();
-    let id = bed.start("Uploads");
-    bed.stand.world().used_up = true;
-    let waits = says("w1 waits for Opus.", T0 + DAY, json!([]));
-    bed.clients([says("w1 has it.", T0 + DAY, hire()), waits]);
-    for _ in 0..20 {
-        bed.wait(120);
+    // The one login with room can be billed per token. That is for the person.
+    let mut full = ready(Family::Opus, Effort::Max);
+    full.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
+    for (models, who) in [
+        (vec![], "login"),
+        (vec![full], "login that a worker may use"),
+    ] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        bed.stand.world().used_up = models.is_empty();
+        bed.stand.world().models = models;
+        let waits = says("w1 waits for Opus.", T0 + DAY, json!([]));
+        bed.clients([says("w1 has it.", T0 + DAY, hire()), waits]);
+        for _ in 0..20 {
+            bed.wait(120);
+        }
+        let problem =
+            format!("w1 can't start yet: No {who} has room for Opus. Vapor keeps trying.");
+        assert_eq!(bed.log(&id, EntryKind::Problem), [problem]);
+        assert_eq!((bed.turns().len(), bed.panes().len()), (2, 0));
+        bed.stand.world().used_up = false;
+        bed.stand.world().models.clear();
+        bed.wait(30);
+        assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
     }
-    let problem = "w1 can't start yet: No login has room for Opus. Vapor keeps trying.";
-    assert_eq!(bed.log(&id, EntryKind::Problem), [problem]);
-    assert_eq!((bed.turns().len(), bed.panes().len()), (2, 0));
-    bed.stand.world().used_up = false;
-    bed.wait(30);
-    assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
 }
 
 fn ready(family: Family, level: Effort) -> ModelRow {
@@ -2176,6 +2191,22 @@ fn a_worker_looks_on_every_client_before_accepting_less() {
         ready(Family::Local, Effort::Max),
     ];
     assert_eq!(pick(&excluded, &[]), Family::Opus);
+}
+
+// [missions.wait]
+/// Without its name, the wrapper takes no login that is billed per token.
+#[test]
+fn a_mission_names_a_login_billed_per_token() {
+    for (login, named) in [("claude:b", true), ("a subscription", false)] {
+        let bed = Bed::new();
+        let mut opus = ready(Family::Opus, Effort::Max);
+        opus.models[0].order = vec![login.into()];
+        bed.stand.world().models = vec![opus];
+        let worker = bed.worker(&bed.works("Uploads"));
+        let task = bed.stand.state.get_task(&worker.session.unwrap()).unwrap();
+        let first = task.facets.get(FIRST_LOGIN);
+        assert_eq!(first, named.then(|| json!(login)).as_ref());
+    }
 }
 
 #[test]

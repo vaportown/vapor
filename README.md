@@ -13,7 +13,7 @@ Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex 
 - **What needs you.** Permission requests and questions wait under the prompt. Vapor checks that the pane still shows the same request before it sends your answer.
 - **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it. After a restart of Rex, Vapor offers to reopen the sessions that ended with it.
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
-- **Usage.** The heading says for each client when you'll run out, such as `Codex ~Sat 11am`, or how much is left. Where the pane has room, a curve shows the days ahead, and a line beside it says if a part of your weekly allowance will expire unused. For example, `21% expires Thu 3pm` means 21% of the full week across your logins. Each row shows what's left, how long that lasts, and when it resets. It names a login by three letters, and the last row of the screen shows the whole address.
+- **Usage.** The heading says for each client when you'll run out, such as `Codex ~Sat 11am`, or how much is left. Where the pane has room, a curve shows the days ahead, and a line beside it says if a part of your weekly allowance will expire unused. For example, `21% expires Thu 3pm` means 21% of the full week across your logins. Each row shows what's left, how long that lasts, and when it resets. It names a login by three letters, and the last row of the screen shows the whole address and the speeds behind the estimate, such as `4%/h for 5h, then 2%/h`.
 
 At 92 columns, a preview opens on the right for the request or session you point at. It shows what the session is doing, its chapters, and its last steps. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
 
@@ -67,6 +67,8 @@ Type `@` to see available names. If the list includes Sol, max, and the folder `
 ```
 
 The same list finds files in that folder, and their paths stay in the prompt. A `/` at the start lists commands, such as `/model`, `/effort`, `/mission`, and `/resume`. Any other word after it goes to the client, so `/review` works as it does there.
+
+On a Mac with macOS 26 or later, press F2 and speak. Space pauses, Esc takes back what you said, and Enter starts the session after your last word. A program on your Mac [turns the sound into words](docs/voice.md).
 
 Press `?` to see the keys. A click or a tap works too. [The guide](https://vapor.town/docs) lists the names.
 

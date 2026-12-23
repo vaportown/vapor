@@ -16,6 +16,9 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::thread::sleep;
+use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use vapor_home::columns::HIGH;
 use vapor_home::first_run::{FirstRun, Found, Here, Startup};
@@ -24,20 +27,27 @@ use vapor_home::keys::Input;
 use vapor_home::link::FromDaemon;
 use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
+use vapor_home::prompt::Prompt;
+use vapor_home::queue::Queue;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Effect, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
+use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
-    Answer, Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Need, NeedKind,
-    Outlook, Reply, Rex, SessionState,
+    Answer, Choice, Client, Effort, Family, Home, HomeEvent, HomeReply, HomeRequest, Instead,
+    LoginState, Need, NeedKind, Outlook, Reply, Rex, Room, SessionState, Target,
 };
+
+/// To the question in the queue, to its last answer, and the key that speaks.
+const SPEAK: &str = "down down right right right f2";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
-     [--state careful|queue|needs|twenty|long-request|offline|prompt|started|uncounted]
+     [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
+     [--state started|uncounted|voice|voice-paused|voice-asks|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -190,6 +200,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("needs-twenty", "twenty", "", "down down down", ""),
         ("needs-long", "long-request", "", "", ""),
         ("needs-long-read", "long-request", "", "enter", ""),
+        ("needs-spoken", "spoken", "", SPEAK, ""),
+        ("needs-download", "download", "", SPEAK, ""),
     ];
     let beside = [
         (36, 20, false),
@@ -222,10 +234,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 50, false),
         (156, 50, true),
     ];
-    // Nine logins, at the sizes that decide how their rows look, and with one of them open.
+    // Nine logins, at the sizes that decide how their rows look, and with one of them open. In
+    // a low pane, the fourth row says how many more there are.
     let nine = [
         ("nine", "nine", "", "", ""),
-        ("nine-row", "nine", "@claude-alex", "esc", ""),
+        ("nine-row", "nine", "@codex-ana", "esc", ""),
+        (
+            "nine-fourth",
+            "nine",
+            "@claude-alex",
+            "esc down down down",
+            "",
+        ),
         ("nine-login", "nine", "@claude-alex", "", ""),
         ("nine-empty", "nine", "2×0", "", ""),
     ];
@@ -307,7 +327,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 15, false),
     ];
     // For the README: the list beside a request, narrow enough that people can read it there.
-    let readme = [("readme", "busy", "", "", "")];
+    let readme = [("readme", "nine", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
     // The prompt at the widths of a pane in Rex.
     let prompt = [
@@ -324,15 +344,25 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("prompt-names", "prompt", "", "@ s", ""),
         ("prompt-commands", "prompt", "", "/", ""),
         ("prompt-started", "started", "", "enter", ""),
+        ("prompt-used-up", "used-up", "", "", ""),
+        ("prompt-instead", "instead", "", "", ""),
+        ("prompt-instead-models", "instead", "", "tab", ""),
+        ("prompt-voice", "voice", "", "", ""),
+        ("prompt-voice-paused", "voice-paused", "", "", ""),
+        ("prompt-voice-asks", "voice-asks", "", "", ""),
     ];
     let in_rex = [
+        (30, 24, false),
         (36, 40, false),
         (54, 40, false),
         (54, 24, false),
         (54, 40, true),
         (84, 40, false),
+        (99, 82, false),
         (104, 39, false),
         (156, 82, false),
+        (315, 87, true),
+        (360, 93, false),
     ];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
@@ -470,7 +500,7 @@ impl Shot {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
-            "prompt" => (people(), ""),
+            "prompt" | "voice" | "voice-paused" | "voice-asks" => (people(), ""),
             "started" => (people(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
             "crowd" => (sample::many(400), ""),
@@ -480,12 +510,14 @@ impl Shot {
             "old-daemon" => (old_daemon(), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
-            "needs" => (needs(), "Fix the flaky upload test"),
+            "needs" | "spoken" | "download" => (needs(), "Fix the flaky upload test"),
             "twenty" => (twenty(), ""),
             "long-request" => (long_request(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
             "uncounted" => (uncounted(), ""),
+            "used-up" => (full(None), ""),
+            "instead" => (full(Some(Family::Astra)), ""),
             "careful" => (sample::careful(), ""),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
@@ -515,6 +547,14 @@ impl Shot {
             };
             parts[Which::Setup as usize] = Box::new(setup);
         }
+        // As on a Mac, where both have a voice.
+        let spoken = voice(&self.state).unwrap_or_else(Voice::pretend);
+        let prompt = Prompt::default().with_voice(spoken, true);
+        parts[Which::Prompt as usize] = Box::new(prompt);
+        let voice = Voice::pretend();
+        let queue = Queue::default().with_voice(voice.clone(), true);
+        parts[Which::Queue as usize] = Box::new(queue);
+        let heard = heard(&self.state);
         let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);
         screen.clock(sample::NOW, 0);
@@ -538,7 +578,14 @@ impl Shot {
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
         }
-        let queue = ["queue", "needs", "twenty", "long-request"];
+        let queue = [
+            "queue",
+            "needs",
+            "twenty",
+            "long-request",
+            "spoken",
+            "download",
+        ];
         if queue.contains(&self.state.as_str()) {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
@@ -552,6 +599,10 @@ impl Shot {
         }
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
+        }
+        if !heard.is_empty() {
+            heard.iter().for_each(|line| voice.say(line));
+            screen.learned(20_000);
         }
         if self.state == "started" {
             for effect in screen.effects() {
@@ -585,6 +636,48 @@ impl Shot {
         let mut canvas = Canvas::new(screen.frame(), self.rows, &theme);
         canvas.turn(0);
         Ok((canvas, theme))
+    }
+}
+
+/// Somebody who speaks. The level moves only with the clock, so one voice is in all pictures
+/// that show it.
+fn voice(state: &str) -> Option<Voice> {
+    const LISTENING: &str = r#"{"is":"listening"}"#;
+    static LISTENS: OnceLock<Voice> = OnceLock::new();
+    let opened = |lines: &[&str]| {
+        let voice = Voice::pretend();
+        voice.start();
+        for line in lines {
+            voice.say(line);
+        }
+        voice
+    };
+    match state {
+        "voice" => {
+            let voice = LISTENS.get_or_init(|| {
+                let voice = opened(&[LISTENING]);
+                for level in [1, 3, 5, 7, 6, 4, 2] {
+                    sleep(Duration::from_millis(110));
+                    voice.say(&format!(r#"{{"is":"level","level":{level}}}"#));
+                }
+                voice
+            });
+            voice.say(r#"{"is":"words","text":"Fix the flaky upload test."}"#);
+            voice.say(r#"{"is":"draft","text":"Then add a case for an empty file"}"#);
+            Some(voice.clone())
+        }
+        "voice-paused" => {
+            let voice = opened(&[
+                LISTENING,
+                r#"{"is":"words","text":"Fix the flaky upload test."}"#,
+            ]);
+            voice.pause();
+            Some(voice)
+        }
+        "voice-asks" => Some(opened(&[
+            r#"{"is":"missing","language":"German","megabytes":600}"#,
+        ])),
+        _ => None,
     }
 }
 
@@ -638,6 +731,31 @@ fn people() -> Home {
             changed: false,
         });
     }
+    home
+}
+
+/// The same person while Claude, their default, is used up until 6pm. This model starts in its
+/// place.
+fn full(instead: Option<Family>) -> Home {
+    let mut home = people();
+    let until = Some(sample::NOW + 9_600);
+    for model in &mut home.models[0].models {
+        model.room = Room::UsedUp { until };
+    }
+    let logins = home.usage.logins.iter_mut();
+    for login in logins.filter(|login| login.client == Client::Claude) {
+        login.state = LoginState::Empty;
+        for window in &mut login.windows {
+            window.left = 0;
+        }
+    }
+    home.choices.instead = instead.map(|family| Instead {
+        choice: Choice {
+            target: Target::Model(family),
+            ..home.choices.default.clone()
+        },
+        why: "Claude is full until 6pm".into(),
+    });
     home
 }
 
@@ -715,6 +833,20 @@ fn needs() -> Home {
         need.client = session.map(|session| session.client);
     }
     home
+}
+
+/// What the voice says in this state, once somebody has pressed F2.
+fn heard(state: &str) -> &'static [&'static str] {
+    match state {
+        "spoken" => &[
+            r#"{"is":"listening"}"#,
+            r#"{"is":"level","level":5}"#,
+            r#"{"is":"words","text":"Postgres, because it is there already."}"#,
+            r#"{"is":"draft","text":"we can move to"}"#,
+        ],
+        "download" => &[r#"{"is":"missing","language":"German","megabytes":600}"#],
+        _ => &[],
+    }
 }
 
 /// Twenty requests, with titles of one letter, of eighty cells, and with signs of two cells.
@@ -795,11 +927,7 @@ fn old_daemon() -> Home {
 /// A day on which nearly every login has stopped, each for another reason.
 fn low() -> Home {
     let mut home = sample::busy();
-    let resets = Some(sample::NOW + 62 * 3_600);
-    home.usage.outlook = Outlook::Empty {
-        resets,
-        to_claim: 1,
-    };
+    let read = sample::NOW - 42 * 60;
     for login in &mut home.usage.logins {
         match login.name.as_str() {
             "Codex A" => {
@@ -813,7 +941,7 @@ fn low() -> Home {
                 };
             }
             "Claude B" => {
-                login.read = Some(sample::NOW - 42 * 60);
+                login.read = Some(read);
                 login.trouble = Some("Claude Code took over 20 seconds".into());
             }
             "Claude A" => {
@@ -824,6 +952,24 @@ fn low() -> Home {
             }
             _ => {}
         }
+    }
+    // The daemon would sum it up like this: Codex goes on after the five hours of Codex A, and
+    // the only login of Claude with room has an old reading. Neither has a next one.
+    let usage = &mut home.usage;
+    usage.outlook = Outlook::Stale { read };
+    let back = usage.logins[0].windows[1].resets;
+    for client in &mut usage.clients {
+        (client.outlook, client.left, client.next) = match client.client {
+            Client::Codex => {
+                let outlook = Outlook::Empty {
+                    resets: back,
+                    to_claim: 0,
+                };
+                (outlook, Some(30), None)
+            }
+            Client::Claude => (Outlook::Stale { read }, Some(14), None),
+            _ => continue,
+        };
     }
     home
 }
@@ -847,6 +993,7 @@ fn key(name: &str) -> Result<Key, String> {
         "backspace" => Code::Backspace,
         "delete" => Code::Delete,
         "space" => Code::Char(' '),
+        "f2" => Code::F2,
         _ => {
             let mut letters = last.chars();
             match (letters.next(), letters.next()) {

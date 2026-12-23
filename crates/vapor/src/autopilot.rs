@@ -487,6 +487,8 @@ pub enum LeftToPerson {
     /// repository that the session may not answer for, or an account other than the one the
     /// profile is signed in to.
     OtherFolder,
+    /// The person said no to the folder on a login of this client, or nobody can tell.
+    Declined,
     /// The pointer never reached the accepting choice.
     Stuck,
 }
@@ -629,8 +631,8 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
         self
     }
 
-    /// Lets an answer also cover the roots that `trusted` brings. A question that nothing
-    /// else allows waits for them.
+    /// Lets an answer also cover the roots that `trusted` brings. Every question waits for
+    /// them. If they never come, it is the person's, also about the session's own folder.
     #[must_use]
     pub(crate) fn for_trusted(mut self, trusted: Option<Receiver<Vec<String>>>) -> Self {
         self.trusted = trusted;
@@ -709,19 +711,18 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             self.left = Some(LeftToPerson::Stuck);
             return None;
         }
-        let allowed =
-            |own: &Self| question.names_only(&own.allowed_folders, &own.repositories) == Some(true);
-        if !allowed(self)
-            && let Some(trusted) = &self.trusted
-        {
+        if let Some(trusted) = &self.trusted {
             match trusted.try_recv() {
                 Ok(roots) => self.repositories.extend(roots),
                 Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.left = Some(LeftToPerson::Declined);
+                    return None;
+                }
             }
             self.trusted = None;
         }
-        if !allowed(self) {
+        if question.names_only(&self.allowed_folders, &self.repositories) != Some(true) {
             self.left = Some(LeftToPerson::OtherFolder);
             return None;
         }
@@ -2974,16 +2975,45 @@ mod tests {
             Some(&b"\r"[..])
         );
 
-        // Another root, or nothing at all, leaves the question to the person.
-        for found in [Some(vec!["/work/other".to_string()]), None] {
-            let (send, roots) = std::sync::mpsc::channel();
-            if let Some(found) = found {
-                send.send(found).unwrap();
+        // Another root leaves the question to the person.
+        let (send, roots) = std::sync::mpsc::channel();
+        send.send(vec!["/work/other".to_string()]).unwrap();
+        let mut left = answerer(start).for_trusted(Some(roots));
+        assert_eq!(look(&mut left, later), None);
+        assert_eq!(left.left_to_person(), Some(LeftToPerson::OtherFolder));
+    }
+
+    /// The person can have said no on another login, also to the session's own folder.
+    #[test]
+    fn no_question_is_answered_before_the_logins_were_read() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let (later, settled) = (Duration::from_secs(1), Duration::from_secs(2));
+        let mut root = question(0, 0);
+        root.repository = Some("/work".to_string());
+        for (asked, roots) in [(question(0, 0), vec![]), (root, vec!["/work".to_string()])] {
+            for read in [true, false] {
+                let (send, trusted) = std::sync::mpsc::channel();
+                let mut waits = answerer(start).for_trusted(Some(trusted));
+                let mut look = |after| {
+                    let key = waits.observe(start + after, Some(&asked), QUIET, false, &modes);
+                    (key, waits.engaged(), waits.left_to_person())
+                };
+                assert_eq!(look(later), (None, true, None));
+                if read {
+                    send.send(roots.clone()).unwrap();
+                }
+                drop(send);
+                let first = look(later);
+                let then = look(settled);
+                if read {
+                    assert_eq!(first, (None, true, None));
+                    assert_eq!(then, (Some(&b"\r"[..]), false, None));
+                } else {
+                    let left = (None, false, Some(LeftToPerson::Declined));
+                    assert_eq!((first, then), (left, left));
+                }
             }
-            drop(send);
-            let mut left = answerer(start).for_trusted(Some(roots));
-            assert_eq!(look(&mut left, later), None);
-            assert_eq!(left.left_to_person(), Some(LeftToPerson::OtherFolder));
         }
     }
 

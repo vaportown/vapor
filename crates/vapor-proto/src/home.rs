@@ -312,6 +312,9 @@ pub struct ModelRow {
 pub struct Choices {
     /// What Enter does with nothing chosen.
     pub default: Choice,
+    /// What it does while the default has no room, if anything may take its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<Instead>,
     /// The models that the person saved for a client's name. For the others Vapor chooses.
     pub models: Vec<Family>,
     /// The levels that the person saved. The other models start at the level of `quality`.
@@ -326,6 +329,15 @@ pub struct Choices {
     /// Where the person typed `vapor` last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<TypedIn>,
+}
+
+/// What takes the place of the default for now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instead {
+    /// The model, its effort, and the login that would take the session. It names no folder.
+    pub choice: Choice,
+    /// Why, in a few words without a full stop, such as `Claude is full until 9:48pm`.
+    pub why: String,
 }
 
 /// The folder of a shell in which the person typed `vapor`, and when. It is never their own
@@ -1112,6 +1124,7 @@ impl Home {
                     folder: None,
                     login: None,
                 },
+                instead: None,
                 models: Vec::new(),
                 efforts: Vec::new(),
                 quality: Quality::Best,
@@ -1312,6 +1325,10 @@ pub enum HomeRequest {
         /// Keep the limits of a closed session whose request came back to the prompt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        /// The default, while `choice` stands in for it as [`Choices::instead`] said. The session
+        /// goes back to it later. When something else would start by then, nothing does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<Choice>,
     },
     /// Brings a session's pane forward, or reopens a closed session.
     Open {
@@ -1631,11 +1648,20 @@ mod tests {
                 folder: Some("/src/api".into()),
                 login: None,
             },
+            instead_of: None,
         };
         let line = r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#;
         assert_eq!(serde_json::to_string(&start).unwrap(), line);
         // An earlier version saved choices like this one, without a login.
         assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), start);
+        let mut wanted = start;
+        if let HomeRequest::Start { instead_of, .. } = &mut wanted {
+            *instead_of = Some(Home::empty().choices.default);
+        }
+        let default = r#","instead_of":{"target":{"model":"opus"},"effort":"max"}}"#;
+        let line = format!("{}{default}", line.strip_suffix('}').unwrap());
+        assert_eq!(serde_json::to_string(&wanted).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HomeRequest>(&line).unwrap(), wanted);
         let answer = HomeRequest::Answer {
             need: "n".into(),
             seen: "s".into(),

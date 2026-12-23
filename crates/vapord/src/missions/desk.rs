@@ -22,8 +22,9 @@ use vapor_core::missions::{
     Step, Turn, View, Worker, available_worker, group, weaker_notice, worker_start,
 };
 use vapor_core::naming::title_from_intent;
+use vapor_core::ranking::per_token;
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Choices, Effort, Refusal, Role, Secs, Session};
+use vapor_proto::home::{Choices, Effort, ModelRow, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Author, EntryKind, MissionRecord, Status};
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, TaskRecord, TaskState};
@@ -791,8 +792,9 @@ impl Desk {
         let choices = models::choices(&self.state);
         let wish = self.wish(mission, &choices);
         let wanted = worker_start(&wish, choices.quality, worker.model, worker.effort);
-        let rows = self.hands.worker_models();
+        let rows = self.hands.worker_models(&mission.models);
         let start = available_worker(&wish, choices.quality, &wanted, &rows, &mission.models);
+        let login = self.named_login(&rows, &start)?;
         let title = title_from_intent(&worker.brief).unwrap_or_default();
         self.hands.begin(NewSession {
             key: worker.key.clone(),
@@ -804,9 +806,31 @@ impl Desk {
             folder: copy.map_or(mission.folder.clone(), |copy| {
                 copy.folder.to_string_lossy().into_owned()
             }),
-            login: None,
+            login,
             mission: Some((mission.id.clone(), Role::Worker)),
         })
+    }
+
+    /// A worker goes to a login that is billed per token only by its name. Such a login has room
+    /// in these rows only while no other one could run the mission.
+    fn named_login(&self, rows: &[ModelRow], start: &Started) -> Result<Option<String>, No> {
+        let mut paid = self.hands.logins();
+        paid.retain(per_token);
+        let mut models = rows.iter().flat_map(|row| &row.models);
+        let model = models.find(|model| model.family == start.family);
+        let Some(model) = model.filter(|_| !paid.is_empty()) else {
+            return Ok(None);
+        };
+        if matches!(model.room, vapor_proto::home::Room::UsedUp { .. }) {
+            let model = start.family.name();
+            let say = format!("No login that a worker may use has room for {model}.");
+            return Err(No::new(Refusal::UsedUp, say));
+        }
+        let order = model.order_for(start.effort, start.ultra == Some(true));
+        let first = order
+            .first()
+            .filter(|id| paid.iter().any(|l| l.id.0 == **id));
+        Ok(first.cloned())
     }
 
     /// The mission chat keeps the person's choice even when the client has moved.

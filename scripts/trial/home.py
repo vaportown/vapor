@@ -366,10 +366,13 @@ class Home:
         return " ".join(file.read_text(errors="replace").split())[-400:] if file.exists() else ""
 
     def front(self, *words, within=20, picture=None):
-        """Waits until the pane in front of the person shows these words, and returns all of its text."""
+        """Waits until the pane in front of the person shows these words, and returns all of its text. Vapor's own screen
+        never counts, because its preview repeats what a session said."""
+        own = {screen.tab for screen in self.screens if screen.command in (("vapor",), ("vapor", "home"))}
+
         def shown():
             text = " ".join(self.app.text().split())
-            return text if all(w in text for w in words) else None
+            return text if self.app.front_tab() not in own and all(w in text for w in words) else None
         text = until(shown, lambda: f"no {' and '.join(words)} in the pane in front, but {' '.join(self.app.text().split())[:300]}", within)
         self.say("sees in front", *words)
         if picture:
@@ -395,7 +398,7 @@ class Screen:
     """One program in a tab of the person's own, and the person in front of it."""
 
     def __init__(self, home, name, folder, command):
-        self.home, self.name = home, name
+        self.home, self.name, self.command = home, name, command
         self.tape = Recording(home.x / f"{name}.tap")
         self.tab = home.app.open(name, [sys.executable, str(HERE / "tap.py"), str(self.tape.path), *command], home.root / folder)
         self.last = time.monotonic_ns()
@@ -415,7 +418,8 @@ class Screen:
         return (self.tape.changed - self.last) / 1e6
 
     def misses(self, *words, within=20, cols=None):
-        """Waits until none of these words is on the screen, or in its first `cols` columns."""
+        """Waits until none of these words is on the screen, or in its first `cols` columns. The preview beside them shows what
+        a session did, so an answered command or question stands there rightly."""
         until(lambda: not any(w in self.text(cols) for w in words),
               lambda: "still " + " and ".join(f"“{w}”" for w in words if w in self.text(cols)) + f" on the {self.name}", within)
 

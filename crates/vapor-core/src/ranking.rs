@@ -261,6 +261,21 @@ fn resets(account: &AccountRecord, now_secs: u64) -> impl Iterator<Item = (u64, 
     })
 }
 
+/// Whether each token on this login costs money. It is signed in and shows no limits: Claude
+/// Code gives no reading for such a login, and Codex one without limits. A subscription of Claude
+/// Code has a reading without limits too, right after a free reset.
+pub fn per_token(account: &AccountRecord) -> bool {
+    let silent = match (account.provider, &account.usage) {
+        // Vapor reads only the active one.
+        (ProviderKind::Antigravity, _) => false,
+        (_, None) => true,
+        (client, Some(usage)) => {
+            client == ProviderKind::Codex && usage.five_hour.is_none() && usage.weekly.is_none()
+        }
+    };
+    silent && (account.readiness == AccountReadiness::Ready || operator_hold(&account.readiness))
+}
+
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
 pub fn is_account_eligible(
     account: &AccountRecord,
@@ -318,6 +333,41 @@ mod tests {
         ] {
             assert_eq!(operator_hold(&state), held, "{state:?}");
         }
+    }
+
+    #[test]
+    fn a_login_that_shows_no_limits_is_billed_per_token() {
+        use vapor_proto::{QuotaWindow, UsageSnapshot};
+        let mut login = make_account("a", ProviderKind::Claude);
+        let mut is = |client, limits: Option<Option<u16>>, readiness| {
+            login.provider = client;
+            login.readiness = readiness;
+            login.usage = limits.map(|week| UsageSnapshot {
+                weekly: week.map(|used| QuotaWindow {
+                    used: BasisPoints(used),
+                    resets_at_secs: None,
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            });
+            per_token(&login)
+        };
+        let held = || hold_readiness("maintenance".into(), None);
+        for client in [ProviderKind::Claude, ProviderKind::Codex] {
+            assert!(is(client, None, AccountReadiness::Ready));
+            assert!(is(client, None, held()), "a hold changes no price");
+            assert!(!is(client, Some(Some(0)), AccountReadiness::Ready));
+            // Vapor forgets the meters of a login that is signed out.
+            assert!(!is(client, None, AccountReadiness::SignedOut));
+        }
+        let bare = Some(None);
+        assert!(is(ProviderKind::Codex, bare, AccountReadiness::Ready));
+        assert!(!is(ProviderKind::Claude, bare, AccountReadiness::Ready));
+        assert!(!is(
+            ProviderKind::Antigravity,
+            None,
+            AccountReadiness::Ready
+        ));
     }
 
     #[test]
