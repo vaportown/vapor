@@ -25,6 +25,7 @@ use vapor_proto::home::{
     SessionState, Target,
 };
 
+mod help;
 mod letters;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
@@ -265,6 +266,8 @@ pub struct Screen {
     targets: Targets,
     /// Something changed since the last frame, and whether the daemon was the cause.
     stale: bool,
+    /// The page with all keys is open, and this is how far it is scrolled.
+    help: Option<Scroll>,
     by_daemon: bool,
     look: Look,
     /// When words of sessions were drawn last, and when the newest ones are.
@@ -347,6 +350,7 @@ impl Screen {
             frame: Frame::empty(80),
             targets: Targets::default(),
             stale: true,
+            help: None,
             by_daemon: false,
             look: Look::default(),
             words_at: 0,
@@ -613,7 +617,9 @@ impl Screen {
     // ---- The frame ----
 
     fn measure(&mut self) {
-        self.columns = if self.first_run() {
+        self.columns = if self.help.is_some() {
+            Columns::one(self.cols)
+        } else if self.first_run() {
             Columns::first(self.cols)
         } else if self.parts[Which::Setup as usize].open() {
             // It has long sentences, and nothing else shows beside it.
@@ -622,7 +628,7 @@ impl Screen {
             Columns::of(self.cols)
         };
         // Before the first login there is one thing to do, and its button says what it is.
-        self.foot_rows = if self.first_run() {
+        self.foot_rows = if self.first_run() && self.help.is_none() {
             0
         } else {
             FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum()
@@ -701,6 +707,12 @@ impl Screen {
             self.words_at = self.ms;
         }
         self.measure();
+        if self.prepare_help() {
+            self.foot();
+            self.targets.prepare(&self.frame, self.by_daemon);
+            self.by_daemon = false;
+            return &self.frame;
+        }
         let open = self.open_part();
         if open != self.open {
             self.list_at = open.and_then(|which| {
@@ -929,7 +941,10 @@ impl Screen {
         let Foot {
             mut left,
             mut right,
-        } = self.parts[which as usize].foot(&self.home, &self.cx(which));
+        } = match self.help {
+            Some(_) => help::foot(),
+            None => self.parts[which as usize].foot(&self.home, &self.cx(which)),
+        };
         if left.is_empty() || right.is_empty() {
             let about = self.about_highlight();
             if left.is_empty() {
@@ -1377,6 +1392,9 @@ impl Screen {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
         self.after_letters(&input, arrived);
+        if self.on_help(&input, arrived) {
+            return;
+        }
         if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
             return;
         }
@@ -1494,9 +1512,13 @@ impl Screen {
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
+        let letter = key.letter();
+        if letter == Some('?') && self.parts[which as usize].awaits_text() {
+            return self.show_help(key, arrived);
+        }
         match self.offer(which, key, arrived) {
             Did::Pass => {}
-            Did::Letter(then) => return self.letter_acted(which, key, then, arrived),
+            Did::Letter(then) => return self.letter_acted(Some(which), key, then, arrived),
             did => {
                 self.move_to(which);
                 self.done(which, did);
@@ -1538,9 +1560,15 @@ impl Screen {
             Code::Char(_) | Code::Tab | Code::Backspace | Code::Delete
                 if self.focus != Which::Prompt && which == self.focus =>
             {
-                self.move_to(Which::Prompt);
-                let did = self.offer(Which::Prompt, key, arrived);
-                self.done(Which::Prompt, did);
+                let to = match letter {
+                    // Among the rows, these two aren't the start of a text.
+                    Some('?') => return self.show_help(key, arrived),
+                    Some('/') if self.shows(Which::Sessions) => Which::Sessions,
+                    _ => Which::Prompt,
+                };
+                self.move_to(to);
+                let did = self.offer(to, key, arrived);
+                self.done(to, did);
             }
             _ => {}
         }

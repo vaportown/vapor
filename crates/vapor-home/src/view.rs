@@ -604,6 +604,12 @@ pub trait Part {
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did;
 
+    /// The text cursor stands in an empty field. There, `?` shows the keys. In a text it is a
+    /// letter as any other.
+    fn awaits_text(&self) -> bool {
+        false
+    }
+
     /// Undo a [`Did::Letter`], because it was the start of a sentence. `asked` is what it
     /// wanted from the daemon, which never heard of it. After several presses this comes once
     /// for each, the last one first. The prompt then gets the letters again, as text.

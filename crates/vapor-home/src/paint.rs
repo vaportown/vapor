@@ -733,11 +733,11 @@ mod tests {
             let canvas = |theme: Theme| {
                 let head = Head::of(Which::Prompt).left(vec![Token::new(Tone::Title, "Claude")]);
                 let stack = Stack {
-                    head: head.rows(40, tall, true),
+                    head: head.rows(56, tall, true),
                     tall,
                     ..Stack::default()
                 };
-                let frame = stack.place(40, 6, &mut Scroll::default());
+                let frame = stack.place(60, 6, &mut Scroll::default());
                 Canvas::new(&frame, 6, &theme)
             };
             let row = |canvas: &Canvas| canvas.grid.text().lines().nth(y).unwrap().to_owned();

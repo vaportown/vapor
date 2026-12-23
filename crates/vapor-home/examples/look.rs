@@ -117,6 +117,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let small = [
         ("busy", "busy", "", "", ""),
         ("quiet", "quiet", "", "", ""),
+        ("keys", "busy", "", "?", ""),
         ("first-run", "first-run", "", "", ""),
         ("sign-in", "sign-in", "", "", ""),
         ("no-rex", "no-rex", "", "", ""),
@@ -144,6 +145,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("rough", "rough", "", "", ""),
         ("queue", "queue", "", "", ""),
         ("needs", "needs", "", "", ""),
+        ("keys", "busy", "", "down ?", ""),
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),

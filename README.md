@@ -66,7 +66,7 @@ Type `@` to see available names. If the list includes Sol, max, and the folder `
 @sol @max @api fix the flaky upload test
 ```
 
-[The guide](https://vapor.town/docs) lists the names and the keys. A click or a tap works too.
+Press `?` to see the keys. A click or a tap works too. [The guide](https://vapor.town/docs) lists the names.
 
 To start Claude Code yourself, name it directly.
 
