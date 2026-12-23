@@ -316,6 +316,8 @@ fn only_plans(argv: &[String], same_client: bool) -> bool {
 fn a_session_that_only_plans_never_gets_a_client_that_edits() {
     let dir = unique_temp_dir("only-plans");
     let cwd = dir.to_string_lossy().into_owned();
+    // `claude.rs` knows the type of Claude Code's row for a mode. The name of its field is
+    // assumed, since no recording has such a row.
     let claude_rows = [
         serde_json::json!({"type":"permission-mode","permissionMode":"plan",
             "sessionId":CONVERSATION}),
@@ -391,9 +393,14 @@ fn a_session_that_only_plans_never_gets_a_client_that_edits() {
                 id: CONVERSATION.into(),
                 account: logins[0].1.id.clone(),
             });
-            let runner = PtySessionRunner::new(config, store);
+            let mut runner = PtySessionRunner::new(config, store);
             runner.remember_what_it_resumes();
             for (what, login, first) in &logins {
+                if login.provider != client {
+                    // The handoff takes the conversation there, as for a session that was
+                    // never opened again.
+                    runner.config.resume = None;
+                }
                 let argv = runner.build_spawn_spec(login, *first).unwrap().argv;
                 if !only_plans(&argv, login.provider == client) {
                     edits.push(format!("{client:?}, said {said}, {what}: {argv:?}"));
@@ -410,7 +417,8 @@ fn a_session_that_only_plans_never_gets_a_client_that_edits() {
 
 // [sessions.reopen] [limit.other-client]
 /// A Codex session that was opened again goes on in Claude Code when no Codex login has room.
-/// Claude Code doesn't have its conversation, and ends at once when an option asks for it.
+/// Claude Code starts a new conversation for it. Vapor neither looks for the Codex file in
+/// Claude's folders nor asks Claude Code for its ID.
 #[test]
 fn claude_is_never_asked_to_resume_a_codex_conversation() {
     let dir = unique_temp_dir("codex-id-in-claude");

@@ -10395,9 +10395,24 @@ perl -0777 -e '
     /// typed into the next login's client. The file has the shape that Claude Code gives it:
     /// `history`, then the refusal as the client's own reply, then an empty prompt.
     fn claude_handoff_after(label: &str, history: &[serde_json::Value]) -> String {
+        let takes = "stty -echo\ncat idle\n\
+             IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n";
+        claude_typed_after(label, history, None, takes)
+    }
+
+    /// As above, for a client that works in `folder` below the launch folder by then. `takes`
+    /// is what the next client does: it writes what it reads to the file `received`.
+    fn claude_typed_after(
+        label: &str,
+        history: &[serde_json::Value],
+        folder: Option<&str>,
+        takes: &str,
+    ) -> String {
         let dir = unique_temp_dir(label);
-        let cwd = dir.to_string_lossy().into_owned();
-        let slug = slug_for_cwd(&cwd);
+        let here = folder.map_or_else(|| dir.to_path_buf(), |folder| dir.join(folder));
+        fs::create_dir_all(&here).unwrap();
+        let here = here.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&here);
         let (a, b) = (dir.join("a"), dir.join("b"));
         fs::create_dir_all(a.join("projects").join(&slug)).unwrap();
         fs::create_dir_all(a.join("sessions")).unwrap();
@@ -10420,21 +10435,17 @@ log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
 cat '{before}' > "$log"
 now=$({STAMP})
 echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
-echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{here}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 cat '{idle}'
 IFS= read -r unexpected || :
 exit 8
 "#
             ),
         );
-        write_executable_script(
-            &second,
-            &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
-                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
-            ),
-        );
-        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        fs::write(dir.join("idle"), samples::CLAUDE_IDLE).unwrap();
+        fs::write(dir.join("working"), samples::CLAUDE_WORKING).unwrap();
+        write_executable_script(&second, &format!("#!/bin/sh\n{WATCHDOG}\n{takes}"));
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.pace = fast_pace();
         config.primer = false;
         config.handoff_dir = dir.join("handoffs");
@@ -10505,6 +10516,146 @@ exit 8
             }
         }
         assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    /// The person types while Claude Code works, and it keeps the message until the turn ends.
+    /// The limit ends that turn. The message goes along to the next login once. One that they
+    /// took back doesn't.
+    fn real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit() {
+        const WAITS: &str = "Also cover the timeout.";
+        const TAKEN_BACK: &str = "Rename the module, too.";
+        let queue = |operation: &str, content: &str| {
+            serde_json::json!({"type":"queue-operation","operation":operation,
+                "sessionId":"SESSION","content":content})
+        };
+        let mut history = claude_turn("Move the export to the new interface.", 1);
+        history.extend([
+            queue("enqueue", WAITS),
+            queue("enqueue", TAKEN_BACK),
+            queue("remove", TAKEN_BACK),
+        ]);
+        // It answers each line for a moment, and leaves four quiet seconds after the last one.
+        let takes = r#"stty raw -echo min 0 time 40
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  open my $received, ">", "received" or die;
+  print $idle;
+  my $typed = "";
+  while (sysread(STDIN, my $keys, 65536)) {
+    syswrite $received, $keys;
+    $typed .= $keys;
+    next unless $keys =~ /\r/;
+    print $working;
+    last if $typed =~ /cover the timeout/;
+    select undef, undef, undef, 0.3;
+    print $idle;
+  }
+' idle working
+"#;
+        let typed = claude_typed_after("claude-waiting-message", &history, None, takes);
+        assert_eq!(typed.matches(WAITS).count(), 1, "{typed}");
+        assert!(!typed.contains(TAKEN_BACK), "{typed}");
+    }
+
+    /// `/cd` and a worktree take a Claude session into another folder, and its file goes along
+    /// to that folder's project. The limit that stops the turn there leaves work to go on with.
+    fn real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request() {
+        let takes = "stty -echo\ncat idle\n\
+             IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n";
+        let typed = claude_typed_after(
+            "claude-other-folder",
+            &claude_turn("Move the export to the new interface.", 1),
+            Some(".claude/worktrees/export"),
+            takes,
+        );
+        assert!(
+            typed.contains("Resume only the interrupted request"),
+            "{typed}"
+        );
+    }
+
+    /// Codex keeps for each login which hooks the person trusts, so the next login asks about
+    /// them before its first prompt. Vapor never trusts a hook for the person. The session goes
+    /// on there without the question, or its one item names the login and the hooks.
+    fn real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question() {
+        // The words and the order of Codex 0.179's `startup_hooks_review.rs`.
+        const QUESTION: &str = concat!(
+            "\x1b[2J\x1b[H  Hooks need review\r\n  2 hooks are new or changed.\r\n",
+            "  Hooks can run outside the sandbox after you trust them.\r\n\r\n",
+            "› 1. Review hooks\r\n  2. Trust all and continue\r\n",
+            "  3. Continue without trusting (hooks won't run)\r\n\r\n",
+            "  enter confirm · esc skip"
+        );
+        let dir = unique_temp_dir("codex-hooks-question");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 70\ncat '{}'\n\
+                 dd bs=1 count=1 of=typed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 70\n\
+                 printf '\\033]7501;state=blocked:id=startup/hooks:kind=permission:app=codex\\007'\n\
+                 cat '{}'\ndd bs=64 count=1 of=pressed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "question", QUESTION)
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        for (id, label) in [("codex:a", "Codex A"), ("codex:b", "Codex B")] {
+            let profile = dir.join(id.replace(':', "-"));
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(id, label, &profile);
+            account.provider = ProviderKind::Codex;
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.admission_timeout = Duration::from_secs(2);
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let pressed = fs::read(dir.join("pressed")).unwrap_or_default();
+        assert!(pressed.is_empty(), "{pressed:?}");
+        let events = events.lock().unwrap();
+        let asked: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SessionStatus {
+                    activity: SessionActivity::NeedsYou,
+                    attention: Some(attention),
+                    ..
+                } => Some(attention.message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            asked
+                .iter()
+                .any(|message| message.contains("Codex B") && message.contains("hooks")),
+            "{asked:#?}\n{}",
+            screen.as_string()
+        );
     }
 
     /// A pool whose answer takes as long as two more reports of the first client. The answer
@@ -11887,6 +12038,9 @@ exit 8
         real_pty_claude_session_that_goes_to_codex_and_back_is_never_weaker,
         real_pty_codex_session_that_goes_to_claude_and_back_is_never_weaker,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
+        real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
+        real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
+        real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
         real_pty_a_moved_session_looks_for_its_login_again,
