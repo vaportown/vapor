@@ -178,7 +178,9 @@ impl Snapshot {
     }
 
     /// Whether this login is left to the person, because it is billed per token. Nothing goes
-    /// there by itself while another login could take it, not even a full one.
+    /// there by itself while another login could take it, not even a full one. One that nobody
+    /// has read yet counts as a subscription, and the daemon reads it before the session goes
+    /// there. A worker waits for that, because nobody presses Enter for what it costs.
     pub(super) fn person_only(&self, config: &RunnerConfig, login: &AccountRecord) -> bool {
         let could = |other: &&AccountRecord| {
             let pin = other.pinned_host.as_ref();
@@ -186,7 +188,9 @@ impl Snapshot {
                 && (other.provider == config.provider
                     || config.allow_cross_provider && !self.same_client)
         };
-        ranking::per_token(login) && !self.accounts.iter().filter(could).all(ranking::per_token)
+        ranking::per_token(login)
+            && (config.worker || !ranking::unread(login))
+            && !self.accounts.iter().filter(could).all(ranking::per_token)
     }
 
     // Use the pool reading that prompted this decision, both while watching
@@ -566,11 +570,14 @@ mod tests {
         let mut runner = runner();
         for worker in [false, true] {
             runner.config.worker = worker;
-            // The other login has shown a limit, or none.
-            for usage in [read(BasisPoints(0)), None] {
+            // The other login shows a limit, or none, or nobody has read it yet.
+            let bare = Some(UsageSnapshot {
+                observed_at_secs: now,
+                ..Default::default()
+            });
+            for (usage, goes) in [(read(BasisPoints(0)), true), (bare, false), (None, !worker)] {
                 let mut other = account("codex:other");
                 other.usage = usage;
-                let goes = other.usage.is_some();
                 let sample = Snapshot {
                     accounts: vec![full.clone(), other],
                     at: now,

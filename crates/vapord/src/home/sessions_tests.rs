@@ -510,6 +510,32 @@ fn a_session_says_that_it_started_with_ultra() {
     assert!(!shows(codex, opus, ultra, None));
 }
 
+/// Its choice has every change of the person, whichever client the session began in.
+#[test]
+fn a_session_away_from_home_says_whether_it_runs_with_ultra() {
+    use vapor_proto::dispatch::Launched;
+    let shows = |ultra| {
+        let mut task = task("one");
+        let choice = Started {
+            ultra,
+            ..Started::new(Family::Sol, Some(Effort::Max))
+        };
+        let ran = Launched {
+            client: Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::Max),
+            changed: true,
+        };
+        task.facets.insert(Started::FACET.into(), choice.kept_up());
+        task.facets.insert(Launched::FACET.into(), json!(ran));
+        session(&task, &Panes::of(None)).ultra
+    };
+    assert_eq!(
+        [Some(true), Some(false), None].map(shows),
+        [true, false, false]
+    );
+}
+
 #[test]
 fn a_session_names_the_model_it_runs() {
     let runs = |provider, model: &str, choice: Value| {
