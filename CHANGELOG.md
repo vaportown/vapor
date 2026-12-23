@@ -2,6 +2,24 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.2 (prerelease)
+
+23 December 2026. Vapor 0.7.85 stays the latest release. A copy that follows the stable channel moves to 0.8.2 only when you ask for this version. After the update, the open screen and the sessions of 0.8.0 and 0.8.1 change to it by themselves.
+
+### Fixed since 0.8.1
+
+- After a passing error of the provider, such as an overloaded service, a session in Claude Code 2.1.357 stood still until you typed. The client shows new words in its empty editor then, and Vapor took them for a draft. The session tries again by itself.
+- For the same reason, a session whose sign-in had ended stayed on that login and didn't say why. It moves to another login, or tells you what it needs. A session whose request was too large stayed on “working” in the list. It counts as finished.
+- “Use them”, in the question about a login's own instructions or settings, gave that login the `settings.json` of your first one. If that file keeps conversations for a shorter time, Claude Code deleted the login's older ones at its next start. A login that keeps them longer keeps its own `settings.json`, with the hooks that this file names. If you chose “Use them” in 0.8.0 or 0.8.1, such a login gets its file back before its next session starts.
+- A session that waits for its next try forgot it when Vapor's service restarted in between. It goes on once the service is back.
+- If you spoke an answer, chose another one, and pressed Enter while your last words still came in, Vapor sent the words. It sends the answer that is highlighted.
+- If you spoke in the prompt and pressed Enter in an open list before your last words had come, the prompt started. Enter chooses from the list.
+- A question about a folder, or about the copy of a conversation, waited for you when Vapor's service was away at that moment, or the session went on in a new conversation. Vapor answers it once the service is back.
+- A reply that you send from Vapor's screen could be refused, or wait in the session's editor, because the client drew something in the moment of the key. Vapor types it again.
+- In Claude Code's classic renderer, a session with a stashed draft could move to another login and leave the draft behind. It stays with its draft.
+- `vapor sessions resume` with an earlier ID could open the older conversation, if the provider's refusal had come late into it. It opens the copy in which the work went on.
+- In a narrow pane, a session at its limit couldn't go on in Codex if the path of its folder took several rows. It goes on there.
+
 ## 0.8.1 (prerelease)
 
 23 December 2026. Vapor 0.7.85 stays the latest release. A copy that follows the stable channel moves to 0.8.1 only when you ask for this version. After the update, the open screen and the sessions of 0.8.0 change to it by themselves.
