@@ -544,7 +544,7 @@ fn the_heading_counts_them_and_leads_to_the_archived_ones() {
     assert!(part.open());
     let shown = text(&part.lines(&home, &cx));
     assert!(
-        shown.ends_with(">▾ 1 archived\n ○ Last year           3d"),
+        shown.ends_with(">▾ 1 archived\n ○ Last year         3d"),
         "{shown}"
     );
     press(&mut part, &home, &[Code::Down]);
