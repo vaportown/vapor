@@ -29,6 +29,8 @@ pub enum Input {
         by: i16,
         col: u16,
     },
+    /// The person works in this terminal, or somewhere else.
+    Focus(bool),
     /// The terminal's own color for text.
     Ink(Rgb),
     /// The terminal's own background.
@@ -44,12 +46,15 @@ const LONGEST_PASTE: usize = 8 * 1024 * 1024;
 /// Longer than any sequence a terminal sends. Beyond this, the end was lost.
 const LONGEST_SEQUENCE: usize = 64 * 1024;
 const PASTE_END: &[u8] = b"\x1b[201~";
+const KITTY_ESC: &[u8] = b"\x1b[27u";
 
 #[derive(Debug, Default)]
 pub struct Parser {
     /// The start of a sequence that hasn't ended.
     part: Vec<u8>,
     paste: Option<Vec<u8>>,
+    /// A lone Esc ended the paste, but the rest of its end marker may still follow.
+    after_esc: bool,
 }
 
 /// What the start of the bytes turned out to be.
@@ -68,16 +73,36 @@ impl Parser {
             .into_iter()
             .chain(bytes.iter().copied())
             .collect::<Vec<_>>();
+        if self.after_esc {
+            let rest = &PASTE_END[1..];
+            if bytes.len() < rest.len() && rest.starts_with(&bytes) {
+                self.part = bytes;
+                return;
+            }
+            self.after_esc = false;
+            if bytes.starts_with(rest) {
+                bytes.drain(..rest.len());
+            }
+        }
         loop {
             if let Some(paste) = &mut self.paste {
-                // The end may have been cut in two by the last read.
-                let from = paste.len().saturating_sub(PASTE_END.len() - 1);
-                paste.append(&mut bytes);
-                let Some(at) = find(&paste[from..], PASTE_END) else {
+                // Keep a possible marker apart from the text. Even when the buffer is full,
+                // we must read through the end before a carriage return can mean Enter.
+                let end = find(&bytes, PASTE_END);
+                let at = end.unwrap_or_else(|| {
+                    let tail = bytes.len().saturating_sub(PASTE_END.len() - 1);
+                    (tail..bytes.len())
+                        .find(|&i| {
+                            PASTE_END.starts_with(&bytes[i..]) || KITTY_ESC.starts_with(&bytes[i..])
+                        })
+                        .unwrap_or(bytes.len())
+                });
+                paste.extend_from_slice(&bytes[..at.min(LONGEST_PASTE - paste.len())]);
+                if end.is_none() {
+                    self.part = bytes.split_off(at);
                     return;
-                };
-                bytes = paste.split_off(from + at + PASTE_END.len());
-                paste.truncate(from + at);
+                }
+                bytes = bytes.split_off(at + PASTE_END.len());
                 self.end_paste(out);
             }
             let mut at = 0;
@@ -116,10 +141,28 @@ impl Parser {
         self.paste.is_some()
     }
 
+    /// Escape in a block of pasted text belongs to the text. Only a separate key can
+    /// interrupt it. A partial marker gets the same time as the paste itself.
+    pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {
+        self.after_esc
+            || (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
+            || (self.part.starts_with(b"\x1b[2") && b"\x1b[200~".starts_with(&self.part))
+    }
+
     /// Nothing more came. An Esc on its own was the Esc key, and Esc with one letter was that
     /// letter with Alt.
     pub fn settle(&mut self, out: &mut Vec<Input>) {
-        self.end_paste(out);
+        if self.pasting() {
+            self.after_esc = self.part == b"\x1b";
+            self.part.clear();
+            self.end_paste(out);
+            return;
+        }
+        if self.after_esc {
+            self.after_esc = false;
+            self.feed(&[], out);
+            return;
+        }
         match std::mem::take(&mut self.part).as_slice() {
             [0x1b] => out.push(Input::Key(Key::plain(Code::Esc))),
             [0x1b, c @ 0x20..=0x7e] => out.push(Input::Key(Key {
@@ -131,8 +174,7 @@ impl Parser {
     }
 
     fn end_paste(&mut self, out: &mut Vec<Input>) {
-        if let Some(mut bytes) = self.paste.take() {
-            bytes.truncate(LONGEST_PASTE);
+        if let Some(bytes) = self.paste.take() {
             out.push(Input::Paste(clean(&String::from_utf8_lossy(&bytes))));
         }
     }
@@ -270,6 +312,7 @@ fn csi(rest: &[u8]) -> Step {
     let input = match last {
         b'M' if text.starts_with('<') => click(field(0, 0), field(1, 0), field(2, 0)),
         b'n' if text == "?997;1" || text == "?997;2" => Some(Input::NewColors),
+        b'I' | b'O' if text.is_empty() => Some(Input::Focus(last == b'I')),
         _ if released || text.starts_with(['<', '?', '>', '=']) => None,
         b'Z' => key(Code::Tab, SHIFT),
         b'u' => named(
@@ -463,6 +506,8 @@ mod tests {
             assert_eq!(read(format!("\x1b[{bytes}").as_bytes()), [], "{bytes}");
         }
         assert_eq!(read(b"\x1b[M !!x"), [pressed(Code::Char('x'), 0)]);
+        assert_eq!(one(b"\x1b[I"), Input::Focus(true));
+        assert_eq!(one(b"\x1b[O"), Input::Focus(false));
     }
 
     #[test]
@@ -480,6 +525,24 @@ mod tests {
     }
 
     #[test]
+    fn a_full_paste_buffer_still_consumes_newlines_and_a_split_end() {
+        let (mut parser, mut out) = (Parser::default(), Vec::new());
+        parser.feed(b"\x1b[200~", &mut out);
+        let block = vec![b'x'; 64 * 1024];
+        for _ in 0..=LONGEST_PASTE / block.len() {
+            parser.feed(&block, &mut out);
+        }
+        assert!(parser.paste.as_ref().unwrap().len() <= LONGEST_PASTE);
+        parser.feed(b"\rmore\r\x1b[20", &mut out);
+        assert!(out.is_empty());
+        parser.feed(b"1~z", &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Input::Paste(text), last] if text.len() == LONGEST_PASTE && *last == pressed(Code::Char('z'), 0)
+        ));
+    }
+
+    #[test]
     fn replies_from_the_terminal_never_become_letters() {
         assert_eq!(
             read(b"\x1b]11;rgb:1414/1414/1414\x1b\\\x1b]10;rgb:ff/80/00\x07"),
@@ -493,7 +556,6 @@ mod tests {
         for reply in [
             &b"\x1b_Gi=1;ENOTSUPPORTED:no\x1b\\"[..],
             b"\x1b[?62;22c",
-            b"\x1b[I\x1b[O",
             b"\x1bP1$r0m\x1b\\",
             b"\x1b]52;c;aGk=\x07",
             b"\x1b[6;20;10t",
