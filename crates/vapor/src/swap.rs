@@ -3240,6 +3240,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self.kept.replace(handed.kept.clone());
         self.chosen.replace(handed.chosen.clone());
         self.held.replace(handed.held.clone());
+        self.declinable.set(handed.declinable);
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
         if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
@@ -3686,14 +3687,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
-        let own = session_folders(&active.cwd);
         let asks = self.config.auto_approve_folder && !adopted;
-        let mut answerer = FolderAnswerer::new(asks, own.folders, active.started, self.config.pace)
-            .for_repositories(own.roots)
-            .for_trusted(
-                asks.then(|| self.trusted_elsewhere(active.provider, own.other_roots))
-                    .flatten(),
-            );
+        let mut answerer = self.folder_answerer(asks, &active, active.started);
         let first_start = active.started;
         // Codex draws an idle editor before it has configured the session.
         // Enter on that screen queues even a /btw command as a follow-up.
@@ -5325,6 +5320,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .map(|(id, refusal)| (id.clone(), refusal.until))
                             .collect(),
                         kept: self.kept.borrow().clone(),
+                        declinable: self.declinable.get() || active.declinable.get() == Some(true),
                     };
                     let _ = host_out.flush();
                     if input.current() && active.output_current() {
@@ -6608,22 +6604,44 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         misses.push((label, miss));
     }
 
-    /// Which of `roots` the person trusts on a login of this client, as the client itself
-    /// keeps it. The logins and their records are read on a thread of their own. `None` when
-    /// there is nothing to look up.
+    /// What answers the folder question of `client`, which started at `started`, if `asks`.
+    fn folder_answerer(&self, asks: bool, client: &LivePty, started: Instant) -> FolderAnswerer {
+        let own = session_folders(&client.cwd);
+        let trusted = asks.then(|| self.trusted_elsewhere(client.provider, &own));
+        FolderAnswerer::new(asks, own.folders, started, self.config.pace)
+            .for_repositories(own.roots)
+            .for_trusted(trusted.flatten())
+    }
+
+    /// Which of the repositories around the session's folder the person trusts on a login of
+    /// this client, as the client itself keeps it. Nothing comes if they said no to one of
+    /// them or to the folder, or if nobody can tell. The logins and their records are read on
+    /// a thread of their own. `None` when there is nothing to look up.
     fn trusted_elsewhere(
         &self,
         provider: ProviderKind,
-        roots: Vec<String>,
+        own: &SessionFolders,
     ) -> Option<mpsc::Receiver<Vec<String>>> {
-        // Antigravity asks about the folder only.
-        if roots.is_empty() || provider == ProviderKind::Antigravity {
+        let looks = match provider {
+            // It keeps no no, so its own folder needs no look.
+            ProviderKind::Claude => !own.other_roots.is_empty(),
+            ProviderKind::Codex => true,
+            // It asks about the folder only.
+            ProviderKind::Antigravity => false,
+        };
+        if !looks {
             return None;
         }
         let transport = Arc::clone(&self.transport);
+        let (own, roots) = (own.folders.clone(), own.other_roots.clone());
         let (found, trusted) = mpsc::channel();
         std::thread::spawn(move || {
-            let logins = transport.list_accounts().unwrap_or_default();
+            let logins = match transport.list_accounts() {
+                Ok(logins) => logins,
+                // One that nobody can list can hold a no.
+                Err(_) if provider == ProviderKind::Codex => return,
+                Err(_) => Vec::new(),
+            };
             // `None` is the folder that the client finds by itself.
             let mut folders: Vec<Option<PathBuf>> = logins
                 .iter()
@@ -6635,16 +6653,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             folders.sort();
             folders.dedup();
             let home = vapor_os::paths::local_client_home();
-            let mut all = Vec::new();
-            for folder in folders {
-                all.extend(vapor_providers::folder_trust::trusted(
-                    provider,
-                    folder.as_deref(),
-                    home.as_deref(),
-                    &roots,
-                ));
+            if let Some(roots) = vapor_providers::folder_trust::trusted(
+                provider,
+                &folders,
+                home.as_deref(),
+                &own,
+                &roots,
+            ) {
+                let _ = found.send(roots);
             }
-            let _ = found.send(all);
         });
         Some(trusted)
     }
@@ -6654,19 +6671,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         rep: &mut LivePty,
         wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
-        let own = session_folders(&rep.cwd);
+        let asks = self.config.auto_approve_folder && !self.declinable.get();
+        let answerer = self.folder_answerer(asks, rep, Instant::now());
         wait_for_replacement_admission(
             rep,
             self.config.admission_timeout,
             &self.approval_control,
-            FolderAnswerer::new(
-                self.config.auto_approve_folder && !self.declinable.get(),
-                own.folders,
-                Instant::now(),
-                self.config.pace,
-            )
-            .for_repositories(own.roots)
-            .for_trusted(self.trusted_elsewhere(rep.provider, own.other_roots)),
+            answerer,
             wanted,
         )
     }
