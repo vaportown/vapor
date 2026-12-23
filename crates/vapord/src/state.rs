@@ -4260,13 +4260,10 @@ impl DaemonState {
         at_limit: bool,
         at_work: Option<u32>,
     ) -> io::Result<Option<Lease>> {
-        if local
-            && req.allow_cross_provider
-            && !self.usage_notes().same_client()
-            && self.inner.policy.allow_cross_provider
-            && !req.exclude_accounts.is_empty()
-        {
-            self.probe_before_cross_provider(&req).await;
+        if local && !req.exclude_accounts.is_empty() {
+            let mut moves = req.clone();
+            moves.allow_cross_provider &= !self.usage_notes().same_client();
+            self.probe_before_move(&moves).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
         let closed = crate::missions::closed_to(self, &req.session_id).await;

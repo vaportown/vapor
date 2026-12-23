@@ -753,7 +753,8 @@ pub(crate) fn launch_options_without_vapor_flags(kind: ProviderKind, argv: &[Str
         }
         options = stripped;
     }
-    // Who pays for a session doesn't depend on its permission mode.
+    // Who pays for a session doesn't depend on its folders or its permission mode.
+    options.retain(|word| !word.starts_with(vapor_providers::mode::ADD_FOLDER));
     for place in vapor_providers::mode::places(kind, &options)
         .into_iter()
         .rev()
@@ -1490,6 +1491,7 @@ mod tests {
         for (plain, reviewed) in [
             (spec(&[]), spec(&["--permission-mode", "auto"])),
             (spec(&[]), spec(&["--permission-mode", "plan"])),
+            (spec(&[]), spec(&["--add-dir=/work/library"])),
             (spec(&[]), spec(&["--dangerously-skip-permissions"])),
             (
                 spec(&[

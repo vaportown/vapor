@@ -210,23 +210,36 @@ fn a_warning_or_an_ended_sign_in_claims_no_free_reset() {
     }
 }
 
-// The reading can be minutes older than the refusal. The client's words say which limit is full,
-// and five hours alone are not worth a free reset.
+// [limit.claim] The reading can be minutes older than the refusal. The client's words say which
+// limit is full, and five hours alone are not worth a free reset. Codex says only when its limit
+// ends, and no five hours end days from now.
 #[test]
 fn the_refusal_says_which_limit_is_full_before_the_next_reading_does() {
-    for (limit, goes_to, claimed) in [
-        (Some(LimitKind::Week), None, vec!["claude:a"]),
-        (Some(LimitKind::Session), Some("claude:b"), vec![]),
-        (None, Some("claude:b"), vec![]),
+    let (week, session) = (Some(LimitKind::Week), Some(LimitKind::Session));
+    for (client, limit, ends_in, stays) in [
+        ("claude", week, None, true),
+        ("claude", session, None, false),
+        ("claude", None, None, false),
+        ("codex", None, Some(4 * DAY), true),
+        ("codex", None, Some(DAY / 6), false),
+        ("codex", None, None, false),
+        ("codex", Some(LimitKind::Model), Some(4 * DAY), false),
     ] {
-        let mut a = login("claude:a", 60, free(None));
+        let [own, other] = ["a", "b"].map(|name| format!("{client}:{name}"));
+        let mut a = login(&own, 60, free(None));
         a.usage.as_mut().unwrap().observed_at_secs -= 120;
-        let after = Some(login("claude:a", 0, None));
-        let logins = [a, login("claude:b", 20, None)];
+        let logins = [a.clone(), login(&other, 20, None)];
+        let after = Some(login(&own, 0, None));
         let mut scene = Scene::new(&logins, ClaimResetStatus::Submitted, after);
-        scene.runner.own_wait.borrow_mut().as_mut().unwrap().limit = limit;
-        assert_eq!(scene.walk().as_deref(), goes_to, "{limit:?}");
-        assert_eq!(scene.claims(), claimed, "{limit:?}");
+        let refused = now_secs() - 60;
+        let mut wait = own_login::OwnWait::new(&a, refused, ends_in.map(|s| refused + s), 0);
+        wait.limit = limit;
+        scene.runner.own_wait.replace(Some(wait));
+        let case = format!("{client} {limit:?} {ends_in:?}");
+        let goes_to = (!stays).then_some(other);
+        assert_eq!(scene.walk(), goes_to, "{case}");
+        let claimed = if stays { vec![own] } else { vec![] };
+        assert_eq!(scene.claims(), claimed, "{case}");
     }
 }
 
@@ -245,4 +258,10 @@ fn a_refusal_names_its_limit() {
     assert_eq!(named(&menu("session limit")), Some(LimitKind::Session));
     assert_eq!(named(samples::CLAUDE_LIMIT_HISTORY), Some(LimitKind::Week));
     assert_eq!(named(samples::CLAUDE_LIMIT_WAIT), None);
+    assert_eq!(named(samples::CODEX_USAGE_LIMIT), None);
+    for space in [" ", "\r\n"] {
+        let of_a_model = format!("usage limit for{space}GPT-6.3-Astra.");
+        let frame = samples::CODEX_USAGE_LIMIT.replace("usage limit.", &of_a_model);
+        assert_eq!(named(&frame), model, "{space:?}");
+    }
 }

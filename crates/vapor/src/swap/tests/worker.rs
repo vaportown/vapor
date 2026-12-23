@@ -358,6 +358,36 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
     }
 }
 
+// [limit.switch] The daemon reads a login that nobody has read yet when a session goes there.
+#[test]
+fn a_login_that_nobody_has_read_counts_as_a_subscription() {
+    let goes = |shows: Option<u16>, worker: bool| {
+        let read = Mutex::new(Some(login("codex:new", shows)));
+        let pool = Joins(LocalPoolStore::in_memory(), read);
+        let own = login("codex:own", Some(10_000));
+        let mut new = login("codex:new", None);
+        new.usage = None;
+        for login in [own.clone(), new] {
+            pool.0.upsert_account(login).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
+        config.worker = worker;
+        let runner = PtySessionRunner::new(config, pool);
+        let mut request = asks(&runner.config);
+        request.exclude_accounts.push(own.id.clone());
+        let before = &mut Default::default();
+        let lease = runner.acquire(request, Some((&own.id, before, false)));
+        let lease = lease.unwrap().map(|lease| lease.account_id.0);
+        let held = runner.transport.0.snapshot().unwrap().leases.len();
+        assert_eq!(held, usize::from(lease.is_some()));
+        lease
+    };
+    assert_eq!(goes(Some(0), false).as_deref(), Some("codex:new"));
+    assert_eq!(goes(Some(10_000), false), None, "it is full");
+    assert_eq!(goes(None, false), None, "it is billed per token");
+    assert_eq!(goes(Some(0), true), None, "a worker waits for the reading");
+}
+
 // [limit.other-client] The daemon reads the full logins of a client once more before a session
 // leaves it.
 #[test]

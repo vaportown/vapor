@@ -212,9 +212,10 @@ pub(super) fn wait_for_replacement_admission(
             continue;
         }
         let policy = gate.current();
-        gate.if_current(policy, || {
+        let added = gate.if_current(policy, || {
             rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
             rep.answer_copy(now, view.account_copy.as_ref(), None);
+            rep.answer_added(now, None)
         });
         // No person can answer on the hidden terminal. Wait for a redraw
         // after Enter and consume any newer output before giving up.
@@ -236,6 +237,9 @@ pub(super) fn wait_for_replacement_admission(
             } else {
                 AdmissionResult::TimedOut
             };
+        }
+        if added == Some(true) {
+            continue;
         }
         // The conversation goes on, however long it is.
         let question = vapor_vt::read_resume_question(&rep.screen);
