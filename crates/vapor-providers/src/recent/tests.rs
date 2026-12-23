@@ -998,6 +998,143 @@ fn what_codex_did_last_has_a_name_too() {
     assert_eq!(did(picture), "Reading a plan.png 0");
 }
 
+/// The agent's message in Antigravity's record, with what it calls.
+fn plans(step: u64, calls: &[(&str, Value)]) -> Value {
+    let call = |(name, args): &(&str, Value)| json!({"name": name, "args": args});
+    let calls: Vec<_> = calls.iter().map(call).collect();
+    json!({"type": "PLANNER_RESPONSE", "step_index": step, "status": "DONE",
+           "created_at": "2026-12-22T10:00:00Z", "content": "", "tool_calls": calls})
+}
+
+fn came(step: u64, status: &str, text: &str) -> Value {
+    json!({"type": "GENERIC", "step_index": step, "status": status, "content": text,
+           "created_at": "2026-12-22T10:00:05Z"})
+}
+
+#[test]
+fn what_antigravity_does_is_in_its_agents_message() {
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    let is = |what: &str, over| Some((what.to_owned(), over));
+    let read = json!({"Path": "/work/app/src/parse.rs"});
+    let run = json!({"CommandLine": "cargo test -p hidden"});
+    let both = [("read_file", read), ("run_command", run)];
+    bench.add(&lines(&[plans(1, &both)]));
+    assert_eq!(does(&mut bench), is("Reading parse.rs", false));
+    bench.add(&lines(&[came(2, "DONE", "hidden")]));
+    assert_eq!(does(&mut bench), is("cargo test", false));
+    // Its row has the time when the command began.
+    let times = "Created At: 2026-12-22T10:00:05Z\nCompleted At: 2026-12-22T10:01:00Z\nhidden";
+    bench.add(&lines(&[came(3, "DONE", times)]));
+    assert_eq!(does(&mut bench), is("cargo test", true));
+    let ended = bench.record.doing().unwrap().ended;
+    assert_eq!(ended, Some(1_797_933_660));
+
+    let search = [("search_web", json!({"query": "hidden"}))];
+    bench.add(&lines(&[plans(4, &search), plans(6, &[])]));
+    assert_eq!(does(&mut bench), is("cargo test", true), "the search ended");
+    bench.add(&lines(&[plans(
+        7,
+        &[("write_file", json!({"Path": "a.md"}))],
+    )]));
+    assert_eq!(does(&mut bench), is("Writing a.md", false));
+    // The person stopped it and asks for something else.
+    bench.add(&lines(&[
+        json!({"type": "USER_INPUT", "step_index": 9, "content": "hidden"}),
+    ]));
+    assert_eq!(does(&mut bench), is("cargo test", true));
+}
+
+/// The client shows the same numbers above its prompt, as `1/4 steps`.
+#[test]
+fn antigravity_counts_the_steps_of_its_agents_list() {
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    let list = |step, states: &[&str]| {
+        let one = |state: &&str| json!({"title": "hidden", "status": state});
+        let steps: Vec<_> = states.iter().map(one).collect();
+        plans(step, &[("update_steps", json!({"steps": steps}))])
+    };
+    let mut steps = |row: Value| {
+        bench.add(&lines(&[row]));
+        bench.read();
+        bench.record.steps(SystemTime::now())
+    };
+    let are = |done, of| {
+        let name = "Steps".to_owned();
+        vec![Live::Steps { name, done, of }]
+    };
+    let first = ["done", "in_progress", "pending", "skipped"];
+    assert_eq!(steps(list(1, &first)), are(1, 4));
+    let second = ["done", "done", "in_progress", "skipped"];
+    assert_eq!(steps(list(3, &second)), are(2, 4));
+    assert_eq!(steps(plans(5, &[])), are(2, 4));
+    let last = ["done", "done", "done", "skipped"];
+    assert!(steps(list(7, &last)).is_empty());
+    // A list that nobody finished was for the request before.
+    assert_eq!(steps(list(9, &second)), are(2, 4));
+    let asks = json!({"type": "USER_INPUT", "step_index": 11, "content": "hidden"});
+    assert!(steps(asks).is_empty());
+}
+
+/// A row that says that the call before it goes on in the background.
+fn leaves(step: u64, task: u64) -> Value {
+    let text = "Tool is running as a background task with task id:";
+    came(step, "RUNNING", &format!("{text} {ID}/task-{task}\nhidden"))
+}
+
+#[test]
+fn antigravity_counts_the_commands_that_it_left_in_the_background() {
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    let mut count = |rows: &[Value]| {
+        bench.add(&lines(rows));
+        bench.read();
+        bench.record.beside()
+    };
+    let says = |sender: &str, text: &str| {
+        let head = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.";
+        let text = format!("[Message] sender={sender} priority=high content={text}");
+        json!({"type": "SYSTEM_MESSAGE", "status": "DONE",
+               "content": format!("{head}\n<SYSTEM_MESSAGE>\n{text}\n</SYSTEM_MESSAGE>")})
+    };
+    let task = |n: u64| format!("{ID}/task-{n}");
+    let ends = |n: u64| format!("Task id \"{}\" finished with result: hidden", task(n));
+    assert_eq!(count(&[plans(1, &[])]), 0);
+    assert_eq!(count(&[leaves(2, 2), leaves(3, 3), leaves(4, 4)]), 3);
+    assert_eq!(
+        count(&[says(&task(2), "Background command is still running")]),
+        3
+    );
+    // Another agent repeats what it was told.
+    assert_eq!(count(&[says("another", &ends(2))]), 3);
+    assert_eq!(count(&[says(&task(2), &ends(2))]), 2);
+    let kill = json!({"Action": "kill", "TaskId": task(3)});
+    assert_eq!(count(&[plans(5, &[("manage_task", kill)])]), 1);
+    assert_eq!(count(&[leaves(7, 7)]), 2);
+    let all = "[Notice] All your subagents and background tasks have been stopped.";
+    assert_eq!(count(&[says("another", all)]), 2);
+    assert_eq!(count(&[says("system", all)]), 0);
+}
+
+/// A look reads the end of a record, and a command can run since long before.
+#[test]
+fn a_command_that_began_far_back_is_counted_unless_nobody_can_tell() {
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    let words = json!({"type": "PLANNER_RESPONSE", "content": "word ".repeat(100)});
+    let long = vec![words; 400];
+    bench.add(&lines(&[leaves(2, 2)]));
+    bench.add(&lines(&long));
+    bench.add(&lines(&[leaves(500, 500)]));
+    bench.record.read(false).unwrap();
+    assert_eq!(bench.record.beside(), 2);
+
+    // Its beginning is too far back, so any number could be too small.
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    let file = OpenOptions::new().write(true).open(&bench.path).unwrap();
+    file.set_len(super::tail::LIMIT).unwrap();
+    bench.add(&lines(&[json!({}), leaves(2, 2)]));
+    bench.record.read(false).unwrap();
+    assert_eq!(bench.record.beside(), 0);
+}
+
 #[test]
 fn agents_that_run_together_are_counted() {
     let mut bench = Bench::new(ProviderKind::Claude);

@@ -41,7 +41,7 @@ impl Bed {
         let pool = Some(home.path().join("pool.json"));
         let state = DaemonState::load_or_new(RoutingPolicy::default(), pool, None).unwrap();
         let state = state.with_home_dir(home.path().to_owned());
-        for client in ["claude", "codex"] {
+        for client in ["claude", "codex", "antigravity"] {
             let login = json!({
                 "id": format!("{client}:1"), "label": "sam@example.com", "provider": client,
                 "pinned_host": null, "config_dir": null, "readiness": "ready", "usage": null,
@@ -853,7 +853,7 @@ async fn what_only_the_terminal_shows_comes_from_its_wrapper() {
     while screen.home.live("a").first() == Some(&tests) {
         assert!(screen.next().await);
     }
-    let [Live::Doing(shown), Live::Beside(1)] = &screen.home.live("a")[..] else {
+    let [Live::Doing(shown), Live::Beside(1)] = screen.home.live("a") else {
         panic!("{:?}", screen.home.live("a"));
     };
     assert!(shown.starts_with("git push"), "{shown}");
@@ -867,6 +867,41 @@ async fn what_only_the_terminal_shows_comes_from_its_wrapper() {
         assert!(screen.next().await);
     }
     assert!(!screen.next().await);
+}
+
+/// Antigravity says all of it in its record.
+#[tokio::test(start_paused = true)]
+async fn an_agents_steps_its_command_and_what_it_left_running_share_a_line() {
+    let bed = Bed::new().await;
+    bed.put(talks("a", "antigravity", TALK));
+    let logs = format!(".gemini/antigravity-cli/brain/{TALK}/.system_generated/logs");
+    let write = |row: Value| {
+        for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+            bed.append(&format!("{logs}/{name}"), &row);
+        }
+    };
+    let plans = |step: u64, calls: Value| {
+        json!({"type": "PLANNER_RESPONSE", "step_index": step, "status": "DONE", "content": "",
+               "created_at": vapor_update::rfc3339(clock() - 5), "tool_calls": calls})
+    };
+    let run = |script: &str| json!({"name": "run_command", "args": {"CommandLine": script}});
+    let steps = json!([{"title": "One", "status": "done"}, {"title": "Two", "status": "pending"}]);
+    write(plans(1, json!([run("make serve")])));
+    let task = "Tool is running as a background task with task id: t/task-2";
+    write(json!({"type": "GENERIC", "step_index": 2, "status": "RUNNING", "content": task}));
+    let list = json!({"name": "update_steps", "args": {"steps": steps}});
+    write(plans(3, json!([list, run("cargo test")])));
+
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let steps = Live::Steps {
+        name: "Steps".into(),
+        done: 1,
+        of: 2,
+    };
+    let doing = Live::Doing("cargo test".into());
+    assert_eq!(screen.home.live("a"), [steps, doing, Live::Beside(1)]);
 }
 
 #[tokio::test(start_paused = true)]

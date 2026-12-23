@@ -89,6 +89,7 @@ impl Tail {
             shelf.changed |= !shelf.entries.is_empty();
             shelf.entries.clear();
             shelf.calls = Calls::default();
+            (shelf.list, shelf.tasks) = Default::default();
             // One byte more shows whether a line begins there.
             self.at = len.saturating_sub(back + 1);
             self.inside = self.at > 0;

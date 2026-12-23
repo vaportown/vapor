@@ -500,6 +500,8 @@ impl Seen {
 
     fn facts(&mut self, state: &DaemonState, session: &str) -> Facts {
         let (beside, runs) = Sights::read(state, session);
+        // Each client says it in one of the two places.
+        let recorded = self.record.as_mut().map_or(0, Record::beside);
         Facts {
             change: self.changes.read(state, session),
             pull: self.pulls.read(state, session),
@@ -508,7 +510,7 @@ impl Seen {
             }),
             // What a terminal says goes on right now. A record can know only what has ended.
             doing: runs.or_else(|| self.record.as_ref()?.doing()),
-            beside,
+            beside: beside.max(recorded),
         }
     }
 
