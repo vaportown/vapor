@@ -154,7 +154,7 @@ enum Command {
         prompt: String,
     },
     Tasks,
-    /// Resume lost sessions: `ids`, every one with `all`, or with neither, list them.
+    /// Reopen named sessions. Without IDs, list lost Claude sessions or reopen them all.
     SessionResume {
         ids: Vec<String>,
         all: bool,
@@ -631,8 +631,7 @@ where
     }
 }
 
-/// `vapor sessions resume [<session-id>... | <conversation-id>... | --all]`; with neither,
-/// list what can be resumed.
+/// Only the list and `--all` are limited to lost Claude sessions.
 fn parse_session_resume_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -1846,8 +1845,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::SessionResume { ids, all } => {
-            const SESSION_ID: &str = "This command resumes Claude conversations. Only lost sessions accept a Vapor session ID.";
-            const CODEX: &str = "For Codex, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex.";
+            const BY_ID: &str = "You can reopen a closed session from any client if it has a saved conversation.\nFind the ID with `vapor sessions`, then run `vapor sessions resume <session-id>`.";
             let client = VaporClient::from_env()?;
             // The daemon checks each named session on the resume request.
             let lost: Vec<_> = if !ids.is_empty() {
@@ -1856,23 +1854,24 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 client
                     .list_tasks()
                     .await
-                    .map_err(|err| format!("{err}\n{SESSION_ID}\n{CODEX}"))?
+                    .map_err(|err| format!("{err}\n{BY_ID}"))?
                     .into_iter()
                     .filter(|t| t.resumable_conversation().is_some())
                     .collect()
             };
             if ids.is_empty() && !all {
                 if lost.is_empty() {
-                    println!("No lost Claude sessions to resume.\n{CODEX}");
-                    return Ok(0);
+                    println!("No lost Claude sessions to resume.");
+                } else {
+                    println!("{}", session_table_header());
+                    for task in &lost {
+                        println!("{}", session_row(task));
+                    }
+                    println!(
+                        "Run `vapor sessions resume --all` to reopen all the lost Claude sessions listed here."
+                    );
                 }
-                println!("{}", session_table_header());
-                for task in &lost {
-                    println!("{}", session_row(task));
-                }
-                println!(
-                    "\nResume one lost Claude session with `vapor sessions resume <session-id>`, or all with `--all`.\n{CODEX}"
-                );
+                println!("{BY_ID}");
                 return Ok(0);
             }
             let targets: Vec<String> = if all {
@@ -1885,7 +1884,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             for id in targets {
                 match client.resume_task(&id).await {
                     Ok(task) => {
-                        // Only a conversation from outside Vapor gets a new ID.
+                        // A conversation ID can also name an existing Vapor session.
                         let new = (task.id != id).then(|| format!(" as `{}`", task.id));
                         let new = new.unwrap_or_default();
                         println!(
