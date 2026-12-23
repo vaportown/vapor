@@ -105,7 +105,10 @@ def database_locked(home):
     me.install(me.new)
     home.start("lock", sys.executable, "-I", "-c", LOCK, database(home), "30")
     until(lambda: "held" in home.log("lock"), "nobody could lock the database", 30)
-    first_try(me, lambda _: until(lambda: "free" in home.log("lock"), "the lock is still there", 40))
+    said = first_try(me, lambda _: until(lambda: "free" in home.log("lock"), "the lock is still there", 40))
+    if "older than this screen" in said:  # The old service hung on the lock. The person does what `vapor` says then.
+        home.check("Run `vapor daemon restart`" in " ".join(said.split()), f"it doesn't say what to do: {said[:300]}")
+        home.vapor("daemon", "restart")
     all_right(me, hello, cake)
 
 
