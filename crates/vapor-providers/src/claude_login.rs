@@ -350,6 +350,9 @@ impl CliLogin {
         );
         write_helper(shell, &helper, &script)?;
         let mut command = Command::new(bin);
+        // Keep --email so Claude opens the sign-in page for the right account.
+        // The address appears in the arguments. Other programs running as this
+        // user can already read it in Claude's own files.
         command
             .args(["auth", "login", "--claudeai", "--email", email])
             .env("BROWSER", &helper)
