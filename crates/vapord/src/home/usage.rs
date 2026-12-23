@@ -3,12 +3,16 @@
 
 //! What is left on each login, the forecast, and login maintenance.
 
+mod rows;
+
 use super::{No, Reply};
 use crate::state::DaemonState;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vapor_core::ranking::{
     account_limit_until, leaves_reserve, lifts_at, rank_key, reserve_holders,
 };
+use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{Client, HomeReply, LoginAct, Outlook, Refusal, Usage};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
@@ -19,6 +23,8 @@ use vapor_proto::{
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
     same_client: AtomicBool,
+    /// What a screen got last.
+    shown: Mutex<Option<Usage>>,
 }
 
 impl Notes {
@@ -34,11 +40,30 @@ impl Notes {
 }
 
 pub(crate) fn read(state: &DaemonState) -> Usage {
-    Usage {
-        outlook: Outlook::NotSetUp,
-        logins: Vec::new(),
-        same_client: state.usage_notes().same_client(),
-    }
+    let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
+    let same_client = notes.same_client();
+    let accounts = state.logins_now(now);
+    let mut shown = notes.shown.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(accounts) = accounts else {
+        // Without the logins, the help for a new person would be wrong.
+        let last = shown.clone().unwrap_or(Usage {
+            outlook: Outlook::NotRead,
+            logins: Vec::new(),
+            same_client,
+        });
+        return Usage {
+            same_client,
+            ..last
+        };
+    };
+    let (outlook, logins) = rows::read(&accounts, mission_is_active(state), now);
+    let usage = Usage {
+        outlook: steady(shown.take().map(|last| last.outlook), outlook, now),
+        logins,
+        same_client,
+    };
+    *shown = Some(usage.clone());
+    usage
 }
 
 /// Saves whether a session stays with its client at a limit. It also holds for sessions that
