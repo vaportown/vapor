@@ -36,6 +36,16 @@ impl Question {
         }))
     }
 
+    /// For a new conversation. The session's own login takes that one too.
+    pub(super) fn anew(mut self) -> Self {
+        for login in &mut self.logins {
+            if login.id == self.session.login && matches!(login.door, Door::Refused(_)) {
+                login.door = Door::Open;
+            }
+        }
+        self
+    }
+
     /// Whether the session would go there if it knew no other login.
     pub(super) fn would_take(&self, id: &AccountId) -> bool {
         let alone = self.logins.iter().filter(|login| login.id == *id);
