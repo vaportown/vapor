@@ -52,7 +52,7 @@ def all_sizes(home):
         me.act("looks")
         rest, at = still(me, size[0]), f"at {size[0]}x{size[1]}"
         me.picture("rest")
-        home.check("◆" in me.text(), f"a request has no ◆ {at}")
+        home.check("NEEDS YOU · 1" in me.text(), f"no heading counts the request {at}")
         for name, (open_it, words, more) in VIEWS.items():
             open_it(me)
             if not comes(lambda: all(w in me.text() for w in words), 5):
@@ -83,4 +83,4 @@ def small_pane(home):
     me.sees("Describe the work", "Allow once")
     me.picture("request")
     first = next(n for n, row in enumerate(me.rows()) if "Clean the build" in row)
-    home.check(not me.rows()[first - 1].strip(), "no blank row stands above the request")
+    home.check("NEEDS YOU" in me.rows()[first - 1], "no heading stands above the request")

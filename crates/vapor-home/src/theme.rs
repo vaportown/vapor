@@ -371,8 +371,8 @@ impl Paper {
             },
             (Tone::Good | Tone::Working | Tone::Added, Some(i)) => self.ink(i.good),
             (Tone::Good | Tone::Working, None) => own(2),
-            (Tone::Caution | Tone::Changed, Some(i)) => self.ink(i.caution),
-            (Tone::Caution | Tone::Changed, None) => own(3),
+            (Tone::Caution | Tone::Changed | Tone::Soon, Some(i)) => self.ink(i.caution),
+            (Tone::Caution | Tone::Changed | Tone::Soon, None) => own(3),
             (Tone::NeedsYou | Tone::Low, Some(i)) => self.ink(i.alarm),
             (Tone::NeedsYou | Tone::Low, None) => Look {
                 bold: self.depth == Depth::None,
