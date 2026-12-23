@@ -63,6 +63,19 @@ impl Files {
         Self::start(folder.as_ref(), Some(wake))
     }
 
+    /// These names without a disk, for tests of the list.
+    #[cfg(test)]
+    pub(crate) fn named(paths: &[&str]) -> Self {
+        let files = Self::empty();
+        let mut reader = Reader::new(&files);
+        for path in paths {
+            reader.add(path, 0);
+        }
+        reader.publish();
+        files.0.finish(None);
+        files
+    }
+
     fn empty() -> Self {
         Self(Arc::new(Index {
             // Publish the first name immediately, then one page at a time.

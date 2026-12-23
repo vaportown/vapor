@@ -260,7 +260,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         emit_fallback(None);
         return Ok(0);
     };
-    // Claude keeps its menu usable and cancels the hook when the person answers.
+    // Claude keeps its menu usable. It cancels the hook after the person's no, but not
+    // after a yes. The daemon hears of that from the session's wrapper.
     // During a restart wait for the daemon and the wrapper to reconnect before
     // submitting. A lost reply might already have cost one judgment.
     let review = async {

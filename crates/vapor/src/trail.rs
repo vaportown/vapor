@@ -315,9 +315,7 @@ impl NativeSource {
                 continue;
             };
             let id = match self.kind {
-                ProviderKind::Codex if stem.starts_with("rollout-") => {
-                    stem.get(stem.len().saturating_sub(36)..)
-                }
+                ProviderKind::Codex => vapor_providers::codex::conversation_of(&path),
                 ProviderKind::Claude if path.parent() == Some(root.as_path()) => Some(stem),
                 ProviderKind::Antigravity if stem == "transcript" => {
                     antigravity_transcript_id(&root, &path)
@@ -326,7 +324,7 @@ impl NativeSource {
             };
             if let Some(id) = id.filter(|s| uuid(s)) {
                 if self.kind == ProviderKind::Codex
-                    && !codex_rollout_matches(&path, id, &self.cwd, require_openai_provider)
+                    && !codex_rollout_matches(&path, id, require_openai_provider)
                 {
                     continue;
                 }
@@ -366,16 +364,11 @@ pub(crate) fn antigravity_transcript_id<'a>(
     .then_some(id)
 }
 
-pub(crate) fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {
-    codex_rollout_matches(path, id, cwd, true)
+pub(crate) fn codex_subscription_rollout(path: &std::path::Path, id: &str) -> bool {
+    codex_rollout_matches(path, id, true)
 }
 
-fn codex_rollout_matches(
-    path: &std::path::Path,
-    id: &str,
-    cwd: &str,
-    require_openai_provider: bool,
-) -> bool {
+fn codex_rollout_matches(path: &std::path::Path, id: &str, require_openai_provider: bool) -> bool {
     use std::io::{BufRead, BufReader, Read};
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -391,7 +384,7 @@ fn codex_rollout_matches(
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
         return false;
     };
-    vapor_providers::conversation::primary_codex_source(&value, cwd)
+    vapor_providers::conversation::is_primary_codex_record(&value)
         && value["payload"]["id"] == id
         && (!require_openai_provider || value["payload"]["model_provider"] == "openai")
 }
@@ -1036,7 +1029,7 @@ mod tests {
             (
                 ProviderKind::Codex,
                 "--codex",
-                profile.join(format!("sessions/rollout-fixture-{id}.jsonl")),
+                profile.join(format!("sessions/rollout-2026-12-22T10-00-00-{id}.jsonl")),
             ),
             (
                 ProviderKind::Claude,
@@ -1119,6 +1112,31 @@ mod tests {
             );
             assert_eq!(calls.get(), 2);
         }
+    }
+
+    /// After the person went back to an earlier prompt, the file has an ID of its own, too.
+    #[test]
+    fn a_codex_conversation_keeps_its_id_in_a_later_file() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let own = "00000000-0000-4000-8000-000000000002";
+        let sessions = profile.join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let path = sessions.join(format!("rollout-2026-12-22T10-00-00-{id}_{own}.jsonl"));
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/repo","model_provider":"openai"}});
+        std::fs::write(&path, meta.to_string()).unwrap();
+        let _writer = writer_for(0, Some(path.clone()));
+        let source = NativeSource {
+            kind: ProviderKind::Codex,
+            bin: "codex".into(),
+            cwd: "/repo".into(),
+            explicit_id: None,
+            pid: 0,
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile,
+        };
+        assert_eq!(source.receipt_source(), Some((id.to_owned(), path)));
     }
 
     #[test]
@@ -1247,7 +1265,7 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("vapor-trail-writer-{id}"));
         let sessions = profile.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
-        let path = sessions.join(format!("rollout-fixture-{id}.jsonl"));
+        let path = sessions.join(format!("rollout-2026-12-22T10-00-00-{id}.jsonl"));
         let mut writer = std::fs::File::create(&path).unwrap();
         writeln!(
             writer,
@@ -1295,7 +1313,7 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("vapor-trail-child-{id}"));
         let sessions = profile.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
-        let path = sessions.join(format!("rollout-fixture-{id}.jsonl"));
+        let path = sessions.join(format!("rollout-2026-12-22T10-00-00-{id}.jsonl"));
         let mut client = open_rollout(&path);
         let source = NativeSource {
             kind: ProviderKind::Codex,
@@ -1325,7 +1343,8 @@ mod tests {
         }
         assert!(client.wait().unwrap().success());
         std::fs::remove_dir_all(profile).unwrap();
-        assert_eq!(observations, [false, false, false, true]);
+        // `codex --cd`, `--worktree`, and `resume` work in another folder.
+        assert_eq!(observations, [false, false, true, true]);
     }
 
     #[test]
@@ -1348,10 +1367,10 @@ mod tests {
             serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"custom"}})
         )
         .unwrap();
-        assert!(!codex_subscription_rollout(&path, id, "/"));
+        assert!(!codex_subscription_rollout(&path, id));
         std::fs::write(&path, serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai"}}).to_string()).unwrap();
-        assert!(codex_subscription_rollout(&path, id, "/"));
-        assert!(!codex_subscription_rollout(&path, "another-id", "/"));
+        assert!(codex_subscription_rollout(&path, id));
+        assert!(!codex_subscription_rollout(&path, "another-id"));
         drop(f);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1494,6 +1513,8 @@ mod tests {
             if kind == ProviderKind::Codex {
                 let words = vapor_providers::codex::NO_UPDATE_QUESTION;
                 primed.argv.splice(0..0, words.map(str::to_owned));
+                let declined = ["-c", r#"notice.model_migrations={"a"="b"}"#];
+                primed.argv.splice(0..0, declined.map(str::to_owned));
             }
             vapor_providers::primer::apply(kind, &mut primed, Some(home.path()));
             assert_ne!(primed.argv, plain.argv, "{argv:?} got the primer");

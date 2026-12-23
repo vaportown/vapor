@@ -100,10 +100,8 @@ fn file_matches(item: &Checkpoint, root: &Path) -> bool {
         }
         ProviderKind::Codex => {
             rel.starts_with("sessions")
-                && rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.starts_with("rollout-") && n.ends_with(&format!("-{id}.jsonl"))
-                })
-                && crate::trail::codex_subscription_rollout(&root.join(rel), id, &item.cwd)
+                && vapor_providers::codex::conversation_of(rel) == Some(id)
+                && crate::trail::codex_subscription_rollout(&root.join(rel), id)
         }
         ProviderKind::Antigravity => rel == &Path::new("conversations").join(format!("{id}.db")),
     }

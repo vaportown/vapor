@@ -13,7 +13,7 @@ Vapor is now one screen in [Rex](https://www.superlogical.com/rex). Start coding
 - **Start sessions from one prompt.** Type what you want and press Enter. The session runs in the background in its own Rex tab. Tab opens the list of models, Shift+Tab raises the effort, and Up brings back earlier prompts. Vapor no longer picks a model from the words you type.
 - **Answer every session in one place.** Permission requests and questions wait under **Needs you**. Vapor checks that the pane still shows the same request before it sends your answer.
 - **Keep going at a usage limit.** Vapor can claim a free reset or move the session to another login in the same pane. When no login has room, the session waits and goes on after the reset.
-- **Find a session again.** Ctrl+F searches titles and chapter summaries, including those of closed sessions. Enter reopens a closed session with its conversation.
+- **Find a session again.** Ctrl+F searches titles and chapter summaries, including those of closed sessions. Enter reopens a closed session with its conversation. `vapor claude --continue` opens the last conversation in a folder, whichever login has it.
 - **Hand longer work to a mission.** Its manager starts sessions, checks their work, and tries another way when one fails.
 - **See how long your usage lasts.** One line says when you run out, or how much of the week expires unused.
 - **Decide what Vapor does by itself.** The first start lists model quality, claims, approvals, retries, switches, and summaries. Change them later with `vapor settings`.
@@ -33,6 +33,16 @@ Vapor is now one screen in [Rex](https://www.superlogical.com/rex). Start coding
 - Use `vapor ask --no-wait` where you had `--forum`, and `vapor mission archive` where you had `end`.
 - Start OpenCode with `--model <id>` or `--local`. The `--auto` and `--choice` flags are gone.
 - `vapor --help` lists what remains. An old command says what to use instead, or that it left.
+
+### Keys in your shell
+
+Your login pays for a Claude Code session that Vapor starts, even if your shell has `ANTHROPIC_API_KEY` set. The commands that the agent runs get the key, but hooks and MCP servers don't get it from your shell. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, nothing changes.
+
+### Fixed
+
+- In Rex, Claude Code moves rows on its screen instead of drawing them again. Vapor 0.7 lost track of them and could miss questions, permission requests, and usage limits. Vapor follows them now.
+- In Claude Code's classic renderer, the title of a session stands under every dialog, and Vapor 0.7 didn't read past it. Vapor reads those dialogs now.
+- When a session changed its login, Vapor 0.7 could end Claude Code so quickly that it took this for a crash and changed to its classic renderer. Vapor gives it time to end now, and the next client draws like the last one.
 
 ### Go back
 

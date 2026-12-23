@@ -115,8 +115,15 @@ pub const WEEKLY_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
 const MAX_CONTINUATION_TAIL_CHARS: usize = 4_000;
 
+/// The refusals that the screen shows stand in `vapor-vt` too: a limit that only one of the
+/// two readers knows doesn't move the session.
 pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[
     "individual quota reached",
+    "third-party quota reached",
+    "quota limit",
+    "credits balance is too low",
+    "prepaid balance is insufficient",
+    "spending limit was reached",
     "quota exceeded",
     "quota for this model",
     "exhausted your quota",

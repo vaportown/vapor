@@ -38,8 +38,8 @@ fn pool(logins: &[AccountRecord]) -> LocalPoolStore {
     store
 }
 
-/// A session that Vapor, or Rex after a restart, opens again. It ran on `login`, which has its
-/// conversation in `file`.
+/// A session that Vapor, Rex after a restart, or a person with its ID opens again. It ran on
+/// `login`, which has its conversation in `file`.
 fn reopened(
     by: &str,
     login: &AccountRecord,
@@ -63,7 +63,9 @@ fn reopened(
         }))
         .unwrap()
     });
-    if restore.is_none() {
+    if by == "a person" {
+        config.extra_args = open_command(login.provider, CONVERSATION);
+    } else if restore.is_none() {
         config.resume = Some(ResumeConversation {
             id: CONVERSATION.into(),
             account: login.id.clone(),
@@ -167,9 +169,12 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
     for (client, by, expected) in [
         (ProviderKind::Codex, "Vapor", "free"),
         (ProviderKind::Codex, "Rex", "free"),
+        (ProviderKind::Codex, "a person", "free"),
         (ProviderKind::Claude, "Rex", "free"),
+        (ProviderKind::Claude, "a person", "free"),
         // The other login has a file of its own for this conversation.
         (ProviderKind::Codex, "Vapor", "full"),
+        (ProviderKind::Codex, "a person", "full"),
     ] {
         let dir = unique_temp_dir("reopened-with-its-conversation");
         let cwd = dir.to_string_lossy().into_owned();
@@ -218,7 +223,9 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
             screen.contains(&format!("resume {CONVERSATION}")),
             "{client:?}, opened by {by}:\n{screen}"
         );
-        let started = (expected.to_owned(), Some(CONVERSATION.to_owned()));
+        // Codex itself shows what the person opened.
+        let id = (client, by) != (ProviderKind::Codex, "a person");
+        let started = (expected.to_owned(), id.then(|| CONVERSATION.to_owned()));
         assert_eq!(told.try_recv(), Ok(started), "{client:?}, opened by {by}");
         let [had, gets] = [had, gets].map(|file| fs::read_to_string(file).ok());
         let gets = gets.is_some_and(|gets| Some(gets) == had);
