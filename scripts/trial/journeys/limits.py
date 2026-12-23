@@ -97,6 +97,107 @@ def nobody_has_room(home, client, model):
     home.check(not comes(lambda: len(home.calls("prompt")) > 2, 6), "it was told to go on more than once")
 
 
+def claudes(home, *names, **first):
+    """Several logins of Claude Code. The person added all but the first one to Vapor by hand."""
+    home.login("claude", **first)
+    folders = [home.login("claude", f"{name}@example.com", f".claude-{name}") for name in names]
+    home.begin()
+    for name, folder in zip(names, folders):
+        home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(folder), "--email", f"{name}@example.com")
+
+
+def recorded(home):
+    """Which conversation Vapor has for each session."""
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
+        rows = [json.loads(facets) for facets, in db.execute("SELECT facets_json FROM core_tasks")]
+    return {row["vapor.native_session"]["id"] for row in rows if "vapor.native_session" in row}
+
+
+@journey("limit.switch", "limit.safe", limit=200)
+def four_panes(home):
+    """Four sessions reach the week's limit of their login together, which showed 7% before. Two have helpers that are refused one after
+    the other, and two a shell that runs on. Nobody touches a key, and each session goes on once, in a copy of its own conversation."""
+    home.set("reports", True)
+    claudes(home, "ben", week=7, week_resets=108, out_of_credits=True)
+    parts = [[f"Check part {n}", 8 + 3 * n] for n in range(1, 7)]
+    ends = [["say", "It is done."]]
+    home.plan(**{"Sort the photos": [["work", 2], ["helpers", parts, "sleep 600"], ["work", 900]],
+                 "Name the parts": [["work", 2], ["helpers", parts[:3]], ["work", 900]],
+                 "Test the door": [["work", 2], ["helpers", [], "sleep 600"], ["work", 900]],
+                 "Fix the upload": [["work", 900]], "ontinu": [["work", 3], *ends]})
+    names = ["Sort the photos", "Name the parts", "Test the door", "Fix the upload"]
+    me = home.screen()
+    for name in names:
+        home.start_session(name, "opus", "max")
+    until(lambda: len(home.calls("prompt")) == 4 and len([r for r in home.calls("step") if r["step"] == "helpers"]) == 3, "not all four are at work")
+    time.sleep(3)
+    old = {c["session"]: c for c in home.clients()}
+    for name in names:
+        home.tell(name, "steps", steps=[["limit", "week", 108 * 3600]])
+    since = time.time()
+    me.tap("Sort the photos")
+    home.front("hit your weekly limit", picture="menu")
+
+    def all_told():
+        """Four texts, and four clients on the other login."""
+        there = home.clients()
+        return there if len(home.calls("prompt")) >= 8 and [c["login"] for c in there] == ["ben@example.com"] * 4 else None
+    new = until(all_told, lambda: f"not all four go on by themselves: {[(c['login'], c['state'], c['first']) for c in home.clients()]}", 100)
+    new = {c["session"]: c for c in new}
+    home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in home.calls("prompt")[4:]))
+    home.check(new.keys() == old.keys(), "a session was lost, or a new one came")
+    copied = {r["pid"]: r["old"] for r in home.calls("copied")}
+    for session, c in new.items():
+        home.check(copied.get(c["pid"]) == old[session]["id"], f"“{old[session]['first']}” goes on with another conversation")
+    until(lambda: recorded(home) == {c["id"] for c in new.values()}, lambda: "Vapor has the old conversations on record", 20)
+    me.sees("4 done", within=40)
+    me.picture("after")
+    home.front("It is done.", picture="continued")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
+
+
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200)
+def copied_twice(home):
+    """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing, and the closed session comes back
+    with the newest copy."""
+    claudes(home, "ben", "cem", week_resets=60)
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "Step 1 is done."], ["work", 1], ["limit", "week", 60 * 3600]],
+                 "ontinu": [["work", 4], ["say", "Step 2 is done."], ["work", 1], ["limit", "week", 90 * 3600]]})
+    me = home.screen()
+    home.start_session("Fix the upload", "opus", "max")
+    first = home.client("Fix the upload")
+    second = moved(home, first, "claude")
+    until(lambda: home.calls("prompt")[1:], "nobody tells it to go on")
+    second = home.client(str(second["pid"]))  # Its new ID comes with the copy.
+    home.plan(ontinu=[["work", 2], ["say", "Step 3 is done."]])
+    last = moved(home, second, "claude")
+    me.sees("1 done", within=40)
+    last = home.client(str(last["pid"]))
+    home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
+    home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
+    home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
+    home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
+
+    def words():
+        """What the newest copy has of the work, in its order."""
+        text = next(home.root.glob(f".claude*/projects/*/{last['id']}.jsonl")).read_text()
+        return re.findall(r'"text": "(Step \d is done\.)"', text)
+    home.check(words() == [f"Step {n} is done." for n in (1, 2, 3)], f"the newest copy has {words()}")
+    until(lambda: recorded(home) == {last["id"]}, "Vapor has an older conversation on record", 20)
+    home.check("(Branch)" not in me.text(), "the list shows Claude's name for the copy")
+    me.tap("Fix the upload")
+    home.front("Step 3 is done.", "(Branch)", picture="copied")
+    home.app.type("/exit")
+    home.app.key("enter")
+    me.sees("1 closed")
+    me.tap("1 closed")
+    me.sees("Find in titles", "Fix the upload")
+    me.tap("Fix the upload")
+    again = until(lambda: next((c for c in home.clients() if c["pid"] != last["pid"]), None), "it doesn't come back")
+    home.check((again["id"], again["login"]) == (last["id"], last["login"]), f"it comes back with {again['id']} on {again['login']}, and {last['id']} is the newest")
+    home.front("Step 3 is done.", picture="again")
+
+
 @journey("limit.wait", limit=240)
 def claude_waits(home):
     nobody_has_room(home, "claude", "opus")
@@ -146,7 +247,7 @@ def no_login(home):
     text = me.text()
     first_reset = re.search(r"No login has room until (\S+)", text)[1]
     home.check(first_reset in text.split("Codex ana", 1)[1][:80], f"the item says {first_reset}, and the row of Codex another time")
-    row = text.split("Sessions Fix the upload", 1)[-1][:160]
+    row = text.rsplit("Fix the upload", 1)[1][:160]
     home.check(first_reset in row, f"the session doesn't name the first reset, {first_reset}: {row}")
     me.tap("Fix the upload")
     shown = home.front("automatically at", picture="pane")
