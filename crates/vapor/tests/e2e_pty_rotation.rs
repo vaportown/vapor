@@ -129,10 +129,7 @@ mod harness {
     /// libtest's options that a run of this file can use. Anything else is an error, as
     /// it is for libtest, so a typo never turns into a run of no tests that passes.
     fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
-        let mut args = Args {
-            include_ignored: true,
-            ..Args::default()
-        };
+        let mut args = Args::default();
         let mut it = argv.into_iter();
         while let Some(arg) = it.next() {
             if arg == "--" {
@@ -6816,7 +6813,8 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{asks}'\n\
                  while [ ! -f told ]; do sleep 0.01; done\nprintf '\\033]0;TOLD\\007'\n\
                  [ \"$(dd bs=1 count=1 2>/dev/null)\" = 1 ] || exit 3\n\
-                 cat '{works}'\ncat '{limit}'\nsleep 30\n",
+                 cat '{works}'\nwhile [ ! -f worked ]; do sleep 0.01; done\n\
+                 cat '{limit}'\nsleep 30\n",
                 asks = frame("asks", samples::CLAUDE_COMMAND_APPROVAL),
                 works = frame("works", samples::CLAUDE_WORKING),
                 limit = frame("limit", samples::CLAUDE_LIMIT_MENU),
@@ -6848,7 +6846,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             tx,
             signal: None,
         };
-        let told = dir.join("told");
+        let (told, worked) = (dir.join("told"), dir.join("worked"));
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |login, mut spec| {
                 let script = if login.id.0 == "claude:a" {
@@ -6860,8 +6858,14 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 spec
             })
             .with_event_callback(move |event| {
-                if needs_you_kinds(&[event]) == [AttentionKind::Permission] {
-                    fs::write(&told, "").unwrap();
+                let PoolEvent::SessionStatus { activity, .. } = event else {
+                    return;
+                };
+                // The client goes on when the session was seen in each state.
+                match activity {
+                    SessionActivity::NeedsYou => fs::write(&told, "").unwrap(),
+                    SessionActivity::Working if told.exists() => fs::write(&worked, "").unwrap(),
+                    _ => {}
                 }
             })
             .run_with_writer(host, Some(typed))
