@@ -106,8 +106,7 @@ impl Job<'_> {
                     (generation, previous),
                     DaemonState::now_secs(),
                     || db.commit_digest(&host, &record, generation, previous, text),
-                )
-                .map_err(vapor_search::SearchError::Store)?
+                )?
                 .unwrap_or(Ok(DigestCommit::Withheld))
         })
         .await?;

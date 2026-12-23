@@ -129,22 +129,6 @@ impl Folders {
         }
     }
 
-    /// Vapor's folders for `platform` under `home`, with no environment at all: no XDG
-    /// variable is honoured, so these are the folders Vapor uses when none is set. For
-    /// checks that must not trust the environment, with [`account_home`].
-    pub fn for_home(
-        platform: Platform,
-        home: &Path,
-        exists: impl Fn(&Path) -> bool,
-    ) -> Option<Self> {
-        let home = home.as_os_str().to_owned();
-        Self::resolve(
-            platform,
-            |name| (name == "HOME").then(|| home.clone()),
-            exists,
-        )
-    }
-
     /// Vapor's folders for this process's platform, environment, and file system, as
     /// resolved the first time any caller asked.
     pub fn current() -> Option<Self> {
@@ -381,17 +365,6 @@ mod tests {
         });
         assert_eq!(first, again);
         assert_eq!(again.unwrap().state, Path::new("/xdg/state/vapor"));
-    }
-
-    #[test]
-    fn folders_for_a_home_ignore_the_environment() {
-        let folders =
-            Folders::for_home(Platform::Linux, Path::new("/home/user"), nothing_exists).unwrap();
-        assert_eq!(folders.state, Path::new("/home/user/.local/state/vapor"));
-        assert_eq!(
-            Folders::for_home(Platform::Linux, Path::new("home"), nothing_exists),
-            None
-        );
     }
 
     #[test]
