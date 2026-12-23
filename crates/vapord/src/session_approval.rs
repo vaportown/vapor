@@ -319,7 +319,12 @@ fn synchronize(
                 .lock()
                 .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
             let now = Instant::now();
-            sessions.retain(|_, p| now.duration_since(p.seen) < FRESH);
+            // A wrapper that moves to a new release stays the same process. The program that
+            // reported before is gone, so the new one doesn't wait until its report is old.
+            let moved = |p: &Presence| {
+                new_request && p.instance != req.instance && p.matches(&subject, pid, &birth)
+            };
+            sessions.retain(|_, p| now.duration_since(p.seen) < FRESH && !moved(p));
             if sessions.len() >= MAX_LIVE && !sessions.contains_key(&subject.session_id) {
                 return Err(Error::TOO_MANY_REQUESTS);
             }
@@ -481,15 +486,12 @@ mod tests {
         AccountId, AdoptSessionRequest, ProviderKind, SessionId, session_approval::PermissionMode,
     };
 
-    #[tokio::test]
-    async fn only_the_serving_wrapper_can_ack_the_actual_revision_and_binding() {
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
-        let pid = std::process::id();
-        let task = state
+    async fn adopted(state: &DaemonState, session: &str) -> vapor_proto::TaskRecord {
+        state
             .adopt_session(AdoptSessionRequest {
-                pid,
+                pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
-                session_id: SessionId("fixture-wrapper".into()),
+                session_id: SessionId(session.into()),
                 account_id: AccountId("claude:fixture".into()),
                 provider: ProviderKind::Claude,
                 cwd: "/fixture".into(),
@@ -498,7 +500,63 @@ mod tests {
                 native_session_id: None,
             })
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_session_that_moved_to_a_new_release_is_heard_at_once() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let task = adopted(&state, "moved").await;
+        let (subject, pid) = binding(&state, &task).unwrap();
+        let owner = Some(Peer::Process(pid));
+        let mut before = Synchronize {
+            sequence: 1,
+            session_id: subject.session_id.clone(),
+            instance: "1".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Auto,
+                launch_questions: true,
+                transient_retries: true,
+            },
+            applied_revision: None,
+        };
+        let revision = synchronize(&state, owner, &before, true)
+            .unwrap()
+            .0
+            .revision;
+        before.sequence += 1;
+        before.applied_revision = Some(revision);
+        assert!(synchronize(&state, owner, &before, true).unwrap().0.applied);
+
+        // The new program counts from the start, and its limits can differ.
+        let mut after = Synchronize {
+            sequence: 1,
+            instance: "2".repeat(32),
+            limits: Limits {
+                launch_questions: false,
+                ..before.limits
+            },
+            ..before.clone()
+        };
+        let first = synchronize(&state, owner, &after, true).unwrap().0;
+        assert!(!first.applied, "it has yet to hear the setting");
+        assert!(matches!(
+            synchronize(&state, owner, &before, false),
+            Err(Error::CONFLICT)
+        ));
+        after.sequence += 1;
+        assert!(synchronize(&state, owner, &after, true).unwrap().0.applied);
+        let store = state.vapor_store().unwrap();
+        let controls = state.approval_controls();
+        let policy = controls.hook_policy(&store, &subject, Some(pid)).unwrap();
+        assert_eq!(policy.instance, Some(after.instance));
+    }
+
+    #[tokio::test]
+    async fn only_the_serving_wrapper_can_ack_the_actual_revision_and_binding() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let pid = std::process::id();
+        let task = adopted(&state, "fixture-wrapper").await;
         let (subject, _) = binding(&state, &task).unwrap();
         let mut req = Synchronize {
             sequence: 1,
@@ -559,7 +617,7 @@ mod tests {
         assert!(!off.applied && !off.enabled);
         req.instance = "2".repeat(32);
         assert!(matches!(
-            synchronize(&state, owner, &req, true),
+            synchronize(&state, owner, &req, false),
             Err(Error::CONFLICT)
         ));
         req.instance = "1".repeat(32);
@@ -610,20 +668,7 @@ mod tests {
     async fn a_recycled_process_cannot_report_or_change_a_live_approval_choice() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         let pid = std::process::id();
-        let task = state
-            .adopt_session(AdoptSessionRequest {
-                pid,
-                host_id: Some(state.host_id().clone()),
-                session_id: SessionId("approval-process".into()),
-                account_id: AccountId("claude:fixture".into()),
-                provider: ProviderKind::Claude,
-                cwd: "/fixture".into(),
-                rex_session: None,
-                rex_block: None,
-                native_session_id: None,
-            })
-            .await
-            .unwrap();
+        let task = adopted(&state, "approval-process").await;
         let (subject, _) = binding(&state, &task).unwrap();
         let mut req = Synchronize {
             sequence: 1,

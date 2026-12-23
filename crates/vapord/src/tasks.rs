@@ -8,6 +8,7 @@ use std::io;
 use std::path::Path;
 use vapor_store::VaporStore;
 
+use crate::home::needs::lost::HEARD;
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, LOST_FACET, ModelTier,
     NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin,
@@ -443,12 +444,14 @@ impl TaskStore {
         }
         task.state = TaskState::Failed;
         task.attention = None;
-        task.facets.insert(
-            LOST_FACET.to_owned(),
-            serde_json::json!({
-                "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
-            }),
-        );
+        let mut lost = serde_json::json!({
+            "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
+        });
+        // The recovery decides about the others, and compares their whole record.
+        if saved.is_none() {
+            lost[HEARD] = task.updated_at_secs.into();
+        }
+        task.facets.insert(LOST_FACET.to_owned(), lost);
         task.headline = lost_headline(task);
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
@@ -1075,10 +1078,10 @@ mod tests {
             task.state = before;
             store.upsert(task.clone());
             let lost = store.session_lost(&request.session_id, 20).unwrap();
-            assert_eq!(
-                lost.facets[LOST_FACET]["working"],
-                before == TaskState::Working
-            );
+            let words = &lost.facets[LOST_FACET];
+            assert_eq!(words["working"], before == TaskState::Working);
+            assert_eq!(words["at"], 20);
+            assert_eq!(words[HEARD], 10);
         }
     }
 
@@ -1103,6 +1106,7 @@ mod tests {
             assert_eq!(lost.state, TaskState::Failed);
             assert_eq!(lost.resumable_conversation(), None);
             assert_eq!(lost.facets[LOST_FACET]["rex_recovery"], true);
+            assert!(lost.facets[LOST_FACET].get(HEARD).is_none());
 
             // Without opt-in it waits for the person to open it again.
             store.upsert(task.clone());

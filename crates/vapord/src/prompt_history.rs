@@ -602,10 +602,11 @@ mod tests {
                 .retitle("renamed", "Zircon chapter 2", "My name".into())
                 .await
         );
+        let chapter = crate::state::TitleFrom::Chapter(&session);
         // A person chose the same words as the chapter while another title was in flight.
         assert!(
             state
-                .retitle_from("named", "Original name", "My tab".into(), Some(&session))
+                .retitle_from("named", "Original name", "My tab".into(), Some(chapter))
                 .await
         );
         state
@@ -615,7 +616,7 @@ mod tests {
             .await;
         assert!(
             !state
-                .retitle_from("named", "My tab", "Late title".into(), Some(&session))
+                .retitle_from("named", "My tab", "Late title".into(), Some(chapter))
                 .await
         );
         // The title came from the earlier conversation, even after a switch.

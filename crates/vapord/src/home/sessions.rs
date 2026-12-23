@@ -10,8 +10,8 @@ use super::actions::{self, Started};
 use super::{No, Reply};
 use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
-use crate::state::DaemonState;
 use crate::state::rex_panes::NAMED;
+use crate::state::{DaemonState, TitleFrom, base_title};
 use crate::trail::trail_session_id;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -27,7 +27,7 @@ use vapor_proto::home::{
     Refusal, Role, Room, SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
 };
 use vapor_proto::missions::mission_of;
-use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskRecord, TaskState};
+use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
 use vapor_providers::model_cache;
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
@@ -194,12 +194,8 @@ pub(crate) fn title(state: &DaemonState, task: &TaskRecord) -> String {
     Panes::of(rex_link::layout(state).as_deref()).title(task)
 }
 
-// A title read just before a withdrawal must not land after it. Only the local
-// title update and withdrawal take this lock, never the model call or the feed.
-static TITLES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 pub(crate) async fn summarized(state: &DaemonState, id: &str) {
-    let _guard = TITLES.lock().await;
+    let _guard = state.home_kept().titles.lock().await;
     let ended = |task: TaskRecord| state_of(&task) == SessionState::Closed;
     if state.get_task(id).is_some_and(ended) {
         rewritten(state);
@@ -212,8 +208,71 @@ pub(crate) async fn summarized(state: &DaemonState, id: &str) {
         chapter_title(&reader, layout.as_deref(), &record)
     });
     if let Ok(Some((source, old, new))) = titles.await {
-        state.retitle_from(id, &old, new, Some(&source)).await;
+        let from = TitleFrom::Chapter(&source);
+        state.retitle_from(id, &old, new, Some(from)).await;
     }
+}
+
+/// How long a client may take to write down the request that it works on.
+const WRITTEN: Duration = Duration::from_secs(2);
+
+/// Whether a session that a person started is still called like its folder.
+fn is_unnamed(task: &TaskRecord) -> bool {
+    task.origin == TaskOrigin::Terminal
+        && task.title == base_title(task)
+        && !task.facets.contains_key(NAMED)
+        && mission_of(task).is_none()
+}
+
+/// The start of the first request names such a session until it has a chapter. Its client's
+/// record is read when the session begins to work, to wait, or to rest.
+pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
+    let Some(source) = conversation(task).filter(|_| is_unnamed(task)) else {
+        return;
+    };
+    let now = (state_of(task), source);
+    let mut looked = lock(&state.home_kept().looked);
+    if looked.insert(task.id.clone(), now.clone()) == Some(now) {
+        return;
+    }
+    drop(looked);
+    let (state, id) = (state.clone(), task.id.clone());
+    crate::spawn_background(async move {
+        for wait in [Duration::ZERO, WRITTEN] {
+            tokio::time::sleep(wait).await;
+            let _guard = state.home_kept().titles.lock().await;
+            let (reader, record) = (state.clone(), id.clone());
+            let read = crate::blocking::run(move || first_request(&reader, &record)).await;
+            if let Ok(Some((source, old, new))) = read {
+                let from = TitleFrom::Request(&source);
+                state.retitle_from(&id, &old, new, Some(from)).await;
+                return;
+            }
+        }
+    });
+}
+
+fn first_request(state: &DaemonState, id: &str) -> Option<(String, String, String)> {
+    let task = state.get_task(id).filter(is_unnamed)?;
+    let layout = rex_link::layout(state);
+    if Panes::of(layout.as_deref()).named(&task).is_some() {
+        return None;
+    }
+    let source = conversation(&task)?;
+    // What the person made Vapor forget doesn't come back as a title.
+    let path = history::path(&state.database_path()?);
+    if path.exists() {
+        let index = SearchIndex::open_history(&path, false).ok()?;
+        let forgotten = index.history_session_has_exclusions(&state.host_id().0, &source);
+        if forgotten != Ok(false) {
+            return None;
+        }
+    }
+    let words = super::recent::first_request(state, id)?;
+    let words = history::scrub(&words);
+    // `@` names a file here, and not a project.
+    let title = title_from_intent(words.trim_start().trim_start_matches('@'))?;
+    (title != task.title).then_some((source, task.title, title))
 }
 
 /// Restore the records first. If a write fails or the daemon stops between databases,
@@ -224,7 +283,7 @@ pub(crate) async fn withdraw(
     exchange: Option<String>,
 ) -> Result<usize, String> {
     let path = state.database_path().ok_or("Missing history path")?;
-    let guard = TITLES.lock().await;
+    let guard = state.home_kept().titles.clone().lock_owned().await;
     state
         .restore_titles(&session)
         .await
@@ -361,7 +420,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What the feed would otherwise work out again after every change.
 #[derive(Default)]
 pub(crate) struct Kept {
+    /// A title read just before a withdrawal must not land after it. Only what changes a title
+    /// here and a withdrawal take this lock, never the model call or the feed.
+    titles: Arc<tokio::sync::Mutex<()>>,
     since: Mutex<HashMap<String, (SessionState, Secs)>>,
+    /// What each session did, and in which conversation, when its first request was looked for.
+    looked: Mutex<HashMap<String, (SessionState, String)>>,
     /// The conversations that each session has had, oldest first.
     past: Mutex<HashMap<String, Vec<String>>>,
     shelf: Mutex<Shelf>,
@@ -714,6 +778,13 @@ fn wait_for_answers(needs: &[Need], sessions: &mut [Session]) {
             session.updated = session.updated.max(need.since);
         }
     }
+}
+
+/// Whether a session waits until a login has room.
+pub(crate) fn any_waits(state: &DaemonState) -> bool {
+    let waits = |task: &TaskRecord| is_here(state, task) && state_of(task) == WAITS;
+    let found = state.with_tasks(|tasks| tasks.records().any(waits));
+    found.unwrap_or(false)
 }
 
 /// The table may hold records of another machine.

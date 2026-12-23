@@ -1,12 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Wire types for exclusive host login slots, pool fuel horizons, and harness health telemetry.
+//! Wire types for exclusive host login slots and harness health telemetry.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-use crate::{AccountId, AccountRecord, BasisPoints, ModelTier, ProviderKind, QuotaWindow};
+use crate::{AccountId, AccountRecord, BasisPoints, ProviderKind, QuotaWindow};
 
 /// Facet key holding exclusive-slot metadata on a harness record.
 pub const EXCLUSIVE_SLOT_FACET: &str = "vapor-exclusive-slot";
@@ -95,54 +94,6 @@ impl ExclusiveSlotMeta {
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| !e.is_empty())
     }
-}
-
-/// Strategy for distributing new sessions across healthy harnesses.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DrainStrategy {
-    /// Prefer draining one active harness before touching reserve harnesses.
-    #[default]
-    SequentialDrain,
-    /// Spread new sessions across healthy harnesses with fewest active sessions.
-    Spread,
-}
-
-/// Pool-wide fuel conservation band governing model tiers and Mission admission.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum FuelPressureBand {
-    /// Pool headroom exceeds scheduled Mission demand plus interactive reserve and margin.
-    #[default]
-    Abundant,
-    /// Entering the last standing harness or nearing committed demand plus reserve.
-    Conserving,
-    /// Remaining pool fuel is at or below the interactive reserve floor.
-    ProtectedReserve,
-}
-
-/// Pool-wide fuel horizon snapshot computed across active and parked harnesses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolFuelHorizon {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ProviderKind>,
-    pub pressure: FuelPressureBand,
-    pub active_ready_count: u32,
-    pub parked_available_count: u32,
-    pub last_standing_harness: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_replenish_at_secs: Option<u64>,
-    pub estimated_pool_remaining_microfuel: i64,
-    pub committed_mission_demand_microfuel: i64,
-    pub interactive_reserve_microfuel: i64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub effective_work_class_caps: BTreeMap<String, ModelTier>,
-    pub missions_admitted: bool,
-    pub reason: String,
 }
 
 /// Kind of per-harness reliability, responsiveness, or quota-yield observation.
@@ -238,7 +189,6 @@ pub struct HarnessHealthSummary {
 pub struct HealthComparisonReport {
     pub generated_at_secs: u64,
     pub harnesses: Vec<HarnessHealthSummary>,
-    pub pool_horizon: PoolFuelHorizon,
 }
 
 /// Response payload for `POST /v1/accounts/{id}/activate`.

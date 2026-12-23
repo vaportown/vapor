@@ -737,7 +737,10 @@ mod tests {
                     let (_answers, client) = listener.accept()?;
                     Ok(client_belongs_to(server, client, &session))
                 };
-                let known: Vec<_> = (0..200).map(known).collect();
+                // On Linux a program comes before those that it started, so its copies are never
+                // asked, and each look reads far more.
+                let looks = if cfg!(target_os = "macos") { 200 } else { 20 };
+                let known: Vec<_> = (0..looks).map(known).collect();
                 done.store(true, Relaxed);
                 let wrong = known.iter().filter(|who| !matches!(who, Ok(Some(false))));
                 assert_eq!(wrong.count(), 0, "{known:?}");

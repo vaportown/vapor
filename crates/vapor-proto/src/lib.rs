@@ -23,11 +23,10 @@ pub use messaging_shepherd::{
     SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord,
 };
 pub use pool_governor::{
-    DrainStrategy, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, FuelPressureBand,
-    HEALTH_FACET, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
-    HarnessQuotaHistory, HarnessQuotaMark, HarnessQuotaSummary, HealthComparisonReport,
-    PoolFuelHorizon, ProviderConcurrency, QUOTA_HISTORY_RETENTION_SECS, QuotaMarkKind,
-    QuotaResetCause, QuotaWindowName, SwitchSlotResponse, UsageReading,
+    EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, HEALTH_FACET, HarnessHealthEvent,
+    HarnessHealthEventKind, HarnessHealthSummary, HarnessQuotaHistory, HarnessQuotaMark,
+    HarnessQuotaSummary, HealthComparisonReport, ProviderConcurrency, QUOTA_HISTORY_RETENTION_SECS,
+    QuotaMarkKind, QuotaResetCause, QuotaWindowName, SwitchSlotResponse, UsageReading,
 };
 
 use serde::{Deserialize, Serialize};
@@ -533,8 +532,6 @@ pub struct ApprovalRecord {
     pub decided_at_secs: Option<u64>,
 }
 
-impl ApprovalRecord {}
-
 /// Lifecycle state of a dispatched Rex task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -894,18 +891,6 @@ pub enum MergeRecall {
     Failed,
 }
 
-impl MergeRecall {
-    /// The wire name.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Recalled => "recalled",
-            Self::Merged => "merged",
-            Self::Failed => "failed",
-        }
-    }
-}
-
 /// One landing as `vapord` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandingRecord {
@@ -1061,7 +1046,8 @@ pub struct DispatchRequest {
 pub const NATIVE_SESSION_FACET: &str = "vapor.native_session";
 
 /// The facet of a session whose wrapper vanished without reporting an exit, or whose
-/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed.
+/// resume never started: `{"at": unix_secs}`. Only such a session can be resumed. `heard`, the
+/// time of its last word, is in it until Vapor knows whether to offer to open it again.
 pub const LOST_FACET: &str = "vapor.lost";
 
 /// The facet of a session record launched to resume another: `{"from", "id",
