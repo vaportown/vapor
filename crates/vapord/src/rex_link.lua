@@ -45,9 +45,11 @@ end
 -- The app in which the person last used a pane owns it.
 local owner_of = {}
 
+-- Nothing when Rex doesn't answer.
 local function read_tabs(group)
   local view, tabs = rex.call("session.view", { session_id = group }), {}
-  for _, window in ipairs(view and view.windows or {}) do
+  if not view then return end
+  for _, window in ipairs(view.windows or {}) do
     local panes = {}
     for depth, layer in ipairs(window.layers or {}) do
       local at = {}
@@ -68,6 +70,7 @@ end
 -- `fresh` marks the groups that haven't changed since they were read.
 local tabs_of, fresh, placed, waiting, last = {}, {}, {}, false, nil
 
+-- The whole layout, or nothing.
 local function read()
   local answer = rex.call("session.list")
   if not answer then return end
@@ -75,8 +78,14 @@ local function read()
   for _, session in ipairs(answer.sessions or {}) do
     local id = session.session_id
     if not fresh[id] then
+      -- A change in the meantime clears this again.
       fresh[id] = true
-      tabs_of[id] = read_tabs(id)
+      local tabs = read_tabs(id)
+      if not tabs then
+        fresh[id] = nil
+        return
+      end
+      tabs_of[id] = tabs
     end
     kept[id] = tabs_of[id]
     for _, tab in ipairs(kept[id]) do
@@ -91,16 +100,20 @@ end
 local function report()
   waiting = false
   local groups, now = read()
-  if not groups then return end
   -- A pane that moved to another group isn't closed, but the group it left may say so first.
-  for block in pairs(placed) do
+  for block in pairs(groups and placed or {}) do
     if not now[block] then
       fresh = {}
       groups, now = read()
       break
     end
   end
-  if not groups then return end
+  if not groups then
+    -- Vapor would call the sessions of a group closed that Rex didn't tell about.
+    waiting = true
+    rex.after(0.2, report)
+    return
+  end
   placed = now
   for block in pairs(owner_of) do
     if not now[block] then owner_of[block] = nil end
@@ -144,12 +157,13 @@ function run.focus(ask)
   local focused, why = rex.call("session.focus_block", { session_id = ask.group, block_id = ask.block })
   if not focused then return nil, why end
   if not ask.show then return {} end
-  local refused
+  -- The pane may have moved to another tab a moment ago. The focus made its tab the active one.
+  local view, refused = rex.call("session.view", { session_id = ask.group }), nil
   for _, app in ipairs(apps(ask.from)) do
     local shown, reason = rex.call("client.perform", {
       client_id = app,
       action = "session.select",
-      args = { session_id = ask.group, window_id = ask.tab },
+      args = { session_id = ask.group, window_id = view and view.active_window_id },
       timeout_ms = 1500,
     })
     if shown then return { shown = true } end
@@ -159,7 +173,7 @@ function run.focus(ask)
 end
 
 local function process(group, block)
-  return rex.call("block.method", { session_id = group, block_id = block, method = "process" }) or {}
+  return rex.call("block.method", { session_id = group, block_id = block, method = "process" })
 end
 
 -- The text that a pane shows.
@@ -173,7 +187,8 @@ end
 -- What runs in a pane that Vapor opened: Vapor, the shell that Rex put there after a restart, or
 -- another program.
 function run.look(ask)
-  local was = process(ask.group, ask.block)
+  local was, why = process(ask.group, ask.block)
+  if not was then return nil, why end
   local child, front = was.child or {}, was.foreground or {}
   if child.name == "vapor" then return { vapor = true } end
   if was.last_exit and not was.child then return { ended = true } end
@@ -187,6 +202,18 @@ function run.look(ask)
     shell = front.pid, folder = front.cwd, text = shown(ask.group, ask.block),
     ready = keys and keys.canonical == false or false,
   }
+end
+
+-- Presses Control+D in a shell, if it still shows the same. A shell ends then only while nothing
+-- stands at its prompt.
+function run.leave(ask)
+  local front = (process(ask.group, ask.block) or {}).foreground
+  if front and front.pid == ask.shell and shown(ask.group, ask.block) == ask.text then
+    rex.call("block.method", {
+      session_id = ask.group, block_id = ask.block, method = "write", args = { data = "\4" },
+    })
+  end
+  return {}
 end
 
 -- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that
@@ -212,13 +239,9 @@ function run.open(ask)
   } }
   local old = ask.instead
   if old then
-    -- A pane makes room when its program has ended, or when it still shows the same shell.
+    -- A pane makes room when its program has ended.
     local was = process(old.group, old.block)
-    local free = was.last_exit and not was.child
-    if old.shell and (was.foreground or {}).pid == old.shell then
-      free = shown(old.group, old.block) == old.text
-    end
-    local made = free and rex.call("session.new_split", {
+    local made = was and was.last_exit and not was.child and rex.call("session.new_split", {
       session_id = old.group, anchor_id = old.block, direction = "horizontal", side = "after",
       layout = layout, focus = false, idempotency_key = ask.key,
     })
@@ -235,7 +258,14 @@ function run.open(ask)
   return opened(ask.group, made)
 end
 
+-- Vapor's programs start through `env`.
+local ours = { vapor = true, env = true }
+
 function run.close(ask)
+  local was, unknown = process(ask.group, ask.block)
+  if not was then return nil, unknown end
+  -- After a restart, Rex has a shell in the pane, and the person may use it.
+  if was.child and not ours[was.child.name] then return { stays = true } end
   local closed, why = rex.call("block.close", { session_id = ask.group, block_id = ask.block })
   if closed and ask.tidy then
     local view = rex.call("session.view", { session_id = ask.group })
@@ -249,7 +279,7 @@ end
 -- A program that was started in a pane can register from somewhere else, such as tmux. So the
 -- pane gets the title only while the session's own process is in front.
 function run.label(ask)
-  local front = process(ask.group, ask.block).foreground
+  local front = (process(ask.group, ask.block) or {}).foreground
   if not front or front.pid ~= ask.pid then return {} end
   local written, why = rex.call("session.set_block_label", {
     session_id = ask.group, block_id = ask.block, label = ask.label,

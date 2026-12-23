@@ -13,21 +13,22 @@ use crate::state::DaemonState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
+use tokio::time;
 use vapor_os::private_file;
 use vapor_proto::home::{Group, Refusal, Rex};
 
 mod screen;
 mod shell;
 pub(crate) use screen::show;
-pub(crate) use shell::{Shell, unused as unused_shell};
+pub(crate) use shell::clear as clear_shell;
 
 const SCRIPT: &str = include_str!("rex_link.lua");
 
@@ -40,9 +41,6 @@ const JUMP: Duration = Duration::from_secs(6);
 const OPEN: Duration = Duration::from_secs(20);
 /// How long a request waits for a connection that is on its way.
 const SOON: Duration = Duration::from_secs(3);
-/// The most commands that Rex may still owe an answer. A named pipe holds more than this, so
-/// writing to it never blocks.
-const OWED: usize = 16;
 
 /// A pane that Rex reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,15 +85,8 @@ pub(crate) struct NewPane {
     pub(crate) title: String,
     pub(crate) folder: String,
     pub(crate) command: Vec<String>,
-    /// The new pane takes the place of this one, if it makes room.
-    pub(crate) instead: Option<Old>,
-}
-
-/// An older pane. It makes room when its program has ended, or when it still shows this shell.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Old {
-    pub(crate) block: String,
-    pub(crate) shell: Option<Shell>,
+    /// The new pane takes the place of this one, if the program there has ended.
+    pub(crate) instead: Option<String>,
 }
 
 /// Vapor makes at most three groups.
@@ -155,9 +146,12 @@ pub(crate) async fn ready(state: &DaemonState) -> Result<(), No> {
         let _ = hurry.try_send(());
     }
     let settled = rex.wait_for(|rex| *rex != Rex::Connecting);
-    let rex = match tokio::time::timeout(SOON, settled).await {
+    let rex = match time::timeout(SOON, settled).await {
         Ok(Ok(rex)) => *rex,
-        _ => Rex::Connecting,
+        _ => {
+            link.now().check();
+            Rex::Connecting
+        }
     };
     let say = match rex {
         Rex::Connected => return Ok(()),
@@ -203,9 +197,7 @@ async fn bring(
         .and_then(|from| layout.pane(from))
         .is_some_and(|from| from.group == pane.group);
     let show = follow && !here;
-    let ask = json!({
-        "group": pane.group, "block": block, "tab": pane.tab, "show": show, "from": from,
-    });
+    let ask = json!({"group": pane.group, "block": block, "show": show, "from": from});
     let done = match link.ask(JUMP, "focus", ask).await {
         Ok(done) => done,
         Err(Miss::No(why)) if missing(&why) => return Err(gone()),
@@ -249,23 +241,25 @@ async fn bring(
 /// Opens a pane in the background, in a tab of its own. An error means that nothing opened and
 /// nothing will. Hold [`DaemonState::session_turn`] around it.
 pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, No> {
+    open_if(state, pane, |send| send()).await
+}
+
+/// Like [`open`], but `wanted` gets the function that sends the request, and calls it only when
+/// the pane is still wanted at that moment.
+pub(crate) async fn open_if(
+    state: &DaemonState,
+    pane: NewPane,
+    wanted: impl Fn(&mut dyn FnMut()),
+) -> Result<Opened, No> {
     ready(state).await?;
     let link = state.rex_link();
     let file = marks_file(&state.effective_home_dir());
     let layout = layout(state).unwrap_or_default();
-    let old = pane.instead.as_ref();
-    let instead = old.and_then(|old| layout.pane(&old.block).zip(Some(&old.shell)));
+    let instead = pane.instead.as_ref().and_then(|old| layout.pane(old));
     // The new pane keeps the name that a person gave the old one.
-    let title = instead.and_then(|(old, _)| old.named.clone());
+    let title = instead.and_then(|old| old.named.clone());
     let title = title.unwrap_or(pane.title);
-    let instead = instead.map(|(old, shell)| {
-        let mut old = json!({"group": old.group, "block": old.block});
-        if let Some(shell) = shell {
-            old["shell"] = shell.pid.into();
-            old["text"] = shell.text.as_str().into();
-        }
-        old
-    });
+    let instead = instead.map(|old| json!({"group": old.group, "block": old.block}));
     // Vapor's screen leaves nothing to read when it quits.
     let closes = pane.group == OurGroup::Screen;
     // The person may have closed the group a moment ago. Then Vapor makes another.
@@ -278,7 +272,15 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
         if let Some(old) = &instead {
             ask["instead"] = old.clone();
         }
-        match link.ask(OPEN, "open", ask).await {
+        let mut sent = None;
+        wanted(&mut || sent = Some(link.send(OPEN, "open", ask.take())));
+        let done = match sent {
+            Some(Ok(due)) => link.answer(due).await,
+            Some(Err(miss)) => Err(miss),
+            // An earlier request with this key may have opened it.
+            None => return Ok(Opened::Unsure),
+        };
+        match done {
             Ok(done) => {
                 let text = |key: &str| done[key].as_str().map(str::to_owned);
                 let opened = text("group").zip(text("block"));
@@ -307,13 +309,22 @@ pub(crate) async fn appears(state: &DaemonState, block: &str) {
     let _ = tokio::time::timeout(SOON, rex.wait_for(|_| there())).await;
 }
 
-/// Closes a pane, and Vapor's own group with its last pane. No means that Rex doesn't show
-/// such a pane.
-pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<bool, No> {
+/// What came of closing a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closing {
+    Closed,
+    /// It stays. After a restart Rex has a shell in it, and the person may use that.
+    Shell,
+    /// Rex doesn't show such a pane.
+    Unknown,
+}
+
+/// Closes a pane that Vapor opened, and Vapor's own group with its last pane.
+pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<Closing, No> {
     ready(state).await?;
     let layout = layout(state).unwrap_or_default();
     let Some(pane) = layout.pane(block) else {
-        return Ok(false);
+        return Ok(Closing::Unknown);
     };
     // A group that the person renamed is theirs.
     let names = OurGroup::ALL.map(OurGroup::name);
@@ -321,9 +332,10 @@ pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<bool, No> 
     let tidy = groups.any(|g| g.id == pane.group && g.ours && names.contains(&&*g.name));
     let ask = json!({"group": pane.group, "block": block, "tidy": tidy});
     match state.rex_link().ask(JUMP, "close", ask).await {
-        Ok(_) => Ok(true),
+        Ok(done) if done["stays"] == true => Ok(Closing::Shell),
+        Ok(_) => Ok(Closing::Closed),
         // The person was faster.
-        Err(Miss::No(why)) if missing(&why) => Ok(true),
+        Err(Miss::No(why)) if missing(&why) => Ok(Closing::Closed),
         Err(Miss::No(why)) => {
             eprintln!("vapord: Rex didn't close a pane: {why}");
             Err(No::new(Refusal::Rex, "Rex couldn't close that pane."))
@@ -457,14 +469,23 @@ pub(crate) struct Link {
     screen_turn: tokio::sync::Mutex<()>,
 }
 
+/// A command that the script has, and the time by which it answers.
+struct Due {
+    until: time::Instant,
+    answer: oneshot::Receiver<Result<Value, String>>,
+}
+
 #[derive(Default)]
 struct Now {
     layout: Option<Arc<Layout>>,
     shown: Arc<HashMap<String, Shown>>,
     /// The script's commands go in here. Dropping it ends the script.
     commands: Option<File>,
+    /// The program that runs the script.
+    program: Option<Arc<Mutex<Child>>>,
     asked: u64,
-    waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
+    /// Zero stands for the first report.
+    waiting: HashMap<u64, (time::Instant, oneshot::Sender<Result<Value, String>>)>,
     marks: Marks,
     /// The pane in which Vapor's screen runs.
     screen: Option<String>,
@@ -486,30 +507,78 @@ impl Default for Link {
     }
 }
 
-impl Link {
-    fn now(&self) -> MutexGuard<'_, Now> {
-        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+impl Now {
+    /// Ends a script that has kept somebody waiting for too long.
+    fn check(&mut self) {
+        let now = time::Instant::now();
+        if self.waiting.values().any(|(until, _)| *until <= now) {
+            self.give_up();
+        }
     }
 
-    async fn ask(&self, limit: Duration, run: &str, mut ask: Value) -> Result<Value, Miss> {
-        let answer = {
-            let now = &mut *self.now();
-            if now.waiting.len() >= OWED {
+    /// Ends the script. The thread starts another, and nobody knows what came of the commands
+    /// whose answer is due.
+    fn give_up(&mut self) {
+        if self.commands.take().is_none() {
+            return;
+        }
+        eprintln!("vapord: Rex doesn't answer. Vapor connects again.");
+        // The thread holds it only to end it.
+        if let Some(mut program) = self.program.as_ref().and_then(|p| p.try_lock().ok()) {
+            let _ = program.kill();
+        }
+    }
+}
+
+fn locked<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
+    it.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Link {
+    fn now(&self) -> MutexGuard<'_, Now> {
+        locked(&self.now)
+    }
+
+    async fn ask(&self, limit: Duration, run: &str, ask: Value) -> Result<Value, Miss> {
+        let due = self.send(limit, run, ask)?;
+        self.answer(due).await
+    }
+
+    /// Gives the script a command. It never waits, because others wait for the lock.
+    fn send(&self, limit: Duration, run: &str, mut ask: Value) -> Result<Due, Miss> {
+        let now = &mut *self.now();
+        // Whoever asked last may have stopped waiting.
+        now.check();
+        let commands = now.commands.as_mut().ok_or(Miss::Unsent)?;
+        now.asked += 1;
+        ask["id"] = now.asked.into();
+        ask["run"] = run.into();
+        let line = format!("{ask}\n");
+        match commands.write(line.as_bytes()) {
+            Ok(written) if written == line.len() => {}
+            // The pipe is full, which on a Mac takes 8 KiB.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(Miss::Unsent),
+            // The script can't tell where the next command begins.
+            _ => {
+                now.give_up();
                 return Err(Miss::Unsent);
             }
-            let commands = now.commands.as_mut().ok_or(Miss::Unsent)?;
-            now.asked += 1;
-            ask["id"] = now.asked.into();
-            ask["run"] = run.into();
-            let line = format!("{ask}\n");
-            commands.write_all(line.as_bytes()).or(Err(Miss::Lost))?;
-            let (tell, answer) = oneshot::channel();
-            now.waiting.insert(now.asked, tell);
-            answer
-        };
-        match tokio::time::timeout(limit, answer).await {
+        }
+        let until = time::Instant::now() + limit;
+        let (tell, answer) = oneshot::channel();
+        now.waiting.insert(now.asked, (until, tell));
+        Ok(Due { until, answer })
+    }
+
+    async fn answer(&self, due: Due) -> Result<Value, Miss> {
+        match time::timeout_at(due.until, due.answer).await {
             Ok(Ok(answer)) => answer.map_err(Miss::No),
-            Ok(Err(_)) | Err(_) => Err(Miss::Lost),
+            // The connection ended.
+            Ok(Err(_)) => Err(Miss::Lost),
+            Err(_) => {
+                self.now().check();
+                Err(Miss::Lost)
+            }
         }
     }
 
@@ -780,6 +849,7 @@ pub(crate) fn keep_open(state: &DaemonState) {
                 {
                     let mut now = link.now();
                     now.commands = None;
+                    now.program = None;
                     now.waiting.clear();
                 }
                 if link.rex.send_replace(rex) != rex {
@@ -858,9 +928,11 @@ impl Pause {
 fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::Result<Ended> {
     let program = state.rex_client().program();
     let program = program.ok_or(io::ErrorKind::NotFound)?;
+    let (tell, _) = oneshot::channel();
+    let until = time::Instant::now() + OPEN;
+    state.rex_link().now().waiting.insert(0, (until, tell));
     let pipe = named_pipe(&state.effective_home_dir())?;
-    // Opened for reading too, so that this doesn't wait for the script.
-    let commands = OpenOptions::new().read(true).write(true).open(&pipe)?;
+    let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
     // As an argument, the script would fill every list of processes.
     let mut rex = Command::new(program)
@@ -878,7 +950,12 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
         // A Rex that doesn't take it says why, below.
         let _ = script.write_all(SCRIPT.as_bytes());
     }
-    state.rex_link().now().commands = Some(commands);
+    let rex = Arc::new(Mutex::new(rex));
+    {
+        let mut now = state.rex_link().now();
+        now.commands = Some(commands);
+        now.program = Some(Arc::clone(&rex));
+    }
     // The daemon has to be free to end while this waits for a line.
     drop(state);
     let mut ended = Ended::default();
@@ -891,6 +968,7 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
             Err(_) => ended.words = line,
         }
     }
+    let mut rex = locked(&rex);
     let _ = rex.kill();
     let _ = rex.wait();
     if ended.socket.is_none() {
@@ -903,8 +981,8 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
     let link = state.rex_link();
     if let Some(id) = said.to {
         let waiting = link.now().waiting.remove(&id);
-        if let Some(waiting) = waiting {
-            // Nobody listens any more after the time limit.
+        if let Some((_, waiting)) = waiting {
+            // Whoever asked may have stopped waiting.
             let _ = waiting.send(match said.no {
                 Some(why) => Err(why),
                 None => Ok(said.done.unwrap_or_default()),
@@ -933,6 +1011,7 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
         state.note_panes(before.as_deref(), &layout);
         {
             let mut now = link.now();
+            now.waiting.remove(&0);
             now.layout = Some(layout);
             now.shown = Arc::new(shown);
         }

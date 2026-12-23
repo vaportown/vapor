@@ -186,15 +186,12 @@ impl Painter {
         }
     }
 
-    /// Learns how large a cell is. Pictures of another size have to be drawn again.
+    /// A brief shrink can erase cells even when the terminal reports its old size again.
     pub fn resize(&mut self, size: Size) {
         let pixels = |all: u16, cells: u16| all.checked_div(cells).filter(|n| *n > 1);
         let cell = pixels(size.width, size.cols).zip(pixels(size.height, size.rows));
-        let cell = cell.unwrap_or(pictures::CELL);
-        if self.cell != cell {
-            self.cell = cell;
-            self.forget();
-        }
+        self.cell = cell.unwrap_or(pictures::CELL);
+        self.forget();
     }
 
     /// Something else drew on the terminal, so the next frame starts from an empty screen.
