@@ -92,7 +92,7 @@ impl Report {
         slot: &mut Option<Self>,
         event: Box<PoolEvent>,
         client: &VaporClient,
-        registering: bool,
+        defer: bool,
     ) {
         // During an outage keep the deadline and replace just the value.
         let retry = slot.as_ref().and_then(|last| last.retry);
@@ -101,12 +101,37 @@ impl Report {
             id: None,
             retry,
         });
-        if registering {
-            // The daemon needs a session record to apply the report to.
+        if defer {
+            // Send as soon as the registration or previous approval is settled.
             report.retry = Some(Instant::now());
         } else if retry.is_none() {
             report.send(client).await;
         }
+    }
+}
+
+/// The client closes one request before opening another. The daemon tracks
+/// them by ID, so a new request cannot close the one it already knows about.
+#[derive(Default)]
+struct Approvals {
+    closing: Option<Report>,
+    current: Option<Report>,
+}
+
+impl Approvals {
+    fn next(&mut self) -> Option<&mut Report> {
+        if self.closing.as_ref().is_some_and(|r| r.retry.is_none()) {
+            self.closing = None;
+        }
+        // While a close waits, only the latest update behind it matters.
+        // The daemon hasn't seen any of the intervening requests.
+        if self.closing.is_none()
+            && let Some(report) = &self.current
+            && matches!(&*report.event, PoolEvent::ApprovalUpdated(r) if r.state.is_final())
+        {
+            self.closing = self.current.take().filter(|r| r.retry.is_some());
+        }
+        self.closing.as_mut().or(self.current.as_mut())
     }
 }
 
@@ -119,8 +144,9 @@ pub(super) async fn tell(
     let mut binding: Option<Binding> = None;
     let mut activity: Option<Report> = None;
     let mut title: Option<Report> = None;
+    let mut approvals = Approvals::default();
     loop {
-        let due = [&mut activity, &mut title]
+        let due = [activity.as_mut(), title.as_mut(), approvals.next()]
             .into_iter()
             .flatten()
             .filter_map(|report| Some((report.retry?, report)))
@@ -159,7 +185,10 @@ pub(super) async fn tell(
                     binding = register(&client, last.registration, AGAIN).await;
                 }
                 let now = Instant::now();
-                for report in [&mut activity, &mut title].into_iter().flatten() {
+                for report in [&mut activity, &mut title, &mut approvals.current]
+                    .into_iter()
+                    .flatten()
+                {
                     // The persistent log can remember an ID even if the session
                     // table lost that change. This is a fresh report of current state.
                     report.id = None;
@@ -174,6 +203,10 @@ pub(super) async fn tell(
                     PoolEvent::SessionTitle { .. } => {
                         Report::update(&mut title, event, &client, registering.is_some()).await;
                     }
+                    PoolEvent::ApprovalUpdated(_) => {
+                        let defer = registering.is_some() || approvals.closing.is_some();
+                        Report::update(&mut approvals.current, event, &client, defer).await;
+                    }
                     _ => {
                         // A move or exit retires any pending state of the previous client.
                         if matches!(
@@ -183,6 +216,10 @@ pub(super) async fn tell(
                             activity = None;
                             title = None;
                             binding = None;
+                            approvals.current = None;
+                            if matches!(*event, PoolEvent::SessionEnded { .. }) {
+                                approvals.closing = None;
+                            }
                         }
                         let _ = client.emit_event(&event).await;
                     }
@@ -213,7 +250,8 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
     use vapor_proto::{
-        AccountId, AttentionKind, ProviderKind, SessionActivity, SessionId, TaskAttention,
+        AccountId, ApprovalActionKind, ApprovalRecord, ApprovalState, AttentionKind, ProviderKind,
+        SessionActivity, SessionId, TaskAttention,
     };
 
     async fn answer(listener: &TcpListener, path: &str, status: u16) -> serde_json::Value {
@@ -268,6 +306,25 @@ mod tests {
             }),
             detail: None,
         }
+    }
+
+    fn approval(n: u64, state: ApprovalState) -> PoolEvent {
+        PoolEvent::ApprovalUpdated(ApprovalRecord {
+            approval_id: format!("s/{n}"),
+            session_id: SessionId("s".into()),
+            provider: ProviderKind::Claude,
+            account_id: AccountId("claude:work".into()),
+            kind: ApprovalActionKind::Command,
+            summary: "make test".into(),
+            client_reason: None,
+            cwd: "/w".into(),
+            state,
+            judge: None,
+            rationale: None,
+            withdrawn_on: None,
+            requested_at_secs: n,
+            decided_at_secs: state.is_final().then_some(n + 1),
+        })
     }
 
     // Wait until the sender has handled a message, including any first attempt.
@@ -344,6 +401,45 @@ mod tests {
         offer(&says, question.clone()).await;
         advance_retry().await;
         assert_eq!(reported(&listener, 204).await, question);
+        drop(says);
+        telling.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_open_approval_survives_an_outage_and_a_restart() {
+        let (socket, says, telling, client) = wrapper();
+        offer(&says, approval(1, ApprovalState::Reviewing)).await;
+        let waiting = approval(1, ApprovalState::Escalated);
+        offer(&says, waiting.clone()).await;
+        let listener = socket.listen(8).unwrap();
+        advance_retry().await;
+        answer(&listener, "GET /v2/meta ", 404).await;
+        assert_eq!(reported(&listener, 204).await, waiting);
+        client.daemon_restarted().notify_one();
+        assert_eq!(reported(&listener, 204).await, waiting);
+        drop(says);
+        telling.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_answer_closes_the_old_approval_before_the_next_one_arrives() {
+        let (socket, says, telling, _) = wrapper();
+        let listener = socket.listen(8).unwrap();
+        let first = approval(1, ApprovalState::Escalated);
+        tokio::join!(offer(&says, first.clone()), async {
+            answer(&listener, "GET /v2/meta ", 404).await;
+            assert_eq!(reported(&listener, 204).await, first);
+        });
+        let answered = approval(1, ApprovalState::Answered);
+        tokio::join!(offer(&says, answered.clone()), async {
+            assert_eq!(reported(&listener, 503).await, answered);
+        });
+        offer(&says, approval(2, ApprovalState::Reviewing)).await;
+        let waiting = approval(2, ApprovalState::Escalated);
+        offer(&says, waiting.clone()).await;
+        advance_retry().await;
+        assert_eq!(reported(&listener, 204).await, answered);
+        assert_eq!(reported(&listener, 204).await, waiting);
         drop(says);
         telling.await.unwrap();
     }
