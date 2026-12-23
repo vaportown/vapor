@@ -34,6 +34,7 @@ mod renewal;
 pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
+mod wish;
 use program_status::ReportedStatuses;
 pub use settings::Permissions;
 
@@ -3399,6 +3400,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .get(&provider)
             .and_then(|kept| kept.started(provider));
         let mut picked = kept.unwrap_or_else(|| started.clone());
+        let ultra = picked.ultra.or(started.ultra);
         // Claude may record a release without ever writing the starting effort.
         if picked.family == started.family && picked.word().is_none() {
             picked = vapor_proto::dispatch::Started {
@@ -3406,6 +3408,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ..started.clone()
             };
         }
+        picked.ultra = ultra;
         Some(picked)
     }
 
@@ -8017,13 +8020,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let had = self.find_account(&resume.account);
             let had = had.unwrap_or_else(|_| account.clone());
             // Up to 0.7.85 Vapor saved the ID that the conversation had before Claude Code
-            // copied it for this login.
+            // copied it for this login. Of several copies, another pane can have one, and two
+            // clients never write to one conversation.
             if had.provider == ProviderKind::Claude
                 && let Some(profile) = provider_config_dir(&had, had.provider)
-                && let Some(live) =
-                    claude::goes_on(&[profile], &resume.id, |_, other_login| other_login)
+                && let [copy] = &claude::copied_for_login(&profile, &resume.id)[..]
             {
-                resume.id = live.id().to_owned();
+                resume.id = copy.clone();
             }
             // Say so here: a client given an unknown id can start a new conversation.
             if !restoring && verified_conversation(&self.config, &had, &resume).is_none() {
@@ -8053,6 +8056,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(kept) = self.kept.borrow_mut().get_mut(&account.provider) {
             kept.fit(account.provider, &account.id, &lists);
         }
+        self.take_along(account, &lists);
         let kept = self.kept.borrow().get(&account.provider).cloned();
         let kept = kept.map(|kept| kept.unless_set_by(account.provider, typed));
         if !foreign && let Some(started) = &self.picked() {
@@ -10254,24 +10258,34 @@ fn rotation_wait_notice(
     own_ready: bool,
     retry_start: bool,
 ) -> String {
+    let mut sentences = Vec::new();
     if let Some(reason) = codex_refusal(misses) {
-        return format!("\r\n[vapor] {reason}\r\n");
+        sentences.push(reason.to_owned());
     }
-    if own_ready {
+    if !own_ready && retry_start {
+        sentences
+            .push("A replacement failed to start. Vapor will check again in a few seconds.".into());
+    } else if !own_ready {
+        let asks = misses.iter().find_map(|(login, miss)| match miss {
+            SwitchMiss::Asks(question, _) => {
+                Some(format!("{} {}.", label(login), question.words()))
+            }
+            _ => None,
+        });
+        if let Some(question) = asks {
+            sentences.push(question);
+        } else if sentences.is_empty() {
+            sentences.push("No login has room.".into());
+        }
+        sentences.push(format!(
+            "Vapor will try again when space opens or in {}.",
+            wait_words(wait)
+        ));
+    }
+    if sentences.is_empty() {
         return String::new();
     }
-    if retry_start {
-        return "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned();
-    }
-    let asks = misses.iter().find_map(|(login, miss)| match miss {
-        SwitchMiss::Asks(question, _) => Some(format!("{} {}", label(login), question.words())),
-        _ => None,
-    });
-    format!(
-        "\r\n[vapor] {}. Vapor will try again when space opens or in {}.\r\n",
-        asks.as_deref().unwrap_or("No login has room"),
-        wait_words(wait)
-    )
+    format!("\r\n[vapor] {}\r\n", sentences.join(" "))
 }
 
 /// The command that opens a login by itself, for the questions that it asks at its start.
@@ -10302,9 +10316,7 @@ fn rotation_failed_headline(
     model: Option<&LimitedModel>,
     misses: &[(String, SwitchMiss)],
 ) -> String {
-    if let Some(reason) = codex_refusal(misses) {
-        return reason.to_owned();
-    }
+    let refusal = codex_refusal(misses);
     let mut text = match model {
         Some(LimitedModel::Named(name)) => format!("Claude {name} limit reached."),
         Some(LimitedModel::Unnamed) => "Claude model limit reached.".to_string(),
@@ -10338,12 +10350,12 @@ fn rotation_failed_headline(
             commands.push(format!("`{command}`"));
         }
     }
-    if outcomes.is_empty() {
-        text.push_str(" No login has room.");
-    } else {
+    if !outcomes.is_empty() {
         text.push_str(" No other harness took over: ");
         text.push_str(&outcomes.join(", and "));
         text.push('.');
+    } else if refusal.is_none() {
+        text.push_str(" No login has room.");
     }
     if !commands.is_empty() {
         let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
@@ -10351,6 +10363,10 @@ fn rotation_failed_headline(
             " To answer, run {} in this session's folder.",
             series(&commands)
         ));
+    }
+    if let Some(reason) = refusal {
+        text.push(' ');
+        text.push_str(reason);
     }
     if model.is_some() {
         text.push_str(" To keep working, press Esc and switch models with /model.");
@@ -16121,7 +16137,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             for (login, first, allowed) in [
                 (&codex, true, fast),
-                (&claude, false, false),
+                // Every session is Opus in Claude Code, unless the person picks another there.
+                (&claude, false, true),
                 (&codex, false, fast),
             ] {
                 let mut spec = runner.build_spawn_spec(login, first).unwrap();
@@ -16284,14 +16301,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 .argv;
             assert!(argv.iter().any(|a| a == "--model"), "{argv:?}");
         }
-        // Another client after a switch starts on its own default.
+        // Another client after a switch gets its strongest one.
         let mut claude = codex_account("claude:b", "B", dir.path(), false);
         claude.provider = ProviderKind::Claude;
         let argv = started(Family::Terra)
             .build_spawn_spec(&claude, false)
             .unwrap()
             .argv;
-        assert!(!argv.iter().any(|a| a == "--model"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "opus"), "{argv:?}");
         assert!(
             started(Family::Opus)
                 .build_spawn_spec(&account, true)
@@ -16800,10 +16817,12 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
     #[test]
     fn what_a_login_shares_keeps_the_metering_and_the_conversation_id() {
+        use crate::trail::{launch_options_without_vapor_flags, local_subscription};
         use vapor_proto::Sharing;
         let dir = tempfile::tempdir().unwrap();
-        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
-        for folder in [&first, &second] {
+        let [first, second, project] =
+            ["first", "second", "project"].map(|name| dir.path().join(name));
+        for folder in [&first, &second, &project] {
             std::fs::create_dir(folder).unwrap();
         }
         let hook = format!("{}/hooks.json:stop:0:0", first.display());
@@ -16817,19 +16836,26 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         ] {
             let client = login.provider;
             let start = |login: &AccountRecord| {
-                let config = RunnerConfig::new(client, "/fixture/project");
+                let config = RunnerConfig::new(client, project.to_string_lossy());
                 let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-                let argv = runner.build_spawn_spec(login, true).unwrap().argv;
-                let options = crate::trail::launch_options_without_vapor_flags(client, &argv);
-                let options: Vec<_> = options.into_iter().map(str::to_owned).collect();
-                (argv.len(), options)
+                runner.build_spawn_spec(login, true).unwrap()
             };
-            let (words, options) = start(&login);
+            let alone = start(&login);
             vapor_providers::sharing::share(client, &second, &first).unwrap();
             login.set_sharing(Sharing::With(first.to_str().unwrap()));
-            let (more, same) = start(&login);
-            assert!(more > words, "{client:?}");
-            assert_eq!(same, options);
+            let shared = start(&login);
+            assert!(shared.argv.len() > alone.argv.len(), "{client:?}");
+            assert_eq!(
+                local_subscription(&shared, client),
+                local_subscription(&alone, client)
+            );
+            if client == ProviderKind::Claude {
+                let memory = |word: &String| word.contains("autoMemoryDirectory");
+                assert!(shared.argv.iter().any(memory));
+                let options = launch_options_without_vapor_flags(client, &shared.argv);
+                let options: Vec<_> = options.into_iter().map(str::to_owned).collect();
+                assert!(vapor_providers::trail::new_claude_id(&options).is_some());
+            }
         }
     }
 
@@ -17560,7 +17586,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 "codex:c: gpt-6.2-sol ultra",
                 "codex:b: gpt-6.2-sol high",
                 "codex:a: gpt-6.1-sol ultra",
-                "claude:d: its own its own",
+                "claude:d: opus max",
             ]
         );
     }
@@ -19521,14 +19547,45 @@ esac
     }
 
     #[test]
-    fn a_refused_codex_setting_explains_why_the_login_switch_failed() {
+    fn a_refused_codex_setting_keeps_the_limit_and_the_way_to_continue() {
         let reason = "Vapor can't set `sandbox_mode` with Codex 0.181.0, so run `vapor update` or install an older Codex.";
-        let misses = [("work".into(), SwitchMiss::launch_failure(reason))];
+        let mut misses = vec![("work".into(), SwitchMiss::launch_failure(reason))];
+        let wait = Duration::from_secs(120);
         assert_eq!(
-            rotation_wait_notice(Duration::from_secs(120), &misses, false, true),
+            rotation_wait_notice(wait, &misses, false, false),
+            format!(
+                "\r\n[vapor] {reason} Vapor will try again when space opens or in 2 minutes.\r\n"
+            )
+        );
+        assert_eq!(
+            rotation_wait_notice(wait, &misses, true, false),
             format!("\r\n[vapor] {reason}\r\n")
         );
-        assert_eq!(rotation_failed_headline("Limit", None, &misses), reason);
+        let model = LimitedModel::Named("Fable".into());
+        let headline = |misses: &[_]| {
+            rotation_failed_headline("Claude usage limit reached", Some(&model), misses)
+        };
+        let hint = "To keep working, press Esc and switch models with /model.";
+        assert_eq!(
+            headline(&misses),
+            format!("Claude Fable limit reached. {reason} {hint}")
+        );
+        misses.push(("home".into(), SwitchMiss::Limited));
+        let mixed = headline(&misses);
+        for part in [
+            "Claude Fable limit reached.",
+            "home is at its limit too",
+            reason,
+            hint,
+        ] {
+            assert!(mixed.contains(part), "{mixed}");
+        }
+        misses.push(("other".into(), SwitchMiss::StartupFailed));
+        let retry = rotation_wait_notice(wait, &misses, false, true);
+        assert!(
+            retry.contains(reason) && retry.contains("check again in a few seconds"),
+            "{retry}"
+        );
         assert_eq!(
             SwitchMiss::launch_failure("unrelated failure"),
             SwitchMiss::StartupFailed

@@ -7,6 +7,7 @@
 //! out its [`Effect`]s, and draws its [`Frame`]s.
 
 use crate::columns::{Columns, HIGH, Height, Wall};
+use crate::fit::{self, Token};
 use crate::keys::Input;
 use crate::layout::{self, Frame, Margins, Region, Row, Scroll, Stack};
 use crate::link::FromDaemon;
@@ -14,10 +15,10 @@ use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, Line, Part, Piece, Then, Tiles, Tone,
-    Which, cut, wrap,
+    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, LIST, Line, Part, Piece, Then, Tiles,
+    Tone, Which, cut, wrap,
 };
-use crate::{first_run, fit, missions, prompt, queue, sessions, usage};
+use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use vapor_proto::home::{
     Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
@@ -56,11 +57,15 @@ const LOOK: u64 = 100;
 /// From this height on, a line stands above the last row, and from the other one on, the
 /// screen has a last row for the words of the [`Foot`].
 const FOOT: [u16; 2] = [12, 6];
-/// From this height on, headings take three rows.
+/// From this height on, headings can take three rows.
 const TALL: u16 = 38;
-/// Rows of the sessions that the empty rows of a small pane make way for: four of them, and
-/// the count of the others.
+/// The rows of most requests.
+const ASKED: usize = 5;
+/// Rows that the sessions keep while the others want more: four of them, and the count of the
+/// rest.
 const SOME: usize = 5;
+/// From [`HIGH`] rows on, this many of them stay free for a request.
+const REQUEST: usize = 7;
 /// The count at the foot of a list leads out of it to the first request.
 const HIDDEN_COUNT: &str = "needs-you";
 const END_PASTE: &str = "end-paste";
@@ -246,7 +251,9 @@ pub struct Screen {
     room: u16,
     /// The last rows of the pane, which belong to no part.
     foot_rows: u16,
-    /// What each closed part may take in a large pane.
+    /// Headings take three rows.
+    tall: bool,
+    /// What each closed part may take.
     rooms: [Option<u16>; 6],
     /// Keep the other parts in their usual form while one list changes length.
     closed: Option<[Option<u16>; 6]>,
@@ -330,6 +337,7 @@ impl Screen {
             room: 1,
             rooms: [None; 6],
             foot_rows: 0,
+            tall: false,
             closed: None,
             frame: Frame::empty(80),
             targets: Targets::default(),
@@ -491,7 +499,7 @@ impl Screen {
                 _ => self.room,
             },
             room: self.rooms[which as usize],
-            tall: self.rows >= TALL,
+            tall: self.tall,
             tiles: tiles.is_some(),
             beside: side.map(|side| (side.width, self.high().saturating_sub(2))),
             focused: self.focus == which,
@@ -590,12 +598,33 @@ impl Screen {
         } else {
             Columns::of(self.cols)
         };
-        // Setup is a page of its own. It says at its button what Enter does.
-        self.foot_rows = if self.starting() {
+        // Before the first login there is one thing to do, and its button says what it is.
+        self.foot_rows = if self.first_run() {
             0
         } else {
             FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum()
         };
+        self.tall = self.has_tall_headings();
+    }
+
+    /// Headings take three rows where the sessions still have a few under them while something
+    /// needs the person. That it does makes no difference here, and neither does what anything
+    /// says, so headings keep their shape.
+    fn has_tall_headings(&self) -> bool {
+        // An empty row, two lines, and the name between them.
+        const HEADING: usize = 4;
+        let logins = self.home.usage.logins.len();
+        let lists = [
+            ASKED,
+            if self.has_tiles() { 0 } else { SOME },
+            self.home.missions.len().min(2),
+            // The first and the last row are about all of them.
+            logins + 2 * logins.min(1),
+        ];
+        let lists = lists.into_iter().filter(|rows| *rows > 0);
+        let rows: usize = lists.map(|rows| HEADING + rows).sum();
+        // The prompt has its text and its folder, and no empty row above it.
+        self.rows >= TALL && usize::from(self.high()) > HEADING + rows
     }
 
     /// A host that shows the frame immediately.
@@ -746,8 +775,12 @@ impl Screen {
             self.prompt_rows = self.prompt_rows.saturating_sub(over).max(1);
             head = self.lines(Which::Prompt);
         }
-        let choice = head.iter().position(|l| l.key == CHOICE);
-        let board = choice.map_or_else(Vec::new, |at| head.split_off(at + 1));
+        // The heading of an open list, or what comes after the folder and the keys.
+        let list = head.iter().position(|l| l.key == LIST);
+        let after = || Some(head.iter().position(|l| l.key == CHOICE)? + 1);
+        let board = list
+            .or_else(after)
+            .map_or_else(Vec::new, |at| head.split_off(at));
         let has_board = !board.iter().all(layout::is_blank);
         if std::mem::replace(&mut self.board, has_board) != has_board {
             // The board starts at its top, and what stands there without it does, too.
@@ -762,6 +795,10 @@ impl Screen {
             .filter(|_| !has_board);
         if open.is_some() || self.first_run() {
             head.retain(|l| !layout::is_blank(l));
+            // In the lowest panes the list needs the row.
+            if self.rows < FOOT[1] {
+                head.retain(|l| l.key != HEAD);
+            }
             if narrow || self.first_run() || open == Some(Which::Setup) {
                 head.retain(|l| l.key != CHOICE);
             }
@@ -809,35 +846,43 @@ impl Screen {
             head.remove(empty);
         }
 
-        let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
-        let large = large && only.is_none() && !self.first_run();
-        let tall = self.rows >= TALL;
+        let tall = self.tall;
         let own = heading(&head);
         // Without a heading, an empty row stands above the prompt. The part has a heading, too.
         let used = usize::from(own == 0) + head.len() + if tall { 4 } else { 1 };
         let room = rows.saturating_sub(used);
         self.room = u16::try_from(room).unwrap_or(1).max(1);
         let board = if has_board { board } else { Vec::new() };
-        if only.is_some() || self.first_run() {
-            // One list has the whole pane.
-        } else if let Some(rooms) = self.closed.filter(|_| large && self.open.is_some()) {
-            self.rooms = rooms;
+        let all = |screen: &Self| ALL[1..].iter().map(|w| (*w, screen.lines(*w))).collect();
+        let low = if only.is_none() && !self.first_run() {
+            3
         } else {
-            // Without the prompt, its choice, and the empty rows above and under them.
-            let all = rows.saturating_sub(3 + own.max(1));
-            let more = (head.len() - own + board.len()).saturating_sub(2);
-            self.share(all, more, large);
-            self.closed = large.then_some(self.rooms);
-        }
+            0
+        };
         let parts = match only {
-            None => ALL[1..].iter().map(|w| (*w, self.lines(*w))).collect(),
+            None if self.first_run() => all(self),
+            None => match self.closed.filter(|_| self.open.is_some()) {
+                Some(rooms) => {
+                    self.rooms = rooms;
+                    all(self)
+                }
+                None => {
+                    let parts = self.share(rows, &head, &board);
+                    self.closed = Some(self.rooms);
+                    parts
+                }
+            },
             // These use the room there is: for pages of text, for space between rows, and for
             // the size of a graph.
             Some((which @ (Which::Queue | Which::Setup | Which::Usage), _)) => {
                 vec![(which, self.lines(which))]
             }
-            // Keep the list we measured. A search can have thousands of results.
-            Some(list) => vec![list],
+            // Keep the list we measured, and the room that it heard of. A search can have
+            // thousands of results.
+            Some(list) => {
+                self.rooms = self.closed.unwrap_or_default();
+                vec![list]
+            }
         };
         Stack {
             head,
@@ -845,25 +890,22 @@ impl Screen {
             parts,
             open: open.is_some(),
             tall,
-            // All but the queue. With space above them, they stay where they are when a request
-            // comes.
-            low: if large { 4 } else { 0 },
+            // The missions and the usage, with setup between them. They stay where they are
+            // when a request or a session comes.
+            low,
             space: None,
         }
     }
 
-    /// The last rows: a line, and what the highlighted row spells out. While its part says
-    /// nothing, the words of the prompt stand there.
+    /// The last rows: a line, and what the highlighted row spells out.
     fn foot(&mut self) {
         if self.foot_rows == 0 {
             return;
         }
-        let words = |which: Which| self.parts[which as usize].foot(&self.home, &self.cx(which));
-        let mut which = self.focus;
-        let mut foot = words(which);
+        let which = self.focus;
+        let mut foot = self.parts[which as usize].foot(&self.home, &self.cx(which));
         if foot == Foot::default() {
-            which = Which::Prompt;
-            foot = words(which);
+            foot = self.about_highlight();
         }
         let main = self.columns.main;
         let width = main.across().len().saturating_sub(2) as u16;
@@ -888,6 +930,37 @@ impl Screen {
             self.frame.foot(Region::Main, all, last - 1, rule);
         }
         self.frame.foot(Region::Main, main, last, (which, line));
+    }
+
+    /// The same for a part that hands nothing over: the title of the highlighted item, and what
+    /// Enter does there.
+    fn about_highlight(&self) -> Foot {
+        let dim = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
+        if self.focus == Which::Prompt {
+            return Foot {
+                left: dim("⇥ models · ⇧⇥ effort"),
+                right: dim("↵ start"),
+            };
+        }
+        let lines = self.lines(self.focus);
+        let Some(marked) = lines.iter().find(|line| line.marked) else {
+            return Foot::default();
+        };
+        let item = lines.iter().filter(|line| line.key == marked.key);
+        let pieces = item.flat_map(|line| &line.left);
+        let words = |is: fn(Tone) -> bool| {
+            pieces.clone().find_map(|piece| match piece {
+                Piece::Text { text, tone, .. } if is(*tone) => Some(text.trim()),
+                _ => None,
+            })
+        };
+        let title = words(|tone| matches!(tone, Tone::Title | Tone::Name));
+        let title = title.or_else(|| words(|tone| tone == Tone::Text));
+        let does = words(|tone| tone == Tone::On).unwrap_or("open");
+        Foot {
+            left: dim(title.unwrap_or_default()),
+            right: dim(&format!("↵ {does}")),
+        }
     }
 
     /// An open list and the board can fill a small pane, also while something needs the person.
@@ -921,58 +994,78 @@ impl Screen {
         }
     }
 
-    /// Gives the closed parts the rows that their short forms leave free. Each hears about
-    /// those that its heading and the empty row above don't take.
+    /// The rows of all parts under the prompt, each in the fullest form that has room. Every
+    /// list shows something in every pane, so each of them hears how many rows it may take
+    /// under its heading.
     ///
-    /// In a large pane the queue has a fifth of the rows, and what the others don't take. They
-    /// never get rows from it or lose some to it, so nothing moves when a request comes. `more`
-    /// rows of the prompt come out of what the queue has.
-    ///
-    /// A small pane has nothing to set aside. There the prompt and the queue take what they
-    /// need, the others stay short, and the list of the sessions gets the rest.
-    fn share(&mut self, all: usize, more: usize, large: bool) {
-        const REST: [Which; 4] = [Which::Sessions, Which::Missions, Which::Setup, Which::Usage];
-        let tall = self.rows >= TALL;
-        // The rows of a part, and those above its own.
-        let rows = |screen: &Self, which| {
-            let lines = layout::trim(screen.lines(which));
-            let head = heading(&lines);
-            let gap = usize::from(tall || head == 0);
-            match lines.len() {
-                0 => (0, 0),
-                rows => (rows + gap, head + gap),
-            }
-        };
-        let room = |rows: usize| u16::try_from(rows).ok();
-        let (first, above) = rows(self, Which::Queue);
-        let short = REST.map(|which| rows(self, which));
-        let least: usize = short.iter().map(|(rows, _)| rows).sum();
-        let kept = match large {
-            true => (all / 5).max(7).max(first),
-            false => first + more,
-        };
-        // A few sessions matter more than the empty rows between the parts of a small pane.
-        let parts = short.iter().filter(|(rows, _)| *rows > 0).count();
-        let gaps = match large || !tall || self.columns.main.cols <= 50 {
-            true => 0,
-            false => parts,
-        };
-        let Some(free) = (all + gaps).checked_sub(kept + least) else {
-            return;
-        };
-        let mut spare = free.saturating_sub(gaps).max(free.min(SOME));
-        for (which, (short, above)) in REST.into_iter().zip(short) {
-            if short > 0 {
-                let had = short + spare;
-                self.rooms[which as usize] = room(had - above);
-                spare = had.saturating_sub(rows(self, which).0);
-            }
-            if !large {
-                return;
-            }
+    /// The headings and the queue come first. Of the rest, the missions and the usage get up to
+    /// half, and the sessions all that these don't need. What a request or a longer prompt
+    /// takes, only the sessions give, so nothing else moves when one comes.
+    fn share(&mut self, rows: usize, head: &[Line], board: &[Line]) -> Vec<(Which, Vec<Line>)> {
+        let narrow = self.cx(Which::Prompt).narrow();
+        let (tall, high) = (self.tall, self.rows >= HIGH && !narrow);
+        if high {
+            self.rooms[Which::Queue as usize] = u16::try_from(rows / 5).ok();
         }
-        let queue = (kept + spare).saturating_sub(more).max(first);
-        self.rooms[Which::Queue as usize] = room(queue.saturating_sub(above.max(1)));
+        let trimmed = |which: &Which| (*which, layout::trim(self.lines(*which)));
+        let mut parts: Vec<_> = ALL[1..].iter().map(trimmed).collect();
+
+        // What the headings, the short forms, and the usual prompt leave, and how much of that
+        // the queue and a longer prompt leave. Empty rows give way, but on a phone a thumb
+        // needs them.
+        let usual = heading(head).max(1) + if tall { 2 } else { 1 };
+        let free = |blank: bool| {
+            let count = |lines: &[Line]| match blank {
+                true => lines.len(),
+                false => lines.iter().filter(|line| !layout::is_blank(line)).count(),
+            };
+            let size = |lines: &Vec<Line>| match lines.len() {
+                0 => 0,
+                _ => count(lines) + layout::gap(lines, tall) * usize::from(blank),
+            };
+            let above = usize::from(blank && heading(head) == 0);
+            let prompt = above + count(head) + count(board);
+            let lists: usize = parts[1..].iter().map(|(_, lines)| size(lines)).sum();
+            let all = rows.saturating_sub(lists);
+            let left = all.saturating_sub(prompt + size(&parts[0].1));
+            (all.saturating_sub(prompt.min(usual)), left)
+        };
+        let (all, mut spare) = free(tall || narrow);
+        if tall && !narrow {
+            // A few rows of each list matter more than those between the lists.
+            spare = spare.max(free(false).1.min(SOME + 2));
+        }
+        let queue = parts[0].1.len();
+        let keeps = if self.has_tiles() { 0 } else { SOME };
+
+        let mut give = |which: Which, most: usize| {
+            let lines = &mut parts[which as usize - 1].1;
+            if lines.is_empty() || most == 0 {
+                return 0;
+            }
+            let had = lines.len();
+            let room = had - heading(lines) + most;
+            self.rooms[which as usize] = u16::try_from(room).ok();
+            *lines = layout::trim(self.lines(which));
+            lines.len().saturating_sub(had)
+        };
+        let half = (all / 2).min(spare.saturating_sub(keeps));
+        let missions = give(Which::Missions, half.div_ceil(3).max(2).min(half));
+        let usage = give(Which::Usage, half.saturating_sub(missions));
+        spare = spare.saturating_sub(missions + usage);
+        spare = spare.saturating_sub(give(Which::Sessions, spare));
+        // What the sessions don't need goes back to the others.
+        if high {
+            spare = spare.saturating_sub(REQUEST.saturating_sub(queue));
+        }
+        for (which, part) in [
+            (Which::Missions, 3),
+            (Which::Usage, 1),
+            (Which::Missions, 1),
+        ] {
+            spare = spare.saturating_sub(give(which, spare / part));
+        }
+        parts
     }
 
     /// Adds the sessions in columns of their own.

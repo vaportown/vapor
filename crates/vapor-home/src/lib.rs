@@ -36,6 +36,8 @@ pub mod theme;
 pub mod sample;
 
 // The parts, from top to bottom.
+pub mod chooser;
+pub mod ends;
 pub mod files;
 pub mod history;
 pub mod names;

@@ -8,7 +8,7 @@ use crate::rex_link::{self, Closes, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
 use crate::trail::trail_session_id;
-use crate::untracked::{self, Live};
+use crate::untracked;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -181,7 +181,10 @@ pub(crate) const UNCLEAR: &str =
 /// shows Vapor's screen.
 pub(crate) async fn open(state: &DaemonState, session: String, from: Option<String>) -> Reply {
     let task = state.get_task(&session).ok_or_else(unknown)?;
-    let task = successor(state, &task).unwrap_or(task);
+    let task = match successor(state, &task) {
+        Some(other) if went_on(state, &task).await.is_none() => other,
+        _ => task,
+    };
     let reopening = ended(&task).is_some();
     if reopening && mission_of(&task).is_none() && conversation(&task).is_none() {
         if task.prompt.trim().is_empty() {
@@ -227,7 +230,6 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             &rex_link::random(),
             None,
             mission_of(&task).is_none(),
-            None,
         )
         .await?;
         let Some(block) = state.get_task(&id).and_then(|task| task.rex_block) else {
@@ -876,7 +878,7 @@ pub(crate) async fn reopen(
     key: &str,
     prompt: Option<String>,
 ) -> Result<String, No> {
-    reopen_inner(state, session, key, prompt, false, None).await
+    reopen_inner(state, session, key, prompt, false).await
 }
 
 async fn reopen_inner(
@@ -885,7 +887,6 @@ async fn reopen_inner(
     key: &str,
     prompt: Option<String>,
     needs_conversation: bool,
-    live: Option<Live>,
 ) -> Result<String, No> {
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
@@ -898,13 +899,10 @@ async fn reopen_inner(
         }
         let old = leaves(&state, &id).await;
         let program = session_program(&state).await;
-        let claude = |task: &TaskRecord| task.provider == ProviderKind::Claude;
-        let known = state.get_task(&id);
-        let known = known.filter(|task| claude(task) && ended(task).is_some());
-        let known = known.and_then(|task| Some(conversation(&task)?.0.to_owned()));
-        let live = match (live, known) {
-            (None, Some(known)) => goes_on(&state, &known, false).await,
-            (live, _) => live,
+        let before = state.get_task(&id).filter(|task| ended(task).is_some());
+        let copy = match &before {
+            Some(task) => went_on(&state, task).await,
+            None => None,
         };
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
@@ -912,7 +910,14 @@ async fn reopen_inner(
         if ended(&task).is_none() || (again && done(&task)) {
             return Ok(id);
         }
-        if let Some(other) = successor(&state, &task) {
+        // The session can have got another conversation since.
+        let same = before.as_ref().and_then(conversation) == conversation(&task);
+        let copy = copy.filter(|_| same);
+        let other = match &copy {
+            Some(copy) => holder(&state, copy).filter(|other| ended(other).is_none()),
+            None => successor(&state, &task),
+        };
+        if let Some(other) = other {
             return Ok(other.id);
         }
         // A wrapper may have cleared the conversation while this request waited for the lock.
@@ -921,14 +926,6 @@ async fn reopen_inner(
                 Refusal::Failed,
                 "The session changed. Open it again from Closed.",
             ));
-        }
-        // The session can have got another conversation since.
-        let recorded = conversation(&task).map(|(id, _)| id.to_owned());
-        let live = live.filter(|live| recorded.as_ref().is_some_and(|id| live.ids.contains(id)));
-        let holders = live.iter().flat_map(|live| live.ids.iter().rev());
-        let mut holders = holders.filter_map(|id| holder(&state, id));
-        if let Some(other) = holders.find(|other| other.id != id && ended(other).is_none()) {
-            return Ok(other.id);
         }
         lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
@@ -945,12 +942,10 @@ async fn reopen_inner(
         let run = state.saved_run(&task).await;
         let checkpoint = run.as_ref().map(|run| run.options.clone());
         recover_limits(&state, &mut next, checkpoint).await?;
-        if let Some(live) = live
-            && let (Some(now), Some(login)) = (live.ids.last(), live.login)
-            && recorded.as_ref() != Some(now)
+        if let Some(known) = next.facets.get_mut(NATIVE_SESSION_FACET)
+            && let Some(copy) = copy
         {
-            let now = json!({"provider": task.provider, "id": now, "account_id": login.0});
-            next.facets.insert(NATIVE_SESSION_FACET.into(), now);
+            known["id"] = copy.into();
         }
         open_again(&mut next, &key, prompt);
         lost::remember(&task, &mut next);
@@ -983,41 +978,54 @@ async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
     logins
 }
 
-/// Where a Claude conversation goes on. Claude Code opens the conversation of another login as
-/// a copy with its own ID, and the original stops growing. Vapor kept the ID of the original
-/// up to 0.7.85. A branch that the person made counts when they typed the ID, or when no other
-/// session has it.
-async fn goes_on(state: &DaemonState, id: &str, typed: bool) -> Option<Live> {
-    let logins = logins_here(state).await;
-    let (state, id) = (state.clone(), id.to_owned());
+/// The copy that a session went on in after its record was written. Vapor 0.7.85 kept the ID
+/// from before the copy. One that no other session has comes first. If another session has them
+/// all, it goes on with this conversation.
+async fn went_on(state: &DaemonState, task: &TaskRecord) -> Option<String> {
+    let claude = task.provider == ProviderKind::Claude;
+    let (id, login) = conversation(task).filter(|_| claude)?;
+    let (id, login, session) = (id.to_owned(), login.to_owned(), task.id.clone());
+    let (logins, state) = (logins_here(state).await, state.clone());
     let find = move || {
-        let follow =
-            |copy: &str, other_login: bool| typed || other_login || holder(&state, copy).is_none();
-        untracked::goes_on(&state.effective_home_dir(), &logins, &id, follow)
+        let home = state.effective_home_dir();
+        let copies = untracked::copied_for_login(&home, &logins, &login, &id);
+        let free = |copy: &&String| holder(&state, copy).is_none_or(|task| task.id == session);
+        copies.iter().find(free).or(copies.first()).cloned()
     };
     crate::blocking::run(find).await.ok()?
+}
+
+/// The conversation that `id` leads to, and the session that has that one. Claude Code opens
+/// the conversation of another login as a copy with its own ID, and the original stops growing.
+async fn newest(state: &DaemonState, id: &str) -> (String, Option<TaskRecord>) {
+    let logins = logins_here(state).await;
+    let (home, first) = (state.effective_home_dir(), id.to_owned());
+    let find = move || untracked::goes_on(&home, &logins, &first);
+    let ids = crate::blocking::run(find).await.ok().flatten();
+    let ids = ids.unwrap_or_else(|| vec![id.to_owned()]);
+    let newest = &ids[ids.len() - 1];
+    let mut session = holder(state, newest);
+    for older in ids.iter().rev() {
+        if session.is_none()
+            && let Some(task) = holder(state, older)
+            && went_on(state, &task).await.as_ref() == Some(newest)
+        {
+            session = Some(task);
+        }
+    }
+    let session = session.or_else(|| ids.iter().rev().find_map(|id| left(state, id)));
+    (newest.clone(), session)
 }
 
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
 /// outside Vapor. None: nobody knows it.
 pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
-    let held = holder(state, id);
-    let live = match &held {
-        // It has this conversation open.
-        Some(task) if ended(task).is_none() => None,
-        _ if is_conversation_id(id) => goes_on(state, id, held.is_none()).await,
-        _ => None,
+    // A running session has the conversation open. One that ended can have kept an old ID.
+    let (id, known) = match holder(state, id) {
+        Some(task) if ended(&task).is_none() => (id.to_owned(), Some(task)),
+        _ if is_conversation_id(id) => newest(state, id).await,
+        known => (id.to_owned(), known),
     };
-    let ids = live.as_ref().map(|live| live.ids.clone());
-    let ids = ids.unwrap_or_else(|| vec![id.to_owned()]);
-    // A session that has the newest part comes before one that kept an older ID.
-    let known = ids.iter().rev().find_map(|id| holder(state, id));
-    // When no login has the newest part, it becomes a session of its own, with one that takes it.
-    let nobody = live.as_ref().is_some_and(|live| live.login.is_none());
-    let known = known.filter(|task| {
-        !nobody || ended(task).is_none() || runs_conversation(task, &ids[ids.len() - 1])
-    });
-    let known = known.or_else(|| ids.iter().rev().find_map(|id| left(state, id)));
     if let Some(task) = known {
         if conversation(&task).is_none() && ended(&task).is_some() {
             return Err(No::new(
@@ -1026,16 +1034,13 @@ pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<Strin
             ));
         }
         let key = rex_link::random();
-        let opened = reopen_inner(state, &task.id, &key, None, true, live).await;
+        let opened = reopen_inner(state, &task.id, &key, None, true).await;
         return opened.map(Some);
     }
-    if !is_conversation_id(id) {
+    if !is_conversation_id(&id) {
         return Ok(None);
     }
-    let (state, id) = (
-        state.clone(),
-        ids.last().map_or(id, String::as_str).to_owned(),
-    );
+    let state = state.clone();
     // The files that this puts in place belong to the new pane, also when nobody waits for it.
     let adopted = crate::spawn_background(async move { adopt(&state, &id).await });
     let failed = |_| {
