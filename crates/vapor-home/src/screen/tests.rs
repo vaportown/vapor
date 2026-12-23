@@ -478,9 +478,11 @@ impl Stage {
 #[test]
 fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
     let mut stage = Stage::new();
+    // Under the last line, the words are about what is highlighted.
     let words = |stage: &mut Stage| {
         let rows = stage.text().into_iter().map(|row| row.trim().to_owned());
-        rows.filter(|row| !row.is_empty() && !row.starts_with(['━', '─']))
+        rows.take(23)
+            .filter(|row| !row.is_empty() && !row.starts_with(['━', '─']))
             .collect::<Vec<_>>()
     };
     let rows = ["❯ text", "Claude  Opus", "count", "missions", "one", "two"];
@@ -1294,6 +1296,30 @@ fn enter_answers_no_request_while_the_preview_shows_something_else() {
     assert_eq!(shown(&mut stage).1, "b more 19");
     stage.press(Code::Enter, 6_000);
     assert_eq!(stage.parts[PROMPT].heard(), ["Enter"]);
+}
+
+// [screen.rows]
+#[test]
+fn headings_take_three_rows_only_where_the_lists_keep_theirs() {
+    for (logins, from) in [(1, 38), (8, 39), (12, 43)] {
+        let mut home = home();
+        home.usage.logins = vec![home.usage.logins[0].clone(); logins];
+        let mut stage = Stage::new();
+        stage.event(HomeEvent::All(Box::new(home)), 1_000);
+        let heading = |stage: &mut Stage, rows| {
+            stage.screen.resize(54, rows);
+            let rows = stage.screen.frame().rows.iter();
+            let rows = rows.filter(|row| row.which == Which::Sessions);
+            rows.filter(|row| row.form != Form::Row).count()
+        };
+        for asked in [false, true] {
+            if asked {
+                stage.needs(2, vec![need("a", "ls")], 2_000);
+            }
+            let rows = [30, from - 1, from, 60].map(|rows| heading(&mut stage, rows));
+            assert_eq!(rows, [1, 1, 3, 3], "{logins} logins, {asked}");
+        }
+    }
 }
 
 type Place = (Region, u16, u16, String);

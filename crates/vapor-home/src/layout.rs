@@ -1237,11 +1237,10 @@ mod tests {
         };
         let tall = rows(24);
         assert_eq!(tall[5..10], ["title", "request", "answers", "", "more"]);
-        assert_eq!(tall[10..15].concat(), "");
-        // One row stays empty at the end.
+        assert_eq!(tall[10..17].concat(), "");
         let last = ["", "missions", "", "outlook", "", "one", "two"];
-        assert_eq!((tall.len(), &tall[16..]), (23, &last.map(String::from)[..]));
-        assert_eq!(rows(19)[9..14], ["more", "", "", "missions", ""]);
+        assert_eq!((tall.len(), &tall[17..]), (24, &last.map(String::from)[..]));
+        assert_eq!(rows(19)[9..14], ["more", "", "", "", "missions"]);
     }
 
     // [screen.rows]
@@ -1264,22 +1263,19 @@ mod tests {
             ..freely(0)
         };
         assert_eq!(
-            place("", 22, &mut Scroll::default())[17..],
+            place("", 22, &mut Scroll::default())[18..],
             ["", "a", "b", "c"]
         );
-        let mut scroll = tapped("a", 18);
-        assert_eq!(
-            place("a", 22, &mut scroll)[17..],
-            ["", "a", "one", "two", "b"]
-        );
+        let mut scroll = tapped("a", 19);
+        assert_eq!(place("a", 22, &mut scroll)[18..], ["", "a", "one", "two"]);
         // The end of the last one has to be in view, so that one moves as far as it must.
-        let rows = place("c", 22, &mut tapped("c", 20));
-        assert_eq!(rows[15..], ["", "a", "b", "c", "one", "two"]);
+        let rows = place("c", 22, &mut tapped("c", 21));
+        assert_eq!(rows[16..], ["", "a", "b", "c", "one", "two"]);
         // It closes again, and the next key brings everything back to the bottom.
-        assert_eq!(place("", 22, &mut scroll)[17..], ["", "a", "b", "c"]);
+        assert_eq!(place("", 22, &mut scroll)[18..], ["", "a", "b", "c"]);
         assert!(scroll.follow());
         assert_eq!(
-            place("a", 22, &mut scroll)[15..],
+            place("a", 22, &mut scroll)[16..],
             ["", "a", "one", "two", "b", "c"]
         );
 
