@@ -60,29 +60,53 @@ pub(crate) fn refused(task: &mut TaskRecord, reason: &str) -> bool {
     let Some(saved) = task.facets.remove(RETRY) else {
         return false;
     };
-    let Ok(mut retry) = serde_json::from_value::<Retry>(saved) else {
+    let Ok(retry) = serde_json::from_value::<Retry>(saved) else {
         return false;
     };
-    retry.lost.remove("rex_recovery");
-    retry.lost.insert(REASON.into(), reason.into());
     task.facets.insert(LOST_FACET.into(), retry.lost.into());
+    offer_instead(task, reason);
     task.session_id = Some(retry.session);
     task.rex_block = Some(retry.block);
     task.rex_window = retry.window;
     true
 }
 
+pub(crate) fn offer_instead(task: &mut TaskRecord, reason: &str) {
+    if let Some(lost) = task
+        .facets
+        .get_mut(LOST_FACET)
+        .and_then(|v| v.as_object_mut())
+    {
+        lost.remove("rex_recovery");
+        lost.insert(REASON.into(), reason.into());
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Offer {
+    id: String,
+    reason: String,
+    interrupted: bool,
+}
+
 /// Keep a missing folder out of the session record. The person can put it back and retry
 /// with the original checkpoint.
 #[derive(Default)]
 pub(crate) struct Item {
-    named: Option<BTreeMap<SessionId, String>>,
+    named: Option<BTreeMap<SessionId, Offer>>,
     waiting: BTreeMap<SessionId, String>,
+    describe: BTreeSet<String>,
 }
 
-pub(crate) type Named = tokio::sync::Mutex<Item>;
+pub(crate) type Named = tokio::sync::Mutex<Option<Item>>;
 
 impl Item {
+    /// The queue appends the interruption count to a one-line offer. With a
+    /// reason, the item includes that count separately so the advice stays intact.
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.describe.contains(id)
+    }
+
     pub(crate) fn waiting(&self, task: &TaskRecord) -> bool {
         task.session_id
             .as_ref()
@@ -173,7 +197,7 @@ fn all_marked(state: &DaemonState, item: &Item) -> Vec<TaskRecord> {
 
 /// The sessions to offer. Every other one loses its mark, or waits for the next look. Absent
 /// while Rex isn't there.
-async fn offered(state: &DaemonState, item: &mut Item) -> Option<BTreeMap<SessionId, String>> {
+async fn offered(state: &DaemonState, item: &mut Item) -> Option<BTreeMap<SessionId, Offer>> {
     let started = rex_link::started(state)?;
     let lost = all_marked(state, item);
     let files = Recovery::new(&state.effective_home_dir());
@@ -196,7 +220,14 @@ async fn offered(state: &DaemonState, item: &mut Item) -> Option<BTreeMap<Sessio
             && actions::successor(state, &task).is_none();
         let ended = mark(&task).map(|(began, at)| end(began, at, started, DaemonState::now_secs()));
         if reopens && (failure.is_some() || ended == Some(End::WithRex)) {
-            offered.insert(run.clone(), failure.unwrap_or_default().to_owned());
+            offered.insert(
+                run.clone(),
+                Offer {
+                    id: task.id.clone(),
+                    reason: failure.unwrap_or_default().to_owned(),
+                    interrupted: crate::tasks::cut_off(&task),
+                },
+            );
         } else if !reopens || ended != Some(End::Unsure) {
             forget_run(state, &task).await;
         }
@@ -208,24 +239,36 @@ async fn offered(state: &DaemonState, item: &mut Item) -> Option<BTreeMap<Sessio
 /// Opens the item, changes its number, or takes it away.
 pub(crate) async fn look(state: &DaemonState) {
     // An answer holds this until every session is open.
-    let Ok(mut item) = state.ended_with_rex().try_lock() else {
+    let Ok(mut guard) = state.ended_with_rex().try_lock() else {
         return;
     };
-    let Some(offered) = offered(state, &mut item).await else {
+    // Before the first layout, the queue still counts the marks saved on disk.
+    let mut initial = Item::default();
+    let Some(offered) = offered(state, guard.as_mut().unwrap_or(&mut initial)).await else {
         return;
     };
+    let item = guard.get_or_insert(initial);
     if item.named.as_ref() == Some(&offered) {
         return;
     }
+    item.describe.clear();
     let next = (!offered.is_empty()).then(|| {
         let mut next = content(offered.len());
         let reasons: BTreeSet<_> = offered
             .values()
-            .map(String::as_str)
+            .map(|offer| offer.reason.as_str())
             .filter(|why| !why.is_empty())
             .collect();
-        if !reasons.is_empty() {
-            let words = reasons.into_iter().collect::<Vec<_>>().join("\n");
+        if reasons.is_empty() {
+            item.describe
+                .extend(offered.values().map(|offer| offer.id.clone()));
+        } else {
+            let mut words = reasons.into_iter().collect::<Vec<_>>().join("\n");
+            match offered.values().filter(|offer| offer.interrupted).count() {
+                0 => {}
+                1 => words.push_str("\nRex interrupted work in 1 session."),
+                n => words.push_str(&format!("\nRex interrupted work in {n} sessions.")),
+            }
             next.body = Some(
                 words
                     .chars()
@@ -301,14 +344,15 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     }
     let (state, reopen) = (state.clone(), action == REOPEN);
     crate::spawn_background(async move {
-        let mut last = state.ended_with_rex().lock().await;
+        let mut guard = state.ended_with_rex().lock().await;
+        let last = guard.get_or_insert_default();
         // This makes the next look compare the item with what is left.
         let named = match last.named.take() {
             Some(named) => Some(named),
             // The daemon has started since the item came.
-            None => offered(&state, &mut last).await,
+            None => offered(&state, last).await,
         };
-        for task in all_marked(&state, &last) {
+        for task in all_marked(&state, last) {
             let Some(run) = &task.session_id else {
                 continue;
             };

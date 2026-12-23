@@ -785,9 +785,10 @@ async fn reopen_inner(
         lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
         let program = session_program(&state).await?;
+        let mut next = task.clone();
+        DaemonState::count_recovery(&mut next, &key)?;
         allow(&state, &id, &key).await?;
         let run = state.saved_run(&task).await;
-        let mut next = task.clone();
         open_again(&mut next, &key, prompt, run.as_ref());
         lost::remember(&task, &mut next);
         let task = state.save_opening(task, next).await.map_err(|_| {
