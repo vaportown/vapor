@@ -69,6 +69,7 @@ pub struct CodexRateLimitsReading {
     #[serde(default)]
     pub plan: Option<String>,
     pub ordinary_usage_allowed: bool,
+    /// Included usage has stopped, even when paid credits can keep a turn running.
     pub rate_limit_reached: bool,
     pub usage: UsageSnapshot,
     pub available_credits: Vec<CodexResetCredit>,
@@ -104,7 +105,7 @@ pub fn parse_rate_limits_response(
         .filter(|v| v.is_object())
         .or_else(|| val.get("rateLimits").filter(|v| v.is_object()));
 
-    let rate_limit_reached = val
+    let reported_limit = val
         .get("rateLimitReachedType")
         .or_else(|| bucket.and_then(|b| b.get("rateLimitReachedType")))
         .and_then(Value::as_str)
@@ -118,13 +119,13 @@ pub fn parse_rate_limits_response(
                 .and_then(|b| b.get("allowed"))
                 .and_then(Value::as_bool)
         })
-        .unwrap_or(!rate_limit_reached);
+        .unwrap_or(!reported_limit);
+    let rate_limit_reached = reported_limit || !ordinary_usage_allowed;
 
     let (five_hour, weekly) = bucket.map(parse_quota_pair).unwrap_or_default();
 
     let available_credits = parse_available_credits(val, observed_at_secs);
-    let earned_reset_available =
-        !available_credits.is_empty() && (!ordinary_usage_allowed || rate_limit_reached);
+    let earned_reset_available = !available_credits.is_empty() && rate_limit_reached;
 
     let groups = val
         .get("rateLimitsByLimitId")
@@ -1575,6 +1576,24 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn codex_reports_a_limit_when_only_paid_usage_remains() {
+        let mut reply = json!({
+            "rateLimits": {
+                "primary": {"usedPercent": 50, "windowDurationMins": 300},
+                "credits": {"hasCredits": true, "balance": "20"}
+            }
+        });
+        for allowed in [false, true] {
+            reply["ordinaryUsageAllowed"] = json!(allowed);
+            let reading = parse_rate_limits_response(&reply, 100).unwrap();
+            assert_eq!(reading.rate_limit_reached, !allowed);
+            assert_eq!(reading.ordinary_usage_allowed, allowed);
+            assert!(!reading.usage.earned_reset_available);
+            assert_eq!(reading.usage.five_hour.unwrap().used, BasisPoints(5_000));
+        }
+    }
+
+    #[test]
     fn parse_rate_limits_windows_credits_filtering_and_sorting() {
         let observed = 1_764_870_000u64;
         let payload = json!({
@@ -2938,10 +2957,10 @@ for line in sys.stdin:
             if let Some(w) = &reading.usage.weekly {
                 prop_assert!(w.used.0 <= BasisPoints::FULL.0);
             }
+            prop_assert_eq!(reading.rate_limit_reached, reached || !ordinary_allowed);
             prop_assert_eq!(
                 reading.usage.earned_reset_available,
-                !reading.available_credits.is_empty()
-                    && (!reading.ordinary_usage_allowed || reading.rate_limit_reached)
+                !reading.available_credits.is_empty() && (reached || !ordinary_allowed)
             );
             for credit in &reading.available_credits {
                 prop_assert!(!credit.credit_id.is_empty());
