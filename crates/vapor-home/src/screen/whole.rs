@@ -635,6 +635,22 @@ fn the_list_has_the_screen_until_somebody_keeps_it() {
     }
 }
 
+// [settings.first-run]
+#[test]
+fn the_shade_in_the_list_is_behind_one_item() {
+    let mut screen = opened(sample::defaults(), true, 80, 30);
+    let shaded = |screen: &mut Screen| {
+        let lit = screen.frame().lit().into_iter();
+        lit.filter(|lit| *lit).count()
+    };
+    // The button, the two rows about summaries, and the one about switching.
+    assert_eq!(shaded(&mut screen), 1);
+    for (ms, rows) in [(1_000, 2), (2_000, 1)] {
+        press(&mut screen, Code::Up, ms);
+        assert_eq!(shaded(&mut screen), rows);
+    }
+}
+
 // [settings.first-run] [screen.guard]
 #[test]
 fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button() {
@@ -679,7 +695,7 @@ fn the_list_opens_with_the_first_login_whoever_sees_it_first() {
 // [settings.first-run]
 #[test]
 fn somebody_who_types_finds_the_list_as_one_row() {
-    for (cols, rows) in [(40, 40), (80, 30), (156, 50)] {
+    for (cols, rows) in [(40, 50), (80, 30), (156, 50)] {
         let mut screen = Screen::new(parts(), None, None);
         screen.clock(sample::NOW, 3_600);
         screen.resize(cols, rows);

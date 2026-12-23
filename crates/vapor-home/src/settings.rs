@@ -169,7 +169,7 @@ pub struct List {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Look {
     /// A phone. The last row of the screen has no room for more words there, so the list has
-    /// all of them about a switch. Everything to press has space under it for a thumb.
+    /// those that nobody may miss. Everything to press has space under it for a thumb.
     Whole,
     /// With space between the switches.
     Airy,
@@ -406,8 +406,8 @@ impl List {
 
 impl Item {
     /// What the last row of the screen says while it has the highlight: what the list leaves out,
-    /// and what Enter does. On a phone the list has all the words. Where Enter does nothing, the
-    /// row must not say what it does in the prompt.
+    /// and what Enter does. A phone has room for the key alone. Where Enter does nothing, the row
+    /// must not say what it does in the prompt.
     pub fn foot(&self, short: bool, cx: &Cx) -> Foot {
         let says = if short && !self.must {
             &self.says
@@ -474,11 +474,10 @@ impl Item {
 
     /// What it says in this look, in rows of this many cells.
     fn says(&self, room: usize, look: Look) -> Vec<Vec<Piece>> {
-        let switch = matches!(self.what, What::Switch(_));
+        let more = self.must && !self.fixed && matches!(self.what, What::Switch(_));
         let says = match look {
             Look::Short if !self.must => String::new(),
-            // The names of the models are enough about a value.
-            Look::Whole if switch && !self.fixed => format!("{} {}", self.says, self.more),
+            Look::Whole if more => format!("{} {}", self.says, self.more),
             _ => self.says.clone(),
         };
         let says = says.trim();

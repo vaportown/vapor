@@ -172,8 +172,6 @@ Vapor does these without asking.
 
 [✓] Claim usage resets
     Free ones only, never paid ones.
-    Claimed at a limit, or before
-    they expire.
 
 [✓] Approve routine permissions
     Pushes and deploys go through.
@@ -198,10 +196,8 @@ limits sooner.
     let wrapped = "
 [✓] Switch logins at usage
     limits
-    The conversation can
-    go to any client. The
-    same client's logins
-    come first.
+    The conversation can go
+    to any client.
 ";
     assert!(shown.contains(wrapped), "{shown}");
 }
@@ -325,7 +321,7 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
     assert_eq!(of(approve, true, 50), format!("{money}  ↵ off"));
     let turns = of(Setting::ContinueTurns, true, 50);
     assert_eq!(turns, "After errors, limits, or early stops.  ↵ off");
-    // A phone has no room for the words, and its list has them.
+    // A phone has no room for the words, and its list has those that matter most.
     assert_eq!(of(approve, false, 37), "↵ off");
     let phone = lines(&list, 37, What::Switch(approve));
     let phone = phone.iter().map(Line::text).collect::<Vec<_>>().join(" ");
@@ -711,7 +707,8 @@ proptest! {
             if !rows.short || item.must {
                 whole.push(item.says.clone());
             }
-            if width < 48 && !item.fixed && matches!(item.what, What::Switch(_)) {
+            let switch = matches!(item.what, What::Switch(_));
+            if width < 48 && switch && item.must && !item.fixed {
                 whole.push(item.more.clone());
             }
         }

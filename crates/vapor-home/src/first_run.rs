@@ -168,10 +168,7 @@ impl Act {
             .or(20, "Change them later in Settings.")
             .or(40, "");
         Foot {
-            left: Some(later)
-                .filter(|_| *self == Self::Keep)
-                .into_iter()
-                .collect(),
+            left: Vec::from_iter((*self == Self::Keep).then_some(later)),
             right: settings::enter(words, short, cx),
         }
     }

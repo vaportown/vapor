@@ -236,7 +236,13 @@ impl Frame {
             if row.key.is_empty() {
                 continue;
             }
-            let same = |other: &Row| other.item() == row.item();
+            // In setup's list, the button is one item with the price that it says yes to. Only
+            // one of them has the highlight.
+            let same = |other: &Row| {
+                other.item() == row.item()
+                    && (row.which != Which::Setup
+                        || !other.spots.is_empty() && other.tap == row.tap)
+            };
             let first = self.rows.iter().position(same).unwrap_or(i);
             let last = self.rows.iter().rposition(same).unwrap_or(i);
             for (on, other) in lit.iter_mut().zip(&self.rows).take(last + 1).skip(first) {
