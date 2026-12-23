@@ -393,7 +393,7 @@ pub(crate) async fn probe_observations(
                     let asked = Instant::now();
                     let before = sign_in().await;
                     // Leave the second question the time of the first, and a little more.
-                    let until = end - asked.elapsed() + Duration::from_secs(3_600);
+                    let until = end - asked.elapsed() - Duration::from_secs(2);
                     // The pool records the sign-in of these profiles.
                     let owns_login = local_claude || default_claude;
                     // Only a profile one harness owns can say whose sign-in expires.
@@ -424,11 +424,7 @@ pub(crate) async fn probe_observations(
                                     .await
                             }
                             // Someone else could sign in while the client answers.
-                            None => {
-                                let nobody = Value::Null;
-                                read_claude(&bin, &settings, &account, &nobody, now_secs, until)
-                                    .await
-                            }
+                            None => Err(NOT_SAID.to_owned()),
                         };
                         if let (Ok(report), Some(a)) = (&reading, &before) {
                             let after = sign_in().await;
@@ -565,7 +561,7 @@ pub(crate) async fn probe_observations(
             let same_payer = last_payer
                 .as_ref()
                 .zip(signed_in.as_ref())
-                .is_none_or(|(last, now)| last.len() == now.len());
+                .is_none_or(|(last, now)| last == now);
             // Only a single native reading can authorize spending. A mix of
             // readings can keep a limit in effect, but cannot certify a reset.
             let carried = account.provider == ProviderKind::Claude

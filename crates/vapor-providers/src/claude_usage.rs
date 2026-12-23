@@ -353,9 +353,7 @@ pub fn limit_reset_offered(config_dir: &Path) -> Option<bool> {
     if let Ok(false) = file.try_exists() {
         return Some(false);
     }
-    let Some(settings) = written::read_json::<Value>(&file) else {
-        return Some(false);
-    };
+    let settings: Value = written::read_json(&file)?;
     Some(reset_offered(&settings["cachedGrowthBookFeatures"]))
 }
 
@@ -395,7 +393,7 @@ pub fn probe_claude_usage_sync(
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
 
-    let (status, stdout) = crate::native_output::read(cmd, timeout + Duration::from_secs(60), MAX_SUBPROCESS_STREAM_BYTES)
+    let (status, stdout) = crate::native_output::read(cmd, timeout, MAX_SUBPROCESS_STREAM_BYTES)
         .map_err(|e| match e.kind() {
             ErrorKind::TimedOut => {
                 format!("Claude Code took more than {} seconds", timeout.as_secs())
