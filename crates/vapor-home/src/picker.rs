@@ -7,6 +7,7 @@
 use crate::cursor::{Field, Typed};
 use crate::names::{Word, last, words};
 use crate::view::{CHOICE, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
+use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthStr;
 use vapor_core::choice;
@@ -182,9 +183,14 @@ impl Pick {
 
 // ---- Words ----
 
-/// The number of a release, such as `5.6`.
+/// The number of a release as people say it, such as `5.6` or `7`.
 fn number(id: &str) -> Option<String> {
-    let (_, version) = choice::release(id)?;
+    let (_, mut version) = choice::release(id)?;
+    // The last part is the date of a snapshot.
+    version.truncate(3);
+    while version.len() > 1 && version.last() == Some(&0) {
+        version.pop();
+    }
     let parts: Vec<_> = version.iter().map(u32::to_string).collect();
     (!parts.is_empty()).then(|| parts.join("."))
 }
@@ -619,7 +625,8 @@ pub(crate) fn board(pick: &Pick, home: &Home, cx: &Cx, text: bool, me: Option<&s
 }
 
 /// What the chosen model has left, for the column beside the board: the logins that can run
-/// it, in the order in which Vapor takes them.
+/// it, in the order in which Vapor takes them, each with the curve of its week. With few rows,
+/// the curves go first.
 pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     let choice = pick.choice(home);
     let mut lines = vec![Line::new("", vec![Piece::new(Tone::Title, words(&choice))])];
@@ -638,10 +645,11 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     let release = release.map(|id| Piece::new(Tone::Dim, id));
     lines[0].right.extend(release);
 
+    let all = &home.usage.logins;
     let order = model.iter().flat_map(|m| &m.order);
-    let login = |id: &String| home.usage.logins.iter().find(|login| login.id == *id);
+    let login = |id: &String| all.iter().find(|login| login.id == *id);
     let logins: Vec<_> = order.filter_map(login).collect();
-    let names: Vec<_> = logins.iter().map(|login| &*login.name).collect();
+    let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();
     let who = match (refusal(pick, home, cx), &names[..]) {
         (Some(why), _) => why,
         (None, []) if pays(family) => "You pay for each use, so it has no limit.".into(),
@@ -652,9 +660,25 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     };
     lines.extend(about(&who));
     lines.extend(less(pick, home).iter().flat_map(|why| about(why)));
-    for login in logins {
+
+    let named = logins.iter().zip(&names);
+    let rows = named.map(|(login, name)| login_rows(login, name, family, cx));
+    let rows: Vec<_> = rows.collect();
+    let used = lines.len() + rows.iter().map(|rows| rows.len() + 1).sum::<usize>();
+    let free = usize::from(cx.rows).saturating_sub(used) / rows.len().max(1);
+    // The days stand below a curve, and a blank row on each side of the login's other limits.
+    let high = free.saturating_sub(3).min(8) as u16;
+    for (login, mut rows) in logins.into_iter().zip(rows) {
         lines.push(Line::blank());
-        lines.extend(login_rows(login, family, cx));
+        if high >= 3 {
+            let mut week = curve::week(login, high, cx);
+            if rows.len() > 1 {
+                week.push(Line::blank());
+            }
+            rows.splice(1..1, week);
+            rows.push(Line::blank());
+        }
+        lines.extend(rows);
     }
     lines
 }
@@ -666,7 +690,7 @@ fn limits(login: &Login, family: Family) -> impl Iterator<Item = &Window> {
 }
 
 /// A row for each limit. The login's name takes the place of the first one's.
-fn login_rows(login: &Login, family: Family, cx: &Cx) -> Vec<Line> {
+fn login_rows(login: &Login, name: &str, family: Family, cx: &Cx) -> Vec<Line> {
     let dim = |text: String| Piece::new(Tone::Dim, text);
     let row = |limit: &Window| {
         let back = limit.resets.map(|at| when(at, cx.now, cx.utc_offset));
@@ -679,7 +703,7 @@ fn login_rows(login: &Login, family: Family, cx: &Cx) -> Vec<Line> {
         rows.push(Line::default().right(vec![dim("not read yet".into())]));
     }
     let head = &mut rows[0];
-    head.left = vec![Piece::new(Tone::Text, &*login.name)];
+    head.left = vec![Piece::new(Tone::Text, name)];
     let many = if login.sessions == 1 { "" } else { "s" };
     let sessions = dim(format!("   {} session{many}", login.sessions));
     let all = width(&head.left) + sessions.width() + 2 + width(&head.right);
@@ -893,6 +917,15 @@ pub(crate) mod tests {
         tiles: false,
         beside: None,
     };
+
+    #[test]
+    fn a_release_has_the_number_that_people_say() {
+        let said = |id| number(id).unwrap_or_default();
+        assert_eq!(said("claude-opus-5-6"), "5.6");
+        assert_eq!(said("claude-opus-6-20261224"), "6");
+        assert_eq!(said("gpt-6.3.1-astra"), "6.3.1");
+        assert_eq!(said("gemini-helium"), "");
+    }
 
     /// The day of the drawings, with room for every model.
     pub(crate) fn sample() -> Home {

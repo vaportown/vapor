@@ -143,8 +143,10 @@ impl Shelf {
     }
 }
 
+/// Without the date, because a later snapshot isn't a newer release.
 fn version(offer: &Offer) -> Option<Vec<u32>> {
-    choice::release(&offer.release).map(|(_, version)| version)
+    let (_, version) = choice::release(&offer.release)?;
+    Some(version.into_iter().take(3).collect())
 }
 
 /// A login is free for all work again some time before its low meters reset.

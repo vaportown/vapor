@@ -728,16 +728,16 @@ mod tests {
         let place = Place::new();
         let logins = [place.login("one"), place.login("two")];
         place.offers("one", &[("opus", "claude-opus-5-5")]);
-        assert!(place.refresh(&logins[..1], 1_000));
+        assert!(place.refresh(&logins[..1], 100_000));
 
         // Both have it by now, and only one of them is due.
         place.offers("one", &[("opus", "claude-opus-5-6")]);
         place.offers("two", &[("opus", "claude-opus-5-6")]);
-        assert!(place.refresh(&logins, 2_000));
+        assert!(place.refresh(&logins, 101_000));
         assert_eq!((place.asked("one"), place.asked("two")), (1, 1));
-        assert!(place.refresh(&logins, 2_060));
+        assert!(place.refresh(&logins, 101_060));
         assert_eq!(place.opus("one").as_deref(), Some("claude-opus-5-6"));
-        assert!(!place.refresh(&logins, 2_120));
+        assert!(!place.refresh(&logins, 101_120));
         assert_eq!((place.asked("one"), place.asked("two")), (2, 1));
     }
 

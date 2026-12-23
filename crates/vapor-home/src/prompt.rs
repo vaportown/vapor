@@ -1182,6 +1182,46 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.beside(60), mission);
     }
 
+    // [prompt.board]
+    #[test]
+    fn each_login_beside_the_board_has_the_curve_of_its_week_when_there_are_rows() {
+        let mut t = Try::new();
+        t.home.usage.logins = crate::sample::busy().usage.logins;
+        t.press("tab");
+        t.cx.rows = 20;
+        let want = "Opus high                                    claude-opus-5-6
+Uses Claude B first, then Claude A.
+
+Claude B   5 sessions                   resets Mon 1pm   43%
+[~43%]
+
+
+    Sun   Mon    Tue   Wed    Thu   Fri    Sat   Sun   Mon
+
+5 hours                                     resets 5pm   62%
+
+
+Claude A   1 session                    resets Mon 7pm   71%
+[~71%]
+
+
+    Sun   Mon    Tue   Wed    Thu   Fri    Sat   Sun   Mon
+
+5 hours                                     resets 6pm   88%
+
+";
+        assert_eq!(t.beside(60), want);
+
+        let curves = |rows: u16| {
+            t.cx.rows = rows;
+            let lines = t.prompt.preview("prompt", &t.home, &t.cx);
+            assert!(lines.len() <= usize::from(rows), "{rows}");
+            let curve = |line: &&Line| matches!(line.left[..], [Piece::Curve(_)]);
+            lines.iter().filter(curve).count()
+        };
+        assert_eq!([8, 19, 20, 25, 30, 90].map(curves), [0, 0, 6, 10, 16, 16]);
+    }
+
     #[test]
     fn typed_names_look_like_the_drawing() {
         let mut t = Try::new();
