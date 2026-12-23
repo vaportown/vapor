@@ -3,6 +3,7 @@
 
 """A session reaches the usage limit of its login in the middle of its work."""
 import json
+import os
 import re
 import sqlite3
 import time
@@ -189,7 +190,7 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     if client == "agy":  # The person puts a login on hold that is used up, so Vapor asks before it uses it again.
         home.act(do="login", id=login, act={"hold": {"until": None}})
         me.sees("on hold")
-    time.sleep(2)  # Vapor counts in whole seconds, and a person needs more than one to claim a reset.
+    time.sleep(8 if os.uname().machine == "aarch64" else 2)  # An attempt for held-login, not for rex-first.
     home.meter(client, **claimed)
     home.act(do="login", id=login, act="read_again")
     if client == "agy":
