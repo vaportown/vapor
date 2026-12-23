@@ -207,9 +207,10 @@ fn fit(rows: Vec<Ends>, width: u16, table: bool) -> Vec<Line> {
     for form in tokens.flat_map(|token| token.later.iter().chain([&token.first])) {
         ranks[usize::from(form.rank)] = true;
     }
-    let levels = (0..=u8::MAX).filter(|level| ranks[usize::from(*level)]);
+    let mut levels = (0..=u8::MAX).filter(|level| ranks[usize::from(*level)]);
     let fits = |level: &u8| at(*level).2 <= width;
-    let level = levels.clone().find(fits).or(levels.last()).unwrap_or(0);
+    let level = levels.clone().find(fits).or_else(|| levels.next_back());
+    let level = level.unwrap_or(0);
 
     let (mut left, mut right, cells) = at(level);
     let mut spare = width.saturating_sub(cells);
