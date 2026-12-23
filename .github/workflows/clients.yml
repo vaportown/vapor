@@ -15,59 +15,18 @@ concurrency:
   group: clients-${{ github.ref }}
 
 jobs:
-  measure:
+  slow:
     if: contains(github.event.head_commit.message, '[measure]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    permissions:
-      contents: read
     strategy:
       fail-fast: false
       matrix:
-        what: ["claude-more 2.1.351", "claude-more 2.1.357"]
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - run: python3 -IB scripts/measure-clients.py /tmp/m $WHAT
-        env:
-          WHAT: ${{ matrix.what }}
-
-  kani:
-    if: contains(github.event.head_commit.message, '[measure]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - run: |
-          version=$(python3 -IB scripts/check-kani.py --version)
-          cargo install --locked kani-verifier --version "=$version"
-          cargo kani setup
-      - run: |
-          python3 -I - <<'PY'
-          import pathlib
-          path = pathlib.Path("crates/vapor-vt/src/terminal_input.rs")
-          text, old = path.read_text(), "match (&body[..fields], *body.get(fields)?) {"
-          assert text.count(old) == 1
-          path.write_text(text.replace(old, "match (&body[..fields], *body[fields..].first()?) {"))
-          PY
-          git diff
-          code=0; python3 -IB scripts/check-kani.py > kani.log 2>&1 || code=$?
-          grep -v "^Check \|Status:\|Description:\|Location:" kani.log | tail -60 || true
-          exit $code
-
-  slow:
-    if: contains(github.event.head_commit.message, '[measure]')
+        change: [none, lock]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
     env:
+      CARGO_TERM_COLOR: never
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env RUSTC_BOOTSTRAP=1
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -75,6 +34,10 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: dpkg -s libsqlite3-dev >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev; }
+      - if: matrix.change == 'lock'
+        run: |
+          sed -i 's/std::thread::sleep(Duration::from_millis(10))/std::thread::sleep(Duration::from_millis(1))/' crates/vapor-providers/src/sharing.rs
+          git diff --stat --exit-code && exit 1 || true
       - run: cargo test --locked --workspace --all-targets --no-run
       - run: |
           for round in 1 2 3; do
@@ -82,22 +45,29 @@ jobs:
           done
           python3 -I - <<'PY'
           import collections, re
-          times = collections.defaultdict(list)
-          for round in (1, 2, 3):
+          times, whole = collections.defaultdict(list), collections.defaultdict(list)
+          for turn in (1, 2, 3):
               binary = "?"
-              for row in open(f"round{round}.log", errors="replace"):
-                  if found := re.search(r"Running (.+?) \(", row):
+              for row in open(f"round{turn}.log", errors="replace"):
+                  if found := re.search(r"Running .*?([\w-]+)-[0-9a-f]+\)", row):
                       binary = found[1]
                   elif found := re.match(r"test (\S+).* \.\.\. ok <([0-9.]+)s>", row):
                       times[binary, found[1]].append(float(found[2]))
-                  elif row.startswith("test result"):
-                      print(round, binary, row.strip())
-          middle = {one: sorted(all)[len(all) // 2] for one, all in times.items()}
-          print("tests with a time:", len(middle), "sum of all:", round(sum(middle.values()), 1))
-          for (binary, name), took in sorted(middle.items(), key=lambda one: -one[1])[:130]:
+                  elif found := re.search(r"test result: (\w+)\. (\d+) passed.*finished in ([0-9.]+)s", row):
+                      whole[binary].append(float(found[3]))
+                      if found[1] != "ok":
+                          print("NOT OK", turn, binary, row.strip())
+          def middle(all):
+              return sorted(all)[len(all) // 2]
+          print("whole", round(sum(middle(all) for all in whole.values()), 1), "s in", len(whole), "programs")
+          for binary, all in sorted(whole.items(), key=lambda one: -middle(one[1]))[:14]:
+              print(f"program {middle(all):7.2f}  {binary}")
+          tests = {one: middle(all) for one, all in times.items()}
+          print("tests with a time:", len(tests), "sum:", round(sum(tests.values()), 1))
+          for (binary, name), took in sorted(tests.items(), key=lambda one: -one[1])[:130]:
               print(f"{took:7.3f}  {binary}  {name}")
           modules = collections.Counter()
-          for (binary, name), took in middle.items():
+          for (binary, name), took in tests.items():
               modules[binary, "::".join(name.split("::")[:2])] += took
           for (binary, module), took in modules.most_common(40):
               print(f"module {took:7.3f}  {binary}  {module}")
