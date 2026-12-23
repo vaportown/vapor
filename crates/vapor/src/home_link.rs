@@ -144,13 +144,24 @@ impl Daemon {
 
     /// The daemon's version, if it is older than this program and has no feed for this screen.
     async fn older(&self) -> Option<Version> {
-        let version = self.version().await?;
-        if version >= Version::parse(env!("CARGO_PKG_VERSION"))? {
-            return None;
+        let this = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        let probe = || async {
+            let version = self.version().await.ok_or(Failed::Lost)?;
+            if version >= this {
+                return Ok(None);
+            }
+            let token = (self.token)().map_err(|_| Failed::Connect)?;
+            let (status, _) = self.send(&feed_request(), &token, None).await?;
+            Ok::<_, Failed>(matches!(status, 404 | 426).then_some(version))
+        };
+        // A feed 404 can restart the screen only once. Give its replacement
+        // another try even if the first connection stays open without a reply.
+        if self.restarted
+            && let Ok(Ok(old)) = tokio::time::timeout(SOON, probe()).await
+        {
+            return old;
         }
-        let token = (self.token)().ok()?;
-        let (status, _) = self.send(&feed_request(), &token, None).await.ok()?;
-        matches!(status, 404 | 426).then_some(version)
+        probe().await.ok().flatten()
     }
 
     async fn version(&self) -> Option<Version> {

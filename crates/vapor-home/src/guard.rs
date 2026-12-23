@@ -132,7 +132,7 @@ impl Tty {
             let mut buffer = vec![0; 64 * 1024];
             loop {
                 let event = match ear.wait(&mut buffer) {
-                    Heard::Bytes(n) => Event::Bytes(buffer[..n].to_vec()),
+                    Heard::Bytes(n) => Event::bytes(&buffer[..n]),
                     Heard::Resized => Event::Resized,
                     Heard::End(signal) => Event::End(Some(signal)),
                     Heard::HungUp => Event::End(None),

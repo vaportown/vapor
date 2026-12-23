@@ -301,6 +301,38 @@ fn only_an_older_daemon_that_cannot_serve_this_screen_makes_way() {
     assert_eq!(runtime().unwrap().block_on(link(at).older()), None);
 }
 
+#[tokio::test]
+async fn a_silent_health_request_leaves_time_for_the_restarted_screen_to_try_again() {
+    let (listener, at) = listener();
+    let mut daemon = link(at);
+    daemon.restarted = true;
+    let (received, first) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        let (_silent, head, _) = accept(&listener);
+        assert!(head.starts_with("GET /v1/health "));
+        received.send(()).unwrap();
+        let (mut health, head, _) = accept(&listener);
+        assert!(head.starts_with("GET /v1/health "));
+        answer(&mut health, 200, r#"{"status":"ok","version":"0.7.85"}"#);
+        drop(health);
+        let (mut feed, head, _) = accept(&listener);
+        assert!(head.starts_with("GET /v1/home/feed?"));
+        answer(&mut feed, 404, "");
+    });
+    let expire = async {
+        first.await.unwrap();
+        // Keep the connection open while the first probe times out.
+        tokio::time::pause();
+        tokio::time::advance(SOON + FIRST_WAIT).await;
+        tokio::time::resume();
+    };
+    let (old, ()) = tokio::time::timeout(PATIENCE, async { tokio::join!(daemon.older(), expire) })
+        .await
+        .unwrap();
+    assert_eq!(old, Version::parse("0.7.85"));
+    server.join().unwrap();
+}
+
 #[test]
 fn a_daemon_without_a_feed_for_it_restarts_the_screen_but_not_forever() {
     let (listener, at) = listener();

@@ -31,12 +31,14 @@ After six turns in an hour, the manager waits before starting another automatic 
 
 - Vapor retries a worker once if it fails to start, fails to resume, or crashes mid-turn. A reopened worker keeps its conversation. After two failures without a completed turn, **Needs you** shows the error and asks what to try next. The wait before another attempt starts at 30 seconds and doubles with each failure, up to six hours.
 - If the mission chat fails, Vapor tries to reopen it. If that fails, Vapor waits 30 seconds and starts a new chat. After a third failure, **Needs you** asks what to try next. The mission continues without the chat.
-- In a Git repository, each worker gets a branch of its own and a worktree in `~/.local/state/vapor/worktrees`. Vapor removes the worktree after the work is merged. In any other folder, one worker works at a time.
+- In a Git repository, each worker gets a branch of its own and a worktree in `~/.local/state/vapor/worktrees`. If Git can't create one, the log shows Git's message, and Vapor tries again every minute. Vapor removes the worktree after the work is merged. In any other folder, one worker works at a time.
 - When no login has room, nothing starts. The mission shows when the first one resets and goes on then.
 - After three failed manager turns in a row, you can choose **Try again now** or **Pause the mission** in **Needs you**. If you leave the question open, the workers carry on, and the manager tries again after an hour.
 - After a restart of Vapor, Rex, or the computer, the mission goes on from its log. Sessions that went away with Rex open again.
 
 If you close the chat, Vapor archives the mission a minute later. If you close the whole Missions group in Rex, its missions pause, and **Needs you** asks whether to resume them.
+
+An archived mission closes its tabs. After a restart of Rex, the tab of a finished worker closes too. A tab stays open if you've used the shell in it.
 
 ## Report from a worker
 

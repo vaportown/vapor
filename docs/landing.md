@@ -9,7 +9,11 @@ vapor land --list
 
 Pass the pull request number or full GitHub URL to select a different request. Use `vapor land --no-merge --wait` outside a wrapped session to wait for the result in the foreground. A failed check, conflict, blocked merge, or cancellation gives a nonzero exit.
 
+When you use `--wait` in a Vapor session, the command confirms receipt of the result. If the daemon restarts before confirmation, it sends any pending notification to that session’s inbox. Starting a new conversation clears pending notifications from the previous one.
+
 For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host.
+
+If you upgrade from 0.7.85 with a watch on another code host, Vapor ends that watch at startup and tells the session why. Check the original host for any queued merge. Vapor can no longer withdraw it.
 
 ## Merge after review
 
@@ -24,6 +28,8 @@ Vapor asks GitHub for checks by commit ID. If GitHub returns an incomplete list 
 Each session registers for itself. If two sessions request a merge of the same pull request, both get the result. Mission sessions can watch checks with `--no-merge`. Missions currently have no permission to merge.
 
 Use `vapor land --cancel` to stop watching in this session. Other callers keep their watches and merge requests. A merge already queued on GitHub can still go through. To cancel for everyone, run `vapor land --cancel <url>` from your own shell outside the session. Cancelling cannot undo a completed merge.
+
+When the last watch ends, Vapor checks the current commit and the GitHub event that enabled auto-merge. It asks GitHub to withdraw the request only if both match the reply Vapor saved. If the reply is missing or the request changed, check the pull request on GitHub. GitHub can still accept a change between the check and the withdrawal.
 
 To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
 
