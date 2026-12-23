@@ -9,7 +9,7 @@
 use super::DaemonState;
 use crate::home::actions::{self, Ended};
 use std::io;
-use vapor_proto::{AdoptSessionRequest, LOST_FACET, SessionId, TaskRecord, TaskState};
+use vapor_proto::{AdoptSessionRequest, LOST_FACET, TaskRecord, TaskState};
 use vapor_providers::interrupted::CONTINUE_PROMPT;
 pub(super) use vapor_providers::rex_recovery::eligible;
 use vapor_providers::rex_recovery::{
@@ -39,7 +39,8 @@ impl DaemonState {
             {
                 return Err(conflict());
             }
-            let (pane, after_upgrade) = state.confirm_rex_pane(&item, &req).ok_or_else(conflict)?;
+            let (view, pane) = state.confirm_rex_pane(&item, &req).ok_or_else(conflict)?;
+            let after_upgrade = item.after_upgrade(&req.block, &view.server);
             let db = state.vapor_store()?;
             let mut tasks = state.inner.tasks.write().map_err(|_| conflict())?;
             let id = tasks
@@ -59,6 +60,20 @@ impl DaemonState {
                 return Err(conflict());
             }
             tasks.allow_pane_registration(Some(&req.block), Some(&id))?;
+            // The new wrapper may end before it saves a record. Then this one brings the session
+            // back, and it says that no turn was under way, because none may run twice.
+            let birth = vapor_os::peer::process_birth(req.pid).ok_or_else(conflict)?;
+            let run = Checkpoint {
+                session: req.session.clone(),
+                server: Some(view.server),
+                wrapper: req.pid,
+                wrapper_birth: birth,
+                working: false,
+                saved: Self::now_secs(),
+                earlier_terminal: None,
+                ..item.clone()
+            };
+            files.save(&run).map_err(|_| conflict())?;
             let settings = files.consume(&item).map_err(|_| conflict())?;
             let allowed = settings.continue_work
                 && item.working
@@ -144,14 +159,11 @@ impl DaemonState {
         Ok(allowed)
     }
 
-    fn confirm_rex_pane(&self, item: &Checkpoint, req: &Claim) -> Option<(Pane, bool)> {
-        let view = self.inner.rex_client.recovery_view(&req.block)?;
-        let after_upgrade = item.after_upgrade(&req.block, &view.server);
-        if !item.admits(&req.block, &view.server) {
-            return None;
-        }
-        let pane = view.pane.filter(|pane| pane.foreground == Some(req.pid))?;
-        Some((pane, after_upgrade))
+    fn confirm_rex_pane(&self, item: &Checkpoint, req: &Claim) -> Option<(View, Pane)> {
+        let mut view = self.inner.rex_client.recovery_view(&req.block)?;
+        let pane = view.pane.take()?;
+        let ours = pane.foreground == Some(req.pid) && item.admits(&req.block, &view.server);
+        ours.then_some((view, pane))
     }
 
     /// What the last wrapper of a lost session saved about its client.
@@ -367,7 +379,7 @@ impl DaemonState {
             let next = next(item.server.as_ref(), killed, &view, Self::now_secs());
             let goes_on = files.settings()?.continue_work
                 && item.working
-                && interrupted(&lost, &*state.vapor_store().ok()?);
+                && interrupted(&lost, &state.vapor_store().ok()?);
             Some((next, goes_on))
         };
         match crate::blocking::run(look).await.ok().flatten() {
@@ -409,10 +421,10 @@ mod tests {
     use crate::home::actions::{ENDED, ended, tests::opens};
     use crate::rex_client::RexClient;
     use crate::rex_link::tests::{FakeRex, groups, until, willing};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::Arc;
-    use vapor_proto::RESUME_FACET;
     use vapor_proto::home::Rex;
+    use vapor_proto::{RESUME_FACET, SessionId};
 
     fn server(host: &str, instance: &str) -> Server {
         Server {
@@ -463,7 +475,7 @@ mod tests {
         let mut task = working();
         let req = Claim {
             reference: "ref".into(),
-            session: vapor_proto::SessionId("after".into()),
+            session: SessionId("after".into()),
             block: "new".into(),
             pid: 42,
             digest: String::new(),
@@ -475,13 +487,17 @@ mod tests {
         assert!(super::super::runs_conversation(&task, id));
     }
 
-    fn view(current: &Server, idle_shell: Option<bool>) -> View {
-        serde_json::from_value(json!({
+    /// What the `rex` program says about a pane, or that there is none.
+    fn seen(current: &Server, idle_shell: Option<bool>) -> Value {
+        json!({
             "server":current, "started":"1970-01-01T00:01:40.001Z",
             "missing":idle_shell.is_none(),
             "pane":idle_shell.map(|idle| json!({"session":"project", "idle_shell":idle})),
-        }))
-        .unwrap()
+        })
+    }
+
+    fn view(current: &Server, idle_shell: Option<bool>) -> View {
+        serde_json::from_value(seen(current, idle_shell)).unwrap()
     }
 
     #[test]
@@ -511,14 +527,13 @@ mod tests {
         }
     }
 
-    /// What the `rex` program says about the pane of the lost session.
-    struct Says(View);
+    /// A `rex` program that says this about the pane of the lost session.
+    struct Says(Value);
 
     impl RexClient for Says {
         fn recovery_view(&self, block: &str) -> Option<View> {
             assert_eq!(block, "b-2");
-            let pane = self.0.pane.as_ref();
-            Some(view(&self.0.server, pane.map(|pane| pane.idle_shell)))
+            serde_json::from_value(self.0.clone()).ok()
         }
     }
 
@@ -557,7 +572,7 @@ mod tests {
         };
         let fake = FakeRex::new();
         let linked = daemon(&fake);
-        let shell = view(&server("local", "first"), Some(true));
+        let shell = seen(&server("local", "first"), Some(true));
         let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
         let run = lose(&state);
         let files = Recovery::new(&state.effective_home_dir());
@@ -590,6 +605,17 @@ mod tests {
             "prompt": CONTINUE_PROMPT,
         });
         assert_eq!(task().facets[RESUME_FACET], resume);
+
+        // Its next client ended before it saved a record.
+        let mut lost = task();
+        lost.session_id = Some(SessionId("next".into()));
+        lost.state = TaskState::Failed;
+        lost.facets.insert(LOST_FACET.into(), json!({}));
+        state.hold_tasks().upsert(lost);
+        actions::reopen(&state, "original", "again", None)
+            .await
+            .unwrap();
+        assert_eq!(task().facets[RESUME_FACET]["options"], json!(run.options));
     }
 
     #[tokio::test]
@@ -603,7 +629,7 @@ mod tests {
         ] {
             let fake = FakeRex::new();
             let linked = fake.daemon();
-            let gone = view(&server("local", instance), None);
+            let gone = seen(&server("local", instance), None);
             let state = linked.clone().with_rex_client(Arc::new(Says(gone)));
             let run = lose(&state);
             let files = Recovery::new(&state.effective_home_dir());
@@ -627,5 +653,45 @@ mod tests {
             assert_eq!(opened, usize::from(signal.is_some()));
             assert_eq!(files.get(&reference(&run.session)), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restored_session_comes_back_once_more_when_its_wrapper_ends_early() {
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let mut wrapper = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut pane = seen(&server("local", "second"), Some(false));
+        pane["pane"]["foreground"] = wrapper.id().into();
+        let state = linked.clone().with_rex_client(Arc::new(Says(pane)));
+        let run = lose(&state);
+        let claim = |session: &str| Claim {
+            reference: reference(&run.session),
+            session: SessionId(session.into()),
+            block: run.block.clone(),
+            pid: wrapper.id(),
+            digest: run.digest(),
+        };
+        // The turn that was under way goes on, and only one wrapper gets it.
+        assert!(state.claim_rex_restore(claim("after")).await.unwrap());
+        assert!(state.claim_rex_restore(claim("late")).await.is_err());
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
+
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        state.recover_lost_sessions().unwrap().await.unwrap();
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+        // The turn may have gone on already, so nobody asks for it again.
+        let resume = json!({
+            "id": run.conversation, "account_id": run.account, "options": run.options,
+        });
+        let task = state.get_task("original").unwrap();
+        assert_eq!(task.facets[RESUME_FACET], resume);
     }
 }

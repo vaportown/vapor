@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What a new session's first prompt may hold, and where a session that Rex lost opens again.
+//! What a new session's first prompt may hold.
 
 /// The editor and writing body limit, measured after UTF-8 decoding.
 pub const MAX_WRITING_BYTES: usize = 1 << 20;

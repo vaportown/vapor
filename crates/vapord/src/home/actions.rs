@@ -696,12 +696,12 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
 fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Option<&Checkpoint>) {
     // A person reopening a session uses a random key and sends no prompt.
     let managed = prompt.is_some() && matches!(mission_of(task), Some((_, Role::Worker)));
-    // An opening that never ran leaves its options to the next one.
-    let waiting = task.facets.get(RESUME_FACET);
-    let waiting = waiting.filter(|_| task.session_id.is_none());
+    // An opening whose wrapper saved nothing leaves its options to the next one.
+    let unsaved = task.session_id.is_none() || task.facets.contains_key(LOST_FACET);
+    let last = task.facets.get(RESUME_FACET).filter(|_| unsaved);
     let options = match run {
         Some(run) => Some(json!(run.options)),
-        None => waiting.and_then(|resume| resume.get("options")).cloned(),
+        None => last.and_then(|resume| resume.get("options")).cloned(),
     };
     let conversation = task.facets.get(NATIVE_SESSION_FACET);
     let resume = conversation.and_then(|known| {

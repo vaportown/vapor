@@ -459,9 +459,8 @@ impl TaskStore {
             .rex_block
             .as_deref()
             .is_some_and(|b| !b.trim().is_empty());
-        // Rex recovery also records Codex and Antigravity conversations.
-        // Only Claude accepts the separate manual resume command.
-        let known = saved.is_some() || task.resumable_conversation().is_some();
+        // Vapor's screen opens it again when it knows the conversation.
+        let known = task.facets.contains_key(NATIVE_SESSION_FACET);
         if task.origin == TaskOrigin::Terminal && !(hosted && known) {
             self.tasks.remove(&id);
         }
@@ -1105,10 +1104,10 @@ mod tests {
             assert_eq!(lost.resumable_conversation(), None);
             assert_eq!(lost.facets[LOST_FACET]["rex_recovery"], true);
 
-            // Without opt-in the same terminal exit follows its usual lifecycle.
+            // Without opt-in it waits for the person to open it again.
             store.upsert(task.clone());
-            store.session_lost(&request.session_id, 20).unwrap();
-            assert!(store.get(&task.id).is_none());
+            let lost = store.session_lost(&request.session_id, 20);
+            assert_eq!(store.get(&task.id), lost);
         }
     }
 
