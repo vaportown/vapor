@@ -56,10 +56,11 @@ pub(super) fn nothing_else_decides(
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// `--continue` means the last conversation in this folder, whichever login has it. What it
-    /// ran with is known by its ID.
-    pub(super) fn name_what_continues(&mut self) {
+    /// ran with is known by its ID. An ID that the person typed can be from before Claude Code
+    /// copied the conversation for another login. It leads to the copy, and the person is told.
+    pub(super) fn name_what_continues(&mut self) -> Result<Option<&'static str>, String> {
         if self.config.provider != ProviderKind::Claude || self.opens().is_some() {
-            return;
+            return Ok(None);
         }
         let logins = self.accounts_for_launch().unwrap_or_default();
         let logins = logins.iter().filter(|a| a.provider == ProviderKind::Claude);
@@ -67,7 +68,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .filter_map(|login| super::provider_config_dir(login, ProviderKind::Claude))
             .collect();
         let config = &mut self.config;
-        claude::name_the_last(&mut config.extra_args, &folders, &config.cwd);
+        let typed = claude::resumed_conversation(&config.extra_args);
+        let typed = typed.filter(|_| !claude::prints(&config.extra_args));
+        let Some((_, typed)) = typed else {
+            claude::name_the_last(&mut config.extra_args, &folders, &config.cwd);
+            return Ok(None);
+        };
+        let places = claude::goes_on(&folders, &typed, true);
+        if places.len() > 1 {
+            let open = "vapor claude --resume";
+            return Err(claude::which_one(&places, open, super::now_secs()));
+        }
+        let place = places.iter().find(|place| place.id() != typed);
+        Ok(place.map(|place| {
+            claude::resume_instead(&mut config.extra_args, place.id());
+            "This conversation went on under another ID, so Vapor opens that one."
+        }))
     }
 
     /// What the session last ran in its own client, else what it was started with. Nothing

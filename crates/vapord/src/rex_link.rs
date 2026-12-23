@@ -274,10 +274,23 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
     open_if(state, pane, |send| send()).await
 }
 
+/// Opens the sign-in of `login`, or finds the pane in which an earlier one still waits. One that
+/// failed makes room for it.
+///
 /// A sign-in has no session wrapper to report its pane. Rex returns the original
 /// answer when we promptly repeat the same opening key on the same server.
-pub(crate) async fn open_sign_in(state: &DaemonState, pane: NewPane) -> Result<String, No> {
+pub(crate) async fn open_sign_in(
+    state: &DaemonState,
+    login: String,
+    mut pane: NewPane,
+) -> Result<String, No> {
     ready(state).await?;
+    pane.instead = state.rex_link().now().sign_ins.get(&login).cloned();
+    if let Some(block) = &pane.instead
+        && shell::runs_vapor(state, block).await?
+    {
+        return Ok(block.clone());
+    }
     let server = started(state);
     let block = match open(state, pane.clone()).await? {
         Opened::Pane { block, .. } => Some(block),
@@ -300,7 +313,10 @@ pub(crate) async fn open_sign_in(state: &DaemonState, pane: NewPane) -> Result<S
             time::timeout(JUMP, retry).await.ok().flatten()
         }
     };
-    block.ok_or_else(uncertain_sign_in)
+    let block = block.ok_or_else(uncertain_sign_in)?;
+    let link = state.rex_link();
+    link.now().sign_ins.insert(login, block.clone());
+    Ok(block)
 }
 
 fn uncertain_sign_in() -> No {
@@ -572,6 +588,8 @@ struct Now {
     started: Option<u64>,
     /// The pane in which Vapor's screen runs.
     screen: Option<String>,
+    /// The pane of the last sign-in for each login.
+    sign_ins: HashMap<String, String>,
     /// What the file for Rex's key says. Absent before the first report.
     noted: Option<String>,
     /// The person knows that Rex's app doesn't take requests.

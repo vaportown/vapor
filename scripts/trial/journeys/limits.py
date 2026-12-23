@@ -251,7 +251,7 @@ def codex_waits(home):
     nobody_has_room(home, "codex", "sol")
 
 
-@journey("limit.draft", limit=150)
+@journey("limit.safe", limit=150)
 def draft(home):
     """The person types while the replacement starts, so the session stays where the draft is. Only Codex has a prompt at its limit."""
     home.login("codex")
