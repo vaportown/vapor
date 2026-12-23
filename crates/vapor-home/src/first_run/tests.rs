@@ -545,7 +545,7 @@ fn second_look_the_words_about_lines_to_remove_by_hand_stay_on_the_screen() {
 }
 
 /// The last row of the list, with the highlight.
-const KEEPS: &str = "> Keep these   Enter keeps them.     Change them here, or later in Settings.";
+const KEEPS: &str = "> Keep these";
 
 /// Somebody who has a login and nothing else to do.
 fn asked(home: &Home) -> FirstRun {
@@ -564,6 +564,12 @@ fn press(part: &mut FirstRun, home: &Home, codes: &[Code]) -> Did {
         did = part.key(Key::plain(*code), home, &WIDE);
     }
     did
+}
+
+/// What the last row of the screen says.
+fn foot(part: &FirstRun, home: &Home, width: u16) -> String {
+    let foot = part.foot(home, &Cx { width, ..WIDE });
+    crate::settings::tests::foot(foot, width)
 }
 
 /// The names in the list. In this pane, the sentences stand in rows of their own.
@@ -601,14 +607,15 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     assert!(part.open());
     let row = |setting: Setting| {
         let says = match setting {
-            Setting::SwitchLogins => "The conversation goes along, also to another client.",
-            Setting::SummarizeSessions => Setting::SummarizeWithClaudeCodexAntigravity.says(),
-            setting => setting.says(),
+            Setting::ClaimResets => "Free ones only, never paid ones.",
+            Setting::ApprovePermissions => "Pushes and deploys go through.",
+            Setting::ContinueTurns => "After errors, limits, or early stops.",
+            Setting::SwitchLogins => "The conversation can go to any client.",
+            _ => Setting::SummarizeWithClaudeCodexAntigravity.says(),
         };
         format!("[✓] {:<31}{says}", setting.label())
     };
     let mut all = vec![
-        "Vapor defaults".to_owned(),
         "Model quality for new sessions     Best uses up your limits sooner.".to_owned(),
         "(•) Best                           Opus and Astra max, Neon xhigh.".to_owned(),
         "( ) Balanced                       Opus, Astra, and Neon at medium.".to_owned(),
@@ -617,18 +624,37 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     all.extend(Setting::FIRST_RUN.map(row));
     all.push(KEEPS.to_owned());
     assert_eq!(rows(&part, &home), all);
+    // The name of the page and its keys stand above and below that.
+    let heading = |width| {
+        let head = part.head(&home, &Cx { width, ..WIDE }).unwrap();
+        let words = Foot {
+            left: vec![Token::new(Tone::Name, head.name)],
+            right: head.right,
+        };
+        crate::settings::tests::foot(words, width)
+    };
+    assert_eq!(heading(76), "Vapor defaults  Esc close");
+    assert_eq!(heading(37), "Vapor defaults  Esc close");
+    for (width, says) in [
+        (
+            76,
+            "Change them here, or later in Settings.  Enter keep these",
+        ),
+        (50, "Change them here, or later in Settings.  ↵ keep"),
+        (37, "Change them later in Settings.  ↵ keep"),
+        (27, "↵"),
+    ] {
+        assert_eq!(foot(&part, &home, width), says);
+    }
     // Nobody chose the quality, so a default that the person saved goes on.
     let keep = keeps(None, &[]);
     assert_eq!(press(&mut part, &home, &[Code::Enter]), keep);
 
     // Nothing changes while the daemon saves it, and nothing moves.
-    let saving = format!("> Saving…{:28}{LATER}", "");
-    assert_eq!(saving.chars().count(), KEEPS.len());
     let codes = [Code::Enter, Code::Up, Code::Enter, Code::Down];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
-    let shown = rows(&part, &home);
-    assert!(shown[9].starts_with("[✓] Summarize sessions"), "{shown:?}");
-    assert_eq!(shown[10], saving);
+    *all.last_mut().unwrap() = "> Saving…".to_owned();
+    assert_eq!(rows(&part, &home), all);
     // Its answer comes before its state, which can still be about something else.
     part.reply(HomeReply::Done, &home, &WIDE);
     part.changed(&home, &WIDE);
@@ -678,12 +704,9 @@ fn a_choice_waits_for_the_button() {
     let codes = [Code::Up, Code::Char(' '), Code::Left, Code::Right];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
     assert_eq!(listed(&part, &home)[6], "> [ ] Summarize sessions");
-    // Enter is for that switch, and the row of the button says what it does there.
-    let button = |part: &FirstRun| rows(part, &home).pop().unwrap();
-    assert_eq!(
-        button(&part),
-        format!("Keep these{:25}Enter turns it on.", "")
-    );
+    // Enter is for that switch, and the last row of the screen says what it does there.
+    let says = "For titles and chapters, within your plans.  Enter turn on";
+    assert_eq!(foot(&part, &home, 76), says);
     let codes = [Code::Up, Code::Enter, Code::Up, Code::Enter, Code::Enter];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
     let tap = Tap(Setting::ClaimResets.name().into());
@@ -703,11 +726,12 @@ fn a_choice_waits_for_the_button() {
     let qualities = |part: &FirstRun| listed(part, &home)[..2].to_vec();
     press(&mut part, &home, &[Code::Up]);
     assert_eq!(qualities(&part), ["(•) Best", "> ( ) Balanced"]);
-    assert!(button(&part).ends_with("Enter chooses it."));
+    let says = "Your limits last longer.";
+    assert_eq!(foot(&part, &home, 50), format!("{says}  ↵ choose"));
     for code in [Code::Enter, Code::Enter, Code::Char(' '), Code::Left] {
         assert_eq!(press(&mut part, &home, &[code]), Did::Done);
         assert_eq!(qualities(&part), ["( ) Best", "> (•) Balanced"]);
-        assert!(button(&part).ends_with(LATER));
+        assert_eq!(foot(&part, &home, 50), says);
     }
     for (tap, then) in [
         ("best", ["> (•) Best", "( ) Balanced"]),
@@ -779,12 +803,17 @@ fn the_list_keeps_its_highlight_until_somebody_goes_on_without_it() {
     let review = "> Review Vapor defaults…";
     part.enter(From::Above, &home, &WIDE);
     assert_eq!(rows(&part, &home), [review]);
+    assert_eq!(part.head(&home, &WIDE), None);
+    assert_eq!(foot(&part, &home, 76), "Enter open");
     part.changed(&home, &WIDE);
     assert_eq!(rows(&part, &home), [review]);
     press(&mut part, &home, &[Code::Enter]);
     assert!(part.open());
     assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
     assert_eq!(listed(&part, &home)[3], "[ ] Approve routine permissions");
+    // The word in its heading leads to the prompt, as Esc does.
+    let closed = part.tap(&Tap("close".into()), &home, &WIDE);
+    assert_eq!(closed, Did::And(Then::Focus(Which::Prompt)));
 
     // Whoever leaves an earlier step hasn't seen the list.
     let mut part = FirstRun::showing(here(SignedIn, SignedIn, SignedIn));
@@ -826,8 +855,8 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
     press(&mut part, &home, &[Code::Down, Code::Down, Code::Enter]);
     (all[2], all[4]) = ("[ ] Claim usage resets", "> [ ] Continue incomplete turns");
     assert_eq!(listed(&part, &home), all);
-    assert!(rows(&part, &home)[7].ends_with(why));
-    assert!(rows(&part, &home).pop().unwrap().ends_with(LATER));
+    assert!(rows(&part, &home)[6].ends_with(why));
+    assert_eq!(foot(&part, &home, 76), "You can't change this here.");
     let to = |did| match did {
         Did::And(Then::Ask(HomeRequest::Set { to, .. })) => Vec::from_iter(to),
         other => panic!("{other:?}"),
@@ -864,7 +893,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
 
 // [settings.first-run]
 #[test]
-fn the_list_takes_the_rows_it_has_and_scrolls_in_fewer() {
+fn the_whole_list_shows_at_once_from_54_by_24_on() {
     let home = sample::defaults();
     let part = asked(&home);
     let shown = |width, rows| {
@@ -873,42 +902,16 @@ fn the_list_takes_the_rows_it_has_and_scrolls_in_fewer() {
             rows,
             ..WIDE
         };
-        part.lines(&home, &cx)
+        part.lines(&home, &cx).len()
     };
-    // A terminal of 80 by 24 leaves this much, and it has all of the list with space between
-    // the switches.
-    let lines = shown(75, 20);
-    assert!(lines.len() <= 20);
-    let switch = |pair: &&[Line]| pair[1].text().starts_with("[✓]");
-    let mut above = lines.windows(2).filter(switch).skip(1);
-    assert!(above.all(|pair| is_blank(&pair[0])));
-    for width in [48, 55, 75, 100] {
-        let whole = shown(width, 200);
-        let spaces = |lines: &[Line]| lines.iter().filter(|line| is_blank(line)).count();
-        for rows in 1..=60 {
-            let lines = shown(width, rows);
-            let fits = lines.len() <= usize::from(rows);
-            assert!(fits || lines == whole, "{rows} rows at {width}");
-            // Space between the switches goes before a heading.
-            let titled = lines[0].text() == "Vapor defaults";
-            let spaced = spaces(&lines) == spaces(&whole);
-            assert!(!titled || spaced, "{rows} rows at {width}");
-        }
-    }
-}
-
-#[test]
-fn beside_a_short_list_the_words_about_later_get_a_row() {
-    let mut home = sample::defaults();
-    home.settings.quality = None;
-    home.settings.rows.truncate(1);
-    let shown = rows(&asked(&home), &home);
-    let all = [
-        "[✓] Claim usage resets  Free ones only, never paid ones.",
-        "> Keep these   Enter keeps them.",
-        LATER,
-    ];
-    assert_eq!(shown[2..], all);
+    // Terminals of 54 by 24 and of 80 by 24 leave 19 rows for it.
+    assert_eq!(shown(50, 19), 19);
+    assert_eq!(shown(76, 19), 13);
+    // The narrower one has space between the switches where there is room, and in a lower pane
+    // it scrolls. No sentence goes away.
+    assert_eq!(shown(50, 23), 19);
+    assert_eq!(shown(50, 24), 24);
+    assert_eq!(shown(50, 5), 19);
 }
 
 // [settings.first-run] [screen.guard]
@@ -933,13 +936,17 @@ fn the_button_counts_with_the_price_and_an_item_without_it() {
         let words = words.join(" ");
         let words: Vec<_> = words.split_whitespace().collect();
         let words = words.join(" ");
-        assert!(
-            words.ends_with("] Summarize sessions Session text goes to Claude, Codex, or Antigravity, at most 20 cents a day."),
-            "{words}"
-        );
+        let mut price = "] Summarize sessions Session text goes to Claude, Codex, or Antigravity, \
+                         at most 20 cents a day."
+            .to_owned();
+        if width < 48 {
+            // On a phone the last row of the screen has no room for this.
+            price += " For titles and chapters, within your plans.";
+        }
+        assert!(words.ends_with(&price), "{words}");
         // A tap on the item doesn't wait for the button, which can be out of view.
         let button = others.last().unwrap();
-        assert!(button.text().starts_with(" Keep these "));
+        assert_eq!(button.text().trim(), "Keep these");
         assert!(others.iter().all(|line| is_blank(line) || line == button));
     }
 }

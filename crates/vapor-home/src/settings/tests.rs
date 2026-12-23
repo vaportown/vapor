@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::fit;
 use crate::layout::is_blank;
 use crate::sample;
 use proptest::prelude::*;
@@ -40,8 +41,8 @@ fn all(settings: &Settings) -> List {
     List::of(&ALL, settings, &Chosen::default())
 }
 
-fn rows(list: &List, width: u16, room: usize) -> Rows {
-    let cx = Cx {
+fn cx(width: u16) -> Cx {
+    Cx {
         width,
         rows: 60,
         room: None,
@@ -51,8 +52,12 @@ fn rows(list: &List, width: u16, room: usize) -> Rows {
         focused: true,
         now: 0,
         utc_offset: 0,
-    };
-    list.rows(&cx, room)
+    }
+}
+
+/// The list as Settings shows it in this much room.
+fn rows(list: &List, width: u16, room: usize) -> Rows {
+    list.rows(&cx(width), room, true)
 }
 
 /// The rows of this item.
@@ -72,15 +77,25 @@ fn text(lines: &[Line]) -> String {
 /// The mark and the name of each item in these rows. `>` has the highlight.
 pub(crate) fn listed(rows: &[Line]) -> Vec<String> {
     let named = rows.iter().filter_map(|line| {
-        let Some(Piece::Text { text, .. }) = line.left.first() else {
+        let [
+            Piece::Text { text: mark, .. },
+            Piece::Text { text: name, .. },
+            ..,
+        ] = &line.left[..]
+        else {
             return None;
         };
-        let marks = ["(•) ", "( ) ", "[✓] ", "[ ] "];
-        let named = marks.iter().any(|mark| text.starts_with(mark));
-        let mark = if line.marked { "> " } else { "" };
-        named.then(|| format!("{mark}{text}"))
+        let named = ["(•)", "( )", "[✓]", "[ ]"].contains(&mark.as_str());
+        let on = if line.marked { "> " } else { "" };
+        named.then(|| format!("{on}{mark}{name}"))
     });
     named.collect()
+}
+
+/// What the last row of the screen says in a column of this width.
+pub(crate) fn foot(foot: Foot, width: u16) -> String {
+    let line = fit::line(foot.left, foot.right, width + 2);
+    line.text().trim().to_owned()
 }
 
 /// The words of these pieces with their tone.
@@ -106,28 +121,22 @@ fn settings_has_each_of_them_once() {
 fn a_sentence_stands_beside_its_name_or_under_it() {
     let settings = with(|settings| set(settings, Setting::ContinueTurns, false, None));
     let list = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
-    assert_eq!(
-        text(&rows(&list, 75, 18).lines),
-        "\
+    // Each has one row, except for who reads the text and what that costs.
+    let beside = "\
 Model quality for new sessions     Best uses up your limits sooner.
 (•) Best                           Opus and Astra max, Neon xhigh.
 ( ) Balanced                       Opus, Astra, and Neon at medium.
 
 Vapor does these without asking.
 [✓] Claim usage resets             Free ones only, never paid ones.
-
-[✓] Approve routine permissions    Pushes and deploys go through. Money,
-                                   secrets, and big deletions need you.
-
-[ ] Continue incomplete turns      After an error, a limit, or an answer
-                                   that leaves requested work undone.
-
-[✓] Switch logins at usage limits  The conversation goes along, also to
-                                   another client.
-
+[✓] Approve routine permissions    Pushes and deploys go through.
+[ ] Continue incomplete turns      After errors, limits, or early stops.
+[✓] Switch logins at usage limits  The conversation can go to any client.
 [✓] Summarize sessions             Session text goes to Claude, Codex, or
-                                   Antigravity, at most 20 cents a day."
-    );
+                                   Antigravity, at most 20 cents a day.";
+    for room in [0, 11, TALL] {
+        assert_eq!(text(&rows(&list, 75, room).lines), beside);
+    }
     // The models are short, so they still stand beside their words here.
     let under = "\
 Model quality for new sessions
@@ -136,16 +145,18 @@ Best uses up your limits sooner.
 ( ) Balanced  Opus, Astra, and Neon at medium.
 
 Vapor does these without asking.
-
 [✓] Claim usage resets
     Free ones only, never paid ones.
-
 [✓] Approve routine permissions
-    Pushes and deploys go through. Money,
-    secrets, and big deletions need you.
-";
-    let shown = text(&rows(&list, 57, TALL).lines);
-    assert!(shown.starts_with(under), "{shown}");
+    Pushes and deploys go through.
+[ ] Continue incomplete turns
+    After errors, limits, or early stops.
+[✓] Switch logins at usage limits
+    The conversation can go to any client.
+[✓] Summarize sessions
+    Session text goes to Claude, Codex, or
+    Antigravity, at most 20 cents a day.";
+    assert_eq!(text(&rows(&list, 50, 17).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
 Model quality for new sessions
@@ -161,6 +172,8 @@ Vapor does these without asking.
 
 [✓] Claim usage resets
     Free ones only, never paid ones.
+    Claimed at a limit, or before
+    they expire.
 
 [✓] Approve routine permissions
     Pushes and deploys go through.
@@ -185,15 +198,16 @@ limits sooner.
     let wrapped = "
 [✓] Switch logins at usage
     limits
-    The conversation goes
-    along, also to
-    another client.
+    The conversation can
+    go to any client. The
+    same client's logins
+    come first.
 ";
     assert!(shown.contains(wrapped), "{shown}");
 }
 
 #[test]
-fn each_sentence_is_short_from_eighty_columns_on_and_never_ends_with_a_word_alone() {
+fn each_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_alone() {
     let mut settings = sample::quiet().settings;
     for others in [true, false] {
         set(&mut settings, Setting::OtherClients, others, None);
@@ -202,13 +216,15 @@ fn each_sentence_is_short_from_eighty_columns_on_and_never_ends_with_a_word_alon
             let list = all(&settings);
             for width in 27..=140 {
                 let Rows { lines, at, .. } = rows(&list, width, TALL);
-                for (n, first) in at.iter().enumerate() {
-                    let own = lines[*first..].iter();
-                    let own = own.take_while(|line| line.key == list.items[n].what.name());
+                for (item, first) in list.items.iter().zip(at) {
+                    let own = lines[first..].iter();
+                    let own = own.take_while(|line| line.key == item.what.name());
                     let own: Vec<_> = own.collect();
                     let last = own.last().unwrap().text();
                     assert!(last.trim().contains(' '), "{last} at {width}");
-                    assert!(width < 75 || own.len() <= 2, "{last} at {width}");
+                    let summaries = item.what == What::Switch(Setting::SummarizeSessions);
+                    let most = 1 + usize::from(summaries);
+                    assert!(width < 75 || own.len() == most, "{last} at {width}");
                 }
                 let heading = lines.iter().take_while(|line| line.key == "list");
                 let heading: Vec<_> = heading.map(Line::text).collect();
@@ -221,42 +237,112 @@ fn each_sentence_is_short_from_eighty_columns_on_and_never_ends_with_a_word_alon
 }
 
 #[test]
-fn space_goes_first_where_it_tells_the_most() {
+fn under_the_names_the_list_uses_the_room_there_is() {
     let settings = sample::quiet().settings;
-    let list = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
-    let blanks = |rows: &Rows| {
-        let lines = rows.lines.iter().enumerate();
-        let blank = lines.filter(|(_, line)| is_blank(line));
-        blank.map(|(n, _)| n).collect::<Vec<_>>()
-    };
-    let used = rows(&list, 75, 13);
-    assert_eq!((used.lines.len(), used.spare), (13, 0));
-    for (room, space, spare) in [
-        (13, vec![], 0),
-        // Between the quality and the switches.
-        (14, vec![3], 0),
-        // Between the switches, and only between all of them.
-        (17, vec![3], 0),
-        (18, vec![3, 6, 9, 12, 15], 0),
-        // Under the words above them.
-        (19, vec![3, 5, 7, 10, 13, 16], 0),
-        (22, vec![3, 5, 7, 10, 13, 16], 3),
+    let five = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
+    let list = all(&settings);
+    let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
+    for (room, used, blank, short) in [
+        (60, 28, 8, false),
+        (28, 28, 8, false),
+        (27, 21, 1, false),
+        (21, 21, 1, false),
+        (20, 15, 1, true),
+        // Fewer have to scroll.
+        (4, 15, 1, true),
     ] {
-        let rows = rows(&list, 75, room);
-        assert_eq!((blanks(&rows), rows.spare), (space, spare), "{room}");
-        assert!(rows.lines.len() <= room);
+        let rows = rows(&list, 50, room);
+        let shown = (rows.lines.len(), blanks(&rows), rows.short);
+        assert_eq!(shown, (used, blank, short), "{room}");
     }
-    // One that scrolls anyway has all of it.
-    for (width, room) in [(75, 12), (37, 12), (37, TALL)] {
-        let rows = rows(&list, width, room);
-        assert!(rows.spare > TALL, "{room} at {width}");
-        assert!(is_blank(&rows.lines[rows.at[3] - 1]));
+    // The button of the first run is a yes to all of the sentences, so none may go.
+    for (room, used) in [(22, 22), (21, 17), (17, 17), (4, 17)] {
+        let rows = five.rows(&cx(50), room, false);
+        assert_eq!((rows.lines.len(), rows.short), (used, false), "{room}");
+    }
+
+    // What nobody may miss has its place in the shortest one, too.
+    let shortest = "\
+Model quality for new sessions
+(•) Best      Opus and Astra max, Neon xhigh.
+( ) Balanced  Opus, Astra, and Neon at medium.
+
+Vapor does these without asking.
+[✓] Claim usage resets
+[✓] Approve routine permissions
+    Pushes and deploys go through.
+[✓] Continue incomplete turns
+[✓] Switch logins at usage limits
+  [✓] Also switch to another client
+[✓] Summarize sessions
+    Session text goes to Claude, Codex, or
+    Antigravity, at most 20 cents a day.
+[✓] Renew sign-ins";
+    assert_eq!(text(&rows(&list, 50, 0).lines), shortest);
+    let told = with(|settings| {
+        set(settings, Setting::ClaimResets, false, Some(FIXED));
+        settings.quality.as_mut().unwrap().saved = Some("Opus high".into());
+    });
+    let shown = text(&rows(&all(&told), 50, 0).lines);
+    for words in ["You saved Opus high.", "VAPOR_AUTO_SWITCH_SLOT"] {
+        assert!(shown.contains(words), "{shown}");
     }
     // Without the quality there is nothing to keep apart.
     let alone = with(|settings| settings.quality = None);
     let list = List::of(&[Setting::ClaimResets], &alone, &Chosen::default());
     let rows = rows(&list, 75, 2);
-    assert_eq!((rows.at, rows.lines.len(), rows.spare), (vec![1], 2, 0));
+    assert_eq!((rows.at, rows.lines.len()), (vec![1], 2));
+}
+
+#[test]
+fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
+    let settings = sample::quiet().settings;
+    let list = all(&settings);
+    let said = |what: What, short: bool, width: u16| {
+        foot(item(&list, what).foot(short, &cx(width)), width)
+    };
+    let of = |setting, short, width| said(What::Switch(setting), short, width);
+    // Whatever the list shows, both together have every word about a switch.
+    for setting in ALL {
+        let item = item(&list, What::Switch(setting));
+        for width in [50, 75, 100] {
+            let row = of(setting, false, width);
+            assert!(row.starts_with(&item.more), "{row} at {width}");
+            let does = if width == 50 {
+                "↵ off"
+            } else {
+                "Enter turn off"
+            };
+            assert!(row.ends_with(does), "{row} at {width}");
+            // It stays one row, with space between the two.
+            assert!(row.contains(&format!("{}  ", item.more)), "{row}");
+        }
+    }
+    let approve = Setting::ApprovePermissions;
+    let money = "Money, secrets, and big deletions need you.";
+    assert_eq!(of(approve, false, 75), format!("{money}  Enter turn off"));
+    // The shortest list has this one's sentence, and not the sentence of the next.
+    assert_eq!(of(approve, true, 50), format!("{money}  ↵ off"));
+    let turns = of(Setting::ContinueTurns, true, 50);
+    assert_eq!(turns, "After errors, limits, or early stops.  ↵ off");
+    // A phone has no room for the words, and its list has them.
+    assert_eq!(of(approve, false, 37), "↵ off");
+    let phone = lines(&list, 37, What::Switch(approve));
+    let phone = phone.iter().map(Line::text).collect::<Vec<_>>().join(" ");
+    let phone = phone.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(phone.ends_with(money), "{phone}");
+
+    let [best, balanced] = Quality::ALL.map(What::Quality);
+    assert_eq!(
+        said(balanced, false, 50),
+        "Your limits last longer.  ↵ choose"
+    );
+    let chosen = "The strongest models at their top level.";
+    assert_eq!(said(best, false, 75), chosen);
+    // Enter does nothing there. Without any words, the prompt's would stand in the row.
+    let phone = item(&list, best).foot(false, &cx(37));
+    assert_eq!(foot(phone.clone(), 37), "");
+    assert_ne!(phone, Foot::default());
 }
 
 #[test]
@@ -280,15 +366,12 @@ fn nothing_moves_when_somebody_chooses() {
                 (row.best, row.balanced) = (best.into(), balanced.into());
                 (row.saved, row.note) = (saved.map(str::to_owned), note.map(str::to_owned));
             });
-            for width in 27..=140 {
-                let at = |chosen: &Chosen| rows(&List::of(&ALL, &settings, chosen), width, TALL).at;
+            for (width, room) in (27..=140).flat_map(|width| [(width, TALL), (width, 21)]) {
+                let at = |chosen: &Chosen| rows(&List::of(&ALL, &settings, chosen), width, room).at;
                 let before = at(&Chosen::default());
                 for quality in Quality::ALL {
-                    assert_eq!(
-                        at(&choose(quality)),
-                        before,
-                        "{saved:?} {note:?} at {width}"
-                    );
+                    let now = at(&choose(quality));
+                    assert_eq!(now, before, "{saved:?} {note:?} at {width}");
                 }
             }
         }
@@ -368,32 +451,72 @@ fn switching_says_whether_it_can_go_to_another_client() {
     let which = What::Switch(Setting::SwitchLogins);
     let says = |settings: &Settings, chosen: &Chosen| {
         let list = List::of(&[Setting::SwitchLogins], settings, chosen);
-        item(&list, which).says.clone()
+        let Item { says, more, .. } = item(&list, which);
+        format!("{says} {more}")
     };
     let settings = sample::quiet().settings;
     let mut chosen = Chosen::default();
     assert_eq!(says(&settings, &chosen), TO_CLIENTS);
     let off = with(|settings| set(settings, Setting::OtherClients, false, None));
-    assert_eq!(says(&off, &chosen), Setting::SwitchLogins.says());
+    assert_eq!(says(&off, &chosen), ONE_CLIENT);
     // Also when the person chose that a moment ago.
     chosen.to.insert(Setting::OtherClients, false);
-    assert_eq!(says(&settings, &chosen), Setting::SwitchLogins.says());
+    assert_eq!(says(&settings, &chosen), ONE_CLIENT);
 }
 
 #[test]
 fn what_nobody_expects_stands_out_while_it_is_so() {
     let approve = Setting::ApprovePermissions;
-    let bright = |on, fixed, room| {
+    let bright = |on, fixed, room, look| {
         let list = all(&with(|settings| set(settings, approve, on, fixed)));
-        let says = item(&list, What::Switch(approve)).says(room).concat();
+        let says = item(&list, What::Switch(approve)).says(room, look).concat();
         let says = words(&says).into_iter();
         let bright = says.filter(|(tone, _)| *tone == Tone::Text);
         bright.map(|(_, words)| words).collect::<Vec<_>>().join(" ")
     };
-    for room in [23, 33, 38, 44] {
-        assert_eq!(bright(true, None, room), "Pushes and deploys go through.");
-        assert_eq!(bright(false, None, room), "");
-        assert_eq!(bright(true, Some(FIXED), room), "");
+    for look in [Look::Whole, Look::Airy, Look::Close, Look::Short] {
+        for room in [23, 33, 38, 44] {
+            let shown = bright(true, None, room, look);
+            assert_eq!(shown, "Pushes and deploys go through.");
+            assert_eq!(bright(false, None, room, look), "");
+            assert_eq!(bright(true, Some(FIXED), room, look), "");
+        }
+    }
+}
+
+#[test]
+fn a_mark_is_green_when_on_and_amber_when_it_is_not_the_default() {
+    let settings = with(|settings| {
+        set(settings, Setting::ContinueTurns, false, None);
+        set(settings, Setting::RenewSignIns, false, Some(FIXED));
+    });
+    let mark = |chosen: &Chosen, what| {
+        let list = List::of(&ALL, &settings, chosen);
+        let name = item(&list, what).name(TALL).concat();
+        let [(tone, mark), _] = words(&name)[..] else {
+            panic!("{name:?}");
+        };
+        (tone, mark.to_owned())
+    };
+    let [best, balanced] = Quality::ALL.map(What::Quality);
+    let none = Chosen::default();
+    let other = choose(Quality::Balanced);
+    for (chosen, what, tone, sign) in [
+        (&none, What::Switch(Setting::ClaimResets), Tone::Good, "[✓]"),
+        (
+            &none,
+            What::Switch(Setting::ContinueTurns),
+            Tone::Changed,
+            "[ ]",
+        ),
+        // Nobody can choose this one here.
+        (&none, What::Switch(Setting::RenewSignIns), Tone::Dim, "[ ]"),
+        (&none, best, Tone::Good, "(•)"),
+        (&none, balanced, Tone::Dim, "( )"),
+        (&other, best, Tone::Dim, "( )"),
+        (&other, balanced, Tone::Changed, "(•)"),
+    ] {
+        assert_eq!(mark(chosen, what), (tone, sign.to_owned()), "{what:?}");
     }
 }
 
@@ -426,17 +549,20 @@ fn another_client_stands_under_the_switch_it_needs_and_is_dim_without_it() {
         assert_eq!(list.items[at.unwrap() - 1].what.name(), "switch-logins");
         lines(&list, 48, which)
     };
-    let name = "[✓] Also switch to another client";
+    let name = " Also switch to another client";
     let on = shown(&sample::quiet().settings);
     assert_eq!(on[0].indent, 2);
-    assert_eq!(words(&on[0].left), [(Tone::Text, name)]);
+    assert_eq!(
+        words(&on[0].left),
+        [(Tone::Good, "[✓]"), (Tone::Text, name)]
+    );
     assert_eq!(on[1].text(), "When one client's logins are used up.");
     // It keeps its own value, and says what it waits for.
     let off = shown(&with(|settings| {
         set(settings, Setting::SwitchLogins, false, None);
     }));
     assert_eq!(off[0].indent, 2);
-    assert_eq!(words(&off[0].left), [(Tone::Dim, name)]);
+    assert_eq!(words(&off[0].left), [(Tone::Dim, "[✓]"), (Tone::Dim, name)]);
     assert_eq!(off[1].text(), "Only while the switch above is on.");
 }
 
@@ -469,7 +595,7 @@ Vapor does these without asking.
     );
     let before = chosen.clone();
     for item in &list.items[..3] {
-        assert_eq!(item.enter(), "");
+        assert_eq!(foot(item.foot(false, &cx(48)), 48), super::FIXED);
         chosen.turn(item);
     }
     assert_eq!(chosen, before);
@@ -497,19 +623,27 @@ fn enter_does_to_an_item_what_the_words_say() {
         let of = |chosen: &Chosen| {
             let list = List::of(&ALL, &settings, chosen);
             let item = item(&list, what);
-            (item.enter(), item.clone())
+            let does = Foot {
+                left: Vec::new(),
+                ..item.foot(false, &cx(75))
+            };
+            (foot(does, 75), item.clone())
         };
         let (says, item) = of(&chosen);
         chosen.turn(&item);
         (says, of(&chosen).1.on)
     };
     // The chosen quality has nothing to do.
-    assert_eq!(enter(best), ("", true));
-    assert_eq!(enter(balanced), ("Enter chooses it.", true));
-    assert_eq!(enter(balanced), ("", true));
-    assert_eq!(enter(best), ("Enter chooses it.", true));
-    assert_eq!(enter(claim), ("Enter turns it off.", false));
-    assert_eq!(enter(claim), ("Enter turns it on.", true));
+    for (what, says, on) in [
+        (best, "", true),
+        (balanced, "Enter choose", true),
+        (balanced, "", true),
+        (best, "Enter choose", true),
+        (claim, "Enter turn off", false),
+        (claim, "Enter turn on", true),
+    ] {
+        assert_eq!(enter(what), (says.to_owned(), on));
+    }
 
     // What was chosen last counts.
     let mut later = Chosen::default();
@@ -563,14 +697,23 @@ proptest! {
             prop_assert!(cells <= usize::from(width), "{} at {width}", line.text());
         }
         // The mark, the name, and the sentence of each. A long word can go on in the next row.
-        let mut whole = vec![quality_heading(), list.about[0].clone()];
+        // What the list leaves out stands in the last row of the screen.
+        let mut whole = vec![quality_heading()];
+        if !rows.short || fixed || saved {
+            whole.push(list.about[0].clone());
+        }
         for (n, item) in list.items.iter().enumerate() {
             if n == 2 {
                 whole.push(SWITCHES.into());
             }
             let name = item.name(usize::MAX).concat();
             whole.extend(words(&name).into_iter().map(|(_, name)| name.to_owned()));
-            whole.push(item.says.clone());
+            if !rows.short || item.must {
+                whole.push(item.says.clone());
+            }
+            if width < 48 && !item.fixed && matches!(item.what, What::Switch(_)) {
+                whole.push(item.more.clone());
+            }
         }
         let without_spaces = |text: &str| text.split_whitespace().collect::<String>();
         let shown = rows.lines.iter().map(Line::text).collect::<String>();

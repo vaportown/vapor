@@ -719,49 +719,59 @@ fn set(setting: Setting, on: bool) -> HomeRequest {
 // [settings.now]
 #[test]
 fn the_settings_take_the_place_of_the_logins() {
-    let (home, pane) = (busy(), cx(48));
+    let (home, pane) = (busy(), cx(50));
     let mut part = settings(&home, &pane);
+    // In a pane of 24 rows, each has one, and two sentences that nobody may miss.
     assert_eq!(
         text(&part.lines(&home, &pane)),
-        " Settings  Changes count at once.   Esc closes
-
- Model quality for new sessions
- Best uses up your limits sooner.
+        " Model quality for new sessions
 >(•) Best      Opus and Astra max, Neon xhigh.
  ( ) Balanced  Opus, Astra, and Neon at medium.
 
  Vapor does these without asking.
-
  [✓] Claim usage resets
-     Free ones only, never paid ones.
-
  [✓] Approve routine permissions
-     Pushes and deploys go through. Money,
-     secrets, and big deletions need you.
-
+     Pushes and deploys go through.
  [✓] Continue incomplete turns
-     After an error, a limit, or an answer that
-     leaves requested work undone.
-
  [✓] Switch logins at usage limits
-     The conversation goes along, also to
-     another client.
-
    [✓] Also switch to another client
-       When one client's logins are used up.
-
  [✓] Summarize sessions
      Session text goes to Claude, Codex, or
      Antigravity, at most 20 cents a day.
-
- [✓] Renew sign-ins
-     Signs in to Claude again before a sign-in
-     ends, with Vapor Browser."
+ [✓] Renew sign-ins"
     );
-    // A phone has no room beside the name of the page.
-    let phone = text(&part.lines(&home, &cx(37)));
-    let start = " Settings   Close\n Changes count at once.\n\n Model quality for new sessions\n";
-    assert!(phone.starts_with(start), "{phone}");
+    // The heading says how they work, and the last row what the highlighted one does.
+    let heading = |width: u16| {
+        let head = part.head(&home, &cx(width)).unwrap();
+        let name = Token::new(Tone::Name, head.name);
+        let words = Foot {
+            left: [name].into_iter().chain(head.left).collect(),
+            right: head.right,
+        };
+        crate::settings::tests::foot(words, Head::room(width) - 2)
+    };
+    let words = "Settings · Changes count at once  Esc close";
+    assert_eq!(heading(50), words);
+    assert_eq!(heading(37), "Settings  Esc close");
+    let foot = |part: &Usage, cx: &Cx| crate::settings::tests::foot(part.foot(&home, cx), cx.width);
+    assert_eq!(
+        foot(&part, &pane),
+        "The strongest models at their top level."
+    );
+    press(&mut part, &home, &pane, &[Code::Down, Code::Down]);
+    assert_eq!(
+        foot(&part, &pane),
+        "Free ones only, never paid ones.  ↵ off"
+    );
+    // With more rows, the list has that sentence itself, and the last row goes on from there.
+    let more = Cx { rows: 21, ..pane };
+    assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
+    let then = "Claimed at a limit, or before they expire.  ↵ off";
+    assert_eq!(foot(&part, &more), then);
+    // The logins have neither.
+    let logins = Usage::default();
+    assert_eq!(logins.head(&home, &pane), None);
+    assert_eq!(logins.foot(&home, &pane), Foot::default());
     // Esc and the heading go back to the pill that opened them.
     let back = |part: &Usage| {
         let lines = part.lines(&home, &pane);
@@ -776,8 +786,8 @@ fn the_settings_take_the_place_of_the_logins() {
     assert_eq!(press(&mut part, &home, &pane, &[Code::Esc]), Did::Done);
     back(&part);
     let mut part = settings(&home, &pane);
-    let top = part.lines(&home, &pane).swap_remove(0);
-    part.tap(&top.tap.unwrap(), &home, &pane);
+    let tap = part.head(&home, &pane).unwrap().tap.unwrap();
+    part.tap(&tap, &home, &pane);
     back(&part);
     // Esc closes one thing after the other.
     let mut part = Usage {
@@ -998,17 +1008,24 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         let blank = lines.iter().filter(|line| is_blank(line)).count();
         (lines.len(), blank)
     };
-    // One after the heading, one after the quality, one under the words above the switches,
-    // and one between them. A list that scrolls has the same.
-    let all = (34, 9);
-    assert_eq!(rows(&cx(48)), all);
-    let small = |rows: u16| Cx { rows, ..cx(48) };
-    for (enough, fewer) in [(small(34), small(33)), (tall(48, 34), tall(48, 33))] {
-        assert_eq!(rows(&enough), all);
-        assert_eq!(rows(&fewer), (33, 8));
+    // One after the quality, one under the words above the switches, and one between them.
+    let (all, close, short) = ((28, 8), (21, 1), (15, 1));
+    let low = |rows: u16| Cx { rows, ..cx(48) };
+    for (pane, shown) in [
+        (low(60), all),
+        (low(28), all),
+        (low(27), close),
+        (low(21), close),
+        (low(20), short),
+        // Beside other parts, all of the sentences show. The others give way first.
+        (tall(48, 28), all),
+        (tall(48, 27), close),
+        (tall(48, 5), close),
+    ] {
+        assert_eq!(rows(&pane), shown, "{pane:?}");
     }
     // On a phone, each quality has space above it, too.
-    assert_eq!(rows(&cx(37)).1, 11);
+    assert_eq!(rows(&cx(37)).1, 10);
 }
 
 #[test]

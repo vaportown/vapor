@@ -115,20 +115,25 @@ impl Setting {
         }
     }
 
-    /// What Vapor does while it is on.
+    /// What Vapor does while it is on. The first sentence is enough by itself, because the
+    /// screen has room for only that one beside the name.
     pub const fn says(self) -> &'static str {
         match self {
-            Self::ClaimResets => "Free ones only, never paid ones.",
+            Self::ClaimResets => {
+                "Free ones only, never paid ones. Claimed at a limit, or before they expire."
+            }
             Self::ApprovePermissions => {
                 "Pushes and deploys go through. Money, secrets, and big deletions need you."
             }
             Self::ContinueTurns => {
-                "After an error, a limit, or an answer that leaves requested work undone."
+                "After errors, limits, or early stops. An early stop leaves requested work undone."
             }
             Self::SwitchLogins => "The conversation goes along to another of your logins.",
-            Self::OtherClients => "When one client's logins are used up.",
+            Self::OtherClients => {
+                "When one client's logins are used up. The next one gets recent turns and output."
+            }
             Self::RenewSignIns => {
-                "Signs in to Claude again before a sign-in ends, with Vapor Browser."
+                "For Claude, with Vapor Browser. Signs in again before a sign-in ends."
             }
             Self::SummarizeSessions => SummaryReaders::Claude.notice(),
             Self::SummarizeWithClaudeCodexAntigravity => {

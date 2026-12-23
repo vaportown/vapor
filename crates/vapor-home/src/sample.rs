@@ -108,6 +108,9 @@ pub fn rough() -> Home {
     let mut home = busy();
     let records = serde_json::from_str(include_str!("sample/rough.json"));
     home.recent = records.expect("the file has this shape");
+    if let Some(quality) = &mut home.settings.quality {
+        quality.saved = Some("Opus high".into());
+    }
     let changes = [
         (
             "s0",

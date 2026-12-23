@@ -170,12 +170,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("defaults", "defaults", "", "", ""),
         ("defaults-off", "defaults", "", "up space", ""),
         ("settings", "busy", "Settings", "", ""),
-        ("settings-off", "careful", "Settings", "down", ""),
+        ("settings-off", "careful", "Settings", "down down", ""),
+        ("settings-saved", "rough", "Settings", "", ""),
+        // Somebody who updates in the middle of their work.
+        ("defaults-busy", "update", "", "", ""),
     ];
     let both = [
         (40, 24, false),
         (40, 52, false),
         (40, 52, true),
+        (54, 24, false),
+        (54, 24, true),
+        (54, 40, false),
         (60, 40, false),
         (60, 40, true),
         (80, 24, false),
@@ -261,7 +267,7 @@ impl Shot {
         };
         Here {
             rex,
-            startup: if matches!(self.state.as_str(), "defaults" | "key") {
+            startup: if matches!(self.state.as_str(), "defaults" | "update" | "key") {
                 Startup::Automatic
             } else {
                 Startup::Install
@@ -287,6 +293,11 @@ impl Shot {
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "defaults" => (sample::defaults(), ""),
+            "update" => {
+                let mut home = sample::busy();
+                home.settings.confirmed = false;
+                (home, "")
+            }
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
         let mut parts = screen::parts();
@@ -304,7 +315,7 @@ impl Shot {
         screen.clock(sample::NOW, 0);
         screen.resize(self.cols, self.rows);
         screen.learned(0);
-        if self.state == "defaults" {
+        if matches!(self.state.as_str(), "defaults" | "update") {
             // Nobody is asked because of what an earlier screen has saved.
             screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
         }

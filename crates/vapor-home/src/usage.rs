@@ -10,13 +10,15 @@
 //! The last row adds a login and opens the settings, which take the place of the logins.
 
 use crate::curve;
+use crate::fit::Token;
 use crate::forecast::{self, Lasts, about, until, when};
 use crate::layout::is_blank;
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
 use crate::tiles;
 use crate::view::{
-    CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
+    CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Stick, Tap, Then, Tone,
+    age, cut, wrap,
 };
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
@@ -1016,41 +1018,20 @@ impl Usage {
         items.iter().position(on).unwrap_or(0)
     }
 
-    /// The settings. Their heading says how they work, because there is no button under them.
-    fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        const NAME: &str = "Settings";
-        const NOW: &str = "Changes count at once.";
-        let list = self.list(home);
-        let close = if cx.narrow() {
-            " Close "
-        } else {
-            " Esc closes "
-        };
-        let at = list.beside(cx.width).unwrap_or(NAME.len() + 2);
-        let beside = at + NOW.len() + 1 + close.len() <= usize::from(cx.width);
-        let mut left = vec![Piece::new(Tone::Title, NAME)];
-        if beside {
-            let space = at - NAME.len();
-            left.push(Piece::new(Tone::Dim, format!("{:space$}{NOW}", "")));
-        }
-        let top = Line {
-            stick: Stick::Top,
-            tap: Some(Tap("close".into())),
-            ..Line::new("settings", left)
-        };
-        let mut lines = vec![top.right(vec![Piece::tap(Tone::Dim, close, "close")])];
-        if !beside {
-            lines.push(Line::new("", vec![Piece::new(Tone::Dim, NOW)]));
-        }
-        lines.push(Line::blank());
-
+    /// The rows of the settings. While they have the column to themselves and it is low, the last
+    /// row of the screen has some of the sentences.
+    fn setting_rows(list: &List, cx: &Cx) -> settings::Rows {
         let room = usize::from(cx.room.unwrap_or(cx.rows));
-        let mut rows = list.rows(cx, room.saturating_sub(lines.len()));
+        list.rows(cx, room, cx.room.is_none())
+    }
+
+    fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        let list = self.list(home);
+        let mut rows = Self::setting_rows(&list, cx);
         if let Some(at) = rows.at.get(self.item(&list.items)) {
             rows.lines[*at].marked = cx.focused;
         }
-        lines.extend(rows.lines);
-        lines
+        rows.lines
     }
 
     /// Asks for the other value of a switch, or for this quality. The row shows it when the
@@ -1131,6 +1112,25 @@ impl Usage {
 }
 
 impl Part for Usage {
+    fn head(&self, _: &Home, _: &Cx) -> Option<Head> {
+        if self.step == Some(Step::Settings) {
+            // There is no button under them, so the heading says how they work.
+            let now = Token::new(Tone::Dim, "Changes count at once").or(10, "");
+            return Some(settings::head("Settings").left(vec![now]).tap("close"));
+        }
+        None
+    }
+
+    fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        if self.step == Some(Step::Settings) {
+            let list = self.list(home);
+            let item = list.items.get(self.item(&list.items));
+            let short = Self::setting_rows(&list, cx).short;
+            return item.map_or_else(Foot::default, |item| item.foot(short, cx));
+        }
+        Foot::default()
+    }
+
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         if self.step == Some(Step::Settings) {
             return self.settings(home, cx);
