@@ -4,7 +4,7 @@ Vapor is one terminal screen that runs in [Rex](https://www.superlogical.com/rex
 
 Each sentence below has a name. A test that proves one names it in a comment, such as `// [queue.answer-once]`, or starts its own name with it, such as `queue_answer_once_after_a_lost_reply`. `python3 scripts/spec.py` lists the sentences without a test. A change that makes a sentence false changes the sentence too.
 
-A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. OpenCode uses none, so Vapor never moves its sessions or answers their permission requests. A **judge** is a model, on another of your logins if one is ready, that says whether one request is safe. A **mission** is work that continues until you stop it. Its **manager** is a small program that wakes a model when something needs judgment.
+A **client** is the program that runs an agent: Claude Code, Codex, Antigravity, or OpenCode. A **login** is one AI subscription set up on this machine. OpenCode uses none, so Vapor never moves its sessions or answers their permission requests. A **judge** is a model, on another of your logins if one is ready, that says whether one request is safe. A **mission** is work that continues until you stop it. Its **manager** is a small program that wakes a model when something needs judgment. A **handoff** is a file that tells a new conversation what the old one did.
 
 ## The screen
 
@@ -88,8 +88,8 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Behind the screen
 
-- At a usage limit, a session goes on in the same pane with another login of its client that has room, unless you turned off switching logins. Its conversation goes along. Logins with the same model release and effort come first, and the pane says so when only less is left. `[limit.switch]`
-- When no login of its client has room, the session goes on in another client, unless you turned off switching logins or clients. There it runs the strongest model that the login has, at a matching effort or the next lower one. `[limit.other-client]`
+- At a usage limit, a session goes on in the same pane with another login of its client that has room, unless you turned off switching logins. Claude Code and Codex open the same conversation there. In Antigravity, or if that conversation doesn't open, the work goes on in a new one with a handoff. Logins with the same model release and effort come first, and the pane says so when only less is left. `[limit.switch]`
+- When no login of its client has room, the session goes on in another client, unless you turned off switching logins or clients. A new conversation starts there with a handoff. It runs the strongest model that the login has, at a matching effort or the next lower one. `[limit.other-client]`
 - When no eligible login has room, the session waits until one does. With switching off, it waits for its own login. `[limit.wait]`
 - Vapor stops the old client only after the new one is ready and the limit is confirmed again. If you type a draft in the meantime, Vapor cancels the switch and keeps the draft in the original session. `[limit.safe]`
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
