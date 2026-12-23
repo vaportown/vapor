@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 use vapor_proto::{AccountId, AccountRecord, HostId, ProviderKind, SessionId};
 use vapor_providers::rex_recovery::{Options, Replacement, Settings, reference};
 
+/// Removes this wrapper's record, unless a signal from elsewhere is ending the wrapper.
+fn clear(store: &Recovery, session: &SessionId) {
+    let _ = store.clear_own(session, std::process::id());
+}
+
 /// Rex Program Resume Protocol. Only the wrapper owns the record, even
 /// when its child uses the same terminal protocol.
 fn report(id: Option<&str>, pid: u32, time: u64, key: &str) -> String {
@@ -116,6 +121,10 @@ impl Recorder {
             moved: restored.and_then(|c| Some((c.conversation.clone(), c.replacement.clone()?))),
             earlier_terminal: None,
         };
+        let (marks, session) = (store.clone(), owner.session.clone());
+        crate::host_tty::on_end_signal(move |signal| {
+            let _ = marks.ended_by_signal(&session, std::process::id(), signal);
+        });
         let (tx, rx) = mpsc::channel();
         let (notify, ready) = mpsc::channel();
         let worker = std::thread::Builder::new()
@@ -235,7 +244,7 @@ fn record(
         match rx.recv_timeout(delay) {
             Ok(Change::Client(client_gen, client)) => {
                 if last.take().is_some() {
-                    let _ = store.clear(&owner.session);
+                    clear(&store, &owner.session);
                 }
                 generation = client_gen;
                 active = client;
@@ -276,7 +285,7 @@ fn record(
                 let _ = server(&owner.block, Some(&previous));
             }
         } else {
-            let _ = store.clear(&owner.session);
+            clear(&store, &owner.session);
         }
         let id = next.as_ref().map(|s| s.conversation.clone());
         if ready.send((generation, client.child, id)).is_err() {
@@ -284,7 +293,7 @@ fn record(
         }
         last = next;
     }
-    let _ = store.clear(&owner.session);
+    clear(&store, &owner.session);
 }
 
 fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpoint> {

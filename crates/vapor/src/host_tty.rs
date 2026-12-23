@@ -25,6 +25,15 @@ impl TermSize {
     pub const FALLBACK: Self = Self { rows: 24, cols: 80 };
 }
 
+/// What to write down when a signal other than a hangup ends this program. Rex closes a pane with a
+/// hangup, so another signal came from elsewhere, and nobody closed the session.
+pub(crate) fn on_end_signal(hook: impl Fn(i32) + Send + Sync + 'static) {
+    let _ = END_HOOK.set(Box::new(hook));
+}
+
+type EndHook = Box<dyn Fn(i32) + Send + Sync>;
+static END_HOOK: std::sync::OnceLock<EndHook> = std::sync::OnceLock::new();
+
 #[cfg(unix)]
 mod imp {
     use super::TermSize;
@@ -32,12 +41,23 @@ mod imp {
     use std::io::{self, Write};
     use std::mem::MaybeUninit;
     use std::os::fd::RawFd;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     // A stopped terminal can block a writer indefinitely. Keep the saved
     // line discipline reachable without waiting for the output lock.
     static SAVED: Mutex<Option<(RawFd, libc::termios)>> = Mutex::new(None);
     static MODES: Mutex<Option<TermModes>> = Mutex::new(None);
+
+    /// Set by a signal from elsewhere, before any thread hears of it.
+    static ENDING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+    pub fn wait_if_ending() {
+        let ending = || ENDING.get().is_some_and(|set| set.load(Ordering::SeqCst));
+        while ending() {
+            std::thread::park();
+        }
+    }
 
     /// Observe only bytes sent to the host. A replacement client can draw
     /// privately for some time before its keyboard and mouse modes take effect.
@@ -165,9 +185,25 @@ mod imp {
         }
     }
 
-    fn terminate(signal: i32) -> ! {
+    /// The hook writes to disk under a lock. Ending must not wait on it for long.
+    fn note_end(signal: i32) {
+        if signal == libc::SIGHUP {
+            return;
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().spawn(move || {
+            if let Some(hook) = super::END_HOOK.get() {
+                hook(signal);
+            }
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(std::time::Duration::from_millis(500));
+    }
+
+    fn terminate(signal: i32, later: impl Iterator<Item = i32>) -> ! {
         let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
         restore_attrs(&mut saved);
+        note_end(signal);
         // A full output queue must not prevent termination. Give the last
         // write and reset a bounded chance to drain before re-raising.
         let (done, wait) = std::sync::mpsc::channel();
@@ -176,11 +212,13 @@ mod imp {
             let _ = done.send(());
         });
         let _ = wait.recv_timeout(std::time::Duration::from_millis(200));
+        // The same kill may have taken the pane's shell first, and that hangup came before it.
+        later.for_each(note_end);
         let _ = signal_hook::low_level::emulate_default_handler(signal);
         std::process::exit(128 + signal);
     }
 
-    fn install_signal_restore() -> io::Result<()> {
+    pub(super) fn install_signal_restore() -> io::Result<()> {
         static INSTALL: OnceLock<Result<(), io::ErrorKind>> = OnceLock::new();
         INSTALL
             .get_or_init(|| {
@@ -193,11 +231,16 @@ mod imp {
                     libc::SIGINT,
                 ])
                 .map_err(|e| e.kind())?;
+                let ending = ENDING.get_or_init(Arc::default);
+                for signal in [libc::SIGTERM, libc::SIGQUIT, libc::SIGINT] {
+                    signal_hook::flag::register(signal, Arc::clone(ending))
+                        .map_err(|e| e.kind())?;
+                }
                 std::thread::Builder::new()
                     .name("terminal-restore".into())
                     .spawn(move || {
                         if let Some(signal) = signals.forever().next() {
-                            terminate(signal);
+                            terminate(signal, signals.pending());
                         }
                     })
                     .map_err(|e| e.kind())?;
@@ -295,6 +338,7 @@ mod imp {
     pub const STDIN_FD: i32 = 0;
     pub const STDOUT_FD: i32 = 1;
 
+    pub fn wait_if_ending() {}
     pub fn saved_attrs() -> Option<Vec<u8>> {
         None
     }
@@ -372,6 +416,12 @@ mod imp {
 /// A panic hook may call it without taking the terminal lock twice.
 pub fn restore_terminal() {
     imp::restore_saved();
+}
+
+/// Never returns while a signal from elsewhere ends this program. The same signal may have ended
+/// the client a moment before, and then the session didn't end by itself.
+pub(crate) fn wait_if_ending() {
+    imp::wait_if_ending();
 }
 
 /// Returns `true` when both stdin and stdout are attached to a terminal.
@@ -466,6 +516,45 @@ impl Drop for RawModeGuard {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    /// Rex closes a pane with a hangup. Every other signal is written down, and the session isn't
+    /// reported as ended. The signal ends the program, so each one gets a program of its own.
+    #[test]
+    fn a_signal_from_elsewhere_is_written_down_and_nothing_else_is_said() {
+        use std::os::unix::process::ExitStatusExt;
+        const ASKED: &str = "VAPOR_TEST_END_SIGNAL";
+        if let Ok(asked) = std::env::var(ASKED) {
+            let (signal, noted) = asked.split_once(' ').unwrap();
+            let (noted, said) = (noted.to_owned(), format!("{noted}.said"));
+            on_end_signal(move |signal| std::fs::write(&noted, signal.to_string()).unwrap());
+            imp::install_signal_restore().unwrap();
+            // SAFETY: `raise` only sends this program the signal.
+            unsafe { libc::raise(signal.parse().unwrap()) };
+            wait_if_ending();
+            std::fs::write(said, "ended").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+            let noted = home.path().join(signal.to_string());
+            let name = "a_signal_from_elsewhere_is_written_down_and_nothing_else_is_said";
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&format!("host_tty::tests::{name}"), "--exact"])
+                .env(ASKED, format!("{signal} {}", noted.display()))
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(ended.signal(), Some(signal));
+            let written = std::fs::read_to_string(&noted).ok();
+            let expected = (signal != libc::SIGHUP).then(|| signal.to_string());
+            assert_eq!(written, expected, "{signal}");
+            if signal != libc::SIGHUP {
+                assert!(!noted.with_extension("said").exists(), "{signal}");
+            }
+        }
+    }
 
     fn open_pty_pair() -> (std::fs::File, std::fs::File) {
         use std::os::fd::FromRawFd;
