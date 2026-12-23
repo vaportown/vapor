@@ -27,6 +27,8 @@ const DAY: Secs = 24 * HOUR;
 /// A session, and the program in its pane.
 struct Session {
     chat: bool,
+    /// The directory in which this worker actually started.
+    folder: Option<String>,
     doing: Doing,
     turn: Option<(String, String)>,
     turns: u32,
@@ -99,6 +101,7 @@ impl Session {
     fn new(chat: bool, now: Secs) -> Self {
         Self {
             chat,
+            folder: None,
             doing: Doing::Opening,
             turn: None,
             turns: 0,
@@ -122,6 +125,7 @@ impl Session {
     fn seen(&self, now: Secs) -> SeenSession {
         let silent = self.mute || self.doing != Doing::Working;
         SeenSession {
+            elsewhere: None,
             doing: self.doing.clone(),
             turn: self.turn.clone(),
             silent: if silent { now - self.since } else { 0 },
@@ -159,6 +163,18 @@ impl Mission {
         };
         self.log.push(entry);
         self.log.last_mut().expect("the entry")
+    }
+
+    fn permission(&mut self, at: Secs, session: &str) {
+        let key = format!("permission/{}", self.record.revision);
+        let entry = self.write(
+            at,
+            Author::Person,
+            EntryKind::Decision,
+            "The person allowed the permission request.".into(),
+        );
+        entry.session = Some(session.into());
+        entry.key = Some(key);
     }
 
     /// A rule waits for a minute or two to go by.
@@ -573,17 +589,43 @@ impl Week {
         let mission = &self.missions[i];
         let sessions = |mission: &Mission| -> BTreeMap<_, _> {
             let workers = mission.manager.workers.iter();
-            let all = workers.filter_map(|w| w.session.as_ref());
-            let all = all.chain(&mission.record.chat);
-            all.filter_map(|id| Some((id.clone(), self.sessions.get(id)?.seen(self.now))))
+            let all = workers.filter_map(Worker::observed_session);
+            let all = all.chain(mission.record.chat.as_deref());
+            all.filter_map(|id| Some((id.to_owned(), self.sessions.get(id)?.seen(self.now))))
                 .collect()
         };
-        let works = |(other, m): (usize, &Mission)| {
-            let near = other != i && !m.own && (m.active() || m.busy);
-            near && m.manager.works(&sessions(m))
-        };
+        let mut seen = sessions(mission);
+        let mut occupied = BTreeSet::new();
+        if !mission.own {
+            for (other, m) in self.missions.iter().enumerate() {
+                if other == i || m.own || !(m.active() || m.busy) {
+                    continue;
+                }
+                let observed = sessions(m);
+                for worker in m
+                    .manager
+                    .workers
+                    .iter()
+                    .filter(|w| w.uses_folder(&observed))
+                {
+                    let folder = worker
+                        .observed_session()
+                        .and_then(|id| self.sessions.get(id))
+                        .and_then(|s| s.folder.as_ref())
+                        .unwrap_or(&m.record.folder);
+                    occupied.insert(folder);
+                }
+            }
+            for (id, session) in &mut seen {
+                if let Some(folder) = &self.sessions[id].folder
+                    && folder != &mission.record.folder
+                {
+                    session.elsewhere = Some((folder.into(), occupied.contains(folder)));
+                }
+            }
+        }
         Seen {
-            sessions: sessions(mission),
+            sessions: seen,
             turn: mission.run.map(|(id, _)| id),
             room: self.room(&mission.manager),
             rex: self.rex <= self.now,
@@ -591,7 +633,7 @@ impl Week {
                 Folder::Own
             } else {
                 Folder::Shared {
-                    taken: self.missions.iter().enumerate().any(works),
+                    taken: occupied.contains(&mission.record.folder),
                 }
             },
             usual: Family::Opus,
@@ -622,26 +664,42 @@ impl Week {
     /// Looks at every mission and carries out what it asks for, until nothing is left. Says
     /// no when the daemon stopped in the middle of it.
     fn keeps(&mut self) -> Result<bool, String> {
-        let mut tried = BTreeSet::new();
+        let mut tried = Vec::new();
         for _ in 0..200 {
             let mut rests = true;
+            let mut refresh = 0;
+            let mut snapshots = Vec::with_capacity(self.missions.len());
             for i in 0..self.missions.len() {
                 let mut looks = 0;
-                while self.look(i, |view| view.look())? {
+                loop {
+                    let (changed, seen) = self.look(i, |view| view.look())?;
+                    if !changed {
+                        snapshots.push(seen);
+                        break;
+                    }
                     (rests, looks) = (false, looks + 1);
+                    // Only earlier missions were observed before this change.
+                    refresh = i;
                     if looks > 32 {
                         return Err(format!("m-{i} doesn't come to rest"));
                     }
                 }
             }
-            rests &= !self.groups()?;
-            for i in 0..self.missions.len() {
-                let seen = self.seen(i);
+            for (i, seen) in snapshots[..refresh].iter_mut().enumerate() {
+                *seen = self.seen(i);
+            }
+            // Groups and pending actions see the same state until something changes.
+            let mut current = !self.groups(&snapshots)?;
+            rests &= current;
+            for (i, seen) in snapshots.into_iter().enumerate() {
+                let seen = if current { seen } else { self.seen(i) };
                 for what in self.missions[i].view(&seen, self.now).todo() {
-                    if !tried.insert(format!("{what:?}")) {
+                    if tried.contains(&what) {
                         continue;
                     }
+                    tried.push(what.clone());
                     rests = false;
+                    current = false;
                     if self.faults && self.chance(1) {
                         self.stops();
                         return Ok(false);
@@ -652,7 +710,7 @@ impl Week {
                         return Ok(false);
                     }
                     if let Some((key, pane)) = news {
-                        self.look(i, |view| view.opened(&key, pane.clone()))?;
+                        self.look(i, |view| view.opened(&key, pane))?;
                     }
                 }
             }
@@ -663,23 +721,27 @@ impl Week {
         Err("the missions don't come to rest".into())
     }
 
-    fn look(&mut self, i: usize, rule: impl Fn(View) -> Option<Step>) -> Result<bool, String> {
-        if !self.missions[i].active() && !self.missions[i].busy {
-            return Ok(false);
-        }
+    fn look(
+        &mut self,
+        i: usize,
+        rule: impl FnOnce(View) -> Option<Step>,
+    ) -> Result<(bool, Seen), String> {
         let seen = self.seen(i);
-        match rule(self.missions[i].view(&seen, self.now)) {
-            Some(step) => self.store(i, step).map(|()| true),
-            None => Ok(false),
+        let mission = &self.missions[i];
+        if (mission.active() || mission.busy)
+            && let Some(step) = rule(mission.view(&seen, self.now))
+        {
+            self.store(i, step)?;
+            return Ok((true, seen));
         }
+        Ok((false, seen))
     }
 
-    fn groups(&mut self) -> Result<bool, String> {
+    fn groups(&mut self, seen: &[Seen]) -> Result<bool, String> {
         if self.missions.iter().all(|m| m.manager.group.is_none()) {
             return Ok(false);
         }
-        let seen: Vec<_> = (0..self.missions.len()).map(|i| self.seen(i)).collect();
-        let views = self.missions.iter().zip(&seen);
+        let views = self.missions.iter().zip(seen);
         let views = views.filter(|(m, _)| m.active() || m.busy);
         let views: Vec<_> = views.map(|(m, seen)| m.view(seen, self.now)).collect();
         let steps = group(&views);
@@ -711,8 +773,7 @@ impl Week {
         mission.busy = step.busy();
         mission.manager = manager;
         for line in step.lines {
-            let same = |e: &Entry| line.key.is_some() && e.key == line.key;
-            if mission.log.iter().any(same) {
+            if line.key.is_some() && mission.log.iter().any(|e| e.key == line.key) {
                 return Err(format!("the log has {:?} twice", line.key));
             }
             let entry = mission.write(now, line.author, line.kind, line.text);
@@ -800,10 +861,19 @@ impl Week {
             }
             Do::Type { session, key, .. } => {
                 let (hears, next) = (self.chance(85), now + self.within(1, 100));
-                let session = self.sessions.get_mut(&session)?;
-                let idle = matches!(session.doing, Doing::Idle { .. });
-                if self.typed.insert(key) && idle && hears {
-                    session.next = Some(next);
+                let target = self.sessions.get_mut(&session)?;
+                let idle = matches!(target.doing, Doing::Idle { .. });
+                let workers = &mut self.missions[i].manager.workers;
+                let tell = workers
+                    .iter_mut()
+                    .find(|w| w.session.as_ref() == Some(&session))
+                    .and_then(|w| w.tell.as_mut())
+                    .expect("a saved instruction");
+                assert_eq!(tell.key, key);
+                assert!(!tell.delivered, "a confirmed instruction went out again");
+                if self.typed.insert(key) && idle && (hears || !self.faults) {
+                    tell.delivered = true;
+                    target.next = Some(next);
                 }
                 None
             }
@@ -855,7 +925,13 @@ impl Week {
             _ => None,
         };
         let known = self.sessions.entry(id.clone());
-        let session = known.or_insert_with(|| Session::new(chat, now));
+        let session = known.or_insert_with(|| {
+            let mut session = Session::new(chat, now);
+            if !chat {
+                session.folder = Some(self.missions[i].record.folder.clone());
+            }
+            session
+        });
         session.stopped = false;
         session.does(Doing::Opening, now, None);
         if chat {
@@ -902,7 +978,7 @@ impl Week {
                 }
                 _ => self.answer(Vec::new()),
             };
-            self.look(i, |view| view.ended(id, outcome.clone()))?;
+            self.look(i, |view| view.ended(id, outcome))?;
         }
         Ok(())
     }
@@ -926,8 +1002,8 @@ impl Week {
     fn plan(&mut self, i: usize) -> Vec<Act> {
         let workers = &self.missions[i].manager.workers;
         let open = |stage: &Stage| matches!(stage, Stage::Open);
-        let open: Vec<_> = workers.iter().filter(|w| open(&w.stage)).collect();
-        let open: Vec<_> = open.into_iter().map(|w| w.name.clone()).collect();
+        let open = workers.iter().filter(|w| open(&w.stage));
+        let open: Vec<_> = open.map(|w| w.name.clone()).collect();
         let few = open.len() < 2;
         let mut acts = Vec::new();
         for session in open {
@@ -966,10 +1042,16 @@ impl Week {
         };
         let shared = self.missions.iter().filter(|m| !m.own);
         let workers = shared.flat_map(|m| &m.manager.workers);
-        let in_it: Vec<_> = workers.filter_map(|w| w.session.as_ref()).collect();
-        let in_it: Vec<_> = in_it.into_iter().filter(works).collect();
-        if in_it.len() > 1 {
-            return Err(format!("{in_it:?} work in one folder"));
+        let in_it = workers.filter_map(|w| w.session.as_ref());
+        let mut writing = BTreeMap::new();
+        for id in in_it.filter(works) {
+            let folder = self.sessions[id]
+                .folder
+                .as_ref()
+                .ok_or("a worker has no folder")?;
+            if let Some(other) = writing.insert(folder, id) {
+                return Err(format!("{other} and {id} work in {folder}"));
+            }
         }
         for m in &mut self.missions {
             let id = &m.record.id;
@@ -1098,6 +1180,236 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     week.run(3).map_err(|why| say(&week, why))?;
     week.recovered().map_err(|why| say(&week, why))?;
     Ok(week.kinds)
+}
+
+// [missions.stop]
+#[test]
+fn archiving_again_finds_a_chat_reopened_while_a_worker_was_closing() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.asks(0, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    let chat = "m-0-chat";
+    week.missions[0].record.status = Status::Archived;
+    week.look(0, |view| view.look())?;
+    assert!(
+        week.carries_out(
+            0,
+            Do::Close {
+                session: chat.into()
+            }
+        )
+        .is_none()
+    );
+    week.look(0, |view| view.look())?;
+    assert!(week.missions[0].busy);
+    assert!(!week.missions[0].manager.chat.closing);
+
+    // The person visits the chat and archives the mission again between looks.
+    week.missions[0].record.status = Status::Paused;
+    let session = week.sessions.get_mut(chat).unwrap();
+    session.alive = true;
+    session.stopped = false;
+    session.does(Doing::Idle { since: week.now }, week.now, None);
+    week.missions[0].record.status = Status::Archived;
+    week.keeps()?;
+    assert!(!week.sessions[chat].alive);
+    assert!(!week.sessions["m-0-w1"].alive);
+    assert!(!week.missions[0].busy);
+    Ok(())
+}
+
+// [missions.turn]
+#[test]
+fn a_withdrawal_cancels_only_earlier_asks_for_its_key() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.now += 120;
+    week.keeps()?;
+    let (turn, _) = week.missions[0].run.unwrap();
+    let ask = |key: &str| Act::Ask {
+        key: key.into(),
+        question: "Release today?".into(),
+        choices: Vec::new(),
+    };
+    let withdraw = |key: &str| Act::Withdraw { key: key.into() };
+    let answer = week.answer(vec![ask("a"), withdraw("b"), ask("b"), withdraw("a")]);
+    week.look(0, |view| view.ended(turn, answer))?;
+    let questions = &week.missions[0].questions;
+    assert_eq!(questions.len(), 1);
+    assert!(questions.contains_key("b"));
+    Ok(())
+}
+
+#[test]
+fn a_failed_replay_keeps_the_folder_of_a_worker_rex_already_accepted() -> Result<(), String> {
+    for retry in [false, true] {
+        let mut week = Week::new(9, true);
+        week.faults = false;
+        let id = "m-3-w1";
+        week.asks(3, &start());
+        if retry {
+            week.keeps()?;
+            week.now += 5;
+            week.happens()?;
+            week.keeps()?;
+            let worker = week.sessions.get_mut(id).unwrap();
+            worker.alive = false;
+            worker.does(
+                Doing::Closed(How::Crashed("signal 9".into())),
+                week.now,
+                None,
+            );
+        }
+        week.look(3, |view| view.look())?;
+        let seen = week.seen(3);
+        let open = week.missions[3].view(&seen, week.now).todo().pop().unwrap();
+        let (key, reply) = week.carries_out(3, open).unwrap();
+        assert_eq!(reply, Pane::Asked(id.into()));
+        // The daemon stops before storing the reply. On the first start
+        // the pane is still opening. On retry it is already at work.
+        week.stops();
+        week.daemon = week.now;
+        if retry {
+            week.now += 5;
+            week.happens()?;
+        }
+        week.asks(2, &start());
+        week.look(3, |view| {
+            view.opened(&key, Pane::Stuck("Git failed".into()))
+        })?;
+        // The other mission gets the first look after the failure.
+        assert_eq!(week.seen(2).folder, Folder::Shared { taken: true });
+        week.keeps()?;
+        week.now += 5;
+        week.happens()?;
+        week.keeps()?;
+        let worker = &week.missions[3].manager.workers[0];
+        assert_eq!(worker.stage, Stage::Open);
+        assert_eq!(worker.session.as_deref(), Some(id));
+        assert!(worker.owes && worker.tell.is_none());
+        assert_eq!(week.missions[2].manager.workers[0].stage, Stage::Queued);
+        week.check(5)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn moving_a_mission_leaves_its_first_worker_in_the_original_folder() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.asks(2, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    week.missions[2].record.folder = "/other".into();
+    week.asks(2, &start());
+    week.asks(3, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    assert_eq!(week.sessions["m-2-w2"].doing, Doing::Working);
+    assert_eq!(week.missions[3].manager.workers[0].stage, Stage::Queued);
+    week.check(5)?;
+    let first = week.sessions.get_mut("m-2-w1").unwrap();
+    first.alive = false;
+    first.does(Doing::Closed(How::Person), week.now, None);
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    assert_eq!(week.sessions["m-3-w1"].doing, Doing::Working);
+    week.check(5)
+}
+
+// [missions.turn]
+#[test]
+fn a_permission_decision_invalidates_a_pending_stop() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.keeps()?; // Set the first scheduled check before the chat hires a worker.
+    week.asks(0, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.missions[0].permission(week.now, "m-0-w1");
+    week.now += 31;
+    week.keeps()?;
+    assert!(week.missions[0].run.is_none());
+    week.sessions
+        .get_mut("m-0-w1")
+        .unwrap()
+        .does(Doing::Asking, week.now, None);
+    week.missions[0].write(
+        week.now,
+        Author::Person,
+        EntryKind::Message,
+        "Check progress.".into(),
+    );
+    week.now += 31;
+    week.keeps()?;
+    let (turn, _) = week.missions[0]
+        .run
+        .expect("a turn about the blocked worker");
+    let answer = week.answer(vec![Act::Stop {
+        session: "w1".into(),
+    }]);
+    week.missions[0].permission(week.now, "m-0-w1");
+    week.look(0, |view| view.ended(turn, answer))?;
+    assert_eq!(week.missions[0].manager.workers[0].stage, Stage::Open);
+    week.keeps()?;
+    assert!(week.sessions["m-0-w1"].alive);
+    Ok(())
+}
+
+// [missions.recover]
+#[test]
+fn a_follow_up_survives_an_unrelated_turn_and_finishes_only_once() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    let id = "m-0-w1";
+    week.asks(0, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.goes_on(id);
+    week.keeps()?;
+    week.asks(0, &tell("w1"));
+    week.look(0, |view| view.look())?;
+    let key = week.missions[0].manager.workers[0]
+        .tell
+        .as_ref()
+        .unwrap()
+        .key
+        .clone();
+    // The daemon stopped before queuing. The person starts a turn instead.
+    week.stops();
+    week.goes_on(id);
+    week.now = week.daemon;
+    week.keeps()?;
+    assert!(week.typed.is_empty());
+    week.goes_on(id);
+    week.keeps()?;
+    assert_eq!(week.typed, BTreeSet::from([key]));
+    // The wrapper delivers, the follow-up finishes, and Rex disappears
+    // before the next daemon sees any of them.
+    week.stops();
+    week.goes_on(id);
+    week.goes_on(id);
+    let session = week.sessions.get_mut(id).unwrap();
+    session.alive = false;
+    session.does(Doing::Closed(How::Lost), week.now, None);
+    week.now = week.daemon;
+    week.keeps()?;
+    let worker = &week.missions[0].manager.workers[0];
+    assert!(!worker.owes && worker.tell.is_none());
+    assert_eq!(worker.panes, 1);
+    Ok(())
 }
 
 #[test]

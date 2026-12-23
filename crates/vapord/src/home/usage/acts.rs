@@ -6,7 +6,7 @@
 use super::{No, Reply};
 use crate::events_v2::record_harness_changed;
 use crate::http::DEFAULT_HOLD_REASON;
-use crate::rex_link::{self, NewPane, Opened, OurGroup};
+use crate::rex_link::{self, Closes, NewPane, OurGroup};
 use crate::state::{DaemonState, PROBE_REPLY_WAIT, RemoveAccountStateError};
 use crate::tokens::Writer;
 use std::io;
@@ -141,14 +141,11 @@ async fn sign_in(state: &DaemonState, title: String, login: String) -> Result<()
             folder: state.effective_home_dir().to_string_lossy().into_owned(),
             command: state.rex_client().vapor_command(&command),
             instead: None,
+            closes: Closes::AfterSuccess,
         };
-        let opened = rex_link::open(&state, pane).await?;
+        let block = rex_link::open_sign_in(&state, pane).await?;
         drop(turn);
-        if let Opened::Pane { block, .. } = opened {
-            rex_link::appears(&state, &block).await;
-            rex_link::focus_sign_in(&state, &block).await?;
-        }
-        Ok::<_, No>(())
+        rex_link::focus_sign_in(&state, &block).await
     });
     let failed = |_| Err(No::new(Refusal::Failed, "Vapor couldn't open the sign-in."));
     opened.await.unwrap_or_else(failed)
@@ -240,6 +237,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_sign_in_reply_reuses_the_opening_key_and_confirms_the_pane() {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let first = fake.serve(groups(), |ask| {
+            if ask["run"] == "open" {
+                None
+            } else {
+                willing(ask)
+            }
+        });
+        until(&state, Rex::Connected).await;
+        let reconnect = async {
+            until(&state, Rex::Connecting).await;
+            let ours =
+                json!({"id":"made-Sessions", "name":"Sessions", "tabs":[tab("w-9", "b-new")]});
+            fake.serve(json!([groups()[0], ours]), |ask| {
+                let mut reply = willing(ask)?;
+                if ask["run"] == "focus" {
+                    reply["done"]["shown"] = true.into();
+                }
+                Some(reply)
+            })
+        };
+        let request = HomeRequest::AddLogin {
+            client: Client::Claude,
+        };
+        let (reply, second) = tokio::join!(carry_out(&state, request), reconnect);
+        assert_eq!(reply, HomeReply::Done);
+        let first = first.lock().unwrap();
+        let second = second.lock().unwrap();
+        let original = first.iter().find(|ask| ask["run"] == "open").unwrap();
+        let retry = second.iter().find(|ask| ask["run"] == "open").unwrap();
+        assert!(original["key"].is_string());
+        assert_eq!(original["key"], retry["key"]);
+        assert_eq!(original["group"], retry["group"]);
+        let focus = second.last().unwrap();
+        assert_eq!(focus["run"], "focus");
+        assert_eq!(focus["block"], "b-new");
+    }
+
+    #[tokio::test]
+    async fn two_unclear_answers_never_send_the_person_to_an_unconfirmed_sign_in() {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let rex = fake.serve(groups(), |ask| {
+            if ask["run"] == "open" {
+                Some(json!({"done":{}}))
+            } else {
+                willing(ask)
+            }
+        });
+        until(&state, Rex::Connected).await;
+        let reply = ask(&state, LoginAct::SignIn).await;
+        assert!(
+            matches!(reply, HomeReply::Refused { why: Refusal::Rex, ref say, .. }
+            if say.contains("couldn't tell") && say.contains("sign-in")),
+            "{reply:?}"
+        );
+        let asked = rex.lock().unwrap();
+        let mut opens = asked.iter().filter(|ask| ask["run"] == "open");
+        assert_eq!(opens.next().unwrap()["key"], opens.next().unwrap()["key"]);
+        assert!(opens.next().is_none());
+        assert!(!asked.iter().any(|ask| ask["run"] == "focus"));
+    }
+
+    #[tokio::test]
     async fn a_sign_in_opens_in_a_pane_and_comes_forward() {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;
@@ -270,6 +333,7 @@ mod tests {
             let asked = rex.lock().unwrap().clone();
             let open = asked.iter().find(|ask| ask["run"] == "open").unwrap();
             assert_eq!(open["title"], title);
+            assert_eq!(open["closes"], "after_success");
             let command: Vec<_> = open["command"].as_array().unwrap().iter().collect();
             assert_eq!(command[command.len() - 3..], ["harness", "login", login]);
             // The command refuses to run inside a session.

@@ -2,36 +2,53 @@
 # Steps of .github/workflows/lane.yml. Remove both before rex-first merges to main.
 set -euo pipefail
 out="${RUNNER_TEMP:?}/result.txt" part=${1:-}
-# Code that waits for another lane is unused for a while. The full CI still reports it.
 # These crates take longest to compile, so their tests get a job of their own.
 daemon=(vapord vapor-store)
+
+# One connection brings 15 to 80 MB/s, and eight at once several hundred.
+# Succeeds only when the file has the digest that GitHub names.
+download() { # artifact id, size, digest, file
+  local url i each=$(($2 / 8 + 1)) gets=()
+  url=$(curl -fsS -o /dev/null -w '%{redirect_url}' --config - "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" \
+    <<< "header = \"Authorization: Bearer $GH_TOKEN\"") || return 1
+  for i in {0..7}; do
+    gets+=(--next -fsS --retry 3 --retry-all-errors --speed-limit 500000 --speed-time 15
+      -r "$((i * each))-$(((i + 1) * each - 1))" -o "$4.$i" "$url")
+  done
+  curl --parallel --parallel-immediate "${gets[@]:1}" && cat "$4".[0-7] > "$4" || return 1
+  [[ "sha256:$(openssl dgst -sha256 -r "$4" | cut -d' ' -f1)" == "$3" ]]
+}
+
+# Cargo rebuilds a file that is newer than its last build. Make every file old,
+# then mark the ones that differ from the saved commit as new.
+unpack() { # zip
+  local base
+  unzip -p "$1" base.tar.zst | zstd -dc --long=31 | tar -xf - -C "$HOME" &&
+    base=$(cat target/.lane-base) && git fetch -q --no-tags --depth=1 origin "$base" &&
+    git ls-files -z | xargs -0 touch -h -t 202001010000 &&
+    git diff --name-only --no-renames --diff-filter=d -z "$base" HEAD | xargs -0 -r touch -h &&
+    echo "Started from $base. Files changed since then: $(git diff --name-only "$base" HEAD | wc -l)"
+}
 
 restore() { # part
   # The check itself starts a new file. This line stays only when the job never gets there.
   echo "$1: NO RESULT. A step before the check failed, and the job's log says why." > "$out"
   # Only a build of this repository counts. A fork can name its branch rex-first too.
-  local id="" base name
-  for name in "base-$1" base-test; do
-    [[ -n "$id" ]] || id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" \
-      --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // empty')
-  done
-  [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
-  # Up to 4 GB. A download that stalls for 30 seconds starts again once.
-  if ! curl -fsSL --retry 1 --retry-all-errors --speed-limit 1000000 --speed-time 30 --config - \
-    -o "$RUNNER_TEMP/base.zip" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
-    <<< "header = \"Authorization: Bearer $GH_TOKEN\""; then
-    rm -f "$RUNNER_TEMP/base.zip"
-    echo "The saved build did not arrive. This run compiles everything."; return 0
+  local found id size digest zip="$RUNNER_TEMP/base.zip"
+  found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=base-$1&per_page=20" \
+    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0] // empty | "\(.id) \(.size_in_bytes) \(.digest)"') || true
+  [[ -n "$found" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
+  read -r id size digest <<< "$found"
+  # Cargo never deletes, so each build that starts from the last one also holds what older ones made.
+  # One without them takes 80 to 280 MB. rex-first starts afresh when it has grown, and the lanes start from that.
+  if [[ "$GITHUB_REF" == refs/heads/rex-first ]] && ((size > 500000000)); then
+    echo "The saved build has grown to $((size / 1000000)) MB. This run compiles everything, so that the next one is small."; return 0
   fi
-  unzip -p "$RUNNER_TEMP/base.zip" base.tar.zst | zstd -dc | tar -xf - -C "$HOME"
-  rm "$RUNNER_TEMP/base.zip"
-  # Cargo rebuilds a file that is newer than its last build. Make every file old,
-  # then mark the ones that differ from the saved commit as new.
-  base=$(cat target/.lane-base)
-  git fetch -q --no-tags --depth=1 origin "$base"
-  git ls-files -z | xargs -0 touch -h -t 202001010000
-  git diff --name-only --no-renames --diff-filter=d -z "$base" HEAD | xargs -0 -r touch -h
-  echo "Started from $base. Files changed since then: $(git diff --name-only "$base" HEAD | wc -l)"
+  if ! download "$id" "$size" "$digest" "$zip" || ! unpack "$zip"; then
+    rm -rf target "$HOME/.cargo/registry"
+    echo "The saved build did not arrive whole. This run compiles everything."
+  fi
+  rm -f "$zip"*
 }
 
 # Call it when every part of this build is of this commit.
@@ -45,8 +62,9 @@ pack() {
   fi
   git rev-parse HEAD > target/.lane-base
   rm -rf target/release # Only some runs build it.
+  # Test programs hold much of the same code. A window of 128 MB finds it, and every zstd can read that.
   tar -cf - -C "$HOME" "${PWD#"$HOME"/}/target" .cargo/registry/cache .cargo/registry/index |
-    zstd -T0 -3 -q -o "$RUNNER_TEMP/base.tar.zst"
+    zstd -T0 -3 --long=27 -q -o "$RUNNER_TEMP/base.tar.zst"
   ls -lh "$RUNNER_TEMP/base.tar.zst"
 }
 
@@ -140,11 +158,11 @@ case "$1" in
     # The release builds use --locked, and the steps below would change the file without a word.
     step lock cargo tree --locked --quiet --package vapor --depth 0 || failed=1
     step fmt cargo fmt --all -- --check || failed=1
-    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code && complete || failed=1
+    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1
     exit "$failed" ;;
   mac)
     : > "$out"; failed=0
-    step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code
+    step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings
     step build-mac cargo test --workspace --no-run --message-format=short
     complete
     step tests-mac cargo test --workspace --no-fail-fast || failed=1
@@ -167,7 +185,9 @@ case "$1" in
     step build-client cargo test "${which[@]}" --no-run --message-format=short
     complete
     step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
-    long tests-long-client cargo test "${which[@]}" --test e2e_pty_rotation -- --ignored || failed=1
+    long tests-long-client cargo test "${which[@]}" --no-fail-fast --test e2e_pty_rotation --test first_session -- --ignored || failed=1
+    long tests-long-wrapper bash scripts/long-tests.sh wrapper || failed=1
+    long tests-long-providers bash scripts/long-tests.sh providers || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1

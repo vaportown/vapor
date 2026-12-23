@@ -89,7 +89,13 @@ pub async fn probe_local_usage_with_bins(
     .await
     .observations
     .into_iter()
-    .map(|reading| reading.account)
+    .map(|reading| {
+        let mut account = reading.account;
+        if reading.renewed && !vapor_core::ranking::operator_hold(&account.readiness) {
+            account.readiness = vapor_core::lease::provider_readiness(&account).into_owned();
+        }
+        account
+    })
     .collect()
 }
 
@@ -172,11 +178,17 @@ impl Payers {
 }
 
 /// The account in the answer of `claude auth status`, without its name.
-fn payer(status: &Value) -> String {
+fn payer(status: &Value) -> Option<String> {
+    if status["loggedIn"] != true || status["orgId"].as_str()?.trim().is_empty() {
+        return None;
+    }
     let account =
         ["accountId", "orgId", "email", "authMethod", "apiProvider"].map(|part| &status[part]);
     let account = serde_json::json!(account).to_string().to_lowercase();
-    vapor_providers::trail::account_key(ProviderKind::Claude, &account)
+    Some(vapor_providers::trail::account_key(
+        ProviderKind::Claude,
+        &account,
+    ))
 }
 
 #[derive(Default)]
@@ -192,6 +204,8 @@ pub(crate) struct Observation {
     pub account: AccountRecord,
     pub identity: Option<Identity>,
     pub native: bool,
+    /// The client confirmed room in a new window after the session reached a limit.
+    pub renewed: bool,
     pub login: Option<Login>,
     /// From this native reading and its two matching subscription checks only.
     pub summary_windows: Option<SummaryWindows>,
@@ -207,6 +221,7 @@ impl Observation {
             account,
             identity: None,
             native: false,
+            renewed: false,
             login: None,
             summary_windows: None,
             payer: None,
@@ -288,11 +303,14 @@ pub(crate) async fn probe_observations(
         };
         jobs.spawn(async move {
             let mut account = account;
+            let mut fallback = fallback.as_ref().as_ref();
             let mut readiness_changed = false;
+            let mut allows_usage = false;
             let mut summary_windows = None;
             let mut banked = None;
             let mut login = None;
             let mut signed_in = None;
+            let mut same_payer = false;
             let stamp = if show_logins && unique_profile {
                 Profile::read(&account)
             } else {
@@ -344,26 +362,35 @@ pub(crate) async fn probe_observations(
                         failed(NOT_SAID);
                         return None;
                     }
-                    signed_in = before.as_ref().map(payer);
+                    signed_in = before.as_ref().and_then(payer);
+                    // An older pool may have no record of who used the previous meter.
+                    same_payer = signed_in.is_some() && signed_in == last_payer;
+                    // The legacy file names no payer. For a client we can ask, use it only
+                    // while the account that supplied the previous meter is still signed in.
+                    if !same_payer && (scope.is_some() || default_claude || last_payer.is_some()) {
+                        fallback = None;
+                    }
                     if !discard && profile.is_none_or(Path::is_dir) {
                         let reading = match &before {
-                            Some(status) => {
+                            Some(status) if signed_in.is_some() => {
                                 read_claude(&bin, &folder, &account, status, now_secs, until).await
                             }
                             // Someone else could sign in while the client answers.
-                            None => Err(NOT_SAID.to_owned()),
+                            _ => Err(NOT_SAID.to_owned()),
                         };
-                        if let (Ok(report), Some(a)) = (&reading, &before) {
+                        if let Some(a) = &before
+                            && (reading.is_ok() || fallback.is_some())
+                        {
                             let after = sign_in().await;
                             observed = claude_auth::readiness(after.as_ref());
-                            let Some(b) = &after else {
-                                // An interrupted bracket cannot establish the payer of this meter.
+                            let confirmed = after.as_ref().and_then(payer);
+                            if observed != AccountReadiness::SignedOut && confirmed.is_none() {
+                                // Missing identity does not mean the person signed out.
                                 failed(NOT_SAID);
                                 return None;
-                            };
-                            discard =
-                                observed == AccountReadiness::SignedOut || payer(a) != payer(b);
-                            if let Some(path) = scope
+                            }
+                            discard = confirmed != signed_in;
+                            if let (Ok(report), Some(b), Some(path)) = (&reading, &after, scope)
                                 && !discard
                                 && collect_identity
                                 && unique_profile
@@ -411,6 +438,7 @@ pub(crate) async fn probe_observations(
                         return (readiness_changed || had_usage)
                             .then_some((idx, Observation::without_meter(account)));
                     }
+                    allows_usage = signed_in.is_some();
                     usage.map(|u| (u, identity))
                 }
                 ProviderKind::Codex => {
@@ -436,19 +464,8 @@ pub(crate) async fn probe_observations(
                         } else {
                             None
                         };
-                        if r.verified_chatgpt
-                            && r.ordinary_usage_allowed
-                            && !r.rate_limit_reached
-                            && stale_codex_session_limit(
-                                &account.readiness,
-                                account.usage.as_ref(),
-                                &r.usage,
-                                now_secs,
-                            )
-                        {
-                            account.readiness = vapor_proto::AccountReadiness::Ready;
-                            readiness_changed = true;
-                        }
+                        allows_usage =
+                            r.verified_chatgpt && r.ordinary_usage_allowed && !r.rate_limit_reached;
                         let credits = r.available_credits.iter();
                         banked = Some(credits.map(|credit| credit.expires_at_secs).collect());
                         (r.usage, identity)
@@ -468,8 +485,7 @@ pub(crate) async fn probe_observations(
                 && vapor_core::lease::account_quota_deadline(&account, now_secs).is_none())
             .then_some(now_secs);
             let result = observed.or_else(|| {
-                let cached =
-                    extract_capacity_usage(fallback.as_ref().as_ref()?, &account, undated)?;
+                let cached = extract_capacity_usage(fallback?, &account, undated)?;
                 if cached.observed_at_secs > now_secs {
                     return None;
                 }
@@ -485,16 +501,9 @@ pub(crate) async fn probe_observations(
                 account.usage = None;
                 return readiness_changed.then_some((idx, Observation::without_meter(account)));
             };
-            // What one account used says nothing about another one. A `pool.json` of an older
-            // Vapor doesn't say whose its readings are.
-            let same_payer = last_payer
-                .as_ref()
-                .zip(signed_in.as_ref())
-                .is_none_or(|(last, now)| last == now);
             // Only a single native reading can authorize spending. A mix of
             // readings can keep a limit in effect, but cannot certify a reset.
-            let carried = account.provider == ProviderKind::Claude
-                && same_payer
+            let carried = same_payer
                 && account.usage.as_ref().is_some_and(|previous| {
                     if native {
                         hold_use(previous, &mut usage);
@@ -504,17 +513,21 @@ pub(crate) async fn probe_observations(
             if carried {
                 summary_windows = None;
             }
+            let native = native && !carried;
+            let renewed =
+                native && allows_usage && session_window_renewed(&account, &usage, now_secs);
             account.usage = Some(usage);
             Some((
                 idx,
                 Observation {
                     account,
                     identity: identity.filter(|_| !carried),
-                    native: native && !carried,
+                    native,
+                    renewed,
                     login,
                     summary_windows,
                     // A cached reading can be for anyone.
-                    payer: signed_in.or(last_payer).filter(|_| native || carried),
+                    payer: signed_in.filter(|_| native || carried),
                     banked,
                 },
             ))
@@ -689,6 +702,15 @@ fn retain_claude_limits(
     carried
 }
 
+fn read_after_session_limit(current: &AccountRecord, meter: &UsageSnapshot, now_secs: u64) -> bool {
+    match vapor_core::lease::session_limit_noted_at(current, now_secs) {
+        Some(Some(noted)) => meter.observed_at_secs > noted,
+        // Without the time of the limit, only a reading of this pass is surely newer.
+        Some(None) => meter.observed_at_secs == now_secs,
+        None => false,
+    }
+}
+
 /// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
 /// timed hold) that `fresh`'s native meter (observed strictly after the limit was noted)
 /// puts on some Claude models alone. Routing keeps skipping the exhausted models while the
@@ -699,16 +721,10 @@ pub(crate) fn claude_model_only_session_limit(
     now_secs: u64,
     summary_windows: Option<SummaryWindows>,
 ) -> bool {
-    let Some(noted_at) = vapor_core::lease::session_limit_noted_at(current, now_secs) else {
-        return false;
-    };
     let Some(meter) = &fresh.usage else {
         return false;
     };
-    // Without the time of the limit, only a reading of this pass is surely newer.
-    if noted_at.map_or(meter.observed_at_secs < now_secs, |noted| {
-        meter.observed_at_secs <= noted
-    }) {
+    if !read_after_session_limit(current, meter, now_secs) {
         return false;
     }
     vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
@@ -790,68 +806,61 @@ pub(crate) fn antigravity_windows_renewed(
         })
 }
 
-/// A session can limit the entire account without identifying the meter.
-/// Release it early only after seeing the capped meter's replacement. A
-/// different meter can roll over while the original limit is in force.
-fn stale_codex_session_limit(
-    readiness: &vapor_proto::AccountReadiness,
-    previous_usage: Option<&UsageSnapshot>,
-    fresh_usage: &UsageSnapshot,
-    now_secs: u64,
-) -> bool {
-    let vapor_proto::AccountReadiness::Limited {
-        resets_at_secs: Some(limit_until),
-        reason,
-    } = readiness
-    else {
+/// A session can hit a limit between readings. Its fallback deadline says
+/// nothing about which window the person reset. A normal rollover of an
+/// unrelated meter cannot release a login whose capped window hasn't changed.
+fn session_window_renewed(current: &AccountRecord, fresh: &UsageSnapshot, now_secs: u64) -> bool {
+    let Some(previous) = &current.usage else {
         return false;
     };
-    if reason != vapor_core::ranking::LIMIT_SEEN || *limit_until <= now_secs {
-        return false;
-    }
-    let Some(previous) = previous_usage else {
-        return false;
-    };
-    if !all_usage_windows(fresh_usage).all(|w| {
-        w.used < BasisPoints::FULL
-            && w.resets_at_secs
-                .is_some_and(|at| at > now_secs && at.abs_diff(*limit_until) > RESET_JITTER_SECS)
-    }) {
-        return false;
-    }
-
-    // An ordinary meter cannot lift a separate model limit.
-    let capped = |w: &QuotaWindow| {
-        w.used >= BasisPoints::FULL && w.resets_at_secs.is_none_or(|at| at > now_secs)
-    };
-    if previous
-        .groups
-        .iter()
-        .any(|g| g.five_hour.iter().chain(&g.weekly).any(capped))
+    if !read_after_session_limit(current, fresh, now_secs)
+        || !all_usage_windows(fresh).all(|w| {
+            w.used < BasisPoints::FULL
+                && w.resets_at_secs
+                    .map_or(w.used == BasisPoints::ZERO, |at| at > now_secs)
+        })
     {
         return false;
     }
-    let mut matched = false;
-    for (old, new) in [
-        (&previous.five_hour, &fresh_usage.five_hour),
-        (&previous.weekly, &fresh_usage.weekly),
-    ] {
-        if let Some(old) = old.as_ref().filter(|old| capped(old)) {
-            let Some(before) = old.resets_at_secs else {
-                return false;
-            };
-            let Some(after) = new else { return false };
-            if after.window_secs != old.window_secs
-                || after
-                    .resets_at_secs
-                    .is_none_or(|at| at.abs_diff(before) <= RESET_JITTER_SECS)
-            {
-                return false;
-            }
-            matched |= before.abs_diff(*limit_until) <= RESET_JITTER_SECS;
+
+    let shared = [
+        (previous.five_hour.as_ref(), fresh.five_hour.as_ref()),
+        (previous.weekly.as_ref(), fresh.weekly.as_ref()),
+    ];
+    // Only a reading for the same model can replace its full window.
+    let models = previous.groups.iter().flat_map(|old| {
+        let new = fresh.groups.iter().find(|g| g.name == old.name);
+        [
+            (
+                old.five_hour.as_ref(),
+                new.and_then(|g| g.five_hour.as_ref()),
+            ),
+            (old.weekly.as_ref(), new.and_then(|g| g.weekly.as_ref())),
+        ]
+    });
+    let mut changed = false;
+    for (old, new) in shared.into_iter().chain(models) {
+        let Some(old) = old else { continue };
+        let replaced = new.is_some_and(|new| {
+            new.window_secs == old.window_secs
+                && old.resets_at_secs.is_some_and(|before| {
+                    before > now_secs
+                        && new
+                            .resets_at_secs
+                            .map_or(old.used > BasisPoints::ZERO, |after| {
+                                after.abs_diff(before) > RESET_JITTER_SECS
+                            })
+                })
+        });
+        if old.used >= BasisPoints::FULL
+            && old.resets_at_secs.is_none_or(|at| at > now_secs)
+            && !replaced
+        {
+            return false;
         }
+        changed |= replaced;
     }
-    matched
+    changed
 }
 
 pub(crate) async fn probe_claude_usage_native(
@@ -1785,7 +1794,13 @@ fi
             (r#"{"loggedIn":false}"#, AccountReadiness::SignedOut, false),
             // An answer that cannot be read cannot restore a signed-out harness.
             ("not a status", AccountReadiness::SignedOut, false),
-            (r#"{"loggedIn":true}"#, AccountReadiness::Ready, true),
+            // Signing in is enough to run a session, but not to attribute a meter.
+            (r#"{"loggedIn":true}"#, AccountReadiness::Ready, false),
+            (
+                r#"{"loggedIn":true,"orgId":"first"}"#,
+                AccountReadiness::Ready,
+                true,
+            ),
             (r#"{"loggedIn":false}"#, AccountReadiness::SignedOut, false),
         ] {
             fs::write(profile.join("status"), body).unwrap();
@@ -1795,7 +1810,7 @@ fi
             assert_eq!(
                 actual.usage.is_some(),
                 metered,
-                "a signed-out harness keeps no meter: {body}"
+                "only a named organization can supply a meter: {body}"
             );
             // A harness on another host is never judged by this machine's login.
             let remote = row(&snap, &elsewhere.id);
@@ -1811,7 +1826,7 @@ fi
                 "emailAddress": "you@example.com",
             },
             "cachedUsageUtilization": {
-                "fetchedAtMs": DaemonState::now_secs() * 1_000,
+                "fetchedAtMs": (DaemonState::now_secs() - 60) * 1_000,
                 "accountUuid": "account",
                 "utilization": {
                     "five_hour": null,
@@ -1825,16 +1840,36 @@ fi
             serde_json::json!({"loggedIn": true, "orgId": organization, "email": "you@example.com"})
                 .to_string()
         };
-        for (after, week) in [("first", Some(BasisPoints(0))), ("second", None)] {
-            fs::write(profile.join("status"), status("first")).unwrap();
-            fs::write(profile.join("after"), status(after)).unwrap();
-            let usage = row(&probe().await, &bare.id).usage;
-            assert_eq!(
-                usage.map(|usage| usage.weekly.unwrap().used),
-                week,
-                "{after}"
-            );
+        fs::write(profile.join("status"), status("first")).unwrap();
+        let known = row(&probe().await, &bare.id);
+        assert_eq!(
+            known.usage.as_ref().unwrap().weekly.as_ref().unwrap().used,
+            BasisPoints::ZERO
+        );
+        // An unnamed payer is no evidence of either a sign-out or an account change.
+        let cache = home.join(".config/vapor");
+        fs::create_dir_all(&cache).unwrap();
+        let newer = serde_json::json!({
+            "checkedAt": DaemonState::now_secs(),
+            "claude": {"accounts": [{"id":"bare", "weekly":{"usedPercent": 37}}]}
+        });
+        fs::write(cache.join("usage.json"), newer.to_string()).unwrap();
+        let unnamed = r#"{"loggedIn":true}"#;
+        for (before, after) in [
+            (unnamed.to_owned(), unnamed.to_owned()),
+            (status("first"), status("  ")),
+            (status("first"), unnamed.to_owned()),
+        ] {
+            fs::write(profile.join("status"), before).unwrap();
+            fs::write(profile.join("after"), after).unwrap();
+            let stale = row(&probe().await, &bare.id);
+            assert_eq!(stale.readiness, AccountReadiness::Ready);
+            assert_eq!(stale.usage, known.usage);
+            assert!(state.usage_payers().known().contains_key(&bare.id));
         }
+        fs::write(profile.join("status"), status("first")).unwrap();
+        fs::write(profile.join("after"), status("second")).unwrap();
+        assert!(row(&probe().await, &bare.id).usage.is_none());
     }
 
     #[cfg(unix)]
@@ -2498,7 +2533,7 @@ done
         vapor_test_support::write_executable(
             &fake_claude,
             r#"#!/bin/sh
-[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+[ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)\\nCurrent week (fable): 100%% used"}'
 "#,
             0o755,
@@ -2631,7 +2666,7 @@ done
         vapor_test_support::write_executable(
             &slow_claude,
             r#"#!/bin/sh
-[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+[ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 # A successful result proves that all six native probes overlapped.
 dir=${0%/*}
 : > "$dir/started.$$"
@@ -2972,8 +3007,72 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         ));
     }
 
+    // [usage.login] A person can claim the reset before the next probe, or after
+    // the daemon has already read the full meter.
+    #[test]
+    fn a_manual_reset_needs_a_new_window_read_after_the_session_limit() {
+        let now = 1_800_000_000;
+        let noted = now - 30;
+        let old = now + 3 * 86_400;
+        let week = |at, used, reset| UsageSnapshot {
+            observed_at_secs: at,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(reset),
+                window_secs: WEEKLY_WINDOW_SECS,
+            }),
+            ..Default::default()
+        };
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            for (used, until) in [(9_900, noted + 3_600), (10_000, old)] {
+                let mut ledger = vapor_core::lease::PoolLedger::new();
+                let mut row = sample_account("a", "a", provider);
+                let id = row.id.clone();
+                row.usage = Some(week(noted - 60, used, old));
+                ledger.upsert_account(row);
+                let limited = ledger.note_account_limit(&id, until, noted).unwrap();
+                let new = now + WEEKLY_WINDOW_SECS;
+                for at in [noted - 1, noted] {
+                    assert!(!session_window_renewed(&limited, &week(at, 800, new), now));
+                }
+                for reset in [old, old + RESET_JITTER_SECS] {
+                    assert!(!session_window_renewed(
+                        &limited,
+                        &week(now, 800, reset),
+                        now
+                    ));
+                }
+                assert!(session_window_renewed(&limited, &week(now, 800, new), now));
+                let mut idle = week(now, 800, new);
+                idle.five_hour = Some(QuotaWindow {
+                    used: BasisPoints::ZERO,
+                    window_secs: 5 * 3_600,
+                    resets_at_secs: None,
+                });
+                assert!(session_window_renewed(&limited, &idle, now));
+                idle.weekly.as_mut().unwrap().resets_at_secs = None;
+                assert!(!session_window_renewed(&limited, &idle, now));
+                idle.weekly.as_mut().unwrap().used = BasisPoints::ZERO;
+                assert!(session_window_renewed(&limited, &idle, now));
+                let full = ledger
+                    .update_account_usage(&id, week(noted + 1, 10_000, old))
+                    .unwrap();
+                assert!(session_window_renewed(&full, &week(now, 800, new), now));
+            }
+        }
+    }
+
     #[test]
     fn stale_codex_session_limit_clears_only_on_different_open_window() {
+        let stale_codex_session_limit = |readiness: &AccountReadiness,
+                                         previous: Option<&UsageSnapshot>,
+                                         fresh: &UsageSnapshot,
+                                         now| {
+            let mut account = sample_account("codex:default", "Default", ProviderKind::Codex);
+            account.readiness = readiness.clone();
+            account.usage = previous.cloned();
+            session_window_renewed(&account, fresh, now)
+        };
         let now = 1_797_264_777;
         let limit_seen = AccountReadiness::Limited {
             resets_at_secs: Some(1_797_656_435),
@@ -3173,6 +3272,26 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             &open_other,
             now
         ));
+        let mut reopened = full_group.clone();
+        let primary = reopened.groups[0].five_hour.as_mut().unwrap();
+        primary.used = BasisPoints(800);
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            Some(&both_capped),
+            &reopened,
+            now
+        ));
+        reopened.groups[0]
+            .five_hour
+            .as_mut()
+            .unwrap()
+            .resets_at_secs = Some(now + 18_000);
+        assert!(stale_codex_session_limit(
+            &limit_seen,
+            Some(&both_capped),
+            &reopened,
+            now
+        ));
 
         let full_other = UsageSnapshot {
             weekly: Some(QuotaWindow {
@@ -3274,6 +3393,29 @@ done
                 .map(|w| (w.used, w.resets_at_secs)),
             Some((BasisPoints(9_700), Some(1_899_999_111)))
         );
+
+        // The session reached its limit between probes. The full reading came
+        // later, so the one-hour deadline doesn't match the old weekly reset.
+        let now = crate::state::DaemonState::now_secs();
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger
+                .note_account_limit(&account.id, now + 3_600, now - 10)
+                .unwrap();
+            let mut full = account.usage.unwrap();
+            full.observed_at_secs = now - 5;
+            ledger.update_account_usage(&account.id, full).unwrap();
+        }
+        let snap = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "missing-agy",
+                "missing-claude",
+                codex_bin.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap.accounts[0].readiness, AccountReadiness::Ready);
 
         let _ = fs::remove_dir_all(&home);
     }
@@ -3438,7 +3580,7 @@ exit 3
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
-[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+[ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 cd "$CLAUDE_CONFIG_DIR" || exit 2
 : > asked
 tries=0
@@ -3488,7 +3630,7 @@ exit 3
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
-[ "$1" != auth ] || exec echo '{"loggedIn":true}'
+[ "$1" != auth ] || exec echo '{"loggedIn":true,"orgId":"fixture"}'
 cd "$CLAUDE_CONFIG_DIR" || exit 2
 : > asked
 tries=0
@@ -3528,6 +3670,7 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
     /// One account used up its five hours. Then another one signed in at the same place, with a
     /// plan that has only a week.
     #[tokio::test]
+    #[ignore = "polls the mock client across seven daemon starts (scripts/long-tests.sh)"]
     async fn a_limit_stays_with_the_account_that_reached_it() {
         use crate::state::DaemonState;
         let home = tempfile::tempdir().unwrap();
@@ -3604,6 +3747,10 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
         sign_in("first", "You@Example.com", Value::Null);
         assert_eq!(read(false).await, (true, true));
         assert_eq!(read(false).await, (true, true));
+        // An older pool has no evidence that the previous meter belongs to this login.
+        let mut old = crate::state::load_snapshot(&pool).unwrap();
+        assert!(old.metadata.remove(Payers::KEY).is_some());
+        crate::state::save_snapshot_atomic(&pool, &old).unwrap();
         sign_in("second", "you@example.com", Value::Null);
         assert_eq!(read(false).await, (false, false));
         assert_eq!(read(true).await, (false, true));
@@ -3761,6 +3908,7 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
     }
 
     #[tokio::test]
+    #[ignore = "polls mock clients for sixteen profiles (scripts/long-tests.sh)"]
     async fn native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold() {
         let home = unique_temp_dir("claude-model-limit-probe");
         let claude_bin = home.join("mock-claude");
@@ -3772,7 +3920,7 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
         exec cat "$CLAUDE_CONFIG_DIR/status.json"
         exit 0
     fi
-    printf '{"loggedIn":true}\n'
+    printf '{"loggedIn":true,"orgId":"fixture"}\n'
     exit 0
 fi
 exec cat "$CLAUDE_CONFIG_DIR/usage.json"
@@ -3901,8 +4049,37 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
                 "orgId": "test", "accountId": name, "subscriptionType": "max", "planTier": tier,
             });
             fs::write(home.join(name).join("status.json"), status.to_string()).unwrap();
+            if acc.usage.is_some() {
+                state.usage_payers().note(&acc.id, payer(&status));
+            }
             state.upsert_account(acc).await.unwrap();
         }
+
+        let mut manual = add_account(
+            "claude:manual",
+            "p-manual",
+            &format!(
+                "Current session: 10% used · resets {session_reset}\nCurrent week (all models): 8% used · resets {week_reset}"
+            ),
+        );
+        let old_reset = now + 2 * 86_400;
+        manual.usage = Some(UsageSnapshot {
+            observed_at_secs: now - 20,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(old_reset),
+                window_secs: WEEKLY_WINDOW_SECS,
+            }),
+            ..Default::default()
+        });
+        let id = manual.id.clone();
+        state.upsert_account(manual).await.unwrap();
+        state
+            .ledger()
+            .write()
+            .await
+            .note_account_limit(&id, old_reset, now - 10)
+            .unwrap();
 
         let longer = AccountId("claude:longer-week".into());
         state
@@ -3963,12 +4140,17 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             .await
             .unwrap();
         let by_id = |id: &str| snap.accounts.iter().find(|a| a.id.0 == id).unwrap();
+        assert_eq!(by_id("claude:manual").readiness, AccountReadiness::Ready);
 
         // A weekly-only report cannot erase an unexpired session limit.
         // A second identical reading must not be able to lift it, either.
         let single = crate::state::DaemonState::new(Default::default(), None, None);
         let first = by_id("claude:recent-session");
         single.upsert_account(first.clone()).await.unwrap();
+        single.usage_payers().note(
+            &first.id,
+            state.usage_payers().known().get(&first.id).cloned(),
+        );
         let reprobe = || {
             single.probe_local_usage_with_home_and_bins(
                 &home,
@@ -4013,6 +4195,7 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             "missing-codex",
             ProbeScope {
                 collect_identity: true,
+                payers: Some(single.usage_payers()),
                 ..Default::default()
             },
         )
@@ -4038,6 +4221,9 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
         let first_full = by_id(&longer.0);
         let after = crate::state::DaemonState::new(Default::default(), None, None);
         after.upsert_account(first_full.clone()).await.unwrap();
+        after
+            .usage_payers()
+            .note(&longer, state.usage_payers().known().get(&longer).cloned());
         fs::write(cache.join("usage.json"), serde_json::json!({
             "observed_at_secs": now - 1,
             "providers":{"claude":{"accounts":[{"id":"longer-week","weekly":{"usedPercent": 37}}]}}

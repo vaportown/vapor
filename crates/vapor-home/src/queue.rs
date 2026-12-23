@@ -30,7 +30,7 @@ const SHORT: usize = 6;
 const START: usize = 2;
 /// Rows of what the agent said last, in the preview of a request that came without a reason.
 const WHY: usize = 6;
-/// In a wide pane, a title has a mark before it. What belongs to it begins where its words do.
+/// The mark before a request title and the space after it.
 const INDENT: u16 = 2;
 /// Cells for the wait at the right end of a title. They are the same for a long and a short one,
 /// so that no row changes while the person reads.
@@ -64,7 +64,11 @@ pub struct Queue {
     read: HashMap<String, HashSet<usize>>,
     /// What is typed goes to the answer.
     writing: bool,
-    written: HashMap<String, Field>,
+    written: HashMap<(String, String), Field>,
+    /// Keep the title and the open field when a question changes or goes away.
+    /// This field no longer belongs to any request, even if its ID returns.
+    from: String,
+    finished: Option<Field>,
     sent: Vec<Sent>,
     /// Items that the person put off here, in this order, and their versions.
     later: Vec<(String, String)>,
@@ -239,7 +243,7 @@ fn thumbs(cx: &Cx) -> bool {
     cx.narrow() && cx.room.is_none()
 }
 
-/// How far in everything stands that belongs to a title.
+/// In a column the answers line up with the title. In a small pane they use the full width.
 fn indent(cx: &Cx) -> u16 {
     if cx.room.is_some() { INDENT } else { 0 }
 }
@@ -361,20 +365,22 @@ fn waits(need: &Need, brief: bool, cx: &Cx) -> Vec<Piece> {
 /// Whether there is only room for how long. A title matters more than who waits, and in a
 /// column all of them have the same at the right end.
 fn brief<'a>(needs: impl IntoIterator<Item = &'a Need>, cx: &Cx) -> bool {
+    // The title has the full row, including any indent taken out by `under`.
+    let width = usize::from(cx.width) + usize::from(indent(cx));
     let over = |need: &Need| {
         let right = waits(need, false, cx);
         let right: usize = right.iter().map(Piece::width).sum();
-        need.from.width() + 2 + right > usize::from(cx.width)
+        usize::from(INDENT) + need.from.width() + 2 + right > width
     };
-    thumbs(cx) || cx.room.is_some() && needs.into_iter().any(over)
+    thumbs(cx) || needs.into_iter().any(over)
 }
 
 fn title(need: &Need, name: &str, brief: bool, cx: &Cx) -> Line {
-    let mut left = vec![Piece::new(Tone::Title, name)];
-    if cx.room.is_some() {
-        let mark = Piece::state(SessionState::NeedsYou);
-        left.splice(0..0, [mark, Piece::new(Tone::Text, " ")]);
-    }
+    let left = vec![
+        Piece::state(SessionState::NeedsYou),
+        Piece::new(Tone::Text, " "),
+        Piece::new(Tone::Title, name),
+    ];
     Line {
         tap: Some(item(need)),
         asks: true,
@@ -484,6 +490,7 @@ impl Queue {
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
         self.at = item.map(|need| version(need));
+        self.from = item.map_or_else(String::new, |need| need.from.clone());
         self.writing = item.is_some_and(|need| need.reply == Reply::Text);
         self.open &= item.is_some();
         (self.on, self.page, self.rest) = (None, None, false);
@@ -640,7 +647,11 @@ impl Queue {
             Choice::Write | Choice::Send => {
                 let ticked = self.ticks(need);
                 // It stays until the item is gone, because the daemon may refuse the answer.
-                let own = self.written.get(&need.id).map_or("", Field::text).trim();
+                let own = self
+                    .written
+                    .get(&version(need))
+                    .map_or("", Field::text)
+                    .trim();
                 let given = if !own.is_empty() {
                     let mut said: Vec<_> = ticked.iter().map(|n| words(need, *n)).collect();
                     said.push(own);
@@ -680,7 +691,7 @@ impl Queue {
         let text = need.reply == Reply::Text;
         let writes = here && self.writing && shown.choice() == Choice::Write;
         let empty = Field::default();
-        let field = self.written.get(&need.id).unwrap_or(&empty);
+        let field = self.written.get(&version(need)).unwrap_or(&empty);
         let on = here.then_some(shown.on);
         let mut lines = pills(need, &shown.choices, on, self.ticks(need), cx);
         let takes = shown.choices.contains(&Choice::Write);
@@ -789,6 +800,31 @@ impl Queue {
 impl Part for Queue {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let cx = &under(cx);
+        if let Some(field) = &self.finished {
+            let name = "finished";
+            let mut lines = vec![Line::new(name, vec![Piece::new(Tone::Title, &self.from)])];
+            let notice = "It no longer waits for an answer. Esc closes this.";
+            for text in wrap(notice, cx.width.into(), 0) {
+                lines.push(Line::new(name, vec![Piece::new(Tone::Dim, text)]));
+            }
+            lines.extend(field.lines(
+                name,
+                HINT,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            ));
+            for line in &mut lines {
+                line.indent = indent(cx);
+            }
+            let waiting = self.items(home, cx).len();
+            if waiting > 0 {
+                let count = Piece::new(Tone::Text, needs_you(waiting, ""));
+                lines.extend([Line::blank(), Line::new("rest", vec![count])]);
+            }
+            return lines;
+        }
         let items = self.items(home, cx);
         let current = self.current(&items);
         let Some(need) = items.get(current) else {
@@ -885,6 +921,21 @@ impl Part for Queue {
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         let cx = &under(cx);
+        if let Some(field) = &mut self.finished {
+            if key == Key::plain(Code::Esc) {
+                self.finished = None;
+                self.stand(self.next(cx), home, cx);
+            } else {
+                field.key(
+                    key,
+                    &Cx {
+                        rows: WRITTEN,
+                        ..*cx
+                    },
+                );
+            }
+            return Did::Done;
+        }
         let items = self.items(home, cx);
         let index = self.current(&items);
         let Some(need) = items.get(index).copied() else {
@@ -918,7 +969,7 @@ impl Part for Queue {
             // Someone who moved to "Other…" and types means the answer.
             let starts = need.reply != Reply::Text && key.letter().is_some();
             if self.writing || starts {
-                let field = self.written.entry(need.id.clone()).or_default();
+                let field = self.written.entry(version(need)).or_default();
                 let cx = Cx {
                     rows: WRITTEN,
                     ..*cx
@@ -971,6 +1022,9 @@ impl Part for Queue {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if self.finished.is_some() {
+            return Did::Done;
+        }
         let cx = &under(cx);
         self.rest = false;
         let items = self.items(home, cx);
@@ -1016,12 +1070,16 @@ impl Part for Queue {
             rows: WRITTEN,
             ..under(cx)
         };
+        if let Some(field) = &mut self.finished {
+            field.tap(tap, cell, &drawn);
+            return Did::Done;
+        }
         for (index, need) in self.items(home, cx).into_iter().enumerate() {
             let own = format!(" {}", key(need));
             let Some(place) = tap.0.strip_suffix(&own) else {
                 continue;
             };
-            let field = self.written.entry(need.id.clone()).or_default();
+            let field = self.written.entry(version(need)).or_default();
             if field.tap(&Tap(place.into()), cell, &drawn) {
                 if !self.is_at(need) {
                     self.stand(index, home, cx);
@@ -1036,6 +1094,10 @@ impl Part for Queue {
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
+        if let Some(field) = &mut self.finished {
+            field.paste(text);
+            return Did::Done;
+        }
         let cx = &under(cx);
         let items = self.items(home, cx);
         let Some(need) = items.get(self.current(&items)) else {
@@ -1048,11 +1110,14 @@ impl Part for Queue {
             return Did::Pass;
         }
         self.writing = true;
-        self.written.entry(need.id.clone()).or_default().paste(text);
+        self.written.entry(version(need)).or_default().paste(text);
         Did::Done
     }
 
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
+        if self.finished.is_some() {
+            return;
+        }
         let cx = &under(cx);
         self.stand(0, home, cx);
         if from == From::Below {
@@ -1093,27 +1158,36 @@ impl Part for Queue {
         };
         self.read
             .retain(|rows, _| needs.iter().any(|n| is_of(n, rows)));
-        self.written
-            .retain(|id, _| needs.iter().any(|n| n.id == *id));
         let cx = &under(cx);
         let items = self.items(home, cx);
-        self.rest &= self.reach(&items, home, cx).len() < items.len();
-        let Some((id, seen)) = self.at.clone() else {
-            self.open &= !items.is_empty();
+        let selected = self
+            .at
+            .as_ref()
+            .and_then(|(id, _)| items.iter().position(|need| need.id == *id));
+        // A replacement can keep the ID and still offer a field of its own.
+        let same = selected.filter(|&index| self.is_at(items[index]));
+        if self.writing
+            && !self.rest
+            && self.finished.is_none()
+            && let Some(at) = &self.at
+            && !same.is_some_and(|i| choices(items[i], true).contains(&Choice::Write))
+        {
+            self.finished = Some(self.written.remove(at).unwrap_or_default());
+        }
+        self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        if self.finished.is_some() {
             return;
-        };
-        let writing = self.writing;
-        match items.iter().position(|need| need.id == id) {
-            Some(index) if items[index].seen == seen => self.index = index,
-            Some(index) => {
-                self.stand(index, home, cx);
-                self.writing = writing;
-            }
-            None => {
-                self.stand(self.next(cx), home, cx);
-                // What the person types was not meant for this item.
-                self.writing = false;
-            }
+        }
+        self.rest &= self.reach(&items, home, cx).len() < items.len();
+        if let Some(index) = same {
+            self.index = index;
+            self.from.clone_from(&items[index].from);
+        } else if self.at.is_some() {
+            self.stand(selected.unwrap_or_else(|| self.next(cx)), home, cx);
+            // What the person types was not meant for this item.
+            self.writing = false;
+        } else {
+            self.open &= !items.is_empty();
         }
     }
 
@@ -1143,7 +1217,7 @@ impl Part for Queue {
     fn save(&self) -> Value {
         let written = self.written.iter().filter(|(_, field)| !field.is_empty());
         written
-            .map(|(id, field)| (id.clone(), field.save()))
+            .map(|((id, seen), field)| (id.clone(), serde_json::json!([seen, field.save()])))
             .collect()
     }
 
@@ -1152,7 +1226,10 @@ impl Part for Queue {
             return;
         };
         for (id, value) in saved {
-            self.written.entry(id).or_default().restore(value);
+            // Older saves have only the ID. We cannot tell which question they answered.
+            if let Ok((seen, field)) = serde_json::from_value::<(String, Value)>(value) {
+                self.written.entry((id, seen)).or_default().restore(field);
+            }
         }
     }
 }

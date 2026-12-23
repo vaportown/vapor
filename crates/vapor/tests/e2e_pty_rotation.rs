@@ -16,8 +16,8 @@
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
-//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends about 0.7 s or
-//! more waiting (the slowest trials, by the time they spend waiting). Do not mark it `#[test]`: this harness would never run it, so the harness
+//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends over half a second
+//! waiting (the slowest trials, by the time they spend waiting). Do not mark it `#[test]`: this harness would never run it, so the harness
 //! refuses to start while this file holds a test attribute, an unlisted `real_pty_`
 //! function, or a test named in both lists.
 //!
@@ -1509,7 +1509,8 @@ exit 8
         }
 
         // The native transcript can end at the last edit, without an error record.
-        let refusal = frame.replace("\x1b[H", "\x1b[H  Edited parser.rs\r\n\r\n");
+        let edit = "\x1b[H  Edited parser.rs with DB_PASS=hunter2\r\n\r\n";
+        let refusal = frame.replace("\x1b[H", edit);
         let first = dir.join("first.sh");
         let second = dir.join("second.sh");
         let (split, cue) = if matches!(turn, AgyTurn::Interrupted) {
@@ -1830,6 +1831,7 @@ perl -MTime::HiRes=sleep -e '
         assert!(!String::from_utf8(json).unwrap().contains("private answer"));
         assert!(bundle.recent_turns.is_empty());
         assert!(bundle.redacted_screen_tail.contains("Edited parser.rs"));
+        assert!(!bundle.redacted_screen_tail.contains("hunter2"));
         assert_eq!(
             vapor_providers::stage::is_recap_prompt(&prompt),
             !matches!(
@@ -4082,7 +4084,7 @@ perl -0777 -MIO::Select -e '
         );
         if limited {
             assert!(
-                captured.contains("No harness has capacity"),
+                captured.contains("No login has room. Vapor will try again"),
                 "the session did not say it waits: {captured}"
             );
         }
@@ -6665,7 +6667,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
 
     struct AddAfterNotice {
         input: Option<(std::sync::mpsc::Sender<Vec<u8>>, &'static [u8])>,
-        trigger: &'static str,
+        trigger: String,
         screen: SharedBuf,
         client: vapor::client::VaporClient,
         spare: Option<AccountRecord>,
@@ -6682,7 +6684,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 tx.send(keys.to_vec()).unwrap();
             }
             if self.spare.is_some()
-                && self.screen.as_string().contains(self.trigger)
+                && self.screen.as_string().contains(&self.trigger)
                 && let Some(spare) = self.spare.take()
             {
                 tokio::runtime::Builder::new_current_thread()
@@ -6764,7 +6766,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         let client = vapor::client::VaporClient::standalone(store);
         let output = AddAfterNotice {
             input: split.then(|| (host_tx.clone(), keys)),
-            trigger: "No harness has capacity",
+            trigger: "No login has room. Vapor will try again".into(),
             screen: host.clone(),
             client: client.clone(),
             spare: (!ready).then_some(spare),
@@ -7079,7 +7081,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert!(!captured.contains("BAD_KEY"), "captured:\n{captured}");
         assert!(captured.contains("CHOSE_WAIT"), "captured:\n{captured}");
         assert!(
-            captured.contains("No harness has capacity"),
+            captured.contains("No login has room. Vapor will try again"),
             "captured:\n{captured}"
         );
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
@@ -7336,7 +7338,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 captured.contains("Original session recovered"),
                 "{captured}"
             );
-            assert!(!captured.contains("No harness has capacity"), "{captured}");
+            assert!(
+                !captured.contains("No login has room. Vapor will try again"),
+                "{captured}"
+            );
             assert_eq!(outcome.active_account_id, a);
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert!(outcome.handoff_receipts.is_empty());
@@ -7418,13 +7423,16 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
 
     // [limit.wait]
     fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
-        check_new_capacity(Some("No harness has capacity"));
+        check_new_capacity(Some("No login has room. Vapor will try again"));
     }
 
     /// The failed lease and the wait notice are separate. A new harness
     /// in that gap was never considered by the failed search.
     fn real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait() {
-        check_new_capacity(Some("No other harness is available"));
+        check_new_capacity(Some(&vapor_vt::encode_osc_7501(
+            vapor_vt::ProgramStatus::Blocked,
+            "No login has room.",
+        )));
     }
 
     fn real_pty_moves_to_a_new_harness_after_a_single_startup_exit() {
@@ -7432,7 +7440,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     }
 
     /// There is no known reset and the fallback delay exceeds the watchdog.
-    fn check_new_capacity(add_after: Option<&'static str>) {
+    fn check_new_capacity(add_after: Option<&str>) {
         let dir = unique_temp_dir("park-added");
         let store = LocalPoolStore::in_memory();
         let account = |id: &str| {
@@ -7451,7 +7459,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         let screen = SharedBuf::default();
         let output = AddAfterNotice {
             input: None,
-            trigger: add_after.unwrap_or_default(),
+            trigger: add_after.unwrap_or_default().into(),
             screen: screen.clone(),
             client: client.clone(),
             spare,
@@ -7507,9 +7515,13 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         let notice = if add_after.is_none() {
             "A replacement failed to start"
         } else {
-            "No harness has capacity"
+            "No login has room. Vapor will try again"
         };
         assert_eq!(captured.matches(notice).count(), 1, "{captured}");
+        assert!(
+            !captured.contains("Press Enter to try the mission reserve."),
+            "{captured}"
+        );
         assert_eq!(outcome.handoff_receipts.len(), 1, "{captured}");
         assert_eq!(captured.matches("RECEIVED_HANDOFF").count(), 1);
         assert_eq!(
@@ -8721,7 +8733,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
             }
             assert!(!captured.contains("CODEX_RECEIVED_HANDOFF"));
-            assert!(!captured.contains("No harness has capacity"));
+            assert!(!captured.contains("No login has room. Vapor will try again"));
             assert!(
                 !events
                     .lock()
@@ -10073,19 +10085,13 @@ perl -0777 -e '
         real_pty_types_nothing_when_auto_continue_is_off,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
-        real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
-        real_pty_approves_a_harmless_command_with_one_enter,
-        real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
-        real_pty_answers_the_launch_folder_question_for_its_own_folder,
-        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
-        real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
@@ -10104,6 +10110,12 @@ perl -0777 -e '
         real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
         real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
         real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
+        real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        real_pty_a_server_outlives_the_session_that_started_it,
+        real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
+        real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
+        real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,

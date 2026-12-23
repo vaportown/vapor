@@ -59,16 +59,28 @@ fn changed(state: &DaemonState) {
     state.mission_wake().notify_one();
 }
 
-/// Brings over the Missions from before 0.8, when the daemon opens its database. A failure
-/// leaves them where they are, and the next start tries again.
+/// Check for changes made during a rollback before scheduling any work.
 pub(crate) fn move_old(state: &DaemonState, db: &VaporStore) {
-    let folder = state.database_path().map(|p| p.with_file_name("missions"));
-    let now = DaemonState::now_secs();
-    match db.move_old_missions(&state.host_id().0, folder.as_deref(), now) {
-        Ok(unread) => unread.iter().for_each(|line| eprintln!("vapord: {line}")),
-        Err(e) => eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}"),
+    if !import(state, db, DaemonState::now_secs()) {
+        state.mission_memory().wait_for_import();
     }
     let _ = usage::managed(state, db);
+}
+
+pub(crate) fn import(state: &DaemonState, db: &VaporStore, now: Secs) -> bool {
+    let folder = state.database_path().map(|p| p.with_file_name("missions"));
+    match db.move_old_missions(&state.host_id().0, folder.as_deref(), now) {
+        Ok(unread) => {
+            for line in unread {
+                eprintln!("vapord: {line}");
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}");
+            false
+        }
+    }
 }
 
 // ---- What the screen shows ----
@@ -92,14 +104,30 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         .collect()
 }
 
+/// Only the list and the command see a pause. Keep the saved schedule and
+/// the person's choice intact for a version that can read this manager.
+fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager) {
+    let mut mission = std::borrow::Cow::Borrowed(&listed.mission);
+    let (manager, problem) = Manager::read(&listed.manager, 0);
+    if let Some(problem) = problem {
+        let mission = mission.to_mut();
+        if mission.status != Status::Archived {
+            mission.status = Status::Paused;
+            mission.check_at = None;
+        }
+        mission.status_line = problem.text;
+    }
+    (mission, manager)
+}
+
 fn on_the_screen(
     listed: &Listed,
     sessions: &[Session],
     needs: &[Need],
     title: impl Fn(&str) -> String,
 ) -> Mission {
-    let mission = &listed.mission;
-    let manager = Manager::read(&listed.manager, 0).0;
+    let (record, manager) = for_display(listed);
+    let mission = record.as_ref();
     let line = |entry: &Entry| LogLine {
         at: entry.at,
         kind: kind(entry.kind),
@@ -352,9 +380,11 @@ pub(crate) async fn fresh_chat(
 ) -> Result<String, No> {
     let id = mission.to_owned();
     let found = db(state, move |db, _| {
-        let mission = db.mission_record(&id)?;
-        let mission = mission.ok_or_else(|| format!("There is no mission {id}."))?;
-        Ok((db.mission_log(&id, 20)?, mission))
+        let found = db
+            .managed_mission(&id)?
+            .ok_or_else(|| format!("There is no mission {id}."))?;
+        Manager::decode(&found.manager)?;
+        Ok((db.mission_log(&id, 20)?, found.mission))
     });
     let (log, mission) = found.await?;
     let new = NewSession {
@@ -736,11 +766,11 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
             .list_missions(id.as_deref(), log)?
             .into_iter()
             .map(|listed| {
-                let manager = Manager::read(&listed.manager, 0).0;
-                let state = state_of(&listed.mission, &manager, &sessions, &needs);
+                let (mission, manager) = for_display(&listed);
+                let state = state_of(&mission, &manager, &sessions, &needs);
                 let doing = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
                 let workers = manager.workers.iter().map(|w| Worker {
-                    waits: waits(w, &listed.mission, &manager, doing),
+                    waits: waits(w, &mission, &manager, doing),
                     state: w.session.as_deref().and_then(doing),
                     name: w.name.clone(),
                     model: w.model,
@@ -751,8 +781,8 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 Shown {
                     state,
                     workers: workers.collect(),
+                    mission: mission.into_owned(),
                     log: listed.log,
-                    mission: listed.mission,
                 }
             });
         Ok(missions.collect())

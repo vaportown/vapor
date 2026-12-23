@@ -62,7 +62,8 @@ pub struct FollowupTurn<'a> {
     pub text: &'a str,
 }
 
-/// Everything the follow-up judge sees about a completed turn.
+/// Everything the follow-up judge sees about a completed turn. The texts are raw:
+/// [`followup_prompt`] filters them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowupContext<'a> {
     /// The client that produced the response: `claude`, `codex`, or `antigravity`.
@@ -77,7 +78,7 @@ pub struct FollowupContext<'a> {
     pub earlier_requests: &'a [String],
     /// The latest prompt in the turn that just completed, when known.
     pub user_prompt: Option<&'a str>,
-    /// The assistant's final response text (or redacted screen tail fallback).
+    /// The assistant's final response text, or the end of the screen without a transcript.
     pub assistant_response: &'a str,
     /// Whether `assistant_response` came from the verified transcript or the terminal screen.
     pub from_screen_tail: bool,
@@ -239,7 +240,7 @@ pub fn followup_prompt(context: &FollowupContext<'_>) -> Option<String> {
     let recent: Vec<_> = selected.into_iter().map(|(_, item)| item).collect();
     let data = serde_json::json!({
         "client": context.client,
-        "cwd": clip_head(context.cwd, 512),
+        "cwd": clip_head(&redact_secrets(context.cwd), 512),
         "task": redacted_task,
         "recent_turns": recent,
         "earlier_requests": earlier_requests,
@@ -762,7 +763,7 @@ mod tests {
         }];
         let prompt = followup_prompt(&FollowupContext {
             client: "claude",
-            cwd: "/Users/dev/src/vapor",
+            cwd: "/work/app?token=folderSecretValue999",
             task: Some("Rotate key sk-abcdefghijklmnopqrstuvwxyz123456"),
             earlier_requests: &["Use password=earlierSecretValue999.".into()],
             recent_turns: &turns,
@@ -776,6 +777,7 @@ mod tests {
         assert!(!prompt.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
         assert!(!prompt.contains("supersecretvalue999"));
         assert!(!prompt.contains("earlierSecretValue999"));
+        assert!(!prompt.contains("folderSecretValue999"));
         assert!(!prompt.contains("hunter2secret"));
         assert!(!prompt.contains("ghp_1234567890abcdefghijklmnopqrstuv"));
         assert!(prompt.contains("[redacted]"));

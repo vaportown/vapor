@@ -7,8 +7,10 @@ use super::Banked;
 use crate::auto_claim::unattended_allowed;
 use crate::http::DEFAULT_HOLD_REASON;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::SystemTime;
 use vapor_core::ranking::{
-    HELD_UNTIL, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
+    HELD_UNTIL, LIMIT_SEEN, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
     reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
@@ -17,6 +19,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
 };
+use vapor_providers::codex_rpc::{AUTO_CLAIM_COOLDOWN_SECS, automatic_claim_after};
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::{duplicate_readiness, signed_out_of_codex};
 
@@ -32,6 +35,10 @@ pub(super) struct Facts {
     pub trouble: BTreeMap<AccountId, String>,
     /// The free resets that a login can use.
     pub banked: BTreeMap<AccountId, Banked>,
+    /// Cooldowns start before a claim reaches the journal.
+    pub cooldowns: BTreeMap<AccountId, Secs>,
+    /// A claim can change the journal before the next reading changes the meter.
+    pub journal: Option<(PathBuf, Option<SystemTime>)>,
     /// What the person or a session did with a login last.
     pub changed: BTreeMap<AccountId, Change>,
     /// Vapor claims free resets by itself.
@@ -70,14 +77,33 @@ impl Facts {
                 counted.insert(row.id.0.as_str());
             }
             let (resets, itself) = self.resets(row, now);
+            let codex = row.provider == ProviderKind::Codex;
+            let claim_after = if codex && itself && !resets.is_empty() {
+                self.journal.as_ref().map_or(Secs::MAX, |(path, _)| {
+                    automatic_claim_after(path, &row.id.0)
+                        .unwrap_or(Secs::MAX)
+                        .max(self.cooldowns.get(&row.id).copied().unwrap_or(0))
+                })
+            } else {
+                0
+            };
+            let limited_until = match &row.readiness {
+                AccountReadiness::Limited { reason, .. } if reason == LIMIT_SEEN => {
+                    lifts_at(&row.readiness).unwrap_or(0)
+                }
+                _ => 0,
+            };
             let known = history.get(&row.id).map(Vec::as_slice);
             let meter = Meter {
                 id: row.id.0.clone(),
                 usable,
-                readings: readings(row, known.unwrap_or_default()),
+                readings: readings(row, known.unwrap_or_default(), now),
                 size: 1.0,
-                slides: row.provider == ProviderKind::Codex,
+                slides: codex,
                 parked: state == LoginState::Parked,
+                limited_until,
+                claim_after,
+                claim_cooldown: if codex { AUTO_CLAIM_COOLDOWN_SECS } else { 0 },
                 credits: resets
                     .iter()
                     .filter(|_| itself)
@@ -104,7 +130,7 @@ impl Facts {
                 trouble: self.trouble(row, &state),
                 to_claim: count(&resets),
                 claim_by: resets.iter().flatten().min().copied(),
-                claims_itself: itself && !resets.is_empty(),
+                claims_itself: itself && !resets.is_empty() && claim_after <= now,
                 sign_in_expires: row
                     .facets
                     .get(crate::claude_login::FACET)
@@ -158,11 +184,25 @@ fn count(resets: &[Option<Secs>]) -> u32 {
 }
 
 /// The history, with the reading that the ledger has when it is newer.
-fn readings(row: &AccountRecord, known: &[UsageReading]) -> Vec<UsageReading> {
-    let mut readings = known.to_vec();
+fn readings(row: &AccountRecord, known: &[UsageReading], now: Secs) -> Vec<UsageReading> {
+    // The reset page can confirm a new week before Claude Code gives its numbers.
+    // The old week's history no longer describes the login.
+    if row.provider == ProviderKind::Claude
+        && row.usage.as_ref().is_some_and(|usage| {
+            usage.weekly.is_none() && usage.five_hour.is_none() && usage.groups.is_empty()
+        })
+    {
+        return Vec::new();
+    }
+    let latest = vapor_store::usage_readings::latest_reading_time(now);
+    let mut readings = known[..known.partition_point(|r| r.from_secs <= latest)].to_vec();
+    if let Some(last) = readings.last_mut().filter(|r| r.to_secs > latest) {
+        last.to_secs = last.from_secs;
+    }
     if let Some(usage) = &row.usage
         && let Some(weekly) = &usage.weekly
-        && known
+        && usage.observed_at_secs <= latest
+        && readings
             .last()
             .is_none_or(|last| last.to_secs < usage.observed_at_secs)
     {
@@ -364,6 +404,43 @@ mod tests {
         assert_eq!(used, ["g", "e", "b", "f", "claude"]);
     }
 
+    // [usage.order] [usage.forecast]
+    #[test]
+    fn the_forecast_uses_the_same_login_first_as_the_rows() {
+        let mut a = row("a", ProviderKind::Claude, 2_100, 20 * HOUR);
+        a.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
+            window_secs: 5 * HOUR,
+            ..window(1_000, 4 * HOUR)
+        });
+        let b = row("b", ProviderKind::Claude, 400, 2 * DAY);
+        let history = History::from([(
+            b.id.clone(),
+            vec![UsageReading {
+                from_secs: NOW - 3 * HOUR,
+                to_secs: NOW - 3 * HOUR,
+                weekly: window(700, 2 * DAY),
+                five_hour: None,
+            }],
+        )]);
+        let shown = Facts {
+            rows: vec![a, b],
+            ..Default::default()
+        }
+        .read(&history, NOW);
+        // At one point an hour B lasts until A's five hours reset. A then
+        // spends 16 points before its week ends. Five points of 200 expire.
+        assert_eq!(shown.logins[0].id, "b");
+        assert_eq!(shown.logins[0].speed, Some(10));
+        assert_eq!(
+            shown.outlook,
+            Outlook::Spare {
+                percent: 3,
+                expires: NOW + 20 * HOUR,
+                several: false,
+            }
+        );
+    }
+
     #[test]
     fn every_state_has_its_word() {
         let ready = row("a", ProviderKind::Claude, 5_000, DAY);
@@ -461,6 +538,23 @@ mod tests {
         assert_eq!(line(&rows), Outlook::NotRead);
     }
 
+    // [usage.forecast]
+    #[test]
+    fn a_reset_receipt_does_not_carry_forward_the_full_week() {
+        let mut login = row("a", ProviderKind::Claude, 0, 3 * DAY);
+        let full = UsageReading {
+            from_secs: NOW - HOUR,
+            to_secs: NOW - HOUR,
+            weekly: window(0, 3 * DAY),
+            five_hour: None,
+        };
+        login.usage = Some(UsageSnapshot {
+            observed_at_secs: NOW,
+            ..Default::default()
+        });
+        assert!(readings(&login, &[full], NOW).is_empty());
+    }
+
     #[test]
     fn the_speed_comes_from_the_history_and_the_newest_reading() {
         let row = row("a", ProviderKind::Claude, 4_800, 3 * DAY);
@@ -505,8 +599,130 @@ mod tests {
         assert!(empty.abs_diff(at) <= HOUR, "{empty} {at}");
     }
 
+    // Finding 3. [usage.forecast]
+    #[test]
+    fn the_corrected_meter_wins_before_the_history_write_finishes() {
+        let row = row("a", ProviderKind::Codex, 0, DAY);
+        let history = History::from([(
+            row.id.clone(),
+            vec![
+                UsageReading {
+                    from_secs: NOW - 3 * HOUR,
+                    to_secs: NOW - 60,
+                    weekly: window(200, DAY),
+                    five_hour: None,
+                },
+                UsageReading {
+                    from_secs: NOW + HOUR,
+                    to_secs: NOW + HOUR,
+                    weekly: window(100, DAY),
+                    five_hour: None,
+                },
+            ],
+        )]);
+        let shown = Facts {
+            rows: vec![row],
+            ..Default::default()
+        }
+        .read(&history, NOW);
+        assert_eq!(shown.logins[0].state, LoginState::Empty);
+        assert_eq!(
+            shown.outlook,
+            Outlook::Empty {
+                resets: Some(NOW + DAY),
+                to_claim: 0
+            }
+        );
+        assert_eq!(shown.curve.unwrap().past.last(), Some(&0));
+    }
+
+    // Usage finding 7 and start finding 10. [usage.login] [usage.line]
+    #[test]
+    fn one_reading_never_proves_inactivity() {
+        let mut login = row("a", ProviderKind::Claude, 8_000, DAY);
+        for age in [10 * HOUR, 2 * DAY] {
+            let read_at = NOW - age;
+            login.usage.as_mut().unwrap().observed_at_secs = read_at;
+            let shown = read(std::slice::from_ref(&login), false);
+            let row = &shown.logins[0];
+            assert_eq!((row.speed, row.usual_speed), (None, None));
+            assert!(row.week.is_none() && row.day.is_none() && shown.curve.is_none());
+            assert_eq!(shown.outlook, Outlook::Stale { read: read_at });
+        }
+    }
+
+    // Finding 5. [usage.forecast]
+    #[test]
+    fn a_session_limit_overrides_both_meters_until_routing_tries_again() {
+        let mut login = row("a", ProviderKind::Codex, 6_000, DAY);
+        let five = QuotaWindow {
+            window_secs: 5 * HOUR,
+            ..window(2_000, 4 * HOUR)
+        };
+        login.usage.as_mut().unwrap().five_hour = Some(five.clone());
+        let history = History::from([(
+            login.id.clone(),
+            vec![UsageReading {
+                from_secs: NOW - 3 * HOUR,
+                to_secs: NOW,
+                weekly: window(6_000, DAY),
+                five_hour: Some(five),
+            }],
+        )]);
+        let id = login.id.clone();
+        let until = vapor_core::ranking::limit_seen_until(&login, NOW);
+        assert_eq!(until, NOW + HOUR);
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(login);
+        ledger.note_account_limit(&id, until, NOW).unwrap();
+        let shown = |now| {
+            Facts {
+                rows: ledger.accounts_at(now).collect(),
+                ..Default::default()
+            }
+            .read(&history, now)
+        };
+        let limited = shown(NOW);
+        assert_eq!(limited.logins[0].state, LoginState::Empty);
+        assert_eq!(
+            limited.outlook,
+            Outlook::Empty {
+                resets: Some(until),
+                to_claim: 0
+            }
+        );
+        assert_eq!(shown(until - 1).outlook, limited.outlook);
+        let back = shown(until);
+        assert_eq!(back.logins[0].state, LoginState::Ready);
+        assert!(matches!(back.outlook, Outlook::Spare { .. }));
+    }
+
+    // Finding 2. [usage.forecast]
+    #[test]
+    fn an_unreadable_journal_and_an_unconfirmed_claim_delay_automatic_resets() {
+        let dir = crate::TempDir::new("vapord-usage-journal");
+        let path = dir.join("codex-resets.json");
+        std::fs::write(&path, "{").unwrap();
+        let after = |id: &str| automatic_claim_after(&path, id).unwrap_or(Secs::MAX);
+        assert_eq!(after("a"), Secs::MAX);
+        let updated = NOW - HOUR;
+        for (status, wait) in [
+            ("pending", 7 * DAY),
+            ("not_offered", AUTO_CLAIM_COOLDOWN_SECS),
+        ] {
+            let journal = serde_json::json!({"entries": [{
+                "account_id": "a", "credit_id": "first", "idempotency_key": "test",
+                "status": status, "created_at_secs": updated, "updated_at_secs": updated
+            }]});
+            std::fs::write(&path, journal.to_string()).unwrap();
+            assert_eq!(after("a"), updated + wait);
+            assert_eq!(after("b"), 0);
+        }
+    }
+
     #[test]
     fn a_banked_reset_counts_in_the_forecast_only_when_vapor_claims_it() {
+        let dir = crate::TempDir::new("vapord-usage-credits");
         let mut empty = row("a", ProviderKind::Codex, 0, 3 * DAY);
         let read = |row: &AccountRecord, claims, by_vapor| {
             let banked = Banked {
@@ -516,6 +732,7 @@ mod tests {
             let facts = Facts {
                 rows: vec![row.clone()],
                 banked: BTreeMap::from([(row.id.clone(), banked)]),
+                journal: Some((dir.join("codex-resets.json"), None)),
                 claims,
                 ..Default::default()
             };

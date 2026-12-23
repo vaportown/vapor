@@ -31,6 +31,7 @@ mod recap;
 mod renewal;
 pub(crate) mod running;
 mod selection;
+pub(crate) mod settings;
 use program_status::ReportedStatuses;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -49,6 +50,7 @@ use vapor_core::contracts::{
 use vapor_core::rotation::InPlaceRotation;
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_os::process::{WriterScan, tree_writer_scan};
+use vapor_os::terminal::continuous_millis;
 use vapor_proto::home::Room;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
@@ -143,6 +145,10 @@ enum PromptDelivery {
     },
     /// The client answered Enter with a paid-usage choice.
     PaidAfterEnter,
+    /// A limit stopped this turn while automatic continuation was off.
+    Paused {
+        typed: bool,
+    },
     /// The typing rules refused the prompt, and nothing of it was typed.
     Refused(TypedTextRefused),
 }
@@ -184,6 +190,18 @@ impl PromptDelivery {
     fn blocked(self, label: &str, paid_menu: bool) -> Option<BlockedHandoff> {
         let (kind, message) = match self {
             Self::Sent { .. } => return None,
+            Self::Paused { typed } => {
+                let next = if typed {
+                    "Check the draft before you send it."
+                } else {
+                    "You can continue here."
+                };
+                return Some(BlockedHandoff {
+                    since: Instant::now(),
+                    kind: AttentionKind::Limit,
+                    message: format!("A usage limit interrupted the turn. {next}"),
+                });
+            }
             Self::PersonTook { typed: false } => (
                 AttentionKind::Question,
                 "you took over before the handoff was typed. Resume from its file in the terminal scrollback",
@@ -1042,13 +1060,15 @@ pub struct RunnerConfig {
     pub auto_approve_folder: bool,
     /// Retype a turn that ended in a transient failure (an overloaded or unreachable API).
     pub auto_continue: bool,
-    /// Inspect finished turns under `--approvals auto` and follow up when reasonable
+    /// Inspect finished turns and follow up when reasonable
     /// requested work remains.
     pub auto_followup: bool,
     /// Give each client the primer, the short note on working in a Vapor session.
     pub primer: bool,
     /// How the client's requests for permission are handled, and who judges them.
     pub approvals: ApprovalSettings,
+    /// Standalone runners use only their explicit configuration.
+    pub(crate) settings: Option<(settings::Reader, settings::SessionSettings)>,
     /// Request the provider reviewer for launches authorized to use native Auto Review.
     pub native_auto_review: bool,
     /// How long a failed turn waits before it is retried, and how often.
@@ -1106,6 +1126,7 @@ impl RunnerConfig {
             auto_followup: true,
             primer: true,
             approvals: ApprovalSettings::default(),
+            settings: None,
             native_auto_review: false,
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
@@ -1218,6 +1239,9 @@ struct LivePty {
     screen_reset: bool,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
+    settings: Option<settings::Reader>,
+    /// Re-enabling continuation must not revive a turn skipped during a limit wait.
+    skip_handoff: bool,
     /// Only the active client follows renewals. A replacement starts on its own grant.
     heartbeat: Option<Arc<renewal::Shared>>,
     /// Enters Vapor has written to this client.
@@ -1652,6 +1676,8 @@ impl LivePty {
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
+            skip_handoff: false,
+            settings: None,
             heartbeat: None,
             enters_written: std::cell::Cell::new(0),
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
@@ -2219,7 +2245,10 @@ impl LivePty {
             return Ok(());
         };
         let failed = |e| format!("failed to continue the turn: {e}");
-        if self.send_turn(&text, router, observed).map_err(failed)? {
+        if !self.handoff_allowed(host_out, config.answer_status_query)? {
+            self.blocked_handoff =
+                PromptDelivery::Paused { typed: false }.blocked(&self.account.label, false);
+        } else if self.send_turn(&text, router, observed).map_err(failed)? {
             let answer_query = config.answer_status_query;
             // A client takes an Enter that follows at once as part of the text.
             self.pump_while(
@@ -2229,7 +2258,12 @@ impl LivePty {
                 |_| false,
                 |_| router.input_current(observed),
             )?;
-            self.send_turn(b"\r", router, observed).map_err(failed)?;
+            if self.handoff_allowed(host_out, answer_query)? {
+                self.send_turn(b"\r", router, observed).map_err(failed)?;
+            } else {
+                self.blocked_handoff =
+                    PromptDelivery::Paused { typed: true }.blocked(&self.account.label, false);
+            }
         }
         Ok(())
     }
@@ -3110,6 +3144,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     heartbeat_ticks: Cell<Option<mpsc::Receiver<u64>>>,
     inbox: Option<InboxLink>,
     on_spawn: Option<ActiveSpawnCallback>,
+    first_launch: Arc<std::sync::OnceLock<(AccountId, vapor_proto::dispatch::Launched)>>,
     session_token: Option<SessionTokenSource>,
     local_access: Option<crate::client::DaemonEndpoint>,
     approval_control: SessionApproval,
@@ -3122,10 +3157,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
-    /// Harnesses this session saw at a usage limit, and when Vapor expects each limit to
-    /// lift (Unix seconds). A limit the client showed outranks a meter that says there is
-    /// room: until then the harness is not offered the session again.
-    limited: RefCell<BTreeMap<AccountId, u64>>,
+    /// A refusal outranks room in the old window, even when the daemon missed the limit.
+    limited: RefCell<BTreeMap<AccountId, availability::Refusal>>,
     /// The model and effort that each client last ran with in this session.
     kept: RefCell<BTreeMap<ProviderKind, running::Kept>>,
     follower: RefCell<Option<running::Follower>>,
@@ -3177,6 +3210,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             heartbeat_ticks: Cell::new(None),
             inbox: None,
             on_spawn: None,
+            first_launch: Arc::default(),
             session_token: None,
             local_access: None,
             approval_control: SessionApproval::new(true),
@@ -3213,24 +3247,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// Remembers that `account` showed a usage limit, until the reset its meters name, or
     /// for [`Pace::rewalk_unknown`] when they name none.
-    fn note_limited(&self, account: &AccountRecord) {
-        let now = now_secs();
+    fn note_limited(&self, account: &AccountRecord, now: u64) {
         let until = limit_lifts_at(account, now).unwrap_or_else(|| {
             now.saturating_add(self.config.pace.rewalk_unknown.as_secs().max(1))
         });
         let mut limited = self.limited.borrow_mut();
-        let entry = limited.entry(account.id.clone()).or_insert(until);
-        *entry = (*entry).max(until);
-    }
-
-    /// The harnesses this session saw at a limit that has not lifted yet.
-    fn still_limited(&self, now: u64) -> Vec<AccountId> {
-        self.limited
-            .borrow()
-            .iter()
-            .filter(|(_, until)| **until > now)
-            .map(|(id, _)| id.clone())
-            .collect()
+        let until = limited
+            .get(&account.id)
+            .map_or(until, |old| old.until.max(until));
+        limited.insert(
+            account.id.clone(),
+            availability::Refusal {
+                at: now,
+                until,
+                usage: account.usage.clone(),
+            },
+        );
     }
 
     /// Attaches a source the session polls to follow host terminal resizes.
@@ -3404,6 +3436,34 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
+    /// A registration can be retried or superseded by the conversation ID. Include the
+    /// launch in both, until the wrapper registers on another login.
+    pub(crate) fn with_launch_callback<F>(self, f: F) -> Self
+    where
+        F: Fn(
+                u32,
+                &SessionId,
+                &AccountId,
+                ProviderKind,
+                Option<&str>,
+                Option<vapor_proto::dispatch::Launched>,
+            ) + Send
+            + Sync
+            + 'static,
+    {
+        let first = Arc::clone(&self.first_launch);
+        let switched = AtomicBool::new(false);
+        self.with_active_spawn_callback(move |pid, session, login, provider, native| {
+            let launch = first.get().and_then(|(id, ran)| {
+                if id != login {
+                    switched.store(true, Ordering::Relaxed);
+                }
+                (!switched.load(Ordering::Relaxed)).then(|| ran.clone())
+            });
+            f(pid, session, login, provider, native, launch);
+        })
+    }
+
     /// Where each client this session starts gets the session's token from. A client
     /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN` and
     /// `VAPOR_SESSION_CREDENTIAL`.
@@ -3542,7 +3602,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let account = self
             .find_account(&handed.account_id)
             .unwrap_or_else(|_| handed.login());
-        self.limited.replace(handed.limited.clone());
+        // Older wrappers handed over only a deadline. Don't assume a cached reading is new.
+        let at = now_secs();
+        self.limited.replace(
+            handed
+                .limited
+                .iter()
+                .map(|(id, &until)| (id.clone(), availability::Refusal::after_upgrade(at, until)))
+                .collect(),
+        );
         self.kept.replace(handed.kept.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
@@ -3551,6 +3619,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let mut pty = LivePty::adopt(&handed.client, account, self.size.get(), master, child)?;
         pty.copier = AccountCopier::new(false, None, pty.started, self.config.pace);
+        pty.settings = self
+            .config
+            .settings
+            .as_ref()
+            .map(|(reader, _)| reader.clone());
         pty.limit_background_grace = self.config.pace.limit_background_grace;
         if let (Some(ep), Some(key), Some(pid), Some(source)) = (
             &self.local_access,
@@ -3696,7 +3769,63 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .borrow()
             .get(&provider)
             .and_then(|kept| kept.started(provider));
-        Some(kept.unwrap_or_else(|| started.clone()))
+        let mut picked = kept.unwrap_or_else(|| started.clone());
+        // Claude may record a release without ever writing the starting effort.
+        if picked.family == started.family && picked.effort.is_none() {
+            picked.effort = started.effort;
+        }
+        Some(picked)
+    }
+
+    fn report_first(&self, login: &AccountRecord, out: &mut impl Write) {
+        use vapor_proto::home::Effort;
+        let chosen = self.chosen.borrow();
+        let wanted = self.config.started.as_ref().map(|(_, choice)| choice);
+        if wanted.is_none()
+            && self.config.resume.is_none()
+            && self.restore.is_none()
+            && chosen.model().is_none()
+            && chosen.effort().is_none()
+        {
+            return;
+        }
+        let client = model_cache::client(login.provider);
+        let model = chosen.model().unwrap_or_default();
+        let effort = Effort::ALL.into_iter().find(|level| {
+            chosen.effort() == Some(level.name())
+                || (login.provider == ProviderKind::Antigravity
+                    && model.rsplit('-').next() == Some(level.name()))
+        });
+        let older = self
+            .kept
+            .borrow()
+            .get(&login.provider)
+            .and_then(running::Kept::fallback)
+            .is_some();
+        let changed = older
+            || wanted.is_some_and(|wanted| {
+                client != wanted.family.client()
+                    || wanted.effort.is_some() && wanted.effort != effort
+                    || chosen
+                        .started(login.provider)
+                        .is_some_and(|ran| ran.family != wanted.family)
+            });
+        let launch = vapor_proto::dispatch::Launched {
+            client,
+            model: model.to_owned(),
+            effort,
+            changed,
+        };
+        if changed {
+            let _ = write!(
+                out,
+                "{} on {}.\r\n",
+                label(&launch.line()),
+                label(&login.label)
+            );
+            let _ = out.flush();
+        }
+        let _ = self.first_launch.set((login.id.clone(), launch));
     }
 
     fn continued_on(&self, login: &AccountRecord) -> String {
@@ -3760,6 +3889,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             });
         }
 
+        self.report_first(&active.account, &mut host_out);
         // Report the wrapper's own pid: it lives for the whole session, while the provider
         // child is replaced on every account switch.
         if let Some(cb) = &self.on_spawn {
@@ -3872,18 +4002,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut continuation = Continuation::new(self.config.auto_continue, history_ms)
             .with_timing(self.config.continue_policy, self.config.pace);
         let allow_live_followup = self.followup_judge.is_some() || self.spawn_customizer.is_none();
-        let followup_enabled = self.config.auto_continue
-            && self.config.auto_followup
-            && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
-            && self.config.approvals.auto_followup
-            && self.config.approvals.max_auto_followups > 0
-            && allow_live_followup;
-        let mut followup = AutoFollowup::new(
-            followup_enabled,
-            self.config.approvals.max_auto_followups,
-            history_ms,
-            self.config.pace,
+        let mut settings_watch = settings::Watch::default();
+        let mut turns = self.config.turns(
+            self.config.settings.as_ref().map(|(_, initial)| initial),
+            allow_live_followup,
         );
+        let mut followup = AutoFollowup::new(true, turns.followups, history_ms, self.config.pace);
         struct CancelOnDrop(Option<Arc<AtomicBool>>);
         impl CancelOnDrop {
             fn cancel(&mut self) {
@@ -4040,6 +4164,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         router.menu_dismissed(before_display);
                     }
                     if active.native_progress != progress {
+                        self.own_wait.take();
                         writer_recheck = None;
                         park = None;
                         parked_transcript_failure = None;
@@ -4052,11 +4177,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.screen.frame_complete()
                         && active.screen.drawn_since_resize()
                     {
+                        active.skip_handoff = false;
                         last_work_input = before_display;
                         if let Some(pending) = &mut pending_handoff {
                             pending.submission = Submission::Submitted;
                         }
                         limit_input = None;
+                        self.own_wait.take();
                         park = None;
                         parked_transcript_failure = None;
                         // A working editor accepts the person's next draft.
@@ -4229,6 +4356,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
+            if let Some(reader) = &active.settings
+                && let Some(latest) = settings_watch.poll(reader, Instant::now())
+                && turns.update(
+                    self.config.turns(Some(&latest), allow_live_followup),
+                    &mut continuation,
+                    &mut followup,
+                    unix_ms(SystemTime::now()),
+                )
+            {
+                followup_cancel.cancel();
+                if let Some(pending) = &mut pending_handoff {
+                    pending.completed = None;
+                }
+            }
+
+            if park.is_some() && !turns.handoff {
+                active.skip_handoff = true;
+            }
             // A single Enter can retry a parked refusal. All other input
             // leaves the original client in charge.
             let input = router.selection();
@@ -4238,6 +4383,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let now = Instant::now();
                 let reserve = waiting.reserve_enter(&view, &active, input);
                 if !reserve && waiting.generation != input.generation {
+                    self.own_wait.take();
                     park = None;
                 } else if reserve
                     || now >= waiting.rewalk_at
@@ -4422,6 +4568,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !limit.redeemed
                 && let Some((reason_owned, transcript_failure_id)) = detected_limit
             {
+                active.skip_handoff |= !turns.handoff;
                 let reason = reason_owned.as_str();
                 let screen_epoch = active.screen.screen_epoch();
                 if transcript_failure_id.is_none() && active.provider == ProviderKind::Codex {
@@ -4694,7 +4841,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                 if active.provider == ProviderKind::Antigravity
                     && action == stage::HandoffAction::Resume
-                    && self.config.auto_continue
+                    && turns.retry
+                    && !active.skip_handoff
                     && prior.is_none()
                     && pending_handoff.is_none()
                     && active.blocked_handoff.is_none()
@@ -4817,12 +4965,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 &self.config,
                             )?;
                         }
+                        if let Some(blocked) = &active.blocked_handoff {
+                            emit_osc_force(
+                                &mut host_out,
+                                ProgramStatus::Blocked,
+                                &blocked.message,
+                                &mut last_osc_status,
+                            )?;
+                        }
                         limit.set_redeemed(router.enters() + active.enters_written.get());
                         continue;
                     }
                 }
 
                 if !advisory_only && !limit.reported {
+                    let refused_at = now_secs();
                     limit.reported = true;
                     limit.enters_at = router.enters() + active.enters_written.get();
                     self.emit_event(PoolEvent::LimitHit {
@@ -4855,7 +5012,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         active.account.usage = fresh.usage;
                     }
-                    self.note_limited(&active.account);
+                    self.note_limited(&active.account, refused_at);
                 }
 
                 // A limit callback can itself give the person time to respond.
@@ -4875,26 +5032,72 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let input_before_walk = input_at_detection;
                 let first_client =
                     !adopted && self.restore.is_none() && rotation.swap_epoch() == SwapEpoch(0);
-                // The session's own login is back: no walk, which would pass it over.
-                let here = self.take_own_login(&active.account.id)
+                let evidence = WalkEvidence {
+                    // Only the first client received the launch arguments. A later
+                    // submission or a completed answer ends that request.
+                    launch_request: context.initial_goal.filter(|_| {
+                        first_client
+                            && enters_before == 0
+                            && !warning
+                            && completed.is_none()
+                            && !agy_answer
+                    }),
+                    agy_snapshot: agy_snapshot.as_ref(),
+                    forward: prior,
+                    checkpoint: limit.checkpoint.as_ref(),
+                    source: stage::HandoffSource {
+                        path: active_conversation.as_deref(),
+                        action,
+                        previous: pending.map(|p| p.bundle.as_ref()),
+                    },
+                    warning,
+                    failure_id: transcript_failure_id.as_deref(),
+                    reader: &failures,
+                    use_reserve: limit.reserve_at.take()
+                        == Some((selection.generation, view.classification)),
+                    input_at_detection,
+                };
+                self.switch_misses.borrow_mut().clear();
+                // The session's own login is back. The usual walk would pass it over.
+                let own = self.take_own_login(
+                    &active.account.id,
+                    enters_before,
+                    selection,
+                    Instant::now(),
+                );
+                let (outcome, delivery, before_lease) = if own
                     && action == stage::HandoffAction::Resume
-                    && self.restart_on_own_login(
+                    && active.provider != ProviderKind::Antigravity
+                {
+                    let outcome = self.restart_on_own_login(
                         &mut active,
                         rotation.active_lease(),
-                        active_conversation.as_deref(),
                         &router,
-                        input_at_detection,
+                        &evidence,
                         &mut host_out,
                     )?;
-                let (outcome, delivery, before_lease) = if here {
-                    emit_osc_force(
-                        &mut host_out,
-                        ProgramStatus::Working,
-                        &format!("Continued on {}", active.account.label),
-                        &mut last_osc_status,
-                    )?;
-                    let before = availability::Snapshot::default();
-                    (WalkOutcome::Committed, SwitchDelivery::Other, before)
+                    if outcome == WalkOutcome::Committed
+                        && let Some(blocked) = &active.blocked_handoff
+                    {
+                        emit_osc_force(
+                            &mut host_out,
+                            ProgramStatus::Blocked,
+                            &blocked.message,
+                            &mut last_osc_status,
+                        )?;
+                    } else if outcome == WalkOutcome::Committed {
+                        emit_osc_force(
+                            &mut host_out,
+                            ProgramStatus::Working,
+                            &format!("Continued on {}", active.account.label),
+                            &mut last_osc_status,
+                        )?;
+                    }
+                    (
+                        outcome,
+                        SwitchDelivery::Other,
+                        availability::Snapshot::default(),
+                    )
                 } else {
                     let (effects, _trace) = rotation.step(RotationInput::LimitDetected {
                         now_secs: now_secs(),
@@ -4903,7 +5106,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     });
 
                     self.switch_reason.replace(Some(reason.to_string()));
-                    self.switch_misses.borrow_mut().clear();
                     // An Enter sent while the walk ran begins a new turn.
                     if transcript_failure_id.is_none()
                         && active.provider != ProviderKind::Antigravity
@@ -4920,31 +5122,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut last_osc_status,
                         &mut handoff_receipts,
                         &router,
-                        WalkEvidence {
-                            // Only the first client received the launch arguments. A later
-                            // submission or a completed answer ends that request.
-                            launch_request: context.initial_goal.filter(|_| {
-                                first_client
-                                    && enters_before == 0
-                                    && !warning
-                                    && completed.is_none()
-                                    && !agy_answer
-                            }),
-                            agy_snapshot: agy_snapshot.as_ref(),
-                            forward: prior,
-                            checkpoint: limit.checkpoint.as_ref(),
-                            source: stage::HandoffSource {
-                                path: active_conversation.as_deref(),
-                                action,
-                                previous: pending.map(|p| p.bundle.as_ref()),
-                            },
-                            warning,
-                            failure_id: transcript_failure_id.as_deref(),
-                            reader: &failures,
-                            use_reserve: limit.reserve_at.take()
-                                == Some((selection.generation, view.classification)),
-                            input_at_detection,
-                        },
+                        evidence,
                     )?
                 };
 
@@ -4996,6 +5174,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
+                    self.own_wait.take();
                     active.heartbeat = Some(Arc::clone(&heartbeat.shared));
                     reserve_notice = renewal::ReserveNotice::default();
                     agy_limit = AntigravityLimit::default();
@@ -5106,10 +5285,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if held == LimitHold::Release {
                         suppressed_limit_epoch = None;
                     } else if still_at_limit {
-                        self.wait_for_own_login(
-                            &active.account,
-                            router.enters() + active.enters_written.get(),
-                        );
                         let images = rotation.queued_prompts().iter().any(|p| p.has_images);
                         let (mut waiting, wait) = self.park_at_limit(
                             &active.account,
@@ -5117,11 +5292,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             selection.generation,
                             &before_lease,
                         );
+                        let retry_own = self.wait_for_own_login(
+                            &active.account,
+                            enters_before,
+                            &mut waiting,
+                            outcome,
+                            Instant::now(),
+                        );
                         let retry_start = limit
                             .startup_retry
                             .schedule(&mut waiting, &self.switch_misses.borrow());
                         park = Some(waiting);
-                        let notice = if retry_start {
+                        let notice = if let Some(reason) = &retry_own {
+                            format!("\r\n[vapor] {reason}\r\n")
+                        } else if retry_start {
                             "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned()
                         } else {
                             rotation_wait_notice(wait, &self.switch_misses.borrow())
@@ -5132,11 +5316,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .map_err(|e| format!("failed to write wait notice: {e}"))?;
                         tracker.set_hold(Some(Status::needs_you(
                             AttentionKind::Limit,
-                            rotation_failed_headline(
-                                reason,
-                                claude_limited_model(&active.screen).as_ref(),
-                                &self.switch_misses.borrow(),
-                            ),
+                            retry_own.unwrap_or_else(|| {
+                                rotation_failed_headline(
+                                    reason,
+                                    claude_limited_model(&active.screen).as_ref(),
+                                    &self.switch_misses.borrow(),
+                                )
+                            }),
                         )));
                     }
                 }
@@ -5195,7 +5381,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .session_access
                             .as_ref()
                             .map(|access| access.carry().to_string()),
-                        limited: self.limited.borrow().clone(),
+                        limited: self
+                            .limited
+                            .borrow()
+                            .iter()
+                            .map(|(id, refusal)| (id.clone(), refusal.until))
+                            .collect(),
                         kept: self.kept.borrow().clone(),
                     };
                     let _ = host_out.flush();
@@ -5237,25 +5428,39 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 last_policy = policy;
             }
-            if may_prewarm
-                && approver.activation.changed(
-                    policy,
-                    &active.account.id,
-                    oversight,
-                    active.review_route != ReviewRoute::Terminal,
-                )
-            {
-                if policy.enabled && active.review_route == ReviewRoute::Terminal {
-                    let transport = Arc::clone(&self.transport);
-                    let control = self.approval_control.clone();
-                    approver.standby.activate(
-                        self.config.approvals.judges.effective_for(oversight),
-                        active.account.id.clone(),
-                        move || control.current() == policy,
-                        move || transport.list_accounts().ok(),
-                    );
-                } else {
-                    approver.standby.disable();
+            if may_prewarm {
+                let terminal = active.review_route == ReviewRoute::Terminal;
+                if approver
+                    .activation
+                    .changed(policy, &active.account.id, oversight, !terminal)
+                {
+                    if policy.enabled && terminal {
+                        let control = self.approval_control.clone();
+                        approver.standby.enable(move || control.current() == policy);
+                    } else {
+                        approver.standby.disable();
+                    }
+                }
+                if policy.enabled && terminal {
+                    let activity = if active.native_status {
+                        Some(active.native_activity())
+                    } else {
+                        screen_status(view.classification).map(|status| status.activity)
+                    };
+                    if approver.standby.begin_turn(activity, now, |reap| {
+                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                            runtime.spawn_blocking(reap);
+                        } else {
+                            reap();
+                        }
+                    }) {
+                        let transport = Arc::clone(&self.transport);
+                        approver.standby.prewarm(
+                            self.config.approvals.judges.effective_for(oversight),
+                            active.account.id.clone(),
+                            move || transport.list_accounts().ok(),
+                        );
+                    }
                 }
             }
             active.observe_launch_choice(
@@ -5293,7 +5498,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }) = limit_input
             {
                 let pace = self.config.pace;
-                if !router.input_current(input_generation) || p.keys >= PARK_KEYS {
+                if !turns.handoff
+                    || active.skip_handoff
+                    || !router.input_current(input_generation)
+                    || p.keys >= PARK_KEYS
+                {
                     p.answered = true;
                 } else if now.duration_since(active.last_output) >= pace.output_quiet
                     // The client must have redrawn since the last key, so the pointer read
@@ -5306,7 +5515,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     match active.rx.try_recv() {
                         Ok(event) => pending_output = Some(event),
                         Err(mpsc::TryRecvError::Empty) => {
-                            if let Ok(Some(step)) =
+                            if !active.allows(&mut pending_output, |s| s.handoff) {
+                                p.answered = true;
+                            } else if let Ok(Some(step)) =
                                 active.step_to_limit_wait(&router, input_generation)
                             {
                                 p.keys += 1;
@@ -5524,11 +5735,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 // The person can answer from Vapor's own screen, also while automatic
                 // approvals are off.
-                if let Some(key) =
-                    approver.person_key(Instant::now(), frame, selection.current(), &active.modes)
-                {
+                if let Some(key) = approver.person_key(
+                    continuous_millis,
+                    frame,
+                    selection.current(),
+                    &active.modes,
+                ) {
                     let written = active.send_keys_if(key, || {
-                        selection.current() && approver.person_key_current(Instant::now)
+                        selection.current() && approver.person_key_current(continuous_millis)
                     });
                     approver.person_key_written(written);
                 }
@@ -5708,7 +5922,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .is_some_and(|waiting| waiting.offer_reserve(&view, &active, router.selection()));
             reserve_notice
                 .update(
-                    reserved || offered,
+                    if park.is_some() { offered } else { reserved },
                     offered || (seen.clear_to_submit && active.output_current()),
                     &active.screen,
                     &mut host_out,
@@ -5746,7 +5960,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 link.receive(&mut inbox);
             }
-            let next_action = if !policy.enabled {
+            let next_action = if !policy.enabled || !turns.retry {
                 ContinueAction::Nothing
             } else {
                 // A message being typed owns the composer until it is settled.
@@ -5777,15 +5991,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    if !matches!(
-                        self.approval_control
-                            .if_current(policy, || active.send_turn(
-                                &bytes,
-                                &router,
-                                input_at_detection
-                            )),
-                        Some(Ok(true))
-                    ) {
+                    if !active.allows(&mut pending_output, |s| s.continue_turns)
+                        || !matches!(
+                            self.approval_control
+                                .if_current(policy, || active.send_turn(
+                                    &bytes,
+                                    &router,
+                                    input_at_detection
+                                )),
+                            Some(Ok(true))
+                        )
+                    {
                         continuation.withheld();
                     } else if bytes == b"\r" {
                         continuation.submitted(seen);
@@ -5993,9 +6209,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     CompletedTurnRead::NotCompleted => TurnRead::None,
                     CompletedTurnRead::NoTranscript => {
                         let raw_tail = active.screen.tail_text(100);
-                        let clean = vapor_core::approval::redact_secrets(
-                            &vapor_providers::antigravity::sanitize_public_screen_tail(&raw_tail),
-                        );
+                        let clean =
+                            vapor_providers::antigravity::sanitize_public_screen_tail(&raw_tail);
                         let trimmed = clean.trim();
                         if trimmed.is_empty() {
                             return TurnRead::None;
@@ -6047,6 +6262,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 match action {
                     FollowupAction::Nothing => {}
+                    _ if !active.allows(&mut pending_output, |s| {
+                        s.followup_turns && s.approvals.max_auto_followups == turns.followups
+                    }) =>
+                    {
+                        followup.policy_changed(now_ms);
+                        followup_cancel.cancel();
+                    }
                     FollowupAction::StartJudge {
                         turn_id,
                         prompt,
@@ -6347,6 +6569,55 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         })
     }
 
+    fn admit_replacement(&self, rep: &mut LivePty, approve_folder: bool) -> AdmissionResult {
+        let folders = allowed_folders(rep.provider, &self.config.cwd);
+        wait_for_replacement_admission(
+            rep,
+            self.config.admission_timeout,
+            &self.approval_control,
+            FolderAnswerer::new(approve_folder, folders, Instant::now(), self.config.pace),
+        )
+    }
+
+    fn attach_replacement(
+        &self,
+        active: &mut LivePty,
+        replacement: LivePty,
+        attached_at: Instant,
+        host_out: &mut impl Write,
+    ) -> Result<(), String> {
+        // Stop Child A and reset any private/keyboard modes it could not tear
+        // down after SIGKILL, print the swap banner on the primary screen so it
+        // lands in host scrollback, then restore the exact modes Child B enabled
+        // before painting Child B's screen.
+        if !active.eof_seen {
+            active.kill_and_reap();
+        }
+        host_out
+            .write_all(&active.modes.reset_bytes())
+            .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
+        let skipped = active.skip_handoff;
+        *active = replacement;
+        active.skip_handoff = skipped;
+        self.keep_conversation_files();
+        self.record_native_copy(active, attached_at);
+
+        // The banner goes onto the primary screen so it lands in host scrollback;
+        // restoring Child B's modes afterward re-enters alternate screen (if Child
+        // B uses it) before painting Child B's frame.
+        let banner_line = self.continued_on(&active.account);
+        host_out
+            .write_all(banner_line.as_bytes())
+            .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
+            .and_then(|()| host_out.flush())
+            .map_err(|e| format!("failed to write swap banner: {e}"))?;
+        active
+            .paint_screen(host_out)
+            .map_err(|e| format!("failed to draw replacement screen: {e}"))?;
+
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn drive_rotation_effects<W: Write>(
         &self,
@@ -6383,12 +6654,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             });
             WalkOutcome::Withdrawn
         };
-        let reads_at_refusal = active.absorbed_reads;
-        let progress = active.native_progress;
-        let dialog_progress = active.native_dialog_progress;
-        let agy_id = (active.provider == ProviderKind::Antigravity)
-            .then(|| vapor_vt::antigravity_limit_id(&active.screen))
-            .flatten();
+        let before = BeforeSwap::new(active);
         // A limit on one Claude model stays with the session: a harness whose meter for
         // that model is full would stop it again at once.
         // Only a model limit restricts the replacement. Claude's all-model menu names no
@@ -6456,11 +6722,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         continue;
                     }
                     let tried = exclude.clone();
-                    for id in self.still_limited(now_secs()) {
-                        if !exclude.contains(&id) {
-                            exclude.push(id);
-                        }
-                    }
                     for id in &walk_signed_out {
                         if !exclude.contains(id) {
                             exclude.push(id.clone());
@@ -6530,24 +6791,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         continue;
                     };
                     before_lease = selection.before;
+                    self.limited.replace(selection.limited);
                     for id in selection.signed_out {
                         if !walk_signed_out.contains(&id) {
                             walk_signed_out.push(id);
                         }
                     }
-                    match selection.result {
-                        // Each harness is tried once per walk. A pool that offers a tried
-                        // one again would start the walk over without end.
-                        Ok(Some(offer)) if tried.contains(&offer.lease.account_id) => {
-                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
-                                now_secs: now_secs(),
-                                reason: "all eligible harnesses exhausted".to_string(),
-                            });
-                            queue.extend(next);
-                        }
+                    // Each login is tried once per walk, even if the pool offers it again.
+                    match selection
+                        .result
+                        .map(|offer| offer.filter(|o| !tried.contains(&o.lease.account_id)))
+                    {
                         Ok(Some(offer)) => {
                             let target_account = &offer.account;
-                            let screen_tail = active.screen.tail_text(80);
+                            let screen_tail =
+                                vapor_core::secrets::redact_secrets(&active.screen.tail_text(80));
                             let built_handoff = if let Some(prior) = evidence.forward {
                                 evidence.source.action.forward(
                                     prior,
@@ -6608,9 +6866,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Ok(None) => {
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
                                 now_secs: now_secs(),
-                                reason: "all eligible harnesses exhausted".to_string(),
+                                reason: "No login has room.".into(),
                             });
-                            queue.extend(next);
+                            // The pane gets one notice with the retry time when we park.
+                            queue.extend(next.into_iter().filter(|effect| {
+                                !matches!(effect, RotationEffect::ShowInlineNotice { .. })
+                            }));
                         }
                         Err(err) => {
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
@@ -6670,20 +6931,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     };
 
-                    let replacement_folders = allowed_folders(rep.provider, &self.config.cwd);
-                    let admission = wait_for_replacement_admission(
-                        &mut rep,
-                        self.config.admission_timeout,
-                        &self.approval_control,
-                        FolderAnswerer::new(
-                            self.config.auto_approve_folder,
-                            replacement_folders,
-                            Instant::now(),
-                            self.config.pace,
-                        ),
-                    );
+                    let admission =
+                        self.admit_replacement(&mut rep, self.config.auto_approve_folder);
                     if matches!(admission, AdmissionResult::Limited(_)) {
-                        self.note_limited(&rep.account);
+                        self.note_limited(&rep.account, now_secs());
                     }
                     let miss = match admission {
                         AdmissionResult::Admitted => None,
@@ -6718,127 +6969,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::CheckOriginalBeforeStop => {
-                    // The private client can ask about terminal capabilities.
-                    // Finish that exchange before sampling the original's
-                    // transcript, pending screen output and watermark.
-                    let replacement_ready = match pending_pty.as_mut() {
-                        Some(rep) => rep.ready_for_swap()?,
-                        None => false,
-                    };
-
-                    // A rollout can reopen while the replacement starts. A
-                    // handoff prepared without it has no watermark. Withdraw
-                    // that attempt and stage from the live writer on the next
-                    // observation, before sending the replacement any text.
-                    let writer_appeared = active.provider == ProviderKind::Codex
-                        && evidence.source.path.is_none()
-                        && evidence.reader.current_writer().is_some();
-                    let transcript_confirmed = evidence
-                        .failure_id
-                        .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
-                    // A noisy client may keep its queue nonempty indefinitely.
-                    // Withdraw the walk if a bounded pass cannot reach the last frame.
-                    let caught_up = active.drain_before_key(host_out, false)?;
-
-                    let check_view = ScreenView::read(active);
-                    let failed_exit = !caught_up
-                        && replacement_ready
-                        // A launch argument cannot prove the client recorded the request.
-                        && !launch_only
-                        && evidence.failed_at_refusal(active, reads_at_refusal, staged.as_ref());
-                    let still_limited = (caught_up || failed_exit)
-                        && active.screen.frame_complete()
-                        && (active.native_progress == progress
-                            || active.limit_menu_outlasted_background(check_view.classification))
-                        && match evidence.failure_id {
-                            None => {
-                                let is_dialog = matches!(
-                                    check_view.classification,
-                                    ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
-                                );
-                                is_limit_state(check_view.classification).is_some()
-                                    && router.can_leave_limit(active.provider)
-                                    && (active.provider != ProviderKind::Antigravity
-                                        || (agy_id.is_some()
-                                            && vapor_vt::antigravity_limit_id(&active.screen)
-                                                == agy_id))
-                                    && is_codex_warning(check_view.classification)
-                                        == evidence.warning
-                                    && active.limit_activity_allows(check_view.classification)
-                                    && (is_dialog
-                                        || active.native_dialog_progress == dialog_progress)
-                            }
-                            Some(_) => {
-                                active.native_dialog_progress == dialog_progress
-                                    && active.transcript_limit_frame()
-                                    && transcript_confirmed
-                                    && (active.provider != ProviderKind::Claude
-                                        || check_view.at_empty_prompt)
-                                    && check_view.dialog.is_none()
-                                    && active.screen.drawn_since_resize()
-                                    && !at_work(check_view.classification)
-                                    && check_view.folder_question.is_none()
-                                    && check_view.account_copy.is_none()
-                                    && check_view.approval.is_none()
-                                    && !shows_draft(to_vt_provider(active.provider), &active.screen)
-                                    && !router.has_draft()
-                            }
-                        };
-                    let mut agy_writer_appeared = false;
-                    let conversation_changed = match active.provider {
-                        ProviderKind::Claude => {
-                            evidence.reader.named_claude_path().as_deref() != evidence.source.path
-                        }
-                        ProviderKind::Antigravity => {
-                            match evidence.reader.antigravity_conversation() {
-                                Ok(current) => {
-                                    agy_writer_appeared =
-                                        current.is_some() && evidence.source.path.is_none();
-                                    current.as_deref() != evidence.source.path
-                                }
-                                Err(AntigravityWriterError::WaitingForPreview) => {
-                                    agy_writer_appeared = evidence.source.path.is_none();
-                                    true
-                                }
-                                Err(AntigravityWriterError::Unverified) => true,
-                            }
-                        }
-                        ProviderKind::Codex => false,
-                    };
-                    let change = evidence.checkpoint.map(stage::SwitchCheckpoint::change);
-                    let rewritten = change == Some(stage::TranscriptChange::Rewritten);
-                    let agy_changed = evidence.agy_snapshot.is_some_and(|logs| !logs.unchanged());
-                    let transcript_advanced = conversation_changed
-                        || agy_changed
-                        || writer_appeared
-                        || match change {
-                            Some(change) => change != stage::TranscriptChange::Unchanged,
-                            None => rotation
-                                .watermark()
-                                .is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false)),
-                        };
-
-                    // Serialize the last input check and the target change. A key
-                    // racing this transition stays on A and cancels the walk, or
-                    // reaches B before automated prompt delivery. Never send it to
-                    // a child being reaped while the old lease is released.
-                    let mut destination = router
-                        .target
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    // No further PTY I/O between these observations and the
-                    // routing decision. A read may have finished before its
-                    // bytes are available in either client's event channel.
-                    let replacement_current =
-                        pending_pty.as_ref().is_some_and(LivePty::output_current);
-                    // The launcher can exit before the reader publishes EOF.
-                    // Only a confirmed failure at this refusal may outlive it.
-                    let still_limited = still_limited
-                        && pending_pty.is_some()
-                        && router.input_current(evidence.input_at_detection)
-                        && (failed_exit
-                            || (matches!(active.child.try_wait(), Ok(None))
-                                && active.output_current()));
+                    let SwapCheck {
+                        mut destination,
+                        replacement_ready,
+                        replacement_current,
+                        still_limited,
+                        transcript_advanced,
+                        rewritten,
+                        agy_changed,
+                    } = before.check(
+                        active,
+                        pending_pty.as_mut(),
+                        host_out,
+                        router,
+                        &evidence,
+                        rotation.watermark(),
+                        staged.as_ref().filter(|_| !launch_only),
+                    )?;
                     // Recovery or a person's input takes priority over trying another
                     // harness. Otherwise retire only this unavailable replacement.
                     if still_limited
@@ -6884,7 +7031,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if rewritten && still_limited {
                             delivered = SwitchDelivery::Stopped(CHANGED_REQUEST);
                         } else if (transcript_advanced && active.provider == ProviderKind::Codex)
-                            || (still_limited && (agy_writer_appeared || agy_changed))
+                            || (still_limited && agy_changed)
                         {
                             delivered = SwitchDelivery::RecheckLog;
                         }
@@ -6928,39 +7075,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // Keep a second refusal from bouncing back to the picker.
                     // This exclusion belongs to this wrapper only, after commit.
                     if evidence.warning {
-                        self.note_limited(&active.account);
+                        self.note_limited(&active.account, now_secs());
                     }
 
-                    // Stop Child A and reset any private/keyboard modes it could not tear
-                    // down after SIGKILL, print the swap banner on the primary screen so it
-                    // lands in host scrollback, then restore the exact modes Child B enabled
-                    // before painting Child B's screen.
-                    if !active.eof_seen {
-                        active.kill_and_reap();
-                    }
-                    host_out
-                        .write_all(&active.modes.reset_bytes())
-                        .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
                     let replacement = pending_pty
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
-                    *active = replacement;
-                    self.keep_conversation_files();
-                    let attached_at = retargeted_at.unwrap_or_else(Instant::now);
-                    self.record_native_copy(active, attached_at);
-
-                    // The banner goes onto the primary screen so it lands in host scrollback;
-                    // restoring Child B's modes afterward re-enters alternate screen (if Child
-                    // B uses it) before painting Child B's frame.
-                    let banner_line = self.continued_on(&active.account);
-                    host_out
-                        .write_all(banner_line.as_bytes())
-                        .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
-                        .and_then(|()| host_out.flush())
-                        .map_err(|e| format!("failed to write swap banner: {e}"))?;
-                    active
-                        .paint_screen(host_out)
-                        .map_err(|e| format!("failed to draw replacement screen: {e}"))?;
+                    self.attach_replacement(
+                        active,
+                        replacement,
+                        retargeted_at.unwrap_or_else(Instant::now),
+                        host_out,
+                    )?;
 
                     emit_osc_force(
                         host_out,
@@ -7105,6 +7231,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 last_osc_status,
             )?;
         }
+        before_lease.limited_models = limited_models;
         Ok((outcome, delivered, before_lease))
     }
 
@@ -7225,12 +7352,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
-            let Some(lease) = self.acquire_provider_default(
-                req.clone(),
-                &before.accounts,
-                use_reserve,
-                &current,
-            )?
+            let mut request = req.clone();
+            if !initial && !before.restrict_replacement(self, &mut request) {
+                return Ok(None);
+            }
+            let Some(lease) =
+                self.acquire_provider_default(request, &before.accounts, use_reserve, &current)?
             else {
                 return Ok(None);
             };
@@ -7450,7 +7577,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
             .flatten()
             .map(|(_, id)| id);
-        let resumes = resumed.is_some();
+        // A restart on the same login must never approve a copy to another account.
+        let restart = self.resume_here.borrow().is_some();
+        let resumes = resumed.is_some() && !restart;
         let forks = claude::forked_conversation(&spec.argv).is_some();
         let file_login = resumes.then(|| claude_login(&account)).flatten();
         // Taken before the client starts, so a copy made by this launch is the one id the
@@ -7475,6 +7604,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // stale permission leaves the conversation at its prompt.
             if let Some(ready) = &self.continuation
                 && let Ok(policy) = ready.recv_timeout(Duration::from_secs(3))
+                && self.config.auto_continue
+                // Still on the launch worker, before the first terminal exists.
+                && self.config.settings.as_ref().is_none_or(|(reader, _)| {
+                    reader.request().blocking_recv().is_ok_and(|(current, _)| current.continue_turns)
+                })
             {
                 self.approval_control.if_current(policy, || {
                     let prompt = CONTINUE_PROMPT;
@@ -7536,11 +7670,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Copying a conversation from another account is part of resuming it here, and is
         // answered with the client's other launch questions.
         pty.copier = AccountCopier::new(
-            self.config.auto_approve_folder && lease.provider == ProviderKind::Claude,
+            self.config.auto_approve_folder && lease.provider == ProviderKind::Claude && !restart,
             None,
             pty.started,
             self.config.pace,
         );
+        pty.settings = self
+            .config
+            .settings
+            .as_ref()
+            .map(|(reader, _)| reader.clone());
         pty.limit_background_grace = self.config.pace.limit_background_grace;
         pty.known_conversations = known;
         pty.resumed = resumed;
@@ -7849,9 +7988,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         {
             vapor_core::dispatch::check_direct_prompt(prompt)?;
             extra.extend(adapter.first_prompt_args(prompt));
-        }
-        if resume_here.is_some() {
-            extra.extend(adapter.first_prompt_args(CONTINUE_PROMPT));
         }
         self.placed.replace(None);
         self.pending_carries.borrow_mut().clear();
@@ -8499,6 +8635,7 @@ enum WalkOutcome {
     Committed,
     Withdrawn,
     Exhausted,
+    RetryOwn(&'static str),
 }
 
 enum SwitchDelivery {
@@ -8538,6 +8675,174 @@ struct PendingHandoff {
     completed: Option<CompletedTurn>,
     generation: u64,
     submission: Submission,
+}
+
+/// Progress on the original client before any replacement starts.
+struct BeforeSwap {
+    reads_at_refusal: u64,
+    progress: Option<NativeProgress>,
+    dialog_progress: Option<NativeProgress>,
+    agy_id: Option<String>,
+}
+
+/// Keep the keys locked from the last input check until the caller commits or withdraws.
+struct SwapCheck<'a> {
+    destination: std::sync::MutexGuard<'a, SharedPtyWriter>,
+    replacement_ready: bool,
+    replacement_current: bool,
+    still_limited: bool,
+    transcript_advanced: bool,
+    rewritten: bool,
+    agy_changed: bool,
+}
+
+impl BeforeSwap {
+    fn new(active: &LivePty) -> Self {
+        Self {
+            reads_at_refusal: active.absorbed_reads,
+            progress: active.native_progress,
+            dialog_progress: active.native_dialog_progress,
+            agy_id: (active.provider == ProviderKind::Antigravity)
+                .then(|| vapor_vt::antigravity_limit_id(&active.screen))
+                .flatten(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check<'a>(
+        &self,
+        active: &mut LivePty,
+        mut pending_pty: Option<&mut LivePty>,
+        host_out: &mut impl Write,
+        router: &'a InputRouter,
+        evidence: &WalkEvidence<'_>,
+        watermark: Option<&vapor_proto::TranscriptWatermark>,
+        staged: Option<&HandoffBundle>,
+    ) -> Result<SwapCheck<'a>, String> {
+        // The private client can ask about terminal capabilities.
+        // Finish that exchange before sampling the original's
+        // transcript, pending screen output and watermark.
+        let replacement_ready = match pending_pty.as_deref_mut() {
+            Some(rep) => rep.ready_for_swap()?,
+            None => false,
+        };
+
+        // A rollout can reopen while the replacement starts. A
+        // handoff prepared without it has no watermark. Withdraw
+        // that attempt and stage from the live writer on the next
+        // observation, before sending the replacement any text.
+        let writer_appeared = active.provider == ProviderKind::Codex
+            && evidence.source.path.is_none()
+            && evidence.reader.current_writer().is_some();
+        let transcript_confirmed = evidence
+            .failure_id
+            .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
+        // A noisy client may keep its queue nonempty indefinitely.
+        // Withdraw the walk if a bounded pass cannot reach the last frame.
+        let caught_up = active.drain_before_key(host_out, false)?;
+
+        let check_view = ScreenView::read(active);
+        let failed_exit = !caught_up
+            && replacement_ready
+            // A launch argument cannot prove the client recorded the request.
+            && staged.is_some()
+            && evidence.failed_at_refusal(active, self.reads_at_refusal, staged);
+        let still_limited = (caught_up || failed_exit)
+            && active.screen.frame_complete()
+            && (active.native_progress == self.progress
+                || active.limit_menu_outlasted_background(check_view.classification))
+            && match evidence.failure_id {
+                None => {
+                    let is_dialog = matches!(
+                        check_view.classification,
+                        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+                    );
+                    is_limit_state(check_view.classification).is_some()
+                        && router.can_leave_limit(active.provider)
+                        && (active.provider != ProviderKind::Antigravity
+                            || (self.agy_id.is_some()
+                                && vapor_vt::antigravity_limit_id(&active.screen) == self.agy_id))
+                        && is_codex_warning(check_view.classification) == evidence.warning
+                        && active.limit_activity_allows(check_view.classification)
+                        && (is_dialog || active.native_dialog_progress == self.dialog_progress)
+                }
+                Some(_) => {
+                    active.native_dialog_progress == self.dialog_progress
+                        && active.transcript_limit_frame()
+                        && transcript_confirmed
+                        && (active.provider != ProviderKind::Claude || check_view.at_empty_prompt)
+                        && check_view.dialog.is_none()
+                        && active.screen.drawn_since_resize()
+                        && !at_work(check_view.classification)
+                        && check_view.folder_question.is_none()
+                        && check_view.account_copy.is_none()
+                        && check_view.approval.is_none()
+                        && !shows_draft(to_vt_provider(active.provider), &active.screen)
+                        && !router.has_draft()
+                }
+            };
+        let mut agy_writer_appeared = false;
+        let conversation_changed = match active.provider {
+            ProviderKind::Claude => {
+                evidence.reader.named_claude_path().as_deref() != evidence.source.path
+            }
+            ProviderKind::Antigravity => match evidence.reader.antigravity_conversation() {
+                Ok(current) => {
+                    agy_writer_appeared = current.is_some() && evidence.source.path.is_none();
+                    current.as_deref() != evidence.source.path
+                }
+                Err(AntigravityWriterError::WaitingForPreview) => {
+                    agy_writer_appeared = evidence.source.path.is_none();
+                    true
+                }
+                Err(AntigravityWriterError::Unverified) => true,
+            },
+            ProviderKind::Codex => false,
+        };
+        let change = evidence.checkpoint.map(stage::SwitchCheckpoint::change);
+        let rewritten = change == Some(stage::TranscriptChange::Rewritten);
+        let agy_changed = evidence.agy_snapshot.is_some_and(|logs| !logs.unchanged());
+        let transcript_advanced = conversation_changed
+            || agy_changed
+            || writer_appeared
+            || match change {
+                Some(change) => change != stage::TranscriptChange::Unchanged,
+                None => {
+                    watermark.is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false))
+                }
+            };
+
+        // Serialize the last input check and the target change. A key
+        // racing this transition stays on A and cancels the walk, or
+        // reaches B before automated prompt delivery. Never send it to
+        // a child being reaped while the old lease is released.
+        let destination = router
+            .target
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // No further PTY I/O between these observations and the
+        // routing decision. A read may have finished before its
+        // bytes are available in either client's event channel.
+        let replacement_current = pending_pty
+            .as_mut()
+            .is_some_and(|rep| matches!(rep.child.try_wait(), Ok(None)) && rep.output_current());
+        // The launcher can exit before the reader publishes EOF.
+        // Only a confirmed failure at this refusal may outlive it.
+        let still_limited = still_limited
+            && pending_pty.is_some()
+            && (failed_exit
+                || (matches!(active.child.try_wait(), Ok(None)) && active.output_current()))
+            && router.input_current(evidence.input_at_detection);
+        Ok(SwapCheck {
+            destination,
+            replacement_ready,
+            replacement_current,
+            still_limited,
+            transcript_advanced,
+            rewritten,
+            agy_changed: agy_writer_appeared || agy_changed,
+        })
+    }
 }
 
 struct WalkEvidence<'a> {
@@ -9671,7 +9976,7 @@ fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> Stri
     {
         "Another login needs a model change in Codex. Retrying in"
     } else {
-        "No harness has capacity. Vapor will try again when space opens or in"
+        "No login has room. Vapor will try again when space opens or in"
     };
     format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
 }
@@ -9718,7 +10023,7 @@ fn rotation_failed_headline(
         ));
     }
     if outcomes.is_empty() {
-        text.push_str(" No other harness is available.");
+        text.push_str(" No login has room.");
     } else {
         text.push_str(" No other harness took over: ");
         text.push_str(&outcomes.join(", and "));
@@ -10366,6 +10671,72 @@ mod tests {
         let updated = router.selection();
         assert!(pty.send_keys_if(b"\r", || updated.current()).unwrap());
         assert_eq!(written.text(), "\x1b[B\r");
+    }
+
+    // [missions.reserve]
+    #[test]
+    fn a_lost_renewal_reply_cannot_spend_the_mission_reserve() {
+        use vapor_core::Renewal as Answer;
+        use vapor_proto::Lease;
+
+        struct Reply(Option<Answer>);
+        impl PoolTransport for Reply {
+            fn renew_or_leave(&self, token: LeaseToken, ttl: u64) -> Result<Answer, String> {
+                assert_eq!((token, ttl), (LeaseToken(7), 300));
+                self.0.ok_or_else(|| "no reply".into())
+            }
+            fn renew_lease(&self, token: LeaseToken, ttl: u64) -> Result<bool, String> {
+                Ok(self.renew_or_leave(token, ttl)? != Answer::Lost)
+            }
+            fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+                panic!("the client must keep its lease")
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                assert_eq!(self.0, Some(Answer::Lost));
+                Ok(vec![])
+            }
+            fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+                panic!("the client must keep its lease")
+            }
+        }
+
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let heartbeat = LeaseHeartbeat::default();
+        heartbeat.shared.0.lock().unwrap().renewal = Some(renewal::test_renewal(None));
+        pty.heartbeat = Some(Arc::clone(&heartbeat.shared));
+        let renew = |now, reply| {
+            renewal::tick(&heartbeat.shared, &Reply(reply), 300, now);
+            let lease = heartbeat.current().unwrap();
+            assert_eq!(lease.token, LeaseToken(7));
+            lease.expires_at_secs
+        };
+        let send = |bytes: &[u8]| {
+            pty.send_turn(bytes, &router, router.input_generation())
+                .unwrap()
+        };
+
+        assert!(send(b"Next"));
+        assert_eq!(renew(100, Some(Answer::Leave)), 400);
+        assert!(!send(b"\r"));
+        // Neither a lost reply nor the passage of the lease deadline grants permission.
+        for at in [200, 203, 401] {
+            assert_eq!(renew(at, None), 400);
+            assert!(!send(b"\r"));
+        }
+        assert_eq!(written.text(), "Next");
+        router.forward(b"\r");
+        assert_eq!(written.text(), "Next\r");
+        assert_eq!(renew(403, Some(Answer::Kept)), 400);
+        assert!(!send(b"Again"));
+        assert_eq!(renew(404, Some(Answer::Kept)), 704);
+        assert!(send(b"Again"));
+        assert_eq!(written.text(), "Next\rAgain");
+
+        // An expired lease with no replacement gives no permission either.
+        assert_eq!(renew(504, Some(Answer::Leave)), 804);
+        assert_eq!(renew(805, Some(Answer::Lost)), 804);
+        assert!(!send(b"\r"));
     }
 
     #[test]
@@ -11790,10 +12161,20 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Default)]
     struct FakeChild {
         killed: Arc<AtomicBool>,
         exited: Arc<AtomicBool>,
+        pid: Option<u32>,
+        on_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl std::fmt::Debug for FakeChild {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FakeChild")
+                .field("pid", &self.pid)
+                .finish_non_exhaustive()
+        }
     }
 
     impl portable_pty::ChildKiller for FakeChild {
@@ -11809,6 +12190,9 @@ mod tests {
 
     impl Child for FakeChild {
         fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+            if let Some(poll) = self.on_poll.take() {
+                poll();
+            }
             Ok(
                 (self.exited.load(Ordering::Relaxed) || self.killed.load(Ordering::Relaxed))
                     .then(|| portable_pty::ExitStatus::with_exit_code(0)),
@@ -11820,7 +12204,7 @@ mod tests {
         }
 
         fn process_id(&self) -> Option<u32> {
-            None
+            self.pid
         }
     }
 
@@ -12111,6 +12495,8 @@ mod tests {
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
+            skip_handoff: false,
+            settings: None,
             heartbeat: None,
             enters_written: Cell::new(0),
             copier: AccountCopier::new(false, None, now, Pace::default()),
@@ -12132,6 +12518,72 @@ mod tests {
             ..Pace::default()
         };
         (pty, tx, written, pace)
+    }
+
+    #[test]
+    fn resets_and_switches_check_continue_turns_before_paste_and_enter() {
+        use vapor_proto::settings::Saved;
+        struct StopAfterPaste(BufWriter, PathBuf);
+        impl Write for StopAfterPaste {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = self.0.write(bytes)?;
+                std::fs::write(&self.1, r#"{"continue-turns":false}"#)?;
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for (switched, stop_first) in [(false, true), (false, false), (true, true), (true, false)] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join(Saved::FILE);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if stop_first {
+                std::fs::write(&path, r#"{"continue-turns":false}"#).unwrap();
+            }
+            let (mut pty, _output, written, _) = idle_handoff_client();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.pace.enter_delay = Duration::ZERO;
+            pty.settings = Some(
+                settings::Reader::start(&config, None, false, Some(home.path().to_owned()), |_| {
+                    None
+                })
+                .unwrap(),
+            );
+            pty.writer = Arc::new(Mutex::new(Box::new(StopAfterPaste(written.clone(), path))));
+            if switched {
+                let delivery = pty
+                    .deliver_prompt_with_timing(
+                        CONTINUE_PROMPT,
+                        &mut Vec::new(),
+                        Duration::ZERO,
+                        Duration::ZERO,
+                        false,
+                        || false,
+                    )
+                    .unwrap();
+                assert_eq!(delivery, PromptDelivery::Paused { typed: !stop_first });
+                assert_eq!(
+                    delivery.blocked("login", false).unwrap().kind,
+                    AttentionKind::Limit
+                );
+            } else {
+                let router = InputRouter::new(Arc::clone(&pty.writer));
+                let view = ScreenView::read(&pty);
+                pty.continue_the_turn(&mut Vec::new(), &view, &router, 0, &config)
+                    .unwrap();
+                assert_eq!(
+                    pty.blocked_handoff.as_ref().unwrap().kind,
+                    AttentionKind::Limit
+                );
+            }
+            assert_eq!(
+                written.text(),
+                if stop_first { "" } else { CONTINUE_PROMPT }
+            );
+            assert_eq!(pty.enters_written.get(), 0);
+        }
     }
 
     fn sample_step(
@@ -12984,10 +13436,10 @@ mod tests {
                 terminal_step(approver, pty, at);
                 let view = ScreenView::read(pty);
                 let frame = pty.approval_frame(&view, at);
-                if let Some(key) = approver.person_key(at, frame, true, &pty.modes) {
+                if let Some(key) = approver.person_key(|| Some(ms), frame, true, &pty.modes) {
                     let sent = pty.send_keys_if(key, || {
                         assert!(pty.writer.try_lock().is_err());
-                        approver.person_key_current(|| at)
+                        approver.person_key_current(|| Some(ms))
                     });
                     approver.person_key_written(sent);
                 }
@@ -12995,10 +13447,7 @@ mod tests {
             pass(&mut pty, &mut approver, 0);
             pass(&mut pty, &mut approver, 50);
             let first = reports.borrow().menu.as_ref().unwrap().id;
-            answers.give(Answer {
-                id: first,
-                allow: true,
-            });
+            answers.give(Answer::new(first, true, 50));
             pty.reads.fetch_add(1, Ordering::Release);
             LimitTurns::default().absorb_output(&mut pty, chunk.as_bytes(), false, &mut approver);
             pass(&mut pty, &mut approver, 60);
@@ -14406,6 +14855,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "waits for the recap card to time out (scripts/long-tests.sh)"]
     fn replacement_admission_closes_a_codex_recap_card_before_admitting() {
         // Regression: a replacement Codex client on a fresh login opened its yearly recap
         // over the editor. Admission read the editor as ready, the handoff was typed, and
@@ -15095,6 +15545,42 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 let (_, route) = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
                 assert_eq!(route, expected);
             }
+        }
+    }
+
+    // [sessions.options]
+    #[test]
+    fn a_claude_record_with_just_the_model_keeps_the_starting_effort() {
+        use vapor_proto::{
+            dispatch::Started,
+            home::{Effort, Family},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let login = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+        for (family, level) in [(Family::Opus, Effort::Xhigh), (Family::Fable, Effort::Max)] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.started = Some((
+                dir.path().into(),
+                Started {
+                    family,
+                    effort: Some(level),
+                },
+            ));
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let model = format!("claude-{}-5-6", family.name().to_lowercase());
+            let record = running::Kept::of(login.provider, &["--model".into(), model.clone()]);
+            runner.kept.borrow_mut().insert(login.provider, record);
+            let args = runner.build_spawn_spec(&login, true).unwrap().argv;
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--model", model.as_str()]),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--effort", level.name()]),
+                "{args:?}"
+            );
         }
     }
 
@@ -16200,6 +16686,44 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
     // [prompt.newest]
     #[test]
+    fn the_first_launch_reports_the_level_the_login_could_run() {
+        use vapor_proto::home::{Client, Effort, Family};
+        let home = tempfile::tempdir().unwrap();
+        offers(home.path(), &[("codex:a", "sol", "gpt-6.2-sol", &["high"])]);
+        let login = codex_account("codex:a", "A", home.path(), false);
+        let mut config = picked_codex(home.path(), Family::Sol);
+        config.started.as_mut().unwrap().1.effort = Some(Effort::Ultra);
+        let (send, receive) = std::sync::mpsc::channel();
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
+            .with_launch_callback(move |_, _, id, _, _, launch| {
+                send.send((id.clone(), launch)).unwrap();
+            });
+        let argv = runner.build_spawn_spec(&login, true).unwrap().argv;
+        runner
+            .chosen
+            .replace(running::Kept::of(login.provider, &argv));
+        let mut tab = Vec::new();
+        runner.report_first(&login, &mut tab);
+        let callback = runner.on_spawn.as_ref().unwrap();
+        callback(
+            1,
+            &runner.config.session_id,
+            &login.id,
+            login.provider,
+            None,
+        );
+        let (id, ran) = receive.try_recv().unwrap();
+        assert_eq!(id, login.id);
+        let ran = ran.unwrap();
+        assert_eq!(ran.client, Client::Codex);
+        assert_eq!(ran.model, "gpt-6.2-sol");
+        assert_eq!(ran.effort, Some(Effort::High));
+        assert!(ran.changed);
+        assert!(String::from_utf8(tab).unwrap().contains("gpt-6.2-sol high"));
+    }
+
+    // [prompt.newest]
+    #[test]
     fn a_login_with_an_older_release_or_without_the_level_comes_after_the_others() {
         use vapor_proto::home::{Effort, Family};
         let home = tempfile::tempdir().unwrap();
@@ -16269,6 +16793,42 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert!(lease.is_none());
         assert_eq!(runner.transport.requests.lock().unwrap().len(), 1);
         assert_eq!(*runner.transport.released.lock().unwrap(), [LeaseToken(7)]);
+    }
+
+    // [limit.switch] A reset can arrive during selection, before the session parks.
+    #[test]
+    fn a_replacement_request_rechecks_the_window_that_was_full() {
+        let home = tempfile::tempdir().unwrap();
+        let config = RunnerConfig::new(ProviderKind::Codex, home.path().to_string_lossy());
+        let request = asks(&config);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let now = now_secs();
+        let mut other = codex_account("codex:b", "B", home.path(), false);
+        let original = now + 86_400;
+        other.usage = Some(UsageSnapshot {
+            observed_at_secs: now - 60,
+            weekly: Some(window(10_000, Some(original))),
+            ..Default::default()
+        });
+        runner.note_limited(&other, now - 30);
+        let (mut active, ..) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        for reset in [Some(original), None, Some(now + 604_800)] {
+            other.usage = Some(UsageSnapshot {
+                observed_at_secs: now,
+                weekly: reset.map(|at| window(800, Some(at))),
+                ..Default::default()
+            });
+            runner.transport.upsert_account(other.clone()).unwrap();
+            let select = runner.select_replacement(request.clone(), false, Default::default());
+            let result = active
+                .ask_at_limit(&mut Vec::new(), false, &router, 0, select)
+                .unwrap()
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(result.is_some(), reset == Some(now + 604_800));
+        }
     }
 
     #[test]
@@ -16927,6 +17487,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
         let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("codex-reset-sess".to_string());
+        config.pace.enter_delay = Duration::from_millis(10);
         config.handoff_dir = dir.join("handoffs");
 
         let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -17025,6 +17586,361 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // [limit.wait] The person switched from Sonnet to Opus before reaching the limit.
+    #[test]
+    fn a_waiting_session_uses_the_running_models_week_and_the_shared_meters() {
+        use vapor_proto::home::Family;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
+        config.started = Some((
+            dir.path().to_owned(),
+            vapor_proto::dispatch::Started {
+                family: Family::Sonnet,
+                effort: None,
+            },
+        ));
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let switched = ["--model", "claude-opus-5-6"].map(String::from);
+        runner.kept.borrow_mut().insert(
+            ProviderKind::Claude,
+            running::Kept::of(ProviderKind::Claude, &switched),
+        );
+        let full = || Some(window(10_000, Some(u64::MAX)));
+        let group = |name: &str| vapor_proto::QuotaGroup {
+            name: name.into(),
+            models: vec![name.into()],
+            five_hour: None,
+            weekly: full(),
+        };
+        let mut usage = UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: None,
+            weekly: None,
+            groups: vec![group("sonnet")],
+            earned_reset_available: false,
+        };
+        let login = |usage| metered("claude:a", dir.path(), usage);
+        let current = login(usage.clone());
+        let mut park = runner
+            .park_at_limit(&current, false, 0, &Default::default())
+            .0;
+        let waiting = runner.wait_for_own_login(
+            &current,
+            0,
+            &mut park,
+            WalkOutcome::Exhausted,
+            Instant::now(),
+        );
+        assert!(waiting.is_none());
+        let returned = |usage: &UsageSnapshot, now| {
+            runner.own_login_returned(&current, &[login(usage.clone())], now)
+        };
+        // Sonnet alone cannot establish that this session ran out, even on a later poll.
+        assert!(!returned(&usage, 100));
+        usage.groups.clear();
+        assert!(!returned(&usage, 101));
+        usage.groups = vec![group("sonnet"), group("opus")];
+        usage.groups[1].weekly = Some(window(10_000, Some(200)));
+        assert!(!returned(&usage, 102));
+        usage.five_hour = full();
+        assert!(!returned(&usage, 103));
+        usage.five_hour = None;
+        assert!(!returned(&usage, 199));
+        usage.five_hour = full();
+        assert!(!returned(&usage, 200));
+        usage.weekly = usage.five_hour.take();
+        assert!(!returned(&usage, 201));
+        usage.weekly = None;
+        assert!(returned(&usage, 202));
+    }
+
+    // [limit.wait] A failed lookup after the only reset must not cost the only retry.
+    #[test]
+    fn own_login_retries_a_lost_lookup_then_waits_for_new_meter_readings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let pool = dir.path().join("pool.json");
+        let store = LocalPoolStore::open(pool.clone()).unwrap();
+        let (mut active, _reader, written, _) = idle_handoff_client();
+        active.account.config_dir = Some(cwd.into());
+        active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let mut open = active.account.clone();
+        let mut full = open.clone();
+        full.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "limit".into(),
+        };
+        let runner = PtySessionRunner::new(RunnerConfig::new(active.provider, cwd), store);
+        let mut now = Instant::now();
+        let park = || runner.park_at_limit(&full, false, 0, &Default::default()).0;
+        let take = |at| runner.take_own_login(&full.id, 0, router.selection(), at);
+        assert!(
+            runner
+                .wait_for_own_login(&full, 0, &mut park(), WalkOutcome::Exhausted, now)
+                .is_none()
+        );
+        assert!(runner.own_login_returned(&full, std::slice::from_ref(&open), 100));
+        assert!(take(now));
+        assert!(!take(now));
+
+        let path = claude::conversation_path(dir.path(), cwd, active.native_id.as_ref().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{}\n").unwrap();
+        let checkpoint = stage::TranscriptRevision::read(&path).unwrap().for_switch();
+        let reader = FailureReader::new(&active, cwd);
+        let evidence = WalkEvidence {
+            launch_request: None,
+            agy_snapshot: None,
+            forward: None,
+            checkpoint: Some(&checkpoint),
+            source: stage::HandoffSource {
+                path: Some(&path),
+                action: stage::HandoffAction::Resume,
+                previous: None,
+            },
+            warning: false,
+            failure_id: None,
+            reader: &reader,
+            use_reserve: false,
+            input_at_detection: 0,
+        };
+        let mut lease = renewal::test_renewal(None).lease;
+        lease.provider = active.provider;
+        lease.account_id = full.id.clone();
+        fs::write(&pool, "{").unwrap();
+        let mut failed_lookup = || {
+            runner
+                .restart_on_own_login(
+                    &mut active,
+                    Some(&lease),
+                    &router,
+                    &evidence,
+                    &mut io::sink(),
+                )
+                .unwrap()
+        };
+        for (secs, words) in [(30, "30 seconds"), (120, "2 minutes"), (600, "10 minutes")] {
+            let mut waiting = park();
+            let deadline = now + Duration::from_secs(secs);
+            waiting.rewalk_at = deadline + Duration::from_secs(1);
+            let notice = runner
+                .wait_for_own_login(&full, 0, &mut waiting, failed_lookup(), now)
+                .unwrap();
+            assert!(
+                notice.contains(words) && notice.contains("login"),
+                "{notice}"
+            );
+            assert_eq!(waiting.rewalk_at, deadline);
+            // A sample or a walk to another login cannot reset the delay.
+            open.usage.as_mut().unwrap().observed_at_secs += 1;
+            assert!(!runner.own_login_returned(&full, std::slice::from_ref(&open), 110));
+            assert!(!take(deadline - Duration::from_nanos(1)));
+            let mut again = park();
+            again.rewalk_at = deadline + Duration::from_secs(1);
+            assert!(
+                runner
+                    .wait_for_own_login(&full, 0, &mut again, WalkOutcome::Exhausted, now)
+                    .is_some()
+            );
+            assert_eq!(again.rewalk_at, deadline);
+            now = deadline;
+            assert!(take(now));
+        }
+        for at in [200, 300] {
+            let notice = runner
+                .wait_for_own_login(&full, 0, &mut park(), failed_lookup(), now)
+                .unwrap();
+            assert!(notice.contains("reading"), "{notice}");
+            assert!(!take(now + Duration::from_secs(3600)));
+            assert!(!runner.own_login_returned(&full, std::slice::from_ref(&open), at));
+            let mut held = open.clone();
+            held.readiness = AccountReadiness::SignedOut;
+            held.usage.as_mut().unwrap().observed_at_secs = at - 1;
+            assert!(!runner.own_login_returned(&full, &[held], at));
+            assert!(!runner.own_login_returned(&full, std::slice::from_ref(&open), at));
+            open.usage.as_mut().unwrap().observed_at_secs = at;
+            assert!(runner.own_login_returned(&full, std::slice::from_ref(&open), at));
+            assert!(take(now));
+        }
+        assert!(
+            runner
+                .wait_for_own_login(&full, 0, &mut park(), failed_lookup(), now)
+                .is_some()
+        );
+        router.forward(b"draft");
+        open.usage.as_mut().unwrap().observed_at_secs += 1;
+        assert!(runner.own_login_returned(&full, &[open], 301));
+        assert!(!take(now));
+        assert_eq!(written.text(), "draft");
+    }
+
+    // [limit.safe] [limit.draft]
+    #[test]
+    fn own_login_keeps_the_original_until_the_same_conversation_is_ready() {
+        use vapor_vt::samples::{
+            CLAUDE_FOLDER_QUESTION, CLAUDE_IDLE, CLAUDE_LIMIT_MENU, CLAUDE_WORKING,
+        };
+        struct TypeOnWrite(Option<InputRouter>);
+        impl Write for TypeOnWrite {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(router) = self.0.take() {
+                    router.forward(b"x");
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for case in [
+            "exit",
+            "exit before EOF",
+            "timeout",
+            "question",
+            "missing",
+            "wrong conversation",
+            "original recovered",
+            "log changed",
+            "key before admission",
+            "key during admission",
+            "key while checking original",
+            "key during check",
+            "key after routing",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().to_str().unwrap();
+            let (mut active, original, old_keys, pace) = idle_handoff_client();
+            active.account.config_dir = Some(cwd.into());
+            active.draw(CLAUDE_LIMIT_MENU.as_bytes());
+            let current = FakeChild::default();
+            active.child = Box::new(current.clone());
+            let router = InputRouter::new(Arc::clone(&active.writer));
+            let id = active.native_id.clone().unwrap();
+            let path = claude::conversation_path(dir.path(), cwd, &id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "{}\n").unwrap();
+            let path = path.canonicalize().unwrap();
+            let checkpoint = stage::TranscriptRevision::read(&path).unwrap().for_switch();
+            let reader = FailureReader::new(&active, cwd);
+            let evidence = WalkEvidence {
+                launch_request: None,
+                agy_snapshot: None,
+                forward: None,
+                checkpoint: Some(&checkpoint),
+                source: stage::HandoffSource {
+                    path: Some(&path),
+                    action: stage::HandoffAction::Resume,
+                    previous: None,
+                },
+                warning: false,
+                failure_id: None,
+                reader: &reader,
+                use_reserve: false,
+                input_at_detection: 0,
+            };
+            let before = BeforeSwap::new(&active);
+            let (mut rep, next, new_keys, _) = idle_handoff_client();
+            rep.account = active.account.clone();
+            rep.native_id = Some(id.clone());
+            let mut child = FakeChild {
+                pid: Some(42),
+                ..Default::default()
+            };
+            if case != "missing" {
+                let opened = if case == "wrong conversation" {
+                    let other = vapor_providers::trail::random_conversation_id();
+                    fs::write(claude::conversation_path(dir.path(), cwd, &other), "{}\n").unwrap();
+                    other
+                } else {
+                    id
+                };
+                fs::create_dir_all(dir.path().join("sessions")).unwrap();
+                fs::write(
+                    dir.path().join("sessions/42.json"),
+                    serde_json::json!({
+                        "pid":42, "cwd":cwd, "sessionId":opened
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            let (send, key) = mpsc::channel();
+            let mut config = RunnerConfig::new(active.provider, cwd);
+            config.pace = pace;
+            match case {
+                "exit" => next.send(PtyEvent::Eof).unwrap(),
+                "timeout" => config.admission_timeout = Duration::ZERO,
+                "key during admission" => {
+                    rep.writer = Arc::new(Mutex::new(Box::new(TypeOnWrite(Some(router.clone())))));
+                    next.send(PtyEvent::Output(b"\x1b]7501;?\x07".to_vec()))
+                        .unwrap();
+                }
+                "question" => next
+                    .send(PtyEvent::Output(CLAUDE_FOLDER_QUESTION.as_bytes().to_vec()))
+                    .unwrap(),
+                _ => next
+                    .send(PtyEvent::Output(CLAUDE_IDLE.as_bytes().to_vec()))
+                    .unwrap(),
+            }
+            match case {
+                "exit before EOF" => child.exited.store(true, Ordering::Relaxed),
+                "original recovered" => original
+                    .send(PtyEvent::Output(CLAUDE_WORKING.as_bytes().to_vec()))
+                    .unwrap(),
+                "log changed" => fs::write(&path, "new turn").unwrap(),
+                "key before admission" => router.forward(b"x"),
+                "key while checking original" => original
+                    .send(PtyEvent::Output(CLAUDE_LIMIT_MENU.as_bytes().to_vec()))
+                    .unwrap(),
+                "key during check" => {
+                    let input = router.clone();
+                    child.on_poll = Some(Arc::new(move || {
+                        assert!(input.target.try_lock().is_err());
+                        send.send(input.input.observe(b"x".as_slice())).unwrap();
+                    }));
+                }
+                _ => {}
+            }
+            rep.child = Box::new(child.clone());
+            let committed = case == "key after routing";
+            let type_on_output = committed || case == "key while checking original";
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let outcome = runner
+                .finish_restart(
+                    &mut active,
+                    rep,
+                    &router,
+                    &evidence,
+                    before,
+                    &mut TypeOnWrite(type_on_output.then(|| router.clone())),
+                )
+                .unwrap();
+            if case == "key during check" {
+                router.forward_observed(key.try_recv().unwrap());
+            }
+            assert_eq!(outcome == WalkOutcome::Committed, committed, "{case}");
+            assert_eq!(
+                matches!(outcome, WalkOutcome::RetryOwn(_)),
+                !case.starts_with("key ") && !matches!(case, "original recovered" | "log changed"),
+                "{case}"
+            );
+            assert_eq!(current.killed.load(Ordering::Relaxed), committed, "{case}");
+            assert_eq!(child.killed.load(Ordering::Relaxed), !committed, "{case}");
+            router.forward(b"y");
+            assert_eq!(new_keys.text(), if committed { "xy" } else { "" }, "{case}");
+            assert_eq!(
+                old_keys.text(),
+                match case {
+                    "key after routing" => "",
+                    case if case.starts_with("key ") => "xy",
+                    _ => "y",
+                },
+                "{case}"
+            );
+        }
+    }
+
     /// One login reaches its limit with no other to take over, and has room again
     /// while the session waits.
     fn assert_the_session_goes_on_when_its_own_login_returns(provider: ProviderKind) {
@@ -17094,21 +18010,58 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             _ => (vapor_vt::samples::CLAUDE_LIMIT_MENU, String::new()),
         };
         let starts = dir.join("starts");
+        let typed = dir.join("typed");
         let script = dir.join("client.sh");
+        let (idle, open) = match provider {
+            ProviderKind::Codex => (
+                vapor_vt::samples::CODEX_IDLE,
+                format!("exec 3>>'{}'", rollout.display()),
+            ),
+            _ => {
+                let projects = config_dir
+                    .join("projects")
+                    .join(claude::slug_for_cwd(dir.to_str().unwrap()));
+                fs::create_dir_all(&projects).unwrap();
+                (
+                    vapor_vt::samples::CLAUDE_IDLE,
+                    format!(
+                        r#"printf '{{"pid":%s,"sessionId":"%s","cwd":{}}}' "$$" "$id" > '{}/sessions/'"$$.json""#,
+                        serde_json::to_string(&*dir).unwrap(),
+                        config_dir.display()
+                    ),
+                )
+            }
+        };
         write_script(
             &script,
             &format!(
-                "#!/bin/bash\n\
-                 {MOCK_CLIENT_TIMEOUT}\n\
-                 printf '%s\\n' \"$*\" | tr '\\n' ' ' >> '{starts}'\n\
-                 echo >> '{starts}'\n\
-                 case \" $* \" in *' resume '*|*' --resume '*)\n\
-                 printf \"\\033[2J\\033[HContinuing after reset\\r\\n\"; exit 0;; esac\n\
-                 {hold}\n\
-                 stty -echo -icanon\n\
-                 printf '%s' \"$(< '{limit}')\"\n\
-                 while read -r -n 1; do :; done\n",
+                r#"#!/bin/bash
+{MOCK_CLIENT_TIMEOUT}
+printf '%s\n' "$*" | tr '\n' ' ' >> '{starts}'
+echo >> '{starts}'
+stty -echo
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --session-id) echo '{{}}' > 'login/projects/{slug}/'"$2.jsonl" ;;
+        resume|--resume)
+            id=$2
+            {open}
+            printf '%s' "$(< '{idle}')"
+            IFS= read -r -t 8 line || exit 8
+            printf '%s' "$line" > '{typed}'
+            exit 0 ;;
+    esac
+    shift
+done
+{hold}
+stty -icanon
+printf '%s' "$(< '{limit}')"
+while read -r -n 1; do :; done
+"#,
                 starts = starts.display(),
+                typed = typed.display(),
+                slug = claude::slug_for_cwd(dir.to_str().unwrap()),
+                idle = frame_file(&dir, "idle", idle),
                 limit = frame_file(&dir, "limit", frame),
             ),
         );
@@ -17126,8 +18079,9 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("own-login-sess".to_string());
-        // The waiting session reads its login again within a few seconds.
         config.pace = Pace::default().faster(5);
+        // Use the shortest login poll without speeding up the client's other deadlines.
+        config.pace.idle_recheck = Duration::from_secs(1);
         config.handoff_dir = dir.join("handoffs");
         config.primer = false;
         let script = script.to_string_lossy().into_owned();
@@ -17157,19 +18111,19 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             _ => "--resume ",
         };
         assert!(starts[1].contains(resume), "{starts:?}");
-        assert!(
-            starts[1].trim_end().ends_with(CONTINUE_PROMPT),
-            "{starts:?}"
-        );
+        assert!(!starts[1].contains(CONTINUE_PROMPT), "{starts:?}");
+        assert_eq!(fs::read_to_string(typed).unwrap(), CONTINUE_PROMPT);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
+    #[ignore = "waits for the next login poll in a real PTY (scripts/long-tests.sh)"]
     fn a_waiting_codex_session_goes_on_when_its_own_login_has_room_again() {
         assert_the_session_goes_on_when_its_own_login_returns(ProviderKind::Codex);
     }
 
     #[test]
+    #[ignore = "waits for the next login poll in a real PTY (scripts/long-tests.sh)"]
     fn a_waiting_claude_session_goes_on_when_its_own_login_has_room_again() {
         assert_the_session_goes_on_when_its_own_login_returns(ProviderKind::Claude);
     }
@@ -17245,6 +18199,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn initial_prompt_only_on_first_spawn_and_handoff_emits_pool_event() {
         let dir = unique_temp_dir("initial-prompt-handoff");
         let cfg_a = dir.join("claude-a");
@@ -17519,6 +18474,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn cli_positional_prompt_in_extra_args_is_omitted_on_replacement_spawn() {
         let dir = unique_temp_dir("cli-extra-args-prompt");
         let cfg_a = dir.join("codex-a");
@@ -17828,6 +18784,7 @@ esac
     }
 
     #[test]
+    #[ignore = "waits for a real PTY handoff and the first client to exit (scripts/long-tests.sh)"]
     fn codex_resume_session_rotates_to_alternate_codex_harness_without_resume_args() {
         let dir = unique_temp_dir("codex-resume-rotation");
         let cfg_a = dir.join("codex-a");
@@ -17965,7 +18922,7 @@ esac
             rotation_wait_notice(wait, &mixed),
             "\r\n[vapor] Another login needs a model change in Codex. Retrying in 2 minutes.\r\n"
         );
-        assert!(rotation_wait_notice(wait, &mixed[..1]).contains("No harness has capacity"));
+        assert!(rotation_wait_notice(wait, &mixed[..1]).contains("No login has room"));
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed),
             "Codex usage limit reached. No other harness took over: work is at its limit too, \
@@ -17973,11 +18930,11 @@ esac
         );
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", None, &[]),
-            "Claude usage limit reached. No other harness is available."
+            "Claude usage limit reached. No login has room."
         );
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", Some(&fable), &[]),
-            "Claude Fable limit reached. No other harness is available. \
+            "Claude Fable limit reached. No login has room. \
              To keep working, press Esc and switch models with /model."
         );
         assert_eq!(

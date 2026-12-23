@@ -46,6 +46,7 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         mission: None,
         role: Some(role),
         login: None,
+        launch: None,
         branch: None,
     }
 }
@@ -683,15 +684,55 @@ fn letters_go_to_the_prompt_and_esc_closes_the_list() {
     assert_eq!(press(&mut part, &home, &[Code::Esc]), Did::Pass);
 }
 
+// [missions.list]
 #[test]
-fn the_row_is_gone_when_every_mission_is_archived() {
+fn the_last_archived_mission_stays_within_reach_for_seven_days() {
+    for width in [40, 60, 80] {
+        let mut home = home();
+        home.missions.truncate(1);
+        let mut part = Missions::default();
+        let mut cx = tall(width, 10);
+        home.missions[0].updated = NOW - 7 * 86_400 + 1;
+        let lines = part.lines(&home, &cx);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].left, [Piece::new(Tone::Dim, "1 mission archived")]);
+        let tap = lines[0].tap.as_ref().unwrap();
+        assert_eq!(part.tap(tap, &home, &cx), Did::Done);
+        assert!(part.open());
+        assert!(text(&part.lines(&home, &cx)).contains("Last year"));
+        assert_eq!(
+            part.key(Key::plain(Code::Enter), &home, &cx),
+            open_session("gone")
+        );
+        part.key(Key::plain(Code::Esc), &home, &cx);
+        part.key(Key::plain(Code::Enter), &home, &cx);
+        assert!(part.open());
+        cx.now += 1;
+        part.changed(&home, &cx);
+        assert!(!part.open());
+        assert!(part.lines(&home, &cx).is_empty());
+        assert_eq!(part.key(Key::plain(Code::Enter), &home, &cx), Did::Pass);
+    }
+}
+
+#[test]
+fn archiving_the_last_mission_keeps_the_list_open() {
     let mut home = home();
+    home.missions.retain(|m| m.id == "ship");
     let mut part = Missions::default();
     press(&mut part, &home, &[Code::Enter]);
-    home.missions.truncate(1);
+    home.missions[0].state = MissionState::Archived;
     part.changed(&home, &cx(76));
-    assert!(!part.open());
-    assert_eq!(part.lines(&home, &cx(76)), []);
+    assert!(part.open());
+    assert_eq!(part.chosen(), Some("ship"));
+    assert!(draw(&part, &home, 76).contains("Ship 0.8"));
+    assert_eq!(
+        press(&mut part, &home, &[Code::Right, Code::Right, Code::Enter]),
+        Did::And(Then::Ask(HomeRequest::Mission {
+            id: "ship".into(),
+            act: MissionAct::Reopen
+        }))
+    );
 }
 
 proptest! {
@@ -741,7 +782,7 @@ proptest! {
                 13 => {
                     cx.room = [None, Some(9), Some(40)][which % 3];
                     let marked = part.lines(&home, &cx).iter().filter(|l| l.marked).count();
-                    prop_assert_eq!(marked, usize::from(count(&home).is_some()));
+                    prop_assert_eq!(marked, usize::from(count(&home, cx.now).is_some()));
                     continue;
                 }
                 _ => {

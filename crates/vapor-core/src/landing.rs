@@ -43,6 +43,10 @@ use vapor_proto::{LandingPhase, MergeMethod, MergeRecall, TaskLanding};
 pub const NO_CHECKS_SECS: u64 = 300;
 /// A landing older than this is abandoned.
 pub const MAX_AGE_SECS: u64 = 24 * 60 * 60;
+/// How long to wait before retrying a failed landing step.
+pub const RETRY_SECS: u64 = 30;
+/// Give GitHub an hour to confirm a withdrawal, including across restarts.
+pub const RECALL_LIMIT_SECS: u64 = 3600;
 /// The longest a merged pull request is watched for checks that still run.
 pub const ADVISORY_SECS: u64 = 3 * 60 * 60;
 /// How many times one head commit's merge is queued before the landing gives up on it.
@@ -188,16 +192,20 @@ pub struct PrView {
 }
 
 impl PrView {
-    /// A push or a missing request ends our claim on the queued merge.
+    /// An enable reply must describe the commit we asked GitHub to merge.
     #[must_use]
     pub fn still_queued(&self, sha: &str) -> bool {
         self.state == PrState::Open && self.auto_merge && !sha.is_empty() && self.head_sha == sha
     }
 
-    /// A person can replace the request even without pushing a new commit.
+    /// A push can keep the same request, and a person can replace it on
+    /// the same commit. Only the saved enable event proves ownership.
     #[must_use]
-    pub fn can_recall(&self, sha: &str, saved: Option<&str>, current: Option<&str>) -> bool {
-        self.still_queued(sha) && saved.is_some_and(|id| !id.is_empty()) && saved == current
+    pub fn can_recall(&self, saved: Option<&str>, current: Option<&str>) -> bool {
+        self.state != PrState::Merged
+            && self.auto_merge
+            && saved.is_some_and(|id| !id.is_empty())
+            && saved == current
     }
 }
 
@@ -848,6 +856,7 @@ impl LandingState {
             // A failure with no log to read may be a status that is still settling:
             // it has to be there on two polls in a row.
             if job_ref(&check.link).is_none() && !self.unconfirmed_failure {
+                self.detail.clear();
                 self.unconfirmed_failure = true;
                 return;
             }
@@ -1729,6 +1738,23 @@ mod tests {
         let cancelled = [check("build", Bucket::Cancel)];
         assert_eq!(go(&mut s, poll(open(A), &cancelled, &[]), 1_010).len(), 2);
         assert_eq!(s.phase, Failed);
+    }
+
+    #[test]
+    fn the_first_failing_status_clears_the_previous_pass() {
+        let mut state = new();
+        state.merge = false;
+        for (time, bucket, ready) in [
+            (1_010, Bucket::Pass, true),
+            (1_030, Bucket::Fail, false),
+            (1_050, Bucket::Pass, true),
+        ] {
+            let seen = poll(open(A), &[status("deploy", bucket)], &["deploy"]);
+            assert!(go(&mut state, seen, time).is_empty());
+            assert_eq!(state.phase, Checking);
+            assert_eq!(state.required_ready, ready);
+            assert_eq!(state.detail, if ready { "checks passed" } else { "" });
+        }
     }
 
     #[test]

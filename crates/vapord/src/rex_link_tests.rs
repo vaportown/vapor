@@ -35,6 +35,8 @@ impl FakeRex {
         let folder = rex.home.path().display();
         let program = format!("#!/bin/sh\ncat > '{folder}/script'\nexec cat '{folder}/out'\n");
         vapor_test_support::write_executable(rex.home.path().join("rex"), program, 0o755);
+        let version = concat!("#!/bin/sh\necho vapor ", env!("CARGO_PKG_VERSION"), "\n");
+        vapor_test_support::write_executable(rex.home.path().join("vapor"), version, 0o755);
         rex
     }
 
@@ -129,6 +131,7 @@ fn new_pane(key: &str) -> NewPane {
         folder: "/".into(),
         command: vec!["vapor".into()],
         instead: None,
+        closes: Closes::Never,
     }
 }
 

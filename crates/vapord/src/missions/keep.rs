@@ -9,14 +9,15 @@ use super::hands::Real;
 use super::seen::Clock;
 use crate::state::DaemonState;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
 use vapor_proto::home::{Family, Secs};
-use vapor_proto::missions::{Act, Author, MissionRecord, Status};
-use vapor_store::missions::Managed;
+use vapor_proto::missions::{Act, Author, MissionRecord};
+use vapor_store::VaporStore;
+use vapor_store::missions::{Delivery, Managed};
 
 /// The clock is compared this often, not counted down. So a computer that slept notices what
 /// it missed.
@@ -24,6 +25,13 @@ const LOOK: Duration = Duration::from_secs(30);
 /// Sessions report in bursts.
 const SOON: Duration = Duration::from_secs(1);
 const AGAIN: Duration = Duration::from_secs(15);
+const IMPORT_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct Retry {
+    after: Duration,
+    warned: bool,
+}
 
 /// What other parts of the daemon ask about missions.
 #[derive(Debug, Default)]
@@ -31,6 +39,7 @@ pub(crate) struct Memory {
     active: AtomicBool,
     turns: AtomicUsize,
     held: AtomicBool,
+    import: Mutex<Option<Retry>>,
 }
 
 impl Memory {
@@ -42,6 +51,41 @@ impl Memory {
     pub(crate) fn held(&self) -> bool {
         self.held.load(Ordering::Relaxed)
     }
+
+    /// The first attempt happens while the database is still being opened.
+    pub(crate) fn wait_for_import(&self) {
+        *self.import.lock().unwrap_or_else(|e| e.into_inner()) = Some(Retry {
+            after: Clock::read().awake + IMPORT_RETRY,
+            warned: false,
+        });
+    }
+}
+
+/// Even a saved start may belong to a mission paused in the older version.
+pub(super) fn imported(state: &DaemonState, db: &VaporStore, clock: Clock) -> Result<bool, String> {
+    let mut pending = state
+        .mission_memory()
+        .import
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(retry) = pending.as_mut() else {
+        return Ok(true);
+    };
+    if clock.awake < retry.after {
+        return Ok(false);
+    }
+    if crate::home::missions::import(state, db, clock.now) {
+        *pending = None;
+        crate::home::touch(state);
+        return Ok(true);
+    }
+    retry.after = clock.awake + IMPORT_RETRY;
+    if !retry.warned {
+        db.mission_import_warning(&state.host_id().0, clock.now)?;
+        retry.warned = true;
+        crate::home::touch(state);
+    }
+    Ok(false)
 }
 
 /// Whether any mission goes on. Only then does Vapor hold usage back for managers.
@@ -63,24 +107,33 @@ pub(crate) fn hold(state: &DaemonState, yes: bool) {
 
 /// Both direct commands and the scheduler must stop before making a step
 /// from an unreadable manager. Leave the worker sessions alone.
-pub(super) fn manager(state: &DaemonState, found: &Managed, now: Secs) -> Result<Manager, String> {
-    let why = match Manager::decode(&found.manager) {
-        Ok(manager) => return Ok(manager),
-        Err(why) => why,
-    };
-    let mission = &found.mission;
-    if mission.status == Status::Active
-        || (mission.status == Status::Paused && mission.status_line != why)
-    {
-        let db = state.vapor_store().map_err(|e| e.to_string())?;
-        let paused = crate::home::usage::change_activity(state, &db, false, || {
-            db.pause_unreadable_manager(found, why, now)
-        })?;
-        if paused {
-            crate::home::touch(state);
+pub(super) fn manager(
+    state: &DaemonState,
+    found: &Managed,
+    now: Secs,
+) -> Result<Manager, &'static str> {
+    const DELIVERY: &str =
+        "Vapor can't read this mission's delivery records. Vapor will keep trying.";
+    let mut manager = Manager::decode(&found.manager)?;
+    // If a settled archive needs attention again, the person reopened and
+    // archived it between looks. The old close no longer covers its chat.
+    if found.busy && !manager.busy(found.mission.status) {
+        manager.archived = false;
+    }
+    for worker in &mut manager.workers {
+        if let (Some(session), Some(tell)) = (&worker.session, &mut worker.tell)
+            && tell.at.is_some()
+            && !tell.delivered
+        {
+            let db = state.vapor_store().map_err(|_| DELIVERY)?;
+            let delivery = db
+                .mission_delivery(session, &tell.key, now)
+                .map_err(|_| DELIVERY)?;
+            tell.claimed = delivery == Delivery::Claimed;
+            tell.delivered = delivery == Delivery::Delivered;
         }
     }
-    Err(why.into())
+    Ok(manager)
 }
 
 /// Starts a worker, tells it something, or stops it, for the chat or the person. Returns the

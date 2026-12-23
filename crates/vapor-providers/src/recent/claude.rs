@@ -3,7 +3,7 @@
 
 //! Claude Code writes a row for each block of a message, and one for each result.
 
-use super::{Shelf, came_back, edited, signed, unsuccessful_edit, whole};
+use super::{Shelf, came_back, edited, signed, stopped, unsuccessful, whole};
 use crate::claude::{extract_text_content, main_record, parse_claude_turn};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
@@ -74,6 +74,9 @@ fn call(shelf: &mut Shelf, block: &Value) {
     let file = file.map(|file| shelf.file(file));
     match (block["name"].as_str().unwrap_or_default(), file) {
         ("Bash" | "PowerShell", _) => {
+            if id.is_empty() {
+                return;
+            }
             let command = input["command"].as_str().unwrap_or_default();
             shelf.add(id, MomentKind::Ran, command)
         }
@@ -94,19 +97,30 @@ fn result(shelf: &mut Shelf, block: &Value, full: &Value) {
         return;
     };
     let text = extract_text_content(&block["content"]).unwrap_or_default();
-    if moment.kind == MomentKind::Edited {
-        let refused = [full.as_str().unwrap_or_default(), text.as_str()]
-            .iter()
-            .any(|message| {
-                message.starts_with("User rejected tool use")
-                    || message.starts_with("The user doesn't want to proceed with this tool use")
-            });
-        if refused || block["is_error"] == true {
-            return unsuccessful_edit(moment, refused);
-        }
+    let error = block["is_error"] == true;
+    // Claude Code can correct a rejection later in the same message.
+    let interrupted = |message: &str| {
+        let message = message.strip_prefix("Error: ").unwrap_or(message);
+        !message.starts_with("Exit code ")
+            && (message.contains("stopped while running")
+                || message.contains("may have run in part or in full"))
+    };
+    let notice = error || !full["stdout"].is_string();
+    if matches!(moment.kind, MomentKind::Ran | MomentKind::Edited)
+        && (full.as_str().is_some_and(interrupted) || (notice && interrupted(&text)))
+    {
+        return stopped(moment);
+    }
+    let refused = |message: &str| {
+        message.starts_with("User rejected tool use")
+            || message.starts_with("The user doesn't want to proceed with this tool use")
+    };
+    if full.as_str().is_some_and(refused) || (notice && refused(&text)) {
+        return unsuccessful(moment, true);
     }
     match moment.kind {
-        _ if block["is_error"] == true => came_back(moment, &text, LineKind::Failed),
+        MomentKind::Edited if error => return unsuccessful(moment, false),
+        _ if error => came_back(moment, &text, LineKind::Failed),
         MomentKind::Read => {}
         MomentKind::Edited if full["type"] == "create" => {
             edited(moment, whole(LineKind::Added, &full["content"]));

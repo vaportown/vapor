@@ -246,7 +246,6 @@ struct RuntimeNotes {
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
-    auto_claim_reset: std::sync::atomic::AtomicBool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
@@ -311,10 +310,6 @@ impl Default for RuntimeNotes {
             #[cfg(test)]
             skip_auto_name: false.into(),
             panes: Default::default(),
-            auto_claim_reset: crate::auto_claim::enabled(
-                std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
-            )
-            .into(),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
@@ -868,6 +863,10 @@ impl DaemonState {
 
     pub(crate) fn usage_notes(&self) -> &crate::home::usage::Notes {
         &self.inner.runtime.usage
+    }
+
+    pub(crate) fn usage_payers(&self) -> &crate::probe::Payers {
+        &self.inner.runtime.usage_payers
     }
 
     pub(crate) fn usage_trouble(&self) -> &crate::probe::Trouble {
@@ -1520,6 +1519,16 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
+        self.attach_launch(id, req, None, None).await
+    }
+
+    pub(crate) async fn attach_launch(
+        &self,
+        id: &str,
+        req: AttachTaskRequest,
+        launch: Option<vapor_proto::dispatch::Launched>,
+        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+    ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
         let route = self
             .registration_route(&req.session_id, &req.account_id, now)
@@ -1558,7 +1567,16 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            let attached = store.attach_registered(&id, &req, Some(state.host_id()), route, now);
+            let attached = store
+                .attach_registered(
+                    &id,
+                    &req,
+                    Some(state.host_id()),
+                    route,
+                    now,
+                    launch.as_ref(),
+                )
+                .map(|task| store.keep_options(task, options));
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -1586,6 +1604,14 @@ impl DaemonState {
 
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
+        self.adopt_with_options(req, None).await
+    }
+
+    pub(crate) async fn adopt_with_options(
+        &self,
+        req: AdoptSessionRequest,
+        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+    ) -> io::Result<TaskRecord> {
         self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
             .await?;
         let now = Self::now_secs();
@@ -1614,6 +1640,7 @@ impl DaemonState {
                 now,
                 title,
             );
+            let task = store.keep_options(task, options);
             let invalidated = self
                 .inner
                 .runtime
@@ -2015,6 +2042,19 @@ impl DaemonState {
             )
         };
         snapshot.accounts.iter_mut().for_each(only_slot);
+        // A waiting session sees only these rows. Mark the room a normal lease
+        // would leave for managers, without changing the stored login.
+        let now = snapshot.generated_at_secs;
+        if let Some(holders) = crate::home::usage::reserve(self, snapshot.accounts.iter(), now) {
+            for row in &mut snapshot.accounts {
+                if crate::trail::local_ready(row, self.host_id(), now)
+                    && vapor_core::ranking::left_at(row, now).is_some_and(|left| left > 0)
+                    && !vapor_core::ranking::leaves_reserve(row, &holders, now)
+                {
+                    row.facets.insert("mission_reserve".into(), true.into());
+                }
+            }
+        }
         snapshot
             .metadata
             .insert(panel::SNAPSHOT_KEY.into(), "1".into());
@@ -2088,14 +2128,16 @@ impl DaemonState {
     /// A current enrollment with a reset offer also emits `PoolEvent::ResetEligible`
     /// and starts the configured reset hook.
     pub async fn upsert_account(&self, account: AccountRecord) -> io::Result<AccountRecord> {
-        self.save_account(account, false).await
+        self.save_account(account, false).await.map(|(row, _)| row)
     }
 
+    /// Returns the current login and whether this request wrote it.
     pub(crate) async fn save_account(
         &self,
         mut account: AccountRecord,
         allocate: bool,
-    ) -> io::Result<AccountRecord> {
+    ) -> io::Result<(AccountRecord, bool)> {
+        use vapor_providers::onboarding::{Addition, prepare_add};
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
         // general facets, while daemon-validated exclusive-slot metadata stays on the record.
         let slot_meta = vapor_proto::ExclusiveSlotMeta::from_record(&account);
@@ -2103,9 +2145,24 @@ impl DaemonState {
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
-        let edit = |ledger: &mut PoolLedger| {
+        let (mut stored, revision, promoted) = {
+            // Stage the whole edit when a save can fail. Adding a login can also
+            // change the previous slot owner.
+            let writing = match self.inner.state_path.clone() {
+                Some(path) => Some((path, self.inner.persist_lock.clone().lock_owned().await)),
+                None => None,
+            };
+            let mut live = self.inner.ledger.clone().write_owned().await;
+            let mut next = writing.as_ref().map(|_| live.clone());
+            let ledger = next.as_mut().unwrap_or(&mut live);
             let promoted = if allocate {
-                vapor_providers::onboarding::prepare_add(ledger, &mut account, Some(self.host_id()))
+                match prepare_add(ledger, &mut account, Some(self.host_id())) {
+                    Addition::Existing(mut saved) => {
+                        only_slot(&mut saved);
+                        return Ok((saved, false));
+                    }
+                    Addition::New { promoted } => promoted,
+                }
             } else {
                 None
             };
@@ -2140,29 +2197,19 @@ impl DaemonState {
             let revision = ledger
                 .account_revision(&account_id)
                 .expect("enrolled harness");
+            if let (Some((path, writer)), Some(next)) = (writing, next) {
+                let file = self.pool_file(&next)?;
+                // The write and the swap finish together even if the caller disconnects.
+                crate::blocking::run(move || {
+                    let _writer = writer;
+                    save_snapshot_atomic(&path, &file)?;
+                    *live = next;
+                    Ok::<_, io::Error>(())
+                })
+                .await
+                .map_err(io::Error::other)??;
+            }
             (stored, revision, promoted)
-        };
-
-        let (mut stored, revision, promoted) = if let Some(path) = self.inner.state_path.clone() {
-            // A snapshot after a lost reply must only confirm a saved login. Stage the
-            // whole edit because adding a login can also change the previous slot owner.
-            let writer = self.inner.persist_lock.clone().lock_owned().await;
-            let mut live = self.inner.ledger.clone().write_owned().await;
-            let mut next = live.clone();
-            let result = edit(&mut next);
-            let file = self.pool_file(&next)?;
-            // The write and the swap finish together even if the caller disconnects.
-            crate::blocking::run(move || {
-                let _writer = writer;
-                save_snapshot_atomic(&path, &file)?;
-                *live = next;
-                Ok::<_, io::Error>(result)
-            })
-            .await
-            .map_err(io::Error::other)??
-        } else {
-            let mut ledger = self.inner.ledger.write().await;
-            edit(&mut ledger)
         };
         if let Some(mut owner) = promoted {
             only_slot(&mut owner);
@@ -2175,7 +2222,7 @@ impl DaemonState {
         .await;
         self.mission_accounts_changed();
 
-        Ok(stored)
+        Ok((stored, true))
     }
 
     /// Discovers local accounts, preserves existing enrollment metadata and owner holds,
@@ -2542,10 +2589,6 @@ impl DaemonState {
         &self.inner.runtime.hook_judge_standby
     }
 
-    pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
-        &self.inner.runtime.auto_claim_reset
-    }
-
     pub(crate) async fn account(&self, id: &AccountId) -> Option<AccountRecord> {
         self.inner.ledger.read().await.get_account(id).cloned()
     }
@@ -2559,6 +2602,21 @@ impl DaemonState {
             .collect()
     }
 
+    fn claim_deadline(claims: &BTreeMap<AccountId, u64>, id: &AccountId) -> u64 {
+        claims.get(id).map_or(0, |at| {
+            at.saturating_add(vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS)
+        })
+    }
+
+    /// Home must not wait for a claim or count its credit while the decision is in flight.
+    pub(crate) fn auto_claim_after(&self, id: &AccountId) -> u64 {
+        self.inner
+            .runtime
+            .auto_claims
+            .try_lock()
+            .map_or(u64::MAX, |claims| Self::claim_deadline(&claims, id))
+    }
+
     /// Records an automatic attempt unless one is already inside the cooldown.
     pub(crate) async fn begin_auto_claim(&self, id: &AccountId, revision: u64, now: u64) -> bool {
         let mut claims = self.inner.runtime.auto_claims.lock().await;
@@ -2566,11 +2624,7 @@ impl DaemonState {
         if ledger.account_revision(id) != Some(revision) {
             return false;
         }
-        let cooldown = vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
-        if claims
-            .get(id)
-            .is_some_and(|at| now.saturating_sub(*at) < cooldown)
-        {
+        if now < Self::claim_deadline(&claims, id) {
             return false;
         }
         claims.insert(id.clone(), now);
@@ -2809,7 +2863,7 @@ impl DaemonState {
             crate::probe::ProbeScope {
                 collect_identity: true,
                 rotation,
-                payers: Some(&self.inner.runtime.usage_payers),
+                payers: Some(self.usage_payers()),
             },
         );
         let pass = if rotation.is_some() {
@@ -2839,6 +2893,7 @@ impl DaemonState {
                     account,
                     identity,
                     native,
+                    renewed,
                     login,
                     summary_windows,
                     payer,
@@ -2896,15 +2951,10 @@ impl DaemonState {
                     } else {
                         None
                     };
-                    let clear_stale_codex_limit = native
-                        && account.readiness == AccountReadiness::Ready
-                        && current.readiness != AccountReadiness::Ready
-                        && current.readiness == before.readiness
-                        && matches!(
-                            &current.readiness,
-                            AccountReadiness::Limited { reason, .. }
-                                if reason == vapor_core::ranking::LIMIT_SEEN
-                        );
+                    // A concurrent claim can replace the meter the probe compared against.
+                    let renewed = renewed
+                        && current.usage == before.usage
+                        && current.readiness == before.readiness;
                     // A limit seen in a Claude session that this pass's native meter puts
                     // on some models alone returns the harness to routing.
                     let clear_claude_model_limit = native_claude
@@ -2950,14 +3000,13 @@ impl DaemonState {
                         let ready = AccountReadiness::Ready;
                         updated = ledger.observe_account_readiness(&account.id, ready);
                     }
-                    if clear_claude_model_limit || clear_agy_third_party_limit || renewed_agy {
+                    if renewed
+                        || clear_claude_model_limit
+                        || clear_agy_third_party_limit
+                        || renewed_agy
+                    {
                         updated = ledger.confirm_account_quota_reset(&account.id);
-                    }
-                    if clear_stale_codex_limit {
-                        updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
-                            ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
-                        });
-                        needs_seat_comparison |= updated.is_some() && several;
+                        needs_seat_comparison |= native && updated.is_some() && several;
                     }
                     if let Some(ends) = banked {
                         let by_vapor = true;
@@ -2985,7 +3034,7 @@ impl DaemonState {
                         }
                         updated = ledger.update_account_usage(&account.id, usage);
                         // A limit that a session reached belongs to the account it ran on.
-                        if self.inner.runtime.usage_payers.note(&account.id, payer) {
+                        if self.usage_payers().note(&account.id, payer) {
                             updated = ledger.confirm_account_quota_reset(&account.id).or(updated);
                             self.forget_offers(&account.id);
                         }
@@ -3399,6 +3448,20 @@ impl DaemonState {
         codex_bin: &str,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
+        // A session at a limit asks directly, without going through the probe.
+        if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended
+            && !self.claims_resets()
+        {
+            return Ok(ClaimResetResponse {
+                account_id: account.id,
+                provider: account.provider,
+                status: ClaimResetStatus::NotClaimed,
+                reason: Some("Automatic claims are off.".into()),
+                reason_code: None,
+                claim_url: None,
+                source: "pool".into(),
+            });
+        }
         if !self
             .codex_claim_current(&account.id, revision, requester)
             .await
@@ -3547,6 +3610,9 @@ impl DaemonState {
 
         self.record_quota_marks(&claimed);
         self.persist().await?;
+        self.mission_accounts_changed();
+        crate::home::touch(self);
+        crate::home::usage::items::refresh(self);
         self.publish_meter(account, committed, MeterUpdate::Reset, |event| {
             self.emit_event(event);
         })
@@ -3656,19 +3722,28 @@ impl DaemonState {
         local: bool,
         use_reserve: bool,
     ) -> io::Result<Option<Lease>> {
-        // The person's choice holds for every session, also one that an earlier version of
-        // the wrapper runs.
-        req.allow_cross_provider &= !self.usage_notes().same_client();
         if local
             && req.allow_cross_provider
+            && !self.usage_notes().same_client()
             && self.inner.policy.allow_cross_provider
             && !req.exclude_accounts.is_empty()
         {
             self.probe_before_cross_provider(&req).await;
         }
-        let now = Self::now_secs();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
+            let now = Self::now_secs();
+            if self.usage_notes().same_client() {
+                // Older wrappers request another provider directly, with fallback off.
+                if ledger.leases().any(|lease| {
+                    lease.session_id == req.session_id
+                        && lease.expires_at_secs > now
+                        && lease.provider != req.provider
+                }) {
+                    return Ok(None);
+                }
+                req.allow_cross_provider = false;
+            }
             let lifted = ledger.expire_limits(now);
             let slot = vapor_providers::antigravity::slot_admission(&ledger, &req, local, || {
                 Some(self.host_id().clone())
@@ -4164,7 +4239,7 @@ impl DaemonState {
     fn pool_file(&self, ledger: &PoolLedger) -> io::Result<PoolFile> {
         let mut snapshot = ledger.snapshot(Self::now_secs());
         self.local_leases().save(&mut snapshot, self.host_id())?;
-        self.inner.runtime.usage_payers.save(&mut snapshot);
+        self.usage_payers().save(&mut snapshot);
         self.as_saved(&mut snapshot.accounts);
         let mut policy = self.inner.policy.clone();
         policy.allow_cross_provider &= !self.usage_notes().same_client();
@@ -4221,6 +4296,9 @@ pub fn load_snapshot(path: &Path) -> io::Result<PoolSnapshot> {
 
 /// Writes `snapshot` as pretty JSON to a temporary file in the same directory and atomically renames it.
 pub fn save_snapshot_atomic(path: &Path, snapshot: &impl Serialize) -> io::Result<()> {
+    // Stage beside the target so the rename leaves the person's link in place.
+    let target = path.is_symlink().then(|| path.canonicalize()).transpose()?;
+    let path = target.as_deref().unwrap_or(path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -4461,6 +4539,78 @@ mod tests {
             acquired_at_secs: now,
             expires_at_secs: now + 60,
         }
+    }
+
+    // [missions.reserve]
+    #[tokio::test]
+    async fn only_the_local_snapshot_marks_room_held_back_for_a_mission() {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let login = metered_account(&state, "codex:work", now).await;
+        for (active, used, reset, expected) in [
+            (false, 9_500, 9_000, false),
+            (true, 10_000, 9_000, false),
+            (true, 9_500, 9_000, true),
+            (true, 9_500, 1_800, false),
+            (true, 8_000, 9_000, false),
+        ] {
+            state.mission_memory().note(active, 0);
+            let usage = UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints(used),
+                    resets_at_secs: Some(now + reset),
+                    window_secs: 18_000,
+                }),
+                ..Default::default()
+            };
+            state
+                .inner
+                .ledger
+                .write()
+                .await
+                .update_account_usage(&login.id, usage)
+                .unwrap();
+            let local = state.local_snapshot().await;
+            assert_eq!(
+                local.accounts[0].facets.get("mission_reserve"),
+                expected.then_some(&serde_json::Value::Bool(true))
+            );
+            assert!(
+                !state.snapshot().await.accounts[0]
+                    .facets
+                    .contains_key("mission_reserve")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn same_client_also_blocks_a_direct_request_for_another_provider() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let mut claude = metered_account(&state, "codex:work", now).await;
+        claude.id = AccountId("claude:work".into());
+        claude.provider = ProviderKind::Claude;
+        state.upsert_account(claude).await.unwrap();
+        state.usage_notes().keep_same_client(true);
+        let mut req = AcquireLeaseRequest {
+            session_id: vapor_proto::SessionId("session".into()),
+            host_id: state.host_id().clone(),
+            provider: ProviderKind::Claude,
+            tier: vapor_proto::ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let lease = state.acquire_lease(req.clone()).await.unwrap().unwrap();
+        req.provider = ProviderKind::Codex;
+        assert!(state.acquire_lease(req.clone()).await.unwrap().is_none());
+        state.release_lease(lease.token).await.unwrap();
+        assert!(state.acquire_lease(req).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -4891,6 +5041,62 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_screens_adding_one_folder_get_the_same_saved_login() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("profile");
+        let alias = home.path().join("alias");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        let row: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"claude:first", "provider":"claude", "label":"First", "readiness":"ready",
+            "config_dir":folder, "active_sessions":0, "active_frontier_sessions":0, "supports_images":true
+        })).unwrap();
+        let mut other = row.clone();
+        other.config_dir = Some(alias.to_string_lossy().into_owned());
+        for path in [None, Some(home.path().join("pool.json"))] {
+            let open = || {
+                DaemonState::load_for_host(
+                    Default::default(),
+                    path.clone(),
+                    None,
+                    HostId("local".into()),
+                )
+                .unwrap()
+            };
+            let state = open();
+            let (a, b) = tokio::join!(
+                state.save_account(row.clone(), true),
+                state.save_account(other.clone(), true)
+            );
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert_eq!(a.0, b.0);
+            assert_ne!(a.1, b.1, "only one request added the login");
+            let held = state
+                .hold_account(&row.id, "Review".into())
+                .await
+                .unwrap()
+                .unwrap();
+            let before = state.ledger().read().await.account_revisions();
+            let mut events = state.subscribe();
+            let mut stale = row.clone();
+            stale.id = AccountId("claude:other".into());
+            stale.label = "Other".into();
+            let saved = state.save_account(stale, true).await.unwrap();
+            assert_eq!(saved, (held.clone(), false));
+            assert_eq!(state.ledger().read().await.account_revisions(), before);
+            assert!(matches!(
+                events.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            assert_eq!(state.snapshot().await.accounts, std::slice::from_ref(&held));
+            if path.is_some() {
+                assert_eq!(open().snapshot().await.accounts, [held]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_login_save_keeps_the_previous_pool_and_reuses_the_id() {
         use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
@@ -4949,7 +5155,8 @@ mod tests {
 
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(&backup, &path).unwrap();
-        let saved = state.save_account(next.clone(), true).await.unwrap();
+        let (saved, changed) = state.save_account(next.clone(), true).await.unwrap();
+        assert!(changed);
         assert_eq!(saved.id, next.id);
         assert_eq!(
             ExclusiveSlotMeta::from_record(&saved).unwrap().state,

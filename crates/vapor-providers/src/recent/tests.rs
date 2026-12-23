@@ -306,7 +306,7 @@ fn antigravity(_: &Path) -> Vec<Value> {
         ),
         plans(6, "", json!([call("edit_file", one), edit("Edits", both)])),
         back(7, "DONE", "Edited."),
-        back(8, "CANCELED", "The person said no"),
+        back(8, "CANCELED", "Step was canceled"),
         plans(9, "", json!([write(false), write(true)])),
         back(10, "DONE", "Written."),
         back(11, "DONE", "Written."),
@@ -353,9 +353,134 @@ fn claude_code_tells_what_it_did() {
         "Used tracker find_issue crash\n None open",
         "Asked And the docs",
         "Asked /review 12",
-        "Ran sleep 9",
     ];
     assert_eq!(told(ProviderKind::Claude), expected);
+}
+
+#[test]
+fn claude_waits_for_permission_and_keeps_refusal_instructions_out_of_the_preview() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        calls("1", "Bash", json!({"command": "make report"})),
+        calls("2", "PowerShell", json!({"command": "make index"})),
+    ]));
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[
+        back("2", "hidden", json!("User rejected tool use")),
+        back(
+            "1",
+            "The user doesn't want to proceed with this tool use. hidden",
+            Value::Null,
+        ),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Used Command make index\n!refused",
+        ]
+    );
+}
+
+#[test]
+fn codex_distinguishes_declined_commands_from_failed_exits() {
+    let mut bench = Bench::new(ProviderKind::Codex);
+    let command = |status: &str, code: Value| {
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "status": status, "command": ["sh", "-c", "cat notes"],
+            "parsed_cmd": [{"type": "read", "path": "notes"}], "exit_code": code}}})
+    };
+    bench.add(&lines(&[
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "status": "declined", "command": ["make", "report"],
+            "aggregated_output": "hidden"}}}),
+        command("declined", Value::Null),
+        command("in_progress", Value::Null),
+        command("unknown", Value::Null),
+        command("failed", Value::Null),
+        command("failed", json!(2)),
+        command("completed", json!(0)),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Used Command cat notes\n!refused",
+            "Used Command cat notes\n!failed",
+            "Ran cat notes\n!Exit code 2",
+            "Read notes",
+        ]
+    );
+}
+
+/// In the forms that the client writes. The person refused the first command. The second one ran
+/// until the turn was stopped.
+#[test]
+fn antigravity_tells_a_refused_command_from_a_stopped_one() {
+    let call = |cmd: &str| json!({"name": "run_command", "args": {"CommandLine": cmd}});
+    let result = |step: u64, status: &str, text: &str| json!({"type": "GENERIC", "step_index": step, "status": status, "content": text});
+    let refused = "Created At: 2026-12-22T10:00:00Z\nCompleted At: 2026-12-22T10:00:09Z\n\
+        Encountered error in step execution: permission check failed for command \"make report\": \
+        user denied permission to run command: make report.";
+    let stopped = "Created At: 2026-12-22T10:00:00Z\nCompleted At: 2026-12-22T10:02:21Z\n\
+        Step was canceled";
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    bench.add(&lines(&[
+        json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE",
+            "tool_calls": [call("make report"), call("make deploy")]}),
+        result(2, "WAITING", ""),
+    ]));
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[
+        result(2, "ERROR", refused),
+        result(3, "CANCELED", stopped),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Ran make deploy\n Stopped while it ran",
+        ]
+    );
+}
+
+/// Claude Code 2.1.357 begins its answer to a call that was stopped like its answer to a refused
+/// one. Only what follows says that the call ran.
+#[test]
+fn claude_code_never_calls_a_step_refused_that_was_stopped_while_it_ran() {
+    let stopped = "The user doesn't want to proceed with this tool use. The tool use was rejected \
+        (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are \
+        doing and wait for the user to tell you how to proceed. Correction to the text above: this \
+        call was stopped while running, not refused before it ran. It may have run in part or in \
+        full, and its changes may have been written. No permission prompt was involved.";
+    let ended = "[Tool call not completed: your task was stopped. The call may have run in part or \
+        in full. Run it again only if a later message tells you to continue.]";
+    let full = json!("User rejected tool use");
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        calls("1", "Bash", json!({"command": "make deploy"})),
+        back("1", stopped, full.clone()),
+        calls("2", "Edit", json!({"file_path": "a.rs"})),
+        back("2", stopped, full.clone()),
+        calls("3", "Bash", json!({"command": "make tables"})),
+        back("3", ended, full),
+        // A failed command can print the client's own words.
+        calls("4", "Bash", json!({"command": "make test"})),
+        back(
+            "4",
+            "Exit code 1\nstopped while running",
+            json!("Error: Exit code 1\nstopped while running"),
+        ),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Ran make deploy\n Stopped while it ran",
+            "Edited a.rs\n Stopped while it ran",
+            "Ran make tables\n Stopped while it ran",
+            "Ran make test\n!Exit code 1\n!stopped while running",
+        ]
+    );
 }
 
 #[test]
@@ -421,7 +546,7 @@ fn antigravity_tells_what_it_did() {
         "Ran cargo test\n one\n two",
         "Ran false\n!Exit code 3",
         "Edited src/parse.rs +2 -1\n-old\n+new\n+more",
-        "Used Edit src/parse.rs\n!refused",
+        "Edited src/parse.rs\n Stopped while it ran",
         "Edited new.md +2 -0\n+a\n+b",
         "Edited new.md\n+a\n+b",
         "Used search_web parsers\n Two results",
@@ -452,6 +577,61 @@ fn the_first_request_is_the_first_that_the_person_typed() {
         bench.add(&lines(&[first]));
         bench.add(&lines(&rows(client, &bench.home)));
         assert_eq!(bench.record.first_request(), None, "{client:?}");
+    }
+}
+
+#[test]
+fn mission_previews_and_first_requests_begin_with_the_brief_or_task() {
+    let chat = "You are the chat of a Vapor mission. The person talks to you here. \
+                Vapor starts workers, reads their results, and checks on the mission.";
+    let worker = "You are w1, a worker of the Vapor mission \"Parser\". Do the work below \
+                  and nothing else. You work in /work/app.\n\n    vapor mission log --result \"TEXT\"";
+    let brief = "Check the parser.\n\nThe brief:\n\nKeep the examples.";
+    let log = "hidden".repeat(TEXT / 5);
+    let restart = "You began this before, and Vapor can't bring that conversation back. \
+                   This came after it:";
+    let ordinary = "Review this heading.\n\nYour work:\n\nKeep it.";
+    for client in CLIENTS {
+        let request = |text: &str| match client {
+            ProviderKind::Claude => asks(text),
+            ProviderKind::Codex => json!({"type":"event_msg","payload":{
+                "type":"item_completed","item":{"type":"UserMessage",
+                "content":[{"type":"text","text":text}]}}}),
+            ProviderKind::Antigravity => json!({"step_index":0,"type":"USER_INPUT","status":"DONE",
+                "content":format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<METADATA>hidden</METADATA>")}),
+        };
+        for (prompt, expected) in [
+            (format!("{chat}\n\nThe brief:\n\n{brief}"), brief),
+            (
+                format!(
+                    "{chat}\n\nThe newest entries of the log:\n\n- w1: {log}\n\nThe brief:\n\n{brief}"
+                ),
+                brief,
+            ),
+            (
+                format!("{worker}\n\nYour work:\n\nAdd tests."),
+                "Add tests.",
+            ),
+            (
+                format!("{worker}\n\nYour work:\n\nAdd tests.\n\n{restart}\n\nRun them."),
+                "Add tests.\n\nRun them.",
+            ),
+            (ordinary.to_owned(), ordinary),
+        ] {
+            let mut bench = Bench::new(client);
+            bench.add(&lines(&[request(&prompt)]));
+            assert_eq!(
+                bench.record.first_request().as_deref(),
+                Some(expected),
+                "{client:?}"
+            );
+            assert_eq!(bench.read(), [format!("Asked {expected}")], "{client:?}");
+        }
+        // An incomplete opening has no words of the person's own.
+        let mut bench = Bench::new(client);
+        bench.add(&lines(&[request(chat), request(worker), request("Go on.")]));
+        assert_eq!(bench.record.first_request().as_deref(), Some("Go on."));
+        assert_eq!(bench.read(), ["Asked Go on."]);
     }
 }
 

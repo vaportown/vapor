@@ -63,6 +63,16 @@ for package in workspace["packages"]:
 manual = {
     "crates/vapor/src/command/opencode/broker/tests.rs": {"standalone_openrouter"},
 }
+# These commands run the ignored tests from each file after the timed suite.
+long_tests = Path("scripts/long-tests.sh").read_text().splitlines()
+wrapper = "--package vapor --lib --quiet -- --ignored swap::tests:: home_link::tests::"
+after_timer = {
+    "crates/vapor/tests/first_session.rs": "--test first_session --quiet -- --ignored",
+    "crates/vapor/src/swap.rs": wrapper,
+    "crates/vapor/src/swap/tests/continuity.rs": wrapper,
+    "crates/vapor/src/home_link/tests.rs": wrapper,
+    "crates/vapor-providers/src/claude_usage.rs": "--package vapor-providers --lib --quiet -- --ignored",
+}
 paths = subprocess.check_output(["git", "ls-files", "-z", "--", "crates/*.rs"]).decode().split("\0")
 for path in filter(None, paths):
     source = Path(path).read_text()
@@ -72,6 +82,11 @@ for path in filter(None, paths):
     if path == "crates/vapord/tests/daemon_api.rs" or path.startswith("crates/vapor-home/"):
         continue
     if path.startswith("crates/vapord/src/") and not path.startswith(("crates/vapord/src/bin/", "crates/vapord/src/main.rs")):
+        continue
+    if path in after_timer and any(
+        line.strip().startswith("cargo test ") and line.endswith(after_timer[path])
+        for line in long_tests
+    ):
         continue
     for match in re.finditer(r"^\s*#\[\s*(?:ignore\b|cfg_attr\([^\]]*\bignore\b)", source, re.M):
         test = re.search(r"\bfn\s+(\w+)", source[match.end():])

@@ -350,6 +350,17 @@ static HOOK_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Guarded local-only route for native harness approval hooks.
 pub(crate) fn hook_routes() -> Router<crate::state::DaemonState> {
+    // Both local listeners can start. Sweep abandoned standbys once, even
+    // when no client ever asks for a review.
+    #[cfg(unix)]
+    if !vapor_os::secrets::TEST_BUILD && tokio::runtime::Handle::try_current().is_ok() {
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(|| {
+            drop(crate::blocking::run(
+                vapor_providers::judge::sweep_standby_folders,
+            ));
+        });
+    }
     Router::new().route("/v1/sessions/{id}/approve-hook", post(evaluate_hook))
 }
 
@@ -854,7 +865,7 @@ async fn review_hook(
         (None, Some(input)) => Some(input.to_owned()),
         (None, None) => None,
     };
-    let prompt = judge_prompt_with_branch(
+    let prompt = match judge_prompt_with_branch(
         &ApprovalContext {
             client: req.provider.as_str(),
             kind,
@@ -865,7 +876,10 @@ async fn review_hook(
             screen_tail: "",
         },
         effective_facts.branch,
-    );
+    ) {
+        Ok(prompt) => prompt,
+        Err(reason) => return Ok(ask_response(reason, None)),
+    };
     let accounts = state.accounts().await;
     let config = settings.judges.effective_for(oversight);
     let ticket = {
@@ -873,6 +887,13 @@ async fn review_hook(
             .hook_judge_standby()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Handle::current();
+        standby.set_expiry_timer(move |at, expire| {
+            runtime.spawn(async move {
+                tokio::time::sleep_until(at.into()).await;
+                let _ = crate::blocking::run(expire).await;
+            });
+        });
         let accounts_for_prewarm = accounts.clone();
         standby.ensure_activated(
             config.clone(),
@@ -951,7 +972,7 @@ mod tests {
         };
         let (task, effective) = hook_branches(context.cwd, nested.to_str().unwrap());
         assert_eq!(task.as_deref(), Some("main"));
-        let prompt = judge_prompt_with_branch(&context, effective.as_deref());
+        let prompt = judge_prompt_with_branch(&context, effective.as_deref()).unwrap();
         let data: serde_json::Value =
             serde_json::from_str(prompt.split_once("DATA:\n").unwrap().1).unwrap();
         assert_eq!(data["checked_out_branch"], "topic");

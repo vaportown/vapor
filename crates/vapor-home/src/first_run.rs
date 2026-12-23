@@ -19,8 +19,7 @@ use vapor_proto::home::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Here {
     pub rex: Rex,
-    /// The system starts the daemon when the person logs in.
-    pub service: bool,
+    pub startup: Startup,
     /// Vapor has a login. The daemon says that too, but only while it runs.
     pub login: bool,
     pub clients: Vec<(Client, Found)>,
@@ -29,8 +28,16 @@ pub struct Here {
 impl Here {
     /// Nothing is left that the person signs in to or installs.
     fn is_ready(&self) -> bool {
-        self.login && self.service && rex_trouble(self.rex).is_none()
+        self.login && self.startup != Startup::Install && rex_trouble(self.rex).is_none()
     }
+}
+
+/// How the daemon starts on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    Install,
+    Automatic,
+    Manual,
 }
 
 /// Whether somebody is signed in to a client.
@@ -245,6 +252,8 @@ pub struct FirstRun {
     answered: bool,
     /// The person doesn't want the key in Rex.
     no_key: bool,
+    /// Leaving setup dismisses the reminder even if another look reports the same daemon.
+    saw_manual: bool,
 }
 
 impl FirstRun {
@@ -317,7 +326,10 @@ impl FirstRun {
                 self.answered = true;
                 return Did::And(Then::Ask(HomeRequest::Summaries { on }));
             }
-            Act::Key(false) => self.no_key = true,
+            Act::Key(false) => {
+                self.no_key = true;
+                lock(&self.local).said = None;
+            }
             act => self.start(Some(act)),
         }
         Did::Done
@@ -348,7 +360,7 @@ impl FirstRun {
             }
         } else if let Some(here) = here.filter(|_| new) {
             page.first_login(here);
-        } else if here.is_some_and(|here| !here.service) {
+        } else if here.is_some_and(|here| here.startup == Startup::Install) {
             page.words(
                 Tone::Text,
                 "Vapor needs a small service that runs while you are logged in to this computer.",
@@ -372,9 +384,20 @@ impl FirstRun {
         } else if is_set_up(home) && local.added_key && cx.focused {
             page.words(Tone::Text, "Cmd+J opens Vapor.");
         }
-        if let Some((tone, words)) = &local.said
-            && !page.lines.is_empty()
+        if !self.saw_manual
+            && here.is_some_and(|here| here.startup == Startup::Manual)
+            && rex_trouble(rex).is_none()
+            && (new || cx.focused)
         {
+            page.gap();
+            page.words(
+                Tone::Dim,
+                "After you restart this computer, start Vapor's daemon again.",
+            );
+        }
+        // A failed reload can leave the key in the file and hide the question.
+        // The person still needs the instructions for removing those lines.
+        if let Some((tone, words)) = &local.said {
             page.gap();
             page.words(*tone, words);
         }
@@ -509,7 +532,7 @@ impl Page<'_> {
         for (client, found) in &here.clients {
             self.client(*client, *found);
         }
-        if !here.service {
+        if here.startup == Startup::Install {
             self.gap();
             self.words(
                 Tone::Dim,
@@ -627,7 +650,16 @@ impl Part for FirstRun {
     }
 
     fn leave(&mut self) {
-        lock(&self.local).added_key = false;
+        let mut local = lock(&self.local);
+        local.added_key = false;
+        local.said = None;
+        if local
+            .here
+            .as_ref()
+            .is_some_and(|here| here.startup == Startup::Manual)
+        {
+            self.saw_manual = true;
+        }
     }
 
     fn changed(&mut self, home: &Home, _cx: &Cx) {

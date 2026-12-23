@@ -73,6 +73,35 @@ pub(crate) struct Place {
     pub(crate) folder: Option<PathBuf>,
 }
 
+fn profiles(client: ProviderKind, home: &Path) -> PathBuf {
+    home.join(".config/vapor/profiles")
+        .join(import::provider_id_prefix(client))
+}
+
+/// Only a successful `Place::make` gives the caller the right to discard a login.
+/// Keep the directory open so a replacement cannot reuse its inode.
+pub(crate) struct Made {
+    place: Place,
+    directory: std::fs::File,
+}
+
+impl Made {
+    pub(crate) fn place(&self) -> &Place {
+        &self.place
+    }
+
+    pub(crate) fn current_folder(&self, home: &Path) -> Option<&Path> {
+        let folder = self.place.folder.as_deref()?;
+        let parent = profiles(self.place.client, &home.canonicalize().ok()?);
+        if folder.parent()?.canonicalize().ok()? != parent {
+            return None;
+        }
+        let original = private_file::directory_identity(&self.directory.metadata().ok()?)?;
+        let current = private_file::directory_identity(&folder.symlink_metadata().ok()?)?;
+        (current == original).then_some(folder)
+    }
+}
+
 /// Who is signed in at a place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reading {
@@ -142,22 +171,42 @@ impl Place {
 
     /// A private folder for one more login of `client`. The folder keeps its name: a rename
     /// would lose the login, because Claude Code stores it under a name made from the path.
-    pub(crate) fn make(client: ProviderKind, home: &Path) -> Result<Self, String> {
+    pub(crate) fn make(
+        client: ProviderKind,
+        home: &Path,
+        rows: &[AccountRecord],
+    ) -> Result<Made, String> {
         let failed = |e: std::io::Error| format!("Vapor couldn't make a folder for the login: {e}");
-        let parent = home
-            .join(".config/vapor/profiles")
-            .join(import::provider_id_prefix(client));
+        let parent = profiles(client, home);
         private_file::create_dir(&parent, true).map_err(failed)?;
+        // A missing folder can still name an existing login in the keychain.
+        // Compare the parent since the folder itself may no longer resolve.
+        let reserved: std::collections::HashSet<_> = rows
+            .iter()
+            .filter(|row| row.provider == client)
+            .filter_map(saved_folder)
+            .map(Path::new)
+            .filter(|path| {
+                path.parent()
+                    .is_some_and(|dir| claude_auth::same_folder(dir, &parent))
+            })
+            .filter_map(Path::file_name)
+            .collect();
         for number in 1..1000 {
-            let folder = parent.join(number.to_string());
+            let name = number.to_string();
+            if reserved.contains(std::ffi::OsStr::new(&name)) {
+                continue;
+            }
+            let folder = parent.join(name);
             match private_file::create_dir(&folder, false) {
                 Ok(()) => {
+                    let directory = std::fs::File::open(&folder).map_err(failed)?;
                     let place = Self {
                         client,
                         folder: Some(folder),
                     };
                     place.prepare().map_err(failed)?;
-                    return Ok(place);
+                    return Ok(Made { place, directory });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(failed(error)),
@@ -190,11 +239,17 @@ impl Place {
     }
 
     pub(crate) fn shares_files_with(&self, other: &Self, home: &Path) -> bool {
-        let real = |place: &Self| {
-            let files = place.files(home);
-            files.canonicalize().unwrap_or(files)
-        };
-        self.client == other.client && real(self) == real(other)
+        self.client == other.client
+            && claude_auth::same_folder(&self.files(home), &other.files(home))
+    }
+
+    pub(crate) fn row_in<'a>(
+        &self,
+        rows: &'a [AccountRecord],
+        home: &Path,
+    ) -> Option<&'a AccountRecord> {
+        rows.iter()
+            .find(|row| self.shares_files_with(&Self::of(row, home), home))
     }
 
     /// Asks the client who is signed in here. This waits for the client, so never call it on
@@ -304,7 +359,7 @@ pub(crate) async fn save_shell_folder(
             client.upsert_account(&row).await?;
             Ok(Some(row))
         }
-        Some(Shell::New(row)) => add(client, &row).await.map(Some),
+        Some(Shell::New(row)) => add(client, &row, home).await.map(Some),
         None => Ok(None),
     }
 }
@@ -394,6 +449,7 @@ pub(crate) fn record(place: &Place, account: &Account) -> AccountRecord {
 pub(crate) async fn add(
     client: &VaporClient,
     record: &AccountRecord,
+    home: &Path,
 ) -> Result<AccountRecord, String> {
     let why = match client.add_harness(record).await {
         Ok(saved) => return Ok(saved),
@@ -403,13 +459,16 @@ pub(crate) async fn add(
     if client.endpoint().is_none() || why.starts_with("The daemon refused this") {
         return Err(failure());
     }
-    let rows = client.snapshot().await.map(|pool| pool.accounts);
-    rows.unwrap_or_default()
+    let pool = client.snapshot().await.map_err(|_| failure())?;
+    rows(pool, record.provider, home)
         .into_iter()
-        .find(|row| {
-            row.provider == record.provider
-                && row.label == record.label
-                && row.config_dir == record.config_dir
+        .find(|row| match (saved_folder(record), saved_folder(row)) {
+            // The daemon may have returned an existing login with a different label.
+            (Some(ours), Some(theirs)) => {
+                claude_auth::same_folder(Path::new(ours), Path::new(theirs))
+            }
+            (None, None) => row.label == record.label,
+            _ => false,
         })
         .ok_or_else(failure)
 }
@@ -432,7 +491,8 @@ fn only_a_lost_reply_can_confirm_a_login_from_the_pool() {
                 if asked.what == "POST /v1/accounts/new" {
                     home.note("add login");
                     // An older daemon could show the new row even after a failed write.
-                    let row = serde_json::from_slice(&asked.body).unwrap();
+                    let mut row: AccountRecord = serde_json::from_slice(&asked.body).unwrap();
+                    row.label = "Work".into();
                     home.store().upsert_account(row).unwrap();
                     if refuse {
                         asked.answer(500, "No space left on device");
@@ -443,10 +503,12 @@ fn only_a_lost_reply_can_confirm_a_login_from_the_pool() {
             });
             VaporClient::new(&format!("http://{address}"), None).unwrap()
         };
-        let why = add(&daemon(true), &login).await.unwrap_err();
+        let why = add(&daemon(true), &login, &home.0).await.unwrap_err();
         assert!(why.contains("No space left on device"), "{why}");
         home.store().remove_account(&login.id, false).unwrap();
-        assert_eq!(add(&daemon(false), &login).await.unwrap(), login);
+        let saved = add(&daemon(false), &login, &home.0).await.unwrap();
+        assert_eq!(saved.id, login.id);
+        assert_eq!(saved.label, "Work");
         assert_eq!(home.calls("add login"), 2);
     });
 }

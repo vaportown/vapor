@@ -507,13 +507,13 @@ mod tests {
     // [screen.guard]
     #[test]
     fn a_tap_or_enter_for_sign_in_cannot_add_a_login() {
-        use crate::first_run::{FirstRun, Found, Here};
+        use crate::first_run::{FirstRun, Found, Here, Startup};
         use vapor_proto::home::{Client, Rex};
 
         let setup = |found| {
             let here = Here {
                 rex: Rex::Connected,
-                service: true,
+                startup: Startup::Automatic,
                 login: false,
                 clients: vec![(Client::Codex, found)],
             };
@@ -593,6 +593,44 @@ mod tests {
                 }
             )]
         ));
+    }
+
+    // [screen.letters]
+    #[test]
+    fn the_search_keeps_the_cursor_when_the_last_session_and_login_go_away() {
+        let all = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let find = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('f'))
+        };
+        for cols in [40, 60, 80, 220] {
+            for before in ["", "api"] {
+                let mut screen = Screen::new(parts(), None, None);
+                screen.clock(sample::NOW, 0);
+                screen.resize(cols, 30);
+                screen.daemon(all(sample::morning(0)), 0);
+                screen.input(Input::Paste("draft".into()), 500);
+                screen.input(Input::Key(find), 1_000);
+                if !before.is_empty() {
+                    screen.input(Input::Paste(before.into()), 1_100);
+                }
+                screen.frame();
+                screen.daemon(all(sample::quiet()), 1_500);
+                screen.frame();
+                screen.daemon(all(sample::first_run()), 2_000);
+                screen.frame();
+                screen.input(Input::Paste("example".into()), 2_500);
+                let frame = screen.frame();
+                let field = frame.rows.iter().find(|r| r.cursor.is_some()).unwrap();
+                assert_eq!(field.which, Which::Sessions);
+                assert_eq!(field.key, "find");
+                let expected = format!("{before}example");
+                assert!(field.spots.iter().any(|spot| {
+                    matches!(&spot.what, What::Words(text, _) if text.as_str() == expected)
+                }));
+                assert_eq!(screen.save(None).parts["prompt"]["field"]["text"], "draft");
+            }
+        }
     }
 
     // [screen.guard]

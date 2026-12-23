@@ -87,6 +87,19 @@ pub(crate) struct NewPane {
     pub(crate) command: Vec<String>,
     /// The new pane takes the place of this one, if the program there has ended.
     pub(crate) instead: Option<String>,
+    pub(crate) closes: Closes,
+}
+
+/// When Rex closes a pane by itself, once its program has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Closes {
+    /// An error that ends a client stays readable.
+    Never,
+    /// Nobody needs the pane of a finished sign-in. Why one failed stays readable.
+    AfterSuccess,
+    /// Vapor's screen leaves nothing to read when it quits.
+    Always,
 }
 
 /// Vapor makes at most three groups.
@@ -179,6 +192,10 @@ pub(crate) async fn focus(state: &DaemonState, block: &str, from: Option<&str>) 
 
 /// Brings the pane of a sign-in forward, in the app that shows Vapor's screen.
 pub(crate) async fn focus_sign_in(state: &DaemonState, block: &str) -> Result<(), No> {
+    appears(state, block).await;
+    if layout(state).is_none_or(|seen| seen.pane(block).is_none()) {
+        return Err(uncertain_sign_in());
+    }
     let from = state.rex_link().now().screen.clone();
     let elsewhere = bring(state, block, from.as_deref(), true, "The sign-in").await?;
     elsewhere.map_or(Ok(()), Err)
@@ -250,6 +267,42 @@ pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, N
     open_if(state, pane, |send| send()).await
 }
 
+/// A sign-in has no session wrapper to report its pane. Rex returns the original
+/// answer when we promptly repeat the same opening key on the same server.
+pub(crate) async fn open_sign_in(state: &DaemonState, pane: NewPane) -> Result<String, No> {
+    ready(state).await?;
+    let server = started(state);
+    let block = match open(state, pane.clone()).await? {
+        Opened::Pane { block, .. } => Some(block),
+        Opened::Unsure => {
+            let retry = async {
+                let link = state.rex_link();
+                let mut rex = link.rex.subscribe();
+                // A lost reply can wake us before the old connection reports its end.
+                rex.wait_for(|status| *status == Rex::Connected && link.now().commands.is_some())
+                    .await
+                    .ok()?;
+                if started(state)? != server? {
+                    return None;
+                }
+                match open(state, pane).await.ok()? {
+                    Opened::Pane { block, .. } => Some(block),
+                    Opened::Unsure => None,
+                }
+            };
+            time::timeout(JUMP, retry).await.ok().flatten()
+        }
+    };
+    block.ok_or_else(uncertain_sign_in)
+}
+
+fn uncertain_sign_in() -> No {
+    No::new(
+        Refusal::Rex,
+        "Vapor couldn't tell whether Rex opened the sign-in. Check Rex before trying again.",
+    )
+}
+
 /// Like [`open`], but `wanted` gets the function that sends the request, and calls it only when
 /// the pane is still wanted at that moment.
 pub(crate) async fn open_if(
@@ -266,14 +319,12 @@ pub(crate) async fn open_if(
     let title = instead.and_then(|old| old.named.clone());
     let title = title.unwrap_or(pane.title);
     let instead = instead.map(|old| json!({"group": old.group, "block": old.block}));
-    // Vapor's screen leaves nothing to read when it quits.
-    let closes = pane.group == OurGroup::Screen;
     // The person may have closed the group a moment ago. Then Vapor makes another.
     for _ in 0..3 {
         let group = link.our_group(&file, pane.group).await.map_err(unopened)?;
         let mut ask = json!({
             "group": group, "key": pane.key, "title": label(&title), "folder": pane.folder,
-            "command": pane.command, "closes": closes,
+            "command": pane.command, "closes": pane.closes,
         });
         if let Some(old) = &instead {
             ask["instead"] = old.clone();

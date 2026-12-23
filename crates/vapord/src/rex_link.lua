@@ -230,12 +230,19 @@ local function opened(group, made)
   return { group = group, block = made.block_ids[1] }
 end
 
+-- Rex keeps a pane whose program failed quickly. With the longest time that Rex takes, 49 days,
+-- every failure of a sign-in is a quick one.
+local exits = {
+  never = { on_completion = false },
+  after_success = { on_completion = true, quick_exit_threshold_ms = 4294967295 },
+  always = { on_completion = true },
+}
+
 function run.open(ask)
   local layout = { block = {
     flavor = "com.superlogical.terminal.shell",
     label = ask.title,
-    -- An error that ends a client stays readable.
-    options = { cwd = ask.folder, command = ask.command, exit = { on_completion = ask.closes } },
+    options = { cwd = ask.folder, command = ask.command, exit = exits[ask.closes] },
   } }
   local old = ask.instead
   if old then

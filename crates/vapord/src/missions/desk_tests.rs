@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::home::actions::lost_pane;
-use crate::missions::bench::task;
+use crate::missions::bench::{git, task};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::process::Command;
@@ -15,7 +15,7 @@ use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Family, MissionAct, MissionState};
-use vapor_proto::missions::{Author, EntryKind, FACET, facet};
+use vapor_proto::missions::{Act, Author, EntryKind, FACET, facet};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, LOST_FACET, NATIVE_SESSION_FACET,
     ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
@@ -440,10 +440,14 @@ impl Bed {
     /// Does everything that there is to do at this moment, as the daemon does.
     fn run(&self) {
         let mut done = HashSet::new();
+        let mut changes = self.desk.state.home_signal().subscribe();
         loop {
+            changes.mark_unchanged();
             let mut tasks = self.desk.look(self.clock()).unwrap();
             tasks.retain(|task| done.insert(task.key()));
-            if tasks.is_empty() {
+            // Like keep(), look again after a change even without a task.
+            // A later mission can free a folder that an earlier one needs.
+            if tasks.is_empty() && !changes.has_changed().unwrap() {
                 break;
             }
             for task in tasks {
@@ -809,6 +813,81 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     assert_eq!(bed.turns().len(), 2);
     assert_eq!(bed.panes(), [format!("{id}-w1")]);
     assert_eq!(bed.mission(&id).0.status_line, "w1 has it.");
+}
+
+// [missions.recover]
+#[test]
+fn only_the_workers_own_delivery_survives_a_restart_as_proof() {
+    use vapor_store::landings::InboxPut;
+
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.finish(&worker, "First page.");
+    bed.wait(30);
+    let tell = Act::Tell {
+        session: "w1".into(),
+        text: "Check the download.".into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+    // Stop between the decision and the inbox insert.
+    bed.desk.look(bed.clock()).unwrap();
+    let pending = bed.worker(&id).tell.unwrap();
+    let db = bed.db();
+    let put = InboxPut {
+        id: &pending.key,
+        session: &worker,
+        wrapper_session: "wrapper",
+        text: &pending.text,
+        source: "mission",
+    };
+    assert!(
+        db.inbox_put(
+            &InboxPut {
+                id: "msg/other",
+                source: "msg",
+                ..put
+            },
+            bed.now()
+        )
+        .unwrap()
+    );
+    assert!(
+        db.inbox_settle("wrapper", "msg/other", "sent", bed.now())
+            .unwrap()
+    );
+    drop(db);
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Working);
+    bed.restart();
+    bed.run();
+    bed.finish(&worker, "The person's other request.");
+    bed.wait(30);
+    assert_eq!(bed.worker(&id).tell.unwrap().key, pending.key);
+
+    let db = bed.db();
+    assert!(db.inbox_put(&put, bed.now()).unwrap());
+    assert_eq!(
+        db.inbox_claim("wrapper", bed.now()).unwrap().unwrap().0,
+        pending.key
+    );
+    assert!(
+        db.inbox_settle("wrapper", &pending.key, "sent", bed.now())
+            .unwrap()
+    );
+    drop(db);
+    // Both the answer and the wrapper's disappearance fall between observations.
+    bed.writes(&worker, &[], "The download works.");
+    bed.lose(&worker);
+    bed.restart();
+    bed.run();
+    let done = bed.worker(&id);
+    assert!(!done.owes && done.tell.is_none());
+    assert_eq!(bed.panes(), [worker]);
+    assert_eq!(
+        bed.log(&id, EntryKind::Result).last().unwrap(),
+        "The download works."
+    );
 }
 
 // [missions.stop]
@@ -1233,6 +1312,33 @@ fn a_start_that_nobody_heard_of_happens_once() {
 }
 
 #[test]
+fn a_lost_first_reply_keeps_the_workers_folder_even_if_git_then_fails() {
+    let mut bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let _lost = bed.desk.carry_out(&start, bed.clock());
+    assert_eq!(bed.panes(), [start.key()]);
+    bed.restart();
+    std::fs::rename(app.join(".git/HEAD"), app.join(".git/saved")).unwrap();
+    let replay = bed.desk.carry_out(&start, bed.clock());
+    assert!(matches!(
+        &replay,
+        News::Pane {
+            pane: Pane::Stuck(_),
+            ..
+        }
+    ));
+    bed.desk.hear(replay, bed.clock());
+    let worker = bed.worker(&id);
+    assert!(worker.holds_place());
+    assert_eq!(worker.session, Some(start.key()));
+    bed.run();
+    assert_eq!(bed.worker(&id).stage, Stage::Open);
+    assert_eq!(bed.panes(), [start.key()]);
+}
+
+#[test]
 fn a_pane_that_never_opens_is_given_up_before_another_opens() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
@@ -1293,6 +1399,143 @@ fn nothing_runs_while_every_login_is_empty_and_whoever_waits_longest_goes_first(
         _ => None,
     });
     assert_eq!(thinks.collect::<Vec<_>>(), [&first, &second]);
+}
+
+#[test]
+fn a_question_withdrawn_in_the_same_turn_never_reaches_the_person() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let actions = json!([
+        {"do": "ask", "key": "release", "question": "Release today?", "choices": []},
+        {"do": "ask", "key": "docs", "question": "Publish the guide?", "choices": []},
+        {"do": "withdraw", "key": "release"}
+    ]);
+    bed.clients([says("Waiting for the guide.", T0 + DAY, actions)]);
+    bed.wait(120);
+    let asked = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].key, "docs");
+    assert_eq!(
+        bed.log(&id, EntryKind::Question),
+        ["Asked the person (docs): Publish the guide?"]
+    );
+}
+
+/// What Claude Code says when a proxy answers with a page.
+#[test]
+fn a_manager_that_fails_with_a_web_page_waits_and_asks_the_person() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let page = "API Error: 502 <html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n\
+                <center><h1>502 Bad Gateway</h1></center>\r\n</body>\r\n</html>\r\n";
+    let page = json!({"type": "result", "subtype": "success", "is_error": true, "result": page});
+    bed.clients((0..20).map(|_| format!("cat <<'END'\n{page}\nEND")));
+    for _ in 0..30 {
+        bed.wait(60);
+    }
+    let asked = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(
+        (bed.turns().len(), asked.len()),
+        (3, 1),
+        "after three failures it waits, and the person hears of it"
+    );
+    assert!(asked[0].question.contains("502 Bad Gateway"));
+    assert!(!asked[0].question.chars().any(char::is_control));
+}
+
+#[test]
+fn a_refused_turn_rolls_back_its_actions_and_counts_as_one_failure() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let db = vapor_store::sqlite_ffi::open_raw_for_tests(bed.desk.state.database_path().unwrap())
+        .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_answer BEFORE INSERT ON mission_log WHEN NEW.author='manager'
+         BEGIN SELECT raise(ABORT,'private error'); END",
+    )
+    .unwrap();
+    bed.clients((0..3).map(|_| says("Starting work.", T0 + DAY, hire())));
+    bed.wait(120);
+    let (mission, manager) = bed.mission(&id);
+    assert!(manager.workers.is_empty());
+    assert!(bed.panes().is_empty());
+    assert_eq!((bed.turns().len(), manager.trouble.failed), (3, 3));
+    assert_eq!(mission.check_at, Some(bed.now() + 3600));
+    let asked = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0]
+            .question
+            .contains("couldn't save the manager's turn")
+    );
+    assert!(!asked[0].question.contains("private error"));
+    db.execute_batch("DROP TRIGGER refuse_answer").unwrap();
+    bed.wait(3600);
+    assert_eq!(bed.turns().len(), 4);
+    assert!(bed.db().mission_questions(&id).unwrap().is_empty());
+}
+
+#[test]
+fn a_clients_control_characters_do_not_prevent_its_question() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let actions = json!([{"do":"ask", "key":"ship", "question":"Ready?\r\nShip\u{1b} now?",
+                          "choices":["Yes\u{7}", "No"]}]);
+    bed.clients([says("Waiting.", T0 + DAY, actions)]);
+    bed.wait(120);
+    let asked = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].question, "Ready? Ship now?");
+    assert_eq!(asked[0].choices, ["Yes", "No"]);
+    assert_eq!(bed.turns().len(), 1);
+}
+
+#[test]
+fn ten_permission_choices_alone_start_no_manager_turn() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    let turns = bed.turns();
+    for n in 0..10 {
+        bed.db()
+            .mission_permission(&worker, n % 2 == 0, bed.now())
+            .unwrap();
+        bed.wait(60);
+    }
+    assert_eq!(bed.turns(), turns);
+    let unread = bed.db().managed_mission(&id).unwrap().unwrap().unread;
+    assert_eq!(
+        unread
+            .iter()
+            .filter(|entry| entry.author == Author::Person && entry.kind == EntryKind::Decision)
+            .count(),
+        10
+    );
+}
+
+#[test]
+fn six_permission_choices_dont_keep_a_result_from_the_manager_for_an_hour() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    for _ in 0..6 {
+        bed.wait(5 * 60);
+        bed.db()
+            .mission_permission(&worker, true, bed.now())
+            .unwrap();
+    }
+    bed.wait(60);
+    let turns = bed.turns().len();
+    bed.finish(&worker, "The test passes.");
+    bed.wait(60);
+    bed.wait(60);
+    assert_eq!(bed.log(&id, EntryKind::Result), ["The test passes."]);
+    assert_eq!(
+        bed.turns().len(),
+        turns + 1,
+        "{turns} turns ran, and the result waits: {}",
+        bed.mission(&id).0.status_line
+    );
 }
 
 #[test]
@@ -1416,6 +1659,69 @@ fn an_archived_mission_clears_the_tabs_of_all_its_sessions() {
     // The chat still ran, so its pane closes with it.
     assert_eq!(bed.stand.world().running, HashSet::new());
     assert_eq!(bed.stand.world().cleared, [worker]);
+}
+
+// [missions.chat] [missions.stop]
+#[test]
+fn a_chat_opened_from_closed_returns_there_after_another_archive_or_a_close_in_rex() {
+    use crate::home::{missions, sessions};
+    use vapor_proto::home::HomeReply;
+
+    enum End {
+        Archive,
+        CloseInRex,
+        ArchiveBeforeLook,
+    }
+    for restart in [false, true] {
+        for end in [End::Archive, End::CloseInRex, End::ArchiveBeforeLook] {
+            let mut bed = Bed::new();
+            let id = bed.works("Uploads");
+            let chat = bed.mission(&id).0.chat.unwrap();
+            let archive = |bed: &Bed| {
+                let act = missions::act(&bed.desk.state, id.clone(), MissionAct::Archive);
+                bed.stand.tokio.block_on(act).unwrap();
+                bed.run();
+            };
+            let under_closed = |bed: &Bed| {
+                assert_eq!(bed.mission(&id).0.status, Status::Archived);
+                assert!(bed.stand.world().running.is_empty());
+                assert!(bed.db().managed_missions().unwrap().is_empty());
+                let find = sessions::find_closed(&bed.desk.state, String::new());
+                let HomeReply::Found { sessions, .. } = bed.stand.tokio.block_on(find).unwrap()
+                else {
+                    panic!("expected the list of closed sessions");
+                };
+                assert!(sessions.iter().any(|s| s.id == chat));
+            };
+            archive(&bed);
+            under_closed(&bed);
+
+            let open = missions::chat(&bed.desk.state, chat.clone());
+            let session = bed.stand.tokio.block_on(open).unwrap();
+            bed.stand.reopen(&session, "from-closed", None).unwrap();
+            if restart {
+                bed.restart();
+            }
+            // Both actions can reach the store before the daemon's next look.
+            if !matches!(end, End::ArchiveBeforeLook) {
+                bed.run();
+            }
+            let paused = bed.mission(&id).0;
+            assert_eq!((paused.status, paused.check_at), (Status::Paused, None));
+            assert_eq!(bed.stand.world().running, HashSet::from([chat.clone()]));
+            if matches!(end, End::CloseInRex) {
+                bed.close(&chat);
+                bed.run();
+                bed.wait(30);
+                assert_eq!(bed.mission(&id).0.status, Status::Paused);
+                bed.wait(30);
+            } else {
+                archive(&bed);
+            }
+            under_closed(&bed);
+            assert_eq!(bed.turns().len(), 1);
+        }
+    }
 }
 
 // ---- The rest ----
@@ -1605,26 +1911,135 @@ fn three_managers_think_at_a_time_and_none_begins_while_an_update_waits() {
     assert_eq!(ids.iter().filter(|id| left(id)).count(), 1);
 }
 
-fn git(at: &Path, args: &[&str]) {
-    let own = [
-        "-c",
-        "user.name=T",
-        "-c",
-        "user.email=t@example.com",
-        "-c",
-        "commit.gpgsign=false",
-    ];
-    let mut git = Command::new("git");
-    let done = git.arg("-C").arg(at).args(own).args(args).output();
-    assert!(done.unwrap().status.success(), "git {args:?}");
-}
-
 fn repository(bed: &Bed) -> PathBuf {
     let app = bed.home.path().join("work");
     std::fs::create_dir_all(&app).unwrap();
-    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["init", "-q", "--template=", "-b", "main"]);
     git(&app, &["commit", "-qm", "Start", "--allow-empty"]);
     app
+}
+
+// [missions.stop]
+#[test]
+fn automatic_starts_wait_until_the_old_missions_can_be_read() {
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    let _pending = bed.pending_start();
+    let other = bed.start("Downloads");
+    *lock(&bed.stand.now) += 120;
+    let running = bed.stand.world().running.clone();
+    let turns = bed.turns();
+
+    // The person paused Uploads in the previous version. Its worker is
+    // still ready to start here, and Downloads is due for a manager turn.
+    let state = &bed.desk.state;
+    let sql = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    sql.execute_batch(include_str!("../../../vapor-store/src/old_tables.sql"))
+        .unwrap();
+    let paused = json!({"mission": {"id": id, "status": "paused", "revision": 2}});
+    sql.execute(
+        "INSERT INTO mission_records(id,host,project,data) VALUES(?1,?2,'books',?3)",
+        [&id, &state.host_id().0, &paused.to_string()],
+    )
+    .unwrap();
+    sql.execute_batch("ALTER TABLE mission_records RENAME COLUMN data TO unreadable")
+        .unwrap();
+    bed.restart();
+
+    let db = bed.db();
+    let mut clock = bed.clock();
+    clock.awake = Duration::ZERO;
+    let waiting = |clock| {
+        assert!(bed.desk.look(clock).unwrap().is_empty());
+        assert_eq!(bed.stand.world().running, running);
+        assert_eq!(bed.turns(), turns);
+        assert!(bed.panes().is_empty());
+    };
+    waiting(clock);
+    assert_eq!(db.needs_you_count().unwrap(), 0);
+    clock.awake = Clock::read().awake + Duration::from_secs(60);
+    waiting(clock);
+    let notices = db.needs_you().unwrap();
+    assert_eq!(notices.len(), 1);
+    let warning = &notices[0];
+    assert!(
+        warning
+            .content
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("Nothing is lost")
+    );
+    clock.awake += Duration::from_secs(60);
+    waiting(clock);
+    assert_eq!(db.needs_you_count().unwrap(), 1);
+    assert_eq!(db.needs_you().unwrap()[0].id, warning.id);
+
+    sql.execute_batch("ALTER TABLE mission_records RENAME COLUMN unreadable TO data")
+        .unwrap();
+    clock.awake += Duration::from_secs(59);
+    waiting(clock);
+    clock.awake += Duration::from_secs(1);
+    let tasks = bed.desk.look(clock).unwrap();
+    assert_eq!(bed.mission(&id).0.status, Status::Paused);
+    assert!(!db.needs_you().unwrap().iter().any(|n| n.id == warning.id));
+    assert!(
+        tasks
+            .iter()
+            .any(|task| matches!(task, Task::Think { mission, .. } if mission == &other))
+    );
+    for task in tasks {
+        let news = bed.desk.carry_out(&task, clock);
+        bed.desk.hear(news, clock);
+    }
+    assert_eq!(bed.turns().len(), turns.len() + 1);
+    assert!(bed.panes().is_empty());
+    assert_eq!(bed.stand.world().running, running);
+}
+
+/// An update knows one more stage of a worker. It is rolled back, and comes again.
+#[test]
+fn a_mission_that_an_older_vapor_couldnt_read_goes_on_or_asks_the_person() {
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let ours = bed.db().managed_mission(&id).unwrap().unwrap().manager;
+    let mut newer: Value = serde_json::from_str(&ours).unwrap();
+    newer["workers"][0]["stage"] = json!("resting");
+    let path = bed.desk.state.database_path().unwrap();
+    let write = |manager: &str| {
+        let sql = SqliteConn::open_file(&path).unwrap();
+        let change = "UPDATE missions SET manager=?1 WHERE id=?2";
+        sql.execute(change, &[manager.into(), id.as_str().into()])
+            .unwrap();
+    };
+    let turns = bed.turns();
+    let original = bed.mission(&id).0;
+    write(&newer.to_string());
+    bed.restart();
+    bed.wait(60);
+    assert_eq!(bed.mission(&id).0, original);
+    assert_eq!(bed.db().needs_you_count().unwrap(), 0);
+    // Even when a check falls due, the old version starts nothing.
+    *lock(&bed.stand.now) = original.check_at.unwrap();
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    assert!(tasks.iter().all(|task| matches!(task, Task::Tidy)));
+    assert_eq!(bed.mission(&id).0, original);
+    assert_eq!(bed.db().needs_you_count().unwrap(), 1);
+    write(&ours);
+    bed.restart();
+    for _ in 0..3 {
+        bed.wait(DAY);
+    }
+    assert!(bed.turns().len() > turns.len());
+    let mission = bed.mission(&id).0;
+    let asked = bed.db().needs_you().unwrap();
+    assert!(
+        mission.status == Status::Active && asked.is_empty(),
+        "it stopped for good, and nobody heard of it: {}",
+        mission.status_line
+    );
 }
 
 #[test]
@@ -1635,6 +2050,7 @@ fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
     let owner = bed.works("Uploads");
     let session = bed.worker(&owner).session.unwrap();
     let neighbor = bed.start("Downloads");
+    let saved = bed.db().managed_mission(&owner).unwrap().unwrap();
     let broken = r#"{"workers":5}"#;
     let sql = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
     let change = "UPDATE missions SET manager=?1 WHERE id=?2";
@@ -1647,14 +2063,15 @@ fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
     let folder = bed.desk.folder(&bed.mission(&neighbor).0, bed.clock());
     assert_eq!(folder, Folder::Shared { taken: true });
     bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.run();
     bed.wait(120);
-    let paused = bed.db().managed_mission(&owner).unwrap().unwrap();
-    assert_eq!(paused.manager, broken);
-    assert_eq!(paused.mission.status, Status::Paused);
-    assert_eq!(paused.mission.check_at, None);
+    let blocked = bed.db().managed_mission(&owner).unwrap().unwrap();
+    assert_eq!(blocked.manager, broken);
+    assert_eq!(blocked.mission, saved.mission);
     let screen = crate::home::missions::read(&bed.desk.state, &[], &[]);
     let shown = screen.iter().find(|m| m.id == owner).unwrap();
     assert_eq!(shown.state, MissionState::Paused);
+    assert_eq!(shown.next_check, None);
     assert!(shown.status.contains("can't read"), "{shown:?}");
     assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
 
@@ -1666,13 +2083,107 @@ fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
         brief: "Check the links.".into(),
     };
     assert!(crate::missions::act(&bed.desk.state, &owner, &Author::Chat, &start).is_err());
+    let chat =
+        crate::home::missions::fresh_chat(&bed.desk.state, &owner, format!("{owner}-chat-2"));
+    let No(_, why) = bed.stand.tokio.block_on(chat).unwrap_err();
+    assert!(why.contains("can't read"), "{why}");
     bed.restart();
-    bed.wait(120);
-    assert_eq!(bed.db().managed_mission(&owner).unwrap().unwrap(), paused);
+    bed.wait(479);
+    assert_eq!(bed.db().needs_you_count().unwrap(), 0);
+    bed.wait(1);
+    let notices = bed.db().needs_you().unwrap();
+    assert_eq!(notices.len(), 1);
+    let warning = &notices[0];
+    assert!(warning.content.title.contains("Uploads"));
+    assert!(
+        warning
+            .content
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("can't read")
+    );
+    bed.restart();
+    bed.wait(60);
+    let notices = bed.db().needs_you().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].id, warning.id);
+    assert_eq!(bed.db().managed_mission(&owner).unwrap().unwrap(), blocked);
     let sessions = bed.db().mission_sessions(&owner).unwrap();
     assert!(sessions.iter().any(|task| task.id == session));
     assert!(bed.stand.world().running.contains(&session));
     assert_eq!(bed.panes(), [format!("{owner}-w1")]);
+
+    // A repair needs neither a restart nor a manual resume.
+    let sql = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
+    sql.execute(
+        change,
+        &[saved.manager.as_str().into(), owner.as_str().into()],
+    )
+    .unwrap();
+    bed.run();
+    assert_eq!(bed.db().needs_you_count().unwrap(), 0);
+    assert_eq!(bed.mission(&owner).0.status, Status::Active);
+    assert_eq!(
+        bed.worker(&owner).session.as_deref(),
+        Some(session.as_str())
+    );
+}
+
+#[test]
+fn a_worker_keeps_its_real_folder_after_a_mission_edit_and_restart() {
+    use vapor_proto::missions::Edit;
+
+    let mut bed = Bed::new();
+    let owner = bed.works("Uploads");
+    let worker = bed.worker(&owner).session.unwrap();
+    let original = bed.home.path().join("work");
+    let alias = bed.home.path().join("alias");
+    std::os::unix::fs::symlink(&original, &alias).unwrap();
+    let moved = bed.home.path().join("elsewhere");
+    std::fs::create_dir(&moved).unwrap();
+    let neighbor = bed.start("Downloads");
+    let edit = |id: &str, path: &Path| {
+        let edit = Edit {
+            folder: Some(path.to_string_lossy().into()),
+            ..Edit::default()
+        };
+        bed.db()
+            .edit_mission(id, &edit, Author::Person, None, bed.now())
+            .unwrap();
+    };
+    edit(&neighbor, &alias);
+    assert_eq!(
+        bed.desk.folder(&bed.mission(&neighbor).0, bed.clock()),
+        Folder::Shared { taken: true }
+    );
+    // Give the waiting mission the earlier check, regardless of the random
+    // mission IDs. It will see the owner before the owner records the close.
+    bed.wait(1);
+    edit(&owner, &moved);
+    let third = bed.start("Web");
+    edit(&third, &moved);
+    bed.restart();
+    let start = Act::Start {
+        client: Client::Claude,
+        model: Family::Opus,
+        effort: None,
+        brief: "Check the links.".into(),
+    };
+    for id in [&neighbor, &third] {
+        crate::missions::act(&bed.desk.state, id, &Author::Chat, &start).unwrap();
+    }
+    bed.run();
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
+    assert_eq!(bed.worker(&third).stage, Stage::Open);
+    bed.close(&worker);
+    bed.run();
+    assert!(!bed.worker(&owner).holds_place());
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Open);
+    assert_eq!(
+        bed.panes(),
+        [worker, format!("{third}-w1"), format!("{neighbor}-w1")]
+    );
 }
 
 #[test]
@@ -1722,6 +2233,7 @@ fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
 }
 
 #[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
 fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
     let mut bed = Bed::new();
     let app = repository(&bed);
@@ -1760,6 +2272,7 @@ fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
 }
 
 #[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
 fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
     let bed = Bed::new();
     let app = repository(&bed);
@@ -1811,6 +2324,7 @@ fn narrowing_the_mission_does_not_give_the_manager_the_workers_old_root() {
 }
 
 #[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
 fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where() {
     let bed = Bed::new();
     let app = repository(&bed);
@@ -1857,6 +2371,117 @@ fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_whe
     std::fs::remove_dir(build).unwrap();
     bed.wait(600);
     assert!(!copy.exists());
+}
+
+// [missions.recover]
+#[test]
+fn a_worker_whose_merged_worktree_is_gone_gets_one_again_for_its_next_work() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    let folder = || PathBuf::from(bed.stand.state.get_task(&worker).unwrap().cwd);
+    let copy = folder();
+    std::fs::write(copy.join("a.txt"), "new\n").unwrap();
+    git(&copy, &["add", "-A"]);
+    git(&copy, &["commit", "-qm", "Add a"]);
+    bed.finish(&worker, "Done.");
+    let end = json!([{"do": "stop", "session": "w1"}]);
+    bed.clients([says("w1 is done.", bed.now() + DAY, end)]);
+    bed.wait(60);
+    git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
+    bed.wait(600);
+    assert!(!copy.exists(), "its work is merged");
+
+    let tell = Act::Tell {
+        session: "w1".into(),
+        text: "Add b too.".into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+    bed.run();
+    assert_eq!(bed.panes().len(), 2, "it opens again");
+    let (to, said) = bed.stand.world().said.last().unwrap().clone();
+    assert!(to == worker && said.contains("Add b too."), "{to}: {said}");
+    assert!(
+        folder().join(".git").is_file(),
+        "Rex was asked for a pane in {:?}, which is gone",
+        folder()
+    );
+}
+
+#[test]
+fn a_worker_waits_if_its_subfolder_is_missing_from_the_checkout() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.start("Uploads");
+    // An empty directory exists in the original, but Git won't copy it.
+    let folder = app.join("uploads");
+    std::fs::create_dir(&folder).unwrap();
+    let edit = vapor_proto::missions::Edit {
+        folder: Some(folder.to_string_lossy().into()),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    let start = bed.pending_start();
+    let news = bed.desk.carry_out(&start, bed.clock());
+    assert!(
+        matches!(&news, News::Pane { pane: Pane::Stuck(why), .. } if why.contains("uploads")),
+        "{news:?}"
+    );
+    bed.desk.hear(news, bed.clock());
+    assert!(bed.panes().is_empty());
+    assert_eq!(bed.worker(&id).failed, 0);
+}
+
+// [missions.recover]
+#[test]
+fn a_retry_waits_for_the_saved_folder_even_if_the_mission_has_moved() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    bed.crash(&session);
+    let original = bed.home.path().join("work");
+    let moved = bed.home.path().join("elsewhere");
+    std::fs::rename(&original, &moved).unwrap();
+    let edit = vapor_proto::missions::Edit {
+        folder: Some(moved.to_string_lossy().into()),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.wait(30);
+    assert_eq!(bed.panes().len(), 1);
+    assert_eq!(bed.worker(&id).stage, Stage::Queued);
+    assert_eq!(bed.worker(&id).failed, 1);
+    assert!(
+        bed.log(&id, EntryKind::Problem)
+            .iter()
+            .any(|line| line.contains("work"))
+    );
+
+    std::fs::create_dir(&original).unwrap();
+    bed.wait(60);
+    assert_eq!(bed.panes().len(), 2);
+    assert!(bed.stand.world().running.contains(&session));
+}
+
+#[test]
+fn a_chat_retry_waits_for_its_saved_folder() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let chat = bed.mission(&id).0.chat.unwrap();
+    let folder = bed.home.path().join("missing");
+    bed.stand
+        .change(&chat, |task| task.cwd = folder.to_string_lossy().into());
+    bed.crash(&chat);
+    bed.run();
+    assert!(!bed.stand.world().running.contains(&chat));
+    std::fs::create_dir(folder).unwrap();
+    bed.wait(60);
+    assert!(bed.stand.world().running.contains(&chat));
 }
 
 /// One turn of a real client, to see by hand whether its installed version takes our options and

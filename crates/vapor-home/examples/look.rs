@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use vapor_home::columns::HIGH;
-use vapor_home::first_run::{FirstRun, Found, Here};
+use vapor_home::first_run::{FirstRun, Found, Here, Startup};
 use vapor_home::grid::sgr;
 use vapor_home::keys::Input;
 use vapor_home::link::FromDaemon;
@@ -202,9 +202,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
         }
     }
-    // The start page of vapor.town shows these two, each as tall as what is in it. In a higher
-    // pane the lists would stand at the bottom.
-    for cols in [80, 40] {
+    // The start page of vapor.town shows these in the theme of whoever reads it, each as tall as
+    // what is in it. In a higher pane the lists would stand at the bottom.
+    for cols in [150, 80, 40] {
         let mut shot = Shot {
             cols,
             rows: HIGH - 1,
@@ -214,8 +214,11 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         };
         let words = shot.draw()?.0.grid.text();
         shot.rows = words.trim_end().lines().count() as u16 + 1;
-        let frame = in_color(&shot.draw()?.0);
-        std::fs::write(folder.join(format!("site-{cols}.ansi")), frame)?;
+        for (light, theme) in [(false, ""), (true, "-light")] {
+            shot.light = light;
+            let frame = in_color(&shot.draw()?.0);
+            std::fs::write(folder.join(format!("site-{cols}{theme}.ansi")), frame)?;
+        }
     }
     std::fs::write(folder.join("all.txt"), text)?;
     std::fs::write(folder.join("index.html"), page)?;
@@ -239,7 +242,11 @@ impl Shot {
         };
         Here {
             rex,
-            service: matches!(self.state.as_str(), "summaries" | "key"),
+            startup: if matches!(self.state.as_str(), "summaries" | "key") {
+                Startup::Automatic
+            } else {
+                Startup::Install
+            },
             login: false,
             clients: vec![
                 (Client::Claude, found),
@@ -267,7 +274,7 @@ impl Shot {
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
         let mut parts = screen::parts();
-        if home.usage.outlook == Outlook::NotSetUp || self.here().service {
+        if home.usage.outlook == Outlook::NotSetUp || self.here().startup == Startup::Automatic {
             let here = self.here();
             home.rex = here.rex;
             let setup = match self.state.as_str() {
@@ -350,7 +357,7 @@ fn site() -> Home {
             "Codex A" => "Codex team",
             "Claude B" => "Claude work",
             "Claude A" => "Claude personal",
-            "Antigravity A" => "Antigravity personal",
+            "Antigravity A" => "Antigravity work",
             _ => return false,
         };
         login.name = name.into();

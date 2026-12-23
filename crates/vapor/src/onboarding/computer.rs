@@ -10,9 +10,10 @@ use super::logins::{self, Account, Place, Reading, Shell};
 use crate::client::VaporClient;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use vapor_home::first_run::{Computer, Found, Here, Program};
+use vapor_home::first_run::{Computer, Found, Here, Program, Startup};
 use vapor_os::paths::Platform;
 use vapor_proto::ProviderKind;
 use vapor_proto::home::{self as wire, Client, HomeReply, HomeRequest, Rex};
@@ -48,6 +49,7 @@ pub(crate) fn this_computer(managed: bool) -> Option<Arc<dyn Computer>> {
         home,
         service,
         found: Mutex::default(),
+        key_refused: AtomicBool::new(false),
         pause: Duration::from_secs(5),
     }))
 }
@@ -59,6 +61,8 @@ struct ThisComputer {
     service: Option<Service>,
     /// The sign-ins that the last look found, for the button that adds them.
     found: Mutex<Vec<(Client, Place, Account)>>,
+    /// The key can remain in the file after Rex refused to load it.
+    key_refused: AtomicBool,
     /// The time between two looks.
     pause: Duration,
 }
@@ -124,34 +128,53 @@ impl ThisComputer {
         })
     }
 
-    /// Makes sure that the daemon answers, and that the system starts it at the next login.
+    /// An installation that failed halfway can leave its unit file on disk. The person
+    /// may have followed the advice to run the daemon in another pane instead.
+    async fn startup(&self) -> Startup {
+        let Some(service) = &self.service else {
+            return Startup::Manual;
+        };
+        if service.is_installed() {
+            return Startup::Automatic;
+        }
+        if let Ok(client) = VaporClient::local_from_env()
+            && client.health().await.unwrap_or(false)
+        {
+            return Startup::Manual;
+        }
+        Startup::Install
+    }
+
+    /// Use a running local daemon whoever started it. Starting a second one can also
+    /// make it compete with the first for the same socket.
     async fn daemon(&self) -> Result<VaporClient, String> {
         // The person's token goes to it.
         crate::client::local_endpoint()?;
         let client = VaporClient::from_env()?;
-        let mut answers = client.health_info().await?.is_some();
+        if client.health().await? {
+            return Ok(client);
+        }
         let Some(service) = &self.service else {
-            return answers
-                .then_some(client)
-                .ok_or_else(|| format!("Vapor's daemon isn't running. {FOREGROUND}"));
+            return Err(format!("Vapor's daemon isn't running. {FOREGROUND}"));
         };
         if !service.is_installed() {
             (service.install)().map_err(|why| {
                 let why = why.trim_end_matches('.');
                 format!("Vapor couldn't install its service. {why}. {FOREGROUND}")
             })?;
-        } else if !answers {
+        } else {
             (service.start)()?;
         }
         let until = Instant::now() + service.starts_within;
-        while !answers {
+        loop {
             if Instant::now() > until {
                 return Err(SILENT.into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-            answers = client.health_info().await?.is_some();
+            if client.health().await? {
+                return Ok(client);
+            }
         }
-        Ok(client)
     }
 
     /// Looks at everything once, and returns what `report` said last.
@@ -162,13 +185,13 @@ impl ThisComputer {
         });
         let known = wait(async {
             let rex = crate::doctor::ask_rex(crate::rex::find_rex_binary());
-            Ok(tokio::join!(rex, self.has_login()))
+            Ok(tokio::join!(rex, self.has_login(), self.startup()))
         });
-        let (rex, login) = known.unwrap_or((None, true));
+        let (rex, login, startup) = known.unwrap_or((None, true, Startup::Install));
         let mut here = Here {
             // A Rex that gives no answer may still start. The daemon says how that ends.
             rex: rex.unwrap_or(Rex::Connecting),
-            service: self.service.as_ref().is_none_or(Service::is_installed),
+            startup,
             login,
             clients: programs
                 .iter()
@@ -230,7 +253,7 @@ impl Computer for ThisComputer {
             let daemon = self.daemon().await?;
             for (client, place, account) in &found {
                 if clients.contains(client) {
-                    logins::add(&daemon, &logins::record(place, account)).await?;
+                    logins::add(&daemon, &logins::record(place, account), &self.home).await?;
                 }
             }
             Ok(())
@@ -298,11 +321,14 @@ impl Computer for ThisComputer {
     }
 
     fn lacks_key(&self) -> bool {
-        crate::rex::is_inside_rex() && !crate::rex::settings::has_key()
+        crate::rex::is_inside_rex()
+            && (self.key_refused.load(Ordering::Relaxed) || !crate::rex::settings::has_key())
     }
 
     fn add_key(&self) -> Result<(), String> {
-        crate::rex::settings::add_key()
+        let result = crate::rex::settings::add_key();
+        self.key_refused.store(result.is_err(), Ordering::Relaxed);
+        result
     }
 }
 
@@ -340,6 +366,7 @@ mod tests {
                 starts_within: Duration::from_secs(20),
             }),
             found: Mutex::default(),
+            key_refused: AtomicBool::new(false),
             pause: Duration::ZERO,
         }
     }
@@ -367,7 +394,7 @@ mod tests {
             home.uses_claude("ann@example.com/1");
             let here = |claude, codex| Here {
                 rex: Rex::Connected,
-                service: false,
+                startup: Startup::Install,
                 login: false,
                 clients: vec![
                     (Client::Claude, claude),
@@ -456,7 +483,7 @@ mod tests {
             assert!(
                 looks(&computer)
                     .iter()
-                    .all(|here| here.service && here.login)
+                    .all(|here| here.startup == Startup::Automatic && here.login)
             );
 
             // It is there, and somebody stopped it.
@@ -464,6 +491,32 @@ mod tests {
             assert_eq!(apart(|| computer.add(&[])), Ok(()));
             assert_eq!(home.calls("install the service"), 1);
             assert_eq!(home.calls("start the service"), 1);
+        });
+    }
+
+    #[test]
+    fn a_foreground_daemon_lets_setup_continue_after_service_installation_failed() {
+        alone(|home| async move {
+            home.uses_claude("ann@example.com/1");
+            fs::write(home.0.join("no-services"), "").unwrap();
+            let setup = computer(&home);
+            looks(&setup);
+            let add = || apart(|| setup.add(&[Client::Claude]));
+            assert!(add().unwrap_err().contains(FOREGROUND));
+            assert!(home.logins().is_empty());
+
+            // Follow the instructions in another pane, then retry without waiting for a look.
+            home.daemon_runs();
+            assert_eq!(add(), Ok(()));
+            assert_eq!(home.logins().len(), 1);
+            assert_eq!(apart(|| setup.sign_in(Client::Codex)), Ok(()));
+            assert_eq!(home.calls(r#"{"do":"add_login","client":"codex"}"#), 1);
+            let here = looks(&computer(&home));
+            assert_eq!(here.len(), 1);
+            assert!(here[0].login);
+            assert_eq!(here[0].startup, Startup::Manual);
+            assert_eq!(home.calls("install the service"), 1);
+            assert_eq!(home.calls("start the service"), 0);
         });
     }
 
@@ -493,7 +546,11 @@ mod tests {
             for message in [failed, stopped] {
                 assert!(message.contains(&command), "{message}");
             }
-            assert!(looks(&computer).iter().all(|here| here.service));
+            assert!(
+                looks(&computer)
+                    .iter()
+                    .all(|here| here.startup == Startup::Manual)
+            );
             home.daemon_runs();
             assert_eq!(apart(|| computer.add(&[])), Ok(()));
         });
@@ -557,6 +614,41 @@ mod tests {
             assert!(computer.lacks_key());
             assert_eq!(computer.add_key(), Ok(()));
             assert!(!computer.lacks_key());
+        });
+    }
+
+    #[test]
+    fn second_look_lines_that_rex_refused_are_no_key() {
+        alone_in_shell(&[("REX_BLOCK", "pane")], |home| async move {
+            // Rex finds an error, and at the same time an editor saves the file.
+            let rex = r#"#!/bin/sh
+case "$*" in
+*" config check") echo "path: $HOME/.config/rex/init.lua" ;;
+*" config reload")
+    [ ! -f "$HOME/fixed" ] || exit 0
+    echo "-- newer" >> "$HOME/.config/rex/init.lua"
+    echo "line 1" >&2
+    exit 1 ;;
+*) exit 9 ;;
+esac
+"#;
+            vapor_test_support::write_executable(home.0.join("bin/rex"), rex, 0o755);
+            let computer = computer(&home);
+            let why = computer.add_key().unwrap_err();
+            assert!(why.contains("remove only Vapor's lines"), "{why}");
+            // The key doesn't work. So the question and its answer have to stay on the screen.
+            assert!(
+                computer.lacks_key(),
+                "Vapor takes the refused lines for a key."
+            );
+            assert!(computer.add_key().is_err());
+            assert!(computer.lacks_key());
+            let settings = home.0.join(".config/rex/init.lua");
+            let before = fs::read(&settings).unwrap();
+            fs::write(home.0.join("fixed"), "").unwrap();
+            computer.add_key().unwrap();
+            assert!(!computer.lacks_key());
+            assert_eq!(fs::read(settings).unwrap(), before);
         });
     }
 

@@ -7,7 +7,8 @@ CREATE TABLE IF NOT EXISTS landings (
     repo TEXT NOT NULL,
     pr INTEGER NOT NULL CHECK(pr > 0),
     url TEXT NOT NULL,
-    -- Whether to queue the merge once the required checks pass.
+    -- Whether to queue the merge once the required checks pass. A zero
+    -- from 0.7.85 overrides both person_merge and the sessions' wants_merge.
     merge INTEGER NOT NULL CHECK(merge IN (0, 1)),
     -- The wire name of the phase. Not checked here, so a later build can add one.
     phase TEXT NOT NULL,
@@ -17,6 +18,8 @@ CREATE TABLE IF NOT EXISTS landings (
     merge_sha TEXT,
     -- The enable event returned by GitHub for this request.
     merge_event TEXT DEFAULT NULL,
+    -- First failed withdrawal, so restarting cannot extend the retry period.
+    recall_started INTEGER DEFAULT NULL,
     -- What the landing reducer remembers between polls.
     state_json TEXT NOT NULL,
     created INTEGER NOT NULL,
@@ -26,6 +29,8 @@ CREATE TABLE IF NOT EXISTS landings (
     -- A person can wait without registering a session.
     person_watch INTEGER NOT NULL DEFAULT 0,
     person_merge INTEGER NOT NULL DEFAULT 0,
+    -- A session can leave while a registration waits on GitHub.
+    withdrawals INTEGER NOT NULL DEFAULT 0,
     UNIQUE(host, repo, pr)
 );
 CREATE INDEX IF NOT EXISTS landings_due ON landings(host, next_poll) WHERE next_poll IS NOT NULL;

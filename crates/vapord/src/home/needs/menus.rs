@@ -31,8 +31,8 @@ pub(crate) const MAX_BODY: usize = 2 * MAX_TEXT + 4096;
 const HOLD: Duration = Duration::from_secs(20);
 /// How long an answer waits for a wrapper that is reconnecting.
 const COLLECT: Duration = Duration::from_secs(2);
-/// `COLLECT`, the three seconds in which a wrapper may begin to press, and the way back.
-const PRESS: Duration = Duration::from_secs(6);
+/// Allow a second for confirmation after the last permitted key.
+const PRESS: Duration = Duration::from_millis(Answer::LIFETIME_MS + 1_000);
 /// A client that goes on needs a moment until its session says so.
 pub(super) const SETTLE: Duration = Duration::from_secs(3);
 
@@ -137,8 +137,19 @@ impl Menus {
         }
     }
 
-    /// Takes in a report. Returns its number, and whether the person's screen changes.
+    #[cfg(test)]
     fn take(&self, session: &str, pid: u32, report: Report) -> (u64, bool) {
+        self.take_with(session, pid, report, |_| true)
+    }
+
+    /// Takes in a report. Returns its number, and whether the person's screen changes.
+    fn take_with(
+        &self,
+        session: &str,
+        pid: u32,
+        report: Report,
+        save: impl FnOnce(bool) -> bool,
+    ) -> (u64, bool) {
         let mut sessions = self.lock();
         let number = self.moved();
         let mut known = sessions
@@ -157,6 +168,7 @@ impl Menus {
         let mut changed = known.menu != report.menu;
         // A confirmation before dispatch cancels the waiting answer. It cannot prove
         // that the wrapper pressed the choice this person made.
+        let mut confirmed = None;
         if let Some(took) = report.took
             && let Some(asked) = known.asked.take_if(|asked| asked.answer.id == took.id)
             && known.last_sent == Some(took.id)
@@ -165,12 +177,20 @@ impl Menus {
                 known.pressed = Some(Instant::now());
                 changed = true;
             }
-            let _ = asked.done.send(took.pressed);
+            confirmed = Some((asked, took.pressed));
         }
         known.menu = report.menu;
         known.report = number;
         sessions.retain(|_, w| w.menu.is_some() || w.asked.is_some() || w.settles());
         sessions.insert(session.to_owned(), known);
+        drop(sessions);
+        // The screen may have disconnected after dispatch. Record the wrapper's
+        // confirmation once, before acknowledging it to any waiting screen.
+        if let Some((asked, pressed)) = confirmed
+            && (!pressed || save(asked.answer.allow))
+        {
+            let _ = asked.done.send(pressed);
+        }
         (number, changed)
     }
 
@@ -209,10 +229,13 @@ impl Menus {
             if current != seen || known.asked.as_ref().is_some_and(|a| a.at.elapsed() < PRESS) {
                 return Delivery::NotPressed;
             }
+            let Some(issued) = vapor_os::terminal::continuous_millis() else {
+                return Delivery::NotPressed;
+            };
             let (dispatch, dispatched) = oneshot::channel();
             let (done, hears) = oneshot::channel();
             known.asked = Some(Asked {
-                answer: Answer { id: menu.id, allow },
+                answer: Answer::new(menu.id, allow, issued),
                 at: Instant::now(),
                 dispatch: Some(dispatch),
                 done,
@@ -220,13 +243,17 @@ impl Menus {
             (dispatched, hears)
         };
         self.moved();
-        match tokio::time::timeout(PRESS, done).await {
+        let until = Instant::now() + PRESS;
+        match timeout_at(until, done).await {
             Ok(Ok(true)) => Delivery::Pressed,
             Ok(Ok(false)) => Delivery::NotPressed,
             _ => {
                 // Close before checking so a racing reply either counts as sent or fails.
                 dispatched.close();
                 if dispatched.try_recv().is_ok() {
+                    // Losing the wrapper can drop the confirmation sender
+                    // while the answer is still in flight.
+                    tokio::time::sleep_until(until).await;
                     Delivery::Unknown
                 } else {
                     Delivery::NotPressed
@@ -246,7 +273,7 @@ fn registration() -> Option<u128> {
     Some(u128::from_le_bytes(bytes))
 }
 
-/// `POST /v2/permission-menu`: a wrapper says which menu its client shows, and waits for the
+/// `POST /v2/permission-menu/timed`: a wrapper says which menu its client shows, and waits for the
 /// answer. A wrapper takes 404 for an earlier daemon without this route, so nothing here
 /// answers with it.
 pub(crate) async fn report(
@@ -268,16 +295,40 @@ pub(crate) async fn report(
     }
     let (reader, peer) = (state.clone(), peer.map(|p| p.0.0));
     let id = report.session_id.clone();
-    let (session, pid) = crate::blocking::run(move || wrapper(&reader, &id, peer))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::FORBIDDEN)?;
+    let (session, number, changed) = crate::blocking::run(move || {
+        let (session, pid) = wrapper(&reader, &id, peer)?;
+        let save = |allow| {
+            let Some(task) = reader.get_task(&session) else {
+                return false;
+            };
+            if vapor_proto::missions::mission_of(&task).is_none() {
+                return true;
+            }
+            let saved = reader
+                .vapor_store()
+                .map_err(|e| e.to_string())
+                .and_then(|db| db.mission_permission(&session, allow, DaemonState::now_secs()));
+            if let Err(why) = saved {
+                eprintln!("vapord: couldn't record the permission decision: {why}");
+                return false;
+            }
+            reader.mission_wake().notify_one();
+            true
+        };
+        let (number, changed) = reader
+            .notifications()
+            .menus
+            .take_with(&session, pid, report, save);
+        Some((session, number, changed))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .ok_or(StatusCode::FORBIDDEN)?;
 
     let menus = &state.notifications().menus;
     let mut moves = menus.moves.subscribe();
     let mut closing = state.event_log().closing();
     let until = Instant::now() + HOLD;
-    let (number, changed) = menus.take(&session, pid, report);
     if changed {
         touch(&state);
     }
@@ -400,8 +451,8 @@ mod tests {
         let person = menus.press("t", &seen, true);
         let wrapper = async {
             tokio::task::yield_now().await;
-            let allow = Some(Answer { id: 1, allow: true });
-            assert_eq!(answer(menus.reply("t", newer)), allow);
+            let allow = answer(menus.reply("t", newer)).unwrap();
+            assert_eq!((allow.id, allow.allow), (1, true));
             assert_eq!(menus.reply("t", newer), None, "it is sent once");
             // The answer is on its way, so nobody can give another one.
             let other = menus.press("t", &seen, false).await;
@@ -489,6 +540,22 @@ mod tests {
         };
         assert_eq!(tokio::join!(person, wrapper).0, Delivery::NotPressed);
         assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_wrapper_after_dispatch_cannot_report_uncertainty_early() {
+        let menus = Menus::default();
+        let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let seen = shown_id(&menus);
+        let began = Instant::now();
+        let person = menus.press("t", &seen, true);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            assert!(answer(menus.reply("t", number)).is_some());
+            menus.forget("t");
+        };
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::Unknown);
+        assert!(began.elapsed() > Duration::from_millis(Answer::LIFETIME_MS));
     }
 
     #[tokio::test(start_paused = true)]

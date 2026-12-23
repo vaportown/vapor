@@ -15,8 +15,8 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use vapor_core::landing::{
     ADVISORY_SECS, Bucket, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
-    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, ReviewBlock, judge_lines,
-    next_poll_secs, step, verify_step,
+    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, RECALL_LIMIT_SECS, RETRY_SECS,
+    ReviewBlock, judge_lines, next_poll_secs, step, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -368,7 +368,8 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     // The store keeps an accepted cancel and the merge the forge took, so a
     // daemon that crashed has both.
     let mut cancel_stored = false;
-    let mut queued_stored: Option<String> = None;
+    let mut queued_stored = None;
+    let mut recall_started = None;
 
     while !stopped {
         report.steps += 1;
@@ -386,10 +387,12 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             match forge.rng.random_range(0..5) {
                 0 => forge.advance(now),
                 1 => forge.auto_merge = Some("theirs"),
-                2 => {
+                push @ (2 | 3) => {
                     forge.pushes += 1;
                     forge.push(now);
-                    forge.auto_merge = Some("theirs");
+                    if push == 2 {
+                        forge.auto_merge = Some("theirs");
+                    }
                 }
                 _ => {}
             }
@@ -411,9 +414,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         };
 
         if let Observation::Poll { pr, .. } = &seen
-            && queued_stored
-                .as_deref()
-                .is_some_and(|sha| !pr.still_queued(sha))
+            && (!pr.auto_merge || pr.state == PrState::Merged)
         {
             queued_stored = None;
             state.merge_queued = false;
@@ -429,6 +430,17 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                 "seed {seed} step {}: {broken}\n{seen:?}\n{before:?}",
                 report.steps
             );
+        }
+        if let Observation::Poll { pr, checks, .. } = &seen
+            && pr.state == PrState::Open
+            && state.phase == LandingPhase::Checking
+            && checks.iter().any(|check| check.bucket.failed())
+        {
+            assert!(
+                !state.required_ready,
+                "seed {seed}: failing checks are ready"
+            );
+            assert!(state.detail.is_empty(), "seed {seed}: stale check result");
         }
         report.trace.push(format!(
             "{} {:?} {} {effects:?}",
@@ -480,7 +492,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         forge.auto_merge = Some("ours");
                         cancel_stored = forge.hit(faults.cancel_during_merge);
                         // The daemon records the merge before it asks the forge.
-                        queued_stored = Some(sha.clone());
+                        queued_stored = Some("ours");
                     }
                 }
                 Effect::RecallMerge => {
@@ -488,8 +500,8 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         cancel_stored && before.merge_queued && report.merges_queued > 0,
                         "seed {seed}: recall without a cancel of a queued merge"
                     );
-                    // Verify the current head before changing the forge.
-                    let sha = queued_stored.as_deref().expect("stored merge");
+                    // A push can leave the same enable event on a new head.
+                    assert_eq!(queued_stored, Some("ours"));
                     let current = forge.view();
                     recall = Some(if forge.state == PrState::Merged {
                         report.recalls_merged += 1;
@@ -498,15 +510,21 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         }
                     } else if !current.auto_merge {
                         Observation::Recall(MergeRecall::Recalled)
-                    } else if !current.can_recall(sha, Some("ours"), forge.auto_merge)
-                        || forge.hit(faults.refuse_recall)
-                    {
+                    } else if !current.can_recall(queued_stored, forge.auto_merge) {
                         report.recalls_refused += 1;
+                        Observation::Recall(MergeRecall::Failed)
+                    } else if forge.hit(faults.refuse_recall) {
+                        report.recalls_refused += 1;
+                        if now.saturating_sub(*recall_started.get_or_insert(now))
+                            < RECALL_LIMIT_SECS
+                        {
+                            // No answer yet. Read the event again on the next attempt.
+                            continue;
+                        }
                         Observation::Recall(MergeRecall::Failed)
                     } else {
                         report.merges_recalled += 1;
                         assert_eq!(forge.auto_merge, Some("ours"));
-                        assert_eq!(forge.sha(), sha);
                         forge.auto_merge = None;
                         Observation::Recall(MergeRecall::Recalled)
                     });
@@ -559,13 +577,18 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             break;
         };
         assert!(!stopped, "seed {seed}: a stopped landing asked for a poll");
+        let wait = if recall_started.is_some() && recall.is_none() {
+            RETRY_SECS
+        } else {
+            wait
+        };
         now += wait + forge.rng.random_range(0..5);
         if forge.hit(faults.stall) {
             now += forge.rng.random_range(0..7_200);
         }
     }
 
-    let limit = start + MAX_AGE_SECS + ADVISORY_SECS + 2 * (600 + 5 + 7_200);
+    let limit = start + MAX_AGE_SECS + ADVISORY_SECS + RECALL_LIMIT_SECS + 2 * (600 + 5 + 7_200);
     assert!(now <= limit, "seed {seed}: the landing outlived its limits");
     let merged_messages = report
         .inbox
@@ -789,21 +812,22 @@ fn a_persons_replacement_auto_merge_survives_cancellation() {
     state.merge_queued = true;
     pr.auto_merge = true;
     let ours = Some("first");
-    assert!(pr.can_recall(&queued, ours, ours));
-    pr.auto_merge = false;
-    assert!(!pr.still_queued(&queued));
+    assert!(pr.can_recall(ours, ours));
     pr.head_sha = "b".repeat(40);
-    pr.auto_merge = true;
+    assert!(!pr.still_queued(&queued));
     assert_eq!(
         step(&mut state, Observation::Cancelled, 11),
         [Effect::RecallMerge]
     );
-    assert!(!pr.can_recall(&queued, ours, ours));
+    assert!(pr.can_recall(ours, ours));
+    pr.auto_merge = false;
+    assert!(!pr.can_recall(ours, ours));
+    pr.auto_merge = true;
     let replacement = Some("second");
-    assert!(!pr.can_recall(&queued, ours, replacement));
+    assert!(!pr.can_recall(ours, replacement));
     pr.head_sha.clone_from(&queued);
-    assert!(!pr.can_recall(&queued, ours, replacement));
-    assert!(!pr.can_recall(&queued, None, None));
+    assert!(!pr.can_recall(ours, replacement));
+    assert!(!pr.can_recall(None, None));
     assert_eq!(
         step(&mut state, Observation::Recall(MergeRecall::Failed), 12),
         [Effect::Stop]

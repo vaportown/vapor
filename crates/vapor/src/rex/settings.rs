@@ -7,7 +7,7 @@
 use super::find_rex_binary;
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -75,44 +75,112 @@ fn settings(rex: &Path) -> Result<PathBuf, String> {
     path.ok_or_else(|| "Rex didn't say where its settings are.".into())
 }
 
-/// Adds the lines at the end of the file, once. The file gets its old text back when Rex can't
-/// `load` the new one.
+struct SettingsLock(fs::File);
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can keep the file description open.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(file: fs::File) -> io::Result<SettingsLock> {
+    file.try_lock()?;
+    Ok(SettingsLock(file))
+}
+
+/// Adds the lines once. Keep the same file open through Rex's check and reload.
 fn append(
     file: &Path,
     lines: &str,
     load: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let failed = |error: io::Error| format!("Vapor couldn't write {}: {error}", file.display());
-    let old = match fs::read(file) {
-        Ok(old) => Some(old),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(failed(error)),
-    };
-    let text = old.as_deref().unwrap_or_default();
-    if String::from_utf8_lossy(text).contains(MARK) {
-        return Ok(());
-    }
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder).map_err(failed)?;
     }
-    // Appending keeps the file's mode, and the link when it is one.
-    let mut open = OpenOptions::new();
-    let mut open = open.append(true).create(true).open(file).map_err(failed)?;
+    // Only exclusive creation gives us permission to remove an empty settings file.
+    let mut options = OpenOptions::new();
+    options.read(true).append(true);
+    let (open, created) = match options.create_new(true).open(file) {
+        Ok(open) => (open, true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            (options.create_new(false).open(file).map_err(failed)?, false)
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    let mut locked = lock(open).map_err(failed)?;
+    let open = &mut locked.0;
+    let mut text = Vec::new();
+    open.rewind().map_err(failed)?;
+    open.read_to_end(&mut text).map_err(failed)?;
+    if String::from_utf8_lossy(&text).contains(MARK) {
+        // An editor may have saved the lines even though Rex refused the last reload.
+        return load();
+    }
     let gap = match text.last() {
         None => "",
         Some(b'\n') => "\n",
         Some(_) => "\n\n",
     };
-    let written = open.write_all(format!("{gap}{lines}").as_bytes());
+    let added = format!("{gap}{lines}");
+    let written = open.write_all(added.as_bytes());
+    let original = written.is_err().then_some(text.as_slice());
     written
         .map_err(failed)
         .and_then(|()| load())
-        .inspect_err(|_| {
-            let _ = match &old {
-                Some(old) => open.set_len(old.len() as u64),
-                None => fs::remove_file(file),
-            };
+        .map_err(|why| {
+            if undo(file, open, created, added.as_bytes(), original).is_some() {
+                return why;
+            }
+            format!(
+                "{why}\nIn {}, remove only Vapor's lines from `-- Cmd+J` through `rex.bind(\"cmd+j\", \"vapor\")` if present.",
+                file.display()
+            )
         })
+}
+
+/// A short write is safe to undo only after the exact original text. After a
+/// failed reload, keep edits before the key and require our entire addition.
+fn undo(
+    file: &Path,
+    open: &mut fs::File,
+    created: bool,
+    added: &[u8],
+    original: Option<&[u8]>,
+) -> Option<()> {
+    use vapor_os::private_file::{file_change_time, file_identity};
+
+    let before = open.metadata().ok()?;
+    let mut contents = Vec::new();
+    open.rewind().ok()?;
+    open.read_to_end(&mut contents).ok()?;
+    let keep = if let Some(original) = original {
+        if !added.starts_with(contents.strip_prefix(original)?) {
+            return None;
+        }
+        original.len() as u64
+    } else {
+        contents.strip_suffix(added)?.len() as u64
+    };
+    let current = if created {
+        file.symlink_metadata()
+    } else {
+        file.metadata()
+    }
+    .ok()?;
+    if file_identity(&before)? != file_identity(&current)?
+        || before.len() != contents.len() as u64
+        || before.len() != current.len()
+        || file_change_time(&before) != file_change_time(&current)
+    {
+        return None;
+    }
+    if created && keep == 0 {
+        fs::remove_file(file).ok()
+    } else {
+        open.set_len(keep).ok()
+    }
 }
 
 fn ask(rex: &Path, words: &[&str]) -> Result<String, String> {
@@ -140,6 +208,153 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reload_keeps_edits_after_the_key_and_identifies_the_lines_to_remove() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("init.lua");
+        let lines = key(Path::new("vapor"));
+        for existing in [false, true] {
+            if existing {
+                fs::write(&file, "-- mine").unwrap();
+            }
+            let error = append(&file, &lines, || {
+                let mut editor = OpenOptions::new().append(true).open(&file).unwrap();
+                editor.write_all(b"-- newer\n").unwrap();
+                Err("reload failed".into())
+            })
+            .unwrap_err();
+            let prefix = if existing { "-- mine\n\n" } else { "" };
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                format!("{prefix}{lines}-- newer\n")
+            );
+            assert!(
+                error.contains("Cmd+J") && error.contains("init.lua"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replacement_with_identical_lines_belongs_to_the_editor() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("init.lua");
+        let saved = home.path().join("saved");
+        let lines = key(Path::new("vapor"));
+        for existing in [false, true] {
+            if existing {
+                fs::write(&file, "-- mine").unwrap();
+            }
+            let error = append(&file, &lines, || {
+                fs::rename(&file, &saved).unwrap();
+                fs::write(&file, fs::read(&saved).unwrap()).unwrap();
+                Err("reload failed".into())
+            })
+            .unwrap_err();
+            assert!(error.contains("Cmd+J"), "{error}");
+            for path in [&saved, &file] {
+                assert!(fs::read_to_string(path).unwrap().ends_with(&lines));
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_preserves_edits_before_the_key_and_requires_the_exact_suffix() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("init.lua");
+        fs::write(&file, "-- mine").unwrap();
+        let lines = key(Path::new("vapor"));
+        let edited = format!("-- mine changed\n\n{lines}");
+        let error = append(&file, &lines, || {
+            fs::write(&file, &edited).unwrap();
+            Err("reload failed".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "reload failed");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "-- mine changed");
+        let changed_key = edited.replace("cmd+j", "cmd+k");
+        let error = append(&file, &lines, || {
+            fs::write(&file, &changed_key).unwrap();
+            Err("reload failed".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("Cmd+J"), "{error}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed_key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_sharing_the_file_cannot_keep_the_settings_locked() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("init.lua");
+        let writer = lock(fs::File::create(&file).unwrap()).unwrap();
+        let inherited = writer.0.try_clone().unwrap();
+        let other = OpenOptions::new().append(true).open(&file).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(writer);
+        drop(lock(other).unwrap());
+        drop(inherited);
+    }
+
+    #[test]
+    fn a_short_write_keeps_edits_on_either_side_of_the_join() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("init.lua");
+        for edited in [
+            "-- edit\n-- Cmd",
+            "-- mine\n-- New",
+            "-- mine\n-- Cmd+J\n-- more",
+        ] {
+            fs::write(&file, edited).unwrap();
+            let mut open = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&file)
+                .unwrap();
+            assert!(undo(&file, &mut open, false, b"\n-- Cmd+J", Some(b"-- mine")).is_none());
+            assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        }
+    }
+
+    /// The disk is full in the middle of the lines. A limit on the size of a file ends a write
+    /// in the same way, and only a process of its own can have one.
+    #[test]
+    fn second_look_a_full_disk_leaves_the_settings_as_they_were() {
+        const ALONE: &str = "VAPOR_FULL_DISK_TEST";
+        if std::env::var_os(ALONE).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test =
+                format!("{module}::second_look_a_full_disk_leaves_the_settings_as_they_were");
+            let ended = Command::new("/bin/sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            let failed = String::from_utf8_lossy(&ended.stderr);
+            assert!(ended.status.success(), "{said}\n{failed}");
+            assert!(said.contains("1 passed"), "{said}\n{failed}");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let full = home.path().join("full");
+        fs::write(&full, vec![b'-'; 1 << 20]).unwrap_err();
+        let most = usize::try_from(fs::metadata(&full).unwrap().len()).unwrap();
+        let file = home.path().join("init.lua");
+        let lines = key(Path::new("vapor"));
+        let mine = "-".repeat(most - lines.len() / 2);
+        fs::write(&file, &mine).unwrap();
+        let why = append(&file, &lines, || Ok(())).unwrap_err();
+        let now = fs::read_to_string(&file).unwrap();
+        let left = now.strip_prefix(&mine).unwrap();
+        assert_eq!(left, "", "This part of the lines is still there. {why}");
+    }
+
+    #[test]
     fn a_yes_adds_the_key_once_and_a_bad_file_stays_as_it_was() {
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("rex/init.lua");
@@ -151,7 +366,8 @@ mod tests {
         assert!(!file.exists());
         append(&file, &key, || Ok(())).unwrap();
         assert_eq!(read(), key);
-        append(&file, &key, refused).unwrap();
+        assert_eq!(append(&file, &key, refused), Err("no".to_owned()));
+        append(&file, &key, || Ok(())).unwrap();
         assert_eq!(read(), key);
 
         fs::write(&file, "-- mine").unwrap();

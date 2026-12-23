@@ -41,6 +41,7 @@ const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the 
 /// In the order to answer them: what stops an agent, then what waited longest. What the person
 /// put off comes last, in the order they put it off.
 pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
+    crate::settings::report(state);
     let Ok(db) = state.vapor_store() else {
         return Vec::new();
     };
@@ -62,8 +63,23 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     };
     // Keep ties in the same order across reads, even when the clock stands still.
     rows.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.id.cmp(&b.id)));
+    // Only login items need the local display names. Read them once for the queue.
+    let logins = std::cell::LazyCell::new(|| {
+        state
+            .logins_now(DaemonState::now_secs())
+            .unwrap_or_default()
+    });
+    let name = |id: &str| {
+        logins.iter().find(|row| row.id.0 == id).map_or_else(
+            || id.split_once(':').map_or(id, |(_, name)| name).to_owned(),
+            |row| super::usage::items::name(row, &logins),
+        )
+    };
     rows.into_iter()
-        .filter_map(|row| need(state, &db, &row))
+        .filter_map(|row| {
+            let login = row.content.refs.harness.as_deref().map(name);
+            need(state, &db, &row, login)
+        })
         .collect()
 }
 
@@ -73,31 +89,36 @@ fn stops_an_agent(content: &Content) -> bool {
         && !matches!(content.need, Asks::Review | Asks::Pending)
 }
 
-/// Whether the pane of the session that asked is closed. A mission's question outlives the
-/// session. The record stays until the client has ended too, because Rex can bring a pane back.
-fn closed(state: &DaemonState, refs: &Refs) -> bool {
-    let session = refs.session.as_deref().filter(|_| refs.mission.is_none());
-    session.is_some_and(|id| {
-        let task = state.get_task(id);
-        task.is_none_or(|task| actions::ended(&task).is_some())
-    })
+/// A pane may close before its client ends. Rex can still bring it back.
+fn session_ended(refs: &Refs, task: Option<&TaskRecord>) -> bool {
+    refs.session.is_some() && task.is_none_or(|task| actions::ended(task).is_some())
 }
 
-/// `None` for an item of a closed session, and for a prompt that Vapor has just answered, whose
-/// record goes when the session says that it works again.
-fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<Need> {
+fn closed(state: &DaemonState, refs: &Refs) -> bool {
+    let task = refs.session.as_deref().and_then(|id| state.get_task(id));
+    refs.mission.is_none() && session_ended(refs, task.as_ref())
+}
+
+/// Mission questions and questions with a deadline can outlive their session.
+fn need(
+    state: &DaemonState,
+    db: &VaporStore,
+    row: &NotificationRow,
+    login: Option<String>,
+) -> Option<Need> {
     let content = &row.content;
     let refs = &content.refs;
-    if closed(state, refs) {
+    let task = refs.session.as_deref().and_then(|id| state.get_task(id));
+    let ended = session_ended(refs, task.as_ref());
+    if ended && refs.mission.is_none() && !row.has_question_deadline() {
         return None;
     }
-    let task = refs.session.as_deref().and_then(|id| state.get_task(id));
     let member = task.as_ref().and_then(mission_of).map(|(id, _)| id.into());
     let mission = refs.mission.clone().or(member);
     let mut need = Need {
         id: row.id.clone(),
         kind: kind(content.need),
-        from: from(state, db, content, task.as_ref(), mission.as_deref()),
+        from: from(state, db, login, task.as_ref(), mission.as_deref()),
         client: task.as_ref().map(sessions::client),
         session: refs.session.clone(),
         mission,
@@ -107,6 +128,9 @@ fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<N
         since: row.life.opened.millis() / 1000,
         seen: row.life.updated.millis().to_string(),
     };
+    if ended && row.has_question_deadline() {
+        need.text.insert_str(0, "The session ended. ");
+    }
     if let Some(session) = prompt(row) {
         let pid = task.and_then(|task| task.pid);
         match state.notifications().menus.shown(session, pid) {
@@ -141,18 +165,14 @@ fn kind(need: Asks) -> NeedKind {
 fn from(
     state: &DaemonState,
     db: &VaporStore,
-    content: &Content,
+    login: Option<String>,
     task: Option<&TaskRecord>,
     mission: Option<&str>,
 ) -> String {
     let mission = || Some(db.mission_record(mission?).ok()??.title);
-    let login = || {
-        let id = content.refs.harness.as_deref()?;
-        Some(id.split_once(':').map_or(id, |(_, name)| name).to_owned())
-    };
     task.map(|task| sessions::title(state, task))
         .or_else(mission)
-        .or_else(login)
+        .or(login)
         .unwrap_or_else(|| "Vapor".into())
 }
 
@@ -326,7 +346,9 @@ async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> 
     match row.await {
         Ok(Some(Some(row))) => match &row.life.resolution {
             Some(resolution) => Err(ended(state, resolution, &row.content)),
-            None if closed(state, &row.content.refs) => Err(No::new(Refusal::Gone, CLOSED)),
+            None if !row.has_question_deadline() && closed(state, &row.content.refs) => {
+                Err(No::new(Refusal::Gone, CLOSED))
+            }
             None => Ok(row),
         },
         Ok(Some(None)) => Err(No::new(Refusal::Gone, "It was taken back.")),
@@ -369,7 +391,8 @@ fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No 
         Reason::Cleared => "Already done.",
         Reason::Expired => "The time to answer is over.",
         Reason::Withdrawn if closed(state, &content.refs) => CLOSED,
-        Reason::Withdrawn | Reason::Superseded => "It was taken back.",
+        Reason::Withdrawn => "It was taken back.",
+        Reason::Superseded => "The question was replaced.",
     };
     No::new(Refusal::Gone, words)
 }

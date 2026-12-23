@@ -279,12 +279,20 @@ pub fn probe_codex_usage_sync(
     timeout: Duration,
 ) -> Result<CodexRateLimitsReading, String> {
     let deadline = Instant::now() + timeout;
-    read_usage(
-        AppServerClient::spawn(codex_bin, config_dir, deadline, None)?,
-        observed_at_secs,
-        deadline,
-        false,
-    )
+    // Leave the credential store to Codex. A profile Vapor created already selects
+    // file storage, while an existing login may live only in the system keychain.
+    let read = |cwd| {
+        let client = AppServerClient::spawn(codex_bin, config_dir, deadline, cwd)?;
+        read_usage(client, observed_at_secs, deadline, false)
+    };
+    // Match discovery's working directory where it exists. Older rows can name
+    // a folder the client has yet to create.
+    match read(config_dir.filter(|dir| dir.is_dir())) {
+        // Only a second answer from the profile can confirm sign-out. A lost
+        // reply here is no evidence. Both reads share one deadline.
+        Err(why) if why == SIGNED_OUT => read(config_dir),
+        result => result,
+    }
 }
 
 /// Summary admission requires a complete, explicitly dated native meter.
@@ -631,23 +639,33 @@ fn onboarding_key(account_id: &str, email: &str, workspace: Option<&str>) -> Str
 /// The least time between a journaled claim and an automatic one.
 pub const AUTO_CLAIM_COOLDOWN_SECS: u64 = 6 * 3_600;
 
-/// Whether the journal forbids an unattended claim: after any recent claim, for a week
-/// after one that may have spent a credit without restoring usage, and whenever the
-/// journal cannot be read.
-pub fn automatic_claim_blocked(journal_path: &Path, account_id: &str, now_secs: u64) -> bool {
-    let Ok(journal) = ResetJournal::load(journal_path) else {
-        return true;
-    };
-    journal
+/// The first time the journal allows an automatic claim, or zero with no prior attempt.
+/// An uncertain attempt blocks claims for a week. A confirmed reset also protects the
+/// window it opened, even when the ordinary cooldown has ended.
+pub fn automatic_claim_after(journal_path: &Path, account_id: &str) -> Result<u64, String> {
+    let journal = ResetJournal::load(journal_path)?;
+    let cooldown = journal
         .entries
         .iter()
         .filter(|entry| entry.account_id == account_id)
-        .any(|entry| {
-            let age = now_secs.saturating_sub(entry.updated_at_secs);
+        .map(|entry| {
             let settled = matches!(entry.status.as_str(), "restored" | "not_offered")
                 || entry.outcome.as_deref() == Some("nothingToReset");
-            age < AUTO_CLAIM_COOLDOWN_SECS || (!settled && age < DEFAULT_WEEKLY_SECS)
+            let wait = if settled {
+                AUTO_CLAIM_COOLDOWN_SECS
+            } else {
+                DEFAULT_WEEKLY_SECS
+            };
+            entry.updated_at_secs.saturating_add(wait)
         })
+        .max()
+        .unwrap_or(0);
+    Ok(cooldown.max(journal.spent_until(account_id)))
+}
+
+/// Never spend automatically when the journal cannot be read.
+pub fn automatic_claim_blocked(journal_path: &Path, account_id: &str, now_secs: u64) -> bool {
+    !automatic_claim_after(journal_path, account_id).is_ok_and(|at| at <= now_secs)
 }
 
 /// Who asks for a claim.
@@ -722,7 +740,9 @@ pub fn claim_codex_reset_sync(
         });
     }
 
-    let mut client = AppServerClient::spawn(codex_bin, config_dir, deadline, None)?;
+    let mut cmd = Command::new(codex_bin);
+    cmd.args(CODEX_PROFILE_PINS);
+    let mut client = AppServerClient::launch(cmd, config_dir, deadline)?;
 
     let reading = read_usage_on(&mut client, observed_at_secs, deadline, false)?;
     if !reading.verified_chatgpt || (reading.account_id.is_none() && reading.email.is_none()) {
@@ -989,9 +1009,15 @@ impl AppServerClient {
         let mut cmd = Command::new(codex_bin);
         if let Some(cwd) = child_cwd {
             cmd.current_dir(cwd);
-        } else {
-            cmd.args(CODEX_PROFILE_PINS);
         }
+        Self::launch(cmd, config_dir, deadline)
+    }
+
+    fn launch(
+        mut cmd: Command,
+        config_dir: Option<&Path>,
+        deadline: Instant,
+    ) -> Result<Self, String> {
         cmd.args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1315,20 +1341,28 @@ impl ResetJournal {
     /// reset at `now_secs`. Without a known reset time, a claim counts for
     /// [`AUTO_CLAIM_COOLDOWN_SECS`] after it was recorded.
     fn spent_on_open_window(&self, account_id: &str, now_secs: u64) -> bool {
+        now_secs < self.spent_until(account_id)
+    }
+
+    fn spent_until(&self, account_id: &str) -> u64 {
         self.entries
             .iter()
             .filter(|entry| entry.account_id == account_id && entry.may_have_spent())
-            .any(|entry| match entry.restored_until_secs {
+            .map(|entry| match entry.restored_until_secs {
                 // The time was measured from the re-read, which comes after the recorded
                 // time by the lock wait and the consume: an hour more covers them.
                 Some(until)
                     if until > entry.updated_at_secs
                         && until - entry.updated_at_secs <= RESTORED_UNTIL_MAX_SECS + 3_600 =>
                 {
-                    now_secs < until
+                    until
                 }
-                _ => now_secs.saturating_sub(entry.updated_at_secs) < AUTO_CLAIM_COOLDOWN_SECS,
+                _ => entry
+                    .updated_at_secs
+                    .saturating_add(AUTO_CLAIM_COOLDOWN_SECS),
             })
+            .max()
+            .unwrap_or(0)
     }
 
     fn load(path: &Path) -> Result<Self, String> {
@@ -1777,6 +1811,59 @@ done
         assert!(confirmed.identity.is_none());
         fs::write(dir.join("conflict"), "").unwrap();
         assert!(lookup().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_keeps_the_keychain_login_and_confirms_a_missing_account() {
+        let dir = test_dir();
+        let config = "cli_auth_credentials_store = \"keyring\"\n";
+        fs::write(dir.join("config.toml"), config).unwrap();
+        let bin = write_mock_codex(
+            &dir,
+            "codex",
+            r#"#!/bin/sh
+[ . -ef "$CODEX_HOME" ] || exit 1
+echo "$*" >> calls
+case "$*" in *cli_auth_credentials_store*) exit 1 ;; esac
+account='{"account":{"type":"chatgpt","email":"active@example.test"}}'
+if [ -f missing ]; then
+    rm missing
+    account='{"account":null,"requiresOpenaiAuth":true}'
+elif [ -f interrupted ]; then
+    exit 1
+fi
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    case "$line" in
+    *'"method":"initialize"'*) out='{}' ;;
+    *'"method":"account/read"'*) out=$account ;;
+    *'"method":"account/rateLimits/read"'*) out='{"rateLimits":{"primary":{"usedPercent":12}}}' ;;
+    *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "${id%%,*}" "$out"
+done
+"#,
+        );
+        let bin = bin.to_str().unwrap();
+        let timeout = Duration::from_secs(20);
+        let login = onboarding_login(bin, &dir, false, timeout)
+            .unwrap()
+            .unwrap();
+        let probe = || probe_codex_usage_sync(bin, Some(&dir), 1, timeout);
+        assert_eq!(probe().unwrap().email.as_ref(), Some(&login.email));
+        fs::write(dir.join("missing"), "").unwrap();
+        let reading = probe().unwrap();
+        assert_eq!(reading.email, Some(login.email));
+        assert_eq!(reading.usage.five_hour.unwrap().used, BasisPoints(1200));
+        fs::write(dir.join("missing"), "").unwrap();
+        fs::write(dir.join("interrupted"), "").unwrap();
+        assert_ne!(no_reading(&probe().unwrap_err()), SIGNED_OUT);
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 6);
+        assert!(!calls.contains("cli_auth_credentials_store"));
+        assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), config);
     }
 
     #[cfg(unix)]
@@ -2463,6 +2550,26 @@ for line in sys.stdin:
             weekly,
             ..UsageSnapshot::default()
         }
+    }
+
+    // Finding 2. [usage.forecast]
+    #[test]
+    fn automatic_claims_wait_for_the_restored_window_after_the_cooldown() {
+        let dir = test_dir();
+        let path = dir.join("codex-resets.json");
+        let now = 1_764_870_000;
+        let resets = now + DEFAULT_WEEKLY_SECS;
+        let mut journal = ResetJournal::default();
+        let key = journal.upsert_pending("codex:a", "first", now);
+        journal.mark_outcome("codex:a", "first", &key, "restored", Some("reset"), now);
+        journal.mark_restored_until(&key, Some(resets));
+        journal.save_atomic(&path).unwrap();
+
+        let blocked = |at| automatic_claim_blocked(&path, "codex:a", at);
+        assert!(blocked(now + AUTO_CLAIM_COOLDOWN_SECS));
+        assert!(blocked(resets - 1));
+        assert!(!blocked(resets));
+        assert!(!automatic_claim_blocked(&path, "codex:b", now));
     }
 
     #[test]
