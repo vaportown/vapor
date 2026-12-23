@@ -4,6 +4,7 @@
 //! Codex can drop a configuration field in an automatic update. Check the installed
 //! program without opening a session or reading the person's profile.
 
+use crate::codex::{NO_MODEL_NUDGE, NO_UPDATE_QUESTION};
 use crate::{claude_usage::PrivateTempDir, mission_routing::executable, stage::stage_atomic_with};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -60,15 +61,14 @@ fn adapt(
     }
     let settings: Vec<_> = options.iter().map(|&(_, value)| value).collect();
     let accepted = known(program, &settings);
-    let mut omit = None;
+    let mut omit = Vec::new();
     for (index, value) in options {
         if accepted.contains(&value) {
             continue;
         }
-        // Only suppressing the update question is optional. New settings
-        // must keep their protection until someone reviews them.
-        if value == crate::codex::NO_UPDATE_QUESTION[1] {
-            omit = Some(index);
+        // These only hide questions. Keep new settings required until reviewed.
+        if value == NO_UPDATE_QUESTION[1] || value == NO_MODEL_NUDGE[1] {
+            omit.push(index);
             continue;
         }
         let name = value.split_once('=').map_or(value, |(key, _)| key);
@@ -77,7 +77,7 @@ fn adapt(
             "{REFUSED}{name}` with Codex {release}, so run `vapor update` or install an older Codex."
         ));
     }
-    if let Some(i) = omit {
+    for i in omit.into_iter().rev() {
         args.drain(i..i + 2);
     }
     Ok(())
@@ -265,7 +265,7 @@ exit 0
 
     const FIELDS: [&str; 3] = [
         r#"sandbox_mode="workspace-write""#,
-        crate::codex::NO_UPDATE_QUESTION[1],
+        NO_UPDATE_QUESTION[1],
         "notify=[]",
     ];
 
