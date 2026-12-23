@@ -264,6 +264,8 @@ pub struct Screen {
     /// Something changed since the last frame, and whether the daemon was the cause.
     stale: bool,
     by_daemon: bool,
+    /// A new second has begun since the last frame, and that alone can move rows.
+    ticked: bool,
     look: Look,
     /// When words of sessions were drawn last, and when the newest ones are.
     words_at: u64,
@@ -345,6 +347,7 @@ impl Screen {
             targets: Targets::default(),
             stale: true,
             by_daemon: false,
+            ticked: false,
             look: Look::default(),
             words_at: 0,
             words_due: None,
@@ -366,7 +369,7 @@ impl Screen {
     pub fn clock(&mut self, now: Secs, utc_offset: i32) {
         if (now, utc_offset) != (self.now, self.utc_offset) {
             (self.now, self.utc_offset) = (now, utc_offset);
-            (self.by_daemon, self.stale) = (true, true);
+            self.ticked = true;
         }
     }
 
@@ -506,7 +509,11 @@ impl Screen {
             room: self.rooms[which as usize],
             tall: self.tall,
             tiles: tiles.is_some(),
-            beside: side.map(|side| (side.width, self.high().saturating_sub(2))),
+            beside: side.map(|side| {
+                // Its heading stands above it, and an empty row under it.
+                let head = if self.tall { 3 } else { 1 };
+                (side.width, self.high().saturating_sub(head + 1))
+            }),
             focused: self.focus == which,
             now: self.now,
             utc_offset: self.utc_offset,
@@ -574,7 +581,10 @@ impl Screen {
             room: None,
             ..self.cx(which)
         };
-        !self.lines_in(which, &cx).is_empty()
+        let lines = self.lines_in(which, &cx);
+        // Without a request, the queue says "All clear" for a moment, and that leads nowhere.
+        let clear = which == Which::Queue && lines.iter().all(|line| line.key == HEAD);
+        !(clear || lines.is_empty())
     }
 
     /// The parts in the order in which the highlight walks through them. Sessions in columns
@@ -686,6 +696,9 @@ impl Screen {
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
     pub(crate) fn prepare(&mut self) -> &Frame {
+        if std::mem::take(&mut self.ticked) && !self.stale {
+            (self.by_daemon, self.stale) = (true, true);
+        }
         if !std::mem::take(&mut self.stale) {
             return &self.frame;
         }
@@ -1103,6 +1116,10 @@ impl Screen {
         ] {
             spare = spare.saturating_sub(give(which, spare / part));
         }
+        if high {
+            // These rows are empty, so nothing moves when more requests stand on them.
+            give(Which::Queue, spare);
+        }
         parts
     }
 
@@ -1195,6 +1212,9 @@ impl Screen {
             .as_ref()
             .map_or(Which::Prompt, |item| item.0);
         let (lines, scroll) = (lines.unwrap_or_default(), &mut self.side.scroll);
+        // All headings begin in the first row. Without one, that row stays empty.
+        let top = u16::from(lines.first().is_none_or(|line| line.form != Form::Rule));
+        let rows = top..rows.saturating_sub(1);
         self.frame.beside(margins, rows, which, lines, scroll);
         if let Some(title) = hidden {
             let words = Piece::new(Tone::Dim, format!("Enter: show {title}"));
@@ -1273,7 +1293,18 @@ impl Screen {
             focused: false,
             ..cx
         };
-        self.parts[*which as usize].preview(key, &self.home, &cx)
+        let part = &self.parts[*which as usize];
+        let lines = part.preview(key, &self.home, &cx);
+        let head = part.preview_head(key, &self.home, &cx);
+        let Some(head) = head.filter(|_| !lines.is_empty()) else {
+            return lines;
+        };
+        let head = head.rows(width, self.tall, false).into_iter();
+        let head = head.map(|line| Line {
+            key: key.clone(),
+            ..line
+        });
+        head.chain(lines).collect()
     }
 
     // ---- What the daemon sends only when it is asked ----
@@ -1372,8 +1403,11 @@ impl Screen {
             self.last_key = arrived;
         }
         self.tell_in_view(arrived);
-        // Keys that arrive together each act on what the one before them did.
+        // Keys that arrive together each act on what the one before them did. The person saw the
+        // rows as they were before a new second, so it moves them only after that.
+        let ticked = std::mem::take(&mut self.ticked);
         self.prepare();
+        self.ticked = ticked;
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
         self.elsewhere = matches!(input, Input::Focus(false));
         if !self.elsewhere {
@@ -1862,9 +1896,14 @@ impl Screen {
     /// Setup or the folder picker learned something about this computer.
     pub fn learned(&mut self, ms: u64) {
         self.ms = ms;
-        (self.by_daemon, self.stale) = (true, true);
-        let cx = self.cx(Which::Prompt);
-        self.parts[Which::Prompt as usize].changed(&self.home, &cx);
+        // What somebody says is their own doing, like a key, so Enter needn't wait after it.
+        self.by_daemon |= !self.parts.iter().any(|part| part.is_busy());
+        self.stale = true;
+        // What a thread has read or heard is for one of these two.
+        for which in [Which::Prompt, Which::Queue] {
+            let cx = self.cx(which);
+            self.parts[which as usize].changed(&self.home, &cx);
+        }
         self.welcome();
     }
 

@@ -28,6 +28,7 @@ use vapor_home::link::FromDaemon;
 use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
 use vapor_home::prompt::Prompt;
+use vapor_home::queue::Queue;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Effect, Screen};
@@ -40,10 +41,13 @@ use vapor_proto::home::{
     Outlook, Reply, Rex, SessionState,
 };
 
+/// To the question in the queue, to its last answer, and the key that speaks.
+const SPEAK: &str = "down down right right right f2";
+
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
-     [--state careful|queue|needs|offline|prompt|started|uncounted]
-     [--state voice|voice-paused|voice-asks]
+     [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
+     [--state started|uncounted|voice|voice-paused|voice-asks]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -188,8 +192,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("needs-edit", "needs", "", "down", ""),
         ("needs-question", "needs", "", "down down", ""),
         ("needs-sign-in", "needs", "", "down down down", ""),
+        ("needs-twenty", "twenty", "", "down down down", ""),
+        ("needs-long", "long-request", "", "", ""),
+        ("needs-long-read", "long-request", "", "enter", ""),
+        ("needs-spoken", "spoken", "", SPEAK, ""),
+        ("needs-download", "download", "", SPEAK, ""),
     ];
-    let beside = [(36, 20, false), (54, 24, false), (54, 40, false)];
+    let beside = [
+        (36, 20, false),
+        (54, 24, false),
+        (54, 40, false),
+        (84, 40, false),
+    ];
     // What Vapor does by itself, before the first session and later.
     let settings = [
         ("defaults", "defaults", "", "", ""),
@@ -442,7 +456,9 @@ impl Shot {
             "old-daemon" => (old_daemon(), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
-            "needs" => (needs(), "Fix the flaky upload test"),
+            "needs" | "spoken" | "download" => (needs(), "Fix the flaky upload test"),
+            "twenty" => (twenty(), ""),
+            "long-request" => (long_request(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
             "uncounted" => (uncounted(), ""),
@@ -479,6 +495,12 @@ impl Shot {
             let prompt = Prompt::default().with_voice(voice, true);
             parts[Which::Prompt as usize] = Box::new(prompt);
         }
+        let voice = Voice::pretend();
+        let heard = heard(&self.state);
+        if !heard.is_empty() {
+            let queue = Queue::default().with_voice(voice.clone(), true);
+            parts[Which::Queue as usize] = Box::new(queue);
+        }
         let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);
         screen.clock(sample::NOW, 0);
@@ -502,7 +524,15 @@ impl Shot {
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
         }
-        if matches!(self.state.as_str(), "queue" | "needs") {
+        let queue = [
+            "queue",
+            "needs",
+            "twenty",
+            "long-request",
+            "spoken",
+            "download",
+        ];
+        if queue.contains(&self.state.as_str()) {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
         if !self.tap.is_empty() {
@@ -515,6 +545,10 @@ impl Shot {
         }
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
+        }
+        if !heard.is_empty() {
+            heard.iter().for_each(|line| voice.say(line));
+            screen.learned(20_000);
         }
         if self.state == "started" {
             for effect in screen.effects() {
@@ -710,6 +744,55 @@ fn needs() -> Home {
     };
     home.needs.swap(1, 2);
     home.needs.extend([login, work, error]);
+    for need in &mut home.needs {
+        // The daemon takes the client from the session, and a login's item has none.
+        let mut sessions = home.sessions.iter();
+        let session = sessions.find(|session| need.session.as_ref() == Some(&session.id));
+        need.client = session.map(|session| session.client);
+    }
+    home
+}
+
+/// What the voice says in this state, once somebody has pressed F2.
+fn heard(state: &str) -> &'static [&'static str] {
+    match state {
+        "spoken" => &[
+            r#"{"is":"listening"}"#,
+            r#"{"is":"level","level":5}"#,
+            r#"{"is":"words","text":"Postgres, because it is there already."}"#,
+            r#"{"is":"draft","text":"we can move to"}"#,
+        ],
+        "download" => &[r#"{"is":"missing","language":"German","megabytes":600}"#],
+        _ => &[],
+    }
+}
+
+/// Twenty requests, with titles of one letter, of eighty cells, and with signs of two cells.
+fn twenty() -> Home {
+    let mut home = needs();
+    let titles = [
+        "a",
+        "👩‍🚀 鍵を回す 🇧🇷",
+        "Rotate every signing key on each host that still uses the old one, then tell all",
+        "Name the new settings page",
+    ];
+    let some = std::mem::take(&mut home.needs);
+    let needs = (0..20).map(|n| Need {
+        id: format!("need-{n}"),
+        from: titles[n % titles.len()].into(),
+        ..some[n % some.len()].clone()
+    });
+    home.needs = needs.collect();
+    home
+}
+
+/// A request with far more lines than any pane has rows.
+fn long_request() -> Home {
+    let mut home = needs();
+    let lines = (1..=400).map(|n| format!("rm -f build/part-{n:03}.o"));
+    home.needs[0].text = lines.collect::<Vec<_>>().join("\n");
+    home.needs[0].held = None;
+    home.needs[0].care = false;
     home
 }
 
@@ -814,6 +897,7 @@ fn key(name: &str) -> Result<Key, String> {
         "backspace" => Code::Backspace,
         "delete" => Code::Delete,
         "space" => Code::Char(' '),
+        "f2" => Code::F2,
         _ => {
             let mut letters = last.chars();
             match (letters.next(), letters.next()) {
