@@ -276,7 +276,7 @@ impl Books {
             let days = db.used_days(&mission.id)?;
             let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
             let (fuel, week) = fuel(&days, at, &mut price);
-            let week = (self.counted || at.now > 0).then_some(week);
+            let week = self.counted.then_some(week);
             self.shown
                 .insert(mission.id.clone(), Shown { code, fuel, week });
         }
@@ -648,7 +648,7 @@ fn fuel(
         if let Some((used, _)) = week.days.get_mut(ago) {
             *used += cost;
             week.at_least |= gap;
-            week.unsure &= price.silent;
+            week.unsure |= price.silent;
         }
     }
     let fuel = MissionFuel {

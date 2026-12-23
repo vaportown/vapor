@@ -820,7 +820,7 @@ pub fn available_worker(
     }
     // The list can be another one since the worker was asked for.
     match allowed.first() {
-        Some(first) if allowed.len() > 9 && !allowed.contains(&wanted.family) => {
+        Some(first) if !allowed.contains(&wanted.family) => {
             worker_start(wish, quality, *first, wanted.effort)
         }
         _ => wanted.clone(),
@@ -2154,9 +2154,8 @@ impl<'a> Work<'a> {
         trouble.failed += 1;
         // An edit that arrived during this attempt still needs its first try.
         trouble.read = turn.read;
-        if !trouble.logins.contains(&turn.login) {
-            trouble.logins.push(turn.login.clone());
-        }
+        trouble.logins.retain(|login| *login != turn.login);
+        trouble.logins.push(turn.login.clone());
         trouble.why = why;
         if trouble.failed >= FAILURES {
             let hours = (1u64 << (trouble.failed - FAILURES).min(3)).min(6);

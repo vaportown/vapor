@@ -55,8 +55,7 @@ pub(crate) async fn closed_to(state: &DaemonState, session: &SessionId) -> Vec<A
         Some(others.map(|login| login.id).collect())
     };
     let closed = crate::blocking::run(closed).await;
-    let closed: Option<Vec<AccountId>> = closed.ok().flatten();
-    closed.filter(Vec::is_empty).unwrap_or_default()
+    closed.ok().flatten().unwrap_or_default()
 }
 
 /// Whether nobody has counted yet since the daemon started what the mission of this worker used,

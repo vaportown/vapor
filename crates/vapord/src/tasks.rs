@@ -137,7 +137,7 @@ const MOST_EARLIER: usize = 16;
 fn keep_earlier(task: &mut TaskRecord, new: Option<&serde_json::Value>) {
     let old = task.facets.get(NATIVE_SESSION_FACET);
     let old = old.filter(|old| new != Some(*old)).cloned();
-    let Some(old) = old.filter(|_| task.id.is_empty()) else {
+    let Some(old) = old.filter(|_| vapor_proto::missions::mission_of(task).is_some()) else {
         return;
     };
     let earlier = task.facets.entry(EARLIER.to_owned());
