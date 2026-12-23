@@ -104,12 +104,12 @@
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "session.switch.failed"
         },
         {
           "class": "fact",
-          "emitted": false,
+          "emitted": true,
           "name": "session.switch.cancelled"
         }
       ]
@@ -708,6 +708,13 @@
       "alias": "native_session_copied",
       "types": [
         "session.native.copied"
+      ]
+    },
+    {
+      "alias": "switch_missed",
+      "types": [
+        "session.switch.failed",
+        "session.switch.cancelled"
       ]
     },
     {

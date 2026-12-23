@@ -666,7 +666,7 @@ impl Manager {
     }
 
     /// Login selection and the turn must agree on whether this is another repair.
-    /// A scheduled check after two repairs still uses the usual model.
+    /// A scheduled check after two repairs still uses the usual effort.
     pub fn repairs_for(&self, mission: &MissionRecord, unread: &[Entry]) -> Option<u32> {
         unread
             .iter()
@@ -750,17 +750,11 @@ pub fn may_hire(allowed: &[Family], usual: Family, model: Family) -> bool {
     matches!((rank(model), rank(wanted)), (Some(a), Some(b)) if a < b)
 }
 
-/// The model for a turn of the manager. After two repairs that didn't hold, it moves up one.
-pub fn manager_model(client: Client, repairs: u32) -> Option<Family> {
-    let up = repairs >= 2;
+/// Repairs can raise the effort, but never change which model's quota counts.
+pub fn manager_model(client: Client, _repairs: u32) -> Option<Family> {
     match client {
-        Client::Claude if up => Some(Family::Fable),
-        Client::Claude => Some(Family::Opus),
-        Client::Codex if up => Some(Family::Astra),
-        Client::Codex => Some(Family::Sol),
-        Client::Antigravity if up => Some(Family::Carbon),
-        Client::Antigravity => Some(Family::Neon),
-        Client::OpenCode => None,
+        Client::Claude | Client::Codex => strength::models(client).first().copied(),
+        Client::Antigravity | Client::OpenCode => None,
     }
 }
 
@@ -886,7 +880,7 @@ impl<'a> View<'a> {
         };
         let mut work = Work::new(self);
         if login.id != turn.login
-            || login.client != turn.model.client()
+            || manager_model(login.client, self.manager.repairs) != Some(turn.model)
             || work.void(turn)
             || work.held_back().is_some()
         {
@@ -1725,7 +1719,7 @@ impl<'a> Work<'a> {
         manager.workers.push(Worker {
             name: name.clone(),
             model,
-            effort,
+            effort: effort.filter(|e| e.is_step()),
             brief: brief.into(),
             scheduled,
             stage: Stage::Queued,
