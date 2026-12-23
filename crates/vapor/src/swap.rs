@@ -1476,13 +1476,17 @@ impl LivePty {
         }
     }
 
-    /// The person has said yes to these folders in this session. Says whether the question
-    /// about one of them needs nobody else.
+    /// The client's question about a folder to which the person said yes in this session, and
+    /// the place of its answerer.
+    fn added_question(&self) -> Option<(usize, vapor_vt::AddedFolder)> {
+        let question = vapor_vt::read_added_folder(&self.screen)?;
+        let at = self.adds.iter().position(|adds| adds.is_for(&question))?;
+        Some((at, question))
+    }
+
+    /// Answers that question, and says whether it needs nobody else.
     fn answer_added(&mut self, now: Instant, selection: Option<MenuSelection<'_>>) -> bool {
-        let Some(question) = vapor_vt::read_added_folder(&self.screen) else {
-            return false;
-        };
-        let Some(at) = self.adds.iter().position(|adds| adds.is_for(&question)) else {
+        let Some((at, question)) = self.added_question() else {
             return false;
         };
         let mut answerer = self.adds.swap_remove(at);
