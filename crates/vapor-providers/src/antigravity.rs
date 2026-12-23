@@ -245,6 +245,12 @@ pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, 
     let root: Value =
         serde_json::from_str(json).map_err(|e| format!("invalid agy usage JSON: {e}"))?;
 
+    // A failed refresh may still show the previous buckets. It cannot
+    // establish that a blocked account is serving requests again.
+    if matches!(root["status"].as_str(), Some("ERROR" | "FAILED")) {
+        return Err("Antigravity could not refresh usage.".into());
+    }
+
     let payload = root
         .get("command")
         .and_then(|c| c.get("data"))

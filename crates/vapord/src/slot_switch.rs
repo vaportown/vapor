@@ -73,7 +73,9 @@ fn observe_login(
     row: AccountRecord,
     readiness: AccountReadiness,
 ) -> AccountRecord {
-    if matches!(row.readiness, AccountReadiness::Held { .. }) {
+    if matches!(row.readiness, AccountReadiness::Held { .. })
+        || vapor_providers::interrupted::account_held(&row)
+    {
         return row;
     }
     ledger
@@ -178,7 +180,7 @@ fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason
     }
 }
 
-fn clear_switch_notification(state: &DaemonState, id: &AccountId) {
+pub(crate) fn clear_switch_notification(state: &DaemonState, id: &AccountId) {
     let Ok(db) = state.vapor_store() else {
         return;
     };
@@ -399,6 +401,22 @@ impl DaemonState {
                 previous_account_id: None,
                 email: None,
                 reason: Some("This harness is pinned to a different host.".into()),
+            });
+        }
+
+        if let AccountReadiness::Limited {
+            reason,
+            resets_at_secs: None,
+        } = vapor_core::lease::provider_readiness(&target).as_ref()
+            && vapor_providers::interrupted::provider_hold(target.provider, reason)
+        {
+            return Ok(SwitchSlotResponse {
+                account_id: target.id.clone(),
+                provider: target.provider,
+                switched: false,
+                previous_account_id: None,
+                email: None,
+                reason: Some(reason.clone()),
             });
         }
 
@@ -970,6 +988,44 @@ mod tests {
             );
             assert_eq!(driver.sign_ins.load(Ordering::Relaxed), usize::from(manual));
         }
+    }
+
+    #[tokio::test]
+    async fn a_provider_block_never_starts_a_slot_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, target) = switch_fixture(dir.path()).await;
+        let driver = Arc::new(FakeDriver::default());
+        let notice = "Your account is blocked due to a Terms of Service violation.";
+        let held = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: notice.into(),
+        };
+        state
+            .ledger()
+            .write()
+            .await
+            .observe_account_readiness(&target, held.clone())
+            .unwrap();
+        let result = state
+            .switch_exclusive_slot_with(
+                &target,
+                true,
+                driver.clone(),
+                || Box::new(DummyBrowser::Online),
+                Arc::new(confirmed),
+            )
+            .await
+            .unwrap();
+        assert!(!result.switched);
+        assert_eq!(result.reason.as_deref(), Some(notice));
+        assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 0);
+        assert_eq!(driver.sign_ins.load(Ordering::Relaxed), 0);
+        let mut ledger = state.ledger().write().await;
+        let row = ledger.get_account(&target).unwrap().clone();
+        assert_eq!(
+            observe_login(&mut ledger, row, AccountReadiness::Ready).readiness,
+            held
+        );
     }
 
     #[tokio::test]

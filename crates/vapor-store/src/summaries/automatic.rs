@@ -249,10 +249,10 @@ fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
             &[host.into(), p.epoch.into()],
         )?.first()
     {
+        if matches!(p.source.as_str(), "all" | "routed") {
+            p.fallbacks = fallbacks::read(db, &p)?;
+        }
         if matches!(p.source.as_str(), "selected" | "routed") {
-            if p.source == "routed" {
-                p.fallbacks = fallbacks::read(db, host, p.epoch)?;
-            }
             p.source = o.get_string(0);
             p.choice = Choice { model:o.get_string(1), effort:o.get_string(2) };
         }
@@ -425,33 +425,55 @@ impl VaporStore {
                 || (source != "off" && destinations.is_none() && !existing.fallbacks.is_empty()) {
                 return Err("Automatic summary settings changed".into());
             }
-            if existing.epoch > 0
+            let same_terms = existing.epoch > 0
                 && existing.choice == choice
-                && existing.fallbacks == fallbacks
                 && existing.source == source
                 && existing.daily_microfuel == daily * 1_000_000
-                && existing.per_turn_microfuel == turn * 1_000_000
-            {
+                && existing.per_turn_microfuel == turn * 1_000_000;
+            if same_terms && existing.fallbacks == fallbacks {
                 return Ok(existing);
             }
-            db.execute_cached("DELETE FROM automatic_summary_queue WHERE host=?1", &[host.into()])?;
+            // Adding the screen's readers changes who may write, but the
+            // sessions the person already asked us to summarize stay eligible.
+            let session_writers = fallbacks == Fallback::SESSION_WRITERS;
+            let adding_readers = same_terms && existing.fallbacks.is_empty() && session_writers;
+            // 0.7.85 can keep writing with Claude under "all". It cannot
+            // decode a routed list that names Helium, even to turn it off.
+            let stored_source = if !fallbacks.is_empty() && !session_writers {
+                "routed"
+            } else if choice == Choice::default() {
+                source
+            } else {
+                "selected"
+            };
+            let (last_generated, last_issue) = if adding_readers {
+                db.execute_cached(
+                    "UPDATE automatic_summaries SET epoch=epoch+1,source=?2 WHERE host=?1",
+                    &[host.into(), stored_source.into()],
+                )?;
+                (existing.last_generated_at_secs, existing.last_issue.as_str())
+            } else {
+                db.execute_cached("DELETE FROM automatic_summary_queue WHERE host=?1", &[host.into()])?;
+                db.execute_cached(
+                    "INSERT INTO automatic_summaries(host,epoch,since,source,daily,per_turn,cursor)
+                    VALUES(?1,1,?2,?3,?4,?5,(SELECT COALESCE(MAX(seq),0) FROM events))
+                    ON CONFLICT(host) DO UPDATE SET epoch=epoch+1,since=excluded.since,source=excluded.source,
+                    daily=excluded.daily,per_turn=excluded.per_turn,cursor=excluded.cursor",
+                    &[
+                        host.into(),
+                        now.into(),
+                        stored_source.into(),
+                        (daily * 1_000_000).into(),
+                        (turn * 1_000_000).into(),
+                    ],
+                )?;
+                (0, "")
+            };
             db.execute_cached(
-                "INSERT INTO automatic_summaries(host,epoch,since,source,daily,per_turn,cursor)
-                VALUES(?1,1,?2,?3,?4,?5,(SELECT COALESCE(MAX(seq),0) FROM events))
-                ON CONFLICT(host) DO UPDATE SET epoch=epoch+1,since=excluded.since,source=excluded.source,
-                daily=excluded.daily,per_turn=excluded.per_turn,cursor=excluded.cursor",
-                &[
-                    host.into(),
-                    now.into(),
-                    if !fallbacks.is_empty() { "routed" } else if choice == Choice::default() { source } else { "selected" }.into(),
-                    (daily * 1_000_000).into(),
-                    (turn * 1_000_000).into(),
-                ],
-            )?;
-            db.execute_cached(
-                "INSERT OR REPLACE INTO automatic_summary_options(host,epoch,scope,model,effort)
-                 SELECT host,epoch,?2,?3,?4 FROM automatic_summaries WHERE host=?1",
-                &[host.into(), source.into(), choice.model.into(), choice.effort.into()],
+                "INSERT OR REPLACE INTO automatic_summary_options(host,epoch,scope,model,effort,last_generated,last_issue)
+                 SELECT host,epoch,?2,?3,?4,?5,?6 FROM automatic_summaries WHERE host=?1",
+                &[host.into(), source.into(), choice.model.into(), choice.effort.into(),
+                  last_generated.into(), last_issue.into()],
             )?;
             fallbacks::write(db, host, fallbacks)?;
             policy(db, host, now)
@@ -597,6 +619,7 @@ impl VaporStore {
             w.host.as_str().into(),
             w.record.as_str().into(),
             w.seq.into(),
+            w.policy.epoch.into(),
         ];
         if let Some((at, attempts)) = retry.filter(|_| now < w.expires_at) {
             // Time spent working on a turn or waiting for it to appear in
@@ -606,12 +629,14 @@ impl VaporStore {
                 _ => crate::sqlite_ffi::SqlVal::Null,
             };
             inner.conn.execute_cached(
-                "UPDATE automatic_summary_queue SET due=?4,attempts=?5,queued=coalesce(?6,queued)
-                 WHERE host=?1 AND task=?2 AND seq=?3",
+                "UPDATE automatic_summary_queue SET due=?5,attempts=?6,queued=coalesce(?7,queued)
+                 WHERE host=?1 AND task=?2 AND seq=?3
+                 AND (SELECT epoch FROM automatic_summaries WHERE host=?1)=?4",
                 &[
                     w.host.as_str().into(),
                     w.record.as_str().into(),
                     w.seq.into(),
+                    w.policy.epoch.into(),
                     at.min(w.expires_at).into(),
                     attempts.into(),
                     queued,
@@ -619,7 +644,8 @@ impl VaporStore {
             )?;
         } else {
             inner.conn.execute_cached(
-                "DELETE FROM automatic_summary_queue WHERE host=?1 AND task=?2 AND seq=?3",
+                "DELETE FROM automatic_summary_queue WHERE host=?1 AND task=?2 AND seq=?3
+                 AND (SELECT epoch FROM automatic_summaries WHERE host=?1)=?4",
                 &key,
             )?;
         }
