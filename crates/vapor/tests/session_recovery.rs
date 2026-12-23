@@ -17,7 +17,7 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
             &["lost"][..],
             "POST /v1/tasks/lost/resume",
             "409 Conflict",
-            "unsupported session",
+            "This session has no saved conversation, so review its request in Closed on the Vapor screen.",
         ),
         (&[], "GET /v1/tasks", "200 OK", "[]"),
         (&["--all"], "GET /v1/tasks", "200 OK", "[]"),
@@ -44,14 +44,12 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
         assert_eq!(output.status.success(), status == "200 OK");
         let error = String::from_utf8_lossy(&output.stderr);
         let text = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() {
-            assert!(error.contains("resumes Claude conversations"));
-            assert!(error.contains("codex resume <conversation-id>"));
-            assert!(error.contains("original Codex profile"));
-            assert!(!error.contains("vapor codex resume"));
-        }
         if status == "409 Conflict" {
-            assert!(error.contains(detail));
+            assert_eq!(
+                error.trim(),
+                format!("vapor: cannot resume `lost`: {detail}")
+            );
+            assert!(text.is_empty());
         } else if args.is_empty() {
             assert!(text.contains("No lost Claude sessions"));
             assert!(text.contains("codex resume <conversation-id>"));
@@ -131,7 +129,8 @@ async fn a_legacy_resume_registers_its_original_conversation_before_leasing() {
                 let attach: vapor_proto::AttachTaskRequest = serde_json::from_slice(&body).unwrap();
                 assert_eq!(attach.native_session_id.as_deref(), Some(native));
                 assert_eq!(attach.account_id.0, "claude:original");
-                respond(socket, "409 Conflict", "").await;
+                // A busy pane (409) can be retried. The host refuses this claim for good.
+                respond(socket, "403 Forbidden", "").await;
             }
             let (socket, line, _) = request(&listener).await;
             assert_eq!(line, format!("POST /v1/tasks/{id}/launch-failed HTTP/1.1"));

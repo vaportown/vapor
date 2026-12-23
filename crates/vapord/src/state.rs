@@ -1464,20 +1464,23 @@ impl DaemonState {
                 return Ok(());
             }
             task.state = TaskState::Failed;
-            task.headline = "Could not start the session. Open its terminal for details.".into();
             task.updated_at_secs = Self::now_secs();
-            // A resume that never started leaves its conversation untouched: it can be
-            // resumed again.
-            if task.facets.contains_key(vapor_proto::RESUME_FACET) {
+            // Restore the saved offer before a failed resume can replace its loss record.
+            let reason = "It couldn't start.";
+            task.headline = if crate::home::needs::lost::refused(&mut task, reason) {
+                reason.into()
+            } else if task.facets.contains_key(vapor_proto::RESUME_FACET) {
                 task.facets.insert(
                     vapor_proto::LOST_FACET.to_owned(),
                     serde_json::json!({"at": task.updated_at_secs}),
                 );
-                task.headline = format!(
+                format!(
                     "Could not resume. Open its terminal for details, or try again with \
                      `vapor sessions resume {id}`"
-                );
-            }
+                )
+            } else {
+                "Could not start the session. Open its terminal for details.".into()
+            };
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
@@ -2346,12 +2349,13 @@ impl DaemonState {
         Ok(updated)
     }
 
-    /// Keeps the login of a session that showed a usage limit out of routing until its reset.
+    /// Record a wrapper's refusal. Only a login-wide limit starts a cooldown.
     pub(crate) async fn note_limit_seen(
         &self,
         session_id: &vapor_proto::SessionId,
         account_id: &AccountId,
         provider: ProviderKind,
+        reason: &str,
     ) -> io::Result<()> {
         let now = Self::now_secs();
         let holds = self.inner.ledger.read().await.leases().any(|lease| {
@@ -2360,10 +2364,50 @@ impl DaemonState {
                 && lease.provider == provider
                 && lease.expires_at_secs > now
         });
-        if holds {
-            self.note_login_limit(account_id).await;
+        if provider == ProviderKind::Antigravity
+            && reason == "Antigravity third-party usage limit reached"
+        {
+            if holds {
+                self.record_third_party_limit(account_id, now).await;
+            }
+        } else {
+            if holds {
+                self.note_login_limit(account_id).await;
+            }
+            self.record_limit_reached(account_id, provider).await;
         }
         Ok(())
+    }
+
+    /// The top-level windows can belong to Gemini. Use only the third-party
+    /// meter for history, leaving any existing login limit or hold untouched.
+    async fn record_third_party_limit(&self, account_id: &AccountId, now: u64) {
+        let usage = self
+            .inner
+            .ledger
+            .read()
+            .await
+            .get_account(account_id)
+            .and_then(|row| row.usage.as_ref())
+            .and_then(|usage| {
+                usage
+                    .groups
+                    .iter()
+                    .find(|g| vapor_providers::antigravity::is_third_party_group(g))
+            })
+            .map(|group| vapor_proto::UsageSnapshot {
+                five_hour: group.five_hour.clone(),
+                weekly: group.weekly.clone(),
+                ..Default::default()
+            });
+        let mut mark = vapor_core::quota_history::limit_reached(
+            account_id,
+            ProviderKind::Antigravity,
+            usage.as_ref(),
+            now,
+        );
+        mark.group = Some("3p".into());
+        self.record_quota_marks(&[mark]);
     }
 
     /// Keeps a login that showed a usage limit out of routing until the reset its meters
@@ -5018,7 +5062,12 @@ mod tests {
             .update_account_usage(&id, usage(now, 1_000, 5_400))
             .unwrap();
         state
-            .note_limit_seen(&session, &id, ProviderKind::Claude)
+            .note_limit_seen(
+                &session,
+                &id,
+                ProviderKind::Claude,
+                "Claude usage limit reached",
+            )
             .await
             .unwrap();
         let after_limit = state.account(&id).await.unwrap();

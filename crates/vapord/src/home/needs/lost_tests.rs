@@ -503,9 +503,14 @@ async fn a_session_whose_wrapper_gives_up_is_offered_again() {
     assert!(actions::ended(&state.get_task("one").unwrap()).is_none());
 
     state.task_launch_failed("one".into()).await.unwrap();
-    assert!(actions::ended(&state.get_task("one").unwrap()).is_some());
+    let restored = state.get_task("one").unwrap();
+    assert_eq!(actions::lost_pane(&restored), Some("b-1"));
+    assert!(!restored.facets.contains_key(RETRY));
     look(&state).await;
-    assert_eq!(shown(&state).len(), 1, "nobody hears that it didn't open");
+    let words = shown(&state);
+    assert_eq!(words.len(), 1, "nobody hears that it didn't open");
+    assert!(words[0].contains("It couldn't start."));
+    assert!(words[0].contains("Reopen it"));
 }
 
 // [sessions.reopen] The daemon restarts before the reply and cannot find the wrapper.

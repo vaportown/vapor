@@ -28,6 +28,19 @@ pub struct TaskStore {
 
 /// Opening the pane again does not mean that the person has seen it.
 const CUT_OFF: &str = "vapor.cut_off";
+const EXIT_CODE: &str = "vapor.exit_code";
+
+/// Older records kept the exit code only in the headline.
+pub(crate) fn exit_code(task: &TaskRecord) -> Option<i32> {
+    match task.facets.get(EXIT_CODE) {
+        Some(code) => code.as_i64()?.try_into().ok(),
+        None => task
+            .headline
+            .strip_prefix("Exited with status ")?
+            .parse()
+            .ok(),
+    }
+}
 
 pub(crate) fn cut_off(task: &TaskRecord) -> bool {
     task.facets.contains_key(CUT_OFF)
@@ -41,6 +54,7 @@ pub(crate) fn cut_off(task: &TaskRecord) -> bool {
 /// Keep this separate from the loss record. Recovery can act on "working", but
 /// neither an open request nor a mark on the list authorizes another turn.
 pub(crate) fn back_in_rex(task: &mut TaskRecord) {
+    task.facets.remove(EXIT_CODE);
     if task.facets.contains_key(LOST_FACET) && cut_off(task) {
         task.facets.insert(CUT_OFF.into(), true.into());
     }
@@ -51,6 +65,19 @@ pub(crate) fn seen(task: &mut TaskRecord, block: &str) {
     if task.rex_block.as_deref() == Some(block) && !task.facets.contains_key(LOST_FACET) {
         task.facets.remove(CUT_OFF);
     }
+}
+
+/// A wrapper repeats its registration after a daemon restart. Compare the
+/// stored values so an omitted pane or a refreshed tier won't reset the age.
+fn registration(task: &TaskRecord) -> impl PartialEq + use<> {
+    (
+        task.session_id.clone(),
+        task.pid,
+        task.rex_block.clone(),
+        task.account_id.clone(),
+        task.provider,
+        task.facets.get(NATIVE_SESSION_FACET).cloned(),
+    )
 }
 
 /// Either the registration or the handoff can arrive first. Clear the
@@ -99,18 +126,6 @@ pub(crate) fn note_conversation(
         None => {
             task.facets.remove(NATIVE_SESSION_FACET);
         }
-    }
-}
-
-/// What a lost session says it is: how to resume it, when it can be.
-fn lost_headline(task: &TaskRecord) -> String {
-    if task.resumable_conversation().is_some() {
-        format!(
-            "Interrupted: resume with `vapor sessions resume {}`",
-            task.id
-        )
-    } else {
-        "Session ended unexpectedly".to_string()
     }
 }
 
@@ -328,6 +343,7 @@ impl TaskStore {
         }
 
         // Repeating a registration for the current login preserves newer activity.
+        let previous = registration(task);
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
         let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
         if registering_again {
@@ -372,7 +388,9 @@ impl TaskStore {
             task.attention = None;
             task.headline = format!("Running on {}", req.account_id.0);
         }
-        task.updated_at_secs = now_secs;
+        if registration(task) != previous {
+            task.updated_at_secs = now_secs;
+        }
         self.dirty.insert(task.id.clone());
         Some(task.clone())
     }
@@ -436,6 +454,7 @@ impl TaskStore {
             .values_mut()
             .find(|t| t.session_id.as_ref() == Some(&req.session_id))
         {
+            let previous = registration(task);
             task.title = title;
             task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
             continued_on(task, &req.account_id);
@@ -452,7 +471,9 @@ impl TaskStore {
             if let Some(block) = clean(&req.rex_block) {
                 task.rex_block = Some(block);
             }
-            task.updated_at_secs = now_secs;
+            if registration(task) != previous {
+                task.updated_at_secs = now_secs;
+            }
             self.dirty.insert(task.id.clone());
             return task.clone();
         }
@@ -492,11 +513,8 @@ impl TaskStore {
         task
     }
 
-    /// Settles the task of a session whose wrapper vanished without reporting an exit
-    /// (its lease expired, or the machine went down). It is marked failed so it does not
-    /// show as working forever, and says how to resume it when it can be. A terminal
-    /// session is forgotten unless it ran in Rex and can be resumed. Returns the affected
-    /// task.
+    /// Marks a session failed when its wrapper vanished without reporting an exit.
+    /// A terminal session is forgotten unless it ran in Rex and can be resumed.
     pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
         self.lost_with_recovery(session_id, now_secs, None)
     }
@@ -536,7 +554,11 @@ impl TaskStore {
             lost[BEGAN] = session_id.began().into();
         }
         task.facets.insert(LOST_FACET.to_owned(), lost);
-        task.headline = lost_headline(task);
+        task.headline = if task.resumable_conversation().is_some() {
+            "Cut off".into()
+        } else {
+            "Session ended unexpectedly".into()
+        };
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
         let task = task.clone();
@@ -597,7 +619,8 @@ impl TaskStore {
             TaskState::Failed
         };
         task.attention = None;
-        task.headline = format!("Exited with status {exit_code}");
+        task.facets.insert(EXIT_CODE.into(), exit_code.into());
+        task.headline = vapor_proto::dispatch::exit_message(exit_code).into();
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
         Some(task.clone())
@@ -640,6 +663,7 @@ impl TaskStore {
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
                 task.account_id = Some(account_id.clone());
                 task.provider = *provider;
+                task.facets.remove(EXIT_CODE);
                 task.state = TaskState::Working;
                 task.attention = None;
                 task.headline = format!("Running on {}", account_id.0);
@@ -890,6 +914,7 @@ mod tests {
             .expect("attached");
         assert_eq!(attached.tier, Some(ModelTier::Frontier));
         assert_eq!(attached.state, TaskState::Working);
+        assert_eq!(attached.updated_at_secs, 105);
         assert_eq!(attached.pid, Some(1234));
         assert_eq!(attached.rex_block.as_deref(), Some("blk-9"));
 
@@ -1028,6 +1053,29 @@ mod tests {
     }
 
     #[test]
+    fn registration_time_tracks_the_wrapper_pane_login_and_conversation() {
+        let mut store = TaskStore::new();
+        let mut req = adopt_request("sess-1", "claude:a");
+        let mut register = |req: &AdoptSessionRequest, at| {
+            store
+                .adopt(req, Some(this_host()), None, at)
+                .updated_at_secs
+        };
+        assert_eq!(register(&req, 100), 100);
+        req.pid += 1;
+        assert_eq!(register(&req, 101), 101);
+        req.rex_block = Some("blk-8".into());
+        assert_eq!(register(&req, 102), 102);
+        req.account_id = AccountId("claude:b".into());
+        assert_eq!(register(&req, 103), 103);
+        req.native_session_id = Some("conversation".into());
+        assert_eq!(register(&req, 104), 104);
+        // An omitted pane keeps the last known location.
+        req.rex_block = None;
+        assert_eq!(register(&req, 105), 104);
+    }
+
+    #[test]
     fn a_late_handoff_preserves_the_new_clients_question() {
         let mut store = TaskStore::new();
         let first = adopt_request("sess-1", "claude:a");
@@ -1100,6 +1148,8 @@ mod tests {
         );
         assert_eq!(again.id, task.id);
         assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
+        assert_eq!(again.tier, Some(ModelTier::Frontier));
+        assert_eq!(again.updated_at_secs, switched.updated_at_secs);
         assert_eq!(again.pid, Some(4321));
         assert_eq!(again.headline, "Continued on claude:b");
         assert_eq!(store.list().len(), 1);
@@ -1240,7 +1290,7 @@ mod tests {
     #[test]
     fn a_lost_session_whose_conversation_is_known_can_be_resumed() {
         let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
-        // A dispatched session that reported its conversation says how to resume it.
+        // Closed can open the conversation directly.
         let mut store = TaskStore::new();
         store.upsert(sample_task("task-1", 100, TaskState::Launching));
         let mut attach = AttachTaskRequest {
@@ -1276,10 +1326,7 @@ mod tests {
             Some("1f8e6c1a-1111-4222-8333-444455556666")
         );
         assert_eq!(lost.account_id, Some(AccountId("claude:b".into())));
-        assert_eq!(
-            lost.headline,
-            "Interrupted: resume with `vapor sessions resume task-1`"
-        );
+        assert_eq!(lost.headline, "Cut off");
 
         // A switch to a client that reported no conversation forgets the old one.
         let mut store = TaskStore::new();
@@ -1411,6 +1458,31 @@ mod tests {
             .expect("idle");
         assert_eq!(vague.state, TaskState::Idle);
         assert_eq!(vague.attention, None);
+    }
+
+    #[test]
+    fn the_exit_code_survives_without_a_status_line_in_closed() {
+        for (code, headline) in [
+            (0, ""),
+            (1, "Ended with an error"),
+            (130, "Ended with an error"),
+        ] {
+            let mut store = attached_store();
+            let event = PoolEvent::SessionEnded {
+                session_id: SessionId("sess-1".into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work".into(),
+                exit_code: code,
+                transcript_path: None,
+                duration_secs: 20,
+            };
+            let mut ended = store.apply_pool_event(&event, 240).unwrap();
+            assert_eq!(ended.headline, headline);
+            assert_eq!(exit_code(&ended), Some(code));
+            back_in_rex(&mut ended);
+            assert_eq!(exit_code(&ended), None);
+        }
     }
 
     #[test]
