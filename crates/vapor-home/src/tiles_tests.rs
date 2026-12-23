@@ -591,8 +591,8 @@ fn a_long_list_of_chapters_leaves_room_for_the_record() {
     let rows = text(&lines);
     let at = rows.iter().position(|row| row == "Chapters · 30  → all");
     let chapters = &rows[at.unwrap() + 1..][..13];
-    assert_eq!(chapters[0], "30  Chapter 30  Wed");
-    assert_eq!(chapters[10..], ["25  Chapter 25  Wed", "It went well.", ""]);
+    assert_eq!(chapters[0], "30  Chapter 30  1d");
+    assert_eq!(chapters[10..], ["25  Chapter 25  1d", "It went well.", ""]);
     assert!(rows.contains(&"Ran     cargo test upload -- --count 50".into()));
     // The list beside it has all of them. Tiles have no place for them.
     let tap = |lines: &[Line]| {

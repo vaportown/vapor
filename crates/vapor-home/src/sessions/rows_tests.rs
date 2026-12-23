@@ -323,6 +323,30 @@ fn chapters_take_the_place_of_the_second_row_and_move_no_other_part() {
     assert_eq!(press(&mut part, &home, 20, Code::Esc), Did::Pass);
 }
 
+// [sessions.chapters]
+#[test]
+fn opened_chapters_come_into_view_with_their_session() {
+    let home = busy();
+    let mut part = Sessions::default();
+    let keys = |part: &Sessions, room| {
+        let lines = part.lines(&home, &with(room)).into_iter();
+        lines.map(|line| line.key).collect::<Vec<_>>()
+    };
+    press(&mut part, &home, 3, Code::Right);
+    // Its session stays in view, however many there are.
+    assert_eq!(keys(&part, 3), ["s0", "s0/4", "more ↓"]);
+    press(&mut part, &home, 6, Code::Left);
+    for _ in 0..5 {
+        press(&mut part, &home, 6, Code::Down);
+    }
+    let shut = ["more ↑", "s2", "s3", "s4", "s5", "more ↓"];
+    assert_eq!(keys(&part, 6), shut);
+    press(&mut part, &home, 6, Code::Right);
+    let told = ["more ↑", "s4", "s5", "s5/2", "s5/1", "more ↓"];
+    assert_eq!(keys(&part, 6), told);
+    assert_eq!(keys(&part, 2), ["s5", "s5/2"]);
+}
+
 #[test]
 fn the_highlight_stays_at_its_place_when_a_session_ends() {
     let mut home = busy();

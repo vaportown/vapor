@@ -446,9 +446,12 @@ impl View {
             return Self { from: 0, to: len };
         }
         let at = rows.iter().position(|(_, line)| line.marked);
+        // The chapters that somebody opened come into view with their session.
+        let end = at.map_or(0, |at| at + own(&rows[at..]));
         if room < 3 {
             let from = at.unwrap_or(top.min(len - 1));
-            return Self { from, to: from + 1 };
+            let to = end.clamp(from + 1, from + room);
+            return Self { from, to };
         }
         let last = len + 1 - room;
         let view = |from: usize| match from {
@@ -468,10 +471,20 @@ impl View {
         let same = view(top);
         match at {
             Some(at) if at < same.from => view(at),
-            Some(at) if at >= same.to => view(at + 3 - room),
+            Some(at) if end > same.to => view((end + 2).saturating_sub(room).min(at)),
             _ => same,
         }
     }
+}
+
+/// How many of these rows belong to the first one, such as the chapters under a session.
+fn own(rows: &[Row]) -> usize {
+    let key = rows.first().map_or("", |(_, line)| &*line.key);
+    let below = |line: &Line| match line.key.strip_prefix(key) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/'),
+        None => false,
+    };
+    rows.iter().take_while(|(_, line)| below(line)).count()
 }
 
 /// Where the rows in view begin, for the next frame.
@@ -490,7 +503,8 @@ pub(super) fn window(mut rows: Vec<Row>, room: usize, top: usize) -> Vec<Row> {
         let tap = Some(Tap("list".into()));
         (None, Line { tap, ..line })
     };
-    // One of two rows has the session, and the other one counts those after it first.
+    // One of two rows has the session. The other one has its first chapter, or else counts the
+    // sessions after it.
     let left = room.saturating_sub(to - from);
     let below = (to < rows.len() && left > 0).then(|| more("↓", &rows[to..]));
     let left = left - usize::from(below.is_some());
