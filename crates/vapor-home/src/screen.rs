@@ -545,7 +545,7 @@ impl Screen {
     }
 
     /// An open list and the board can fill a small pane, also while something needs the person.
-    /// The last row says so.
+    /// The last row says so at its end, because at its start it would look like one more session.
     fn count_hidden(&mut self) {
         let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
         if self.frame.rows.iter().any(asks) {
@@ -559,10 +559,13 @@ impl Screen {
             1 => " 1 needs you".into(),
             count => format!(" {count} need you"),
         };
-        let mark = Piece::state(SessionState::NeedsYou);
+        let words = vec![
+            Piece::state(SessionState::NeedsYou),
+            Piece::new(Tone::Text, words),
+        ];
         let line = Line {
             tap: first.tap,
-            ..Line::new("", vec![mark, Piece::new(Tone::Text, words)])
+            ..Line::new("", Vec::new()).right(words)
         };
         self.frame.foot(self.columns.main, self.rows - 1, line);
         // A tap leads to the first request, and the list makes room for it.

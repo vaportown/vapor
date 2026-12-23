@@ -571,13 +571,14 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         let last = usize::from(rows) - 1;
         assert_ne!(before[last - 1], "", "it fills the pane");
         assert_eq!(before[last], "");
-        for (count, words) in [(1, "   ◆ 1 needs you"), (3, "   ◆ 3 need you")] {
+        for (count, words) in [(1, "◆ 1 needs you"), (3, "◆ 3 need you")] {
             let now = ask(&mut screen, count, 3_000);
-            assert_eq!((&now[..last], &*now[last]), (&before[..last], words));
+            let words = format!("{words:>78}");
+            assert_eq!((&now[..last], &now[last]), (&before[..last], &words));
         }
         // It leads to the first one.
         let tap = Input::Tap {
-            col: 6,
+            col: 70,
             row: rows - 1,
         };
         screen.input(tap, 4_000);
