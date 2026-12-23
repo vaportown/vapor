@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
-use vapor_proto::home::{Client, Login, Refusal, Rex};
+use vapor_proto::home::{Client, Login, Refusal, Rex, SessionState};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -1016,7 +1016,10 @@ fn a_row_shows_nothing_that_the_screen_stopped_asking_about() {
     screen.frame();
     screen.settle(1_000);
     // The sessions have closed by the time the feed starts again, and a search finds them.
-    let sessions = std::mem::take(&mut home.sessions);
+    let mut sessions = std::mem::take(&mut home.sessions);
+    for session in &mut sessions {
+        session.state = SessionState::Closed;
+    }
     home.version += 1;
     screen.daemon(all(home), 2_000);
     screen.frame();
@@ -1039,10 +1042,12 @@ fn a_row_shows_nothing_that_the_screen_stopped_asking_about() {
         chapters: Vec::new(),
     };
     screen.daemon(FromDaemon::Reply(asked.unwrap(), found), 3_000);
-    let words = "Compacting its conversation";
-    assert!(text(&mut screen).contains(words));
+    let words = "PR #402 merged";
+    let before = text(&mut screen);
+    assert!(before.contains(words), "{before}");
     screen.settle(4_000);
-    assert!(!text(&mut screen).contains(words));
+    let after = text(&mut screen);
+    assert!(!after.contains(words), "{after}");
 }
 
 #[test]
