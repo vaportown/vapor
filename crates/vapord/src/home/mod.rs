@@ -119,6 +119,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Summaries { on } => sessions::set_summaries(state, on).await,
         // Nothing reads the sessions' own records so far, so the tiles stay empty.
         HomeRequest::Look { .. } => Ok(HomeReply::Done),
+        HomeRequest::Show { from } => crate::rex_link::show(state, from).await,
     };
     result.unwrap_or_else(|no| HomeReply::Refused {
         why: no.0,

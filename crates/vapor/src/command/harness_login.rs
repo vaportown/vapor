@@ -238,7 +238,7 @@ impl SignIn {
 
     fn start_reading(&self, place: Place, program: &Path) -> JoinHandle<Reading> {
         let (program, home) = (program.to_owned(), self.home.clone());
-        tokio::task::spawn_blocking(move || place.read(&program, &home))
+        tokio::task::spawn_blocking(move || place.read(&program, &home, true))
     }
 
     /// Adds a login of Claude Code or Codex.

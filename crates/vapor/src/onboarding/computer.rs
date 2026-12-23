@@ -46,6 +46,7 @@ pub(crate) fn this_computer(managed: bool) -> Option<Arc<dyn Computer>> {
         home,
         service,
         found: Mutex::default(),
+        pause: Duration::from_secs(5),
     }))
 }
 
@@ -56,6 +57,8 @@ struct ThisComputer {
     service: Option<Service>,
     /// The sign-ins that the last look found, for the button that adds them.
     found: Mutex<Vec<(Client, Place, Account)>>,
+    /// The time between two looks.
+    pause: Duration,
 }
 
 #[derive(Debug)]
@@ -106,7 +109,7 @@ impl ThisComputer {
                 .iter()
                 .filter_map(|(client, place, program)| {
                     let program = program.as_ref()?;
-                    let asking = scope.spawn(move || place.read(program, &self.home));
+                    let asking = scope.spawn(move || place.read(program, &self.home, false));
                     Some((*client, place.clone(), asking))
                 })
                 .collect();
@@ -150,10 +153,9 @@ impl ThisComputer {
         }
         Ok(client)
     }
-}
 
-impl Computer for ThisComputer {
-    fn look(&self, report: &mut dyn FnMut(Here)) {
+    /// Looks at everything once, and returns what `report` said last.
+    fn look_once(&self, report: &mut dyn FnMut(Here) -> bool) -> bool {
         let programs = CLIENTS.map(|(client, kind)| {
             let program = logins::program(kind, &self.home);
             (client, Place::own(kind, &self.home), program)
@@ -176,7 +178,7 @@ impl Computer for ThisComputer {
                 })
                 .collect(),
         };
-        report(here.clone());
+        let goes_on = report(here.clone());
         if login {
             // Only this program sees the folder that the person's shell names.
             let _ = wait(async {
@@ -186,7 +188,9 @@ impl Computer for ThisComputer {
                 }
                 Ok(())
             });
-            return;
+        }
+        if login || !goes_on {
+            return goes_on;
         }
         let mut signed_in = Vec::new();
         for (client, place, reading) in self.ask(&programs) {
@@ -202,7 +206,18 @@ impl Computer for ThisComputer {
             }
         }
         *self.found.lock().unwrap_or_else(PoisonError::into_inner) = signed_in;
-        report(here);
+        report(here)
+    }
+}
+
+impl Computer for ThisComputer {
+    fn look(&self, report: &mut dyn FnMut(Here) -> bool) {
+        let mut looks = 0;
+        while self.look_once(report) {
+            looks += 1;
+            // Whoever signs in elsewhere is back within minutes, and asking costs some work.
+            std::thread::sleep(self.pause * if looks < 60 { 1 } else { 6 });
+        }
     }
 
     fn add(&self, clients: &[Client]) -> Result<(), String> {
@@ -285,6 +300,14 @@ impl Computer for ThisComputer {
             _ => Err(format!("Open {page} in your browser.")),
         }
     }
+
+    fn lacks_key(&self) -> bool {
+        crate::rex::is_inside_rex() && !crate::rex::settings::has_key()
+    }
+
+    fn add_key(&self) -> Result<(), String> {
+        crate::rex::settings::add_key()
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +344,7 @@ mod tests {
                 starts_within: Duration::from_secs(20),
             }),
             found: Mutex::default(),
+            pause: Duration::ZERO,
         }
     }
 
@@ -332,7 +356,10 @@ mod tests {
     fn looks(computer: &ThisComputer) -> Vec<Here> {
         apart(|| {
             let mut looks = Vec::new();
-            computer.look(&mut |here| looks.push(here));
+            computer.look_once(&mut |here| {
+                looks.push(here);
+                true
+            });
             looks
         })
     }
@@ -374,6 +401,27 @@ mod tests {
             };
             assert_eq!(looks(&computer(&home)), [known]);
             assert_eq!(home.calls("claude auth status"), asked);
+        });
+    }
+
+    #[test]
+    fn it_looks_again_until_nobody_wants_to_know() {
+        use Found::{Asking, SignedIn, SignedOut};
+        alone(|home| async move {
+            let computer = computer(&home);
+            let mut seen = Vec::new();
+            apart(|| {
+                computer.look(&mut |here| {
+                    let (_, claude) = here.clients[0];
+                    seen.push(claude);
+                    if claude == SignedOut {
+                        // In another pane.
+                        home.uses_claude("ann@example.com/1");
+                    }
+                    claude != SignedIn
+                });
+            });
+            assert_eq!(seen, [Asking, SignedOut, Asking, SignedIn]);
         });
     }
 
@@ -497,6 +545,21 @@ mod tests {
             fs::write(home.0.join("no-browser"), "").unwrap();
             let named = Err(format!("Open {page} in your browser."));
             assert_eq!(apart(|| computer.show_page(codex)), named);
+        });
+    }
+
+    #[test]
+    fn outside_rex_no_key_can_go_to_the_screen() {
+        alone(|home| async move { assert!(!computer(&home).lacks_key()) });
+    }
+
+    #[test]
+    fn a_screen_in_rex_can_have_a_key_that_goes_to_it() {
+        alone_in_shell(&[("REX_BLOCK", "pane")], |home| async move {
+            let computer = computer(&home);
+            assert!(computer.lacks_key());
+            assert_eq!(computer.add_key(), Ok(()));
+            assert!(!computer.lacks_key());
         });
     }
 

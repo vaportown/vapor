@@ -211,9 +211,10 @@ impl Prompt {
             let words = Piece::new(Tone::Dim, " Starting");
             return Some(vec![Line::new(CHOICE, vec![mark, words])]);
         }
-        let (_, words) = self.started.as_ref()?;
+        // Enter opens it only here. Above an open list, it would read as part of the hint.
+        let (_, words) = self.started.as_ref().filter(|_| cx.focused)?;
         let opens = format!("{words} Enter opens it.");
-        let words = if cx.focused && opens.width() <= width {
+        let words = if opens.width() <= width {
             opens
         } else {
             cut(words, width)
@@ -660,6 +661,9 @@ impl Part for Prompt {
 
     fn leave(&mut self) {
         self.under = Under::Nothing;
+        // What went well has been read. A problem stays until the person types.
+        self.started = None;
+        self.said.take_if(|said| said.tone == Tone::Done);
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
@@ -694,6 +698,7 @@ impl Part for Prompt {
                 let words = format!("{} is the default.", named(&choice));
                 self.say(Tone::Done, words, until);
             }
+            (Some(Ask::Open(_)), HomeReply::Done) => self.started = None,
             (_, HomeReply::Refused { say, .. }) => self.say(Tone::Low, say, until),
             _ => {}
         }
@@ -792,6 +797,9 @@ mod tests {
                     focused: true,
                     now: NOW,
                     utc_offset: 0,
+                    room: None,
+                    tiles: false,
+                    beside: None,
                 },
                 sent: Vec::new(),
             }
@@ -1154,6 +1162,7 @@ mod tests {
         );
         t.cx.width = 37;
         assert_eq!(t.line(), "Started with Claude Opus xhigh in ap…");
+        t.cx.width = 75;
         t.press("enter");
         assert_eq!(
             t.sent.last(),
@@ -1162,18 +1171,35 @@ mod tests {
                 from: None
             })
         );
+        // The choice is the default again.
         t.reply(HomeReply::Done);
-
-        // Any letter brings back the choice, which is the default again.
-        t.cx.width = 75;
-        t.press("a");
         assert!(t.line().starts_with("Claude  Opus  high"), "{}", t.line());
+    }
+
+    #[test]
+    fn what_was_started_makes_way_for_the_choice() {
+        let started = || {
+            let mut t = Try::new();
+            t.press("enter");
+            t.reply(HomeReply::Started { id: "s1".into() });
+            assert_eq!(t.line(), "Started. Enter opens it.");
+            t
+        };
+        let mut typed = started();
+        typed.press("a");
+        let mut elsewhere = started();
+        elsewhere.prompt.leave();
+        for t in [typed, elsewhere] {
+            assert!(t.line().starts_with("Claude  Opus  high"), "{}", t.line());
+        }
+        // An answer that comes while the person is elsewhere waits for them.
+        let mut t = Try::new();
         t.press("enter");
-        t.press("enter");
-        t.reply(HomeReply::Started { id: "s2".into() });
-        assert_eq!(t.line(), "Started. Enter opens it.");
         t.cx.focused = false;
-        assert_eq!(t.line(), "Started.");
+        t.reply(HomeReply::Started { id: "s1".into() });
+        assert!(t.line().starts_with("Claude  Opus  high"), "{}", t.line());
+        t.cx.focused = true;
+        assert_eq!(t.line(), "Started. Enter opens it.");
     }
 
     #[test]
@@ -1220,8 +1246,9 @@ mod tests {
         t.refuse("Rex isn't running. Open Rex and try again.");
         assert_eq!(t.text(), TEXT);
         assert_eq!(t.line(), "Rex isn't running. Open Rex and try again.");
-        // The words stay for a moment, because the person may be typing.
+        // The words stay for a moment, because the person may be typing or elsewhere.
         t.press("home");
+        t.prompt.leave();
         assert!(t.line().starts_with("Rex isn't"));
         t.cx.now += READ;
         t.press("home");
@@ -1321,6 +1348,8 @@ mod tests {
         assert_eq!(t.sent, [HomeRequest::SetDefault { choice }]);
         t.reply(HomeReply::Done);
         assert_eq!(t.line(), "Codex Sol xhigh is the default.");
+        t.prompt.leave();
+        assert!(t.line().starts_with("Codex  Sol  xhigh"), "{}", t.line());
         assert_eq!(t.text(), TEXT);
     }
 

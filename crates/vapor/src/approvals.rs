@@ -366,9 +366,6 @@ pub struct SessionFacts {
     pub home: Option<String>,
     /// What the session works on: its title or first prompt.
     pub task: Option<String>,
-    /// The host confined the answer to this Mission pass. Its screen, title,
-    /// and command text may repeat the reply.
-    pub private_mailbox: bool,
 }
 
 /// The branch checked out in the repository holding `folder`, read from its `HEAD`. `None`
@@ -801,13 +798,13 @@ impl Approver {
         now: Instant,
         frame: ApprovalFrame<'_>,
         untouched: bool,
-        facts: &SessionFacts,
         modes: &TermModes,
     ) -> Option<&'static [u8]> {
         use answers::Seen;
-        let waiting = self.current.as_ref().filter(|pending| {
-            pending.phase == Phase::Escalated && untouched && !facts.private_mailbox
-        });
+        let waiting = self
+            .current
+            .as_ref()
+            .filter(|pending| pending.phase == Phase::Escalated && untouched);
         let seen = match (waiting, frame) {
             (None, _) | (_, ApprovalFrame::OtherDialog | ApprovalFrame::Progress) => Seen::Gone,
             (Some(pending), ApprovalFrame::Visible(shown, _))
@@ -1189,9 +1186,7 @@ impl Approver {
             // The first frame can show a display limit that the next write
             // removes. Give it the same short window as a replacement. Only
             // the complete request can start a review.
-            let first_clip = request.display_limit().is_some()
-                && self.handles_requests()
-                && !facts.private_mailbox;
+            let first_clip = request.display_limit().is_some() && self.handles_requests();
             // A competing menu can be a single write of a larger redraw.
             // Retire any unsent verdict immediately, but keep evidence of an
             // earlier write until a replacement has stayed on screen.
@@ -1294,8 +1289,7 @@ impl Approver {
             Phase::Checking | Phase::Judging | Phase::Approving
         ) && (pending.record.provider != provider
             || &pending.record.account_id != account
-            || pending.record.cwd != facts.cwd
-            || facts.private_mailbox)
+            || pending.record.cwd != facts.cwd)
         {
             if let Some(record) = self.leave_to_person(
                 ReviewCause::Unreadable,
@@ -1504,10 +1498,6 @@ impl Approver {
             requested_at_secs: now_secs,
             decided_at_secs: None,
         };
-        if facts.private_mailbox {
-            record.summary = "Review this request in the Mission terminal.".into();
-            record.client_reason = None;
-        }
         let mode = self.effective_mode();
         // A clipped reading cannot consume a hidden menu. Wait for a full reading.
         let held = request.unclear.is_none()
@@ -1518,11 +1508,6 @@ impl Approver {
                 .is_some_and(|cleared| !shows_new_action(&cleared, &request));
         let interrupted = std::mem::take(&mut self.menu.interrupted);
         let cause = match mode {
-            _ if facts.private_mailbox => {
-                record.rationale =
-                    Some("This pass received a private answer. You decide in the terminal.".into());
-                Some(ReviewCause::FixedRule)
-            }
             ApprovalMode::Off => {
                 record.rationale = Some("Auto-approval is off.".into());
                 Some(ReviewCause::Disabled)
@@ -1983,57 +1968,6 @@ mod tests {
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
     }
 
-    #[test]
-    fn a_private_mailbox_pass_keeps_the_approval_with_the_person() {
-        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
-            let mut rig = Rig::new(mode);
-            rig.facts.private_mailbox = true;
-            let marker = "private-reply-marker";
-            rig.facts.task = Some(marker.into());
-            let mut command = request("echo private-reply-marker", 0);
-            command.reason = Some(marker.into());
-            let step = rig.at(0, Some(&command), None);
-            assert!(step.judge.is_none());
-            assert!(step.keys.is_none());
-            assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
-            assert!(
-                !serde_json::to_string(&step.records)
-                    .unwrap()
-                    .contains(marker)
-            );
-        }
-    }
-
-    #[test]
-    fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {
-        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
-            for fast in [false, true] {
-                let mut rig = Rig::new(mode);
-                rig.approver = rig.approver.with_fast_allow(fast);
-                rig.facts.private_mailbox = true;
-                let marker = "private-reply-marker";
-                rig.facts.task = Some(marker.into());
-                rig.approver.apply_session_policy(false, true, 1_000);
-                let disabled = rig.at(0, Some(&request("echo private-reply-marker", 0)), None);
-                assert!(disabled.judge.is_none() && disabled.keys.is_none());
-                let private_reason = &disabled.records.last().unwrap().rationale;
-                rig.approver.apply_session_policy(true, false, 1_001);
-                let mut safe = request("cargo test -p vapor-vt", 0);
-                safe.reason = Some(marker.into());
-                let enabled = rig.at(1_000, Some(&safe), None);
-                assert!(enabled.judge.is_none() && enabled.keys.is_none());
-                let settled = enabled.records.last().unwrap();
-                assert_eq!(settled.state, ApprovalState::Escalated);
-                assert_eq!(&settled.rationale, private_reason);
-                assert!(settled.client_reason.is_none());
-                assert!(rig.at(1_500, Some(&safe), None).keys.is_none());
-                for records in [disabled.records, enabled.records] {
-                    assert!(!serde_json::to_string(&records).unwrap().contains(marker));
-                }
-            }
-        }
-    }
-
     struct Rig {
         approver: Approver,
         start: Instant,
@@ -2052,7 +1986,6 @@ mod tests {
                     cwd: "/work/site".into(),
                     home: Some("/Users/me".into()),
                     task: Some("Fix the build".into()),
-                    private_mailbox: false,
                 },
                 modes: TermModes::default(),
                 prompt: false,
@@ -2331,7 +2264,7 @@ mod tests {
 
     #[test]
     fn long_codex_checks_cannot_carry_a_result_across_input_redraw_or_policy_changes() {
-        for change in 0..8 {
+        for change in 0..7 {
             let mut rig = Rig::new(ApprovalMode::Auto);
             let mut menu = long_codex_menu();
             let seen = rig.checked_at(0, Some(&menu), None);
@@ -2354,10 +2287,6 @@ mod tests {
                 4 => rig.checked_at(90_000, Some(&menu), None),
                 5 => {
                     rig.facts.home = Some("/home/other".into());
-                    rig.checked_at(40, Some(&menu), None)
-                }
-                6 => {
-                    rig.facts.private_mailbox = true;
                     rig.checked_at(40, Some(&menu), None)
                 }
                 _ => {
@@ -2402,13 +2331,11 @@ mod tests {
 
     #[test]
     fn long_codex_checks_skip_manual_menus() {
-        for (mode, private, unclear) in [
-            (ApprovalMode::Off, false, None),
-            (ApprovalMode::Auto, true, None),
-            (ApprovalMode::Auto, false, Some("clipped")),
+        for (mode, unclear) in [
+            (ApprovalMode::Off, None),
+            (ApprovalMode::Auto, Some("clipped")),
         ] {
             let mut rig = Rig::new(mode);
-            rig.facts.private_mailbox = private;
             let mut menu = long_codex_menu();
             menu.unclear = unclear;
             let seen = rig.checked_at(0, Some(&menu), None);
@@ -2557,6 +2484,7 @@ mod tests {
             cwd: "/Users/me/src/app",
             home: Some("/Users/me"),
             branch: Some("feature/x"),
+            links: None,
         };
         for rows in cases {
             let mut claude = vec![
@@ -3617,14 +3545,12 @@ mod tests {
 
     #[test]
     fn first_codex_redraw_never_delays_a_request_reserved_for_the_person() {
-        for (mode, route, private) in [
-            (ApprovalMode::Off, ReviewRoute::Terminal, false),
-            (ApprovalMode::Auto, ReviewRoute::Native, false),
-            (ApprovalMode::Auto, ReviewRoute::Person, false),
-            (ApprovalMode::Auto, ReviewRoute::Terminal, true),
+        for (mode, route) in [
+            (ApprovalMode::Off, ReviewRoute::Terminal),
+            (ApprovalMode::Auto, ReviewRoute::Native),
+            (ApprovalMode::Auto, ReviewRoute::Person),
         ] {
             let mut rig = Rig::new(mode);
-            rig.facts.private_mailbox = private;
             rig.approver.set_review_route(route);
             let held = rig.frame(0, Some(&codex_redraw(true)), 0);
             assert!(held.judge.is_none() && held.keys.is_none());

@@ -326,10 +326,10 @@ pub fn error_for_tests(fault: Fault) -> String {
 }
 
 impl SqliteConn {
-    /// An open SQLite connection can keep reading an unlinked database on Unix.
-    /// Its private reader must retire when either of its named files is replaced.
-    pub(crate) fn view_files_current(&self) -> Result<bool, String> {
-        vapor_os::sqlite_files_current(&self.0, &[c"main", c"view_witness"]).map_err(text)
+    /// Whether the database's path still leads to the file that this connection has open. On
+    /// Unix a connection goes on with a file that was replaced.
+    pub(crate) fn file_current(&self) -> Result<bool, String> {
+        vapor_os::sqlite_files_current(&self.0, &[c"main"]).map_err(text)
     }
 
     /// Observation writers must never queue behind a lock held by the workload.

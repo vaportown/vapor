@@ -22,8 +22,9 @@ pub(super) enum Decision {
 
 pub(super) fn large(request: &ApprovalRequest) -> bool {
     // Six uncertain joins (64 readings) fit the inline path on every client; larger
-    // sets offload to the background worker regardless of provider.
-    request.readings.len() > 64
+    // sets offload to the background worker regardless of provider. So does a long text,
+    // because each of its words is looked up on the disk.
+    request.readings.len() > 64 || request.summary.len() > 2_000
 }
 
 pub(super) fn decide(
@@ -34,7 +35,13 @@ pub(super) fn decide(
     fast: Option<OversightLevel>,
     current: impl Fn() -> bool,
 ) -> Option<Decision> {
-    let facts = FloorFacts { cwd, home, branch };
+    let disk = vapor_providers::links::Disk::default();
+    let facts = FloorFacts {
+        cwd,
+        home,
+        branch,
+        links: Some(&disk),
+    };
     let kind = action_kind(request.kind);
     let mut fast = fast;
     let mut first = None;
