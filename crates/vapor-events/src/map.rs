@@ -140,6 +140,7 @@ pub fn wrapper_session(event: &PoolEvent) -> Option<&str> {
         PoolEvent::ApprovalUpdated(approval) => Some(&approval.session_id.0),
         PoolEvent::NativeSessionCopied(copy) => Some(&copy.session_id.0),
         PoolEvent::SwitchMissed(miss) => Some(&miss.session_id.0),
+        PoolEvent::ScreenRedrawn(redraw) => Some(&redraw.session_id.0),
         _ => None,
     }
 }
@@ -312,6 +313,21 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
                     "why": snake(&miss.why),
                 }),
                 &miss.session_id.0,
+            ),
+        ),
+        PoolEvent::ScreenRedrawn(redraw) => draft(
+            "session.screen.redrawn",
+            reported(&redraw.session_id.0, record),
+            session_refs(Some(&redraw.account_id.0)),
+            Some(Timestamp::from_secs(redraw.at_secs)),
+            with_wrapper(
+                json!({
+                    "provider": redraw.provider.as_str(),
+                    "harness": redraw.account_id.0,
+                    "why": snake(&redraw.why),
+                    "helped": redraw.helped,
+                }),
+                &redraw.session_id.0,
             ),
         ),
         PoolEvent::ResetEligible {
@@ -582,6 +598,14 @@ mod tests {
             provider: vapor_proto::ProviderKind::Claude,
             to_account: Some(vapor_proto::AccountId("codex:work".into())),
             why: vapor_proto::SwitchMissedWhy::Client,
+            at_secs: 1,
+        }));
+        events.push(PoolEvent::ScreenRedrawn(vapor_proto::ScreenRedrawn {
+            session_id: vapor_proto::SessionId("sess-01".into()),
+            account_id: vapor_proto::AccountId("claude:work".into()),
+            provider: vapor_proto::ProviderKind::Claude,
+            why: vapor_proto::ScreenDoubt::Dialog,
+            helped: true,
             at_secs: 1,
         }));
         // A record whose every text field is a marker that must not reach the log.

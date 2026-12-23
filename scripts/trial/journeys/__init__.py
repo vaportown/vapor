@@ -7,12 +7,20 @@ import importlib, pkgutil
 JOURNEYS = {}
 
 
-def journey(*says, limit=60, new=False):
+def journey(*says, limit=60, new=False, classic=False):
     """`says` names the sentences of SPEC.md that the journey shows. After `limit` seconds it counts as stuck.
-    A `new` one hasn't passed three times in a row on every machine yet. When it fails, that is told and doesn't count."""
+    A `new` one hasn't passed three times in a row on every machine yet. When it fails, that is told and doesn't count.
+    With `classic` it is walked a second time with Claude Code's classic screen, in conversations that the person gave a title."""
     def add(walk):
         walk.says, walk.limit, walk.new = says, limit, new
-        JOURNEYS[f"{walk.__module__.split('.')[-1]}.{walk.__name__}".replace("_", "-")] = walk
+        name = f"{walk.__module__.split('.')[-1]}.{walk.__name__}".replace("_", "-")
+        JOURNEYS[name] = walk
+        if classic:
+            def again(home):
+                home.set("title", "Plans for the week")
+                walk(home)
+            again.says, again.limit, again.new, again.__doc__ = says, limit, True, walk.__doc__
+            JOURNEYS[f"{name}-classic"] = again
         return walk
     return add
 

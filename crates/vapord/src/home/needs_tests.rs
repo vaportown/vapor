@@ -243,7 +243,8 @@ async fn a_request_says_why_vapor_left_it_to_the_person() {
     };
     let hook = async |token: &str| {
         let asked = vapor_proto::ApproveHookRequest {
-            provider: ProviderKind::Claude,
+            // For Claude Code the daemon would wait for a wrapper, which this session lacks.
+            provider: ProviderKind::Antigravity,
             tool_name: "Bash".into(),
             kind: "command".into(),
             summary: "rm -rf ~/Documents".into(),
