@@ -605,27 +605,31 @@ impl Kept {
         self
     }
 
-    /// Puts these settings in `args`, in place of any that are there.
+    /// Puts these settings in `args`, in place of any that are there. One that says the same
+    /// already stays as the person typed it.
     pub(super) fn apply(&self, kind: ProviderKind, args: &mut Vec<String>) {
+        let there = Self::of(kind, args);
+        let model = self.model().filter(|model| there.model() != Some(*model));
+        let effort = self.effort().filter(|word| there.effort() != Some(*word));
         // A word from the record goes on a command line only if the client has that level.
-        let effort = self.effort().filter(|word| match kind {
+        let effort = effort.filter(|word| match kind {
             ProviderKind::Claude => {
                 [AUTO, "low", "medium", "high", "xhigh", "max", "ultracode"].contains(word)
             }
             _ => *word == AUTO || Effort::ALL.iter().any(|level| level.name() == *word),
         });
         for (start, words, is_model) in settings(kind, args).into_iter().rev() {
-            let kept = if is_model {
-                self.model().is_some()
+            let replaced = if is_model {
+                model.is_some()
             } else {
                 effort.is_some()
             };
-            if kept {
+            if replaced {
                 args.drain(start..start + words);
             }
         }
         let mut new = Vec::new();
-        if let Some(model) = self.model() {
+        if let Some(model) = model {
             new.extend(["--model".to_owned(), model.to_owned()]);
         }
         if let Some(effort) = effort.filter(|word| *word != AUTO) {
@@ -639,8 +643,12 @@ impl Kept {
         }
         let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
         args.splice(end..end, new);
-        let switch = self.ultracode.or(self.switch);
-        if let Some(on) = switch.filter(|_| kind == ProviderKind::Claude) {
+        let there = Self::of(kind, args).ultracode;
+        let switch = self
+            .ultracode
+            .or(self.switch)
+            .filter(|_| kind == ProviderKind::Claude);
+        if let Some(on) = switch.filter(|on| there != Some(*on)) {
             ultracode(args, on);
         }
     }
@@ -868,11 +876,20 @@ mod tests {
             own.take_in(&says("claude-opus-5-5", "high"));
             assert_eq!(launch(&mut own, "claude:all"), all);
         }
-        // The same words are a choice when the person comes back to them.
-        launch(&mut own, "claude:less");
-        own.take_in(&says("claude-fable-5-5", "low"));
-        own.take_in(&says("claude-opus-5-5", "high"));
-        assert_eq!(launch(&mut own, "claude:all"), less);
+        // The same words are a choice when the person comes back to them. A name means the
+        // newest release, and only an ID that somebody typed means that very one.
+        for (typed, expected) in [
+            (Some(false), "--model claude-opus-5-6 --effort high"),
+            (Some(true), less),
+        ] {
+            launch(&mut own, "claude:less");
+            own.take_in(&says("claude-fable-5-5", "low"));
+            own.take_in(&Running {
+                typed,
+                ..says("claude-opus-5-5", "high")
+            });
+            assert_eq!(launch(&mut own, "claude:all"), expected);
+        }
         // Claude chooses the level after `/effort auto`, on every login.
         let mut auto = kept("claude-opus-5-6", AUTO);
         assert_eq!(launch(&mut auto, "claude:less"), "--model claude-opus-5-5");

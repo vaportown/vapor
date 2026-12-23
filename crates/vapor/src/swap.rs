@@ -16588,11 +16588,12 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             .unwrap()
             .argv;
         assert!(argv.iter().any(|a| a == "opus"), "{argv:?}");
-        assert!(
-            started(Family::Opus)
-                .build_spawn_spec(&account, true)
-                .is_err()
-        );
+        // So does a session that opens again in the client that it moved to last.
+        let argv = started(Family::Opus)
+            .build_spawn_spec(&account, true)
+            .unwrap()
+            .argv;
+        assert!(argv.iter().any(|a| a.contains("astra")), "{argv:?}");
     }
 
     // [sessions.reopen]
