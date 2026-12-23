@@ -10,10 +10,11 @@ without one it works for three seconds and says "Done.".
   ["limit"], the five hours or with ["limit", "week"] the week are used up, or ["limit", "five", seconds until the reset]
   ["run", "command", "why", "output"]  ["ask", "question", ["a", "b"]]  ["shell", "command"]
   ["did", "read" | "search" | "ran" | "edit", …]  one step of its work, see `did`
+  ["helpers", [["words", seconds], …], "command"]  Claude's agents in the background, and a shell that runs on
 `Home.tell` replaces the steps while it runs.
 
 Who is signed in and how much is used comes from trial.json in the login's own folder."""
-import codecs, datetime, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
+import base64, codecs, datetime, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
 HOME = os.environ["HOME"]
@@ -21,7 +22,8 @@ X = f"{HOME}/.trial"
 CFG = {"claude": os.environ.get("CLAUDE_CONFIG_DIR") or f"{HOME}/.claude",
        "codex": os.environ.get("CODEX_HOME") or f"{HOME}/.codex",
        "agy": f"{HOME}/.gemini/antigravity-cli"}[NAME]
-VERSION = {"claude": "2.1.206 (Claude Code)", "codex": "codex-cli 0.179.0", "agy": "1.14.2"}[NAME]
+VERSION = {"claude": "2.1.357 (Claude Code)", "codex": "codex-cli 0.179.0", "agy": "1.14.2"}[NAME]
+PROFILE = f"{CFG}/.claude.json" if os.environ.get("CLAUDE_CONFIG_DIR") else f"{HOME}/.claude.json"
 BORN = time.time()
 CWD = os.getcwd()          # the folder may be deleted while it runs, as a worktree is after its merge
 
@@ -40,10 +42,34 @@ def read(path, other=None):
         return other
 
 
+def save(what, path):
+    """Whole or not at all: several clients of one login write the same file."""
+    with open(f"{path}.{os.getpid()}", "w") as f:
+        json.dump(what, f)
+    os.replace(f.name, path)
+
+
+def repository():
+    """The top of this checkout, and the root of the repository that it belongs to. They differ in a worktree."""
+    git = shutil.which("git") and subprocess.run(["git", "-C", CWD, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+                                                 capture_output=True, text=True)
+    top, common = git.stdout.splitlines() if git and git.returncode == 0 else (CWD, f"{CWD}/.git")
+    return top, os.path.dirname(common)
+
+
+def folded(w, pad, *texts):
+    """Paragraphs as wide as the pane, behind the same margin."""
+    return [row for text in texts for row in textwrap.wrap(text, w - 2, initial_indent=pad, subsequent_indent=pad) or [""]]
+
+
 def uuid7():
     """Codex's conversations begin with their time. Python has this only since 3.14."""
     n = int(time.time() * 1000) << 80 | 7 << 76 | secrets.randbits(12) << 64 | 2 << 62 | secrets.randbits(62)
     return uuid.UUID(int=n)
+
+
+def coded(words):
+    return base64.b64encode(words.encode()).decode()
 
 
 LOGIN = read(f"{CFG}/trial.json") or {"signed_in": False}
@@ -77,7 +103,7 @@ MODELS = {
     "agy": ["gemini-4-carbon", "gemini-4-neon", "gemini-helium"],
 }
 EFFORT = next((a.split("=", 1)[1].strip(chr(34)) for a in sys.argv if a.startswith("model_reasoning_effort=")), "high")
-LEVELS = {"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "ultra"],
+LEVELS = {"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
           "agy": ["low", "medium", "high", "xhigh"]}
 
 
@@ -302,8 +328,7 @@ def sign_in():
     LOGIN.update({"email": "ana@example.com", **LOGIN, **person, "signed_in": True})
     json.dump(LOGIN, open(f"{CFG}/trial.json", "w"))
     if NAME == "claude":
-        json.dump({"oauthAccount": {"emailAddress": LOGIN["email"], "accountUuid": "trial"}},
-                  open(f"{CFG}/.claude.json" if os.environ.get("CLAUDE_CONFIG_DIR") else f"{HOME}/.claude.json", "w"))
+        save({**read(PROFILE, {}), "oauthAccount": {"emailAddress": LOGIN["email"], "accountUuid": f"trial-{LOGIN['email']}"}}, PROFILE)
     print("Login successful.")
     return 0
 
@@ -376,7 +401,8 @@ class Client:
         self.prompt, self.id, self.old = self.arguments()
         self.first, self.said, self.typed, self.steps = "", [], "", []
         self.state, self.since, self.words, self.until = "idle", time.time(), "", None
-        self.menu, self.pointer, self.limited, self.child = None, 0, None, None
+        self.menu, self.pointer, self.limited, self.child, self.question, self.title = None, 0, None, None, None, ""
+        self.helpers, self.shell, self.held_back, self.whose, self.reports, self.reported = [], None, False, None, False, ""
         self.code, self.size = None, None
         self.hook, self.slow = None, 0
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
@@ -428,15 +454,14 @@ class Client:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         rows = []
         if NAME == "claude":
-            row = {"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": CWD, "sessionId": self.id,
-                   "version": "2.1.206", "gitBranch": "", "type": who, "uuid": str(uuid.uuid4()), "timestamp": stamp()}
+            row = self.row(type=who)
             row["message"] = {"role": "user", "content": text} if who == "user" else {
                 "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": release(self.model),
                 "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
                 "usage": {"input_tokens": 1200, "output_tokens": 180, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}
-            rows = [row]
+            rows = [self.owner(), row] if new else [row]
             if limit:
-                row.update({"isApiErrorMessage": True, "error": "rate_limit", "apiError": "usage_limit_reached",
+                row.update({"isApiErrorMessage": True, "error": "rate_limit", "apiErrorStatus": 429, "apiError": "usage_limit_reached",
                             "message": {"model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": text}]}})
             elif who != "user" and called:
                 row["message"]["stop_reason"] = "tool_use"
@@ -444,9 +469,8 @@ class Client:
                 call = "toolu_" + uuid.uuid4().hex[:20]
                 row["message"]["content"].append({"type": "tool_use", "id": call, "name": "Bash", "input": {"command": "cargo test"}})
                 row["message"]["stop_reason"] = "tool_use"
-                rows.append({**{k: row[k] for k in ("isSidechain", "userType", "cwd", "sessionId", "version", "gitBranch")}, "parentUuid": row["uuid"],
-                             "type": "user", "uuid": str(uuid.uuid4()), "timestamp": stamp(),
-                             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": "ok"}]}})
+                rows.append(self.row(type="user", parentUuid=row["uuid"], message={"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": call, "content": "ok"}]}))
         elif NAME == "codex":
             if new:
                 rows.append({"timestamp": stamp(BORN), "type": "session_meta", "payload": {"id": self.id, "timestamp": stamp(BORN), "cwd": CWD,
@@ -484,6 +508,26 @@ class Client:
             self.hold()
         self.keep(path, rows)
 
+    def row(self, **more):
+        """What each row of Claude's record has."""
+        return {"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": CWD, "sessionId": self.id, "version": VERSION.split()[0],
+                "gitBranch": "", "uuid": str(uuid.uuid4()), "timestamp": stamp(), **more}
+
+    def used(self, tool, given, text, result):
+        """Claude's rows for one tool: the call, and what came back."""
+        call = "toolu_" + uuid.uuid4().hex[:20]
+        first = self.row(type="assistant", message={
+            "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": release(self.model),
+            "content": [{"type": "tool_use", "id": call, "name": tool, "input": given}], "stop_reason": "tool_use",
+            "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}})
+        back = {"type": "tool_result", "tool_use_id": call, "content": text, "is_error": isinstance(result, str)}
+        return [first, self.row(type="user", parentUuid=first["uuid"], toolUseResult=result, message={"role": "user", "content": [back]})]
+
+    def owner(self):
+        """The first row of a conversation says whose it is."""
+        me = read(PROFILE, {}).get("oauthAccount", {}).get("accountUuid")
+        return {"type": "session-owner", "accountUuid": me, "organizationUuid": f"{me}-org", "via": "login", "sessionId": self.id}
+
     def keep(self, path, rows):
         # Codex and Antigravity keep their file open, and Vapor finds the conversation by that. Claude doesn't.
         f = open(path, "a") if NAME == "claude" else getattr(self, "file", None) or open(path, "a")
@@ -516,23 +560,14 @@ class Client:
         self.said.append(("agent", shown + (f"\n{more[1]}" if what == "ran" and more[1] else "")))
         path, rows = self.record(), []
         if NAME == "claude":
-            both = {"isSidechain": False, "userType": "external", "cwd": CWD, "sessionId": self.id, "version": "2.1.206", "gitBranch": ""}
-            call = "toolu_" + uuid.uuid4().hex[:20]
-            name, given, text, full = {
+            rows = self.used(*{
                 "read": lambda: ("Read", {"file_path": at(more[0])}, "\n".join(f"{i}\tlet row_{i} = read(table, {i});" for i in range(1, 2 + 28 * (more[1] if len(more) > 1 else 0))), {"type": "text"}),
                 "search": lambda: ("Grep", {"pattern": more[0], "path": at(more[1])}, more[2], {"mode": "content"}),
                 "ran": lambda: ("Bash", {"command": more[0], "description": "Run it"}, more[1] if not code else f"Exit code {code}\n{more[1]}",
                                 {"stdout": more[1], "stderr": "", "isImage": False} if not code else f"Error: Exit code {code}"),
                 "edit": lambda: ("Edit", {"file_path": at(more[0]), "old_string": "old", "new_string": "new"}, "Updated.",
                                  {"structuredPatch": [{"oldStart": 1, "lines": more[1]}]}),
-            }[what]()
-            first = str(uuid.uuid4())
-            rows = [{**both, "parentUuid": None, "type": "assistant", "uuid": first, "timestamp": stamp(), "message": {
-                        "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": release(self.model),
-                        "content": [{"type": "tool_use", "id": call, "name": name, "input": given}], "stop_reason": "tool_use",
-                        "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}},
-                    {**both, "parentUuid": first, "type": "user", "uuid": str(uuid.uuid4()), "timestamp": stamp(), "toolUseResult": full,
-                     "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": text, "is_error": bool(code)}]}}]
+            }[what]())
         elif NAME == "codex":
             if what == "edit":
                 self.item({"type": "FileChange", "status": "completed", "changes": {at(more[0]): {
@@ -558,16 +593,10 @@ class Client:
 
     def calls(self, asked):
         """Claude writes a call into its record before it asks for permission."""
-        if NAME != "claude":
-            return
-        self.call, first = "toolu_" + uuid.uuid4().hex[:20], str(uuid.uuid4())
-        both = {"isSidechain": False, "userType": "external", "cwd": CWD, "sessionId": self.id, "version": "2.1.206", "gitBranch": ""}
-        self.called = {**both, "parentUuid": first}
-        given = {"command": asked["command"], **({"description": asked["why"]} if asked["why"] else {})}
-        self.keep(self.record(), [{**both, "parentUuid": None, "type": "assistant", "uuid": first, "timestamp": stamp(), "message": {
-            "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": release(self.model),
-            "content": [{"type": "tool_use", "id": self.call, "name": "Bash", "input": given}], "stop_reason": "tool_use",
-            "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}}])
+        if NAME == "claude":
+            given = {"command": asked["command"], **({"description": asked["why"]} if asked["why"] else {})}
+            self.called = self.used("Bash", given, "", {})[0]
+            self.keep(self.record(), [self.called])
 
     def settled(self, asked, allowed):
         """What the record says after the person has answered. The words for Antigravity's refusal are a guess."""
@@ -575,9 +604,8 @@ class Client:
         if NAME == "claude":
             no = ("The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT "
                   "written to the file). STOP what you are doing and wait for the user to tell you how to proceed.")
-            row = lambda content, **more: {**self.called, "type": "user", "uuid": str(uuid.uuid4()), "timestamp": stamp(),
-                                           "message": {"role": "user", "content": content}, **more}
-            back = lambda text, bad: [{"type": "tool_result", "tool_use_id": self.call, "content": text, "is_error": bad}]
+            row = lambda content, **more: self.row(type="user", parentUuid=self.called["uuid"], message={"role": "user", "content": content}, **more)
+            back = lambda text, bad: [{"type": "tool_result", "tool_use_id": self.called["message"]["content"][0]["id"], "content": text, "is_error": bad}]
             self.keep(self.record(), [row(back(out, False), toolUseResult={"stdout": out, "stderr": "", "isImage": False})] if allowed else
                       [row(back(no, True), toolUseResult="User rejected tool use"), row([{"type": "text", "text": "[Request interrupted by user for tool use]"}])])
         elif NAME == "codex":
@@ -606,8 +634,8 @@ class Client:
         """Claude Code's own note about a running session, sessions/<pid>.json. Vapor finds the conversation by it."""
         if NAME != "claude":
             return
-        v = {"pid": os.getpid(), "sessionId": self.id, "cwd": CWD, "startedAt": int(BORN * 1000), "version": "2.1.206", "kind": "interactive",
-             "entrypoint": "cli", "status": {"idle": "idle", "menu": "waiting", "limit": "waiting"}.get(self.state, "busy")}
+        v = {"pid": os.getpid(), "sessionId": self.id, "cwd": CWD, "startedAt": int(BORN * 1000), "version": VERSION.split()[0], "kind": "interactive",
+             "entrypoint": "cli", "status": {"idle": "idle", "menu": "waiting", "limit": "waiting", "question": "waiting"}.get(self.state, "busy")}
         if v != getattr(self, "noted", None):
             self.noted, path = v, f"{CFG}/sessions/{os.getpid()}.json"
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -615,28 +643,149 @@ class Client:
                 json.dump(v, f)
             os.replace(path + ".new", path)
 
+    # What Claude Code asks before the conversation goes on
+
+    def come_up(self):
+        """Whether it may run what lies in this folder, and whether another account may have a copy of the conversation. Then it takes its prompt."""
+        self.question, me = None, LOGIN.get("email")
+        # Only a journey that is about trust says what a login of Claude trusts.
+        trusted = {f for f, p in read(PROFILE, {})["projects"].items() if p.get("hasTrustDialogAccepted")} if LOGIN.get("asks_trust") else {CWD}
+        top, root = (CWD, CWD) if CWD in trusted else repository()
+        if not trusted & {CWD, root}:
+            def yes(chosen):
+                if not chosen:
+                    self.code = 1
+                    return
+                v = read(PROFILE)
+                v["projects"].setdefault(root, {})["hasTrustDialogAccepted"] = True
+                save(v, PROFILE)
+                self.come_up()
+            what = "folder" if root == CWD else "repository"
+            beside = [f"Opened from {CWD}"] if top != root and not top.startswith(f"{root}/") else []
+            return self.asks(lambda w: ["", "─" * w, *folded(w, " ", f"Trust this {what}?", "", root, *beside, "", "Files here can run code without "
+                                                             "asking. Learn more: https://code.claude.com/docs/en/permissions", "")],
+                             ["No, exit", f"Yes, I trust this {what}"], 0, " Enter to confirm · Esc to cancel", yes)
+        if NAME == "claude" and self.old and self.whose not in (None, self.owner()["accountUuid"]):
+            def other(chosen):
+                if chosen < 2:
+                    self.code = 1
+                    return
+                self.asks(lambda w: ["▔" * w, *folded(w, "  ", f"Copy this session to {me}?", "", "Continuing this conversation in a new account shares "
+                                                      "its history, including the files that Claude read, with that account.", "")],
+                          ["Continue", "Go Back"], 1, "  enter to confirm · esc to cancel", lambda back: self.come_up() if back else self.copy())
+            return self.asks(lambda w: ["▔" * w, *folded(w, "  ", "This session belongs to another account", "", "Started as    another account",
+                                                         f"Logged in as  {me}", "")],
+                             ["Exit Claude Code", "Change login", f"Copy to {me} and continue"], 0, "  enter to confirm · esc to exit", other)
+        self.go("idle")
+        if self.prompt:
+            self.start(self.prompt)
+
+    def asks(self, head, choices, safe, hint, chosen):
+        """The pointer begins on the safe answer, and Esc gives it."""
+        self.question, self.pointer = (head, choices, safe, hint, chosen), safe
+        self.go("question")
+
+    def copy(self):
+        """The conversation goes on under a new ID and in a file of its own. The old one stays as it is."""
+        rows = [r for r in map(json.loads, open(self.record())) if "uuid" in r]
+        old, self.id = self.id, str(uuid.uuid4())
+        self.title = next(text for who, text in self.said if who == "user")[:100] + " (Branch)"
+        self.keep(self.record(), [self.owner(), *({**r, "sessionId": self.id, "forkedFrom": {"sessionId": old, "messageUuid": r["uuid"]}} for r in rows),
+                                  {"type": "custom-title", "customTitle": self.title, "sessionId": self.id}])
+        self.whose = self.owner()["accountUuid"]
+        self.said.append(("copied", f"Copied to {LOGIN['email']}. The original stays with the account that started it."))
+        note("copied", old=old, new=self.id)
+        self.come_up()
+
+    # What works beside the conversation
+
+    def launch(self, agents, command=None):
+        """Claude's agents in the background, each for so many seconds, and a shell that runs until the client ends."""
+        for name, secs in agents:
+            agent = "a" + secrets.token_hex(8)
+            self.keep(self.record(), self.used("Agent", {"description": name, "prompt": name, "run_in_background": True},
+                                               [{"type": "text", "text": f"Async agent launched successfully.\nagentId: {agent}"}],
+                                               {"isAsync": True, "status": "async_launched", "agentId": agent, "description": name}))
+            self.helpers.append((time.time() + secs, agent, name))
+            self.send(f"state=working:app=claude-code:id={agent}:title={coded(name)}")
+        if agents:
+            tree = "\n".join(f"{'└' if n == len(agents) - 1 else '├'} {name}" for n, (name, _) in enumerate(agents))
+            self.said.append(("agent", f"{len(agents)} background agents launched (↓ to manage)\n{tree}"))
+        if command:
+            shell, name = "b" + secrets.token_hex(4), "Run the slow check"
+            self.shell = subprocess.Popen(command, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            self.keep(self.record(), self.used("Bash", {"command": command, "description": name, "run_in_background": True},
+                                               f"Command running in background with ID: {shell}.",
+                                               {"stdout": "", "stderr": "", "interrupted": False, "isImage": False, "backgroundTaskId": shell}))
+            self.send(f"state=working:app=claude-code:id={shell}:title={coded(name)}")
+
+    def helper_ended(self):
+        """A helper's result is a message to the agent. When the login is used up, the helpers fail one after the other, and their
+        messages wait behind the open menu."""
+        _, agent, name = self.helpers.pop(0)
+        self.send(f"state=clear:id={agent}")
+        full = read(f"{CFG}/trial.json", {}).get("week", 0) >= 100
+        note("helper ended", name=name, full=full)
+        if self.limited:
+            self.held_back = True
+            return
+        how = f'"{name}" ' + ("failed: Agent terminated early due to an API error: You've hit your weekly limit" if full else "completed")
+        self.said.append(("agent", f"Agent {how}"))
+        self.keep(self.record(), [self.row(type="user", message={"role": "user", "content": f"<task-notification>\n<task-id>{agent}</task-id>\n"
+                                  f"<status>{'failed' if full else 'completed'}</status>\n<summary>Agent {how}</summary>\n</task-notification>"})])
+
+    def send(self, words):
+        """Claude Code reports to a terminal that knows OSC 7501."""
+        if self.reports:
+            os.write(1, f"\x1b]7501;{words}\x07".encode())
+
+    def report(self):
+        """What it says about the conversation itself. While helpers work, a refusal and its menu aren't in there."""
+        if self.question:
+            return
+        if self.helpers or self.state not in ("idle", "limit"):
+            now = "working"
+        elif self.limited:
+            now = f"error:msg={coded(self.said[-1][1])}" if time.time() < self.since + 0.6 else f"blocked:msg={coded('dialog open')}" if self.pointer >= 0 else None
+        elif self.shell:
+            now = f"working:msg={coded('1 shell still running')}"
+        else:
+            now = "done" if self.first else "idle"
+        if now and now != self.reported:
+            self.reported, (state, _, more) = now, now.partition(":")
+            self.send(f"state={state}:app=claude-code" + (f":{more}" if more else ""))
+
     # The screen
 
     def rows(self, w):
         rule = "─" * w
         lines = []
         for who, text in self.said:
-            mark = "  ⎿  " if who == "note" else {"claude": ("❯ ", "⏺ "), "codex": ("› ", "• "), "agy": ("> ", "● ")}[NAME][who != "user"]
+            mark = "  ⎿  " if who == "note" else "∷ " if who == "copied" else {"claude": ("❯ ", "⏺ "), "codex": ("› ", "• "), "agy": ("> ", "● ")}[NAME][who != "user"]
             if who == "note" and lines:
                 lines.pop()  # It stands right under what it is about.
             for i, part in enumerate(sum((textwrap.wrap(t, max(10, w - 2 - len(mark))) or [""] for t in text.split("\n")), [])):
                 lines.append((mark if i == 0 else " " * len(mark)) + part)
             lines.append("")
         secs = int(time.time() - self.since)
+        if self.question:
+            head, choices, _, hint, _ = self.question
+            pad = hint[:len(hint) - len(hint.lstrip())]
+            return ([] if pad == " " else lines) + head(w) + [f"{pad}{'❯' if i == self.pointer else ' '} {c}" for i, c in enumerate(choices)] + ["", hint]
         if self.menu:
             return lines + self.ask(w)
+        if self.helpers and self.state != "work":
+            n = len(self.helpers)
+            lines += [f"✻ Waiting for {n} background agent{'s' * (n > 1)} to finish", ""]
         if self.limited:
-            return lines + self.at_limit(w)
+            return lines + ["Background update waiting while this panel is open"] * self.held_back + self.at_limit(w)
         work = self.state == "work"
         if NAME == "claude":
             if work:
                 lines += [f"✽ {self.words or 'Thinking'}… ({secs}s · ↓ 1.2k tokens)", ""]
-            lines += [rule, *self.box(w), rule, "  esc to interrupt" if work else "  ? for shortcuts"]
+            beside = len(self.helpers) + bool(self.shell)
+            lines += [self.title_rule(w), *self.box(w), rule, "  esc to interrupt" if work else f"  {beside} background task{'s' * (beside > 1)} · ↓ to manage" if beside else "  ? for shortcuts"]
+            lines += ["  ⏺ main"] * bool(self.helpers) + [f"  ◯ general-purpose  {name}" for _, _, name in self.helpers]
         elif NAME == "codex":
             if work:
                 lines += [f"• {self.words or 'Working'} ({secs}s • esc to interrupt)", ""]
@@ -647,6 +796,11 @@ class Client:
             left = "esc to cancel" if work else "? for shortcuts"
             lines += [rule, *self.box(w), rule, f"{left}{'auto · Gemini 4 Carbon · medium':>{max(33, min(w, 60) - len(left))}}"]
         return lines
+
+    def title_rule(self, w):
+        """The rule above Claude's prompt has the title of a copied conversation."""
+        title = self.title if len(self.title) < w - 3 else self.title[:w - 5] + "…"
+        return f"{'─' * (w - len(title) - 3)} {title} ─" if title else "─" * w
 
     def box(self, w):
         """The draft. A long one goes on in the next line, as in the real clients: Vapor compares what the box shows with its message."""
@@ -682,7 +836,7 @@ class Client:
         if NAME == "claude":
             if self.pointer < 0:
                 unasked = [f"∷ Usage limit reached · set to continue automatically at {clock}", ""] if "hit your" in self.said[-1][1] else []
-                return unasked + ["─" * w, *self.box(w), "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
+                return unasked + [self.title_rule(w), *self.box(w), "─" * w, f"  ⚠ Usage limit reached · limit resets {clock}",
                                   f"    Continuing automatically at {clock} · esc to cancel · /usage-credits to continue now"]
             rows = ["Stop and wait for limit to reset", f"Wait here, then continue automatically at {clock}", "Switch to usage credits"]
             return ["▔" * w, "  What do you want to do?", ""] + [f"  {'❯' if i == self.pointer else ' '} {i + 1}. {r}" for i, r in enumerate(rows)] + [
@@ -745,13 +899,13 @@ class Client:
         words = "You've hit your usage limit."
         if NAME == "claude":
             self.pointer = 0 if until - time.time() > 5 * 3600 else -1
-            words = f"You've hit your {'weekly' if key == 'week' else '5-hour'} limit · resets {claude_words(until)} (UTC)"
+            words = f"You've hit your {'weekly' if key == 'week' else '5-hour'} limit · resets {claude_words(until)} (UTC)" + " · out of usage credits" * bool(LOGIN.get("out_of_credits"))
             self.said.append(("note", words))
         self.write("assistant", words, limit=True)
         self.go("limit")
 
     def next(self):
-        self.menu = self.limited = None
+        self.menu, self.limited, self.held_back = None, None, False
         self.drop_hook()
         if not self.steps:
             return self.go("idle")
@@ -765,6 +919,9 @@ class Client:
             self.next()
         elif what == "did":
             self.did(*more)
+            self.next()
+        elif what == "helpers":
+            self.launch(*more)
             self.next()
         elif what == "run":
             asked = {"command": more[0], "why": more[1] if len(more) > 1 else None, "out": more[2] if len(more) > 2 else "ok"}
@@ -786,7 +943,7 @@ class Client:
             key = more[0] if more else "five"
             # From now on, the login's own numbers say so, too.
             LOGIN.update({key: 100, **({key + "_resets": -int(-(time.time() + more[1]) // 60) * 60} if more[1:] else {})})
-            json.dump(LOGIN, open(f"{CFG}/trial.json", "w"))
+            save(LOGIN, f"{CFG}/trial.json")
             self.refuse(LOGIN[key + "_resets"], key)
         elif what == "end":
             self.code = more[0] if more else 0
@@ -858,6 +1015,15 @@ class Client:
         note("key", key=k[:40], state=self.state)
         if self.slow:
             time.sleep(self.slow)
+        if self.question:
+            _, choices, safe, _, chosen = self.question
+            if k in ("up", "down"):
+                self.pointer = (self.pointer + (1 if k == "down" else -1)) % len(choices)
+            elif k in ("enter", "esc"):
+                answer = self.pointer if k == "enter" else safe
+                note("chose", choice=choices[answer])
+                chosen(answer)
+            return
         if self.menu:
             n = len(self.choices())
             if k in ("up", "down"):
@@ -932,6 +1098,7 @@ class Client:
                 continue
             m = re.match(r"\x1b(\[[0-9;:<>=?]*[ -/]*[@-~]|O.|[\]_P].*?(\x07|\x1b\\))", s, re.S)
             if m:
+                self.reports = self.reports or m[0].startswith("\x1b]7501;?:")
                 self.keys = s[m.end():]
                 continue
             if s[0] == "\x1b":
@@ -977,6 +1144,8 @@ class Client:
         old = termios.tcgetattr(0)
         tty.setraw(0)
         os.write(1, b"\x1b[?2004h")
+        if NAME == "claude" and read(f"{X}/reports.json"):
+            os.write(1, b"\x1b]7501;?\x07")
         if self.old:
             self.load()
             if NAME == "codex" and self.code is None:
@@ -985,15 +1154,18 @@ class Client:
                 self.hold()
         # A real client needs a while. `slow.json` can make that longer.
         time.sleep(read(f"{X}/slow.json", 0))
-        if self.prompt:
-            self.start(self.prompt)
+        if self.code is None:
+            self.come_up()
         try:
             while self.code is None:
                 self.tell()
                 self.draw()
+                self.report()
                 wait = 1 - time.time() % 1
                 # Claude Code goes on by itself a little more than a minute after the reset.
                 until = self.limited + 71 if self.limited and self.pointer < 0 else self.until
+                if self.helpers:
+                    until = min(until or self.helpers[0][0], self.helpers[0][0])
                 if until:
                     wait = min(wait, max(0, until - time.time()))
                 ready, _, _ = select.select([0, wake_r, s] + ([self.child.stdout] if self.child else []) + (
@@ -1018,12 +1190,16 @@ class Client:
                     note("program ended", code=code, text=text[:3000])
                     self.said.append(("agent", f"Exit code {code}: {text[:300]}"))
                     self.next()
+                if self.helpers and time.time() >= self.helpers[0][0]:
+                    self.helper_ended()
                 if self.until and time.time() >= self.until and self.state == "work":
                     self.next()
                 if self.limited and self.pointer < 0 and time.time() >= self.limited + 71:
                     note("goes on by itself")
                     self.next()
         finally:
+            if self.shell:
+                self.shell.terminate()
             os.unlink(door)
             termios.tcsetattr(0, termios.TCSANOW, old)
             os.write(1, b"\x1b[?2004l\r\n")
@@ -1035,10 +1211,14 @@ class Client:
             for line in open(self.record()):
                 r = json.loads(line)
                 p = r.get("payload") or {}
+                if r.get("type") == "session-owner":
+                    self.whose = r["accountUuid"]
+                self.title = r.get("customTitle", self.title)
                 if NAME == "claude" and r.get("type") in ("user", "assistant"):
                     c = r["message"]["content"]
                     words = c if isinstance(c, str) else c[0].get("text", "")
-                    self.said += [("note" if r.get("isApiErrorMessage") else "user" if r["type"] == "user" else "agent", words)] if words else []
+                    who = "note" if r.get("isApiErrorMessage") else "user" if r["type"] == "user" else "agent"
+                    self.said += [(who, words)] if words and not words.startswith("<task-notification>") else []
                 elif p.get("type") in ("user_message", "agent_message"):
                     self.said.append(("user" if p["type"] == "user_message" else "agent", p["message"]))
                 elif NAME == "agy":

@@ -325,14 +325,11 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
         };
         tapped.insert(which);
         let (mut by_tap, _) = after(&path);
-        let (mut done, after) = tap(&mut by_tap, at, ms);
+        let (done, after) = tap(&mut by_tap, at, ms);
         if asked.is_empty() {
             let mut rows = key.1.lines().zip(after.1.lines());
             let differs = rows.find(|(key, tap)| key != tap);
             assert_eq!((&path, None, key.0), (&path, differs, after.0));
-        } else if let (Which::Missions, Some(at)) = (which, after.0.filter(|_| done.is_empty())) {
-            // The first tap on a mission shows more about it, and the second is an answer.
-            done = tap(&mut by_tap, at, ms + 1_000).0;
         }
         assert_eq!((&path, asked), (&path, done));
     }
@@ -933,7 +930,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
     screen.frame();
     let key = |code| Input::Key(Key::plain(code));
-    for ms in [1_000, 2_000, 3_000] {
+    for ms in [1_000, 2_000] {
         screen.input(key(Code::Down), ms);
         screen.frame();
     }
