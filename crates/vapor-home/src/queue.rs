@@ -533,10 +533,16 @@ fn title(need: &Need, words: Vec<Token>, who: Token, cx: &Cx) -> Line {
     }
 }
 
+/// The cells that a title keeps while other words give way. The sign, the wait, and the space
+/// around them are always there.
+fn least(need: &Need, cx: &Cx) -> usize {
+    let room = usize::from(cx.width + INDENT).saturating_sub(wait(need, cx.now).1 + 4);
+    need.from.width().min(TITLE).min(room)
+}
+
 /// The title of the open item, in one row or two. The preview has all of a long one.
 fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
-    let least = need.from.width().min(TITLE);
-    let words = Token::title(Tone::Title, &need.from, least).gap(" ");
+    let words = Token::title(Tone::Title, &need.from, least(need, cx)).gap(" ");
     let mut lines = vec![Line {
         asks: true,
         ..title(need, vec![words], who(need, home), cx)
@@ -559,10 +565,9 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
 
 /// An item that isn't open: its title, and its first words where there is room.
 fn peek(need: &Need, home: &Home, cx: &Cx) -> Line {
-    let least = need.from.width().min(TITLE);
     let first = need.text.lines().next().unwrap_or_default();
     let words = vec![
-        Token::title(Tone::Text, &need.from, least).gap(" "),
+        Token::title(Tone::Text, &need.from, least(need, cx)).gap(" "),
         Token::title(Tone::Dim, first, first.width().min(8)).or(1, ""),
     ];
     title(need, words, who(need, home), cx)

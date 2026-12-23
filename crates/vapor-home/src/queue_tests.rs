@@ -978,6 +978,38 @@ fn a_long_request_stands_beside_its_answers() {
 }
 
 #[test]
+fn no_word_of_a_title_gets_lost_between_its_rows() {
+    let from = "Add rate limits to the public API and to every page behind it";
+    for until in [None, Some(NOW + 50), Some(NOW + 3_000)] {
+        let home = home([Need {
+            from: from.into(),
+            until,
+            ..store()
+        }]);
+        let queue = entered(&home);
+        for width in 24..WIDE {
+            let lines = queue.lines(&home, &cx(width));
+            let cells = |pieces: &[Piece]| pieces.iter().map(Piece::width).sum::<usize>();
+            let first = cells(&lines[0].left) + 2 + cells(&lines[0].right);
+            assert!(
+                first <= usize::from(width + INDENT),
+                "the loop cuts {width}"
+            );
+            let pieces = lines.iter().take(2).flat_map(|line| &line.left);
+            let titles = pieces.filter_map(|piece| match piece {
+                Piece::Text { text, tone, .. } if *tone == Tone::Title => Some(text.trim()),
+                _ => None,
+            });
+            let title = titles.collect::<Vec<_>>().join(" ");
+            assert!(
+                from.starts_with(title.trim_end_matches('…')),
+                "{width}: {title}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_title_that_the_queue_cuts_is_read_in_the_preview() {
     let mut home = script();
     home.needs[0].from = "Rotate the signing keys on every host that uses the old ones, \
