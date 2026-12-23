@@ -47,6 +47,14 @@ fn accept(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
     }
 }
 
+/// Every request has the person's token, and names this process.
+fn is_from_this_screen(head: &str) {
+    let process = format!("\r\n{}: {}\r\n", wire::PROCESS, std::process::id());
+    for line in ["\r\nAuthorization: Bearer person-token\r\n", &process] {
+        assert!(head.contains(line), "{head}");
+    }
+}
+
 fn all() -> String {
     let event = HomeEvent::All(Box::new(Home::empty()));
     format!("{}\n", serde_json::to_string(&event).unwrap())
@@ -89,10 +97,7 @@ fn the_feed_carries_the_person_token_and_each_event() {
         head.starts_with("GET /v1/home/feed?format=1 HTTP/1.0\r\n"),
         "{head}"
     );
-    assert!(
-        head.contains("\r\nAuthorization: Bearer person-token\r\n"),
-        "{head}"
-    );
+    is_from_this_screen(&head);
     answer(&mut socket, 200, &(all() + &change()));
     assert!(is_all(next(&from)));
     assert!(matches!(
@@ -202,10 +207,7 @@ fn a_request_travels_once_and_brings_its_reply() {
     link(at).ask(7, later(), into);
     let (mut socket, head, body) = accept(&listener);
     assert!(head.starts_with("POST /v1/home/act HTTP/1.0\r\n"), "{head}");
-    assert!(
-        head.contains("\r\nAuthorization: Bearer person-token\r\n"),
-        "{head}"
-    );
+    is_from_this_screen(&head);
     assert_eq!(
         serde_json::from_slice::<HomeRequest>(&body).unwrap(),
         later()
