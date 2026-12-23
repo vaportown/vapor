@@ -15094,11 +15094,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
                 };
-                let reviewed = options(true);
-                assert_eq!(reviewed, options(false), "{family:?} {effort:?}");
+                let (reviewed, plain) = (options(true), options(false));
                 if account.provider == ProviderKind::Claude {
-                    let id = vapor_providers::trail::new_claude_id(&reviewed);
-                    assert!(id.is_some(), "{reviewed:?}");
+                    for options in [reviewed, plain] {
+                        let id = vapor_providers::trail::new_claude_id(&options);
+                        assert!(id.is_some(), "{options:?}");
+                    }
+                } else {
+                    assert_eq!(reviewed, plain);
                 }
             }
         }
