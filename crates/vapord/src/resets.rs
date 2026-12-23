@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use vapor_core::usage_outlook::{day, day_and_time};
+use vapor_events::Timestamp;
 use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
@@ -23,7 +24,7 @@ use vapor_proto::{
 };
 use vapor_providers::claude_auth;
 use vapor_providers::claude_reset::{
-    Offer, Problem, Seats, USAGE_PAGE, Visit, needs_reading, tried,
+    Offer, Problem, Seats, USAGE_PAGE, Visit, needs_reading, pending_since, tried,
 };
 use vapor_providers::claude_usage::ClaudeUsageReport;
 use vapor_providers::codex_rpc::ClaimRequester;
@@ -76,6 +77,8 @@ struct Seen {
     look: u64,
     /// When a claim that something stopped may be tried again.
     claim: u64,
+    /// The last press whose result this daemon checks in `confirm`.
+    pressed_at: u64,
     /// The login was nearly empty at the last look.
     nearly_empty: bool,
     /// The last look succeeded and the list was empty.
@@ -332,6 +335,12 @@ fn unsure(row: &AccountRecord, problem: Problem) -> Content {
     item(Some(&row.id), title, body, None)
 }
 
+fn unverified(row: &AccountRecord) -> Content {
+    let title = format!("Vapor couldn't verify the free reset of {}", name(row));
+    let body = format!("Vapor won't try again. Check {USAGE_PAGE}.");
+    item(Some(&row.id), title, body, None)
+}
+
 impl DaemonState {
     /// Vapor Browser, if there is a file in which to note claims. A test never opens the one of
     /// whoever runs it.
@@ -450,7 +459,20 @@ impl DaemonState {
             return;
         };
         let due = at_limit || due(week, row.active_sessions, ends, now, utc_offset);
-        if !due || self.has_tried(id, ends, now) {
+        if !due {
+            return settle(self, &key(ASK, id));
+        }
+        if self.has_tried(id, ends, now) {
+            // A restart can leave only the note written before the press.
+            let result = key(RESULT, id);
+            if let Some(at) = pending_since(&self.reset_journal(), &id.0, ends)
+                && at > seen.pressed_at
+                && let Ok(db) = self.vapor_store()
+                && let Ok(last) = db.newest_notification(&result)
+                && last.is_none_or(|item| item.life.updated < Timestamp::from_secs(at))
+            {
+                tell(self, &result, unverified(&row));
+            }
             return settle(self, &key(ASK, id));
         }
         let why = if let Some(problem) = seen.unread {
@@ -670,7 +692,10 @@ impl DaemonState {
         );
         self.usage_notes().spend(id);
         // The next look says what is there after this one.
-        self.resets().note(id, |seen| seen.look = 0);
+        self.resets().note(id, |seen| {
+            seen.look = 0;
+            seen.pressed_at = pressed_at;
+        });
         settle(self, &key(ASK, id));
         crate::home::touch(self);
         let (state, bin) = (self.clone(), bin.to_owned());
@@ -756,9 +781,7 @@ impl DaemonState {
             );
             return tell(self, &result, item(Some(&row.id), title, body, None));
         } else {
-            let title = format!("Vapor couldn't verify the free reset of {}", name(row));
-            let body = format!("Check {USAGE_PAGE}.");
-            return tell(self, &result, item(Some(&row.id), title, body, None));
+            return tell(self, &result, unverified(row));
         };
         usage.earned_reset_available = self
             .usage_notes()

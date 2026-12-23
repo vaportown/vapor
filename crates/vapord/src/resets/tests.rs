@@ -691,6 +691,51 @@ async fn a_limit_in_a_session_finds_a_reset_that_is_newer_than_the_last_look() {
     assert_eq!(scene.presses(), 1);
 }
 
+// The service can stop between the note and the press, for example for an update.
+#[tokio::test(start_paused = true)]
+async fn the_person_hears_of_a_claim_that_was_cut_off() {
+    let scene = Scene::new(10_000).await;
+    let note = serde_json::json!({"entries": [{
+        "idempotency_key": "claude:work:1", "account_id": "claude:work",
+        "claim_url": USAGE_PAGE, "status": "submitted",
+        "recorded_at_secs": DaemonState::now_secs(), "ends": scene.ends,
+    }]});
+    std::fs::write(scene.state.reset_journal(), note.to_string()).unwrap();
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items().len()), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_unanswered_press_for_this_offer_needs_a_check_after_restart() {
+    for (status, later, count) in [
+        ("submitted", 0, 1),
+        ("confirmed", 0, 0),
+        ("submitted", DAY, 0),
+    ] {
+        let scene = Scene::new(10_000).await;
+        let note = serde_json::json!({"entries": [{
+            "idempotency_key": "claude:work:1", "account_id": "claude:work",
+            "claim_url": USAGE_PAGE, "status": status,
+            "recorded_at_secs": DaemonState::now_secs(), "ends": scene.ends + later,
+        }]});
+        std::fs::write(scene.state.reset_journal(), note.to_string()).unwrap();
+        for _ in 0..2 {
+            scene.pass().await;
+            assert_eq!((scene.presses(), scene.items().len()), (0, count));
+        }
+        if count == 1 {
+            let (words, actions) = scene.items().remove(0);
+            assert!(words.contains("couldn't verify") && words.contains(USAGE_PAGE));
+            assert_eq!(actions, ["Dismiss"]);
+            scene.answer("dismiss").await;
+            lock(&scene.state.resets().logins).clear();
+            scene.pass().await;
+            assert_eq!((scene.presses(), scene.items()), (0, vec![]));
+        }
+    }
+}
+
 // Vapor Browser is signed in to another account.
 #[tokio::test(start_paused = true)]
 async fn a_login_that_vapor_cant_look_at_is_said_at_the_limit() {
