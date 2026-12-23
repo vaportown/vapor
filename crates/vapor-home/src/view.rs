@@ -339,6 +339,12 @@ pub trait Part {
         Did::Done
     }
 
+    /// The same answer with its request, for a part that asks for something else before the
+    /// last answer came.
+    fn reply_to(&mut self, _to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
+        self.reply(reply, home, cx)
+    }
+
     /// What to keep when Vapor restarts, such as an unsent prompt.
     fn save(&self) -> serde_json::Value {
         serde_json::Value::Null

@@ -205,9 +205,16 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
         let workers = mission.workers.iter().map(|id| (id, Role::Worker));
         for (id, role) in chat.chain(workers) {
             let working = mission.state == MissionState::Working && role == Role::Worker;
+            let title = match id.as_str() {
+                "m0-w0" => "Fix the resize test",
+                "m0-w1" => "Fix the scroll test",
+                "m1-w0" => "Switch the reads to the new tables",
+                "m4-w0" => "Translate the French pages",
+                _ => &mission.title,
+            };
             sessions.push(Session {
                 id: id.clone(),
-                title: mission.title.clone(),
+                title: title.into(),
                 client: Client::Claude,
                 family: Some(Opus),
                 effort: Some(Effort::High),
@@ -271,13 +278,13 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
 }
 
 fn needs() -> Vec<Need> {
-    let answers = |labels: &[(&str, Option<&str>)]| {
-        labels
+    let answers = |answers: &[(&str, &str)]| {
+        answers
             .iter()
-            .map(|(label, covers)| Answer {
-                id: label.to_lowercase(),
+            .map(|(id, label)| Answer {
+                id: (*id).into(),
                 label: (*label).into(),
-                covers: covers.map(str::to_owned),
+                covers: None,
             })
             .collect()
     };
@@ -287,11 +294,7 @@ fn needs() -> Vec<Need> {
             NeedKind::Permission,
             "Run ./scripts/rotate-keys.sh --env staging --dry-run",
             Reply::One {
-                answers: answers(&[
-                    ("Allow once", None),
-                    ("Always allow", Some("./scripts/rotate-keys.sh")),
-                    ("Reject", None),
-                ]),
+                answers: answers(&[("allow_once", "Allow once"), ("reject_once", "Reject")]),
             },
         ),
         (
@@ -299,7 +302,12 @@ fn needs() -> Vec<Need> {
             NeedKind::Question,
             "Which store should hold the counters?",
             Reply::One {
-                answers: answers(&[("Redis", None), ("Postgres", None), ("In memory", None)]),
+                answers: answers(&[
+                    ("0", "Redis"),
+                    ("1", "Postgres"),
+                    ("2", "In memory"),
+                    ("other", "Other…"),
+                ]),
             },
         ),
         (
