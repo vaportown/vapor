@@ -861,6 +861,21 @@ fn fast_allow_command(
                 return None;
             }
         }
+        // Apply exactly the same rules when a package runner starts the tool.
+        let (prog, rest) = if matches!(prog, "npx" | "bunx") {
+            let (tool, args) = rest.split_first()?;
+            if literal.next()? != tool
+                || !matches!(
+                    tool.as_str(),
+                    "tsc" | "vitest" | "jest" | "eslint" | "prettier" | "biome" | "oxlint"
+                )
+            {
+                return None;
+            }
+            (tool.as_str(), args)
+        } else {
+            (prog, rest)
+        };
         let safe_target = |p: &str| safe_path(p, &possible_cwds);
         let ok = match prog {
             "cd" => {
@@ -869,7 +884,9 @@ fn fast_allow_command(
                     .filter(|w| !matches!(w.as_str(), "-P" | "-L" | "-e" | "-@" | "--"))
                     .map(String::as_str)
                     .collect();
+                // A previous directory or a shell stack entry can be anywhere.
                 if targets.len() == 1
+                    && !targets[0].starts_with(['-', '+'])
                     && let Some(resolved_dirs) = safe_workspace_dir(targets[0], &possible_cwds)
                 {
                     for dir in resolved_dirs {
@@ -882,15 +899,54 @@ fn fast_allow_command(
                     false
                 }
             }
-            "ls" | "pwd" | "which" | "type" | "file" | "stat" | "wc" | "head" | "tail" | "cat"
-            | "nl" | "grep" | "egrep" | "fgrep" | "diff" | "cmp" | "cut" | "tr" | "true"
-            | "false" | "echo" | "date" | "uname" | "whoami" | "id" | "du" | "df" | "realpath"
-            | "dirname" | "basename" | "readlink" | "shasum" | "sha256sum" | "md5" | "md5sum"
-            | "strings" | "nm" | "otool" | "ldd" | "ps" | "pgrep" => true,
-            // The shell builtin can set PATH for the next command.
-            "printf" => !rest
-                .first()
-                .is_some_and(|arg| arg.starts_with("-v") || own::unknown(arg)),
+            "ls" | "pwd" | "which" | "type" | "stat" | "wc" | "head" | "tail" | "cat" | "nl"
+            | "cmp" | "cut" | "tr" | "true" | "false" | "echo" | "uname" | "whoami" | "id"
+            | "du" | "df" | "realpath" | "dirname" | "basename" | "readlink" | "shasum"
+            | "sha256sum" | "md5" | "md5sum" | "ps" | "pgrep" => true,
+            // File can compile a magic database and diff can start a pager.
+            "file" => known_options(rest, &["-b", "-i", "-I", "-L", "--brief", "--mime", "--"]),
+            "diff" => known_options(rest, &["-u", "-r", "-q", "-ru", "-ur", "-w", "-U", "--"]),
+            "grep" | "egrep" | "fgrep" => known_options(
+                rest,
+                &[
+                    "-n",
+                    "-r",
+                    "-R",
+                    "-rn",
+                    "-nr",
+                    "-i",
+                    "-l",
+                    "-c",
+                    "-v",
+                    "-E",
+                    "-F",
+                    "-w",
+                    "-q",
+                    "-H",
+                    "-A",
+                    "-B",
+                    "-C",
+                    "-e",
+                    "--line-number",
+                    "--ignore-case",
+                    "--",
+                ],
+            ),
+            // An @file can supply more options. Leave ldd to the judge because
+            // inspecting an untrusted executable can run it.
+            "nm" | "strings" | "otool" => {
+                !rest.iter().any(|arg| arg.starts_with('@'))
+                    && known_options(
+                        rest,
+                        &["-a", "-g", "-u", "-n", "-L", "-l", "-h", "-C", "--"],
+                    )
+            }
+            "date" => rest.iter().all(|w| w == "-u" || w.starts_with('+')),
+            // A shell printf can assign a variable with -v or %n, and zsh
+            // evaluates numeric arguments as arithmetic expressions.
+            "printf" => rest.first().is_none_or(|format| {
+                !format.starts_with('-') && format.split("%s").all(|part| !part.contains('%'))
+            }),
             "rg" => known_options(
                 rest,
                 &[
@@ -963,61 +1019,75 @@ fn fast_allow_command(
                 }
             }
             "tree" => known_options(rest, &["-L", "-a", "-d", "-f", "-s", "-h", "--dirsfirst"]),
-            "fd" => !rest.iter().any(|w| {
-                w == "-x"
-                    || w == "-X"
-                    || w == "--exec"
-                    || w == "--exec-batch"
-                    || w.starts_with("--exec=")
-                    || w.starts_with("--exec-batch=")
-                    || (w.starts_with('-') && !w.starts_with("--") && w.contains(['x', 'X']))
-            }),
-            "find" => !rest.iter().any(|w| {
-                matches!(
-                    w.as_str(),
-                    "-exec"
-                        | "-execdir"
-                        | "-ok"
-                        | "-okdir"
-                        | "-delete"
-                        | "-fprint"
-                        | "-fprint0"
-                        | "-fprintf"
-                        | "-fls"
-                )
-            }),
+            "fd" => known_options(
+                rest,
+                &[
+                    "-t", "-e", "-H", "-I", "-d", "-g", "--type", "--hidden", "--",
+                ],
+            ),
+            "find" => known_options(
+                rest,
+                &[
+                    "-name",
+                    "-iname",
+                    "-path",
+                    "-type",
+                    "-maxdepth",
+                    "-mindepth",
+                    "-size",
+                    "-mtime",
+                    "-prune",
+                    "-print",
+                    "-print0",
+                    "-o",
+                    "-a",
+                ],
+            ),
             "mkdir" | "touch" => {
-                if oversight == OversightLevel::Elevated {
-                    false
-                } else {
-                    let targets: Vec<&str> = rest
-                        .iter()
-                        .filter(|w| !w.starts_with('-'))
-                        .map(String::as_str)
-                        .collect();
-                    !targets.is_empty() && targets.iter().all(|t| safe_path(t, &possible_cwds))
-                }
+                oversight == OversightLevel::Fast
+                    && rest.iter().any(|w| !w.starts_with('-'))
+                    && rest.iter().all(|w| match (prog, w.as_str()) {
+                        ("mkdir", "-p" | "-v") | ("touch", "-a" | "-m" | "-c") => true,
+                        _ => !w.starts_with('-') && safe_target(w),
+                    })
             }
             "cargo" => oversight == OversightLevel::Fast && fast_allow_cargo(rest, safe_target),
             "rustfmt" | "eslint" | "biome" | "prettier" | "oxlint" | "ruff" | "black" => {
                 oversight == OversightLevel::Fast && formatter_args(rest, safe_target)
             }
-            "tsc" | "pytest" | "mypy" | "flake8" | "jest" | "vitest" | "kani" | "xcodebuild" => {
+            "tsc" | "pytest" | "mypy" | "flake8" | "jest" | "vitest" | "kani" => {
+                let flags: &[&str] = match prog {
+                    "tsc" => &["--noEmit", "--pretty"],
+                    "pytest" => &["-q", "-v", "-x", "-k", "--collect-only"],
+                    "jest" => &["--runInBand", "--silent"],
+                    "vitest" => &["--run", "--silent"],
+                    _ => &[],
+                };
                 oversight == OversightLevel::Fast
+                    && rest.iter().all(|w| {
+                        flags.contains(&w.as_str())
+                            || (!w.starts_with(['-', '@']) && safe_target(w))
+                    })
             }
-            "lake" => {
+            "xcodebuild" => {
                 oversight == OversightLevel::Fast
                     && rest
-                        .first()
-                        .is_some_and(|sub| matches!(sub.as_str(), "build" | "check"))
+                        .iter()
+                        .all(|arg| matches!(arg.as_str(), "-list" | "build" | "test"))
+            }
+            "lake" | "swift" => {
+                let (sub, args) = rest.split_first()?;
+                oversight == OversightLevel::Fast
+                    && !args.iter().any(|arg| arg.starts_with('@'))
+                    && match (prog, sub.as_str()) {
+                        ("lake", "build" | "check") => known_options(args, &[]),
+                        ("swift", "build" | "test") => {
+                            known_options(args, &["-v", "--product", "--filter", "--parallel"])
+                        }
+                        _ => false,
+                    }
             }
             "go" => oversight == OversightLevel::Fast && fast_allow_go(rest, safe_target),
-            "swift" => {
-                oversight == OversightLevel::Fast
-                    && rest
-                        .first()
-                        .is_some_and(|sub| matches!(sub.as_str(), "build" | "test"))
-            }
             "npm" | "pnpm" | "yarn" | "bun" => {
                 let (sub, args) = rest.split_first()?;
                 let run = sub == "run";
@@ -1029,20 +1099,8 @@ fn fast_allow_command(
                 oversight == OversightLevel::Fast
                     && match script.as_str() {
                         "lint" | "fmt" | "format" => formatter_args(args, safe_target),
-                        "test" | "build" | "typecheck" | "check" => true,
-                        "test:unit" | "test:ci" => run,
-                        _ => false,
-                    }
-            }
-            "npx" | "bunx" => {
-                let (tool, args) = rest.split_first()?;
-                oversight == OversightLevel::Fast
-                    && literal.next()? == tool
-                    && match tool.as_str() {
-                        "tsc" | "vitest" | "jest" => true,
-                        "eslint" | "prettier" | "biome" | "oxlint" => {
-                            formatter_args(args, safe_target)
-                        }
+                        "test" | "build" | "typecheck" | "check" => args.is_empty(),
+                        "test:unit" | "test:ci" => run && args.is_empty(),
                         _ => false,
                     }
             }
@@ -1093,79 +1151,70 @@ fn prints_only_names(program: &str) -> bool {
 }
 
 fn fast_allow_cargo(rest: &[String], safe_path: impl Fn(&str) -> bool) -> bool {
-    let mut i = 0;
-    while let Some(w) = rest.get(i) {
-        if w == "--config"
-            || w.starts_with("--config=")
-            || w == "-C"
-            || (w.starts_with("-C") && w.len() > 2)
-        {
-            return false;
-        }
-        if w == "--manifest-path" {
-            let Some(path) = rest.get(i + 1) else {
-                return false;
-            };
-            if !safe_path(path) {
-                return false;
+    let mut args = rest.iter();
+    let mut sub = None;
+    while let Some(word) = args.next() {
+        match word.as_str() {
+            "-q" | "--quiet" | "-v" | "-vv" | "--verbose" | "--offline" | "--frozen"
+            | "--locked" => {}
+            "--manifest-path"
+                if args
+                    .next()
+                    .is_some_and(|path| !path.starts_with('-') && safe_path(path)) => {}
+            arg if arg.strip_prefix("--manifest-path=").is_some_and(&safe_path) => {}
+            "+stable" | "+nightly" if sub.is_none() => {}
+            name if sub.is_none() => {
+                if !matches!(
+                    name,
+                    "check"
+                        | "test"
+                        | "build"
+                        | "clippy"
+                        | "fmt"
+                        | "metadata"
+                        | "tree"
+                        | "doc"
+                        | "nextest"
+                        | "bench"
+                        | "verify-project"
+                        | "pkgid"
+                        | "locate-project"
+                ) {
+                    return false;
+                }
+                sub = Some(name);
             }
-            i += 2;
-            continue;
-        }
-        if let Some(path) = w.strip_prefix("--manifest-path=")
-            && !safe_path(path)
-        {
-            return false;
-        }
-        i += 1;
-    }
-
-    let mut sub_idx = 0;
-    while let Some(w) = rest.get(sub_idx) {
-        if w.starts_with('+')
-            || matches!(
-                w.as_str(),
-                "-q" | "--quiet"
-                    | "-v"
-                    | "-vv"
-                    | "--verbose"
-                    | "--offline"
-                    | "--frozen"
-                    | "--locked"
-            )
-            || w.starts_with("--manifest-path=")
-            || w.starts_with("--color=")
-        {
-            sub_idx += 1;
-        } else if matches!(w.as_str(), "--manifest-path" | "--color") {
-            sub_idx += 2;
-        } else {
-            break;
+            // After -- the compiler or test runner has its own output options.
+            "--" => {
+                return match (sub, args.as_slice()) {
+                    (Some("fmt"), [flag]) => flag == "--check",
+                    (Some("clippy"), [flag, lint]) => flag == "-D" && lint == "warnings",
+                    (Some("test"), [flag]) => flag == "--nocapture",
+                    _ => false,
+                };
+            }
+            "-p"
+            | "--package"
+            | "--workspace"
+            | "--all"
+            | "--all-targets"
+            | "--lib"
+            | "--bin"
+            | "--bins"
+            | "--test"
+            | "--tests"
+            | "--release"
+            | "--check"
+            | "--no-deps"
+            | "--no-run"
+            | "--features"
+            | "--all-features"
+            | "--no-default-features" => {}
+            arg if !arg.starts_with(['-', '@']) && safe_path(arg) => {}
+            _ => return false,
         }
     }
-    rest.get(sub_idx).is_some_and(|sub| {
-        if sub == "fmt" {
-            return rest[sub_idx + 1..].iter().all(|arg| {
-                matches!(arg.as_str(), "--all" | "--" | "--check" | "--manifest-path")
-                    || (!arg.starts_with('-') && safe_path(arg))
-            });
-        }
-        matches!(
-            sub.as_str(),
-            "check"
-                | "test"
-                | "build"
-                | "clippy"
-                | "metadata"
-                | "tree"
-                | "doc"
-                | "nextest"
-                | "bench"
-                | "verify-project"
-                | "pkgid"
-                | "locate-project"
-        )
-    })
+    sub.is_some()
 }
 
 // Match complete options. A program may accept abbreviated long names or
@@ -2952,13 +3001,14 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
     {
         return Some(SECRETS);
     }
-    // `ps` showing each process's environment: `ps eww`, `ps -E`.
+    // ps can also select the environment as one column of a custom format.
     if let Some(at) = words.iter().position(|w| base(w) == "ps")
         && words[at + 1..].iter().any(|w| {
-            w.strip_prefix('-').map_or_else(
-                || w.chars().all(|c| c.is_ascii_alphabetic()) && w.contains('e'),
-                |flags| flags.contains('E'),
-            )
+            w.contains("environ")
+                || w.strip_prefix('-').map_or_else(
+                    || w.chars().all(|c| c.is_ascii_alphanumeric()) && w.contains('e'),
+                    |flags| flags.contains('E'),
+                )
         })
     {
         return Some(SECRETS);
