@@ -137,7 +137,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("board", "busy", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("tile", "busy", "", "ctrl+u right right down", ""),
-        ("session", "busy", "", "", "Fix the flaky upload"),
+        ("session", "busy", "", "", "Found the race"),
         ("mission", "busy", "", "", "Move billing"),
         ("login", "busy", "", "", "Codex A"),
     ];
