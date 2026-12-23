@@ -121,6 +121,10 @@ impl Family {
 }
 
 /// How long a model thinks, from least to most. No model offers every level.
+///
+/// `Persistent` and `Ultra` are no steps, although Codex keeps them in the same place: the first
+/// leaves a turn open, and the second lets the agent split its work among others. Nothing that
+/// raises, lowers, or compares levels may land on them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
@@ -155,6 +159,10 @@ impl Effort {
             Self::Ultra => "ultra",
         }
     }
+
+    pub const fn is_step(self) -> bool {
+        !matches!(self, Self::Persistent | Self::Ultra)
+    }
 }
 
 /// What a prompt starts.
@@ -173,6 +181,9 @@ pub struct Choice {
     /// Absent when the model sets its own effort, and for a mission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// The agent splits large tasks among others without being asked. Only for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ultra: bool,
     /// An absolute path. Absent means the folder used last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
@@ -213,11 +224,12 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn order_for(&self, effort: Option<Effort>) -> &[String] {
-        self.by_effort
-            .iter()
-            .find(|(level, _)| Some(*level) == effort)
-            .map_or(&self.order, |(_, ids)| ids)
+    /// The logins that would take a start at this level, the first one first.
+    pub fn order_for(&self, effort: Option<Effort>, ultra: bool) -> &[String] {
+        let at = |wanted: Effort| self.by_effort.iter().find(|(level, _)| *level == wanted);
+        let ultra = ultra.then(|| at(Effort::Ultra)).flatten();
+        let found = ultra.or_else(|| effort.and_then(at));
+        found.map_or(&self.order, |(_, ids)| ids)
     }
 }
 
@@ -233,10 +245,13 @@ pub struct ModelRow {
 pub struct Choices {
     /// What Enter does with nothing chosen.
     pub default: Choice,
-    /// The model that a client's name picks.
+    /// The models that the person saved for a client's name. For the others Vapor chooses.
     pub models: Vec<Family>,
-    /// The effort that each model starts with, where it differs from the client's own.
+    /// The levels that the person saved. The other models start at the level of `quality`.
     pub efforts: Vec<(Family, Effort)>,
+    /// What Vapor starts where the person saved nothing.
+    #[serde(default)]
+    pub quality: Quality,
     /// The latest different choices, newest first.
     pub recent: Vec<Choice>,
     /// Folders to offer, most recently used first.
@@ -550,8 +565,18 @@ pub struct Need {
     /// screen. The answers wait until all of both was shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Why Vapor left it to the person, in at most twelve words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// It is about money, secrets, or a delete that nothing brings back, so no answer may be
+    /// one key away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub care: bool,
     pub reply: Reply,
     pub since: Secs,
+    /// When the asker stops waiting. Nothing else ends by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Secs>,
     /// Names what the person saw. An answer to anything newer is refused.
     pub seen: String,
 }
@@ -953,11 +978,13 @@ impl Home {
             choices: Choices {
                 default: Choice {
                     target: Target::Model(Family::Opus),
-                    effort: Some(Effort::High),
+                    effort: Some(Effort::Max),
+                    ultra: false,
                     folder: None,
                 },
-                models: vec![Family::Opus, Family::Sol, Family::Neon, Family::DeepSeek],
+                models: Vec::new(),
                 efforts: Vec::new(),
+                quality: Quality::Best,
                 recent: Vec::new(),
                 folders: Vec::new(),
                 typed: None,
@@ -1372,6 +1399,7 @@ mod tests {
             choice: Choice {
                 target: Target::Model(Family::DeepSeek),
                 effort: None,
+                ultra: false,
                 folder: Some("/src/api".into()),
             },
         };
@@ -1467,32 +1495,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mission_from_an_earlier_daemon_reads_and_one_without_fuel_says_nothing_of_it() {
-        let earlier = r#"{"id":"m","title":"Docs","brief":"Write them.","folder":"/src/api","state":"resting","updated":9}"#;
-        let mut mission: Mission = serde_json::from_str(earlier).unwrap();
-        assert_eq!(mission.code, "");
-        assert_eq!(
-            (mission.fuel, mission.limit, mission.every),
-            (None, None, None)
-        );
-        assert!(mission.models.is_empty());
-        assert_eq!(serde_json::to_string(&mission).unwrap(), earlier);
-
-        // Every change sends all missions, so what a mission used has to stay short.
-        mission.fuel = Some(MissionFuel {
-            week: 1_840,
-            all: 12_690,
-            ..MissionFuel::default()
-        });
-        mission.code = "api".into();
-        let line = serde_json::to_string(&mission).unwrap();
-        let added = r#","code":"api","fuel":{"week":1840,"all":12690}"#;
-        assert_eq!(line.len(), earlier.len() + added.len());
-        assert!(line.contains(added), "{line}");
-        assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
-    }
-
-    #[test]
     fn what_a_session_is_doing_travels_apart_from_what_it_did() {
         let wire: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/home-recent-v1.json")).unwrap();
@@ -1545,6 +1547,32 @@ mod tests {
     }
 
     #[test]
+    fn a_mission_from_an_earlier_daemon_reads_and_one_without_fuel_says_nothing_of_it() {
+        let earlier = r#"{"id":"m","title":"Docs","brief":"Write them.","folder":"/src/api","state":"resting","updated":9}"#;
+        let mut mission: Mission = serde_json::from_str(earlier).unwrap();
+        assert_eq!(mission.code, "");
+        assert_eq!(
+            (mission.fuel, mission.limit, mission.every),
+            (None, None, None)
+        );
+        assert!(mission.models.is_empty());
+        assert_eq!(serde_json::to_string(&mission).unwrap(), earlier);
+
+        // Every change sends all missions, so what a mission used has to stay short.
+        mission.fuel = Some(MissionFuel {
+            week: 1_840,
+            all: 12_690,
+            ..MissionFuel::default()
+        });
+        mission.code = "api".into();
+        let line = serde_json::to_string(&mission).unwrap();
+        let added = r#","code":"api","fuel":{"week":1840,"all":12690}"#;
+        assert_eq!(line.len(), earlier.len() + added.len());
+        assert!(line.contains(added), "{line}");
+        assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
+    }
+
+    #[test]
     fn a_screen_passes_over_what_a_newer_daemon_adds() {
         let line = r#"{"change":{"version":1,"later":[{"session":"a","seq":1}],"gone":["b"]}}"#;
         let HomeEvent::Change(change) = serde_json::from_str(line).unwrap() else {
@@ -1557,10 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn each_client_offers_a_default_and_every_family_has_one_client() {
-        let home = Home::empty();
-        let clients: Vec<_> = home.choices.models.iter().map(|f| f.client()).collect();
-        assert_eq!(clients, Client::ALL);
+    fn every_client_has_a_family() {
         for client in Client::ALL {
             assert!(Family::ALL.iter().any(|f| f.client() == client));
         }
