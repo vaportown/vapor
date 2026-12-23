@@ -7,6 +7,7 @@
 use super::*;
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use std::io::Write as _;
 
 const OWN: &str = "019b0000-0000-7000-8000-000000000001";
 const NOON: &str = "2026-12-20T12:00:00.250Z";
@@ -254,6 +255,82 @@ fn antigravity_numbers_each_step_of_a_conversation() {
     let line = rows[1].to_string();
     let other = Writer::Antigravity.read(line.as_bytes(), "another", &mut memory);
     assert_ne!(other.unwrap().id, answers[0].id);
+}
+
+/// Reads a file to its end, in parts of about `limit` bytes.
+fn rest(place: &mut Place, file: &std::path::Path, limit: u64) -> Vec<Answer> {
+    let mut answers = Vec::new();
+    loop {
+        let mut file = File::open(file).unwrap();
+        let (found, more) = place.read(&mut file, Writer::Claude, OWN, limit).unwrap();
+        answers.extend(found);
+        if !more {
+            return answers;
+        }
+    }
+}
+
+fn ids(answers: &[Answer]) -> Vec<u64> {
+    answers.iter().map(|answer| answer.id).collect()
+}
+
+fn names(names: &[&str]) -> Vec<u64> {
+    names.iter().map(|name| id("claude", name)).collect()
+}
+
+#[test]
+fn a_line_counts_when_its_end_is_there_and_never_again() {
+    let dir = crate::claude_usage::test_dir();
+    let path = dir.join("chat.jsonl");
+    let line = |request: &str| format!("{}\n", claude_row(request, "a"));
+    let (first, second) = (line("req-1"), line("req-2"));
+    let (start, end) = second.split_at(100);
+    let mut place = Place::default();
+    std::fs::write(&path, format!("{first}{start}")).unwrap();
+    assert_eq!(ids(&rest(&mut place, &path, 1)), names(&["req-1"]));
+    // The daemon starts again and knows its place.
+    let saved = serde_json::to_string(&place).unwrap();
+    let mut place: Place = serde_json::from_str(&saved).unwrap();
+    assert_eq!(rest(&mut place, &path, 1), []);
+    let mut file = File::options().append(true).open(&path).unwrap();
+    file.write_all(end.as_bytes()).unwrap();
+    assert_eq!(ids(&rest(&mut place, &path, 1)), names(&["req-2"]));
+}
+
+#[test]
+fn a_file_that_got_shorter_or_was_written_anew_is_read_from_its_beginning() {
+    let dir = crate::claude_usage::test_dir();
+    let path = dir.join("chat.jsonl");
+    let write = |requests: &[&str]| {
+        let lines = requests
+            .iter()
+            .map(|request| format!("{}\n", claude_row(request, "a")));
+        std::fs::write(&path, lines.collect::<String>()).unwrap();
+    };
+    let mut place = Place::default();
+    write(&["req-1", "req-2"]);
+    assert_eq!(rest(&mut place, &path, 1).len(), 2);
+    write(&["req-1"]);
+    assert_eq!(ids(&rest(&mut place, &path, 1)), names(&["req-1"]));
+    // As long as before and longer, but with other words.
+    write(&["req-3", "req-4"]);
+    assert_eq!(ids(&rest(&mut place, &path, 1)), names(&["req-3", "req-4"]));
+}
+
+#[test]
+fn a_line_that_is_too_long_is_passed_over() {
+    let dir = crate::claude_usage::test_dir();
+    let path = dir.join("chat.jsonl");
+    let picture = "x".repeat(LINE as usize * 2 + 7);
+    let rows = [
+        format!("{}\n", claude_row("req-1", &picture)),
+        format!("{}\n", claude_row("req-2", "a")),
+    ];
+    std::fs::write(&path, rows.concat()).unwrap();
+    assert_eq!(
+        ids(&rest(&mut Place::default(), &path, 1)),
+        names(&["req-2"])
+    );
 }
 
 const WRITERS: [Writer; 4] = [
