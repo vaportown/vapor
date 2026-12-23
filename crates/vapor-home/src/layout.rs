@@ -236,7 +236,13 @@ impl Frame {
             if row.key.is_empty() {
                 continue;
             }
-            let same = |other: &Row| other.item() == row.item();
+            // In setup, the button belongs to the switch above it, because it is a yes to the
+            // price that stands there. Only one of them has the highlight.
+            let apart = row.which == Which::Setup;
+            let same = |other: &Row| {
+                let one = !other.spots.is_empty() && other.tap == row.tap;
+                other.item() == row.item() && (one || !apart)
+            };
             let first = self.rows.iter().position(same).unwrap_or(i);
             let last = self.rows.iter().rposition(same).unwrap_or(i);
             for (on, other) in lit.iter_mut().zip(&self.rows).take(last + 1).skip(first) {
@@ -626,7 +632,7 @@ fn is_headed(lines: &[Line]) -> bool {
 }
 
 /// Empty rows above a part.
-fn gap(lines: &[Line], tall: bool) -> usize {
+pub fn gap(lines: &[Line], tall: bool) -> usize {
     usize::from(tall || !is_headed(lines))
 }
 
@@ -705,7 +711,7 @@ impl Stack {
         }
         let mut free = 0;
         if let Some((from, which)) = low_from {
-            free = rows.saturating_sub(top.len() + list.len() + 1);
+            free = rows.saturating_sub(top.len() + list.len());
             if let Some(space) = self.space {
                 free = space.min(rows.saturating_sub(top.len() + list.len()));
             } else if let Some((what, key, y)) = &scroll.tapped
@@ -715,7 +721,7 @@ impl Stack {
             {
                 // It stays where it was, unless its end would leave the pane.
                 let (_, last) = item(&list, first);
-                free = kept.min(rows.saturating_sub(top.len() + last + 2));
+                free = kept.min(rows.saturating_sub(top.len() + last + 1));
             }
             list.splice(from..from, repeat_n(blank(which), free));
         }
