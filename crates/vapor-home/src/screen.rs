@@ -1394,8 +1394,14 @@ impl Screen {
             };
         }
         (self.by_daemon, self.stale) = (true, true);
+        let draft = matches!(reply, HomeReply::Draft { .. });
+        let part = if draft { Which::Prompt } else { part };
         let cx = self.cx(part);
         let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
+        if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
+            self.return_to_prompt();
+            return;
+        }
         if let Did::And(Then::Say(words)) = did {
             self.say(words, self.ms + READ);
             self.keep_focus();
@@ -1555,6 +1561,7 @@ fn only_words(from: &FromDaemon) -> bool {
         gone,
         chapters,
         closed: None,
+        recently_closed: None,
         summaries: None,
         settings: None,
         needs: None,

@@ -1524,6 +1524,16 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
+        self.attach_launch(id, req, None, None).await
+    }
+
+    pub(crate) async fn attach_launch(
+        &self,
+        id: &str,
+        req: AttachTaskRequest,
+        launch: Option<vapor_proto::dispatch::Launched>,
+        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+    ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
         let route = self
             .registration_route(&req.session_id, &req.account_id, now)
@@ -1562,7 +1572,16 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            let attached = store.attach_registered(&id, &req, Some(state.host_id()), route, now);
+            let attached = store
+                .attach_registered(
+                    &id,
+                    &req,
+                    Some(state.host_id()),
+                    route,
+                    now,
+                    launch.as_ref(),
+                )
+                .map(|task| store.keep_options(task, options));
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -1590,6 +1609,14 @@ impl DaemonState {
 
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
+        self.adopt_with_options(req, None).await
+    }
+
+    pub(crate) async fn adopt_with_options(
+        &self,
+        req: AdoptSessionRequest,
+        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+    ) -> io::Result<TaskRecord> {
         self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
             .await?;
         let now = Self::now_secs();
@@ -1618,6 +1645,7 @@ impl DaemonState {
                 now,
                 title,
             );
+            let task = store.keep_options(task, options);
             let invalidated = self
                 .inner
                 .runtime

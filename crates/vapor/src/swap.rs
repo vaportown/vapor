@@ -3115,6 +3115,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     heartbeat_ticks: Cell<Option<mpsc::Receiver<u64>>>,
     inbox: Option<InboxLink>,
     on_spawn: Option<ActiveSpawnCallback>,
+    first_launch: Arc<std::sync::OnceLock<(AccountId, vapor_proto::dispatch::Launched)>>,
     session_token: Option<SessionTokenSource>,
     local_access: Option<crate::client::DaemonEndpoint>,
     approval_control: SessionApproval,
@@ -3180,6 +3181,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             heartbeat_ticks: Cell::new(None),
             inbox: None,
             on_spawn: None,
+            first_launch: Arc::default(),
             session_token: None,
             local_access: None,
             approval_control: SessionApproval::new(true),
@@ -3403,6 +3405,34 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     {
         self.on_spawn = Some(Arc::new(f));
         self
+    }
+
+    /// A registration can be retried or superseded by the conversation ID. Include the
+    /// launch in both, until the wrapper registers on another login.
+    pub(crate) fn with_launch_callback<F>(self, f: F) -> Self
+    where
+        F: Fn(
+                u32,
+                &SessionId,
+                &AccountId,
+                ProviderKind,
+                Option<&str>,
+                Option<vapor_proto::dispatch::Launched>,
+            ) + Send
+            + Sync
+            + 'static,
+    {
+        let first = Arc::clone(&self.first_launch);
+        let switched = AtomicBool::new(false);
+        self.with_active_spawn_callback(move |pid, session, login, provider, native| {
+            let launch = first.get().and_then(|(id, ran)| {
+                if id != login {
+                    switched.store(true, Ordering::Relaxed);
+                }
+                (!switched.load(Ordering::Relaxed)).then(|| ran.clone())
+            });
+            f(pid, session, login, provider, native, launch);
+        })
     }
 
     /// Where each client this session starts gets the session's token from. A client
@@ -3705,7 +3735,63 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .borrow()
             .get(&provider)
             .and_then(|kept| kept.started(provider));
-        Some(kept.unwrap_or_else(|| started.clone()))
+        let mut picked = kept.unwrap_or_else(|| started.clone());
+        // Claude may record a release without ever writing the starting effort.
+        if picked.family == started.family && picked.effort.is_none() {
+            picked.effort = started.effort;
+        }
+        Some(picked)
+    }
+
+    fn report_first(&self, login: &AccountRecord, out: &mut impl Write) {
+        use vapor_proto::home::Effort;
+        let chosen = self.chosen.borrow();
+        let wanted = self.config.started.as_ref().map(|(_, choice)| choice);
+        if wanted.is_none()
+            && self.config.resume.is_none()
+            && self.restore.is_none()
+            && chosen.model().is_none()
+            && chosen.effort().is_none()
+        {
+            return;
+        }
+        let client = model_cache::client(login.provider);
+        let model = chosen.model().unwrap_or_default();
+        let effort = Effort::ALL.into_iter().find(|level| {
+            chosen.effort() == Some(level.name())
+                || (login.provider == ProviderKind::Antigravity
+                    && model.rsplit('-').next() == Some(level.name()))
+        });
+        let older = self
+            .kept
+            .borrow()
+            .get(&login.provider)
+            .and_then(running::Kept::fallback)
+            .is_some();
+        let changed = older
+            || wanted.is_some_and(|wanted| {
+                client != wanted.family.client()
+                    || wanted.effort.is_some() && wanted.effort != effort
+                    || chosen
+                        .started(login.provider)
+                        .is_some_and(|ran| ran.family != wanted.family)
+            });
+        let launch = vapor_proto::dispatch::Launched {
+            client,
+            model: model.to_owned(),
+            effort,
+            changed,
+        };
+        if changed {
+            let _ = write!(
+                out,
+                "{} on {}.\r\n",
+                label(&launch.line()),
+                label(&login.label)
+            );
+            let _ = out.flush();
+        }
+        let _ = self.first_launch.set((login.id.clone(), launch));
     }
 
     fn continued_on(&self, login: &AccountRecord) -> String {
@@ -3769,6 +3855,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             });
         }
 
+        self.report_first(&active.account, &mut host_out);
         // Report the wrapper's own pid: it lives for the whole session, while the provider
         // child is replaced on every account switch.
         if let Some(cb) = &self.on_spawn {
@@ -15299,6 +15386,42 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         }
     }
 
+    // [sessions.options]
+    #[test]
+    fn a_claude_record_with_just_the_model_keeps_the_starting_effort() {
+        use vapor_proto::{
+            dispatch::Started,
+            home::{Effort, Family},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let login = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+        for (family, level) in [(Family::Opus, Effort::Xhigh), (Family::Fable, Effort::Max)] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.started = Some((
+                dir.path().into(),
+                Started {
+                    family,
+                    effort: Some(level),
+                },
+            ));
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let model = format!("claude-{}-5-6", family.name().to_lowercase());
+            let record = running::Kept::of(login.provider, &["--model".into(), model.clone()]);
+            runner.kept.borrow_mut().insert(login.provider, record);
+            let args = runner.build_spawn_spec(&login, true).unwrap().argv;
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--model", model.as_str()]),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--effort", level.name()]),
+                "{args:?}"
+            );
+        }
+    }
+
     #[test]
     fn every_launch_names_the_model_the_session_was_started_with() {
         use vapor_proto::{dispatch::Started, home::Family};
@@ -16397,6 +16520,44 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             has_queued_images: false,
             ttl_secs: 60,
         }
+    }
+
+    // [prompt.newest]
+    #[test]
+    fn the_first_launch_reports_the_level_the_login_could_run() {
+        use vapor_proto::home::{Client, Effort, Family};
+        let home = tempfile::tempdir().unwrap();
+        offers(home.path(), &[("codex:a", "sol", "gpt-6.2-sol", &["high"])]);
+        let login = codex_account("codex:a", "A", home.path(), false);
+        let mut config = picked_codex(home.path(), Family::Sol);
+        config.started.as_mut().unwrap().1.effort = Some(Effort::Ultra);
+        let (send, receive) = std::sync::mpsc::channel();
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
+            .with_launch_callback(move |_, _, id, _, _, launch| {
+                send.send((id.clone(), launch)).unwrap();
+            });
+        let argv = runner.build_spawn_spec(&login, true).unwrap().argv;
+        runner
+            .chosen
+            .replace(running::Kept::of(login.provider, &argv));
+        let mut tab = Vec::new();
+        runner.report_first(&login, &mut tab);
+        let callback = runner.on_spawn.as_ref().unwrap();
+        callback(
+            1,
+            &runner.config.session_id,
+            &login.id,
+            login.provider,
+            None,
+        );
+        let (id, ran) = receive.try_recv().unwrap();
+        assert_eq!(id, login.id);
+        let ran = ran.unwrap();
+        assert_eq!(ran.client, Client::Codex);
+        assert_eq!(ran.model, "gpt-6.2-sol");
+        assert_eq!(ran.effort, Some(Effort::High));
+        assert!(ran.changed);
+        assert!(String::from_utf8(tab).unwrap().contains("gpt-6.2-sol high"));
     }
 
     // [prompt.newest]

@@ -253,7 +253,14 @@ impl TaskStore {
         now_secs: u64,
     ) -> Option<TaskRecord> {
         let provider = self.tasks.get(id)?.provider;
-        self.attach_registered(id, req, host, tier.map(|tier| (provider, tier)), now_secs)
+        self.attach_registered(
+            id,
+            req,
+            host,
+            tier.map(|tier| (provider, tier)),
+            now_secs,
+            None,
+        )
     }
 
     pub(crate) fn attach_registered(
@@ -263,7 +270,9 @@ impl TaskStore {
         host: Option<&HostId>,
         route: Option<(ProviderKind, ModelTier)>,
         now_secs: u64,
+        launch: Option<&vapor_proto::dispatch::Launched>,
     ) -> Option<TaskRecord> {
+        use vapor_proto::dispatch::Launched;
         let task = self.tasks.get_mut(id)?;
         // A native resume registers before starting Claude. The first wrapper
         // owns the intent, and a retired intent must refuse a delayed wrapper.
@@ -280,6 +289,13 @@ impl TaskStore {
         // The same session registering again (after an account switch) changes whose
         // process and account it is, not what the task was last doing.
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
+        let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
+        if let Some(ran) = launch {
+            task.facets
+                .insert(Launched::FACET.into(), serde_json::json!(ran));
+        } else if !same_login {
+            task.facets.remove(Launched::FACET);
+        }
         task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
         task.account_id = Some(req.account_id.clone());
@@ -289,13 +305,16 @@ impl TaskStore {
             task.provider = provider;
             task.tier = Some(tier);
         }
-        let provider = task.provider;
-        note_conversation(
-            task,
-            provider,
-            &req.account_id,
-            req.native_session_id.as_deref(),
-        );
+        // A resume may already have registered its conversation before the child ran.
+        if launch.is_none() || !same_login || req.native_session_id.is_some() {
+            let provider = task.provider;
+            note_conversation(
+                task,
+                provider,
+                &req.account_id,
+                req.native_session_id.as_deref(),
+            );
+        }
         if let Some(block) = req
             .rex_block
             .as_deref()
@@ -312,6 +331,23 @@ impl TaskStore {
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
         Some(task.clone())
+    }
+
+    /// Update the same record under the registration lock. A claim before the first
+    /// spawn, or a wrapper that predates this field, leaves the last settings intact.
+    pub(crate) fn keep_options(
+        &mut self,
+        mut task: TaskRecord,
+        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+    ) -> TaskRecord {
+        if let Some(options) = options {
+            task.facets.insert(
+                vapor_providers::session_options::FACET.into(),
+                serde_json::json!(options),
+            );
+            self.upsert(task.clone());
+        }
+        task
     }
 
     /// Adoption keeps the automatic topic of the same wrapper.
