@@ -109,7 +109,7 @@ pub fn classify_lines(
 /// usage, pay-as-you-go, billing, overage, buying or a plan upgrade. Broad on purpose: they
 /// are only looked for in the choices of a menu, where a false match costs an automated
 /// key, and a miss could cost money.
-const PAID_USAGE_STEMS: [&str; 12] = [
+const PAID_USAGE_STEMS: [&str; 13] = [
     "credit",
     "upgrade",
     "extra usage",
@@ -117,6 +117,7 @@ const PAID_USAGE_STEMS: [&str; 12] = [
     "pay-as-you-go",
     "pay as you go",
     "billing",
+    "monthly spend limit",
     "overage",
     "purchase",
     "buy ",
@@ -171,6 +172,12 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     if crate::account_copy::read(lines, None).is_some() {
         return false;
     }
+    // Claude's reset timer says "esc to cancel". Only rows below its live
+    // editor can be choices, even if the conversation contains a numbered list.
+    let lines = match claude_screen::composer_with_status(lines) {
+        Some((editor, status)) if editor.limit_notice => status,
+        _ => lines,
+    };
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
         return false;
     };
@@ -1595,6 +1602,59 @@ mod tests {
             HINT,
         ]));
         assert!(offers_paid_usage_lines(&long));
+    }
+
+    /// Claude's "esc to cancel" stops the wait. It cannot select anything in
+    /// an earlier request, a numbered reply, or a previous offer of credits.
+    #[test]
+    fn words_above_the_editor_of_a_waiting_session_are_no_paid_choices() {
+        for said in [
+            &["❯ Upgrade the dependencies and run the tests."][..],
+            &[
+                "⏺ Next steps:",
+                "  1. Upgrade the parser",
+                "  2. Fix the billing page",
+            ],
+            &[
+                "❯ Go on.",
+                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
+                "     /usage-credits to finish what you’re working on.",
+            ],
+            &[
+                "  ❯ 1. Wait for limit to reset",
+                "    2. Adjust monthly spend limit: remove limit",
+            ],
+        ] {
+            let rows: Vec<String> = said
+                .iter()
+                .chain(&[
+                    "",
+                    "∷ Usage limit reached · set to continue automatically at 1:45pm",
+                    "",
+                    RULE,
+                    "❯ ",
+                    RULE,
+                    "  ⚠ Usage limit reached · limit resets 1:45pm",
+                    "    Continuing automatically at 1:45pm · esc to cancel · /usage-credits to continue now",
+                    "",
+                    "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+                ])
+                .map(|row| (*row).to_string())
+                .collect();
+            assert_eq!(
+                classify_claude_code_lines(&rows),
+                ClaudeCodeState::ClientResetWait
+            );
+            assert!(!offers_paid_usage_lines(&rows), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_paid_choice_below_a_waiting_editor_still_blocks_input() {
+        let mut screen = feed_screen(18, 80, crate::samples::CLAUDE_LIMIT_WAIT);
+        assert!(!offers_paid_usage(&screen));
+        screen.feed("\r\n  ❯ 1. Adjust monthly spend\r\n       limit: remove limit".as_bytes());
+        assert!(offers_paid_usage(&screen));
     }
 
     #[test]

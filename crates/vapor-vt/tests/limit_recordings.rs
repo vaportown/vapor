@@ -206,6 +206,11 @@ fn a_reset_wait_ends_without_spending_credits() {
         let screen = replay(&bytes[..at]);
         assert_eq!(classify_claude_code(&screen), state, "byte {at}");
         assert_eq!(
+            offers_paid_usage(&screen),
+            state == LimitDialog,
+            "byte {at}"
+        );
+        assert_eq!(
             screen
                 .claude_limit_notice()
                 .map(|notice| notice.using_credits()),

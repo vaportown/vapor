@@ -733,7 +733,7 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     composer_with_status(lines).map(|(editor, _)| editor)
 }
 
-fn composer_with_status(lines: &[String]) -> Option<(Composer, &[String])> {
+pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[String])> {
     let (top, bottom, last) = composer_bounds(lines)?;
     let status = &lines[bottom + 1..=last];
     let status_limit_notice = status.first().is_some_and(|l| limit_notice(l));
@@ -830,7 +830,7 @@ fn limit_choice(line: &str) -> Option<(LimitChoice, Option<usize>)> {
     })
 }
 
-/// The first stop choice identifies Claude's limit menu even on plans without
+/// The first wait choice identifies Claude's limit menu even on plans without
 /// automatic continuation. Only read the final numbered menu and its key hints.
 pub(crate) fn model_limit_menu(lines: &[String]) -> bool {
     model_limit_parts(lines).is_some()
@@ -968,7 +968,10 @@ fn is_limit_menu_hint(footer: &[String]) -> bool {
 
 /// The heading above Claude's limit choices and, when available, the way to wait here.
 fn model_limit_parts(lines: &[String]) -> Option<(&[String], Option<LimitMenu>)> {
-    const STOP: &str = "Stop and wait for limit to reset";
+    const STOP: [&str; 2] = [
+        "Stop and wait for limit to reset",
+        "Wait for limit to reset",
+    ];
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     // Only the footer and its adjacent choices matter. A small window can wrap each label
     // across several physical rows or clip the refusal above.
@@ -1002,7 +1005,9 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], Option<LimitMenu>)>
         return None;
     };
     let selected = choices.iter().position(|choice| choice.selected)?;
-    if !eq_norm_compact_rows(&[first.label.as_str()], STOP)
+    if !STOP
+        .iter()
+        .any(|label| eq_norm_compact_rows(&[first.label.as_str()], label))
         || choices.iter().any(|choice| choice.column != first.column)
         || choices.iter().filter(|choice| choice.selected).count() != 1
     {
@@ -2019,6 +2024,23 @@ mod tests {
         );
         rows[3] = "    2. Wait here, then continue automatically shortly".into();
         assert!(model_limit_menu(&rows));
+        assert_eq!(limit_menu(&rows), None);
+    }
+
+    #[test]
+    fn the_question_about_the_monthly_spend_limit_sells_usage() {
+        // Claude Code 2.1.357 asks this when paid usage reaches the limit for the month.
+        let rows = screen(&[
+            "  ❯ 1. Wait for limit to reset",
+            "    2. Adjust monthly spend limit: remove limit",
+            "",
+            "  enter to confirm · esc to cancel",
+        ]);
+        assert!(crate::offers_paid_usage_lines(&rows));
+        assert_eq!(
+            crate::classify_claude_code_lines(&rows),
+            crate::ClaudeCodeState::LimitDialog
+        );
         assert_eq!(limit_menu(&rows), None);
     }
 
