@@ -16,7 +16,7 @@ Vapor carries a small program called `vapor-voice`. At the first F2 it writes th
 
 ## The microphone
 
-macOS asks once whether **Rex Server** may use the microphone, because Vapor runs in a Rex pane. If you chose **Don't Allow**, open System Settings, choose Privacy & Security, then Microphone, and turn on **Rex Server**. macOS may offer to quit Rex Server. Choose **Later**, because quitting it closes your panes.
+macOS asks once whether **Rex Server** may use the microphone, because Vapor runs in a Rex pane. Choose **Allow**, then press F2 again to speak. If you chose **Don't Allow**, open System Settings, choose Privacy & Security, then Microphone, and turn on **Rex Server**. macOS may offer to quit Rex Server. Choose **Later**, because quitting it closes your panes.
 
 ## The language
 

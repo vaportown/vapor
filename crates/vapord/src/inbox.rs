@@ -572,6 +572,7 @@ impl DaemonState {
             MessageDeliveryMode::BtwSideChat if !supports_btw => MessageDeliveryMode::MainTurn,
             mode => mode,
         };
+        let uncounted = crate::missions::uncounted(self, &db, wrapper_session);
         let claimed = db
             .inbox_claim_message(wrapper_session, Self::now_secs(), |waiting, landing| {
                 // A queue and its wrappers can both outlive an upgrade. Older
@@ -580,8 +581,11 @@ impl DaemonState {
                 let mut deliverable = Vec::with_capacity(waiting.len());
                 let mut refused = Vec::new();
                 for row in waiting {
-                    if can_deliver(row.delivery_mode, readiness, supports_btw)
-                        == DeliveryDecision::Defer
+                    // A mission that may be at its limit gives no more work.
+                    let held = uncounted && row.id.starts_with("mission/");
+                    if held
+                        || can_deliver(row.delivery_mode, readiness, supports_btw)
+                            == DeliveryDecision::Defer
                     {
                         continue;
                     }

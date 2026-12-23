@@ -173,9 +173,7 @@ impl Dictation {
             self.speak(field);
             return true;
         }
-        let (Some(voice), Some(now)) = (&self.voice, self.speaking()) else {
-            return false;
-        };
+        // Also when the last words have just come, and nobody has looked yet.
         if let Some(spoken) = self.spoken.as_mut().filter(|spoken| spoken.send) {
             if key.code == Code::Esc || key.ctrl && key.code == Code::Char('c') {
                 // This takes the Enter back, and what came after it goes behind the words.
@@ -186,6 +184,9 @@ impl Dictation {
             }
             return true;
         }
+        let (Some(voice), Some(now)) = (&self.voice, self.speaking()) else {
+            return false;
+        };
         match (key.code, now.state) {
             (Code::Enter, State::Asking) if plain => voice.agree(),
             (Code::Enter, _) if plain => {
@@ -228,8 +229,8 @@ impl Dictation {
     pub fn hush(&mut self, field: &mut Field) -> bool {
         let open = self.speaking().is_some_and(|now| match now.state {
             State::Listening => true,
-            // A question of macOS takes the focus away by itself, and until somebody has answered
-            // it, no microphone opens.
+            // A question of macOS takes the focus away by itself, and no microphone opens after
+            // it before the next F2.
             State::Starting => now.note.is_none(),
             _ => false,
         });

@@ -421,6 +421,11 @@ pub(crate) async fn answer(
         ));
     }
     let row = find(state, need.clone()).await?;
+    if let Given::Text(text) = &answer
+        && let Some(say) = vapor_core::missions::unclear(&row.key, text)
+    {
+        return Err(No::new(Refusal::Failed, say));
+    }
     let Some(session) = prompt(&row) else {
         if let Some(opened) = steps::start(state, &row, &seen, &answer).await {
             return opened;

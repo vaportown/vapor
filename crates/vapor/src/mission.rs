@@ -264,10 +264,9 @@ fn edit(args: &Args<'_>, brief: Option<String>, now: Secs) -> Result<Edit, Strin
     });
     let limit = args.get("--limit").map(|fuel| match fuel {
         "off" => Ok(Limit::Off),
-        fuel => match fuel.replace(',', "").parse() {
-            Ok(fuel) => Ok(Limit::Fuel(fuel)),
-            Err(_) => Err("Write --limit as a number of fuel, such as 500, or off."),
-        },
+        fuel => Limit::read(fuel)
+            .map(Limit::Fuel)
+            .ok_or("Write --limit as a whole number of fuel, such as 500 or 1,500, or off."),
     });
     Ok(Edit {
         title: args.get("--title").map(Into::into),
