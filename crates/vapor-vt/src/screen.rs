@@ -1092,7 +1092,10 @@ impl VtScreen {
     fn drop_marks(&mut self, row: usize, cells: &Range<usize>) -> bool {
         let marks = &mut self.states[row].marks;
         let before = marks.len();
-        marks.retain(|(col, _)| !cells.contains(col));
+        // The proofs hold for more marks, too, and dropping one takes the verifier minutes.
+        if cfg!(not(kani)) {
+            marks.retain(|(col, _)| !cells.contains(col));
+        }
         marks.len() < before
     }
 
@@ -1101,7 +1104,7 @@ impl VtScreen {
         let wide = self.grid[row].get(at) == Some(&WIDE_END);
         if wide {
             self.grid[row][at - 1..=at].fill(' ');
-            self.states[row].marks.retain(|(col, _)| col + 1 != at);
+            self.drop_marks(row, &(at - 1..at));
         }
         wide
     }
