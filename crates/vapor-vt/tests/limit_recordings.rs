@@ -437,3 +437,36 @@ fn antigravitys_own_words_for_a_refusal_are_a_limit_too() {
         assert!(screen.antigravity_limit().is_none());
     }
 }
+
+/// An account without auto mode shows its model alone, and the keys leave the last row with
+/// the first letter.
+#[test]
+fn antigravity_is_read_without_a_mode_beside_its_model() {
+    let agy = ProviderKind::Antigravity;
+    let claude = include_bytes!("fixtures/limits/agy-claude-model.raw");
+    let quota = include_bytes!("fixtures/limits/agy-quota.raw");
+    let typed = include_bytes!("fixtures/limits/agy-quota-typed.raw");
+    let pro = include_bytes!("fixtures/limits/agy-quota-pro.raw");
+    for (bytes, at) in [(&claude[..], 4_817), (&quota[..], 4_808)] {
+        assert_eq!(
+            classify_antigravity(&replay(&bytes[..at])),
+            AntigravityState::WorkspaceTrustDialog,
+            "byte {at}"
+        );
+    }
+    let sentence = "Continue where you left off.";
+    for (bytes, at, text) in [
+        (&claude[..], 6_574, "Do the small task."),
+        (&quota[..], 10_157, sentence),
+        (&typed[..], 10_128, sentence),
+        (&pro[..], 10_178, sentence),
+    ] {
+        let screen = replay(&bytes[..at]);
+        assert!(shows_draft(agy, &screen), "byte {at}");
+        assert_eq!(
+            prompt_echo(agy, &screen, text),
+            Some(PromptEcho::Complete),
+            "byte {at}"
+        );
+    }
+}

@@ -1259,6 +1259,10 @@ mod tests {
         for text in [
             frame.clone(),
             frame.replace("Claude Opus 5.5", "Gemini 4 Carbon"),
+            frame.replace(
+                "Claude Opus 5.5 · medium",
+                "auto · Claude Opus 5.5 · medium",
+            ),
             // Another plan, with another offer.
             frame
                 .replace("Google AI Pro", "Google AI Plus")
