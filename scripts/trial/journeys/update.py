@@ -44,9 +44,14 @@ def sessions_go_on(home):
     asks = me.session("asks", "Clean up")
     idle = [me.session(client, "Say hello", client) for client in ("codex", "agy")]
     every = [writer, asks, *idle]
-    me.has(*every)
+
+    def well():
+        me.has(*every)
+        found = sum(line.startswith("session-") for line in home.vapor("sessions").splitlines())
+        home.check(found == len(every), f"`vapor sessions` names {found} sessions")
+    well()
     screen = me.update()
-    me.has(*every)
+    well()
     screen.sees("Waiting for you to approve a command", "Open")
     screen.picture("updated")
     screen.tap("Open")
@@ -54,23 +59,88 @@ def sessions_go_on(home):
     home.app.key("enter")
     asks.tab.sees("Cleaned.")
     me.moved(*idle)
-    me.has(*every)
+    well()
     screen.end()
     me.go_back()
-    me.has(*every)
-    me.update().picture("updated-again")
-    me.has(*every)
+    well()
+    screen = me.update()
+    screen.picture("updated-again")
+    well()
+    screen.type("Say goodbye")
+    screen.key("enter")
+    home.client("Say goodbye", 40)
+    screen.sees("Say goodbye", "4 done")
+    screen.picture("a-new-session")
     me.over(*every)
     me.all_well()
 
 
-@journey("approvals.off", "limit.switch", "sessions.reopen", limit=290)
+@journey("sessions.reopen", limit=290)
+def rex_quits(home):
+    """With session recovery on, Rex quits after the update and starts again. Each session comes back once, in its own tab, also one
+    that still ran the old version."""
+    home.approvals("off")
+    home.plan(**{"Say hello": [["say", "Hello."], ["wait"]], "Write the text": [["work", 1], ["say", "The first page stands."], ["did", "read", "notes.txt"], ["work", 600]]})
+    me = Person(home)
+    rule = next(line for line in home.vapor("rex", "recovery", "on", "--continue").splitlines() if line.startswith("rex.set"))
+    settings = home.root / ".config/rex/init.lua"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(rule + "\n")
+    home.run("rex", "config", "reload")
+    app, tabs, every = home.app, [], []
+    group = app.call("session.create", label="Mine")["session_id"]
+    for client, prompt in (("claude", "Say hello"), ("codex", "Say hello"), ("agy", "Say hello"), ("claude", "Write the text")):
+        # The person's own shell, because Rex remembers only what runs in its pane directly.
+        before = {c["pid"] for c in home.clients()}
+        shell = {"flavor": "com.superlogical.terminal.shell", "options": {"cwd": str(home.root / "work"), "login": False}}
+        tabs.append((group, app.call("session.new_window", session_id=group, window_label=client, layout={"block": shell})["window_id"]))
+        app.show(*tabs[-1])
+        until(lambda: app.text().strip(), "the shell says nothing")
+        app.type(f"vapor {client}")
+        app.key("enter")
+        new = until(lambda: next((c for c in home.clients() if c["pid"] not in before), None), lambda: f"{client} doesn't start: {app.text()[-300:]}", 40)
+        time.sleep(1)
+        app.type(prompt)
+        app.key("enter")
+        until(lambda: any(call["pid"] == new["pid"] for call in home.calls("prompt")), f"{client} didn't get its prompt")
+        every.append(Session(client, None, new))
+    screen = me.update()
+    home.check("Session recovery: on" in home.vapor("rex", "status"), "session recovery is off after the update")
+    me.moved(*every[:3])
+    me.has(*every)
+    screen.end()
+    saved = home.root / ".local/state/vapor/rex-recovery"
+    until(lambda: sum(len(file.name) == 36 for file in saved.iterdir()) == 4, lambda: f"not every session can come back: {sorted(file.name for file in saved.iterdir())}", 60)
+    was = {c["id"]: c["session"] for c in home.clients()}
+    home.run("rex", "server", "stop")
+    until(lambda: not home.clients(), "clients live on without Rex")
+    home.stop("rex")
+    typed = len(home.calls("prompt"))
+    home.start_rex()
+    began = time.monotonic()
+    for tab in tabs:
+        home.app.show(*tab)
+    until(lambda: {c["id"] for c in home.clients()} >= set(was), lambda: f"these came back: {[(c['client'], c['first']) for c in home.clients()]}. In front: {home.app.text()[-300:]}", 60)
+    home.say(f"all are back after {time.monotonic() - began:.1f} s")
+    now = home.clients()
+    home.check(sorted((c["id"], c["session"]) for c in now) == sorted(was.items()), f"these were there: {was}. These came back: {[(c['id'], c['session']) for c in now]}")
+    me.has(*(Session(c["client"], None, c) for c in now))
+    screen = me.open()
+    screen.sees("Write the text", "Say hello")
+    screen.picture("after-rex")
+    home.say("typed by Vapor after that:", [call["prompt"] for call in home.calls("prompt")[typed:]])
+    me.all_well()
+
+
+@journey("approvals.off", "limit.other-client", "limit.switch", "sessions.reopen", limit=290)
 def other_sessions(home):
-    """One session has no automatic approvals, one is at its limit, one has a program in the background, and one is over."""
+    """One session has no automatic approvals, one is at its limit, one has a program in the background, and one is over. After the
+    update another one reaches its limit."""
     home.approvals("auto")
     home.plan(**{
         "Clean up": [["run", "rm -rf build", "Remove the old build"], ["say", "Cleaned."], ["wait"]],
         "Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 7200]],
+        "Paint the wall": [["work", 1], ["say", "The first coat is on."], ["limit", 7200]],
         "Serve the page": [["shell", "nohup sleep 900 >/dev/null 2>&1 & echo $!"], ["say", "It runs."], ["wait"]],
         "Say goodbye": [["say", "Goodbye."], ["wait"]]})
     me = Person(home, clients=("claude", "codex"))
@@ -97,10 +167,31 @@ def other_sessions(home):
     mine.tab.sees("Cleaned.")
     me.moved(mine, server)
     os.kill(server_pid, 0)  # It would fail if the program were gone.
-    ben = home.login("codex", "ben@example.com", ".codex-ben")
-    home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
-    until(lambda: any(c["session"] == full.id and c["pid"] != full.pid for c in home.clients()), lambda: f"the session at its limit doesn't go on: {full.tab.text()[-300:]}", 60)
-    full.tab.picture("goes-on")
+
+    def goes_on(session):
+        """The new client of a session that was at its limit, once the old one is gone."""
+        def found():
+            its = [c for c in home.clients() if c["session"] == session.id]
+            return its[0] if len(its) == 1 and its[0]["pid"] != session.pid else None
+        client = until(found, lambda: f"{session.name} doesn't go on: {session.tab.text()[-300:]}", 90)
+        session.tab.picture(f"goes-on-{session.name}")
+        return client
+    # The only login of its client has no room, so this one goes on in another client.
+    home.check(goes_on(full)["client"] == "claude", "the session at its limit goes on in its own client, which has no room")
+    # With a second login, a session goes on in its own client, with its conversation, and still without automatic approvals.
+    bea = home.login("claude", "bea@example.com", ".claude-bea")
+    home.vapor("harness", "add", "--id", "claude:bea", "--label", "Bea", "--email", "bea@example.com", "--provider", "claude", "--config-dir", str(bea))
+    its = me.client(mine)["id"]
+    mine.tab.type("Paint the wall")
+    mine.tab.key("enter")
+    now = goes_on(mine)
+    home.check((now["client"], now["login"], now["id"]) == ("claude", "bea@example.com", its), f"it goes on in {now['client']} as {now['login']}, with the conversation {now['id']} and not {its}")
+    mine = Session("mine", mine.tab, now)
+    home.tell(mine.id, "steps", steps=[["run", "rm -rf dist", "Remove the old files"], ["say", "The files are gone."], ["wait"]])
+    screen.sees("rm -rf dist", "Allow once")
+    screen.tap("Allow once")
+    mine.tab.sees("The files are gone.")
+    home.check(not [call for call in home.calls("manager turn") if "whether Vapor approves a coding agent" in call["prompt"]], "a judge looked at the request of a session with approvals off")
     screen.key("ctrl+f")
     screen.tap("Closed")
     screen.sees("Say goodbye")
@@ -264,6 +355,8 @@ def settings(home):
     home.vapor("harness", "add", "--id", "claude:bea", "--label", "Bea", "--email", "bea@example.com", "--provider", "claude", "--config-dir", str(bea))
     home.vapor("harness", "hold", "claude:bea", "--reason", "Kept for the talk")
     me.act_old("/v1/history/auto-summaries", action="on", source="claude", daily_fuel=20, turn_fuel=1)
+    waits = home.vapor("notification", "ls")
+    home.check(waits.startswith('{"needs_you":0'), f"nothing waits, and `vapor notification ls` begins with {waits[:60]}")
     screen = me.update()
 
     def kept():
@@ -381,6 +474,21 @@ def missions(home):
     home.check(not ran, f"a mission started by itself: {ran[:2]}")
     home.act(do="mission", id="cake", act="resume")
     until(lambda: now_missions(me)["cake"][0] == "resting", lambda: f"a resumed mission is {now_missions(me)['cake']}")
+
+    # The first hour: a new mission starts, pauses, and ends as the person says.
+    screen.type("Keep the suite green")
+    screen.key("tab")
+    screen.tap("Mission")
+    screen.key("enter")
+    screen.sees("2 missions active", "Keep the suite green")
+    new = next(name for name, (_, _, mission) in now_missions(me).items() if mission["title"] == "Keep the suite green")
+    until(lambda: home.calls("manager turn"), "no manager looks at the new mission", 90)
+    home.act(do="mission", id=new, act="pause")
+    until(lambda: now_missions(me)[new][0] == "paused", lambda: f"after “Pause” it is {now_missions(me)[new]}")
+    screen.picture("a-new-mission")
+    home.act(do="mission", id=new, act="archive")
+    until(lambda: new not in now_missions(me) or now_missions(me)[new][0] == "archived", lambda: f"after “Archive” it is {now_missions(me)[new]}")
+    home.check(all("Keep the suite green" in call["prompt"] for call in home.calls("manager turn")), "a manager looked at a mission from the old version")
     me.all_well()
 
 
@@ -468,6 +576,9 @@ def missions_at_work(home):
     for name, words in (("gate", "The gate is sanded."), ("gate", "Answer: crimson"), ("fence", "The posts stand."), ("fence", "Answer: birch"),
                         ("page", "The page is written."), ("roof", "The roof is tight.")):
         home.check(len(lines(name, words)) == 1, f"“{words}” stands in the log of “{name}” {len(lines(name, words))} times")
+    state, line, _ = now_missions(me)["roof"]
+    home.check(state == "paused" and "previous version" in line, f"a mission whose session ended in the old version is {state} with “{line}”")
+    home.check("brief changed" not in line, f"nobody changed the brief of this mission, and Vapor says: {line}", finding="38 of the rehearsal")
     passes = [call["prompt"][:40] for call in home.calls("prompt") if "Mission: " in call["prompt"]]
     home.check(len(passes) == 4, f"four missions had one session each, and these started: {passes}")
     screen.picture("missions-in-the-end")
