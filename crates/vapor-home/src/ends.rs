@@ -248,19 +248,22 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
 /// Why Enter would start nothing.
 fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<Token> {
     let why = picker::refusal(pick, home, cx)?;
-    Some(in_short(why, pick, home, cx))
+    Some(in_short(&why, pick, home, cx))
 }
 
-/// Where the sentence doesn't fit, `Opus: back at 6pm`.
-fn in_short(why: impl Into<String>, pick: &Pick, home: &Home, cx: &Cx) -> Token {
-    let why = Token::new(Tone::Caution, why);
+/// Two sentences, then only the first one, and then `Opus: back at 6pm`.
+fn in_short(why: &str, pick: &Pick, home: &Home, cx: &Cx) -> Token {
+    let mut words = Token::new(Tone::Caution, why);
+    if let Some((first, _)) = why.split_once(". ") {
+        words = words.or(55, format!("{first}."));
+    }
     let wanted = pick.wanted(home).target;
     match picker::away(wanted, home, cx) {
         Some(back) => {
             let name = Word::Target(wanted).text();
-            why.or(60, format!("{name}: {back}")).or(70, back)
+            words.or(60, format!("{name}: {back}")).or(70, back)
         }
-        None => why.or(70, ""),
+        None => words.or(70, ""),
     }
 }
 
@@ -443,7 +446,7 @@ pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
 pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
     // In a tall pane it stands beside the folder.
     let less = picker::less(pick, home).filter(|_| !cx.tall);
-    let less = less.map(|why| in_short(why, pick, home, cx));
+    let less = less.map(|why| in_short(&why, pick, home, cx));
     let left = match refusal(pick, home, cx).or(less) {
         Some(why) => vec![why],
         None => written_out(&pick.choice(home), home),
