@@ -72,7 +72,7 @@ pub struct Queue {
     at: Option<(String, String)>,
     index: usize,
     /// Which of the item's choices is highlighted, once the person has moved.
-    on: Option<usize>,
+    on: Option<Choice>,
     /// The ticked answers of each version of an item.
     ticked: HashMap<(String, String), Vec<usize>>,
     /// The person reads the item by itself. This is the row with the highlight, or the number
@@ -114,7 +114,7 @@ pub struct Queue {
 struct Place {
     version: (String, String),
     from: String,
-    on: Option<usize>,
+    choice: Option<Choice>,
     page: Option<(usize, u16)>,
     writing: bool,
     open: bool,
@@ -135,7 +135,7 @@ struct Sent {
 }
 
 /// What the person can do with an item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Choice {
     /// Reads the request by itself. It has so many rows.
     ShowAll(usize),
@@ -149,6 +149,13 @@ enum Choice {
     Open,
 }
 
+impl Choice {
+    /// Another width gives a request another number of rows.
+    fn is(self, other: Self) -> bool {
+        self == other || matches!((self, other), (Self::ShowAll(_), Self::ShowAll(_)))
+    }
+}
+
 /// An item as it is on screen.
 struct Shown<'a> {
     need: &'a Need,
@@ -157,7 +164,8 @@ struct Shown<'a> {
     /// Only the first rows of it stand here.
     cut: bool,
     choices: Vec<Choice>,
-    /// The highlighted choice. An item that needs care has none until the person moves.
+    /// The highlighted choice. An item that needs care has none until the person moves, and so
+    /// has one that Vapor couldn't check.
     on: Option<usize>,
 }
 
@@ -839,9 +847,12 @@ impl Queue {
                 shown.choices = choices(need, Some(long));
             }
         }
-        let first = (!need.care || !matches!(shown.choices[0], Choice::Answer(_))).then_some(0);
-        let last = shown.choices.len() - 1;
-        shown.on = self.on.map(|on| on.min(last)).or(first);
+        let free = !need.care && !need.unchecked;
+        let first = (free || !matches!(shown.choices[0], Choice::Answer(_))).then_some(0);
+        // Another width can offer other choices, and then the same place is another answer.
+        let mut places = shown.choices.iter();
+        let on = self.on.and_then(|on| places.position(|c| c.is(on)));
+        shown.on = on.or(first);
         shown
     }
 
@@ -1516,7 +1527,7 @@ impl Part for Queue {
             return Did::Letter(Some(then));
         }
         let last = shown.choices.len() - 1;
-        let to = |on: usize| (Some(on.min(last)), false);
+        let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
         let before = shown.on.map_or(0, |on| on.saturating_sub(1));
         match (key.code, self.reads(&shown, cx)) {
             // The loop holds back Enter alone while an item is new, so no other key may do this.
@@ -1590,7 +1601,7 @@ impl Part for Queue {
             if self.page.is_some() {
                 self.page = Some((shown.text.len(), cx.width));
             }
-            self.on = Some(on);
+            self.on = Some(shown.choices[on]);
             // A tap opens the field, and only Enter sends what is in it.
             self.writing = shown.choices[on] == Choice::Write;
             if self.writing {
@@ -1631,8 +1642,7 @@ impl Part for Queue {
                 if !self.is_at(need) {
                     self.stand(index, home, cx);
                 }
-                let choices = self.shown(need, home, &under(cx)).choices;
-                self.on = choices.iter().position(|c| *c == Choice::Write);
+                self.on = Some(Choice::Write);
                 self.writing = true;
                 return Did::Done;
             }
@@ -1707,7 +1717,11 @@ impl Part for Queue {
         self.hear(home, &under(cx));
         let needs = &home.needs;
         self.ends = needs.iter().filter_map(|need| need.until).collect();
-        self.later.retain(|v| needs.iter().any(|n| is(n, v)));
+        // Once the daemon has them last too, its order counts, with what other screens put off.
+        let here = |need: &&Need| self.later.iter().any(|v| is(need, v));
+        let last: Vec<_> = needs.iter().rev().take_while(here).map(version).collect();
+        self.later
+            .retain(|v| !last.contains(v) && needs.iter().any(|n| is(n, v)));
         self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
         let is_of = |need: &Need, rows: &str| {
             let width = rows.strip_prefix(&key(need));
@@ -1852,7 +1866,7 @@ impl Part for Queue {
             .map(|at| Place {
                 version: at.clone(),
                 from: self.from.clone(),
-                on: self.on,
+                choice: self.on,
                 page: self.page,
                 writing: self.writing,
                 open: self.open,
@@ -1875,7 +1889,7 @@ impl Part for Queue {
             if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take()) {
                 self.at = Some(place.version);
                 self.from = place.from;
-                self.on = place.on;
+                self.on = place.choice;
                 self.page = place.page;
                 self.writing = place.writing;
                 self.open = place.open;
