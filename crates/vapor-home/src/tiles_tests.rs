@@ -216,7 +216,7 @@ fn the_preview_has_the_chapters_and_the_whole_record() {
         text(&rows)[..13],
         [
             "● Fix the flaky upload test  2m",
-            "Opus high   /src/vapor",
+            "Opus high   Claude B 43% left   /src/vapor   fix-upload-lock",
             "",
             " 2:40pm  Fix the race",
             "The retry starts before the lock is released.",
@@ -451,6 +451,29 @@ fn facts_break_between_each_other() {
 }
 
 #[test]
+fn the_facts_name_the_login_and_what_it_has_left() {
+    let mut home = busy();
+    let session = session(SessionState::Working);
+    let rows = |home: &Home, width| text(&facts(&session, home, width));
+    let wide = ["Opus high   Claude B 43% left   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&home, 79), wide);
+    let narrow = [
+        "Opus high   Claude B 43% left   /src/vapor",
+        "fix-upload-lock",
+    ];
+    assert_eq!(rows(&home, 45), narrow);
+    // Nothing has read its usage yet.
+    for login in &mut home.usage.logins {
+        login.windows.clear();
+    }
+    let unread = ["Opus high   Claude B   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&home, 79), unread);
+    home.usage.logins.clear();
+    let removed = ["Opus high   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&home, 79), removed);
+}
+
+#[test]
 fn a_folder_of_the_person_starts_with_a_tilde() {
     let home = vapor_os::paths::local_client_home().unwrap();
     assert_eq!(folder(home.join("src").to_str().unwrap()), "~/src");
@@ -464,6 +487,8 @@ fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
     let new = Session {
         title: title.into(),
         summary: String::new(),
+        login: None,
+        branch: None,
         ..session(SessionState::Working)
     };
     let rows = text(&preview(&new, None, &[], &busy(), &cx(60, 40)));

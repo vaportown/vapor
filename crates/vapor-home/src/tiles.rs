@@ -529,10 +529,17 @@ pub(crate) fn folder(path: &str) -> String {
     short(path, home.as_deref().and_then(Path::to_str))
 }
 
-/// What runs the session, and where. `home` will name its login, as soon as a session says
-/// which one it has.
-pub(crate) fn facts(session: &Session, _home: &Home, width: usize) -> Vec<Line> {
-    in_rows([model(session), folder(&session.folder)], width)
+/// What runs the session, on which login and how much that has left, and where.
+pub(crate) fn facts(session: &Session, home: &Home, width: usize) -> Vec<Line> {
+    let mut logins = home.usage.logins.iter();
+    let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
+    let login = login.map(|login| match login.windows.first() {
+        Some(window) => format!("{} {}% left", login.name, window.left),
+        None => login.name.clone(),
+    });
+    let place = [Some(folder(&session.folder)), session.branch.clone()];
+    let facts = [Some(model(session)), login].into_iter().chain(place);
+    in_rows(facts.flatten(), width)
 }
 
 /// Short facts, three cells apart, in as few rows as fit. None of them breaks in two.
