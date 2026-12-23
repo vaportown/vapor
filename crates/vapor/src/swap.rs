@@ -4378,7 +4378,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
                 // Nothing was cut off after an answer, even one from before this client. Only
                 // the request that this client was started with can still be missing in its file.
-                let finished = completed.is_some() || (was_answered && launch_request.is_none());
+                let finished = completed.is_some()
+                    || (was_answered
+                        && launch_request.is_none()
+                        && !vapor_proto::off("old-answer"));
                 if codex_limit
                     && transcript_failure_id.is_none()
                     && let Some(observed) = &mut limit.codex_limit

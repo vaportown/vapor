@@ -60,6 +60,12 @@ struct State {
 /// second happens only if the caller doesn't `wait`. `UnexpectedEof` says that the last row
 /// is unfinished.
 pub(super) fn read(provider: ProviderKind, path: &Path, wait: bool) -> io::Result<String> {
+    if vapor_proto::off("whole-file") {
+        let (tail, whole) = crate::interrupted::read_tail_window(path, 2 * 1024 * 1024)?;
+        let mut state = State::new(provider);
+        (tail.lines().filter(|_| whole)).for_each(|line| state.kept.push(line));
+        return Ok(state.kept.text());
+    }
     let followed = followed(provider, path);
     let mut state = if wait {
         followed
@@ -76,7 +82,14 @@ pub(super) fn read(provider: ProviderKind, path: &Path, wait: bool) -> io::Resul
             Err(TryLockError::WouldBlock) => return Err(ErrorKind::WouldBlock.into()),
         }
     };
-    if let Some(text) = state.look(path, if wait { u64::MAX } else { AT_ONCE })? {
+    if let Some(text) = state.look(
+        path,
+        if wait || vapor_proto::off("elsewhere") {
+            u64::MAX
+        } else {
+            AT_ONCE
+        },
+    )? {
         return Ok(text);
     }
     followed.reading.store(true, Ordering::Release);
@@ -178,7 +191,7 @@ impl State {
         if TranscriptRevision::read(now.path())? != *now {
             return Err(ErrorKind::WouldBlock.into());
         }
-        if self.offset != now.watermark.byte_len {
+        if self.offset != now.watermark.byte_len && !vapor_proto::off("unfinished") {
             return Err(ErrorKind::UnexpectedEof.into());
         }
         Ok(Some(self.kept.text()))
@@ -191,6 +204,9 @@ impl State {
             return Ok(false);
         };
         let (old, new) = (&seen.watermark, &now.watermark);
+        if vapor_proto::off("replaced") {
+            return Ok(new.byte_len >= self.offset);
+        }
         if old.inode != new.inode || (seen != now && new.byte_len <= old.byte_len) {
             return Ok(false);
         }

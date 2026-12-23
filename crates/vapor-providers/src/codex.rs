@@ -187,7 +187,11 @@ impl ReviewWindow {
     /// subagents stay, and so does everything new. What was said on the way goes.
     fn thin(&mut self) {
         let records = std::mem::take(&mut self.records);
-        let recent = records.len().saturating_sub(RECORD_LIMIT / 4);
+        let recent = if vapor_proto::off("thin") {
+            0
+        } else {
+            records.len().saturating_sub(RECORD_LIMIT / 4)
+        };
         let (carried, answer) = (self.carried_start, self.first_answer);
         let mut at = 0;
         // Either offset can also name the row that comes next, after the last one.
@@ -212,6 +216,9 @@ const RECORD_LIMIT: usize = 2 * 1024 * 1024;
 /// Cut a picture or a sound that stands in a record. It says nothing about what
 /// was asked or done, and a few of them outweigh the rest of a long turn.
 fn drop_media(value: &mut Value) -> bool {
+    if vapor_proto::off("pictures") {
+        return false;
+    }
     match value {
         Value::String(text) => {
             const MARK: &str = ";base64,";

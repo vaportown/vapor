@@ -1466,7 +1466,7 @@ pub(crate) fn agy_continues_handoff(tail: &str, prompt: &str) -> bool {
             Some(AgyStep::Tool) => worked = true,
             Some(AgyStep::Request(text)) => return worked && text == prompt,
             Some(AgyStep::Answer) if !worked => return false,
-            None if row["type"] == "USER_INPUT" => return false,
+            None if row["type"] == "USER_INPUT" || vapor_proto::off("agy-work") => return false,
             Some(AgyStep::Ignore | AgyStep::Answer) | None => {}
         }
     }

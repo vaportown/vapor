@@ -49,14 +49,17 @@ impl Inbox {
             {
                 let (seen, waiting): (Vec<_>, _) = std::mem::take(&mut self.0)
                     .into_iter()
-                    .partition(|message| message.given || !message.typed);
+                    .partition(|message| {
+                        message.given || !message.typed || vapor_proto::off("typed-waits")
+                    });
                 self.0 = waiting;
                 return (seen.into_iter().filter(|message| message.given))
                     .map(|message| message.text)
                     .collect();
             }
             (Some("queue-operation"), Some("enqueue"))
-                if !text.is_empty() && !is_bare_command(&text) =>
+                if !text.is_empty()
+                    && (!is_bare_command(&text) || vapor_proto::off("commands")) =>
             {
                 let typed = !from_elsewhere(&text);
                 self.0.push(Waiting {
@@ -82,7 +85,9 @@ impl Inbox {
                 self.take_out(|waiting| {
                     waiting == text
                         || body.is_some_and(|body| waiting.contains(body))
-                        || (command.as_ref()).is_some_and(|name| waiting.starts_with(name))
+                        || (command.as_ref()).is_some_and(|name| {
+                            waiting.starts_with(name) && !vapor_proto::off("commands")
+                        })
                 });
                 if arrived {
                     self.0.push(Waiting {

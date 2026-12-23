@@ -1188,6 +1188,9 @@ impl StatusTracker {
     }
 
     pub(crate) fn notice(&mut self) -> &mut Option<Status> {
+        if vapor_proto::off("notice") {
+            return &mut self.hold;
+        }
         &mut self.notice
     }
 

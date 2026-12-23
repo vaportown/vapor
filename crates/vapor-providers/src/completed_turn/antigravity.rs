@@ -60,6 +60,9 @@ impl<'a> Beside<'a> {
         let text = agy_step_text(step)?;
         // Further down, the same words are something that a tool has read.
         let new_agent = || {
+            if vapor_proto::off("agy-quoted") {
+                return text.contains("Created the following subagent");
+            }
             (text.lines().take(5)).any(|line| line.starts_with("Created the following subagent"))
         };
         let (starts, before) = match (step["type"].as_str()?, step["status"].as_str()?) {
@@ -112,7 +115,11 @@ fn agy_complete_text(step: &Value, full: Option<&str>) -> Option<String> {
         }
         // The person can take a conversation back to an earlier step. The numbers go on from
         // there, so an older row with the same or a higher number is one that was taken back.
-        if found.is_some() && time(&row).is_some() && time(&row) < time(step) {
+        if found.is_some()
+            && time(&row).is_some()
+            && time(&row) < time(step)
+            && !vapor_proto::off("agy-rewind")
+        {
             continue;
         }
         if row["step_index"].as_u64() != Some(index) {
@@ -420,12 +427,12 @@ pub fn antigravity_completed_turn(
             user_prompt.as_ref()?;
             break;
         };
-        if user_prompt.is_none()
+        if (user_prompt.is_none() || vapor_proto::off("agy-server"))
             && let Some(beside) = Beside::of(&step)
         {
             if !beside.starts {
                 heard_from.insert(beside.id.to_owned());
-            } else if !heard_from.contains(beside.id) {
+            } else if !heard_from.contains(beside.id) || vapor_proto::off("agy-news") {
                 goes_on = true;
             }
         }
@@ -487,7 +494,7 @@ pub fn antigravity_completed_turn(
         assistant_response,
         earlier_requests: Vec::new(),
         recent_turns: prior_rev,
-        has_active_background: goes_on,
+        has_active_background: goes_on && !vapor_proto::off("agy-beside"),
         has_pending_question: false,
     })
 }

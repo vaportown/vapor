@@ -102,10 +102,11 @@ impl KeptRows for Fold {
     /// The kept rows in the file's order.
     fn text(&self) -> String {
         let (jobs, waiting) = (self.jobs.running(), self.inbox.waiting());
-        let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
-            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
-            (u64::MAX, row.to_string().into())
-        });
+        let held = (!vapor_proto::off("held-row") && (!jobs.is_empty() || !waiting.is_empty()))
+            .then(|| -> Kept {
+                let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
+                (u64::MAX, row.to_string().into())
+            });
         // Where one row is kept twice, the later copy is the fuller one.
         let rows: BTreeMap<u64, &str> = (held.iter().chain(&self.last).chain(&self.work))
             .chain(self.waiting.iter().map(|(row, _)| row))
@@ -138,15 +139,19 @@ impl Fold {
             Some("user" | "system") if is_note(row) => {}
             // While a limit stands, the client adds the result of a job without a request to
             // the model. It waits for the next one, like a message in the queue.
-            Some("user") if arrived(row).is_some() => {
+            Some("user") if arrived(row).is_some() && !vapor_proto::off("job-rows") => {
                 self.open = false;
                 self.wait(row, "");
             }
             Some("user") => self.user(row, line),
-            Some("attachment") if row["attachment"]["type"] == "prompt_snapshot" => {}
+            Some("attachment")
+                if row["attachment"]["type"] == "prompt_snapshot"
+                    && !vapor_proto::off("snapshot") => {}
             Some("attachment") if request_text(row).is_some() => {
                 self.went_on(row);
-                self.requests.push(self.keep(row, true));
+                if !vapor_proto::off("added") {
+                    self.requests.push(self.keep(row, true));
+                }
             }
             Some("attachment" | "system") => self.went_on(row),
             Some("queue-operation") => self.queue(row),
@@ -245,6 +250,7 @@ impl Fold {
         match row["operation"].as_str() {
             // What leaves the queue for the agent follows in a row of its own.
             Some("enqueue" | "dequeue") => self.wait(row, text),
+            Some("remove") if vapor_proto::off("taken-back") => self.went_on(row),
             Some("remove") => self.waiting.retain(|(_, waiting)| waiting != text),
             Some("popAll") => self.waiting.clear(),
             _ => self.went_on(row),
@@ -287,6 +293,9 @@ fn is_bookkeeping(line: &str) -> bool {
 /// The client's own words on the turn that ended, or a command that the client ran without
 /// the agent, such as the menu that it opens at a limit. They answer nothing.
 fn is_note(row: &Value) -> bool {
+    if vapor_proto::off("notes") {
+        return false;
+    }
     let command = |text: String| {
         // Signing in again can end the failure that the turn ended on.
         text.starts_with("<local-command-")
@@ -348,7 +357,8 @@ fn slim(row: &Value, words: bool) -> Value {
     if matches!(
         row["subtype"].as_str(),
         Some("informational" | "local_command")
-    ) {
+    ) && !vapor_proto::off("kept-words")
+    {
         kept["content"] = row["content"].clone();
     }
     if words && row["type"] == "attachment" {

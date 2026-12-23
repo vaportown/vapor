@@ -401,7 +401,11 @@ impl TurnTail {
             // The question can lie far before these records.
             ProviderKind::Codex => (self.clipped_codex.as_ref())
                 .and_then(|revision| self.local_check().waiting(revision))
-                .unwrap_or_else(|| crate::codex::turn_status(&self.records).waiting()),
+                .unwrap_or_else(|| {
+                    let status = crate::codex::turn_status(&self.records);
+                    status.waiting()
+                        || status.has_active_background && vapor_proto::off("running-agent")
+                }),
             ProviderKind::Antigravity => false,
         }
     }
