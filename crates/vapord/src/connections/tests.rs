@@ -1,7 +1,6 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-mod initial_names;
 
 use super::*;
 use axum::body::Body;
