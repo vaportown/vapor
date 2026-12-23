@@ -6,11 +6,13 @@
 
 use super::*;
 use crate::first_run::{FirstRun, Found, Here};
+use crate::layout::What;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
 use proptest::prelude::*;
 use serde_json::Value;
+use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
 use vapor_proto::home::{Client, Refusal, Rex};
 use vapor_vt::VtScreen;
@@ -229,6 +231,74 @@ fn the_prompt_the_choice_and_the_answers_fit() {
         for words in [prompt].iter().chain(&choice).chain(&answers) {
             assert!(text.contains(words), "{words} at {cols}\n{text}");
         }
+    }
+}
+
+/// Where a tap lands that means the place with the highlight. In a text field, a tap moves the
+/// text cursor instead.
+fn finger(frame: &Frame) -> Option<(u16, u16)> {
+    let y = frame.target()?;
+    let row = &frame.rows[y];
+    let on = |what: &What| matches!(what, What::Words(_, Tone::On));
+    let button = row.spots.iter().find(|s| on(&s.what));
+    let spot = button.or_else(|| row.spots.iter().find(|s| s.tap.is_none()))?;
+    let at = (spot.x + spot.width / 2, y as u16);
+    row.cursor.is_none().then_some(at)
+}
+
+// [screen.tap]
+#[test]
+fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
+    const ROWS: u16 = 40;
+    let mut home = sample::busy();
+    home.sessions.truncate(3);
+    home.missions.truncate(2);
+    let after = |keys: &[Code]| {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(80, ROWS);
+        let home = HomeEvent::All(Box::new(home.clone()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        let mut ms = 1_000;
+        for code in keys {
+            screen.input(Input::Key(Key::plain(*code)), ms);
+            ms += 1_000;
+        }
+        screen.effects();
+        (screen, ms)
+    };
+    let shown = |screen: &mut Screen| {
+        let frame = screen.frame();
+        let text = Canvas::new(frame, ROWS, &Theme::default()).grid.text();
+        (finger(frame), text)
+    };
+    let mut paths = VecDeque::from([vec![Code::Down]]);
+    let (mut seen, mut tapped) = (HashSet::new(), HashSet::new());
+    while let Some(path) = paths.pop_front() {
+        let (mut by_key, ms) = after(&path);
+        let before = shown(&mut by_key);
+        if by_key.focus == Which::Prompt || !seen.insert(before.clone()) {
+            continue;
+        }
+        let further = |code: Code| [&path[..], &[code]].concat();
+        paths.extend([further(Code::Down), further(Code::Right)]);
+        let (Some((col, row)), text) = before else {
+            continue;
+        };
+        tapped.insert(by_key.focus);
+        let (mut by_tap, _) = after(&path);
+        by_key.input(Input::Key(Key::plain(Code::Enter)), ms);
+        by_tap.input(Input::Tap { col, row }, ms);
+        let asked = by_key.effects();
+        assert_eq!(asked, by_tap.effects(), "after {path:?}\n{text}");
+        let (key, tap) = (shown(&mut by_key), shown(&mut by_tap));
+        assert_eq!(key, tap, "after {path:?}\n{text}");
+        if asked.is_empty() {
+            paths.push_back(further(Code::Enter));
+        }
+    }
+    for which in [Which::Queue, Which::Sessions, Which::Missions] {
+        assert!(tapped.contains(&which), "{which:?} was never reached");
     }
 }
 
