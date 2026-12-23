@@ -599,8 +599,10 @@ fn newest(chapters: &[&Chapter], cx: &Cx, mark: &Mark<'_>) -> (Vec<Line>, usize)
         if column == 0 {
             title.right = vec![Piece::new(Tone::Dim, time)];
         } else {
-            let time = Piece::new(Tone::Dim, format!("{time:>7}  "));
-            title.left.insert(0, time);
+            // Two pieces, because the layout moves a row that begins with a space on both
+            // sides of its first words.
+            let time = Piece::new(Tone::Dim, format!("{time:>7}"));
+            title.left.splice(0..0, [time, Piece::new(Tone::Dim, "  ")]);
         }
         // The first one is what the session works on.
         let tone = if i == 0 { Tone::Text } else { Tone::Dim };
