@@ -7,7 +7,7 @@ use super::Banked;
 use crate::auto_claim::unattended_allowed;
 use crate::http::DEFAULT_HOLD_REASON;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 use vapor_core::ranking::{
     HELD_UNTIL, LIMIT_SEEN, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
@@ -19,7 +19,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
 };
-use vapor_providers::codex_rpc::{AUTO_CLAIM_COOLDOWN_SECS, automatic_claim_blocked};
+use vapor_providers::codex_rpc::{AUTO_CLAIM_COOLDOWN_SECS, automatic_claim_after};
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::{duplicate_readiness, signed_out_of_codex};
 
@@ -35,6 +35,8 @@ pub(super) struct Facts {
     pub trouble: BTreeMap<AccountId, String>,
     /// The free resets that a login can use.
     pub banked: BTreeMap<AccountId, Banked>,
+    /// Cooldowns start before a claim reaches the journal.
+    pub cooldowns: BTreeMap<AccountId, Secs>,
     /// A claim can change the journal before the next reading changes the meter.
     pub journal: Option<(PathBuf, Option<SystemTime>)>,
     /// What the person or a session did with a login last.
@@ -78,7 +80,9 @@ impl Facts {
             let codex = row.provider == ProviderKind::Codex;
             let claim_after = if codex && itself && !resets.is_empty() {
                 self.journal.as_ref().map_or(Secs::MAX, |(path, _)| {
-                    codex_claim_after(path, &row.id.0, now)
+                    automatic_claim_after(path, &row.id.0)
+                        .unwrap_or(Secs::MAX)
+                        .max(self.cooldowns.get(&row.id).copied().unwrap_or(0))
                 })
             } else {
                 0
@@ -173,55 +177,6 @@ impl Facts {
         let known = self.trouble.get(&row.id).cloned();
         known.or_else(|| unsure.then(|| "Vapor couldn't tell who is signed in".into()))
     }
-}
-
-/// The probe checks its cooldown first. The claim itself also waits for any
-/// previously restored window to end. Only read the times needed by Home.
-fn codex_claim_after(path: &Path, id: &str, now: Secs) -> Secs {
-    #[derive(serde::Deserialize)]
-    struct Journal {
-        #[serde(default)]
-        entries: Vec<Entry>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        account_id: String,
-        updated_at_secs: Secs,
-        restored_until_secs: Option<Secs>,
-    }
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) if raw.trim().is_empty() => return 0,
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
-        Err(_) => return Secs::MAX,
-    };
-    let Ok(journal) = serde_json::from_str::<Journal>(&raw) else {
-        return Secs::MAX;
-    };
-    let entries = journal
-        .entries
-        .iter()
-        .filter(|entry| entry.account_id == id);
-    let restored = entries
-        .clone()
-        .filter_map(|e| e.restored_until_secs)
-        .max()
-        .unwrap_or(0);
-    let first = now.max(restored);
-    if !automatic_claim_blocked(path, id, first) {
-        return first;
-    }
-    // Ask the provider at each possible end of a cooldown or an uncertain attempt.
-    let ends: BTreeSet<_> = entries
-        .flat_map(|e| {
-            [AUTO_CLAIM_COOLDOWN_SECS, 7 * 86_400]
-                .map(|wait| e.updated_at_secs.saturating_add(wait))
-        })
-        .filter(|at| *at > first)
-        .collect();
-    ends.into_iter()
-        .find(|at| !automatic_claim_blocked(path, id, *at))
-        .unwrap_or(Secs::MAX)
 }
 
 fn count(resets: &[Option<Secs>]) -> u32 {
@@ -722,7 +677,8 @@ mod tests {
         let dir = crate::TempDir::new("vapord-usage-journal");
         let path = dir.join("codex-resets.json");
         std::fs::write(&path, "{").unwrap();
-        assert_eq!(codex_claim_after(&path, "a", NOW), Secs::MAX);
+        let after = |id: &str| automatic_claim_after(&path, id).unwrap_or(Secs::MAX);
+        assert_eq!(after("a"), Secs::MAX);
         let updated = NOW - HOUR;
         for (status, wait) in [
             ("pending", 7 * DAY),
@@ -733,8 +689,8 @@ mod tests {
                 "status": status, "created_at_secs": updated, "updated_at_secs": updated
             }]});
             std::fs::write(&path, journal.to_string()).unwrap();
-            assert_eq!(codex_claim_after(&path, "a", NOW), updated + wait);
-            assert!(codex_claim_after(&path, "b", NOW) <= NOW);
+            assert_eq!(after("a"), updated + wait);
+            assert_eq!(after("b"), 0);
         }
     }
 
