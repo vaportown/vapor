@@ -458,12 +458,17 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         prober.abort();
     }
 
-    for handle in server_handles {
-        match handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => eprintln!("vapord server error: {err}"),
-            Err(err) => eprintln!("vapord server task panicked: {err}"),
+    let servers = async {
+        for handle in server_handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => eprintln!("vapord server error: {err}"),
+                Err(err) => eprintln!("vapord server task panicked: {err}"),
+            }
         }
+    };
+    if tokio::time::timeout(REQUESTS_END, servers).await.is_err() {
+        eprintln!("vapord: some requests were still open at shutdown");
     }
 
     if let Err(err) = state.persist_tasks().await {
@@ -482,11 +487,25 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         let _ = std::fs::remove_file(path);
     }
 
+    // Threads that still run may write. The system gives the lock back when the process ends.
+    std::mem::forget(profile);
     Ok(restarting)
 }
 
-#[tokio::main]
-pub async fn run_from_env() -> ExitCode {
+/// Until the next daemon starts, every session is without one. So this one doesn't wait for
+/// a usage reading, which can take most of a minute, nor for a request that wants to see it.
+const REQUESTS_END: Duration = Duration::from_secs(3);
+/// By now everything is stored. A manager that thinks needs a moment to end its client.
+const THREADS_END: Duration = Duration::from_secs(2);
+
+pub fn run_from_env() -> ExitCode {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let code = runtime.block_on(run_to_end());
+    runtime.shutdown_timeout(THREADS_END);
+    code
+}
+
+async fn run_to_end() -> ExitCode {
     let cfg = match parse_args(std::env::args().skip(1)) {
         Ok(cfg) => cfg,
         Err(err) => {

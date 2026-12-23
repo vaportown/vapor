@@ -942,6 +942,14 @@ async fn emit_event(
     State(state): State<DaemonState>,
     Json(req): Json<EmitEventRequest>,
 ) -> StatusCode {
+    // The daemon keeps the list of sessions. A session reports what happens in it, and the
+    // daemon announces what changed in the list.
+    if matches!(
+        req.event,
+        PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+    ) {
+        return StatusCode::FORBIDDEN;
+    }
     // Any local program can call this released route, so the log marks what arrives
     // here as legacy, and the session record change it causes directly keeps that mark.
     state.emit_event_as(

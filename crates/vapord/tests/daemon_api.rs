@@ -1507,8 +1507,7 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     let (dir, state) = state_with("lifecycle", &mock, &[task.clone(), other]);
     std::fs::create_dir_all(dir.join("home/src/vapor/.git")).unwrap();
     let mut rx = state.subscribe();
-    let attach_host = state.host_id().clone();
-    let (addr, handle) = spawn_test_server(state).await;
+    let (addr, handle) = spawn_test_server(state.clone()).await;
     let one = format!("/v1/tasks/{}", task.id);
 
     // 1. GET /v1/projects discovers ~/src/vapor, and says that sessions run there.
@@ -1534,7 +1533,7 @@ async fn a_session_attaches_reports_ends_and_is_dismissed_over_http() {
     let attach = AttachTaskRequest {
         native_session_id: None,
         pid: std::process::id(),
-        host_id: Some(attach_host),
+        host_id: Some(state.host_id().clone()),
         session_id: SessionId("sess-task-1".into()),
         account_id: AccountId("claude:work".into()),
         rex_block: task.rex_block.clone(),

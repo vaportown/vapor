@@ -423,7 +423,7 @@ pub fn daily_notice() {
     } else if let Some(v) = state.installed.as_deref().and_then(Version::parse) {
         state.installed = None;
         format!(
-            "Vapor {v} was installed in the background; vapord restarts into it when no session is running."
+            "Vapor {v} was installed in the background. vapord restarts into it by itself, and your sessions keep running."
         )
     } else {
         return;

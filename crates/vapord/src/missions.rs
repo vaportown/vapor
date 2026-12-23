@@ -20,8 +20,3 @@ impl DaemonState {
         crate::spawn_background(keep::keep(self.clone()))
     }
 }
-
-/// What Field still calls for the Missions before 0.8. They have no passes any more.
-pub(crate) fn authorize(_: &DaemonState, _run: &str, _capability: &str) -> Result<(), ()> {
-    Err(())
-}
