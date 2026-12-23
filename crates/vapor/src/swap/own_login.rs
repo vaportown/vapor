@@ -116,7 +116,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         router: &InputRouter,
         observed: u64,
         host_out: &mut W,
-        last_osc_status: &mut Option<(ProgramStatus, String)>,
+        last_osc_status: &mut Option<TerminalNotice>,
     ) -> Result<bool, String> {
         if active.provider == ProviderKind::Antigravity
             || router.has_draft()

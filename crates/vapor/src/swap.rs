@@ -4925,7 +4925,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut last_osc_status,
                     )?;
                 let (outcome, delivery, before_lease) = if here {
-                    let before = std::mem::take(&mut before_lease);
+                    let before = availability::Snapshot::default();
                     (WalkOutcome::Committed, SwitchDelivery::Other, before)
                 } else {
                     let (effects, _trace) = rotation.step(RotationInput::LimitDetected {
@@ -16812,7 +16812,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 }
                 let mut account = self.account.clone();
                 if full {
-                    account.usage.as_mut().unwrap().five_hour = Some(vapor_proto::UsageWindow {
+                    account.usage.as_mut().unwrap().five_hour = Some(vapor_proto::QuotaWindow {
                         used: vapor_proto::BasisPoints::FULL,
                         resets_at_secs: Some(now_secs() + 5 * 3600),
                     });
