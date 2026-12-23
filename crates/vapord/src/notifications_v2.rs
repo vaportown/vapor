@@ -76,6 +76,8 @@ const TEXT_REQUEST: &str = r#"{"answer": {"kind": "text"},
 pub(crate) struct NotificationNotes {
     seen: StdMutex<HashMap<String, Option<(Need, String)>>>,
     browser_retries: StdMutex<BTreeSet<String>>,
+    // A long poll and the clock can find the same answer at once.
+    ask_delivery: StdMutex<HashMap<String, usize>>,
     pub(crate) menus: needs::Menus,
 }
 
@@ -372,6 +374,22 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
         }
     }
     changed += withdraw_ended(state, &db)?;
+    // Let the waiting command read the answer first, including when it
+    // reconnects after an update. A stopped command leaves no reader.
+    {
+        let readers = state
+            .notifications()
+            .ask_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for row in db.pending_ask_answers(at.millis().saturating_sub(2_000))? {
+            if readers.contains_key(&row.id) {
+                continue;
+            }
+            state.queue_ask_answer(&row).map_err(|e| e.to_string())?;
+            db.finish_ask_answer(&row.id)?;
+        }
+    }
     if changed > 0 {
         wake_readers(state, &db);
     }
@@ -571,11 +589,51 @@ async fn show(State(state): State<DaemonState>, Path(id): Path<String>) -> Respo
     on_pool(state, move |_, db| Ok(found(db, &id)?.to_json())).await
 }
 
+// Dropping a cancelled request leaves the answer for its session.
+struct AskReader {
+    state: DaemonState,
+    id: String,
+}
+
+impl AskReader {
+    fn received(self) {
+        // The clock skips this question until the receipt is stored or
+        // this reader drops. A failed write leaves delivery pending.
+        let result = self
+            .state
+            .vapor_store()
+            .map_err(|e| e.to_string())
+            .and_then(|db| db.finish_ask_answer(&self.id));
+        if let Err(e) = result {
+            eprintln!("vapord: could not record delivery of an answer: {e}");
+        }
+    }
+}
+
+impl Drop for AskReader {
+    fn drop(&mut self) {
+        let mut readers = self
+            .state
+            .notifications()
+            .ask_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = readers.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                readers.remove(&self.id);
+            }
+        }
+    }
+}
+
 /// `GET /v2/notifications/<id>/answer?wait=<secs>`: the asker's long poll. Answers
 /// at once when the record is resolved, else when it resolves or the wait ends. It
-/// only reads: the clock expires requests.
+/// records receipt only for a long poll from the session that asked.
 async fn wait(
     State(state): State<DaemonState>,
+    method: axum::http::Method,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
     Path((id, verb)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -600,31 +658,59 @@ async fn wait(
         }
         Err(refused) => return refused.into_response(),
     }
+    let peer = peer.map(|p| p.0.0);
+    let mut reader = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
     let mut head = state.event_log().follow();
     loop {
         head.mark_unchanged();
         let read = {
             let (state, id) = (state.clone(), id.clone());
-            crate::blocking::run(move || -> Result<Value, Refused> {
+            let waiting = reader.is_some();
+            let poll = wait > 0 && method == axum::http::Method::GET;
+            crate::blocking::run(move || -> Result<_, Refused> {
                 let db = state.vapor_store().map_err(unavailable)?;
                 let row = found(&db, &id)?;
-                Ok(json!({
-                    "id": row.id,
-                    "state": row.life.state,
-                    "resolution": row.life.resolution,
-                    "updated": row.life.updated,
-                }))
+                let own = waiting
+                    || (poll
+                        && row.content.refs.session.as_deref().is_some_and(|session| {
+                            row.key.starts_with(&format!("session/{session}/ask/"))
+                                && from_session(&state, peer, session).is_ok()
+                        }));
+                Ok((
+                    own,
+                    json!({
+                        "id": row.id,
+                        "state": row.life.state,
+                        "resolution": row.life.resolution,
+                        "updated": row.life.updated,
+                    }),
+                ))
             })
             .await
             .map_err(unavailable)
             .and_then(|r| r)
         };
-        let value = match read {
+        let (own, value) = match read {
             Ok(value) => value,
             Err(refused) => return refused.into_response(),
         };
+        if own && reader.is_none() {
+            let mut readers = state
+                .notifications()
+                .ask_delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *readers.entry(id.clone()).or_default() += 1;
+            reader = Some(AskReader {
+                state: state.clone(),
+                id: id.clone(),
+            });
+        }
         if value["state"] == "resolved" || state.event_log().is_closing() {
+            if let Some(reader) = reader {
+                return crate::inbox::ask_answer_response(value, move || reader.received());
+            }
             return Json(value).into_response();
         }
         match tokio::time::timeout_at(deadline, head.changed()).await {
@@ -1181,6 +1267,131 @@ mod tests {
             duration_secs: 3,
         });
         assert!(rows(&state, false).is_empty());
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn retrying_a_lost_ask_shares_the_question_and_only_an_absent_reader_needs_inbox() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        let (state, record) = adopted("s1").await;
+        let db = state.vapor_store().unwrap();
+        let router = routes()
+            .layer(Extension(Writer::Person))
+            .layer(Extension(HostRule::Socket))
+            .with_state(state.clone());
+        let ask = async |req: &str, choices: &[&str]| {
+            let mut body = json!({"request_id":req, "title":"Which branch?", "session":"s1"});
+            if !choices.is_empty() {
+                body["request"] = json!({
+                    "answer":{"kind":"choice","options":choices},
+                    "actions":[{"id":"choose","label":"Choose"}],
+                    "answer_path":"mailbox",
+                });
+            }
+            let request = axum::http::Request::post("/notifications")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let reply = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let bytes = to_bytes(reply.into_body(), 65536).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            value["notification"]["id"].as_str().unwrap().to_owned()
+        };
+        let answer = |id: &str| {
+            let row = db.notification(id).unwrap().unwrap();
+            let step = Step::Answer {
+                given: Given {
+                    action: "reply".into(),
+                    value: None,
+                    text: Some("Use staging.".into()),
+                },
+                seen: Some(row.life.updated),
+            };
+            person_step(&state, &db, &row, &step)
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        };
+        let poll = async |id: &str| {
+            let request = axum::http::Request::get(format!("/notifications/{id}/answer?wait=60"))
+                .body(Body::empty())
+                .unwrap();
+            let reply = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            reply.into_body()
+        };
+        let readers = |id: &str| {
+            state
+                .notifications()
+                .ask_delivery
+                .lock()
+                .unwrap()
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+        };
+        let first = ask("a", &[]).await;
+        {
+            let pending = poll(&first);
+            tokio::pin!(pending);
+            while readers(&first) == 0 {
+                tokio::select! {
+                    _ = &mut pending => panic!("the question is still open"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            // The old command loses its connection here.
+        }
+        assert_eq!(readers(&first), 0);
+        reconcile_at_start(&state).unwrap();
+        assert_eq!(ask("b", &[]).await, first);
+        answer(&first);
+        // The read completes but nobody collects the response body.
+        drop(poll(&first).await);
+        let later = || Timestamp::from_millis(now().millis() + 30_000);
+        tick(&state, later()).unwrap();
+        tick(&state, later()).unwrap();
+        let lines = db.inbox(&record).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.contains("Which branch?"));
+        assert!(lines[0].text.contains("Use staging."));
+
+        // Two processes ask again together. Both must be waiting when the person answers.
+        let (left, right) = tokio::join!(ask("c", &[]), ask("d", &[]));
+        assert_ne!(first, left);
+        assert_eq!(left, right);
+        assert_eq!(db.needs_you_count().unwrap(), 1);
+        let replies = async { tokio::join!(poll(&left), poll(&right)) };
+        tokio::pin!(replies);
+        while readers(&left) < 2 {
+            tokio::select! {
+                _ = &mut replies => panic!("the question is still open"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        answer(&left);
+        tick(&state, later()).unwrap();
+        let (one, two) = replies.await;
+        for body in [one, two] {
+            let bytes = to_bytes(body, 65536).await.unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reply["id"], left);
+            assert_eq!(reply["resolution"]["text"], "Use staging.");
+        }
+        while readers(&left) != 0 {
+            tokio::task::yield_now().await;
+        }
+        tick(&state, later()).unwrap();
+        assert_eq!(db.inbox(&record).unwrap().len(), 1);
+
+        // The same words can offer different decisions.
+        let (one, two) = tokio::join!(
+            ask("e", &["main", "staging"]),
+            ask("f", &["main", "release"])
+        );
+        assert_ne!(one, two);
+        assert_eq!(db.needs_you_count().unwrap(), 2);
     }
 
     #[tokio::test]
