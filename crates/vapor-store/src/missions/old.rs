@@ -19,6 +19,7 @@ const DAY: u64 = 86_400;
 const IMPORT_WARNING: &str = "missions/import";
 /// The manager may rest this long. It takes a later check for the mistake of a wrong clock.
 const LATEST: u64 = 7 * DAY;
+const IMPORT_NOTE: &str = "Entries above were written for the old version.";
 const NO_DATE: &str = "It had no next date, so it is paused until you resume it.";
 const FORUM: &str = "Its brief names Vapor Forum, which is gone. Change the brief in its chat. \
                      It is paused until you resume it.";
@@ -113,6 +114,25 @@ pub(super) fn left_behind(conn: &SqliteConn, id: &str) -> Result<bool, String> {
     Ok(has_table(conn, "mission_records")? && !conn.query_cached(old, &[id.into()])?.is_empty())
 }
 
+fn prepare_imports(conn: &SqliteConn, now: Secs) -> Result<(), String> {
+    let columns = conn.query("PRAGMA table_info(_vapor_mission_imports)", &[])?;
+    if columns.is_empty() {
+        conn.exec_batch("CREATE TABLE _vapor_mission_imports(
+            id TEXT PRIMARY KEY, version TEXT NOT NULL, brief TEXT NOT NULL, imported INTEGER NOT NULL)")?;
+    } else if !columns.iter().any(|c| c.text(1) == "imported") {
+        // Earlier builds recorded the time only in the log. If the note is missing,
+        // avoid presenting a past approval as a new instruction.
+        conn.exec_batch("ALTER TABLE _vapor_mission_imports ADD COLUMN imported INTEGER")?;
+        conn.execute(
+            "UPDATE _vapor_mission_imports SET imported=coalesce((
+                SELECT at FROM mission_log WHERE mission_id=_vapor_mission_imports.id
+                AND author='vapor' AND kind='note' AND text=?1 ORDER BY seq LIMIT 1),?2)",
+            &[IMPORT_NOTE.into(), now.into()],
+        )?;
+    }
+    Ok(())
+}
+
 impl VaporStore {
     /// The import rolled back. Report the wait in a separate transaction.
     pub fn mission_import_warning(&self, host: &str, now: Secs) -> Result<(), String> {
@@ -139,24 +159,22 @@ impl VaporStore {
         folder: Option<&Path>,
         now: Secs,
     ) -> Result<Vec<String>, String> {
+        let has_old = self.read_missions(|conn| has_table(conn, "mission_records"))?;
         // Clear a warning from this daemon or an earlier one only on commit.
         let clear =
             |conn: &SqliteConn| notifications::clear_in(conn, &by_vapor(host, now), IMPORT_WARNING);
-        if !self.read_missions(|conn| has_table(conn, "mission_records"))? {
-            self.write_missions(|conn| {
-                move_answers(conn)?;
-                clear(conn)
-            })?;
-            return Ok(Vec::new());
-        }
         // Files take a while, and nobody else can write to the database during a transaction.
-        let files = match folder {
+        let files = match folder.filter(|_| has_old) {
             Some(folder) => self.read_missions(|conn| reports(conn, host, folder))?,
             None => BTreeMap::new(),
         };
         self.write_missions(|conn| {
-            conn.exec_batch("CREATE TABLE IF NOT EXISTS _vapor_mission_imports(
-                id TEXT PRIMARY KEY, version TEXT NOT NULL, brief TEXT NOT NULL)")?;
+            prepare_imports(conn, now)?;
+            if !has_old {
+                move_answers(conn)?;
+                clear(conn)?;
+                return Ok(Vec::new());
+            }
             move_forum_answers(conn, host, now)?;
             let (mut waiting, mut unread) = (Vec::new(), Vec::new());
             for row in conn.query(
@@ -195,8 +213,9 @@ impl VaporStore {
                     (version, brief) = fingerprint(&paused);
                 }
                 conn.execute_cached(
-                    "INSERT OR REPLACE INTO _vapor_mission_imports(id,version,brief) VALUES(?1,?2,?3)",
-                    &[id.into(), version.into(), brief.into()],
+                    "INSERT INTO _vapor_mission_imports(id,version,brief,imported) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(id) DO UPDATE SET version=excluded.version,brief=excluded.brief",
+                    &[id.into(), version.into(), brief.into(), now.into()],
                 )?;
             }
             move_answers(conn)?;
@@ -579,10 +598,7 @@ fn move_one(
         }
         vapor(text, now)?;
     }
-    let read_to = vapor(
-        "Entries above were written for the old version.".into(),
-        now,
-    )?;
+    let read_to = vapor(IMPORT_NOTE.into(), now)?;
 
     if let Some(run) = working {
         let text = "A session was at work when Vapor was updated. It goes on as w1.".into();
@@ -731,18 +747,25 @@ fn answered(conn: &SqliteConn, id: &str) -> Result<Vec<Asked>, String> {
 }
 
 /// The old daemon resolves the shared question without writing the mission log.
+/// A pass may already have acted on a pre-import answer. Only move_one knows
+/// which of those answers the mission was still waiting for.
 /// A question can belong to a mission created here, with no old record at all.
 fn move_answers(conn: &SqliteConn) -> Result<(), String> {
     for row in conn.query(
-        "SELECT n.mission,n.id,coalesce(n.body,n.title),n.resolution,n.session
+        "SELECT n.mission,n.id,coalesce(n.body,n.title),n.resolution,n.session,n.key
          FROM notifications n JOIN missions m ON m.id=n.mission
+         LEFT JOIN _vapor_mission_imports i ON i.id=n.mission
          WHERE n.state='resolved' AND n.need='question' AND n.title<>''
+           AND (i.id IS NULL OR n.changed>i.imported*1000)
            AND NOT EXISTS(SELECT 1 FROM mission_log l WHERE l.mission_id=n.mission AND l.request_id=n.id)
          ORDER BY n.changed,n.id",
         &[],
     )? {
         let Ok(end) = row.json::<Resolution>(3) else { continue };
-        if end.reason != Reason::Answered {
+        let session = row.get_opt_string(4);
+        if end.reason != Reason::Answered
+            || notifications::caller_only(session.as_deref(), row.text(5), end.action.as_deref())
+        {
             continue;
         }
         if let Some((author, kind, answer)) = ending(&end) {
@@ -750,7 +773,7 @@ fn move_answers(conn: &SqliteConn) -> Result<(), String> {
                 author,
                 kind,
                 text: format!("{}\n\n{answer}", row.text(2)),
-                session: row.get_opt_string(4),
+                session,
                 key: Some(row.get_string(1)),
             };
             append(conn, row.text(0), &entry, end.at.millis() / 1000)?;
@@ -1305,6 +1328,59 @@ mod tests {
         assert_eq!(get(&db, "news").mission.status, Status::Active);
     }
 
+    // [queue.answer-once]
+    #[test]
+    fn a_session_dismissal_or_a_reply_after_reset_never_wakes_its_manager() {
+        let db = before();
+        mission(&db, "news", "active", "Write the news.", daily());
+        moved(&db);
+        for (id, action) in [("ntf_a", "dismiss"), ("ntf_b", "reply")] {
+            let mut content = NewQuestion {
+                key: id.into(),
+                question: "Which day?".into(),
+                choices: vec![],
+            }
+            .content("news");
+            content.refs.session = Some("worker".into());
+            db.open_notification(
+                by_vapor(HOST, NOW),
+                id,
+                &format!("session/worker/ask/{id}"),
+                content,
+            )
+            .unwrap()
+            .unwrap();
+            if action == "reply" {
+                db.reset_session_asks(
+                    by_vapor(HOST, NOW),
+                    "worker",
+                    &BTreeSet::from([id.to_owned()]),
+                )
+                .unwrap();
+            }
+            let given = Given {
+                action: action.into(),
+                text: (action == "reply").then(|| "Friday.".into()),
+                value: None,
+            };
+            db.notification_step(
+                by_vapor(HOST, NOW + 1),
+                id,
+                &Step::Answer { given, seen: None },
+            )
+            .unwrap()
+            .unwrap();
+        }
+        db.move_old_missions(HOST, None, NOW + DAY).unwrap();
+        assert!(
+            db.managed_mission("news")
+                .unwrap()
+                .unwrap()
+                .unread
+                .is_empty()
+        );
+    }
+
     #[test]
     fn an_answer_during_rollback_reaches_the_manager_once_per_question() {
         let db = before();
@@ -1330,9 +1406,21 @@ mod tests {
                 end.at.millis().into(),
             ],
         );
-        moved(&db);
-        moved(&db);
-        let unread = db.managed_mission("news").unwrap().unwrap().unread;
+        // Earlier builds kept the import time only in the log. Recover it even
+        // when a change during rollback also updates the saved revision.
+        db.write_missions(|conn| {
+            conn.exec_batch(
+                "DROP TABLE _vapor_mission_imports;
+             CREATE TABLE _vapor_mission_imports(
+                 id TEXT PRIMARY KEY, version TEXT NOT NULL, brief TEXT NOT NULL);
+             INSERT INTO _vapor_mission_imports VALUES('news','earlier','earlier');",
+            )
+        })
+        .unwrap();
+        db.move_old_missions(HOST, None, NOW + DAY).unwrap();
+        db.move_old_missions(HOST, None, NOW + 2 * DAY).unwrap();
+        let mut unread = db.managed_mission("news").unwrap().unwrap().unread;
+        unread.retain(|e| e.kind == EntryKind::Answer);
         assert_eq!(unread.len(), 2);
         assert!(
             unread
