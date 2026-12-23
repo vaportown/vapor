@@ -12,10 +12,12 @@ from home import HERE, until
 from journeys import journey
 from journeys.limits import claudes
 
+LIST = 52  # These columns are the list. The preview beside it has a title and words of its own.
+
 
 def under(me, title):
     """The row under this title in the list of sessions."""
-    rows = me.rows()
+    rows = [row[:LIST] for row in me.rows()]
     at = next((n for n, row in enumerate(rows[:-1]) if title in row), None)
     return "" if at is None else re.sub("[─━▕]", " ", rows[at + 1]).strip()
 
@@ -56,7 +58,7 @@ def each_client(home):
     home.tell("Sort the menu", "steps", steps=[["counts", "sort-menu", 4, 4], ["runs", "git push origin main", 900]])
     until(lambda: under(me, "Sort the menu").startswith("git push"), lambda: f"the workflow is over, and the row says {under(me, 'Sort the menu')}")
     home.tell("Turn the photos", "steps", steps=[["counts", "Photo", 5, 5], ["say", "All of them stand upright."], ["wait"]])
-    me.misses("Steps ", "go vet")
+    me.misses("Steps ", "go vet", cols=LIST)
 
     # A client shortens its conversation, and nothing else goes on until it is through.
     for title, words in (("Sort the menu", "Compacting conversation"), ("Name the page", "Compacting context")):
@@ -67,7 +69,7 @@ def each_client(home):
     says(me, "Name the page", "npm run lint")
     # It dies during its command, and its record never says how that ended.
     os.kill(home.client("Name the page")["pid"], signal.SIGKILL)
-    me.misses("npm run lint")
+    me.misses("npm run lint", cols=LIST)
     me.picture("after")
 
 
