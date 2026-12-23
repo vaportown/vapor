@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Codex records settings at the start of each turn and when /model changes them.
-//! The last record for this conversation wins.
+//! The latest choice for this conversation survives temporary use of the reserve model.
 
 use crate::claude_running::Running;
 use serde_json::Value;
@@ -56,7 +56,7 @@ pub fn note(running: &mut Running, line: &str) {
     // Both end up on a command line.
     let Some(model) = settings["model"]
         .as_str()
-        .filter(|id| crate::trail::model_id(id))
+        .filter(|id| *id != "gpt-reserve" && crate::trail::model_id(id))
     else {
         return;
     };
@@ -93,6 +93,8 @@ mod tests {
         for line in [
             r#"{"type":"turn_context","payload":{"model":"old","effort":"low"}}"#,
             r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"own","thread_settings":{"model":"new","reasoning_effort":"max"}}}"#,
+            r#"{"type":"turn_context","payload":{"model":"gpt-reserve","effort":"medium"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-reserve"}}}"#,
             r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"other","thread_settings":{"model":"copied","reasoning_effort":"high"}}}"#,
             r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"--bad"}}}"#,
             r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":42,"thread_settings":{"model":"invalid"}}}"#,
@@ -117,5 +119,23 @@ mod tests {
         }
         assert_eq!(running.model.as_deref(), Some("gpt-6-sol"));
         assert_eq!(running.effort.as_deref(), Some("xhigh"));
+    }
+
+    /// Codex 0.179 goes on with its reserve model by itself while an allowance is used up,
+    /// and comes back to the chosen model later.
+    #[test]
+    fn a_turn_on_the_reserve_model_is_nobodys_choice() {
+        let mut running = Running::default();
+        let reserve =
+            r#"{"type":"turn_context","payload":{"model":"gpt-reserve","effort":"medium"}}"#;
+        note(&mut running, reserve);
+        assert!(running.model.is_none() && running.effort.is_none());
+        note(
+            &mut running,
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"ultra"}}"#,
+        );
+        note(&mut running, reserve);
+        assert_eq!(running.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(running.effort.as_deref(), Some("ultra"));
     }
 }

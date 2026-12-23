@@ -65,16 +65,9 @@ pub struct Parser {
 /// A marker may still finish after a timeout. Both start with Esc [ 2 0.
 #[derive(Debug)]
 struct Late {
-    seen: &'static [u8],
-    /// A closing marker belongs to the paste, even if the first byte interrupted it.
+    seen: Vec<u8>,
+    /// The marker began during a paste, even if Esc has since ended it.
     in_paste: bool,
-}
-
-impl Late {
-    /// Once Esc has acted as a key, a lone [ gets the short wait too.
-    fn bracket(&self, rest: &[u8]) -> bool {
-        !self.in_paste && rest == b"["
-    }
 }
 
 /// What the start of the bytes turned out to be.
@@ -99,7 +92,7 @@ impl Parser {
         self.part.extend_from_slice(bytes);
         if let Some(late) = self.late.take() {
             for marker in [PASTE_START, PASTE_END] {
-                let Some(rest) = marker.strip_prefix(late.seen) else {
+                let Some(rest) = marker.strip_prefix(late.seen.as_slice()) else {
                     continue;
                 };
                 if self.part.len() < rest.len() && rest.starts_with(&self.part) {
@@ -186,7 +179,7 @@ impl Parser {
     /// interrupt it. A partial marker gets the same time as the paste itself.
     pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {
         if let Some(late) = &self.late {
-            return !late.bracket(&self.part);
+            return late.in_paste;
         }
         (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
             || (self.part.len() > 1 && self.marker().is_some())
@@ -200,28 +193,28 @@ impl Parser {
 
     /// The input ended. A lone Esc was the Esc key, but a cut marker isn't Alt+[.
     pub fn settle(&mut self, out: &mut Vec<Input>) {
+        self.settle_after_pause(out, false);
+    }
+
+    pub(crate) fn settle_after_pause(&mut self, out: &mut Vec<Input>, stopped: bool) {
         self.began = None;
-        if let Some(late) = self.late.take() {
-            if late.bracket(&self.part) {
-                // Show the bracket, but still recognize a late 200~ or 201~.
-                self.part.clear();
-                out.push(Input::Key(Key::plain(Code::Char('['))));
-                self.late = Some(Late {
-                    seen: b"\x1b[",
-                    ..late
-                });
+        if let Some(mut late) = self.late.take() {
+            if late.in_paste {
+                // Only the next byte can tell a closing marker from text after Esc.
+                // Keep the possible suffix intact so a mismatch types it all.
+                self.late = Some(late);
                 return;
             }
-            // The next keys looked like the rest of the marker but never finished it.
+            // Show what was typed, but still recognize a marker if it finishes later.
+            late.seen.extend_from_slice(&self.part);
             self.feed(&[], out);
+            self.late = Some(late);
             return;
         }
-        if !self.part.is_empty()
-            && let Some(marker) = self.marker()
-        {
+        if !self.part.is_empty() && self.marker().is_some() {
             self.late = Some(Late {
-                seen: &marker[..self.part.len()],
-                in_paste: self.pasting(),
+                seen: self.part.clone(),
+                in_paste: self.pasting() || stopped,
             });
         }
         if self.pasting() {
