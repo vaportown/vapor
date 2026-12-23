@@ -24,20 +24,26 @@ use vapor_home::keys::Input;
 use vapor_home::link::FromDaemon;
 use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
+use vapor_home::queue::Queue;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Effect, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
+use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
     Answer, Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Need, NeedKind,
     Outlook, Reply, Rex, SessionState,
 };
 
+/// To the question in the queue, to its last answer, and the key that speaks.
+const SPEAK: &str = "down down right right f2";
+
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
-     [--state careful|queue|needs|twenty|long-request|offline|prompt|started|uncounted]
+     [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
+     [--state started|uncounted]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -185,6 +191,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("needs-twenty", "twenty", "", "down down down", ""),
         ("needs-long", "long-request", "", "", ""),
         ("needs-long-read", "long-request", "", "enter", ""),
+        ("needs-spoken", "spoken", "", SPEAK, ""),
+        ("needs-download", "download", "", SPEAK, ""),
     ];
     let beside = [
         (36, 20, false),
@@ -441,7 +449,7 @@ impl Shot {
             "old-daemon" => (old_daemon(), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
-            "needs" => (needs(), "Fix the flaky upload test"),
+            "needs" | "spoken" | "download" => (needs(), "Fix the flaky upload test"),
             "twenty" => (twenty(), ""),
             "long-request" => (long_request(), ""),
             "site" => (site(), "Fix the flaky upload test"),
@@ -476,6 +484,12 @@ impl Shot {
             };
             parts[Which::Setup as usize] = Box::new(setup);
         }
+        let voice = Voice::pretend();
+        let heard = heard(&self.state);
+        if !heard.is_empty() {
+            let queue = Queue::default().with_voice(voice.clone(), true);
+            parts[Which::Queue as usize] = Box::new(queue);
+        }
         let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);
         screen.clock(sample::NOW, 0);
@@ -499,7 +513,14 @@ impl Shot {
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
         }
-        let queue = ["queue", "needs", "twenty", "long-request"];
+        let queue = [
+            "queue",
+            "needs",
+            "twenty",
+            "long-request",
+            "spoken",
+            "download",
+        ];
         if queue.contains(&self.state.as_str()) {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
@@ -513,6 +534,10 @@ impl Shot {
         }
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
+        }
+        if !heard.is_empty() {
+            heard.iter().for_each(|line| voice.say(line));
+            screen.learned(20_000);
         }
         if self.state == "started" {
             for effect in screen.effects() {
@@ -675,6 +700,20 @@ fn needs() -> Home {
     home
 }
 
+/// What the voice says in this state, once somebody has pressed F2.
+fn heard(state: &str) -> &'static [&'static str] {
+    match state {
+        "spoken" => &[
+            r#"{"is":"listening"}"#,
+            r#"{"is":"level","level":5}"#,
+            r#"{"is":"words","text":"Postgres, because it is there already."}"#,
+            r#"{"is":"draft","text":"we can move to"}"#,
+        ],
+        "download" => &[r#"{"is":"missing","language":"German","megabytes":600}"#],
+        _ => &[],
+    }
+}
+
 /// Twenty requests, with titles of one letter, of eighty cells, and with signs of two cells.
 fn twenty() -> Home {
     let mut home = needs();
@@ -805,6 +844,7 @@ fn key(name: &str) -> Result<Key, String> {
         "backspace" => Code::Backspace,
         "delete" => Code::Delete,
         "space" => Code::Char(' '),
+        "f2" => Code::F2,
         _ => {
             let mut letters = last.chars();
             match (letters.next(), letters.next()) {

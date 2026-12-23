@@ -2586,8 +2586,9 @@ fn a_voice_that_stops_by_itself_sends_nothing_and_says_why() {
     let home = home([name(), store()]);
     let (mut queue, voice) = speaking(&home);
     press(&mut queue, &home, &[Code::Enter]);
-    let lost = r#"{"is":"failed","why":"lost"}"#;
-    assert_eq!(hear(&mut queue, &home, &voice, &[lost]), None);
+    // It has fetched a language, and nobody has agreed to an open microphone.
+    let ended = r#"{"is":"fetched","language":"German"}"#;
+    assert_eq!(hear(&mut queue, &home, &voice, &[ended]), None);
     let why = |queue: &Queue| {
         let rows = queue.lines(&home, &cx(WIDE));
         rows.iter().any(|row| row.text().ends_with('.'))
