@@ -282,7 +282,7 @@ pub(crate) fn start(text: &str, width: usize, most: usize) -> Vec<String> {
 /// An agent writes Markdown. This leaves out the signs around bold words and code, before a
 /// heading, and at the ends of a block of code, the address of a link, and lines that only
 /// draw a line.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut block = false;
     for line in text.lines() {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::sample::{NOW, busy};
+use crate::sample::{NOW, busy, rough};
 use proptest::prelude::*;
 use vapor_proto::home::{HomeEvent, MomentLine};
 
@@ -506,4 +506,24 @@ fn wide_letters_stay_inside() {
     let grounded = preview.iter().filter(|row| row.ground == Ground::Soft);
     assert_eq!(widest(grounded.cloned().collect()), 58);
     assert_eq!(widest(preview), 60);
+}
+
+#[test]
+fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
+    let home = rough();
+    for session in &home.sessions {
+        let recent = home.recent(&session.id);
+        for rows in [1, 2, 3, 7, 15] {
+            let tile = tile(session, recent, &home, &cx(49, rows));
+            assert!(tile.len() <= usize::from(rows), "{}", session.title);
+            assert!(tile[0].text().starts_with(['●', '◆', '◇', '○', ' ']));
+        }
+        let rows = preview(session, recent, &[], &home, &cx(81, 80));
+        let blank = |row: &Line| row.text().trim().is_empty() && row.ground == Ground::None;
+        assert!(!rows.windows(2).any(|two| two.iter().all(blank)));
+        assert!(!rows.last().is_some_and(blank), "{:?}", text(&rows));
+    }
+    let answer = home.session("s5").unwrap();
+    let rows = text(&preview(answer, home.recent("s5"), &[], &home, &cx(81, 80)));
+    assert!(rows.contains(&"- #412, #415, and #420".into()), "{rows:?}");
 }
