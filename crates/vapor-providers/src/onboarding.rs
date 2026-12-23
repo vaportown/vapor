@@ -507,6 +507,14 @@ pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
 }
 
+/// Keep a restored profile out of routing until its seat has been compared.
+pub fn checking_codex_seat() -> AccountReadiness {
+    AccountReadiness::Limited {
+        reason: RECHECK_SEAT.into(),
+        resets_at_secs: None,
+    }
+}
+
 pub fn rechecking_seat(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == RECHECK_SEAT)
 }
@@ -550,13 +558,7 @@ pub fn defer_early_recovery(
     {
         return false;
     }
-    ledger.observe_account_readiness(
-        id,
-        AccountReadiness::Limited {
-            reason: RECHECK_SEAT.into(),
-            resets_at_secs: None,
-        },
-    );
+    ledger.observe_account_readiness(id, checking_codex_seat());
     true
 }
 
@@ -745,7 +747,10 @@ impl LocalAccountInventory {
             // The owner must stay unavailable until the last restriction on
             // this login lifts, even if another profile has a live session.
             (
-                prior.is_none_or(|p| !matches!(p.readiness, AccountReadiness::Held { .. })),
+                prior.is_none_or(|p| {
+                    !matches!(p.readiness, AccountReadiness::Held { .. })
+                        && !crate::interrupted::account_held(p)
+                }),
                 std::cmp::Reverse(prior.and_then(|p| blocked_until(p, now_secs))),
                 prior.is_none(),
                 prior.is_none_or(|p| p.active_sessions == 0),
@@ -818,6 +823,7 @@ impl LocalAccountInventory {
                 };
                 if known.is_some()
                     && let Some(prior) = ledger.get_account(&id)
+                    && !crate::interrupted::account_held(prior)
                     && let readiness = provider_readiness(prior)
                     && *readiness != AccountReadiness::SignedOut
                     && !vapor_core::ranking::operator_hold(&readiness)

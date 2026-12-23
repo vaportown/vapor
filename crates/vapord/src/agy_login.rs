@@ -314,9 +314,9 @@ pub(crate) fn activate(
     active.state = ExclusiveSlotState::Active;
     active.last_switch_error = None;
     active.apply_to_record(&mut owner);
-    let held = matches!(owner.readiness, AccountReadiness::Held { .. });
+    let update = crate::slot_switch::sign_in_changes_readiness(&owner);
     ledger.upsert_account(owner);
-    if !held {
+    if update {
         ledger.observe_account_readiness(target, AccountReadiness::Ready);
     }
 }

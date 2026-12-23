@@ -958,7 +958,9 @@ impl DaemonState {
                 provider,
                 reason,
                 ..
-            } if !expired_sign_in(*provider, reason) => {
+            } if !expired_sign_in(*provider, reason)
+                && !vapor_providers::interrupted::provider_hold(*provider, reason) =>
+            {
                 self.record_internal_health_event(
                     account_id,
                     *provider,
@@ -2196,13 +2198,14 @@ impl DaemonState {
                 None
             };
             let account_id = account.id.clone();
-            // A person may have put this login on hold since the client last
-            // read it. Recheck under the write lock, including for renamed logins.
+            // The person or provider may have put this login on hold since the
+            // client last read it. Recheck under the lock even for renamed logins.
             if let Some(live) = ledger.get_account(&account_id)
                 && live.provider == account.provider
                 && (live.config_dir.as_deref().is_none_or(str::is_empty)
                     || live.config_dir == account.config_dir)
-                && vapor_core::ranking::operator_hold(&live.readiness)
+                && (vapor_core::ranking::operator_hold(&live.readiness)
+                    || vapor_providers::interrupted::account_held(live))
             {
                 account.readiness.clone_from(&live.readiness);
             }
@@ -2372,25 +2375,32 @@ impl DaemonState {
         provider: ProviderKind,
         reason: &str,
     ) -> io::Result<()> {
-        if expired_sign_in(provider, reason) {
+        let held = vapor_providers::interrupted::provider_hold(provider, reason);
+        if held || expired_sign_in(provider, reason) {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
             if !Self::holds_login(&ledger, session_id, account_id, provider, now)
                 || ledger.get_account(account_id).is_none_or(|account| {
                     account.provider != provider
+                        || vapor_providers::interrupted::account_held(account)
                         || matches!(account.readiness, AccountReadiness::Held { .. })
                 })
             {
                 return Ok(());
             }
-            // The next native Codex reading checks the seat again before
-            // restoring a profile marked unavailable by the client.
-            let signed_out = if provider == ProviderKind::Codex {
+            let readiness = if held {
+                // A provider restriction has no quota deadline or manual unhold.
+                AccountReadiness::Limited {
+                    resets_at_secs: None,
+                    reason: reason.to_owned(),
+                }
+            } else if provider == ProviderKind::Codex {
+                // The next native reading checks the seat before restoring the profile.
                 vapor_providers::onboarding::signed_out_of_codex()
             } else {
                 AccountReadiness::SignedOut
             };
-            let stored = ledger.observe_account_readiness(account_id, signed_out);
+            let stored = ledger.observe_account_readiness(account_id, readiness);
             drop(ledger);
             if let Some(account) = stored {
                 self.inner
@@ -2398,7 +2408,15 @@ impl DaemonState {
                     .limit_persist_pending
                     .store(true, Ordering::Release);
                 self.mission_accounts_changed();
-                if provider == ProviderKind::Claude {
+                if held {
+                    if provider == ProviderKind::Claude {
+                        self.forget_claude_login(account_id);
+                        self.forget_resets(account_id);
+                    } else if provider == ProviderKind::Antigravity {
+                        crate::slot_switch::clear_switch_notification(self, account_id);
+                    }
+                    crate::home::usage::items::provider_held(self, &account, reason);
+                } else if provider == ProviderKind::Claude {
                     crate::claude_login::notify(self, account_id, &account.label, now, None);
                 } else {
                     crate::home::usage::items::sign_in_needed(self, &account);
@@ -2655,7 +2673,12 @@ impl DaemonState {
             let Some(row) = ledger.get_account(account_id) else {
                 return Ok(None);
             };
-            let profile = crate::trail::local_enrollment(row, self.host_id())
+            // Releasing an operator hold cannot lift a provider restriction.
+            let held = vapor_providers::interrupted::account_held(row);
+            if held && !vapor_core::ranking::timed_hold(&row.readiness) {
+                return Ok(Some(row.clone()));
+            }
+            let profile = (!held && crate::trail::local_enrollment(row, self.host_id()))
                 .then(|| claude_auth::enrolled_profile(row, &self.effective_home_dir()))
                 .flatten()
                 .map(Path::to_path_buf);
@@ -3210,12 +3233,23 @@ impl DaemonState {
                         && account.usage.as_ref().is_some_and(|usage| {
                             crate::probe::antigravity_windows_renewed(current, usage, now)
                         });
+                    // The host has one active Antigravity login. Its revision and
+                    // ownership were checked above. A cache or an empty reply
+                    // cannot show that the provider is serving it again.
+                    let agy_restored = native_agy
+                        && vapor_providers::interrupted::account_held(current)
+                        && account.usage.as_ref().is_some_and(|usage| {
+                            usage.five_hour.is_some() || usage.weekly.is_some()
+                        });
                     let codex_out = vapor_providers::onboarding::signed_out_of_codex();
                     let left = account.provider == ProviderKind::Codex
                         && account.readiness == codex_out
                         && current.readiness == before.readiness;
-                    let came_back =
-                        native && *vapor_core::lease::provider_readiness(current) == codex_out;
+                    let hold_lifted = native
+                        && account.readiness == AccountReadiness::Ready
+                        && vapor_providers::interrupted::account_held(current);
+                    let came_back = hold_lifted
+                        || native && *vapor_core::lease::provider_readiness(current) == codex_out;
                     let update_claude_readiness = account.provider == ProviderKind::Claude
                         && account.readiness != current.readiness;
                     if left {
@@ -3230,8 +3264,14 @@ impl DaemonState {
                         .any(|a| a.provider == ProviderKind::Codex && a.id != account.id);
                     if came_back && several {
                         // Someone may have signed in to the login of another profile.
+                        if hold_lifted {
+                            updated = ledger.observe_account_readiness(
+                                &account.id,
+                                vapor_providers::onboarding::checking_codex_seat(),
+                            );
+                        }
                         needs_seat_comparison = true;
-                    } else if came_back {
+                    } else if came_back || agy_restored {
                         let ready = AccountReadiness::Ready;
                         updated = ledger.observe_account_readiness(&account.id, ready);
                     }
@@ -3686,6 +3726,7 @@ impl DaemonState {
                         Some(self.host_id()),
                         &hostname,
                     )
+                    && !vapor_providers::interrupted::account_held(row)
                     && (requester == vapor_providers::codex_rpc::ClaimRequester::Person
                         || crate::auto_claim::unattended_allowed(row))
             })
