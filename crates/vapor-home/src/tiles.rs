@@ -68,16 +68,22 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
     }
     let name = vec![Piece::new(tone, name)];
     if height < LOWEST {
-        return low(session, name, about, cx);
+        return low(session, name, about, home, cx);
     }
-    let mut rows = head(session, name, about, cx);
+    let mut rows = head(session, name, about, home, cx);
     rows.resize(HEAD, Line::blank());
     rows.extend(body(session, past(session, recent), cx, height - HEAD));
     whole(session, rows, height)
 }
 
-fn head(session: &Session, name: Vec<Piece>, about: Vec<Vec<Piece>>, cx: &Cx) -> Vec<Line> {
-    let mut rows = vec![title(session, name, cx)];
+fn head(
+    session: &Session,
+    name: Vec<Piece>,
+    about: Vec<Vec<Piece>>,
+    home: &Home,
+    cx: &Cx,
+) -> Vec<Line> {
+    let mut rows = vec![title(session, name, home, cx)];
     rows.extend(about.into_iter().map(row));
     rows
 }
@@ -87,10 +93,11 @@ pub(crate) fn low(
     session: &Session,
     name: Vec<Piece>,
     about: Vec<Vec<Piece>>,
+    home: &Home,
     cx: &Cx,
 ) -> Vec<Line> {
     let height = usize::from(cx.rows);
-    let mut rows = head(session, name, about, cx);
+    let mut rows = head(session, name, about, home, cx);
     if height > 2 {
         rows.resize(height, Line::blank());
         rows = on(ground(session), 0, under(cx), rows);
@@ -160,7 +167,7 @@ pub(crate) fn found(
     // In the list a long title is cut, so here is the place to read it.
     let name = start(&session.title, under(cx).saturating_sub(AGE), 3);
     let mut name = name.iter().map(|row| mark(row, Text::Title, Tone::Title));
-    let mut title = title(session, name.next().unwrap_or_default(), cx);
+    let mut title = title(session, name.next().unwrap_or_default(), home, cx);
     title.tap = Some(open(session));
     let mut rows = vec![title];
     rows.extend(name.map(row));
@@ -300,12 +307,34 @@ fn open(session: &Session) -> Tap {
     Tap(format!("open {}", session.id))
 }
 
-fn title(session: &Session, name: Vec<Piece>, cx: &Cx) -> Line {
+/// The sign before a session, the same in every list. The last row of the screen writes it out.
+pub(crate) fn sign(session: &Session, home: &Home) -> Piece {
+    let (tone, sign) = match session.state {
+        SessionState::NeedsYou => (Tone::NeedsYou, "!"),
+        // As a closed one, it goes on where it was.
+        _ if session.cut_off => (Tone::Low, "↺"),
+        SessionState::Closed => (Tone::Dim, "↺"),
+        SessionState::Working => (Tone::Working, "●"),
+        SessionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
+        SessionState::Done if unseen(session, home) => (Tone::Good, "✓"),
+        SessionState::Done => (Tone::Done, "○"),
+    };
+    Piece::new(tone, sign)
+}
+
+/// Its work is finished, and nobody has looked at it so far.
+fn unseen(session: &Session, home: &Home) -> bool {
+    let review =
+        |need: &Need| need.kind == NeedKind::Review && need.session.as_ref() == Some(&session.id);
+    home.needs.iter().any(review)
+}
+
+fn title(session: &Session, name: Vec<Piece>, home: &Home, cx: &Cx) -> Line {
     let updated = match session.state {
         SessionState::Closed => time(session.updated, cx.now, cx.utc_offset),
         _ => age(cx.now, session.updated),
     };
-    let mut left = vec![Piece::session(session), Piece::new(Tone::Text, " ")];
+    let mut left = vec![sign(session, home), Piece::new(Tone::Text, " ")];
     left.extend(name);
     Line::new("", left).right(vec![Piece::new(Tone::Dim, updated)])
 }
@@ -721,6 +750,21 @@ pub(crate) fn model(session: &Session) -> String {
     }
 }
 
+/// The same with the release that runs, such as `Opus 5.6 max`, where somebody has said it.
+fn release(session: &Session, home: &Home) -> String {
+    let ran = session.launch.as_ref().map(|ran| &*ran.model);
+    let Some(ran) = ran.filter(|id| !id.is_empty()) else {
+        return model(session);
+    };
+    let mut models = home.models.iter().flat_map(|row| &row.models);
+    let known = models.find(|model| model.release.as_deref() == Some(ran));
+    let name = known.and_then(|model| model.name.as_deref()).unwrap_or(ran);
+    match session.effort {
+        Some(effort) => format!("{name} {}", effort.name()),
+        None => name.into(),
+    }
+}
+
 /// The model and its level, in the forms that a row has room for. A level is never one letter,
 /// because `m` could be medium and max. Ultra stays longest, as nothing else costs as much.
 pub(crate) fn model_word(session: &Session) -> Token {
@@ -768,8 +812,6 @@ pub(crate) fn login(session: &Session, home: &Home) -> Token {
 /// Everything that the row of a session shortens, written out for the last row of the screen.
 pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
     let at = |at: Secs| when(at, cx.now, cx.utc_offset);
-    let review =
-        |need: &Need| need.kind == NeedKind::Review && need.session.as_ref() == Some(&session.id);
     let state = match session.state {
         SessionState::NeedsYou => "needs you".into(),
         _ if session.cut_off => "interrupted".into(),
@@ -778,7 +820,7 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
             Some(until) => format!("waits for usage until {}", at(until)),
             None => "waits for usage".into(),
         },
-        SessionState::Done if home.needs.iter().any(review) => "done, not looked at".into(),
+        SessionState::Done if unseen(session, home) => "done, not looked at".into(),
         SessionState::Done => "done".into(),
         SessionState::Closed => {
             format!("closed {}", time(session.updated, cx.now, cx.utc_offset))
@@ -791,7 +833,7 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
         None => {
             let login = login_of(session, home);
             let login = login.map(|login| Token::new(Tone::Dim, &*login.name).or(4, ""));
-            let model = Token::new(Tone::Dim, model(session));
+            let model = Token::new(Tone::Dim, release(session, home));
             login.into_iter().chain([model]).collect()
         }
     };

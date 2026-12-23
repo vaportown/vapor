@@ -117,7 +117,7 @@ impl Sessions {
             Some(line) => line.rows(Tone::Dim, width, 2),
             None => tiles::subtitle(session, home, cx, 2, Tone::Dim),
         };
-        tiles::low(session, title, about, cx)
+        tiles::low(session, title, about, home, cx)
     }
 
     /// A text of a session, with the letters that the search found.

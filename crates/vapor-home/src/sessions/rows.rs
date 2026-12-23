@@ -216,7 +216,7 @@ impl Sessions {
     /// The words of the row with the title. The same word of every row has the same place.
     fn title(&self, home: &Home, cx: &Cx, session: &Session) -> (Vec<Token>, Vec<Token>) {
         let left = vec![
-            Token::of(Piece::session(session)).cells(1),
+            Token::of(tiles::sign(session, home)).cells(1),
             Token::title(Tone::Title, &*session.title, TITLE),
         ];
         let group = self.whereabouts(home, session).unwrap_or_default();

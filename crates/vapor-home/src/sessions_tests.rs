@@ -408,6 +408,73 @@ fn a_changed_launch_names_the_actual_model_effort_and_login() {
     }
 }
 
+// [sessions.count]
+#[test]
+fn finished_work_has_a_sign_of_its_own_until_someone_has_looked_at_it() {
+    let mut home = busy();
+    let id = home.sessions[5].id.clone();
+    let part = Sessions {
+        at: Item::Session(id.clone()),
+        ..Sessions::default()
+    };
+    let says = |home: &Home| {
+        let Foot { left, right } = part.foot(home, &cx(75));
+        let rows = part.lines(
+            home,
+            &Cx {
+                room: Some(40),
+                ..cx(75)
+            },
+        );
+        let row = rows.iter().find(|line| line.key == id).unwrap();
+        (row.text(), fit::line(left, right, 75).text())
+    };
+    let (row, foot) = says(&home);
+    assert!(row.starts_with("○ Draft the 2.4") && foot.starts_with("done · "));
+    home.needs.push(vapor_proto::home::Need {
+        kind: vapor_proto::home::NeedKind::Review,
+        session: Some(id.clone()),
+        ..home.needs[0].clone()
+    });
+    let (row, foot) = says(&home);
+    assert!(row.starts_with("✓ Draft the 2.4"), "{row}");
+    assert!(foot.starts_with("done, not looked at · "), "{foot}");
+}
+
+#[test]
+fn the_last_row_names_the_release_that_runs() {
+    let mut home = busy();
+    let foot = |home: &Home| {
+        let part = Sessions {
+            at: Item::Session("s0".into()),
+            ..Sessions::default()
+        };
+        let Foot { left, right } = part.foot(home, &cx(90));
+        fit::line(left, right, 90).text()
+    };
+    assert!(foot(&home).contains(" · Opus high · "), "{}", foot(&home));
+    home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: false,
+    });
+    // Nobody has said how people call it.
+    let id = " · claude-opus-5-6 high · ";
+    for row in &mut home.models {
+        row.models.retain(|model| model.release.is_none());
+    }
+    assert!(foot(&home).contains(id), "{}", foot(&home));
+    let model = &mut home.models[0].models[0];
+    model.release = Some("claude-opus-5-6".into());
+    model.name = Some("Opus 5.6".into());
+    assert!(
+        foot(&home).contains(" · Opus 5.6 high · "),
+        "{}",
+        foot(&home)
+    );
+}
+
 // [sessions.reopen]
 #[test]
 fn an_interrupted_session_has_the_sign_of_one_that_can_go_on() {
