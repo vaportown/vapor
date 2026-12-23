@@ -347,9 +347,13 @@ mod tests {
         SessionActivity, SessionId, TaskAttention,
     };
 
-    async fn answer(listener: &TcpListener, path: &str, status: u16) -> serde_json::Value {
+    async fn connection(listener: &TcpListener) -> tokio::net::TcpStream {
         let asked = timeout(Duration::from_secs(10), listener.accept()).await;
-        reply(asked.unwrap().unwrap().0, path, status).await
+        asked.unwrap().unwrap().0
+    }
+
+    async fn answer(listener: &TcpListener, path: &str, status: u16) -> serde_json::Value {
+        reply(connection(listener).await, path, status).await
     }
 
     async fn reply(
@@ -556,23 +560,20 @@ mod tests {
         let (says, messages) = tokio::sync::mpsc::unbounded_channel();
         let telling = tokio::spawn(tell(client, "s".into(), messages, Arc::default()));
         let idle = activity(SessionActivity::Idle);
-        let status = async |listener: &UnixListener| {
-            let socket = timeout(Duration::from_secs(10), listener.accept())
-                .await
-                .unwrap()
-                .unwrap()
-                .0;
-            reply(socket, "POST /v1/events/emit ", 204).await
+        let answer = async |listener: &UnixListener, path: &str, status: u16| {
+            let asked = timeout(Duration::from_secs(10), listener.accept()).await;
+            reply(asked.unwrap().unwrap().0, path, status).await
         };
+        let emit = "POST /v1/events/emit ";
         let (_, original) = tokio::join!(offer(&says, idle), async {
-            reply(first.accept().await.unwrap().0, "GET /v2/meta ", 404).await;
-            status(&first).await
+            answer(&first, "GET /v2/meta ", 404).await;
+            answer(&first, emit, 204).await
         });
         // Both starts can fall within one timer tick. No report or watch fails.
         std::fs::rename(&path, dir.path().join("old")).unwrap();
         let second = UnixListener::bind(&path).unwrap();
         advance_retry().await;
-        assert_eq!(status(&second).await, original);
+        assert_eq!(answer(&second, emit, 204).await, original);
         drop(says);
         telling.await.unwrap();
     }
@@ -674,7 +675,7 @@ mod tests {
             says.send(ToDaemon::event(activity(SessionActivity::Idle)))
                 .is_ok()
         );
-        let _stalled = listener.accept().await.unwrap();
+        let _stalled = connection(&listener).await;
         assert!(says.send(ended(home.path())).is_ok());
         drop(says);
         tokio::time::pause();
