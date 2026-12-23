@@ -8244,6 +8244,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None => spec,
         };
         let launch_notice = if account.provider == ProviderKind::Codex {
+            // The provider is a dependency here, so its own cfg(test) doesn't apply.
+            // Exercise the missing-client fallback unless the test supplied a stand-in.
+            #[cfg(test)]
+            if spec.program == "codex" {
+                spec.program = "/dev/null/codex".into();
+            }
             vapor_providers::codex_options::session(&mut spec, &extra, permissions)?
         } else {
             None
@@ -16440,6 +16446,33 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         own.extend(vapor_providers::codex::NO_UPDATE_QUESTION.map(String::from));
         own.extend(vapor_providers::codex::NO_MODEL_NUDGE.map(String::from));
         own
+    }
+
+    #[test]
+    fn codex_option_checks_in_unit_tests_only_run_an_explicit_stand_in() {
+        crate::onboarding::stand_in::alone(|home| async move {
+            let program = home.0.join("bin/codex");
+            let calls = program.with_extension("calls");
+            vapor_test_support::write_executable(
+                &program,
+                "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n",
+                0o755,
+            );
+            let account = codex_account("codex:local", "Local", &home.0, false);
+            let config = RunnerConfig::new(ProviderKind::Codex, "/fixture/project");
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            for initial in [true, false] {
+                runner.build_spawn_spec(&account, initial).unwrap();
+                assert!(!calls.exists(), "asked the Codex on PATH");
+            }
+
+            let runner = runner.with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.to_string_lossy().into_owned();
+                spec
+            });
+            runner.build_spawn_spec(&account, true).unwrap();
+            assert!(fs::read_to_string(calls).unwrap().contains("features list"));
+        });
     }
 
     #[test]
