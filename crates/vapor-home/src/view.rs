@@ -351,6 +351,14 @@ pub trait Part {
     /// The daemon's state changed. Keep the highlight on the same item if it is still there.
     fn changed(&mut self, _home: &Home, _cx: &Cx) {}
 
+    /// More about the item with this key, for the column beside the list. The part returns
+    /// every row it has, and the loop scrolls them. `cx` has the width and the rows of that
+    /// column. Every tap in it has to name its item, because the highlight may be on another
+    /// one.
+    fn preview(&self, _key: &str, _home: &Home, _cx: &Cx) -> Vec<Line> {
+        Vec::new()
+    }
+
     /// The next time after `now` at which the rows change by themselves. Every full minute
     /// draws them again, so ages don't count.
     fn changes_at(&self, _now: Secs) -> Option<Secs> {

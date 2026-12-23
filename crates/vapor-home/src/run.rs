@@ -252,8 +252,11 @@ fn drive_by(
                     Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
                     Input::Pictures => own.pictures = options.pictures,
                     input => {
+                        // Where the pointer is doesn't matter for the next start.
+                        if !matches!(input, Input::Point { .. }) {
+                            keep_due = keep_due.or(Some(ms + KEEP));
+                        }
                         screen.input(input, ms);
-                        keep_due = keep_due.or(Some(ms + KEEP));
                     }
                 }
             }
@@ -714,6 +717,18 @@ mod tests {
         let hour = play(Vec::new(), 3_600_000);
         assert_eq!(hour.written, start.written);
         assert_eq!((start.wakes, hour.wakes), (0, 60));
+    }
+
+    // [screen.pointer]
+    #[test]
+    fn a_pointer_that_moves_over_one_column_writes_nothing() {
+        let moves = (0..100).map(|n| {
+            let bytes = format!("\x1b[<35;{};{}M", n % 70 + 1, n % 20 + 1);
+            (1_000 + 10 * n, Event::Bytes(bytes.into()))
+        });
+        let (rests, moved) = (play(Vec::new(), 50_000), play(moves.collect(), 50_000));
+        assert_eq!(moved.written, rests.written);
+        assert_eq!((rests.wakes, moved.wakes), (0, 100));
     }
 
     #[test]

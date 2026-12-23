@@ -25,6 +25,8 @@ struct Fake {
     asks: usize,
     /// When its rows change by themselves.
     changes: Option<Secs>,
+    /// Rows that say more about each of its items.
+    more: usize,
 }
 
 #[derive(Clone, Default)]
@@ -169,6 +171,18 @@ impl Part for FakePart {
         self.reply(reply, home, cx)
     }
 
+    fn preview(&self, key: &str, home: &Home, _cx: &Cx) -> Vec<Line> {
+        if !self.keys(home).iter().any(|own| own == key) {
+            return Vec::new();
+        }
+        let row = |n| {
+            let words = format!("{key} more {n}");
+            let tap = format!("more {key}");
+            Line::new(key, vec![Piece::tap(Tone::Text, words, tap)])
+        };
+        (0..self.shared.0.borrow().more).map(row).collect()
+    }
+
     fn changes_at(&self, _now: Secs) -> Option<Secs> {
         self.shared.0.borrow().changes
     }
@@ -185,6 +199,8 @@ impl Part for FakePart {
 struct Stage {
     screen: Screen,
     parts: Vec<Shared>,
+    /// The newest change that the daemon sent.
+    version: u64,
 }
 
 const PROMPT: usize = 0;
@@ -248,7 +264,11 @@ impl Stage {
         let mut screen = Screen::new(boxed, None, Some("block-7".into()));
         screen.resize(80, 24);
         screen.frame();
-        Self { screen, parts }
+        Self {
+            screen,
+            parts,
+            version: 1,
+        }
     }
 
     /// Everything has something to show, and all of it has stood still for a while.
@@ -266,11 +286,26 @@ impl Stage {
         stage
     }
 
+    /// The lists have 60 columns. The other 60 show more about everything but the prompt and
+    /// the logins.
+    fn wide() -> Self {
+        let mut stage = Self::new();
+        stage.parts[SESSIONS].show(&["alpha", "beta"]);
+        for part in [QUEUE, SESSIONS, MISSIONS] {
+            stage.parts[part].0.borrow_mut().more = 40;
+        }
+        stage.parts[QUEUE].0.borrow_mut().asks = 1;
+        stage.screen.side.from = Some(60);
+        stage.screen.resize(120, 24);
+        stage
+    }
+
     fn event(&mut self, event: HomeEvent, ms: u64) {
         self.screen.daemon(FromDaemon::Event(event), ms);
     }
 
     fn needs(&mut self, version: u64, needs: Vec<vapor_proto::home::Need>, ms: u64) {
+        self.version = version;
         let change = HomeChange {
             version,
             needs: Some(needs),
@@ -310,6 +345,49 @@ impl Stage {
     fn tap(&mut self, text: &str, ms: u64) {
         let row = self.row(text);
         self.screen.input(Input::Tap { col: 4, row }, ms);
+    }
+
+    /// The pointer comes to this item in the lists.
+    fn point(&mut self, which: Which, key: &str, ms: u64) {
+        let item = (Region::Main, which, key);
+        let mut rows = self.screen.frame().rows.iter();
+        let row = rows.find(|row| row.item() == item).unwrap().y;
+        self.screen.input(Input::Point { col: 4, row }, ms);
+    }
+
+    /// The words beside the lists in this row.
+    fn beside_at(&mut self, row: usize) -> String {
+        let row: String = self.text()[row].chars().skip(60).collect();
+        row.trim().to_owned()
+    }
+
+    fn beside(&mut self) -> String {
+        self.beside_at(1)
+    }
+
+    fn act(&mut self, act: Act, ms: u64) {
+        const ITEMS: [&str; 4] = ["a", "b", "c", "d"];
+        match act {
+            Act::Input(input) => self.screen.input(input, ms),
+            Act::Needs(n) => {
+                let needs = ITEMS[..n].iter().map(|i| need(i, "ls")).collect();
+                self.needs(self.version + 1, needs, ms);
+            }
+            Act::Away(stuck) => self.screen.daemon(away("Lost.", stuck), ms),
+            Act::Learned => self.screen.learned(ms),
+            Act::Resize(cols, rows) => self.screen.resize(cols, rows),
+            Act::Open(part, open) => {
+                self.parts[part].0.borrow_mut().open = open;
+                self.screen.stale = true;
+            }
+            Act::Show(part, items) => {
+                if part != PROMPT {
+                    self.parts[part].show(&ITEMS[..items.min(4)]);
+                    self.screen.stale = true;
+                }
+            }
+            Act::Wait(_) => self.screen.settle(ms),
+        }
     }
 }
 
@@ -454,7 +532,7 @@ fn a_question_behind_an_edge_comes_into_view_before_it_takes_an_answer() {
     let shows = |stage: &mut Stage, words: &str| stage.text().concat().contains(words);
 
     // The wheel leaves the answer in view, without the words above it.
-    stage.screen.input(Input::Wheel(3), 3_000);
+    stage.screen.input(Input::Wheel { by: 3, col: 0 }, 3_000);
     assert!(!shows(&mut stage, "a asks 0"));
     stage.tap("Allow a", 4_000);
     assert_eq!(stage.parts[QUEUE].heard(), [""; 0]);
@@ -466,7 +544,7 @@ fn a_question_behind_an_edge_comes_into_view_before_it_takes_an_answer() {
 
     // The title is in view, but not all of the words under it.
     stage.press(Code::Down, 5_000);
-    stage.screen.input(Input::Wheel(-3), 5_500);
+    stage.screen.input(Input::Wheel { by: -3, col: 0 }, 5_500);
     assert!(shows(&mut stage, "b asks 0") && !shows(&mut stage, "Allow b"));
     stage.press(Code::Enter, 6_000);
     assert_eq!(stage.parts[QUEUE].heard(), [""; 0]);
@@ -475,7 +553,7 @@ fn a_question_behind_an_edge_comes_into_view_before_it_takes_an_answer() {
     assert_eq!(stage.parts[QUEUE].heard(), ["Enter"]);
 
     // On another width the words have other rows, so the wheel's place means nothing.
-    stage.screen.input(Input::Wheel(9), 7_000);
+    stage.screen.input(Input::Wheel { by: 9, col: 0 }, 7_000);
     assert!(!shows(&mut stage, "b asks 0"));
     stage.screen.resize(80, 11);
     assert!(!shows(&mut stage, "b asks 0"));
@@ -863,6 +941,110 @@ fn each_part_gets_back_what_it_kept() {
     }
 }
 
+// [screen.pointer]
+#[test]
+fn the_preview_follows_the_pointer_and_after_a_key_the_highlight() {
+    let mut stage = Stage::wide();
+    assert_eq!(
+        stage.beside(),
+        "",
+        "there is no more to say about the prompt"
+    );
+    stage.point(Which::Sessions, "beta", 1_000);
+    assert_eq!(stage.beside(), "beta more 0");
+    // On the way to something else, over the empty rows, and over the preview.
+    for (col, row) in [(4, 0), (59, 23), (70, 3)] {
+        stage.screen.input(Input::Point { col, row }, 1_000);
+        assert!(!stage.screen.stale, "nothing to draw for {col}, {row}");
+    }
+    stage.point(Which::Usage, "one", 1_000);
+    assert_eq!(stage.beside(), "beta more 0", "a login has no preview here");
+
+    // A key means the highlight, wherever the pointer rests. It counts again once it moves.
+    stage.press(Code::Down, 2_000);
+    assert_eq!(stage.screen.focus, Which::Sessions);
+    assert_eq!(stage.beside(), "alpha more 0");
+    stage.point(Which::Sessions, "beta", 2_000);
+    assert_eq!(stage.beside(), "beta more 0");
+
+    // The item is gone.
+    stage.parts[SESSIONS].show(&["alpha"]);
+    stage.needs(2, Vec::new(), 3_000);
+    assert_eq!(stage.beside(), "alpha more 0");
+}
+
+// [screen.pointer]
+#[test]
+fn the_wheel_moves_the_column_that_it_is_over() {
+    let mut stage = Stage::wide();
+    let lists = |stage: &mut Stage| -> Vec<String> {
+        let rows = stage.text().into_iter();
+        rows.map(|row| row.chars().take(60).collect()).collect()
+    };
+    stage.point(Which::Sessions, "alpha", 1_000);
+    let before = lists(&mut stage);
+    stage.screen.input(Input::Wheel { by: 3, col: 60 }, 1_000);
+    assert_eq!(stage.beside(), "alpha more 3");
+    assert_eq!(lists(&mut stage), before);
+    stage.screen.input(Input::Wheel { by: 3, col: 59 }, 1_000);
+    assert_eq!(stage.beside(), "alpha more 3");
+    // Another item starts at its top.
+    stage.point(Which::Sessions, "beta", 1_100);
+    assert_eq!(stage.beside(), "beta more 0");
+}
+
+// [screen.pointer]
+#[test]
+fn a_tap_on_the_preview_reaches_the_part_and_the_preview_stays() {
+    let mut stage = Stage::wide();
+    stage.point(Which::Sessions, "beta", 1_000);
+    let mut tap = |ms| {
+        stage.screen.input(Input::Tap { col: 70, row: 2 }, ms);
+        (stage.parts[SESSIONS].heard().pop(), stage.beside())
+    };
+    let shows = || "beta more 0".to_owned();
+    assert_eq!(tap(1_399), (None, shows()), "it has just come");
+    assert_eq!(tap(1_799), (Some("tap more beta".into()), shows()));
+    // A tap in the lists is about what the finger hit, wherever a pointer was before.
+    stage.point(Which::Sessions, "alpha", 2_000);
+    let item = (Region::Main, Which::Missions, "missions");
+    let mut rows = stage.screen.frame().rows.iter();
+    let row = rows.find(|row| row.item() == item).unwrap().y;
+    stage.screen.input(Input::Tap { col: 4, row }, 3_000);
+    assert_eq!(stage.beside(), "missions more 0");
+}
+
+// [screen.pointer]
+#[test]
+fn enter_answers_no_request_while_the_preview_shows_something_else() {
+    let mut stage = Stage::wide();
+    stage.needs(2, vec![need("a", "ls"), need("b", "rm")], 1_000);
+    stage.press(Code::Down, 2_000);
+    assert_eq!(stage.screen.focus, Which::Queue);
+    let shown = |stage: &mut Stage| (stage.beside(), stage.beside_at(23));
+    assert_eq!(shown(&mut stage), ("a more 0".into(), "a more 22".into()));
+
+    // The person reads about another request, and a row at the end says what Enter does.
+    stage.point(Which::Queue, "b", 3_000);
+    let foot = "Enter: show Rotate the keys".to_owned();
+    assert_eq!(shown(&mut stage), ("b more 0".into(), foot));
+    stage.parts[QUEUE].heard();
+    stage.press(Code::Enter, 4_000);
+    assert_eq!(shown(&mut stage), ("a more 0".into(), "a more 22".into()));
+    stage.press(Code::Enter, 4_399);
+    assert_eq!(stage.parts[QUEUE].heard(), [""; 0], "a double press");
+    stage.press(Code::Enter, 4_800);
+    assert_eq!(stage.parts[QUEUE].heard(), ["Enter"]);
+
+    // The prompt takes every Enter, wherever the pointer is.
+    stage.press(Code::Esc, 5_000);
+    stage.parts[PROMPT].heard();
+    stage.point(Which::Queue, "b", 6_000);
+    assert_eq!(shown(&mut stage).1, "b more 22");
+    stage.press(Code::Enter, 6_000);
+    assert_eq!(stage.parts[PROMPT].heard(), ["Enter"]);
+}
+
 #[derive(Debug, Clone)]
 enum Act {
     Input(Input),
@@ -895,7 +1077,8 @@ fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         8 => key,
         3 => (0_u16..100, 0_u16..40).prop_map(|(col, row)| Act::Input(Input::Tap { col, row })),
-        2 => (-4_i16..5).prop_map(|by| Act::Input(Input::Wheel(by))),
+        2 => (-4_i16..5, 0_u16..120).prop_map(|(by, col)| Act::Input(Input::Wheel { by, col })),
+        2 => (0_u16..120, 0_u16..40).prop_map(|(col, row)| Act::Input(Input::Point { col, row })),
         1 => ".{0,9}".prop_map(|text| Act::Input(Input::Paste(text))),
         2 => (0_usize..4).prop_map(Act::Needs),
         1 => any::<bool>().prop_map(Act::Away),
@@ -910,37 +1093,55 @@ fn act() -> impl Strategy<Value = Act> {
 proptest! {
     #[test]
     fn nothing_that_happens_breaks_the_screen(acts in proptest::collection::vec(act(), 0..60)) {
-        const ITEMS: [&str; 4] = ["a", "b", "c", "d"];
         let mut stage = Stage::new();
-        let (mut ms, mut version) = (1_000, 1);
+        let mut ms = 1_000;
         for act in acts {
-            match act {
-                Act::Input(input) => stage.screen.input(input, ms),
-                Act::Needs(n) => {
-                    version += 1;
-                    stage.needs(version, ITEMS[..n].iter().map(|i| need(i, "ls")).collect(), ms);
-                }
-                Act::Away(stuck) => stage.screen.daemon(away("Lost.", stuck), ms),
-                Act::Learned => stage.screen.learned(ms),
-                Act::Resize(cols, rows) => stage.screen.resize(cols, rows),
-                Act::Open(part, open) => stage.parts[part].0.borrow_mut().open = open,
-                Act::Show(part, items) => {
-                    if part != PROMPT {
-                        stage.parts[part].show(&ITEMS[..items.min(4)]);
-                    }
-                }
-                Act::Wait(long) => {
-                    ms += long;
-                    stage.screen.settle(ms);
-                }
+            if let Act::Wait(long) = act {
+                ms += long;
             }
-            let (cols, rows) = (stage.screen.cols, stage.screen.rows);
-            let frame = stage.screen.frame();
-            prop_assert!(frame.rows.len() <= usize::from(rows));
-            prop_assert_eq!(frame.margins, Margins::of(cols));
+            stage.act(act, ms);
+            let kept = stage.screen.frame().clone();
+            prop_assert!(kept.rows.len() <= usize::from(stage.screen.rows));
             // At most one row has the orange mark, and it belongs to the highlighted part.
-            let main = frame.main().map(|i| frame.rows[i].which);
+            let main = kept.main().map(|i| kept.rows[i].which);
             prop_assert!(main.is_none_or(|w| w == stage.screen.focus));
+            // A frame that was kept is what a new one would be.
+            stage.screen.stale = true;
+            prop_assert_eq!(&kept, stage.screen.frame());
+        }
+    }
+
+    // [screen.pointer]
+    #[test]
+    fn a_pointer_that_moves_changes_only_the_preview(
+        acts in proptest::collection::vec((act(), 0_u16..120, 0_u16..24), 1..40),
+    ) {
+        let (mut ms, mut without, mut with) = (1_000, Stage::wide(), Stage::wide());
+        for (act, col, row) in acts {
+            match act {
+                Act::Wait(long) => ms += long,
+                // The other preview has something else there.
+                Act::Input(Input::Tap { col, .. }) if col >= 60 => continue,
+                // The lists have the first 60 columns only at this size.
+                Act::Resize(..) => continue,
+                _ => {}
+            }
+            with.screen.input(Input::Point { col, row }, ms);
+            with.screen.frame();
+            // Enter shows the request first. Another test has that.
+            let enter = matches!(&act, Act::Input(Input::Key(key)) if key.code == Code::Enter);
+            if enter && with.screen.hidden_request().is_some() {
+                continue;
+            }
+            let [without, with] = [&mut without, &mut with].map(|stage| {
+                stage.act(act.clone(), ms);
+                let rows = stage.screen.frame().rows.iter();
+                let lists: Vec<_> = rows.filter(|r| r.region == Region::Main).cloned().collect();
+                let heard: Vec<_> = stage.parts.iter().map(Shared::heard).collect();
+                let screen = &mut stage.screen;
+                (lists, heard, screen.effects(), screen.focus, screen.wake_at())
+            });
+            prop_assert_eq!(without, with);
         }
     }
 }

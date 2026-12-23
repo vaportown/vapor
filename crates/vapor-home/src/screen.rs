@@ -7,7 +7,7 @@
 //! out its [`Effect`]s, and draws its [`Frame`]s.
 
 use crate::keys::Input;
-use crate::layout::{self, Cut, Frame, Margins, Scroll, Stack};
+use crate::layout::{self, Cut, Frame, Margins, Region, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
@@ -17,7 +17,7 @@ use crate::view::{
 };
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
-use vapor_proto::home::{Home, HomeEvent, HomeReply, HomeRequest, Outlook, Secs};
+use vapor_proto::home::{Home, HomeEvent, HomeReply, HomeRequest, Need, Outlook, Secs};
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
@@ -79,6 +79,20 @@ struct Away {
     say_at: Option<u64>,
 }
 
+/// A part, and the key of the lines that belong to one of its items.
+type Item = (Which, String);
+
+/// The column beside the list. It shows more about one item.
+#[derive(Debug, Default)]
+struct Side {
+    /// Its first cell. There is none while the pane has a single column.
+    from: Option<u16>,
+    /// The item that the pointer came to last. A key forgets it.
+    pointed: Option<Item>,
+    shown: Option<Item>,
+    scroll: Scroll,
+}
+
 /// Words in the place of the choice line.
 #[derive(Debug)]
 struct Said {
@@ -124,6 +138,7 @@ pub struct Screen {
     effects: Vec<Effect>,
 
     scroll: Scroll,
+    side: Side,
     /// Rows of text that the prompt may show, and rows that the parts under it have.
     prompt_rows: u16,
     room: u16,
@@ -176,13 +191,10 @@ impl Screen {
             asked_so_far: 0,
             effects: Vec::new(),
             scroll: Scroll::default(),
+            side: Side::default(),
             prompt_rows: 1,
             room: 1,
-            frame: Frame {
-                margins: Margins::of(80),
-                rows: Vec::new(),
-                thumb: 0..0,
-            },
+            frame: Frame::empty(80),
             targets: Targets::default(),
             stale: true,
             by_daemon: false,
@@ -243,9 +255,14 @@ impl Screen {
             && (self.known || !self.lines(Which::Setup).is_empty())
     }
 
+    /// The column with the prompt and the lists.
+    fn margins(&self) -> Margins {
+        Margins::of(self.side.from.unwrap_or(self.cols))
+    }
+
     fn cx(&self, which: Which) -> Cx {
         Cx {
-            width: Margins::of(self.cols).width,
+            width: self.margins().width,
             rows: match which {
                 Which::Prompt => self.prompt_rows,
                 _ => self.room,
@@ -282,6 +299,9 @@ impl Screen {
 
     /// Lays out what is on screen. Taps and Enter are judged by the newest frame.
     pub fn frame(&mut self) -> &Frame {
+        if !std::mem::take(&mut self.stale) {
+            return &self.frame;
+        }
         let open = self.open_part();
         if open != self.open {
             self.open = open;
@@ -341,11 +361,76 @@ impl Screen {
             parts,
             open: open.is_some(),
         };
-        self.frame = stack.place(self.cols, self.rows, &mut self.scroll);
+        self.frame = stack.place_in(self.margins(), self.rows, &mut self.scroll);
+        self.beside();
         self.targets.note(&self.frame, self.ms, self.by_daemon);
         self.by_daemon = false;
-        self.stale = false;
         &self.frame
+    }
+
+    /// Adds the column that shows more about the item under the pointer, or else about the
+    /// one with the highlight.
+    fn beside(&mut self) {
+        let Some(from) = self.side.from else {
+            return;
+        };
+        let margins = Margins::at(from, self.cols.saturating_sub(from));
+        let items = [self.side.pointed.clone(), self.highlighted()];
+        let items = items.into_iter().flatten();
+        let mut found = items.map(|item| (self.preview(&item), item));
+        let (lines, item) = found.find(|(lines, _)| !lines.is_empty()).unzip();
+        if item != self.side.shown {
+            self.side.scroll = Scroll::default();
+        }
+        let which = item.as_ref().map_or(Which::Prompt, |item| item.0);
+        self.side.shown = item;
+        // Enter does something else than usual for a moment, so a row says what.
+        let hidden = self.hidden_request();
+        let rows = self.rows - hidden.as_ref().map_or(0, |_| self.rows.min(2));
+        let (lines, scroll) = (lines.unwrap_or_default(), &mut self.side.scroll);
+        self.frame.beside(margins, rows, which, lines, scroll);
+        if let Some(title) = hidden {
+            let words = Piece::new(Tone::Dim, format!("Enter: show {title}"));
+            let last = self.rows.saturating_sub(1);
+            self.frame.foot(margins, last, Line::new("", vec![words]));
+        }
+    }
+
+    fn highlighted(&self) -> Option<Item> {
+        let row = &self.frame.rows[self.frame.target()?];
+        Some((row.which, row.key.clone()))
+    }
+
+    /// The title of the highlighted request, while the pointer has brought something else into
+    /// the preview. Someone who reads that must not answer the request with Enter.
+    fn hidden_request(&self) -> Option<String> {
+        let shown = self.side.shown.as_ref();
+        let shown = shown.filter(|_| self.side.pointed.is_some())?;
+        let item = self.highlighted().filter(|item| item != shown)?;
+        let (which, key) = (item.0, item.1.as_str());
+        let mut rows = self.frame.rows.iter();
+        rows.find(|row| row.asks && row.item() == (Region::Main, which, key))?;
+        // A long request has a key for each of its pages, which starts with its own.
+        let of = |need: &&Need| {
+            let rest = key.strip_prefix(need.id.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        };
+        let need = self.home.needs.iter().find(of);
+        Some(need.map_or_else(|| "the request".into(), |need| need.from.clone()))
+    }
+
+    /// More about this item. Not every item has more.
+    fn preview(&self, (which, key): &Item) -> Vec<Line> {
+        let Some(from) = self.side.from.filter(|_| !key.is_empty()) else {
+            return Vec::new();
+        };
+        let cx = Cx {
+            width: Margins::at(from, self.cols.saturating_sub(from)).width,
+            rows: self.rows.saturating_sub(1),
+            focused: false,
+            ..self.cx(*which)
+        };
+        self.parts[*which as usize].preview(key, &self.home, &cx)
     }
 
     // ---- What the person does ----
@@ -353,32 +438,53 @@ impl Screen {
     pub fn input(&mut self, input: Input, ms: u64) {
         self.ms = ms;
         // Keys that arrive together each act on what the one before them did.
-        if self.stale {
-            self.frame();
-        }
-        self.stale = true;
+        self.frame();
+        self.stale = !matches!(input, Input::Point { .. });
         match input {
             Input::Key(key) => self.key(key),
             Input::Paste(text) => self.paste(&text),
             Input::Tap { col, row } => self.tap(col, row),
-            Input::Wheel(by) => {
+            Input::Point { col, row } => self.point(col, row),
+            Input::Wheel { by, col } => {
                 self.still_until = ms + HOLD;
-                self.scroll.free = true;
-                self.scroll.offset = self.scroll.offset.saturating_add_signed(isize::from(by));
+                let scroll = match self.side.from {
+                    Some(from) if col >= from => &mut self.side.scroll,
+                    _ => &mut self.scroll,
+                };
+                scroll.free = true;
+                scroll.offset = scroll.offset.saturating_add_signed(isize::from(by));
             }
             // What the terminal says about itself is for the painter.
             Input::Ink(_) | Input::Paper(_) | Input::NewColors | Input::Pictures => {}
         }
     }
 
+    /// The pointer came to this cell. Only the preview follows it. The highlight and the text
+    /// cursor stay where they are, because Enter can approve a command.
+    fn point(&mut self, col: u16, row: u16) {
+        let Some(at) = self.frame.at(col, row) else {
+            return;
+        };
+        let row = &self.frame.rows[at];
+        let item = (row.which, row.key.clone());
+        let new = row.region == Region::Main && self.side.pointed.as_ref() != Some(&item);
+        // On the way from one item to the next, the preview stays.
+        if new && !self.preview(&item).is_empty() {
+            self.side.pointed = Some(item);
+            self.stale = true;
+        }
+    }
+
     fn key(&mut self, key: Key) {
+        let hidden = self.hidden_request().is_some();
+        self.side.pointed = None;
         let enter = key == Key::plain(Code::Enter);
         let again = self.pressed.is_some_and(|at| self.ms < at + HOLD);
         self.pressed = enter.then_some(self.ms);
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let free = std::mem::take(&mut self.scroll.free);
-        if enter && (again || !self.can_enter(free)) {
+        if enter && (again || hidden || !self.can_enter(free)) {
             return;
         }
         self.hush();
@@ -448,6 +554,7 @@ impl Screen {
         self.pressed = None;
         self.quitting = false;
         self.scroll.free = false;
+        self.side.pointed = None;
         self.hush();
         let mut cx = self.cx(self.focus);
         let mut did = self.parts[self.focus as usize].paste(text, &self.home, &cx);
@@ -479,13 +586,22 @@ impl Screen {
         if hit.which != Which::Prompt && (again || !self.targets.settled(hit.row, self.ms)) {
             return;
         }
+        let row = &self.frame.rows[hit.row];
+        let (region, above) = (row.region, row.cut.above);
+        let scroll = match region {
+            Region::Main => &mut self.scroll,
+            Region::Side => &mut self.side.scroll,
+        };
         // The rows stay where the finger found them.
-        self.scroll.free = true;
-        let above = self.frame.rows[hit.row].cut.above;
+        scroll.free = true;
         if let Some(offset) = above.filter(|_| hit.which != Which::Prompt) {
             // The tap may be about words that are out of view. They come into view first.
-            self.scroll.offset = offset;
+            scroll.offset = offset;
             return;
+        }
+        if region == Region::Main {
+            // A finger doesn't point before it taps.
+            self.side.pointed = None;
         }
         self.hush();
         self.move_to(hit.which);
@@ -496,6 +612,7 @@ impl Screen {
 
     /// The person's editor closed. Without text, nothing was saved, and `words` say why.
     pub fn edited(&mut self, part: Which, text: Result<String, String>) {
+        self.stale = true;
         match text {
             Ok(text) => {
                 let cx = self.cx(part);
