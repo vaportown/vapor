@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use vapor_core::messaging::is_notice;
 use vapor_proto::{AccountId, HandoffBundle, PublicTurn, SessionId, TranscriptWatermark};
 
 #[cfg(unix)]
@@ -313,6 +314,8 @@ pub fn write_handoff_json(dir: &Path, bundle: &HandoffBundle) -> io::Result<Path
 /// Keep the last request and final answer inside the message budget even
 /// when a long turn produces more progress messages than the budget.
 pub(crate) struct HandoffHistory {
+    /// Every message, and whether it is a final answer, or news that the agent
+    /// went to work on.
     turns: Vec<(PublicTurn, bool)>,
     limit: usize,
 }
@@ -326,6 +329,12 @@ impl HandoffHistory {
     }
 
     pub fn push(&mut self, turn: PublicTurn, final_answer: bool) {
+        // Vapor's word to go on belongs to the request before it, and takes up
+        // again what a client noted as stopped when it was closed.
+        if turn.role == "user" && turn.text.trim() == crate::interrupted::CONTINUE_PROMPT {
+            self.turns.pop_if(|(last, _)| is_stop(last));
+            return;
+        }
         let complete = final_answer && turn.role == "assistant";
         // Codex can repeat the final text on the completion event.
         if complete
@@ -355,8 +364,8 @@ impl HandoffHistory {
             // choice. Bound the extra space to one review of UTF-8 text.
             if request.is_some_and(|r| oldest > r)
                 && let Some([(first, _), (next, _)]) = self.turns.get(oldest..oldest + 2)
-                && first.role == "user"
-                && next.role == "user"
+                && is_reply(first)
+                && is_reply(next)
                 && first.text.len() + next.text.len() < vapor_core::followup::MAX_CONTEXT_CHARS * 4
             {
                 let (next, _) = self.turns.remove(oldest + 1);
@@ -405,20 +414,50 @@ impl HandoffHistory {
         self.turns.last().is_some_and(|(last, _)| last == turn)
     }
 
+    /// The agent ran a tool. When nothing was left open before the news it was
+    /// told, that news has become its task. Returns whether this tool made it one.
+    pub fn ran_tool(&mut self) -> bool {
+        let ended = self.ended();
+        match self.last_line() {
+            Some(i) if self.request_index() <= ended && Some(i) > ended => {
+                self.turns[i].1 = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The newest line from the person or from Vapor. The reply to a question
+    /// belongs to the request that asked it.
+    fn last_line(&self) -> Option<usize> {
+        self.turns.iter().rposition(|(turn, _)| is_line(turn))
+    }
+
+    /// The newest line that gave the agent something to do.
     fn request_index(&self) -> Option<usize> {
-        self.turns.iter().rposition(|(turn, _)| {
-            turn.role == "user" && !vapor_core::followup::is_question_reply(&turn.text)
-        })
+        self.turns
+            .iter()
+            .rposition(|(turn, worked_on)| is_line(turn) && (*worked_on || !is_notice(&turn.text)))
     }
 
     fn answer_index(&self) -> Option<usize> {
-        self.turns.iter().rposition(|(_, complete)| *complete)
+        self.turns
+            .iter()
+            .rposition(|(turn, complete)| *complete && turn.role == "assistant")
+    }
+
+    /// Where the newest work came to its end: by an answer, or by the person.
+    fn ended(&self) -> Option<usize> {
+        let stopped = self.turns.iter().rposition(|(turn, _)| is_stop(turn));
+        self.answer_index().max(stopped)
     }
 
     pub fn last_request(&self) -> Option<String> {
         self.request_index().map(|i| self.turns[i].0.text.clone())
     }
 
+    /// The work the next client goes on with, or a recap when nothing is left.
+    ///
     /// A replacement can start work and then hit a second limit. Splice its
     /// public progress onto the history the person saw, only when the last
     /// request is the exact handoff and no newer answer has superseded it.
@@ -428,28 +467,34 @@ impl HandoffHistory {
         source: &mut HandoffSource<'_>,
         request: &mut Option<String>,
     ) -> Option<String> {
-        // A delivery receipt or merge notice can itself hit a limit.
-        // Preserve it in the public turns without turning it into a task.
-        if request
-            .as_deref()
-            .is_some_and(|s| s.trim_start().starts_with("Vapor:"))
-        {
+        let asked = self.request_index();
+        let answered = self.answer_index() > asked;
+        // News that reaches a session with nothing left to do can itself hit a
+        // limit. Keep it in the public turns without making it a task. A request
+        // that is still open goes on, whatever news came after it.
+        if self.last_line() > asked && self.ended() >= asked {
             source.action = HandoffAction::Recap;
             *request = None;
             return None;
         }
-        let prior = source.previous?;
-        let i = self.request_index()?;
+        let i = asked?;
         let prompt = &self.turns[i].0.text;
-        if self.answer_index().is_some_and(|answer| answer > i)
-            || request.as_ref() != Some(prompt)
-            || *prompt != vapor_core::typed_input::join_lines(&prior.continuation_prompt)
-        {
+        if answered || request.as_ref() != Some(prompt) {
             return None;
         }
-        if is_recap_prompt(prompt) {
+        let recap = is_recap_prompt(prompt);
+        if recap {
             source.action = HandoffAction::Recap;
         }
+        let Some(prior) = source.previous.filter(|prior| {
+            *prompt == vapor_core::typed_input::join_lines(&prior.continuation_prompt)
+        }) else {
+            // A recap is no request, also when its own handoff is not known.
+            if recap {
+                *request = None;
+            }
+            return None;
+        };
         request.clone_from(&prior.active_prompt);
         let progress = self.turns.split_off(i + 1);
         self.turns.clear();
@@ -469,6 +514,22 @@ impl HandoffHistory {
             answer,
         )
     }
+}
+
+fn is_reply(turn: &PublicTurn) -> bool {
+    vapor_core::followup::is_question_reply(&turn.text)
+}
+
+/// Claude Code writes this when the person stops it. Codex has a record of its
+/// own, which becomes the same words.
+pub(crate) const STOPPED: &str = "[Request interrupted by user";
+
+fn is_stop(turn: &PublicTurn) -> bool {
+    turn.role == "user" && turn.text.starts_with(STOPPED)
+}
+
+fn is_line(turn: &PublicTurn) -> bool {
+    turn.role == "user" && !is_reply(turn) && !is_stop(turn)
 }
 
 /// The live wrapper identifies the conversation once, before staging.
@@ -594,7 +655,7 @@ impl HandoffAction {
     fn instruction(self) -> String {
         match self {
             Self::Resume => {
-                "Recap the previous final answer if available. Resume only the interrupted request from confirmed progress. Check before repeating work. A Vapor status notice adds no new request. If the request is unclear, ask the person. Stop if done or waiting for them.".to_owned()
+                "Recap the previous final answer if available. Resume only the interrupted request from confirmed progress. The field active_prompt names it. Check before repeating work. If the request is unclear, ask the person. Stop if done or waiting for them.".to_owned()
             }
             Self::Recap => {
                 format!("{RECAP_REQUEST} If the answer is missing, say what you can recover. Stop after the recap. Do no further work until a new request or a Vapor follow-up.")
@@ -761,33 +822,138 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_status_notice_alone_is_never_an_interrupted_request() {
+    /// What the next client goes on with after these lines, or `None` for a
+    /// recap. `+` is a final answer, `-` is progress, and `$` is a tool.
+    fn goes_on_with(lines: &[&str], previous: Option<&HandoffBundle>) -> Option<String> {
         let mut history = HandoffHistory::new(6);
-        for (role, text) in [
-            ("user", "Check both builds."),
-            ("assistant", "Both passed."),
-            ("user", "  Vapor: The change merged."),
-        ] {
-            history.push(
-                PublicTurn {
-                    role: role.into(),
-                    text: text.into(),
-                },
-                role == "assistant",
-            );
+        for line in lines {
+            let (role, text, complete) = match line.split_at(1) {
+                ("$", _) => {
+                    history.ran_tool();
+                    continue;
+                }
+                ("+", text) => ("assistant", text, true),
+                ("-", text) => ("assistant", text, false),
+                _ => ("user", *line, false),
+            };
+            let (role, text) = (role.to_owned(), text.to_owned());
+            history.push(PublicTurn { role, text }, complete);
         }
         let mut active = history.last_request();
         let mut source = HandoffSource {
             path: None,
             action: HandoffAction::Resume,
-            previous: None,
+            previous,
         };
         history.inherit(&mut source, &mut active);
-        assert_eq!(source.action, HandoffAction::Recap);
-        assert!(active.is_none());
-        let (turns, index) = history.finish();
-        assert_eq!(turns[index.unwrap()].text, "Both passed.");
+        if source.action == HandoffAction::Recap && previous.is_none() {
+            assert_eq!(active, None);
+        }
+        (source.action == HandoffAction::Resume).then(|| active.unwrap())
+    }
+
+    const MERGED: &str = "  Vapor: Pull request example/repo#7 merged.";
+
+    #[test]
+    fn news_alone_is_never_the_work_to_go_on_with() {
+        for lines in [
+            &["Check both builds.", "+Both passed.", MERGED][..],
+            &["Check both builds.", "+Both passed.", MERGED, "-Good."],
+            &[MERGED],
+            &[
+                "Check both.",
+                "+Passed.",
+                MERGED,
+                crate::interrupted::CONTINUE_PROMPT,
+            ],
+            // The person stopped the work, so news of something else doesn't start it again.
+            &[
+                "Check both builds.",
+                "$",
+                "[Request interrupted by user]",
+                MERGED,
+            ],
+            &[
+                "Check both.",
+                "[Request interrupted by user for tool use]",
+                MERGED,
+                "-Good.",
+            ],
+        ] {
+            assert_eq!(goes_on_with(lines, None), None, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn news_does_not_end_the_work_that_was_open_before_it() {
+        let open = [
+            "Check both builds.",
+            "-One passed.",
+            MERGED,
+            "$",
+            "-Next.",
+            "$",
+        ];
+        for lines in [&open[..3], &open] {
+            assert_eq!(goes_on_with(lines, None).unwrap(), "Check both builds.");
+        }
+        // Also when so much came in between that the oldest messages are gone.
+        let mut long = vec!["Check both builds."];
+        long.extend([MERGED, "-Still at it.", MERGED, "-Nearly."].repeat(9));
+        assert_eq!(goes_on_with(&long, None).unwrap(), "Check both builds.");
+    }
+
+    #[test]
+    fn news_that_the_agent_went_to_work_on_is_its_task() {
+        for before in ["+Both passed.", "[Request interrupted by user]"] {
+            let lines = ["Check both.", before, MERGED, "-I delete the branch.", "$"];
+            assert_eq!(goes_on_with(&lines, None).as_deref(), Some(MERGED));
+        }
+        // It answered the news. A tool after that has another reason.
+        let lines = ["Check both.", "+Both passed.", MERGED, "+Good.", "$"];
+        assert_eq!(goes_on_with(&lines, None), None);
+    }
+
+    #[test]
+    fn a_task_from_vapor_goes_on_like_one_from_the_person() {
+        for task in [
+            "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. No log was saved. Run `gh pr checks 7 -R example/repo` to find it. Fix it and push. Vapor watches the new commit.",
+            "Vapor: [from manager] Move the parser into its own module, then report back.",
+            "Vapor: No check ran on pull request example/repo#7 at commit 358e171 within five minutes, so Vapor did not merge it and stopped watching.",
+            "Vapor follow-up: Run the remaining tests.",
+        ] {
+            let lines = ["Check both builds.", "+Both passed.", task, "-I look."];
+            assert_eq!(goes_on_with(&lines, None).as_deref(), Some(task));
+        }
+    }
+
+    #[test]
+    fn work_that_vapor_told_to_go_on_keeps_its_own_name() {
+        let lines = [
+            "Check both builds.",
+            "[Request interrupted by user]",
+            crate::interrupted::CONTINUE_PROMPT,
+            "-The other one runs.",
+            MERGED,
+        ];
+        for lines in [&lines[..4], &lines] {
+            assert_eq!(goes_on_with(lines, None).unwrap(), "Check both builds.");
+        }
+    }
+
+    #[test]
+    fn a_recap_that_a_limit_cut_off_stays_a_recap() {
+        let mut prior = sample_bundle("a");
+        prior.continuation_prompt =
+            HandoffAction::Recap.prompt("/work", Path::new("/handoff.json"), &[]);
+        let typed = vapor_core::typed_input::join_lines(&prior.continuation_prompt);
+        for previous in [Some(&prior), None] {
+            assert_eq!(goes_on_with(&[&typed], previous), None);
+            assert_eq!(goes_on_with(&[&typed, "-You had"], previous), None);
+            // The recap is done, and the person asked for something new.
+            let next = [&*typed, "+You had one build left.", "Run it."];
+            assert_eq!(goes_on_with(&next, previous).as_deref(), Some("Run it."));
+        }
     }
 
     #[test]
