@@ -9,8 +9,13 @@ use vapor_proto::home::{HomeEvent, HomeReply, HomeRequest};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FromDaemon {
     Event(HomeEvent),
-    /// The daemon stopped answering. The words say why. Another event means it is back.
-    Offline(String),
+    /// The daemon doesn't answer. Another event means it is back.
+    Offline {
+        /// Why, for the person.
+        words: String,
+        /// Nobody but the person can change that.
+        stuck: bool,
+    },
     /// The answer to the request with this number.
     Reply(u64, HomeReply),
     /// Vapor was updated, so this screen must start again to read the feed.
