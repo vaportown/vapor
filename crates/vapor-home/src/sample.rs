@@ -202,6 +202,7 @@ pub fn quiet() -> Home {
     .map(|(family, effort)| Choice {
         target: Target::Model(family),
         effort: Some(effort),
+        ultra: false,
         folder: None,
     })
     .collect();
@@ -233,6 +234,8 @@ fn settings() -> Settings {
             fixed: None,
             best: "Opus and Astra max, Neon xhigh".into(),
             balanced: "Opus, Astra, and Neon at medium".into(),
+            saved: None,
+            note: None,
         }),
     }
 }
@@ -491,6 +494,7 @@ fn needs() -> Vec<Need> {
                 id: (*id).into(),
                 label: (*label).into(),
                 covers: None,
+                opens: false,
             })
             .collect()
     };
@@ -542,8 +546,11 @@ fn needs() -> Vec<Need> {
                 mission: None,
                 text: text.into(),
                 detail: None,
+                held: None,
+                care: false,
                 reply,
                 since: session.updated,
+                until: None,
                 seen: "1".into(),
             })
         })
@@ -619,6 +626,11 @@ fn missions() -> Vec<Mission> {
                     ]
                 },
                 updated,
+                code: String::new(),
+                fuel: None,
+                limit: None,
+                models: Vec::new(),
+                every: None,
             }
         })
         .collect()
@@ -905,7 +917,9 @@ fn models() -> Vec<ModelRow> {
                         (_, Family::Astra) => {
                             vec![Low, Medium, High, Xhigh, Persistent, Max, Ultra]
                         }
-                        _ => vec![Low, Medium, High, Xhigh, Max],
+                        (_, Family::Carbon) => vec![Low, Medium, High],
+                        (Client::Antigravity, _) => vec![Low, Medium, High, Xhigh],
+                        _ => vec![Low, Medium, High, Xhigh, Max, Ultra],
                     },
                     room: if client == Client::Antigravity {
                         Room::UsedUp {

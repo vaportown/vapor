@@ -8,15 +8,16 @@
 
 use crate::columns::{Columns, HIGH, Height, Wall};
 use crate::keys::Input;
-use crate::layout::{self, Frame, Region, Row, Scroll, Stack};
+use crate::layout::{self, Frame, Margins, Region, Row, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tiles, Tone, Which, cut, wrap,
+    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, Line, Part, Piece, Then, Tiles, Tone,
+    Which, cut, wrap,
 };
-use crate::{first_run, missions, prompt, queue, sessions, usage};
+use crate::{first_run, fit, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use vapor_proto::home::{
     Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
@@ -52,8 +53,11 @@ const WORDS: u64 = 250;
 const GLANCE: u64 = 2_000;
 /// The daemon hears which sessions are in view once that has stayed the same for so long.
 const LOOK: u64 = 100;
-/// From this height on, an open list or the board leaves the last row to what it hides.
-const FOOT: u16 = 12;
+/// From this height on, a line stands above the last row, and from the other one on, the
+/// screen has a last row for the words of the [`Foot`].
+const FOOT: [u16; 2] = [12, 6];
+/// From this height on, headings take three rows.
+const TALL: u16 = 38;
 /// The count at the foot of a list leads out of it to the first request.
 const HIDDEN_COUNT: &str = "needs-you";
 const END_PASTE: &str = "end-paste";
@@ -223,10 +227,12 @@ pub struct Screen {
     /// Rows of text that the prompt may show, and rows that the parts under it have.
     prompt_rows: u16,
     room: u16,
+    /// The last rows of the pane, which belong to no part.
+    foot_rows: u16,
     /// What each closed part may take in a large pane.
     rooms: [Option<u16>; 6],
     /// Keep the other parts in their usual form while one list changes length.
-    closed: Option<([Option<u16>; 6], bool)>,
+    closed: Option<[Option<u16>; 6]>,
     frame: Frame,
     targets: Targets,
     /// Something changed since the last frame, and whether the daemon was the cause.
@@ -306,6 +312,7 @@ impl Screen {
             prompt_rows: 1,
             room: 1,
             rooms: [None; 6],
+            foot_rows: 0,
             closed: None,
             frame: Frame::empty(80),
             targets: Targets::default(),
@@ -426,7 +433,8 @@ impl Screen {
         // line of the session that waits may say it, too. The daemon sends both again.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
             if need.kind == NeedKind::Permission {
-                (need.text, need.detail, need.reply) = (String::new(), None, Reply::Pane);
+                (need.text, need.detail) = (String::new(), None);
+                (need.held, need.reply) = (None, Reply::Pane);
             }
         }
         for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
@@ -462,12 +470,13 @@ impl Screen {
             width: own.map_or(main, |(first, _)| first).width,
             rows: match which {
                 Which::Prompt => self.prompt_rows,
-                _ if own.is_some() => layout::tile_rows(self.rows) as u16,
+                _ if own.is_some() => layout::tile_rows(self.high()) as u16,
                 _ => self.room,
             },
             room: self.rooms[which as usize],
+            tall: self.rows >= TALL,
             tiles: tiles.is_some(),
-            beside: side.map(|side| (side.width, self.rows.saturating_sub(2))),
+            beside: side.map(|side| (side.width, self.high().saturating_sub(2))),
             focused: self.focus == which,
             now: self.now,
             utc_offset: self.utc_offset,
@@ -486,7 +495,27 @@ impl Screen {
         if hidden {
             return Vec::new();
         }
-        self.parts[which as usize].lines(&self.home, &self.cx(which))
+        let (part, cx) = (&self.parts[which as usize], self.cx(which));
+        let mut lines = part.lines(&self.home, &cx);
+        let head = part.head(&self.home, &cx).or_else(|| {
+            // A part that says nothing about its heading gets one with its name.
+            let named = !matches!(which, Which::Prompt | Which::Setup);
+            (named && !lines.is_empty()).then(|| Head::of(which))
+        });
+        if let Some(head) = head {
+            let mut head = head.rows(cx.width, cx.tall, cx.focused);
+            // Of one row, and of three, this one has the words.
+            let words = head.len() / 2;
+            head[words].marked =
+                cx.focused && !lines.iter().any(|l| l.marked || l.cursor.is_some());
+            lines.splice(0..0, head);
+        }
+        lines
+    }
+
+    /// The rows above the foot.
+    const fn high(&self) -> u16 {
+        self.rows.saturating_sub(self.foot_rows)
     }
 
     fn sessions(&self) -> Tiles {
@@ -544,6 +573,12 @@ impl Screen {
         } else {
             Columns::of(self.cols)
         };
+        // Setup is a page of its own. It says at its button what Enter does.
+        self.foot_rows = if self.starting() {
+            0
+        } else {
+            FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum()
+        };
     }
 
     /// A host that shows the frame immediately.
@@ -600,10 +635,10 @@ impl Screen {
         let open = self.open_part();
         if open != self.open {
             self.list_at = open.and_then(|which| {
-                let first =
-                    self.frame.rows.iter().find(|r| {
-                        r.region == Region::Main && r.which == which && !r.spots.is_empty()
-                    });
+                let first = self.frame.rows.iter().find(|r| {
+                    let blank = r.spots.is_empty() && r.form == Form::Row;
+                    r.region == Region::Main && r.which == which && !blank
+                });
                 first.map(|r| usize::from(r.y))
             });
             self.open = open;
@@ -613,30 +648,27 @@ impl Screen {
                 ..Scroll::default()
             };
         }
-        let (mut stack, mut foot) = self.stack(None);
+        let mut stack = self.stack(None);
         // A late refusal brings back the answer without taking rows from
         // the prompt. A list the person opened still gets the whole column.
         let returned = open == Some(Which::Queue)
             && self.focus != Which::Queue
             && stack.parts[Which::Queue as usize - 1]
                 .1
-                .first()
-                .is_some_and(|line| line.key == queue::FINISHED);
+                .iter()
+                .any(|line| line.key == queue::FINISHED);
         self.alone = false;
         if let Some(which) = open
             && !returned
-            && (which == Which::Setup || !self.fits(&mut stack, which, foot))
+            && (which == Which::Setup || !self.fits(&mut stack, which))
         {
             let list = stack.parts.swap_remove(which as usize - 1);
-            (stack, foot) = self.stack(Some(list));
+            stack = self.stack(Some(list));
             self.alone = true;
         }
-        let high = self.rows - u16::from(foot);
-        self.frame = stack.place_in(self.columns.main, high, &mut self.scroll);
+        self.frame = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
         self.frame.cols = self.cols;
-        if foot {
-            self.count_hidden();
-        }
+        self.foot();
         self.wall();
         self.beside();
         self.targets.prepare(&self.frame, self.by_daemon);
@@ -646,8 +678,8 @@ impl Screen {
     }
 
     /// Use shorter forms below the list before moving it up into the spare rows.
-    fn fits(&mut self, stack: &mut Stack, which: Which, foot: bool) -> bool {
-        let rows = usize::from(self.rows) - usize::from(foot);
+    fn fits(&mut self, stack: &mut Stack, which: Which) -> bool {
+        let rows = usize::from(self.high());
         let mut used = stack.measure(which, self.list_at);
         for i in (0..stack.parts.len()).rev() {
             let part = stack.parts[i].0;
@@ -667,24 +699,21 @@ impl Screen {
             let lines = &mut stack.parts[i].1;
             let room = &mut self.rooms[part as usize];
             if room.is_some() {
-                *room = u16::try_from(lines.len().saturating_sub(over)).ok();
+                let own = lines.len() - heading(lines);
+                *room = u16::try_from(own.saturating_sub(over)).ok();
                 *lines = self.lines(part);
                 used = stack.measure(which, self.list_at);
             }
-        }
-        if used > rows && stack.roomy {
-            stack.roomy = false;
-            used = stack.measure(which, self.list_at);
         }
         used <= rows
     }
 
     /// Try all the parts with the usual prompt first. Only a list that doesn't fit
     /// needs the short prompt, fixed headings, and the count of hidden requests.
-    fn stack(&mut self, only: Option<(Which, Vec<Line>)>) -> (Stack, bool) {
+    fn stack(&mut self, only: Option<(Which, Vec<Line>)>) -> Stack {
         self.rooms = [None; 6];
         let narrow = self.cx(Which::Prompt).narrow();
-        let rows = usize::from(self.rows);
+        let rows = usize::from(self.high());
 
         self.prompt_rows = if only.is_some() {
             1
@@ -764,24 +793,23 @@ impl Screen {
 
         let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
         let large = large && only.is_none() && !self.first_run();
-        // The row stays free without a request, too, so that nothing moves when one comes.
-        let covers = has_board || open.is_some_and(|open| open != Which::Queue);
-        let foot = covers && !large && self.rows >= FOOT;
-        let high = self.rows - u16::from(foot);
-        let used = 2 + head.len();
-        let room = usize::from(high).saturating_sub(used);
+        let tall = self.rows >= TALL;
+        let own = heading(&head);
+        // Without a heading, an empty row stands above the prompt. The part has a heading, too.
+        let used = usize::from(own == 0) + head.len() + if tall { 4 } else { 1 };
+        let room = rows.saturating_sub(used);
         self.room = u16::try_from(room).unwrap_or(1).max(1);
         let board = if has_board { board } else { Vec::new() };
-        let roomy = if !large {
-            false
-        } else if let Some((rooms, roomy)) = self.closed.filter(|_| self.open.is_some()) {
+        if !large {
+            // Every part is as short as it can be.
+        } else if let Some(rooms) = self.closed.filter(|_| self.open.is_some()) {
             self.rooms = rooms;
-            roomy
         } else {
-            let roomy = self.share((head.len() + board.len()).saturating_sub(2));
-            self.closed = Some((self.rooms, roomy));
-            roomy
-        };
+            // Without the prompt, its choice, and the empty rows above and under them.
+            let all = rows.saturating_sub(3 + own.max(1));
+            self.share(all, (head.len() - own + board.len()).saturating_sub(2));
+            self.closed = Some(self.rooms);
+        }
         let parts = match only {
             None => ALL[1..].iter().map(|w| (*w, self.lines(*w))).collect(),
             // These use the room there is: for pages of text, for space between rows, and for
@@ -792,32 +820,68 @@ impl Screen {
             // Keep the list we measured. A search can have thousands of results.
             Some(list) => vec![list],
         };
-        let stack = Stack {
+        Stack {
             head,
             board,
             parts,
             open: open.is_some(),
-            roomy,
+            tall,
             // All but the queue. With space above them, they stay where they are when a request
             // comes.
             low: if large { 4 } else { 0 },
             space: None,
+        }
+    }
+
+    /// The last rows: a line, and what the highlighted row spells out. While its part says
+    /// nothing, the words of the prompt stand there.
+    fn foot(&mut self) {
+        if self.foot_rows == 0 {
+            return;
+        }
+        let words = |which: Which| self.parts[which as usize].foot(&self.home, &self.cx(which));
+        let mut which = self.focus;
+        let mut foot = words(which);
+        if foot == Foot::default() {
+            which = Which::Prompt;
+            foot = words(which);
+        }
+        let main = self.columns.main;
+        let width = main.across().len().saturating_sub(2) as u16;
+        let line = Line {
+            form: Form::Foot,
+            key: "foot".into(),
+            ..fit::line(foot.left, foot.right, width)
         };
-        (stack, foot)
+        let last = self.rows - 1;
+        if self.foot_rows > 1 {
+            let all = Margins {
+                from: 0,
+                cols: self.cols,
+                width: self.cols.saturating_sub(5),
+                ..main
+            };
+            let hidden = self.count_hidden();
+            let (which, rule) =
+                hidden.map_or((Which::Prompt, Line::blank()), |l| (Which::Queue, l));
+            let form = Form::Rule;
+            let rule = (which, Line { form, ..rule });
+            self.frame.foot(Region::Main, all, last - 1, rule);
+        }
+        self.frame.foot(Region::Main, main, last, (which, line));
     }
 
     /// An open list and the board can fill a small pane, also while something needs the person.
-    /// The last row says so at its end, because at its start it would look like one more session.
-    fn count_hidden(&mut self) {
+    /// The line above the last row says so.
+    fn count_hidden(&self) -> Option<Line> {
         let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
         if self.frame.rows.iter().any(asks) {
-            return;
+            return None;
         }
-        let Some(first) = self.lines(Which::Queue).into_iter().next() else {
-            return;
-        };
+        let mut lines = self.lines(Which::Queue).into_iter();
+        let first = lines.find(|line| line.key != HEAD)?;
         let words = match self.home.needs.len() {
-            0 => return,
+            0 => return None,
             1 => " 1 needs you".into(),
             count => format!(" {count} need you"),
         };
@@ -825,14 +889,10 @@ impl Screen {
             Piece::state(SessionState::NeedsYou),
             Piece::new(Tone::Text, words),
         ];
-        let line = Line {
+        Some(Line {
             tap: first.tap,
             ..Line::new(HIDDEN_COUNT, Vec::new()).right(words)
-        };
-        self.frame.foot(self.columns.main, self.rows - 1, line);
-        if let Some(row) = self.frame.rows.last_mut() {
-            (row.region, row.which) = (Region::Main, Which::Queue);
-        }
+        })
     }
 
     /// Tells the parts which words that ask for an answer someone can have read.
@@ -842,41 +902,42 @@ impl Screen {
         }
     }
 
-    /// Gives the closed parts of a large pane the rows that their short forms leave free, and
-    /// says whether longer parts can stand further apart.
+    /// Gives the closed parts of a large pane the rows that their short forms leave free. Each
+    /// hears about those that its heading and the empty row above don't take.
     ///
     /// The queue has a fifth of the pane, and what the others don't take. They never get rows
     /// from it or lose some to it, so nothing moves when a request comes. `more` rows of the
     /// prompt come out of what the queue has.
-    fn share(&mut self, more: usize) -> bool {
+    fn share(&mut self, all: usize, more: usize) {
         const REST: [Which; 4] = [Which::Sessions, Which::Missions, Which::Setup, Which::Usage];
-        let rows = |screen: &Self, which| layout::trim(screen.lines(which)).len();
-        // Each part has an empty row above it.
-        let cost = |rows: usize| rows + usize::from(rows > 0);
-        // Without the prompt, its choice, and the empty rows at the top and at the bottom.
-        let all = usize::from(self.rows).saturating_sub(4);
-        let first = rows(self, Which::Queue);
-        let kept = (all / 5).max(6).max(first + 1);
-        let short = REST.map(|which| rows(self, which));
-        let least: usize = short.into_iter().map(cost).sum();
-        let Some(mut spare) = all.checked_sub(kept + least) else {
-            return false;
+        let tall = self.rows >= TALL;
+        // The rows of a part, and those above its own.
+        let rows = |screen: &Self, which| {
+            let lines = layout::trim(screen.lines(which));
+            let head = heading(&lines);
+            let gap = usize::from(tall || head == 0);
+            match lines.len() {
+                0 => (0, 0),
+                rows => (rows + gap, head + gap),
+            }
         };
-        let mut long = 0;
-        for (which, short) in REST.into_iter().zip(short).filter(|(_, short)| *short > 0) {
-            let had = cost(short) + spare;
-            self.rooms[which as usize] = u16::try_from(had - 1).ok();
-            let has = rows(self, which);
-            spare = had.saturating_sub(cost(has));
-            long += usize::from(has > 1);
+        let room = |rows: usize| u16::try_from(rows).ok();
+        let (first, above) = rows(self, Which::Queue);
+        let kept = (all / 5).max(7).max(first);
+        let short = REST.map(|which| rows(self, which));
+        let least: usize = short.iter().map(|(rows, _)| rows).sum();
+        let Some(mut spare) = all.checked_sub(kept + least) else {
+            return;
+        };
+        for (which, (short, above)) in REST.into_iter().zip(short) {
+            if short > 0 {
+                let had = short + spare;
+                self.rooms[which as usize] = room(had - above);
+                spare = had.saturating_sub(rows(self, which).0);
+            }
         }
-        let roomy = spare >= long;
-        if roomy {
-            spare -= long;
-        }
-        let room = (kept - 1 + spare).saturating_sub(more).max(first);
-        self.rooms[Which::Queue as usize] = u16::try_from(room).ok();
-        roomy
+        let queue = (kept + spare).saturating_sub(more).max(first);
+        self.rooms[Which::Queue as usize] = room(queue.saturating_sub(above.max(1)));
     }
 
     /// Adds the sessions in columns of their own.
@@ -896,7 +957,8 @@ impl Screen {
             false if Columns::high(self.cols, self.rows) => Height::Tall,
             false => Height::Low,
         };
-        let wall = Wall::new(groups, across, layout::tile_rows(self.rows), height);
+        let high = self.high();
+        let wall = Wall::new(groups, across, layout::tile_rows(high), height);
         let cx = self.cx(Which::Sessions);
         let part = &mut self.parts[Which::Sessions as usize];
         let mut at = at.filter(|key| wall.find(key).is_some());
@@ -913,13 +975,8 @@ impl Screen {
         self.tiles.at = place.map(|p| (p.key.clone(), p.column, p.top));
         let tile = |key: &str, rows| part.tile(key, &self.home, &Cx { rows, ..cx });
         let scroll = &mut self.tiles.scroll;
-        self.frame.tiles(
-            (first, self.rows),
-            (head, &wall),
-            at.as_deref(),
-            scroll,
-            tile,
-        );
+        self.frame
+            .tiles((first, high), (head, &wall), at.as_deref(), scroll, tile);
         self.tiles.wall = wall;
     }
 
@@ -964,7 +1021,8 @@ impl Screen {
         self.shade();
         // Enter does something else than usual for a moment, so a row says what.
         let hidden = self.hidden_request();
-        let rows = self.rows - hidden.as_ref().map_or(0, |_| self.rows.min(2));
+        let high = self.high();
+        let rows = high - hidden.as_ref().map_or(0, |_| high.min(2));
         let which = self
             .side
             .shown
@@ -974,8 +1032,9 @@ impl Screen {
         self.frame.beside(margins, rows, which, lines, scroll);
         if let Some(title) = hidden {
             let words = Piece::new(Tone::Dim, format!("Enter: show {title}"));
-            let last = self.rows.saturating_sub(2);
-            self.frame.foot(margins, last, Line::new("", vec![words]));
+            let line = (Which::Prompt, Line::new("", vec![words]));
+            let last = high.saturating_sub(2);
+            self.frame.foot(Region::Side, margins, last, line);
         }
     }
 
@@ -1064,7 +1123,7 @@ impl Screen {
                 self.ask(which, request);
             }
         }
-        let room = layout::tile_rows(self.rows);
+        let room = layout::tile_rows(self.high());
         let (start, end) = (self.tiles.scroll.offset, self.tiles.scroll.offset + room);
         let places = self.tiles.wall.places.iter();
         let tall = places.filter(|p| p.is_tall() && p.top < end && p.top + p.rows > start);
@@ -1276,7 +1335,7 @@ impl Screen {
             // No part has a use for these, so they turn the pages of the preview.
             Code::PageUp | Code::PageDown if plain && self.columns.side.is_some() => {
                 self.side.pointed = pointed;
-                let page = self.rows.saturating_sub(4).max(1).cast_signed();
+                let page = self.high().saturating_sub(4).max(1).cast_signed();
                 let by = if key.code == Code::PageUp {
                     -page
                 } else {
@@ -1309,7 +1368,7 @@ impl Screen {
     /// Moves the highlight among the sessions in their own columns, and out of them at the left
     /// and at the top. Other keys belong to the part.
     fn walk(&mut self, code: Code) -> bool {
-        let page = layout::tile_rows(self.rows);
+        let page = layout::tile_rows(self.high());
         let at = self.tiles.at.as_ref().map(|at| at.0.as_str());
         let leads = matches!(
             code,
@@ -1393,7 +1452,7 @@ impl Screen {
             return false;
         }
         let lines = self.lines(Which::Queue);
-        if lines.first().is_none_or(|row| row.key != queue::FINISHED) {
+        if !lines.iter().any(|row| row.key == queue::FINISHED) {
             return false;
         }
         let mut rows = self
@@ -1888,6 +1947,11 @@ fn only_words(from: &FromDaemon) -> bool {
     };
     let words = !recent.is_empty() || !live.is_empty();
     words && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
+}
+
+/// How many of a part's rows are its heading.
+fn heading(lines: &[Line]) -> usize {
+    lines.iter().filter(|line| line.key == HEAD).count()
 }
 
 /// The words in at most this many rows.

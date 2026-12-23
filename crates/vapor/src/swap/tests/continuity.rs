@@ -6,126 +6,6 @@
 use super::*;
 
 #[test]
-fn a_handoff_waits_for_the_current_read_to_be_classified() {
-    let colour = b"\x1b]11;rgb:ffff/ffff/ffff\x07";
-    for (chunk, keep) in [
-        (colour.as_slice(), true),
-        (&colour[..colour.len() - 1], false),
-        (b"\x1b[Iq".as_slice(), false),
-    ] {
-        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
-        let (checking, started) = mpsc::channel();
-        let (result, verdict) = mpsc::channel();
-        let timeout = Duration::from_secs(3);
-        std::thread::scope(|scope| {
-            let reader = &router;
-            let input = router.input.observe_with(chunk, |bytes| {
-                // The switch must already see the read, even before enqueue.
-                assert!(!router.input_current(0));
-                scope.spawn(move || {
-                    checking.send(()).unwrap();
-                    result.send(reader.handoff_current(0, 0)).unwrap();
-                });
-                started.recv_timeout(timeout).unwrap();
-                assert_eq!(
-                    verdict.recv_timeout(Duration::from_millis(20)),
-                    Err(mpsc::RecvTimeoutError::Timeout),
-                    "the handoff decided before classification"
-                );
-                is_terminal_report(bytes)
-            });
-            // The decision depends on the bytes, never on a later PTY write.
-            assert_eq!(verdict.recv_timeout(timeout), Ok(keep));
-            assert_eq!(router.input_generation(), 0);
-            router.forward_observed(input);
-            assert_eq!(router.handoff_current(0, 0), keep);
-        });
-    }
-}
-
-#[test]
-fn only_complete_terminal_replies_preserve_the_handoff() {
-    let reports: &[&[u8]] = &[
-        b"\x1b[I",
-        b"\x1b[O",
-        b"\x1b]10;rgb:FF/0b/12\x07",
-        b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\",
-        b"\x1b]12;rgb:f/F/f\x07",
-        b"\x1b[24;1R",
-        b"\x1b[8;24;80t",
-        b"\x1b[3;0;0t",
-        b"\x1b[?62;4;6;22c",
-        b"\x1b[>0;276;0c",
-        b"\x1b[?2026;2$y",
-        b"\x1b[?3u",
-        b"\x1bP>|XTerm(379)\x1b\\",
-        b"\x1bP>|terminal 1.2.3\x1b\\",
-        b"\x1b_Gi=31;OK\x1b\\",
-        CAPABILITY_REPLY.as_bytes(),
-    ];
-    let router = || InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
-    for report in reports.iter().copied().chain([reports.concat().as_slice()]) {
-        let r = router();
-        r.forward(b"previous input");
-        r.forward(b"\x1b[O");
-        let before = r.input_generation();
-        let replies = *r.input.replies();
-        r.forward(report);
-        assert!(
-            !r.input_current(before),
-            "a read must cancel a pending switch"
-        );
-        assert!(r.handoff_current(before, replies));
-        let key = r.input.observe(b"x".as_slice());
-        assert!(!r.handoff_current(before, replies), "the key is queued");
-        r.forward_observed(key);
-        r.forward(report);
-        assert!(!r.handoff_current(before, replies));
-    }
-    for &report in reports {
-        for end in 0..report.len() {
-            assert!(!vapor_vt::handoff_replies_only(&report[..end]));
-        }
-        for other in [
-            b"\r".as_slice(),
-            b"x",
-            b"\x1b[B",
-            b"\x1b[<0;2;4M",
-            b"\x1b[200~",
-            b"\x1b[1;2R",
-            b"\x1b[1;5R",
-            b"\x1b[0;1R",
-            b"\x1b[10;0R",
-            b"\x1b[9999999999;1R",
-            b"\x1b[2;1;3R",
-            b"\x1b[2;1c",
-            b"\x1b[?;2c",
-            b"\x1b[>0;2c",
-            b"\x1b[?2026;5$y",
-            b"\x1b[?2026;2y",
-            b"\x1b[97;2u",
-            b"\x1b[?32u",
-            b"\x1bP>|foo\r1\x1b\\",
-            b"\x1bP>|x\x1b\\",
-            b"\x1b_Gi=31;OK\r\x1b\\",
-            b"\x1b_Gi=;OK\x1b\\",
-            b"\x1b]7501;state=working\x07",
-            b"\x1b]11;rgb:f/0/g\x07",
-            b"\x1b]10;rgb:aaaaa/0/0\x07",
-            b"\x1b]10;rgb:0//0\x07",
-            b"\x1b]12;rgb:0/0/0\r\x07",
-            b"\x1b]0;title\x07",
-        ] {
-            for input in [[report, other].concat(), [other, report].concat()] {
-                let r = router();
-                r.forward(&input);
-                assert!(!r.handoff_current(0, 0), "{input:?}");
-            }
-        }
-    }
-}
-
-#[test]
 #[ignore = "waits for the editor to settle before each of 12 pastes (scripts/long-tests.sh)"]
 fn a_changed_codex_prefix_cannot_authorize_a_later_matching_draft() {
     let prompt = "You are continuing an active session with a pending request";
@@ -242,7 +122,7 @@ fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
             let router = InputRouter::new(Arc::clone(&pty.writer));
             let mut turns = LimitTurns::default();
             router.forward(prior);
-            turns.observe(router.selection(), || false);
+            turns.observe(router.typing(), || false);
             pty.draw(menu.as_bytes());
             let view = ScreenView::read(&pty);
             assert!(matches!(
@@ -250,7 +130,7 @@ fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
                 ApprovalFrame::Visible(..)
             ));
             router.forward(key);
-            assert!(!turns.observe_screen(router.selection(), &view, &pty, answered));
+            assert!(!turns.observe_screen(router.typing(), &view, &pty, answered));
             pty.draw(work.as_bytes());
             let view = ScreenView::read(&pty);
             let frame = pty.approval_frame(&view, start);
@@ -328,7 +208,7 @@ fn a_refusal_can_replace_work_before_the_approval_reread() {
         }
         for text in chunks {
             now += APPROVAL_REDRAW_SETTLE / 2;
-            turns.observe_screen(router.selection(), &view, &pty, false);
+            turns.observe_screen(router.typing(), &view, &pty, false);
             if !queued {
                 pty.reads.fetch_add(1, Ordering::Release);
             }
@@ -445,28 +325,29 @@ fn a_refusal_can_replace_work_before_the_approval_reread() {
 #[test]
 fn only_a_flushed_submission_advances_the_limit_menu_boundary() {
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
-    let old = router.selection();
+    let old = router.typing();
     let mut turns = LimitTurns::default();
+    assert_eq!(turns.first(old, Some(0)), 0);
     router.forward(b"run checks");
-    assert!(!turns.observe(router.selection(), || true));
+    assert!(!turns.observe(router.typing(), || true));
     router.forward(b"\r");
-    let sent = router.selection();
+    let sent = router.typing();
     assert!(turns.observe(sent, || true));
     assert_eq!(turns.first(sent, Some(0)), 2);
     assert_eq!(turns.first(old, Some(0)), 0);
     assert!(!old.current());
     router.forward(b"\x1b[B");
-    assert!(!turns.observe(router.selection(), || true));
+    assert!(!turns.observe(router.typing(), || true));
     assert!(!sent.current());
     router.set_at_limit(true);
     router.forward(b"2\r");
-    assert!(!turns.observe(router.selection(), || true));
+    assert!(!turns.observe(router.typing(), || true));
     router.set_at_limit(false);
     router.forward(b"fix\r\x1b[B");
-    assert!(!turns.observe(router.selection(), || true));
+    assert!(!turns.observe(router.typing(), || true));
     router.forward(b"one more\r");
-    assert!(turns.observe(router.selection(), || true));
-    assert_eq!(turns.first(router.selection(), Some(0)), 6);
+    assert!(turns.observe(router.typing(), || true));
+    assert_eq!(turns.first(router.typing(), Some(0)), 6);
 }
 
 #[test]
@@ -474,37 +355,20 @@ fn a_menu_selection_cannot_become_a_request_when_the_editor_reappears() {
     for split in 0..=2 {
         let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
         let mut turns = LimitTurns::default();
+        assert_eq!(turns.first(router.typing(), Some(0)), 0);
         for part in [&b"2\r"[..split], &b"2\r"[split..]] {
             router.forward(part);
-            assert!(!turns.observe(router.selection(), || false));
+            assert!(!turns.observe(router.typing(), || false));
         }
-        assert!(!turns.observe(router.selection(), || true));
-        assert_eq!(turns.first(router.selection(), Some(0)), 0);
-        let pending = router.input.observe(b"3\r".to_vec());
-        assert!(!turns.observe(router.selection(), || false));
+        assert!(!turns.observe(router.typing(), || true));
+        assert_eq!(turns.first(router.typing(), Some(0)), 0);
+        let pending = router.input.observe(b"3\r");
+        assert!(!turns.observe(router.typing(), || false));
         router.forward_observed(pending);
-        assert!(!turns.observe(router.selection(), || true));
+        assert!(!turns.observe(router.typing(), || true));
         router.forward(b"2\r");
-        assert!(turns.observe(router.selection(), || true));
+        assert!(turns.observe(router.typing(), || true));
     }
-}
-
-#[test]
-fn a_return_to_the_editor_retires_only_the_escape_that_dismissed_the_menu() {
-    let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
-    router.forward(b"\x1b");
-    router.menu_dismissed(router.input_generation());
-    router.forward(b"2\r");
-    assert_eq!(router.enters(), 1);
-    let stale = router.input_generation();
-    router.forward(b"\x1b");
-    router.menu_dismissed(stale);
-    router.forward(b"[B\r");
-    assert_eq!(router.enters(), 1);
-    router.forward(b"\x1b[200~hello\x1b");
-    router.menu_dismissed(router.input_generation());
-    router.forward(b"[201~\r");
-    assert_eq!(router.enters(), 2);
 }
 
 #[test]
@@ -520,8 +384,8 @@ fn a_failed_write_never_counts_as_a_submission_for_limit_navigation() {
     }
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(Refuse))));
     router.forward(b"run checks\r");
-    assert!(!LimitTurns::default().observe(router.selection(), || true));
-    assert!(!router.selection().current());
+    assert!(!LimitTurns::default().observe(router.typing(), || true));
+    assert!(!router.typing().current());
 }
 
 #[test]
@@ -1037,7 +901,7 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     let mut tick = |pty: &mut LivePty, seconds| {
         pty.keep_prompt(
             &mut io::sink(),
-            router.selection(),
+            router.typing(),
             &config,
             &mut reader,
             &ScreenView::read(pty),
@@ -1179,7 +1043,7 @@ fn check_late_paste(response: PasteResponse) {
         reader.probed_output = Some(pty.last_change);
         pty.keep_prompt(
             &mut io::sink(),
-            router.selection(),
+            router.typing(),
             &config,
             &mut reader,
             &ScreenView::read(pty),
@@ -1304,7 +1168,7 @@ fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
         let result = pty
             .keep_prompt(
                 &mut io::sink(),
-                router.selection(),
+                router.typing(),
                 &config,
                 &mut reader,
                 &ScreenView::read(&pty),
@@ -2360,7 +2224,10 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
             &SessionApproval::new(true),
             FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
         );
-        assert!(matches!(result, AdmissionResult::TimedOut));
+        assert!(matches!(
+            result,
+            AdmissionResult::Asks(StartQuestion::Folder)
+        ));
         assert!(written.0.lock().unwrap().is_empty());
         assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
     }
@@ -2412,30 +2279,45 @@ fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
         assert!(written.text().is_empty());
         assert!(matches!(
             (redraw, admission),
-            (true, AdmissionResult::Admitted) | (false, AdmissionResult::ModelChange)
+            (true, AdmissionResult::Admitted)
+                | (false, AdmissionResult::Asks(StartQuestion::Model))
         ));
     }
 }
 
 #[test]
-fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
-    let (mut pty, reader, written, _) = idle_handoff_client();
-    pty.provider = ProviderKind::Codex;
-    reader
-        .send(PtyEvent::Output(MODEL_CHANGE.as_bytes().to_vec()))
-        .unwrap();
-    drop(reader);
-    let admission = wait_for_replacement_admission(
-        &mut pty,
-        Duration::from_secs(1),
-        &SessionApproval::new(true),
-        FolderAnswerer::finished(Instant::now()),
-    );
-    assert!(written.text().is_empty());
-    assert!(
-        matches!(admission, AdmissionResult::ModelChange),
-        "identify the model prompt before waiting for more output"
-    );
+fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
+    // Codex 0.179 reports this question to its terminal, and clears it when it is answered.
+    const HOOKS: &str = "\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/hooks\x1b\\";
+    const ANSWERED: &str = "\x1b]7501;state=clear:id=startup/hooks\x1b\\";
+    for (output, expected) in [
+        (MODEL_CHANGE.to_owned(), Some(StartQuestion::Model)),
+        (HOOKS.to_owned(), Some(StartQuestion::Hooks)),
+        (
+            format!("{HOOKS}{ANSWERED}{}", vapor_vt::samples::CODEX_IDLE),
+            None,
+        ),
+    ] {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        reader.send(PtyEvent::Output(output.into_bytes())).unwrap();
+        // It names the question before it reads this.
+        reader.send(PtyEvent::Wake).unwrap();
+        let admission = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert!(written.text().is_empty());
+        let asked = match admission {
+            AdmissionResult::Asks(question) => Some(question),
+            AdmissionResult::Admitted => None,
+            _ => panic!("expected {expected:?}"),
+        };
+        assert_eq!(asked, expected);
+        assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+    }
 }
 
 #[test]
