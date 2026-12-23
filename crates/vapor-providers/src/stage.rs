@@ -5,12 +5,14 @@
 
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vapor_core::messaging::is_notice;
-use vapor_proto::{AccountId, HandoffBundle, PublicTurn, SessionId, TranscriptWatermark};
+use vapor_proto::{
+    AccountId, HandoffBundle, ProviderKind, PublicTurn, SessionId, TranscriptWatermark,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -73,7 +75,6 @@ impl TranscriptRevision {
     }
 
     fn digest_prefix(&self, len: u64) -> Option<[u8; 32]> {
-        use std::io::Read;
         let file = vapor_os::private_file::open_regular(&self.path).ok()?;
         let mut digest = Sha256::new();
         let read = io::copy(&mut file.take(len), &mut digest).ok()?;
@@ -85,11 +86,35 @@ impl SwitchCheckpoint {
     /// Verify both sides of a possible append. A concurrent change during
     /// either read, replacement, truncation or an unavailable prefix cannot
     /// carry the previous refusal into another walk.
-    pub fn change(&self) -> TranscriptChange {
+    pub fn change(&self, provider: ProviderKind) -> TranscriptChange {
         let Ok(current) = TranscriptRevision::read(&self.original.path) else {
             return TranscriptChange::Rewritten;
         };
-        self.compare(&current)
+        let change = self.compare(&current);
+        // Claude writes rows of its own at any time. Only a new turn changes the conversation.
+        let only_its_own = change == TranscriptChange::Appended
+            && provider == ProviderKind::Claude
+            && (self.added(&current))
+                .is_ok_and(|rows| !crate::completed_turn::claude_has_turn(&rows));
+        if only_its_own {
+            TranscriptChange::Unchanged
+        } else {
+            change
+        }
+    }
+
+    /// What the client wrote after the original's last byte.
+    fn added(&self, current: &TranscriptRevision) -> io::Result<String> {
+        let (from, to) = (self.original.watermark.byte_len, current.watermark.byte_len);
+        let mut file = vapor_os::private_file::open_regular(&current.path)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut rows = String::new();
+        file.take(to.saturating_sub(from))
+            .read_to_string(&mut rows)?;
+        if !current.unchanged() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(rows)
     }
 
     pub fn compare(&self, current: &TranscriptRevision) -> TranscriptChange {
@@ -902,7 +927,6 @@ fn encode_hex_prefix(bytes: &[u8], count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_proto::{ProviderKind, PublicTurn};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1383,6 +1407,58 @@ mod tests {
         let after = TranscriptRevision::read(&path).unwrap();
         assert_eq!(after.watermark, before.watermark);
         assert_eq!(checkpoint.compare(&after), TranscriptChange::Unchanged);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The rows of the first half followed refusals in real conversations.
+    #[test]
+    fn only_a_new_turn_changes_a_claude_conversation() {
+        use serde_json::json;
+        const NOTICE: &str =
+            "<task-notification>\n<status>completed</status>\n</task-notification>";
+        let user = |words: &str| json!({"type":"user","message":{"role":"user","content":words}});
+        let queue = |operation: &str, words: &str| json!({"type":"queue-operation","operation":operation,"content":words});
+        let system = |subtype: &str| json!({"type":"system","subtype":subtype,"content":"6pm"});
+        let answer = json!({"type":"assistant","message":{"id":"m","role":"assistant",
+            "content":[{"type":"text","text":"Done."}]}});
+        let dir = unique_temp_dir("own-rows");
+        let path = dir.join("log.jsonl");
+        let after = |added: &str, provider| {
+            fs::write(&path, format!("{}\n", user("Export it."))).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            let mut file = fs::File::options().append(true).open(&path).unwrap();
+            file.write_all(added.as_bytes()).unwrap();
+            checkpoint.change(provider)
+        };
+        for row in [
+            json!({"type":"ai-title","aiTitle":"Export"}),
+            json!({"type":"permission-mode","permissionMode":"plan"}),
+            system("turn_duration"),
+            system("stop_hook_summary"),
+            system("informational"),
+            queue("enqueue", NOTICE),
+            queue("dequeue", ""),
+            user(NOTICE),
+            user("<command-name>/rate-limit-options</command-name>"),
+        ] {
+            let added = format!("{row}\n");
+            let change = after(&added, ProviderKind::Claude);
+            assert_eq!(change, TranscriptChange::Unchanged, "{row}");
+            // Another client's added rows always count.
+            let change = after(&added, ProviderKind::Codex);
+            assert_eq!(change, TranscriptChange::Appended);
+        }
+        for added in [
+            format!("{}\n", user("Then test it.")),
+            format!("{answer}\n"),
+            format!("{}\n{answer}\n", user(NOTICE)),
+            format!("{}\n", system("compact_boundary")),
+            "{\"type\":\"ai-title\"".into(),
+            "torn\n".into(),
+        ] {
+            let change = after(&added, ProviderKind::Claude);
+            assert_eq!(change, TranscriptChange::Appended, "{added}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

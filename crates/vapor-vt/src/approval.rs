@@ -11,10 +11,16 @@
 //! once, and the choice the pointer is on.
 //!
 //! A reading is structural, like [`crate::folder_question`]. The request must be the last
-//! block on the screen, ending in the client's own key row, with its choices numbered from
-//! one, exactly one pointer, a first choice that allows the request and a last choice
-//! that refuses it. A request that is only quoted in a conversation has the client's editor
-//! or its scrollback below it, and reads as `None`.
+//! block on the screen, ending in the client's own key row, with exactly one pointer at its
+//! choices, one of which allows the request and one of which refuses it. A request that is
+//! only quoted in a conversation has the client's editor or its scrollback below it, and
+//! reads as `None`.
+//!
+//! These last rows are enough to know that the client waits. A request can be taller than
+//! its terminal, and a client can draw its menu in a way that Vapor doesn't know. Both read
+//! as [`ApprovalRequest::unclear`], so that the person is asked. To be clear, the request
+//! must be on the screen from its title on, with choices numbered from one, the one that
+//! allows it once first, and the refusal last.
 //!
 //! # Answering
 //!
@@ -101,6 +107,10 @@ pub struct ApprovalRequest {
     /// The whole request, for a person who answers it without seeing the client. `None` when
     /// the client shows only a part, or Vapor can't be certain that it read all of it.
     pub shown: Option<Shown>,
+    /// The rows that can be seen of a request that isn't on the screen as a whole, or that has
+    /// a layout Vapor doesn't know. Empty when none of its own rows can. `None` for a request
+    /// that was read whole.
+    pub part: Option<String>,
 }
 
 /// A request as a person reads it away from the client. Together, the two hold everything
@@ -127,6 +137,8 @@ impl std::fmt::Debug for Shown {
 pub enum DisplayLimit {
     WrappedCommand,
     HiddenLines,
+    /// The request is taller than the terminal, and its top is off the screen.
+    OffScreen,
 }
 
 impl ApprovalRequest {
@@ -143,6 +155,7 @@ impl ApprovalRequest {
         match self.unclear? {
             TOO_MANY_BREAKS => Some(DisplayLimit::WrappedCommand),
             CLIPPED => Some(DisplayLimit::HiddenLines),
+            OFF_SCREEN => Some(DisplayLimit::OffScreen),
             _ => None,
         }
     }
@@ -167,8 +180,8 @@ impl ApprovalRequest {
         }
     }
 
-    /// The choice that refuses the request. The readers accept a menu only when its last
-    /// choice does.
+    /// The choice that refuses the request. In a menu with a [`Self::once_choice`], it is the
+    /// last one.
     #[must_use]
     pub fn reject(&self) -> usize {
         self.choice_count.saturating_sub(1)
@@ -193,6 +206,41 @@ impl ApprovalRequest {
     #[must_use]
     pub fn same_menu(&self, other: &Self) -> bool {
         self.same_request(other) && self.shown == other.shown && self.readings == other.readings
+    }
+
+    /// Whether `other` can be this request in a terminal of another size: the rows that could
+    /// be read of the one are also in the other. False when both were read whole.
+    #[must_use]
+    pub fn could_be(&self, other: &Self) -> bool {
+        // Another width breaks the rows in other places.
+        let compact = |text: &str| -> String { text.split_whitespace().collect() };
+        let holds = |whole: &Self, part: &str| {
+            let part = compact(part);
+            compact(&whole.summary).contains(&part)
+                || match &whole.shown {
+                    Some(shown) => compact(&shown.text).contains(&part),
+                    // The summary has the whole of a command, but only names a change to a
+                    // file.
+                    None => whole.kind != ApprovalKind::Command,
+                }
+        };
+        self.provider == other.provider
+            && match (&self.part, &other.part) {
+                (None, None) => false,
+                (Some(part), None) => holds(other, part),
+                (None, Some(part)) => holds(self, part),
+                (Some(one), Some(two)) => {
+                    let (one, two) = (compact(one), compact(two));
+                    one.contains(&two) || two.contains(&one)
+                }
+            }
+    }
+
+    /// Whether only the last rows of the menu were read, and none of what is above them is
+    /// certain.
+    #[must_use]
+    pub fn only_its_end(&self) -> bool {
+        matches!(self.unclear, Some(OFF_SCREEN | UNREADABLE))
     }
 }
 
@@ -223,8 +271,10 @@ pub fn read_visible_approval(
     }
     let fresh = lines.get(screen.stale_rows..)?;
     let menu = read_approval_request_lines(provider, fresh, screen.cols())?;
+    // A request that is taller than the terminal leaves no stale row above it.
     if screen.stale_rows != 0
-        && read_approval_request_lines(provider, lines, screen.cols())? != menu
+        && (menu.only_its_end()
+            || read_approval_request_lines(provider, lines, screen.cols())? != menu)
     {
         return None;
     }
@@ -285,7 +335,7 @@ pub fn read_approval_request_lines(
                 .chain(&context.input_question)
         }))
         .any(|text| text.chars().any(hides_text));
-    if hidden {
+    if hidden && !request.only_its_end() {
         request.unclear = Some(HIDDEN_TEXT);
     }
     if request.unclear.is_some()
@@ -453,81 +503,187 @@ const MAX_CHOICES: usize = 6;
 /// Most continuation lines a single wrapped choice label may span.
 const MAX_WRAPPED_ROWS: usize = 16;
 
-/// Choices read upward from just above the key row: `(selected, count, first row)`.
-/// Each choice is `<pointer?><n>. <label>`; rows indented deeper than the choices continue
-/// the label above them. Choices must be numbered 1..=count from the top, with exactly one
-/// pointer. `first` checks the first label and `last` the last.
-fn choices(
+/// One choice of a menu.
+pub(crate) struct Choice<'a> {
+    label: &'a str,
+    pub(crate) pointed: bool,
+    pub(crate) row: usize,
+}
+
+/// The choices of a menu that waits for an answer to a request.
+struct Choices<'a> {
+    /// The label of the first choice.
+    first: &'a str,
+    selected: usize,
+    count: usize,
+    /// The row of the first choice.
+    top: usize,
+    /// The first choice allows the request and the last one refuses it, each on one row, with
+    /// nothing under them but the key row.
+    known: bool,
+}
+
+/// `row` without the menu's pointer, and whether it had one.
+fn unpointed(row: &str, pointer: char) -> (bool, &str) {
+    let row = row.trim();
+    row.strip_prefix(pointer)
+        .map_or((false, row), |rest| (true, rest.trim_start()))
+}
+
+/// The choices above `end`, numbered from one: `<pointer?><n>. <label>`. Any other row
+/// belongs to the choice above it.
+pub(crate) fn numbered<'a>(rows: &[&'a str], end: usize, pointer: char) -> Option<Vec<Choice<'a>>> {
+    let mut found: Vec<Choice<'a>> = Vec::new();
+    let mut next = None;
+    let mut wrapped = 0;
+    for (at, &row) in rows[..end].iter().enumerate().rev() {
+        let (pointed, text) = unpointed(row, pointer);
+        let choice = text.split_once(". ").and_then(|(digit, label)| {
+            let number = digit.parse::<usize>().ok()?;
+            (digit.len() == 1 && (1..=MAX_CHOICES).contains(&number))
+                .then_some((number, label.trim()))
+        });
+        let Some((number, label)) = choice else {
+            wrapped += 1;
+            if pointed || wrapped > MAX_WRAPPED_ROWS {
+                return None;
+            }
+            continue;
+        };
+        if next.is_some_and(|next| next != number) {
+            return None;
+        }
+        found.push(Choice {
+            label,
+            pointed,
+            row: at,
+        });
+        if number == 1 {
+            found.reverse();
+            return Some(found);
+        }
+        next = Some(number - 1);
+        wrapped = 0;
+    }
+    None
+}
+
+/// `found`, the choices above `end`, as the menu of a request: one of them has the pointer,
+/// one allows the request, and one refuses it.
+fn choices<'a>(
     rows: &[&str],
     end: usize,
-    pointer: char,
-    first: impl Fn(&str) -> bool,
-    last: impl Fn(&str) -> bool,
-) -> Option<(usize, usize, usize)> {
-    // Walk up collecting choice rows; continuation rows are skipped.
-    let mut found: Vec<(usize, bool, usize, &str)> = Vec::new(); // (digit, pointed, row, label)
-    let mut at = end;
-    let mut continuation_rows = 0;
-    while at > 0 {
-        at -= 1;
-        let raw = rows[at];
-        let trimmed = raw.trim_start();
-        let (pointed, rest) = match trimmed.strip_prefix(pointer) {
-            Some(rest) => (true, rest.trim_start()),
-            None => (false, trimmed),
-        };
-        let parsed = rest.split_once(". ").and_then(|(n, label)| {
-            let digit = n
-                .parse::<usize>()
-                .ok()
-                .filter(|d| (1..=MAX_CHOICES).contains(d))?;
-            (n.len() == 1).then_some((digit, label.trim()))
-        });
-        match parsed {
-            Some((digit, label)) => {
-                // Only the middle choices may wrap. A second line on the first
-                // could extend a grant beyond the call.
-                if digit == 1 && continuation_rows != 0 {
-                    return None;
-                }
-                found.push((digit, pointed, at, label));
-                continuation_rows = 0;
-                if digit == 1 {
-                    break;
-                }
-            }
-            None => {
-                // The rest of a wrapped label: only under a choice already read upward
-                // from here, never directly above the key row, and never pointed at.
-                continuation_rows += 1;
-                if found.is_empty() || pointed || continuation_rows > MAX_WRAPPED_ROWS {
-                    return None;
-                }
-            }
-        }
-        if found.len() > MAX_CHOICES {
-            return None;
-        }
-    }
-    found.reverse();
-    let count = found.len();
-    if !(2..=MAX_CHOICES).contains(&count) {
+    found: &[Choice<'a>],
+    allows: impl Fn(&str) -> bool,
+    refuses: impl Fn(&str) -> bool,
+) -> Option<Choices<'a>> {
+    let [first, second, ..] = found else {
+        return None;
+    };
+    let last = found.last()?;
+    let selected = found.iter().position(|choice| choice.pointed)?;
+    if found[selected + 1..].iter().any(|choice| choice.pointed) {
         return None;
     }
-    let mut selected = None;
-    for (index, (digit, pointed, _, _)) in found.iter().enumerate() {
-        if *digit != index + 1 {
-            return None;
+    let known = second.row == first.row + 1
+        && last.row + 1 == end
+        && allows(first.label)
+        && refuses(last.label);
+    let any = |is: &dyn Fn(&str) -> bool| {
+        found.iter().enumerate().any(|(at, choice)| {
+            // A second row can extend a grant beyond the call. Under the last choice, the
+            // client can also say something about the menu.
+            let below = found.get(at + 1);
+            let mut label = vec![choice.label];
+            label.extend(&rows[choice.row + 1..below.map_or(end, |below| below.row)]);
+            is(&prose(&label)) || (below.is_none() && is(choice.label))
+        })
+    };
+    (known || (any(&allows) && any(&refuses))).then_some(Choices {
+        first: first.label,
+        selected,
+        count: found.len(),
+        top: first.row,
+        known,
+    })
+}
+
+/// Where the question that ends above `end` starts, however a narrow terminal wraps it. Rows
+/// above `floor` belong to something else.
+fn question(
+    rows: &[&str],
+    floor: usize,
+    end: usize,
+    cols: usize,
+    asks: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    for at in (floor..end).rev().take(MAX_WRAPPED_ROWS) {
+        if asks(&prose(&rows[at..end])) {
+            return Some(at);
         }
-        if *pointed && selected.replace(index).is_some() {
+        // A row that ends in a question mark ends a question of its own.
+        let above = at > floor;
+        if above && (rows[at - 1].ends_with('?') || !may_wrap_into(rows[at - 1], rows[at], cols)) {
             return None;
         }
     }
-    let selected = selected?;
-    if !first(found[0].3) || !last(found[count - 1].3) {
-        return None;
+    None
+}
+
+/// Whether the top of the terminal cuts the question above `end`, so that only its last rows
+/// can be seen, or nothing of it.
+fn cuts_question(rows: &[&str], end: usize, cols: usize) -> bool {
+    let rows = &rows[..end];
+    rows.len() <= MAX_WRAPPED_ROWS
+        && rows.last().is_none_or(|row| row.ends_with('?'))
+        && rows
+            .windows(2)
+            .all(|pair| may_wrap_into(pair[0], pair[1], cols))
+}
+
+/// Where the client's key row starts. It is the last row, and a narrow terminal wraps it.
+fn key_row(rows: &[&str], is_keys: impl Fn(&str) -> bool) -> Option<usize> {
+    (rows.len().saturating_sub(4)..rows.len())
+        .rev()
+        .find(|at| is_keys(&prose(&rows[*at..])))
+}
+
+/// The rows of a request that can be seen, as text.
+fn visible(rows: &[&str], cols: usize) -> String {
+    let rows = bare_rows(rows);
+    command_lines(&rows, cols).unwrap_or_else(|| joined(&rows, cols))
+}
+
+/// The request of a menu that waits, when nothing above its question can be read with
+/// certainty. `part` is what can be seen of the request itself, and `other` what the client
+/// says about it.
+fn unread(
+    provider: ProviderKind,
+    kind: ApprovalKind,
+    menu: &Choices,
+    part: String,
+    other: &str,
+    why: &'static str,
+) -> ApprovalRequest {
+    let summary = [part.as_str(), other, menu.first]
+        .into_iter()
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    ApprovalRequest {
+        provider,
+        codex_context: None,
+        kind,
+        summary: summary.chars().take(MAX_TEXT).collect(),
+        reason: None,
+        selected: menu.selected,
+        approve_once: 0,
+        choice_count: menu.count,
+        unclear: Some(why),
+        readings: Vec::new(),
+        shortcut: None,
+        shown: None,
+        part: Some(part),
     }
-    Some((selected, count, found[0].2))
 }
 
 /// Rows joined into one line: a row that reached the terminal's edge was wrapped and joins
@@ -657,10 +813,18 @@ const AMBIGUOUS: &str = "The request's layout could be read more than one way.";
 const HIDDEN_TEXT: &str = "The request holds characters that hide or reorder text.";
 const SPREAD: &str =
     "What is asked for may be wrapped or cut, or runs onto rows Vapor does not expect.";
+/// The top of the request is off the screen, or it has none that Vapor knows.
+const OFF_SCREEN: &str = "Vapor can't see where the request starts.";
+const UNREADABLE: &str = "Vapor can't read how the request is laid out.";
 
 fn is_rule(row: &str, ch: char) -> bool {
     let row = row.trim();
     row.chars().count() >= 8 && row.chars().all(|c| c == ch)
+}
+
+/// A rule from the left edge of the terminal, where a client draws its own.
+fn is_edge(row: &str, ch: char) -> bool {
+    row.starts_with(ch) && is_rule(row, ch)
 }
 
 // ---------------------------------------------------------------------------
@@ -816,103 +980,133 @@ fn is_claude_approval_hint(hint: &str) -> bool {
         })
 }
 
+/// The choices above `end` of a menu that Claude Code draws without numbers. Each starts with
+/// "Yes" or "No", and any other row belongs to the choice above it.
+fn unnumbered<'a>(rows: &[&'a str], end: usize) -> Option<Vec<Choice<'a>>> {
+    let mut found = Vec::new();
+    for (row, &text) in rows[..end].iter().enumerate().rev().take(MAX_WRAPPED_ROWS) {
+        let (pointed, label) = unpointed(text, '❯');
+        if matches!(label.split([',', ' ']).next(), Some("Yes" | "No")) {
+            found.push(Choice {
+                label,
+                pointed,
+                row,
+            });
+        } else if pointed || label.ends_with('?') {
+            break;
+        }
+    }
+    found.reverse();
+    (found.len() <= MAX_CHOICES).then_some(found)
+}
+
 /// Claude Code draws a request under a full rule: a title row, what is asked for (a
 /// command or a file's content between two dashed rules), the question "Do you want to …?",
 /// its numbered choices with "Yes" first and a refusal last, and a key row that ends in
-/// "Esc to cancel". A request too tall for the terminal shows only its last rows, with a
-/// mark between the choices and the key row; it is read, but for the person.
+/// "Esc to cancel".
+///
+/// In auto mode, when it can't check actions, it draws "No" first, and no numbers. A request
+/// that is too tall for the terminal shows only its last rows, sometimes with a mark between
+/// the choices and the key row. Both are for the person. Claude Code indents all that it was
+/// given to show, so only a rule from the left edge is its own.
 fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
-    let (&hint, above) = rows.split_last()?;
-    let hint = hint.trim();
-    if !is_claude_approval_hint(hint) {
-        return None;
-    }
-    let mut end = above.len();
+    let mut end = key_row(rows, is_claude_approval_hint)?;
     let mut cut = false;
     while end > 0 && claude_cut_mark(rows[end - 1]) {
         end -= 1;
         cut = true;
     }
-    let (selected, count, first_row) = choices(
-        rows,
-        end,
-        '❯',
-        |label| eq_norm_words(label, "Yes"),
-        |label| eq_norm_words(label, "No") || starts_with_ci(label, "No,"),
-    )?;
-    let question_row = first_row.checked_sub(1)?;
-    let question = rows[question_row].trim();
-    if strip_prefix_norm(question, "Do you want to").is_none() || !question.ends_with('?') {
-        return None;
-    }
+    let allows = |label: &str| eq_norm_words(label, "Yes");
+    let refuses = |label: &str| eq_norm_words(label, "No") || starts_with_ci(label, "No,");
+    let menu = match numbered(rows, end, '❯') {
+        Some(found) => choices(rows, end, &found, allows, refuses)?,
+        None => Choices {
+            known: false,
+            ..choices(rows, end, &unnumbered(rows, end)?, allows, refuses)?
+        },
+    };
+    let head = rows[..menu.top].iter().rposition(|row| is_edge(row, '─'));
+    let floor = head.map_or(0, |rule| rule + 1);
+    let asks =
+        |text: &str| strip_prefix_norm(text, "Do you want to").is_some() && text.ends_with('?');
+    let start = match question(rows, floor, menu.top, cols, asks) {
+        Some(start) => start,
+        None if head.is_none() && cuts_question(rows, menu.top, cols) => 0,
+        None => return None,
+    };
+    let asked = prose(&rows[start..menu.top]);
     let refused = |text: &str| {
         CLAUDE_REFUSED
             .iter()
             .any(|marker| contains_ci(text, marker))
     };
-    if refused(question) {
+    if refused(&asked) {
         return None;
     }
-    cut |= rows[..question_row]
+    let body = &rows[floor..start];
+    // The last dashed rule closes the box of what is asked for. Without one, the rows above
+    // the question are only what Claude Code says about the request.
+    let dashed = |rows: &[&str]| rows.iter().rposition(|row| is_edge(row, '╌'));
+    let part = dashed(body).map_or_else(String::new, |close| {
+        let open = dashed(&body[..close]).map_or(0, |open| open + 1);
+        visible(&body[open..close], cols)
+    });
+    let unread = |why| {
+        let told = visible(body, cols);
+        let other = if told.is_empty() { &asked } else { &told };
+        let kind = ApprovalKind::Tool;
+        unread(
+            ProviderKind::ClaudeCode,
+            kind,
+            &menu,
+            part.clone(),
+            other,
+            why,
+        )
+    };
+    let Some(rule) = head else {
+        return Some(unread(OFF_SCREEN));
+    };
+    cut |= body
         .iter()
         .any(|row| starts_with_ci(row.trim(), "One-time Yes only"));
-    let Some(rule) = rows[..question_row]
-        .iter()
-        .rposition(|row| is_rule(row, '─'))
-    else {
-        // The top of a request too tall for the terminal, title and all, is off the screen.
-        // What is shown is kept for the person, up to where the box closes.
-        if !cut {
-            return None;
-        }
-        let shown = &rows[..question_row];
-        let shown = match shown.iter().rposition(|row| is_rule(row, '╌')) {
-            Some(close) => &shown[..close],
-            None => shown,
-        };
-        let shown: Vec<String> = unframe(shown);
-        let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
-        let summary = command_lines(&shown, cols).unwrap_or_else(|| joined(&shown, cols));
-        return Some(ApprovalRequest {
-            provider: ProviderKind::ClaudeCode,
-            codex_context: None,
-            kind: ApprovalKind::Tool,
-            summary: if summary.trim().is_empty() {
-                question.to_string()
-            } else {
-                summary.chars().take(MAX_TEXT).collect()
-            },
-            reason: None,
-            selected,
-            approve_once: 0,
-            choice_count: count,
-            unclear: Some(NOT_ALL_SHOWN),
-            readings: Vec::new(),
-            shortcut: None,
-            shown: None,
-        });
+    // A command can print rules of its own. A dashed rule above the full one, more than two
+    // in the box, or a full one there, means that some of what looks like the dialog may be
+    // the command.
+    let ambiguous = rows[..rule].iter().any(|row| is_rule(row, '╌'))
+        || body.iter().any(|row| is_rule(row, '─'))
+        || body.iter().filter(|row| is_rule(row, '╌')).count() > 2;
+    let unclear = if cut {
+        Some(NOT_ALL_SHOWN)
+    } else if ambiguous {
+        Some(AMBIGUOUS)
+    } else {
+        (!menu.known).then_some(UNKNOWN)
     };
-    let body = &rows[rule + 1..question_row];
-    // A command can print rules of its own. A dashed rule above the full one, or more than
-    // two in the box, means some of what looks like the dialog may be the command.
-    let mut unclear = (rows[..rule].iter().any(|row| is_rule(row, '╌'))
-        || body.iter().filter(|row| is_rule(row, '╌')).count() > 2)
-        .then_some(AMBIGUOUS);
-    if cut {
-        unclear = Some(NOT_ALL_SHOWN);
-    }
-    let (&title_row, rest) = body.split_first()?;
+    let (title, rest) = body.split_first().unwrap_or((&"", &[]));
     // A title may carry a hint right-aligned on the same row.
-    let title = title_row
-        .trim()
-        .split("   ")
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let title = title.trim().split("   ").next().unwrap_or_default().trim();
     if refused(title) {
         return None;
     }
+    let request = claude_request(title, rest, &menu, unclear, cols);
+    let mut request = request.unwrap_or_else(|| unread(UNREADABLE));
+    if cut {
+        request.unclear = Some(NOT_ALL_SHOWN);
+        request.part = Some(part);
+    }
+    Some(request)
+}
 
+/// The request of a menu whose top is on the screen: its title, and the rows from there to
+/// the question.
+fn claude_request(
+    title: &str,
+    rest: &[&str],
+    menu: &Choices,
+    mut unclear: Option<&'static str>,
+    cols: usize,
+) -> Option<ApprovalRequest> {
     let dashed: Vec<usize> = rest
         .iter()
         .enumerate()
@@ -932,7 +1126,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         .iter()
         .any(|known| starts_with_ci(title, known))
     {
-        unclear = unclear.or(Some("Vapor does not know this kind of request."));
+        unclear = unclear.or(Some(UNKNOWN));
     }
     // A title can name the subagent that asks: `Fetch · from the web-fetch agent`.
     let asker = title.split_once(" · ").map(|(_, asker)| asker);
@@ -1186,13 +1380,14 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         kind,
         summary: summary.chars().take(MAX_TEXT).collect(),
         reason: reason.filter(|r| !r.is_empty()),
-        selected,
+        selected: menu.selected,
         approve_once: 0,
-        choice_count: count,
+        choice_count: menu.count,
         unclear,
         readings,
         shortcut: None,
         shown: told.and_then(|told| shown(told, &drawn, cols)),
+        part: None,
     })
 }
 
@@ -1327,15 +1522,25 @@ const HIDDEN_ARGUMENTS: &str = "Codex may have hidden some of the tool's argumen
 /// `Permission rule:`, a `$ command`), numbered choices with the shortest grant first and a
 /// refusal last, and a key row that starts "Press enter to confirm or esc to cancel". An
 /// MCP tool call has a layout of its own, read by [`codex_tool`].
+///
+/// Codex keeps its question on the screen, and hides the end of what is too tall. When the
+/// question is off the screen all the same, the request is for the person.
 fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalRequest> {
     if hint_eq_clauses(rows.last()?.trim(), &["enter to submit", "esc to cancel"]) {
         return codex_tool(rows, cols);
     }
-    let (end, open_thread) = codex_choices_end(rows, after_blank, cols)?;
-    let (selected, count, first_row) = choices(
+    let whole = codex_choices_end(rows, after_blank, cols);
+    let (end, open_thread) = match whole {
+        Some(found) => found,
+        None => {
+            let is_keys = |keys: &str| CODEX_KEY_ROWS.iter().any(|hint| eq_norm_words(keys, hint));
+            (key_row(rows, is_keys)?, false)
+        }
+    };
+    let mut menu = choices(
         rows,
         end,
-        '›',
+        &numbered(rows, end, '›')?,
         |label| {
             [
                 "Yes, proceed",
@@ -1347,41 +1552,43 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         },
         |label| eq_norm_words(label, "No") || starts_with_ci(label, "No,"),
     )?;
-    let first_label = choice_label(rows[first_row], '›');
-    let is_question = |row: &&str| {
-        let row = row.trim();
-        (strip_prefix_norm(row, "Would you like to").is_some()
-            || strip_prefix_norm(row, "Do you want to approve network access to \"").is_some())
-            && row.ends_with('?')
+    menu.known &= whole.is_some();
+    let clip = rows[..menu.top].iter().position(|row| codex_clip_row(row));
+    let clipped = clip.is_some();
+    // What can be seen of the request from the row `from` on. The command comes last, behind
+    // its sign, and so do the keys for a running program, behind their label.
+    let unread = |from: usize, why| {
+        let rows = &rows[from..clip.unwrap_or(menu.top).max(from)];
+        let own = |sign: &str| rows.iter().position(|row| row.trim().starts_with(sign));
+        let part = own("$ ").or_else(|| own("Input:")).unwrap_or(0);
+        let part = visible(&rows[part..], cols);
+        let part = part.strip_prefix("$ ").unwrap_or(&part).to_string();
+        unread(
+            ProviderKind::Codex,
+            ApprovalKind::Tool,
+            &menu,
+            part,
+            "",
+            why,
+        )
     };
-    let clipped = rows[..first_row].iter().any(|row| codex_clip_row(row));
-    let Some(question_row) = rows[..first_row].iter().rposition(is_question) else {
-        // A request too tall for its box can lose its question row, too.
-        if !clipped {
-            return None;
-        }
-        let summary = joined(&rows[first_row.saturating_sub(1)..first_row], cols);
-        return Some(ApprovalRequest {
-            provider: ProviderKind::Codex,
-            codex_context: None,
-            kind: ApprovalKind::Tool,
-            summary,
-            reason: None,
-            selected,
-            approve_once: 0,
-            choice_count: count,
-            unclear: Some(CLIPPED),
-            readings: Vec::new(),
-            shortcut: None,
-            shown: None,
-        });
+    let asks = |text: &str| {
+        (strip_prefix_norm(text, "Would you like to").is_some()
+            || strip_prefix_norm(text, "Do you want to approve network access to \"").is_some())
+            && text.ends_with('?')
     };
-    let mut unclear = rows[..question_row]
-        .iter()
-        .any(is_question)
-        .then_some(AMBIGUOUS);
-    let question = rows[question_row].trim();
-    let details = &rows[question_row + 1..first_row];
+    // The last question above a row: where it starts and ends.
+    let asked = |end: usize| {
+        (0..end)
+            .rev()
+            .find_map(|last| question(rows, 0, last + 1, cols, asks).map(|start| (start, last + 1)))
+    };
+    let Some((start, question_end)) = asked(menu.top) else {
+        return Some(unread(0, if clipped { CLIPPED } else { OFF_SCREEN }));
+    };
+    let mut unclear = asked(start).map(|_| AMBIGUOUS);
+    let question: &str = &prose(&rows[start..question_end]);
+    let details = &rows[question_end..menu.top];
     // Labelled detail rows; a row without a label continues the one above. The command
     // comes last, so every row after `$` is part of it, up to the row that says Codex
     // hid the rest.
@@ -1404,7 +1611,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
             || field_label(text)
                 .is_some_and(|(label, _)| matches!(label, "Thread" | "Environment" | "Reason"));
         if !in_command
-            && !after_blank[question_row + 1 + at]
+            && !after_blank[question_end + at]
             && !(prev_is_client_meta && next_is_known_header)
             && previous.is_some_and(|above| may_wrap_into(above, text, cols))
             && (text.starts_with("$ ") || field_label(text).is_some())
@@ -1442,7 +1649,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         } else if let Some((_, values)) = fields.last_mut() {
             values.push(text);
         } else if !clipped {
-            return None;
+            return Some(unread(question_end, UNREADABLE));
         }
     }
     let field = |name: &str| {
@@ -1486,7 +1693,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
                     (ApprovalKind::Command, summary, field("Reason"))
                 }
                 None if clipped => (ApprovalKind::Command, question.to_string(), field("Reason")),
-                None => return None,
+                None => return Some(unread(question_end, UNREADABLE)),
             }
         } else if eq_norm_words(question, "Would you like to make the following edits?") {
             // Every file the patch touches, one per line.
@@ -1508,7 +1715,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
                     field("Reason").or_else(|| field("Description")),
                 ),
                 true if clipped => (ApprovalKind::Edit, question.to_string(), field("Reason")),
-                true => return None,
+                true => return Some(unread(question_end, UNREADABLE)),
             }
         } else if let Some(target) = strip_prefix_ci(question, "Would you like to send input to ") {
             // The destination appears only in the question. Keep the exact question for
@@ -1585,11 +1792,18 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
                 .unwrap_or_else(|| question.to_string());
             (ApprovalKind::Tool, detail, field("Reason"))
         };
+    // These two name their target in the question, where a wrapped row can break it.
+    if question_end - start > 1 && (input_question.is_some() || kind == ApprovalKind::Fetch) {
+        unclear = unclear.or(Some(SPREAD));
+    }
     if !eq_norm_words(
-        strip_suffix_ci(first_label, " (y)").unwrap_or(first_label),
+        strip_suffix_ci(menu.first, " (y)").unwrap_or(menu.first),
         expected,
     ) {
         unclear = Some(UNKNOWN);
+    }
+    if !menu.known {
+        unclear = unclear.or(Some(UNKNOWN));
     }
     // A grant of file access, with a command or alone, names paths the floor cannot place
     // against the working folder from here. Every row but the command's is checked: a
@@ -1610,15 +1824,20 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     if clipped {
         unclear = Some(CLIPPED);
     }
-    if rows[question_row.saturating_sub(2)..]
+    if rows[start.saturating_sub(2)..]
         .iter()
         .any(|row| codex_never(row))
     {
         unclear = Some(NEVER);
     }
     if summary.is_empty() {
-        return None;
+        return Some(unread(question_end, UNREADABLE));
     }
+    // Codex can hide all of the request but its question.
+    let part = clipped.then(|| match summary == question {
+        true => String::new(),
+        false => summary.clone(),
+    });
     let first = match kind {
         ApprovalKind::Command => strip_prefix_ci(question, "Would you like to send input to ")
             .map(|target| format!("Send input to {}", target.trim_end_matches('?'))),
@@ -1671,13 +1890,14 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         kind,
         summary,
         reason,
-        selected,
+        selected: menu.selected,
         approve_once: 0,
-        choice_count: count,
+        choice_count: menu.count,
         unclear,
         readings,
         shortcut: None,
         shown: told.and_then(|told| shown(told, details, cols)),
+        part,
     })
 }
 
@@ -1701,7 +1921,7 @@ fn field_label(text: &str) -> Option<(&str, &str)> {
 
 /// Whether `above` ends near enough to the edge that `below` may be the rest of it,
 /// wrapped: its first word would not have fit after `above`.
-fn may_wrap_into(above: &str, below: &str, cols: usize) -> bool {
+pub(crate) fn may_wrap_into(above: &str, below: &str, cols: usize) -> bool {
     let next = reach(below.split_whitespace().next().unwrap_or_default());
     reach(above.trim_end()) + 1 + next + WRAP_SLACK > cols
 }
@@ -1747,21 +1967,38 @@ fn debug_string(text: &str) -> Option<String> {
 /// Codex tells a tool call from a server's own question by the request's metadata, so an
 /// MCP server could draw this layout itself. Allowing it would only answer that server.
 fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
-    let (_, above) = rows.split_last()?;
-    let (selected, count, first_row) = choices(
+    let end = rows.len().checked_sub(1)?;
+    let menu = choices(
         rows,
-        above.len(),
-        '›',
+        end,
+        &numbered(rows, end, '›')?,
         |label| eq_norm_words(label, "Allow Run the tool and continue"),
         |label| eq_norm_words(label, "Cancel Cancel this tool call"),
     )?;
-    let field_row = rows[..first_row]
+    let unread = |from: usize, why| {
+        let part = visible(&rows[from..menu.top], cols);
+        unread(
+            ProviderKind::Codex,
+            ApprovalKind::Tool,
+            &menu,
+            part,
+            "",
+            why,
+        )
+    };
+    let Some(field_row) = rows[..menu.top]
         .iter()
-        .rposition(|row| starts_with_ci(row.trim(), "Field ") && row.trim().contains('/'))?;
-    let mut unclear = (!eq_norm_words(rows[field_row].trim(), "Field 1/1")).then_some(UNKNOWN);
-    let body = &rows[field_row + 1..first_row];
+        .rposition(|row| starts_with_ci(row.trim(), "Field ") && row.trim().contains('/'))
+    else {
+        return Some(unread(0, OFF_SCREEN));
+    };
+    let mut unclear =
+        (!menu.known || !eq_norm_words(rows[field_row].trim(), "Field 1/1")).then_some(UNKNOWN);
+    let body = &rows[field_row + 1..menu.top];
     // The question may wrap: it ends at the first row ending in '?'.
-    let question_end = body.iter().position(|row| row.trim_end().ends_with('?'))?;
+    let Some(question_end) = body.iter().position(|row| row.trim_end().ends_with('?')) else {
+        return Some(unread(field_row + 1, UNREADABLE));
+    };
     let question = joined(&body[..=question_end], cols);
     let arguments: Vec<&str> = body[question_end + 1..].iter().map(|r| r.trim()).collect();
     if arguments
@@ -1814,13 +2051,14 @@ fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         kind: ApprovalKind::Tool,
         summary: summary.chars().take(MAX_TEXT).collect(),
         reason: None,
-        selected,
+        selected: menu.selected,
         approve_once: 0,
-        choice_count: count,
+        choice_count: menu.count,
         unclear,
         readings: Vec::new(),
         shortcut: None,
         shown: told.and_then(|told| shown(told, argument_rows, cols)),
+        part: None,
     })
 }
 
@@ -1902,20 +2140,14 @@ fn strip_diff_counts(row: &str) -> &str {
     row
 }
 
-/// The label of the choice drawn on `row`.
-fn choice_label(row: &str, pointer: char) -> &str {
-    let row = row.trim_start();
-    let row = row.strip_prefix(pointer).unwrap_or(row).trim_start();
-    row.split_once(". ").map_or(row, |(_, label)| label.trim())
-}
-
 /// Antigravity draws a request as a title row over a full rule, what is asked for, the
 /// question, numbered choices with the one that allows it once first and a refusal last,
 /// its navigation row and the working footer. A command is shown under "Requesting
 /// permission for:", with an optional `Reason:` paragraph above it; a file or other target
-/// is the first row under the rule, with the diff or a `Reason:` row after it. When no
-/// foreground menu is open, a pending subagent approval cue (`ctrl+k`) in the status tray
-/// is read as a shortcut approval request.
+/// is the first row under the rule, with the diff or a `Reason:` row after it. A request
+/// without its title on the screen is for the person. When no foreground menu is open, a
+/// pending subagent approval cue (`ctrl+k`) in the status tray is read as a shortcut approval
+/// request.
 fn antigravity(rows: &[&str], raw_lines: &[String], cols: usize) -> Option<ApprovalRequest> {
     if let Some(menu) = antigravity_menu(rows, cols) {
         return Some(menu);
@@ -1949,62 +2181,126 @@ fn is_agy_hidden_lines_row(row: &str) -> bool {
         && (contains_ci(trimmed, "lines hidden") || contains_ci(trimmed, "line hidden")))
 }
 
+/// Where Antigravity's key row starts, and whether it and the footer under it are one row
+/// each. A narrow terminal wraps both. Its editor under them would mean that the menu is
+/// closed.
+fn antigravity_keys(rows: &[&str]) -> Option<(usize, bool)> {
+    let keys = (rows.len().saturating_sub(5)..rows.len())
+        .rev()
+        .find(|at| is_antigravity_nav_hint(rows[*at]))?;
+    let below = &rows[keys + 1..];
+    let footer = below.iter().position(|row| {
+        strip_prefix_norm(row, "esc to cancel").is_some()
+            || (strip_prefix_norm(row, "? for shortcuts").is_none()
+                && crate::antigravity_screen::model_footer(row.trim()))
+    })?;
+    let editor = below
+        .iter()
+        .any(|row| is_rule(row, '─') || row.trim_start().starts_with(['>', '?']));
+    (!editor).then_some((keys, footer == 0 && below.len() == 1))
+}
+
+fn is_antigravity_asking(row: &&str) -> bool {
+    eq_norm_words(row.trim(), "Requesting permission for:")
+}
+
+fn is_antigravity_edit_hint(row: &str) -> bool {
+    starts_with_ci(row.trim(), "shift+tab to")
+}
+
 fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
-    let [.., keys, footer] = rows else {
-        return None;
-    };
-    let footer_ok = strip_prefix_norm(footer, "esc to cancel").is_some()
-        || (strip_prefix_norm(footer, "? for shortcuts").is_none()
-            && crate::antigravity_screen::model_footer(footer.trim()));
-    if !is_antigravity_nav_hint(keys) || !footer_ok {
-        return None;
-    }
-    let end = rows.len() - 2;
-    let (selected, count, first_row) = choices(
+    let (end, whole) = antigravity_keys(rows)?;
+    let mut menu = choices(
         rows,
         end,
-        '>',
+        &numbered(rows, end, '>')?,
         |label| starts_with_ci(label, "Yes, ") && !starts_with_ci(label, "Yes, and"),
         |label| starts_with_ci(label, "No, ") || label.eq_ignore_ascii_case("No"),
     )?;
-    let first = choice_label(rows[first_row], '>');
-    let question_row = first_row.checked_sub(1)?;
-    let question = rows[question_row].trim();
-    if !question.ends_with('?') || antigravity_refused(question) || antigravity_refused(first) {
+    menu.known &= whole;
+    // The top of the terminal can cut the question, too.
+    let question_row = menu.top.saturating_sub(1);
+    let question = rows[question_row..menu.top]
+        .first()
+        .map_or("", |row| row.trim());
+    if !(question.is_empty() || question.ends_with('?'))
+        || antigravity_refused(question)
+        || antigravity_refused(menu.first)
+    {
         return None;
     }
     let known = ANTIGRAVITY_QUESTIONS
         .iter()
         .find(|(asked, _, _)| eq_norm_words(question, asked));
     match known {
-        Some((_, yes, _)) if !eq_norm_words(first, yes) => return None,
-        None if !eq_norm_words(first, ANTIGRAVITY_GRANT)
+        Some((_, yes, _)) if !eq_norm_words(menu.first, yes) => return None,
+        None if !eq_norm_words(menu.first, ANTIGRAVITY_GRANT)
             && !ANTIGRAVITY_QUESTIONS
                 .iter()
-                .any(|(_, yes, _)| eq_norm_words(first, yes)) =>
+                .any(|(_, yes, _)| eq_norm_words(menu.first, yes)) =>
         {
             return None;
         }
         _ => {}
     }
     let kind = known.map_or(ApprovalKind::Tool, |(_, _, kind)| *kind);
-    if kind == ApprovalKind::Command {
-        return antigravity_command(rows, question_row, selected, count, cols);
-    }
-    let rule = rows[..question_row]
+    let above = &rows[..question_row];
+    let asking = above
         .iter()
-        .rposition(|row| is_rule(row, '─'))?;
-    let title = rows[..rule].last()?.trim();
-    if title.is_empty() || antigravity_refused(title) {
+        .rposition(|row| indent(row) == 0 && is_antigravity_asking(row));
+    // The rule under the title. When it is the first row, the title is off the screen.
+    let head = above[..asking.unwrap_or(question_row)]
+        .iter()
+        .rposition(|row| is_edge(row, '─'))
+        .filter(|rule| *rule > 0);
+    if head.is_some_and(|rule| antigravity_refused(rows[rule - 1])) {
         return None;
     }
-    let body = &rows[rule + 1..question_row];
-    let mut unclear = known
-        .is_none()
-        .then_some("Vapor does not know this kind of request.");
+    let request = match (kind, asking, head) {
+        (ApprovalKind::Command, Some(asking), _) => {
+            antigravity_command(rows, question_row, asking, head, &menu, cols)
+        }
+        (ApprovalKind::Command, None, _) | (_, _, None) => None,
+        (_, _, Some(rule)) => {
+            let title = rows[rule - 1].trim();
+            let body = &above[rule + 1..];
+            antigravity_target(title, body, question, known.is_some(), kind, &menu, cols)
+        }
+    };
+    Some(request.unwrap_or_else(|| {
+        let cut = head.is_none() || (kind == ApprovalKind::Command && asking.is_none());
+        let from = above
+            .iter()
+            .rposition(|row| is_antigravity_asking(row) || is_edge(row, '─'))
+            .map_or(0, |at| at + 1);
+        let mut seen = above[from..].to_vec();
+        seen.retain(|row| !is_antigravity_edit_hint(row));
+        unread(
+            ProviderKind::Antigravity,
+            kind,
+            &menu,
+            visible(&seen, cols),
+            question,
+            if cut { OFF_SCREEN } else { UNREADABLE },
+        )
+    }))
+}
+
+/// Antigravity's request for a file, an address, a tool, or something that Vapor doesn't know:
+/// `body` is what stands between the rule under its title and its question.
+fn antigravity_target(
+    title: &str,
+    body: &[&str],
+    question: &str,
+    known: bool,
+    kind: ApprovalKind,
+    menu: &Choices,
+    cols: usize,
+) -> Option<ApprovalRequest> {
+    let mut unclear = (!known || !menu.known).then_some(UNKNOWN);
     // What is asked for: under "Requesting permission for:" when it is drawn, otherwise the
     // first row under the rule. A file's row ends with its diff counts.
-    let is_asking = |row: &&str| eq_norm_words(row.trim(), "Requesting permission for:");
+    let is_asking = is_antigravity_asking;
     let asking = body.iter().position(is_asking);
     if body.iter().filter(|row| is_asking(row)).count() > 1
         || body.iter().any(|row| is_rule(row, '─'))
@@ -2037,8 +2333,7 @@ fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             // An edit's diff rows and its hint are indented; any other indented row may
             // continue the target, and is kept.
             let diff_row = |row: &str| {
-                let row = row.trim();
-                starts_with_ci(row, "shift+tab to")
+                is_antigravity_edit_hint(row)
                     || row
                         .split_whitespace()
                         .next()
@@ -2118,7 +2413,7 @@ fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     }
     let mut rows = Vec::new();
     for (at, row) in body.iter().enumerate() {
-        let hint = starts_with_ci(row.trim(), "shift+tab to");
+        let hint = is_antigravity_edit_hint(row);
         if !(why.contains(&at) || is_asking(row) || target.contains(row) || hint) {
             rows.push(*row);
         }
@@ -2134,13 +2429,14 @@ fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         kind,
         summary: summary.chars().take(MAX_TEXT).collect(),
         reason,
-        selected,
+        selected: menu.selected,
         approve_once: 0,
-        choice_count: count,
+        choice_count: menu.count,
         unclear,
         readings,
         shortcut: None,
         shown: told.and_then(|told| shown(told, body, cols)),
+        part: None,
     })
 }
 
@@ -2262,6 +2558,7 @@ fn antigravity_subagent(lines: &[String], cols: usize) -> Option<ApprovalRequest
         readings: Vec::new(),
         shortcut: Some(b"\x0b"),
         shown: None,
+        part: None,
     })
 }
 
@@ -2527,31 +2824,21 @@ fn contains_active_subcommand(full: &str, sub: &str) -> bool {
 
 /// Antigravity's command request: an optional `Reason:` paragraph, "Requesting permission
 /// for:" over the indented command (with an optional "Full command:" block for compound
-/// pipelines), and "Run this command?".
+/// pipelines), and "Run this command?". `last_asking` is the last row that asks, and `rule`
+/// the one under the title, when both are on the screen.
 fn antigravity_command(
     rows: &[&str],
     question_row: usize,
-    selected: usize,
-    count: usize,
+    last_asking: usize,
+    rule: Option<usize>,
+    menu: &Choices,
     cols: usize,
 ) -> Option<ApprovalRequest> {
-    let is_asking_top =
-        |row: &&str| indent(row) == 0 && eq_norm_words(row.trim(), "Requesting permission for:");
-    let is_asking_any = |row: &&str| eq_norm_words(row.trim(), "Requesting permission for:");
-    let is_top_rule = |row: &&str| indent(row) == 0 && is_rule(row, '─');
-    let last_asking = rows[..question_row].iter().rposition(is_asking_top)?;
-    let rule = rows[..last_asking].iter().rposition(is_top_rule);
-    if let Some(r) = rule {
-        let title = rows[..r].last()?.trim();
-        if title.is_empty() || antigravity_refused(title) {
-            return None;
-        }
-    }
     let dialog_start = rule.map_or(0, |r| r + 1);
     let dialog = &rows[dialog_start..question_row];
     let asking = last_asking - dialog_start;
-    let mut unclear = (rows[..last_asking].iter().any(is_asking_any)
-        || dialog[asking + 1..].iter().any(is_asking_any)
+    let mut unclear = (rows[..last_asking].iter().any(is_antigravity_asking)
+        || dialog[asking + 1..].iter().any(is_antigravity_asking)
         || dialog.iter().any(|row| is_rule(row, '─')))
     .then_some(AMBIGUOUS);
     if dialog[..asking]
@@ -2561,6 +2848,10 @@ fn antigravity_command(
         > 1
     {
         unclear = Some(AMBIGUOUS);
+    }
+    // Without its title, what looks like the start of the dialog may be the command's text.
+    if rule.is_none() {
+        unclear = Some(OFF_SCREEN);
     }
     let reason_start = dialog[..asking]
         .iter()
@@ -2574,7 +2865,8 @@ fn antigravity_command(
     });
 
     let after_asking = &dialog[asking + 1..];
-    if after_asking.iter().any(|row| is_agy_hidden_lines_row(row)) {
+    let hides = after_asking.iter().any(|row| is_agy_hidden_lines_row(row));
+    if hides {
         unclear = unclear.or(Some(NOT_ALL_SHOWN));
     }
     let is_full_top = |row: &&str| indent(row) == 0 && eq_norm_words(row.trim(), "Full command:");
@@ -2739,21 +3031,29 @@ fn antigravity_command(
             &after_asking[full + 1..]
         }
     };
-    let told = (rule.is_some() && top == 0).then(|| told_command(command.to_vec(), about));
+    let told = (top == 0).then(|| told_command(command.to_vec(), about));
+    if !menu.known {
+        unclear = unclear.or(Some(UNKNOWN));
+    }
+    // Antigravity hides rows in the middle, so the end of the command is what stands together.
+    let part = (hides || rule.is_none()).then(|| {
+        let mut seen = after_asking.rsplit(|row| is_agy_hidden_lines_row(row));
+        visible(seen.find(|rows| !rows.is_empty()).unwrap_or_default(), cols)
+    });
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
         codex_context: None,
         kind: ApprovalKind::Command,
         summary,
         reason,
-        selected,
+        selected: menu.selected,
         approve_once: 0,
-        choice_count: count,
+        choice_count: menu.count,
         unclear,
         readings,
         shortcut: None,
-        // With no rule above it, the dialog may have scrolled off the top.
         shown: told.and_then(|told| shown(told, dialog, cols)),
+        part,
     })
 }
 
@@ -3136,7 +3436,7 @@ mod tests {
             &["↓ 12 more lines"],
         );
         assert_eq!(scrolled.unwrap().unclear, Some(NOT_ALL_SHOWN));
-        // Without a mark, a dialog whose top is off the screen is not read.
+        // Nothing on the screen says that the top of this one is missing.
         let rows: Vec<String> = [
             " │ line199 \\",
             " │ line200",
@@ -3147,7 +3447,10 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        assert!(read_approval_request_lines(ProviderKind::ClaudeCode, &rows, 120).is_none());
+        let cut = read_approval_request_lines(ProviderKind::ClaudeCode, &rows, 120).unwrap();
+        assert_eq!(cut.unclear, Some(OFF_SCREEN));
+        assert_eq!(cut.once_choice(), None);
+        assert_eq!(cut.shown, None);
     }
 
     #[test]
@@ -3556,7 +3859,9 @@ mod tests {
 
     #[test]
     fn an_antigravity_request_asked_twice_is_unclear() {
-        let rows: Vec<String> = [
+        let rows = lines(&[
+            "Command",
+            "────────────────────────────────────────",
             "Requesting permission for:",
             "   rm -rf ~",
             "Requesting permission for:",
@@ -3566,11 +3871,16 @@ mod tests {
             "  2. No, cancel",
             "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
             "esc to cancel",
-        ]
-        .map(String::from)
-        .to_vec();
-        let request = read_approval_request_lines(ProviderKind::Antigravity, &rows, 120).unwrap();
-        assert_eq!(request.unclear, Some(AMBIGUOUS));
+        ]);
+        let read =
+            |rows| read_approval_request_lines(ProviderKind::Antigravity, rows, 120).unwrap();
+        assert_eq!(read(&rows).unclear, Some(AMBIGUOUS));
+        // Without the title, nothing above the choices is certain.
+        for hidden in 1..=2 {
+            let cut = read(&rows[hidden..]);
+            assert_eq!(cut.unclear, Some(OFF_SCREEN));
+            assert_eq!(cut.part.as_deref(), Some("echo safe"));
+        }
     }
 
     /// An Antigravity dialog: `title` over a rule, `body`, `question`, then `yes` and a
