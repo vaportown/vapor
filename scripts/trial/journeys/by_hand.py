@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Sessions that somebody starts by hand, with `vapor claude` typed in a pane or in another terminal."""
-import time
+import subprocess, sys, time
 
-from home import MAC, Miss, comes, until
+from home import MAC, Miss, Skip, comes, until
 from journeys import journey
 from rex import TERMINAL, App
 
@@ -249,6 +249,31 @@ def another_terminal(home):
     me.picture("here")
     tree(home)
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
+
+
+@journey("sessions.open", limit=200)
+def rex_is_closed(home):
+    """After a restart of the computer nothing of Rex runs. What somebody types in another terminal starts it."""
+    if MAC:
+        raise Skip("a Mac starts Rex's app, and this machine has none")
+    home.plan(**{"Sort the shelves": [["work", 1], ["say", "They are sorted."]]})
+    begin(home, "claude")
+    home.stop("rex")
+    shown = home.x / "logs/terminal.log"
+    shell = subprocess.Popen([sys.executable, "-c", "import pty; pty.spawn(['/bin/bash', '-i'])"], env=home.env, cwd=home.root / "work",
+                             stdin=subprocess.PIPE, stdout=shown.open("wb"), stderr=subprocess.STDOUT, start_new_session=True)
+    home.running["terminal"] = shell
+    shell.stdin.write(b"vapor claude 'Sort the shelves'\n")
+    shell.stdin.flush()
+    began = time.monotonic()
+    until(home.clients, lambda: f"it doesn't start: {home.log('terminal')!r}", 40)
+    home.say(f"runs {time.monotonic() - began:.1f} s after somebody typed it")
+    until(lambda: "Rex" in home.log("terminal").partition("shelves'")[2], lambda: f"the terminal says {home.log('terminal')!r}")
+    home.picture("terminal", shown.read_text())
+    home.app = App(str(home.root / "run/rex/server.sock"), *home.window)
+    home.app.show(next(id for id, name, _ in home.app.tree() if name == "Sessions"))
+    home.front("They are sorted.")
+    home.run("rex", "server", "stop")
 
 
 @journey("sessions.chapters", limit=200)

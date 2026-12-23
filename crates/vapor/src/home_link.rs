@@ -37,6 +37,8 @@ const REPLY_WITHIN: Duration = Duration::from_secs(30);
 const SOON: Duration = Duration::from_secs(1);
 /// An old daemon may take twenty seconds to end, and a new one reads what it left behind.
 const STARTS_WITHIN: Duration = Duration::from_secs(60);
+/// A daemon that hangs keeps nobody waiting for longer who typed a command in another terminal.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(3);
 const LINE_LIMIT: u64 = 64 * 1024 * 1024;
 /// How long Rex may take until the daemon can open a tab in it.
 const REX_STARTS_WITHIN: Duration = Duration::from_secs(20);
@@ -208,7 +210,9 @@ impl Daemon {
 
     /// Waits for a daemon that can serve this program, and starts it when none runs.
     async fn wake(&self) -> Result<(), String> {
-        if self.version().await.is_none() {
+        let version = tokio::time::timeout(ANSWERS_WITHIN, self.version()).await;
+        let hangs = |_| "The daemon doesn't answer. Run `vapor daemon restart`.";
+        if version.map_err(hangs)?.is_none() {
             let start = self.start.as_ref();
             start.ok_or("The daemon isn't running. Run `vapor daemon start`.")?()
                 .map_err(|why| format!("The daemon didn't start: {why}"))?;

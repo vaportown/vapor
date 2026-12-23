@@ -199,6 +199,23 @@ fn a_command_in_another_terminal_starts_the_daemon() {
     assert_eq!(wake(&daemon), Ok(()));
 }
 
+#[tokio::test]
+async fn a_daemon_that_hangs_keeps_no_other_terminal_waiting() {
+    let (listener, at) = listener();
+    let mut daemon = link(at);
+    daemon.start = Some(Arc::new(|| panic!("it runs already")));
+    let (received, asked) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || received.send(accept(&listener)));
+    let expire = async {
+        let silent = asked.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(ANSWERS_WITHIN).await;
+        silent
+    };
+    let (said, _silent) = tokio::join!(daemon.wake(), expire);
+    assert!(said.unwrap_err().contains("vapor daemon restart"));
+}
+
 #[test]
 fn the_whole_home_folder_is_no_folder_for_a_prompt() {
     let folder = tempfile::tempdir().unwrap();
