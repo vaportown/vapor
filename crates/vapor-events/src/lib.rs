@@ -435,7 +435,7 @@ pub struct Meta {
         skip_serializing_if = "Option::is_none"
     )]
     pub daemon_protocol: Option<ProtocolRange>,
-    /// A release the daemon has installed and restarts into once no session is running,
+    /// A release the daemon has installed and restarts into once no manager is thinking,
     /// or `null`. Absent from a daemon older than self-update.
     #[serde(
         default,
