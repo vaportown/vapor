@@ -910,14 +910,6 @@ pub(crate) fn is_open(conn: &SqliteConn, id: &str) -> Result<bool, String> {
 
 /// What the daemon's `state.rs` still calls for the Missions before 0.8. None can run.
 impl VaporStore {
-    pub fn mission_retry_launches(&self, _host: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub fn mission_retry_run(&self, _host: &str, _run: &str) -> Result<(), String> {
-        Ok(())
-    }
-
     pub fn mission_claim_launch_with_task(
         &self,
         _host: &str,

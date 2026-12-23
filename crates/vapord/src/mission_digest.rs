@@ -874,14 +874,6 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     }
 }
 
-pub(crate) async fn helper_receipt(
-    path: &Path,
-    model: &str,
-    usage: &vapor_providers::digest::Usage,
-) -> Option<(u64, String)> {
-    price(path, ProviderKind::Claude, model, usage).await
-}
-
 async fn price(
     path: &Path,
     provider: ProviderKind,

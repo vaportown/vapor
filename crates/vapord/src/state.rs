@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
 use vapor_core::{
@@ -589,33 +590,9 @@ impl DaemonState {
         Some(list)
     }
 
-    pub(crate) fn rex_available(&self) -> bool {
-        self.inner.rex_client.check_launch_available().is_ok()
-    }
-
-    pub(crate) async fn mission_process_exited(&self, id: &str) -> bool {
-        let Some((session, block)) =
-            vapor_providers::mission_receipts::rex_identity(&self.effective_home_dir(), id)
-        else {
-            return false;
-        };
-        let rex = self.inner.rex_client.clone();
-        crate::blocking::run(move || {
-            matches!(
-                rex.block_process(&session, &block),
-                Ok(Some(BlockProcess::Exited))
-            )
-        })
-        .await
-        .unwrap_or(false)
-    }
-
+    /// A mission that waits for usage looks again.
     fn mission_accounts_changed(&self) {
-        if let Ok(db) = self.vapor_store()
-            && db.mission_retry_launches(&self.host_id().0).is_ok()
-        {
-            self.mission_wake().notify_one();
-        }
+        self.mission_wake().notify_one();
     }
 
     pub(crate) fn mission_memory(&self) -> &crate::missions::Memory {
@@ -1245,13 +1222,6 @@ impl DaemonState {
             // A session someone started in their own terminal leaves no history: once it
             // ends its row is gone, instead of piling up under "Done".
             let ended = matches!(task.state, TaskState::Exited | TaskState::Failed);
-            if ended
-                && task.id.starts_with("mission-")
-                && let Ok(db) = self.vapor_store()
-                && db.mission_retry_run(&self.host_id().0, &task.id).is_ok()
-            {
-                self.mission_wake().notify_one();
-            }
             // The session's need is a record before any reader hears of the change.
             crate::notifications_v2::session_changed(self, &task);
             self.before_session_publish(&task.id);
@@ -3974,10 +3944,6 @@ impl DaemonState {
         }
     }
 
-    pub(crate) fn runtime_scoped(&self) -> &crate::scoped_settings::ScopedNotes {
-        &self.inner.runtime.scoped
-    }
-
     /// Keep the live task identity fixed through a session-control handoff or settings
     /// transaction. Reattachment uses the write side of this same lock.
     pub(crate) fn with_approval_task<T>(
@@ -4538,8 +4504,10 @@ impl DaemonState {
         Ok(self.snapshot().await)
     }
 
-    /// A fresh provider-confirmed subscription identity and a quiet lease pool for that seat.
-    pub(crate) async fn mission_capacity_binding(
+    /// [`Self::helper_capacity_binding`] for a summary that the person asks for, as the
+    /// payer's identity and the time of its reading.
+    #[cfg(test)]
+    pub(crate) async fn spare_capacity(
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
@@ -5651,23 +5619,6 @@ impl DaemonState {
         })
     }
 
-    /// Broadcasts `PoolEvent::ResetEligible` and, if `reset_hook` is configured, spawns it
-    /// asynchronously with `VAPOR_ACCOUNT_ID`, `VAPOR_PROVIDER`, and `VAPOR_CLAIM_URL`.
-    pub fn trigger_reset_hook(
-        &self,
-        account_id: AccountId,
-        provider: ProviderKind,
-        claim_url: Option<String>,
-    ) {
-        self.emit_event(PoolEvent::ResetEligible {
-            account_id: account_id.clone(),
-            provider,
-            claim_url: claim_url.clone(),
-        });
-
-        self.spawn_reset_hook(account_id, provider, claim_url, None);
-    }
-
     fn spawn_reset_hook(
         &self,
         account_id: AccountId,
@@ -5990,7 +5941,7 @@ mod tests {
         assert!(!hidden.contains(&key), "{hidden}");
     }
 
-    async fn metered_mission_account(state: &DaemonState, id: &str, now: u64) -> AccountRecord {
+    async fn metered_account(state: &DaemonState, id: &str, now: u64) -> AccountRecord {
         let account: AccountRecord = serde_json::from_value(serde_json::json!({
             "id":id, "provider":"codex", "label":"Fixture", "readiness":"ready",
             "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
@@ -6011,7 +5962,7 @@ mod tests {
         account
     }
 
-    fn mission_lease(state: &DaemonState, account: &AccountRecord, now: u64) -> Lease {
+    fn lease_on(state: &DaemonState, account: &AccountRecord, now: u64) -> Lease {
         Lease {
             token: LeaseToken(1),
             session_id: vapor_proto::SessionId("session".into()),
@@ -6027,8 +5978,8 @@ mod tests {
     #[tokio::test]
     async fn a_queued_renewal_cannot_revive_a_lease_that_expired_while_waiting() {
         let state = DaemonState::new(Default::default(), None, None);
-        let account = metered_mission_account(&state, "work", 40).await;
-        let lease = mission_lease(&state, &account, 40);
+        let account = metered_account(&state, "work", 40).await;
+        let lease = lease_on(&state, &account, 40);
         let mut ledger = state.ledger().write().await;
         ledger.restore_leases(vec![lease.clone()], 40);
         let now = std::cell::Cell::new(lease.expires_at_secs - 1);
@@ -6210,11 +6161,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mission_spare_capacity_requires_the_run_to_still_hold_its_lease() {
+    async fn spare_capacity_requires_the_run_to_still_hold_its_lease() {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
-        let target = metered_mission_account(&state, "target-payer", now).await;
-        let lease = mission_lease(&state, &target, now);
+        let target = metered_account(&state, "target-payer", now).await;
+        let lease = lease_on(&state, &target, now);
         let token = lease.token;
         state
             .inner
@@ -6223,27 +6174,20 @@ mod tests {
             .await
             .restore_leases(vec![lease], now);
         assert_eq!(
-            state
-                .mission_capacity_binding(&target.id, Some(token))
-                .await,
+            state.spare_capacity(&target.id, Some(token)).await,
             Some(("target-payer".into(), now))
         );
         state.inner.ledger.write().await.release(token);
-        assert_eq!(
-            state
-                .mission_capacity_binding(&target.id, Some(token))
-                .await,
-            None
-        );
+        assert_eq!(state.spare_capacity(&target.id, Some(token)).await, None);
     }
 
     #[tokio::test]
-    async fn mission_spare_capacity_requires_the_current_target_enrollment() {
+    async fn spare_capacity_requires_the_current_target_enrollment() {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
-        let target = metered_mission_account(&state, "target-payer", now).await;
+        let target = metered_account(&state, "target-payer", now).await;
         assert_eq!(
-            state.mission_capacity_binding(&target.id, None).await,
+            state.spare_capacity(&target.id, None).await,
             Some(("target-payer".into(), now))
         );
         {
@@ -6251,16 +6195,16 @@ mod tests {
             ledger.remove_account(&target.id, false).unwrap();
             ledger.upsert_account(target.clone());
         }
-        assert_eq!(state.mission_capacity_binding(&target.id, None).await, None);
+        assert_eq!(state.spare_capacity(&target.id, None).await, None);
     }
 
     #[tokio::test]
-    async fn mission_spare_capacity_cannot_exclude_a_competing_payer_from_stale_evidence() {
+    async fn spare_capacity_cannot_exclude_a_competing_payer_from_stale_evidence() {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
-        let target = metered_mission_account(&state, "target-payer", now).await;
-        let other = metered_mission_account(&state, "other-payer", now).await;
-        let lease = mission_lease(&state, &other, now);
+        let target = metered_account(&state, "target-payer", now).await;
+        let other = metered_account(&state, "other-payer", now).await;
+        let lease = lease_on(&state, &other, now);
         state
             .inner
             .ledger
@@ -6268,7 +6212,7 @@ mod tests {
             .await
             .restore_leases(vec![lease], now);
         assert_eq!(
-            state.mission_capacity_binding(&target.id, None).await,
+            state.spare_capacity(&target.id, None).await,
             Some(("target-payer".into(), now))
         );
         {
@@ -6281,7 +6225,7 @@ mod tests {
             );
             ledger.set_account_readiness(&other.id, AccountReadiness::Ready);
         }
-        assert_eq!(state.mission_capacity_binding(&target.id, None).await, None);
+        assert_eq!(state.spare_capacity(&target.id, None).await, None);
     }
 
     #[tokio::test]

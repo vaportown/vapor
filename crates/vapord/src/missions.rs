@@ -23,12 +23,7 @@ impl DaemonState {
     }
 }
 
-// ---- What other files still call for the Missions before 0.8. They have no passes any more. ----
-
+/// What Field still calls for the Missions before 0.8. They have no passes any more.
 pub(crate) fn authorize(_: &DaemonState, _run: &str, _capability: &str) -> Result<(), ()> {
     Err(())
-}
-
-pub(crate) fn routes(_local: bool) -> axum::Router<DaemonState> {
-    axum::Router::new()
 }

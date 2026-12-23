@@ -714,10 +714,6 @@ fn bearer_writer(
 }
 
 impl Guard {
-    pub(crate) fn daemon_state(&self) -> &DaemonState {
-        &self.state
-    }
-
     pub(crate) fn authenticated_writer(&self, headers: &HeaderMap) -> Result<Writer, Refused> {
         bearer_writer(
             headers,

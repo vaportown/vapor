@@ -55,7 +55,6 @@ impl WorkspaceTab {
 /// Canonical session status bucket matching `Vapor.app` (`Needs you` / `Working` / `Ready` / `Recent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "surface", derive(uniffi::Enum))]
 pub enum SessionBucket {
     NeedsYou,
     Working,

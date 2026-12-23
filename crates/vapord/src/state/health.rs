@@ -32,10 +32,6 @@ impl DaemonState {
         }
     }
 
-    pub(crate) fn development_permit(&self) -> Option<Permit> {
-        self.inner.runtime.health.local.get()?.permit()
-    }
-
     pub(crate) async fn begin_observation(&self) -> Option<Permit> {
         self.inner.runtime.health.permit().await
     }
