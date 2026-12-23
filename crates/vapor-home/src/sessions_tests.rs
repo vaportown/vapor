@@ -78,15 +78,23 @@ fn asks(did: &Did) -> Option<&HomeRequest> {
     }
 }
 
+/// The question for the closed sessions that fit these words.
+fn closed(words: &str) -> HomeRequest {
+    HomeRequest::FindClosed {
+        words: words.into(),
+    }
+}
+
 #[test]
 fn the_count_opens_the_list() {
     let mut home = busy();
     let mut part = Sessions::default();
     assert_eq!(draw(&part, &home, 75), ">9 working / 3 done");
+    assert_eq!(part.wants(&home, &cx(75)), None);
     // The daemon looks for closed sessions while the open ones are on screen.
-    let did = press(&mut part, &home, &[Code::Enter]);
-    let words = String::new();
-    assert_eq!(asks(&did), Some(&HomeRequest::FindClosed { words }));
+    press(&mut part, &home, &[Code::Enter]);
+    assert_eq!(part.wants(&home, &cx(75)), Some(closed("")));
+    assert_eq!(part.wants(&home, &cx(75)), None);
     assert!(part.open());
 
     home.sessions.retain(|s| s.place == Place::Elsewhere);
@@ -236,9 +244,8 @@ fn the_last_update_puts_the_newest_first() {
 fn a_search_reads_titles_and_every_chapter() {
     let home = busy();
     let mut part = opened(&home);
-    let did = say(&mut part, &home, "lock");
-    let words = "lock".to_owned();
-    assert_eq!(asks(&did), Some(&HomeRequest::FindClosed { words }));
+    say(&mut part, &home, "lock");
+    assert_eq!(part.wants(&home, &cx(75)), Some(closed("lock")));
     assert_eq!(
         titles(&part, &home),
         [
@@ -358,16 +365,14 @@ fn a_session_that_closes_is_looked_up_again() {
     let mut part = opened(&home);
     let gone = home.sessions.remove(1);
     part.changed(&home, &cx(75));
-    // The next key asks for the closed sessions, and the answer brings it back.
-    let did = press(&mut part, &home, &[Code::Down]);
-    assert!(matches!(asks(&did), Some(HomeRequest::FindClosed { .. })));
-    let closed = |mut session: Session| {
-        (session.state, session.place) = (SessionState::Closed, Place::Nowhere);
-        session
-    };
-    let sessions = vec![closed(gone.clone())];
-    let chapters = Vec::new();
-    part.reply(HomeReply::Found { sessions, chapters }, &home, &cx(75));
+    // The next frame asks for the closed sessions, and the answer brings it back.
+    let ask = part.wants(&home, &cx(75));
+    assert_eq!(ask, Some(closed("")));
+    let mut back = gone.clone();
+    (back.state, back.place) = (SessionState::Closed, Place::Nowhere);
+    let (sessions, chapters) = (vec![back], Vec::new());
+    let reply = HomeReply::Found { sessions, chapters };
+    part.reply_to(&ask.unwrap(), reply, &home, &cx(75));
     assert_eq!(part.closed.len(), 1);
     assert!(draw(&part, &home, 75).ends_with("\n Closed  3"));
     // Once it is open again, it isn't listed twice.

@@ -72,19 +72,50 @@ impl Marked {
     /// into `room` cells otherwise.
     pub fn pieces(&self, tone: Tone, room: usize) -> Vec<Piece> {
         let mut pieces = Vec::new();
-        let mut at = self.start(room);
+        let at = self.start(room);
         if at > 0 {
             pieces.push(Piece::new(tone, "…"));
         }
+        pieces.extend(self.between(at..self.text.len(), tone));
+        pieces
+    }
+
+    /// The line in at most `most` rows. When its first match is further down, they end with the
+    /// row that has it.
+    pub fn rows(&self, tone: Tone, width: usize, most: usize) -> Vec<Vec<Piece>> {
+        // One cell stays free for the sign that words are missing.
+        let rows = wrapped(&self.text, width.saturating_sub(1));
+        let first = self.marks.first().map_or(0, |mark| mark.start);
+        let at = rows.iter().position(|row| first < row.end);
+        let from = (at.unwrap_or_default() + 1).saturating_sub(most);
+        let to = rows.len().min(from + most);
+        let missing = |some: bool| some.then(|| Piece::new(tone, "…"));
+        let row = |n: usize| {
+            let before = missing(n == from && from > 0);
+            let words = self.between(rows[n].clone(), tone);
+            let after = missing(n + 1 == to && to < rows.len());
+            before.into_iter().chain(words).chain(after).collect()
+        };
+        (from..to).map(row).collect()
+    }
+
+    /// A part of the line in pieces.
+    fn between(&self, part: Range<usize>, tone: Tone) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        let mut at = part.start;
         for mark in &self.marks {
-            if at < mark.start {
-                pieces.push(Piece::new(tone, &self.text[at..mark.start]));
+            let (start, end) = (mark.start.max(at), mark.end.min(part.end));
+            if start >= end {
+                continue;
             }
-            pieces.push(Piece::new(Tone::Match, &self.text[mark.clone()]));
-            at = mark.end;
+            if at < start {
+                pieces.push(Piece::new(tone, &self.text[at..start]));
+            }
+            pieces.push(Piece::new(Tone::Match, &self.text[start..end]));
+            at = end;
         }
-        if at < self.text.len() {
-            pieces.push(Piece::new(tone, &self.text[at..]));
+        if at < part.end {
+            pieces.push(Piece::new(tone, &self.text[at..part.end]));
         }
         pieces
     }
@@ -110,22 +141,132 @@ impl Marked {
     }
 }
 
+/// Where each row begins and ends when the words of a text wrap.
+fn wrapped(text: &str, width: usize) -> Vec<Range<usize>> {
+    let mut rows: Vec<Range<usize>> = Vec::new();
+    let mut at = 0;
+    for run in text.split_inclusive(char::is_whitespace) {
+        let word = at..at + run.trim_end().len();
+        at += run.len();
+        if word.is_empty() {
+            continue;
+        }
+        // A word that no row can hold starts where the last one ended, and breaks.
+        let long = text[word.clone()].width() > width;
+        match rows.last_mut() {
+            Some(row) if long || text[row.start..word.end].width() <= width => row.end = word.end,
+            _ => rows.push(word),
+        }
+        while let Some(row) = rows.pop() {
+            let Some(cut) = fits(&text[row.clone()], width) else {
+                rows.push(row);
+                break;
+            };
+            let rest = &text[row.start + cut..row.end];
+            let next = row.end - rest.trim_start().len();
+            rows.push(row.start..row.start + cut);
+            rows.push(next..row.end);
+        }
+    }
+    rows
+}
+
+/// The bytes of a text that fit into `width` cells, or nothing when all of it does. One letter
+/// always counts as fitting.
+fn fits(text: &str, width: usize) -> Option<usize> {
+    let mut used = 0;
+    let mut letters = text.grapheme_indices(true);
+    let over = letters.find(|(at, letter)| {
+        used += letter.width();
+        used > width && *at > 0
+    });
+    over.map(|(at, _)| at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
-    fn line(words: &str, room: usize) -> String {
+    fn marked(words: &str) -> Marked {
         let text = "Moved the retry behind the upload lock, so only one of them writes.";
-        let line = Marked::default()
-            .plain("Chapter 4 of 4. ")
-            .searched(text, Text::Summary, &Query::new(words), How::Start)
-            .pieces(Tone::Dim, room);
+        Marked::default().plain("Chapter 4 of 4. ").searched(
+            text,
+            Text::Summary,
+            &Query::new(words),
+            How::Start,
+        )
+    }
+
+    /// The words of a line, with brackets around the letters that matched.
+    fn show(pieces: &[Piece]) -> String {
         let show = |piece: &Piece| match piece {
             Piece::Text { text, tone, .. } if *tone == Tone::Match => format!("[{text}]"),
             Piece::Text { text, .. } => text.clone(),
             _ => String::new(),
         };
-        line.iter().map(show).collect()
+        pieces.iter().map(show).collect()
+    }
+
+    fn line(words: &str, room: usize) -> String {
+        show(&marked(words).pieces(Tone::Dim, room))
+    }
+
+    fn rows(words: &str, width: usize) -> Vec<String> {
+        let rows = marked(words).rows(Tone::Dim, width, 2);
+        rows.iter().map(|row| show(row)).collect()
+    }
+
+    #[test]
+    fn two_rows_show_the_match_wherever_it_stands() {
+        assert_eq!(
+            rows("retry", 47),
+            [
+                "Chapter 4 of 4. Moved the [retry] behind the",
+                "upload lock, so only one of them writes.",
+            ]
+        );
+        assert_eq!(
+            rows("lock", 30),
+            [
+                "Chapter 4 of 4. Moved the",
+                "retry behind the upload [lock],…"
+            ]
+        );
+        assert_eq!(
+            rows("writes", 30),
+            [
+                "…retry behind the upload lock,",
+                "so only one of them [writes]."
+            ]
+        );
+        assert_eq!(rows("", 30)[0], "Chapter 4 of 4. Moved the");
+        assert_eq!(Marked::default().rows(Tone::Dim, 30, 2).len(), 0);
+        // The words before a long one keep their row company, and it breaks at the end.
+        let long = Marked::default().plain("See src/upload/queue.rs:1184 here");
+        let long: Vec<_> = long
+            .rows(Tone::Dim, 13, 9)
+            .iter()
+            .map(|r| show(r))
+            .collect();
+        assert_eq!(long, ["See src/uplo", "ad/queue.rs:", "1184 here"]);
+    }
+
+    proptest! {
+        #[test]
+        fn any_text_wraps_without_losing_a_letter(
+            text in r"[a-z \n鍵é👩‍🚀-]{0,90}",
+            width in 0_usize..30,
+        ) {
+            let rows = wrapped(&text, width);
+            let shown = rows.iter().map(|row| &text[row.clone()]);
+            let letters = |text: &str| text.split_whitespace().collect::<String>();
+            prop_assert_eq!(letters(&shown.clone().collect::<Vec<_>>().join(" ")), letters(&text));
+            for row in shown {
+                let letters = row.graphemes(true).count();
+                prop_assert!(letters == 1 || row.width() <= width, "{:?}", row);
+            }
+        }
     }
 
     #[test]
