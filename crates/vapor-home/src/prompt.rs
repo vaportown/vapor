@@ -983,6 +983,15 @@ mod tests {
     }
 
     #[test]
+    fn no_width_from_a_small_phone_on_cuts_a_word_of_the_board() {
+        for cols in 30..=170 {
+            let drawn = drawing().drawn(cols);
+            let cut = drawn.matches('…').count();
+            assert_eq!(cut, 1, "only \"Other…\" ends like that at {cols}\n{drawn}");
+        }
+    }
+
+    #[test]
     fn nothing_moves_on_the_board_while_the_choice_changes() {
         let mut t = drawing();
         // Astra has seven levels, Opus five, Kimi none, and a mission needs no model.
