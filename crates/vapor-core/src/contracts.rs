@@ -248,10 +248,3 @@ pub enum LimitDecision {
         reason: String,
     },
 }
-
-/// The store grants one durable reservation before the home daemon launches a pass.
-/// Clients submit commands to that host and observe its records.
-pub use vapor_proto::missions::{
-    Mission, MissionAction, MissionBrief, MissionCheckpoint, MissionCommand, MissionGoal,
-    MissionRun, MissionStatus, MissionWake, WorkClass,
-};
