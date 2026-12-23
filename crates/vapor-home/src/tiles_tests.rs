@@ -69,6 +69,30 @@ fn upload_tile(rows: u16) -> Vec<Line> {
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
 }
 
+// [sessions.options]
+#[test]
+fn the_preview_explains_missing_settings_before_reopening() {
+    let mut closed = session(SessionState::Closed);
+    for width in [40, 60, 80] {
+        for missing in [true, false] {
+            closed.uses_current_settings = missing;
+            let rows = preview(&closed, None, &[], &busy(), &cx(width, 12));
+            let words = text(&rows)
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                words.contains(
+                    "Runs with your settings. Vapor 0.7.85 didn't keep this session's own."
+                ),
+                missing,
+                "{words}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     let rows = upload_tile(15);
@@ -187,6 +211,33 @@ fn the_last_step_shows_the_newest_line_that_came_back() {
     let rows = tile(&session, Some(&recent), &busy(), &cx(49, 15));
     assert_eq!(text(&rows)[10], "        Run 31 of 50");
     assert!(!text(&rows).iter().any(|row| row.contains("Run 30")));
+}
+
+#[test]
+fn an_attempt_that_failed_keeps_the_reason_in_the_tile_and_preview() {
+    for (tool, reason) in [
+        ("Edit src/parse.rs", "target content not found in file"),
+        ("Command make test", "command timed out"),
+    ] {
+        let mut attempt = moment(MomentKind::Used, tool);
+        attempt.lines.push(MomentLine {
+            kind: LineKind::Failed,
+            text: reason.into(),
+        });
+        let moments = [attempt];
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            let visible = cut(reason, usize::from(width) - 4 - VERB);
+            for (rows, expected) in [(text(&tile), reason), (text(&preview), visible.as_str())] {
+                let mut shown = rows.iter().filter(|line| !line.is_empty());
+                let first = shown.next().unwrap();
+                assert!(first.contains(tool) && first.ends_with("failed"));
+                assert_eq!(shown.next().unwrap().trim(), expected);
+                assert_eq!(shown.next(), None);
+            }
+        }
+    }
 }
 
 #[test]

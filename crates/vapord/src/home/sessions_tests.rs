@@ -688,10 +688,14 @@ fn the_snapshot_counts_a_week_of_closed_sessions_without_their_contents() {
         ("old", WEEK),
         ("last", WEEK - 1),
         ("worker", 1),
+        ("empty", 1),
     ] {
         let mut row = task(id);
         row.state = TaskState::Exited;
         row.updated_at_secs = now - age;
+        if id == "empty" {
+            row.prompt = " \n".into();
+        }
         if id == "worker" {
             row.facets.insert(
                 missions::FACET.into(),

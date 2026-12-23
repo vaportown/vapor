@@ -342,7 +342,7 @@ async fn a_session_outside_rex_says_so() {
 
 #[tokio::test]
 async fn a_failed_reopen_keeps_the_record_and_checkpoint_for_retry() {
-    use vapor_providers::rex_recovery::{Recovery, reference};
+    use vapor_providers::rex_recovery::{Checkpoint, Recovery, reference};
 
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeRex::new();
@@ -374,6 +374,8 @@ async fn a_failed_reopen_keeps_the_record_and_checkpoint_for_retry() {
     .unwrap();
     files.save(&run).unwrap();
     assert_eq!(state.saved_run(&task).await.as_ref(), Some(&run));
+    let (closed, _) = super::super::sessions::search(&state, "");
+    assert!(!closed[0].uses_current_settings);
     let key = reference(&run.session);
     let db = state.vapor_store().unwrap();
     let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
@@ -440,7 +442,7 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
     assert_eq!(Started::of(&draft).unwrap().family, Family::Fable);
     for key in ["one", "two"] {
         task.state = TaskState::Exited;
-        open_again(&mut task, key, None, None);
+        open_again(&mut task, key, None);
         assert_eq!(task.facets[RESUME_FACET]["options"], json!(options));
         task.session_id = Some(vapor_proto::SessionId(key.into()));
     }
@@ -469,8 +471,8 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     // The login that has the conversation, and not the one that ran last.
     let resume = json!({"id": "conversation", "account_id": "codex:a", "prompt": "Go on."});
     assert_eq!(task.facets[RESUME_FACET], resume);
-    // An earlier wrapper left no proof that automatic answers were on.
-    assert_eq!(task.facets[OPTIONS]["permissions"], "off");
+    // With no evidence of earlier limits the wrapper reads the person's settings.
+    assert!(!task.facets.contains_key(OPTIONS));
 
     let asked = rex.lock().unwrap().clone();
     let [pane] = opens(&asked)[..] else {
@@ -491,6 +493,37 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     state.hold_tasks().upsert(task);
     reopen(&state, "one", "key-2", go()).await.unwrap();
     assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+// [sessions.options]
+#[tokio::test]
+async fn an_older_session_uses_current_settings_unless_the_person_turned_approvals_off() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    task.state = TaskState::Exited;
+    state.hold_tasks().upsert(task.clone());
+    let preview = || super::super::sessions::search(&state, "").0[0].uses_current_settings;
+    assert!(preview());
+    let subject = vapor_proto::session_approval::Subject {
+        host_id: state.host_id().0.clone(),
+        task_id: task.id.clone(),
+        created_at_secs: task.created_at_secs,
+        session_id: task.session_id.unwrap().0,
+    };
+    let db = state.vapor_store().unwrap();
+    db.change_session_approval(&subject, 1, false)
+        .unwrap()
+        .unwrap();
+    assert!(!preview());
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    reopen(&state, "one", "again", None).await.unwrap();
+    let task = state.get_task("one").unwrap();
+    let options = &task.facets[RESUME_FACET]["options"];
+    assert_eq!(options["permissions"], "off");
+    assert_eq!(options["retries"], true);
+    assert_eq!(options["primer"], true);
 }
 
 // [sessions.reopen]
@@ -1223,6 +1256,7 @@ async fn second_look_resuming_a_session_without_a_conversation_sends_nothing_aga
     let said = resume(&state, "one").await;
     let asked = rex.lock().unwrap().clone();
     assert!(opens(&asked).is_empty(), "{said:?}: {asked:?}");
+    assert!(said.unwrap_err().1.contains("Closed"));
 }
 
 /// Second look at start-fixes. "Enter starts it again" needs something to start.
@@ -1259,11 +1293,7 @@ async fn second_look_closed_never_offers_an_empty_request() {
     let HomeReply::Found { sessions, .. } = found.await.unwrap() else {
         panic!("no list")
     };
-    if sessions.iter().any(|session| session.id == task.id) {
-        let reply = open(&state, task.id, None).await.unwrap();
-        assert!(
-            !matches!(&reply, HomeReply::Draft { prompt, .. } if prompt.is_empty()),
-            "{reply:?}"
-        );
-    }
+    assert!(!sessions.iter().any(|session| session.id == task.id));
+    assert_eq!(super::super::sessions::read(&state, &[]).4, 0);
+    assert!(open(&state, task.id, None).await.is_err());
 }

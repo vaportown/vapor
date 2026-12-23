@@ -80,7 +80,9 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
                 };
                 if ended {
                     closed = closed.wrapping_add(kept.number(task, &panes));
-                    if mission_of(task).is_none() && now.saturating_sub(task.updated_at_secs) < WEEK
+                    if mission_of(task).is_none()
+                        && can_reopen(task)
+                        && now.saturating_sub(task.updated_at_secs) < WEEK
                     {
                         if let Some(id) = native() {
                             ended_here.insert(id);
@@ -163,8 +165,7 @@ fn matching_in(
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
             let (session, source) = (session(task, &panes), Source::of(task));
-            // A mission lists its workers itself.
-            if !(is_closed(&session) && session.role == Some(Role::Worker)) {
+            if !is_closed(&session) || can_reopen(task) {
                 rows.push((session, source));
             }
         }
@@ -206,10 +207,24 @@ fn matching_in(
     let best = found.into_iter().take(CLOSED);
     let sessions = best.map(|(_, session, story)| {
         let mut session = session.clone();
+        // Check old files only for the rows going to the screen, outside the task lock.
+        if session.uses_current_settings {
+            session.uses_current_settings = state
+                .get_task(&session.id)
+                .is_some_and(|task| matches!(actions::older_options(state, &task, None), Ok(None)));
+        }
         story.fill(&mut session, &mut chapters);
         session
     });
     (sessions.collect(), chapters)
+}
+
+/// A mission lists its workers itself. Its chat can lead back to the mission.
+fn can_reopen(task: &TaskRecord) -> bool {
+    match mission_of(task) {
+        Some((_, role)) => role != Role::Worker,
+        None => actions::conversation(task).is_some() || !task.prompt.trim().is_empty(),
+    }
 }
 
 /// Every chapter of these sessions, closed ones too.
@@ -899,6 +914,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         },
         launch,
         cut_off: crate::tasks::cut_off(task),
+        uses_current_settings: state == SessionState::Closed && actions::missing_options(task),
         folder: task.cwd.clone(),
         state,
         place: match state {

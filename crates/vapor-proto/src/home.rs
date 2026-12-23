@@ -11,7 +11,7 @@
 //! A screen may stay open while Vapor updates. When [`FORMAT`] differs, the daemon answers
 //! 426 and the screen restarts itself, so no type here needs to accept unknown values.
 
-use crate::settings::{Setting, Settings};
+use crate::settings::{Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -331,6 +331,9 @@ pub struct Session {
     /// Rex ended during work or a request, and nobody has visited or resumed work since.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cut_off: bool,
+    /// An older wrapper left no settings for this closed session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub uses_current_settings: bool,
     pub place: Place,
     pub started: Secs,
     pub updated: Secs,
@@ -1092,6 +1095,8 @@ pub enum HomeRequest {
     /// Turns what Vapor does by itself on or off. Those that aren't named stay as they are.
     Set {
         to: BTreeMap<Setting, bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<Quality>,
         /// The person saw the whole list, so nobody asks again.
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
@@ -1192,6 +1197,7 @@ mod tests {
             login: None,
             launch: None,
             cut_off: false,
+            uses_current_settings: false,
             branch: None,
         }
     }
@@ -1279,12 +1285,20 @@ mod tests {
         );
         let set = HomeRequest::Set {
             to: BTreeMap::from([(Setting::SwitchLogins, true), (Setting::ClaimResets, false)]),
+            quality: None,
             confirm: true,
         };
         let line =
             r#"{"do":"set","to":{"claim-resets":false,"switch-logins":true},"confirm":true}"#;
         assert_eq!(serde_json::to_string(&set).unwrap(), line);
         assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), set);
+        let set = HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: Some(Quality::Balanced),
+            confirm: false,
+        };
+        let line = r#"{"do":"set","to":{},"quality":"balanced"}"#;
+        assert_eq!(serde_json::to_string(&set).unwrap(), line);
     }
 
     #[test]

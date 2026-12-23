@@ -15,8 +15,8 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use vapor_core::landing::{
     ADVISORY_SECS, Bucket, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
-    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, RECALL_LIMIT_SECS, RETRY_SECS,
-    ReviewBlock, judge_lines, next_poll_secs, step, verify_step,
+    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, RECALL_LIMIT, RETRY_SECS, ReviewBlock,
+    judge_lines, next_poll_secs, step, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -259,6 +259,7 @@ impl Forge {
                 Vec::new()
             },
             auto_merge: self.auto_merge.is_some(),
+            in_merge_queue: false,
             conflicting: false,
             review: self.review,
         }
@@ -369,7 +370,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     // daemon that crashed has both.
     let mut cancel_stored = false;
     let mut queued_stored = None;
-    let mut recall_started = None;
+    let mut recall_failures = 0;
 
     while !stopped {
         report.steps += 1;
@@ -414,7 +415,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         };
 
         if let Observation::Poll { pr, .. } = &seen
-            && (!pr.auto_merge || pr.state == PrState::Merged)
+            && (!(pr.auto_merge || pr.in_merge_queue) || pr.state == PrState::Merged)
         {
             queued_stored = None;
             state.merge_queued = false;
@@ -515,9 +516,8 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         Observation::Recall(MergeRecall::Failed)
                     } else if forge.hit(faults.refuse_recall) {
                         report.recalls_refused += 1;
-                        if now.saturating_sub(*recall_started.get_or_insert(now))
-                            < RECALL_LIMIT_SECS
-                        {
+                        recall_failures += 1;
+                        if recall_failures < RECALL_LIMIT {
                             // No answer yet. Read the event again on the next attempt.
                             continue;
                         }
@@ -577,7 +577,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             break;
         };
         assert!(!stopped, "seed {seed}: a stopped landing asked for a poll");
-        let wait = if recall_started.is_some() && recall.is_none() {
+        let wait = if recall_failures > 0 && recall.is_none() {
             RETRY_SECS
         } else {
             wait
@@ -588,7 +588,11 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         }
     }
 
-    let limit = start + MAX_AGE_SECS + ADVISORY_SECS + RECALL_LIMIT_SECS + 2 * (600 + 5 + 7_200);
+    let limit = start
+        + MAX_AGE_SECS
+        + ADVISORY_SECS
+        + recall_failures * (RETRY_SECS + 5 + 7_200)
+        + 2 * (600 + 5 + 7_200);
     assert!(now <= limit, "seed {seed}: the landing outlived its limits");
     let merged_messages = report
         .inbox
@@ -748,6 +752,7 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
         head_sha: "a".repeat(40),
         labels: vec![],
         auto_merge: false,
+        in_merge_queue: false,
         conflicting: false,
         review: None,
     };
@@ -788,10 +793,11 @@ fn a_persons_replacement_auto_merge_survives_cancellation() {
         head_sha: "a".repeat(40),
         labels: vec![],
         auto_merge: false,
+        in_merge_queue: false,
         conflicting: false,
         review: None,
     };
-    let poll = CommitChecks {
+    let checks = CommitChecks {
         sha: pr.head_sha.clone(),
         checks: vec![Check {
             name: "build".into(),
@@ -800,11 +806,15 @@ fn a_persons_replacement_auto_merge_survives_cancellation() {
             link: String::new(),
         }],
         required: vec!["build".into()],
-    }
-    .into_poll(pr.clone());
+    };
+    let mut in_queue = pr.clone();
+    in_queue.in_merge_queue = true;
+    let mut watching = state.clone();
+    assert!(step(&mut watching, checks.clone().into_poll(in_queue), 10).is_empty());
+    assert_eq!(watching.phase, LandingPhase::Merging);
     let queued = pr.head_sha.clone();
     assert_eq!(
-        step(&mut state, poll, 10),
+        step(&mut state, checks.into_poll(pr.clone()), 10),
         [Effect::QueueMerge {
             sha: queued.clone()
         }]
