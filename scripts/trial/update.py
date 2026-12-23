@@ -14,7 +14,7 @@ import ctypes, http.client, json, os, plistlib, re, socket, sys
 from pathlib import Path
 
 import old
-from home import MAC, Miss, until
+from home import MAC, Miss, Skip, until
 
 HERE = Path(__file__).resolve().parent
 INSTALLER = HERE.parent / "install.sh"
@@ -45,7 +45,11 @@ class Session:
 
 
 class Person:
-    def __init__(self, home, clients=("claude", "codex", "agy"), system=False):
+    def __init__(self, home, clients=("claude", "codex", "agy"), system=False, moves=False):
+        """With `moves`, the journey waits until sessions run the new program. Only a build without debug assertions does that. Whoever
+        makes one (`CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`) sets VAPOR_TRIAL_ASSERTIONS to `off`."""
+        if moves and os.environ.get("VAPOR_TRIAL_ASSERTIONS") != "off":
+            raise Skip("these programs were built with debug assertions, and then no session moves into an update")
         self.home, self.old, self.target, self.system, self.screens = home, old.VERSION, old.TARGET, system, 0
         del home.env["VAPOR_DISABLE_UPDATES"]  # `curl.py` answers instead.
         # The programs under test become a release. Until the update, only Rex is there.

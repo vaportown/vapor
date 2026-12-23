@@ -17,6 +17,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   # A build with these assertions never moves into an update by itself.
   CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+  VAPOR_TRIAL_ASSERTIONS: "off"
   CARGO_TERM_COLOR: never
   BINS: ${{ github.workspace }}/target/rehearsal
   VAPOR_TRIAL_CACHE: ${{ github.workspace }}/target/trial-cache
@@ -32,6 +33,7 @@ jobs:
         include:
           - { machine: mac, runner: macos-latest }
           - { machine: linux, runner: ubuntu-latest }
+          - { machine: linux-arm, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

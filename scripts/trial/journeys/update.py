@@ -40,7 +40,7 @@ def sessions_go_on(home):
         "Write the text": [["work", 60, "Writing"], ["say", "Here is the text."], ["wait"]],
         "Clean up": [["run", "rm -rf build", "Remove the old build"], ["work", 1], ["say", "Cleaned."], ["wait"]],
         "Say hello": [["say", "Hello."], ["wait"]]})
-    me = Person(home)
+    me = Person(home, moves=True)
     writer = me.session("writer", "Write the text")
     asks = me.session("asks", "Clean up")
     idle = [me.session(client, "Say hello", client) for client in ("codex", "agy")]
@@ -82,7 +82,7 @@ def rex_quits(home):
     that still ran the old version."""
     home.approvals("off")
     home.plan(**{"Say hello": [["say", "Hello."], ["wait"]], "Write the text": [["work", 1], ["say", "The first page stands."], ["did", "read", "notes.txt"], ["work", 600]]})
-    me = Person(home)
+    me = Person(home, moves=True)
     rule = next(line for line in home.vapor("rex", "recovery", "on", "--continue").splitlines() if line.startswith("rex.set"))
     settings = home.root / ".config/rex/init.lua"
     settings.parent.mkdir(parents=True, exist_ok=True)
@@ -152,7 +152,7 @@ def other_sessions(home):
         "Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", "five", 7200]],
         "Serve the page": [["shell", "nohup sleep 900 >/dev/null 2>&1 & echo $!"], ["say", "It runs."], ["wait"]],
         "Say goodbye": [["say", "Goodbye."], ["wait"]]})
-    me = Person(home, clients=("claude",))
+    me = Person(home, clients=("claude",), moves=True)
     mine = me.session("mine", "Clean up", "claude", "--approvals", "off")
     server = me.session("server", "Serve the page")
     # One that ends in the person's own terminal leaves the list, in both versions. One that Vapor started stays there as closed.
@@ -296,7 +296,7 @@ def requests(home):
     """Permission requests of all three clients. 0.7.85 offers no answer in its queue, so a request from before the update is answered
     in its pane. Once a session runs the new version, the new screen answers it, also after the way back and a second update."""
     home.approvals("off")
-    me = Person(home)
+    me = Person(home, moves=True)
     home.plan(**{f"Remove {client}": [["run", f"rm -rf {client}-build", "Start from nothing"], ["work", 1], ["say", "Removed."], ["wait"]] for client in ("claude", "codex", "agy")})
     sessions = [me.session(client, f"Remove {client}", client) for client in ("claude", "codex", "agy")]
     asked = json.loads(until(lambda: (said := home.vapor("notification", "ls")).count("approve a command") >= 3 and said, "the old queue doesn't have all three", 30))
