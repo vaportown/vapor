@@ -470,6 +470,7 @@ impl Bed {
 
 // ---- The five failures ----
 
+// [missions.recover]
 #[test]
 fn a_worker_that_crashes_goes_on_with_its_conversation() {
     let bed = Bed::new();
@@ -541,6 +542,7 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     assert_eq!(bed.mission(&id).0.status_line, "w1 has it.");
 }
 
+// [missions.start-once]
 #[test]
 fn a_start_that_nobody_heard_of_happens_once() {
     let mut bed = Bed::new();
@@ -608,6 +610,7 @@ fn a_session_whose_new_pane_never_opens_can_still_open_later() {
     assert_eq!(bed.worker(&id).stage, Stage::Open);
 }
 
+// [missions.wait]
 #[test]
 fn nothing_runs_while_every_login_is_empty_and_whoever_waits_longest_goes_first() {
     let bed = Bed::new();

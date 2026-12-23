@@ -353,6 +353,7 @@ fn a_turn_stops_when_the_brief_changes_and_waits_while_the_person_writes() {
     assert_eq!(bed.turn().brief, bed.mission.brief_revision);
 }
 
+// [missions.turn]
 #[test]
 fn an_answer_is_dropped_when_the_log_changed_meanwhile() {
     let mut bed = Bed::new();
@@ -414,6 +415,7 @@ fn a_turn_that_the_daemon_left_behind_runs_again() {
     assert_eq!(bed.view().ended(1, late), None);
 }
 
+// [missions.turn]
 #[test]
 fn an_answer_counts_as_a_whole_or_not_at_all() {
     let mut bed = Bed::new();
@@ -463,6 +465,24 @@ fn an_answer_that_doesnt_fit_is_refused() {
         let got = &bed.manager.trouble.why;
         assert!(got.contains(why), "{got}, not {why}");
         assert_eq!((bed.mission.read_to, bed.messages.len()), (0, 0));
+    }
+}
+
+// [missions.any-client]
+#[test]
+fn a_worker_runs_on_any_client() {
+    for model in Family::ALL {
+        let mut bed = Bed::new();
+        bed.wait(120);
+        let start = Act::Start {
+            client: model.client(),
+            model,
+            effort: None,
+            brief: "Fix it.".into(),
+        };
+        bed.answer(T0 + DAY, false, vec![start]);
+        assert_eq!(bed.worker("w1").model, model);
+        assert_eq!(bed.todo(), [open(W1, "w1", None)]);
     }
 }
 
@@ -701,6 +721,7 @@ fn a_late_worker_that_runs_after_all_is_left_alone() {
     assert!(bed.todo().is_empty());
 }
 
+// [missions.recover]
 #[test]
 fn a_crashed_worker_opens_again_once_and_then_the_manager_decides() {
     let mut bed = Bed::checked();
@@ -780,6 +801,7 @@ fn a_worker_that_ends_without_finishing_is_a_problem() {
     assert_eq!(bed.count(EntryKind::Problem), 0);
 }
 
+// [missions.recover]
 #[test]
 fn a_silent_worker_is_reported_once() {
     let mut bed = Bed::checked();
@@ -1269,6 +1291,7 @@ fn a_worker_that_was_done_stays_closed_when_rex_comes_back() {
     assert!(bed.todo().is_empty());
 }
 
+// [missions.stop]
 #[test]
 fn a_paused_mission_starts_nothing() {
     for gone in [crashed(), Doing::Closed(How::Lost)] {
@@ -1287,6 +1310,21 @@ fn a_paused_mission_starts_nothing() {
         let both = [open("m-1-w1-2", "w1", Some(W1)), open("m-1-w2", "w2", None)];
         assert_eq!(bed.todo(), both);
     }
+}
+
+// [missions.stop]
+#[test]
+fn an_archived_mission_starts_nothing() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.set(Status::Archived);
+    for session in [CHAT, W1] {
+        bed.does(session, crashed());
+    }
+    bed.write(Author::Person, EntryKind::Answer, "Ship?\n\nAnswer: Yes");
+    bed.wait(DAY);
+    assert_eq!((bed.todo(), bed.manager.turn.is_some()), (vec![], false));
+    assert_eq!(bed.mission.check_at, None);
 }
 
 #[test]
