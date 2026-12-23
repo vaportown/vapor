@@ -1410,7 +1410,6 @@ mod tests {
             "/v1/history/plan",
             "/v1/history/apply",
             "/v1/history/forget",
-            "/v1/history/summary-grants",
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/selection",
             "/v1/mission",

@@ -224,7 +224,7 @@ struct RuntimeNotes {
     usage: crate::home::usage::Notes,
     health: health::Health,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
-    summary_checks: crate::prompt_history::summary_policy::automatic::check::Checks,
+    summary_checks: crate::prompt_history::automatic::check::Checks,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
     limit_persist_pending: std::sync::atomic::AtomicBool,
@@ -743,7 +743,7 @@ impl DaemonState {
 
     pub(crate) fn summary_checks(
         &self,
-    ) -> &crate::prompt_history::summary_policy::automatic::check::Checks {
+    ) -> &crate::prompt_history::automatic::check::Checks {
         &self.inner.runtime.summary_checks
     }
 
