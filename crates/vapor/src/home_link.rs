@@ -231,24 +231,31 @@ impl Daemon {
     /// Rex to the front. Returns the line for that terminal.
     async fn open_elsewhere(&self, request: &HomeRequest) -> Result<String, String> {
         self.wake().await?;
-        let say = self.open_in(request, crate::rex::start).await?;
-        crate::rex::come_forward().await;
-        Ok(say)
+        let (start, front) = (crate::rex::start, crate::rex::come_forward);
+        self.open_in(request, start, front).await
     }
 
     /// Has the daemon open something in Rex. The first time that Rex is the trouble, `start_rex`
-    /// starts it, and the daemon gets a while to find it.
+    /// starts it, and the daemon gets a while to find it. `come_forward` tells whether Rex's app
+    /// is in front.
     async fn open_in(
         &self,
         request: &HomeRequest,
         start_rex: impl AsyncFnOnce() -> Result<(), String>,
+        come_forward: impl AsyncFnOnce() -> bool,
     ) -> Result<String, String> {
         let mut start_rex = Some(start_rex);
         let mut until = Instant::now();
         loop {
             match self.act(request).await? {
                 HomeReply::Shown { say, .. } => {
-                    return Ok(say.unwrap_or_else(|| "Opened in Rex.".into()));
+                    let in_front = come_forward().await;
+                    return Ok(match say {
+                        None => "Opened in Rex.".into(),
+                        Some(say) if in_front => say,
+                        // An app that opens in the next ten seconds goes there.
+                        Some(say) => format!("{say} Open Rex to see it."),
+                    });
                 }
                 // Nothing is open yet, so it can be asked again.
                 HomeReply::Refused {

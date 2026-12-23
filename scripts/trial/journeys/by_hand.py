@@ -4,7 +4,7 @@
 """Sessions that somebody starts by hand, with `vapor claude` typed in a pane or in another terminal."""
 import subprocess, sys, time
 
-from home import MAC, Miss, Skip, comes, until
+from home import MAC, Miss, comes, until
 from journeys import journey
 from rex import TERMINAL, App
 
@@ -21,6 +21,12 @@ def shell(home):
 def ready(app):
     """Waits for the prompt of the shell in front, because some shells throw away what comes earlier."""
     until(lambda: app.text().rstrip().endswith(("$", "%", "#")), lambda: f"no prompt of a shell in front, but {app.text()[-200:]!r}")
+
+
+def window(home, cols, rows):
+    """A new window of Rex's app."""
+    door = home.root / ("Library/Application Support/rex" if MAC else "run/rex") / "server.sock"
+    return App(str(door), cols, rows)
 
 
 def tab(home, group, app=None):
@@ -194,8 +200,7 @@ def moved_panes(home):
 def second_window(home):
     """A second window of Rex shows another group, and somebody starts a session in it."""
     me, wrong = begin(home, "claude")
-    door = home.root / ("Library/Application Support/rex" if MAC else "run/rex") / "server.sock"
-    other = App(str(door), 80, 40)
+    other = window(home, 80, 40)
     place = tab(home, "Garden", other)
     types(home, "vapor claude", other)
     until(home.clients, lambda: f"it doesn't start: {other.text()[-300:]!r}")
@@ -253,27 +258,25 @@ def another_terminal(home):
 
 @journey("sessions.open", limit=200)
 def rex_is_closed(home):
-    """After a restart of the computer nothing of Rex runs. What somebody types in another terminal starts it."""
-    if MAC:
-        raise Skip("a Mac starts Rex's app, and this machine has none")
+    """Somebody types a command in a terminal of its own while Rex is closed. Rex's app shows the session as soon as it opens."""
     home.plan(**{"Sort the shelves": [["work", 1], ["say", "They are sorted."]]})
     begin(home, "claude")
-    home.stop("rex")
+    home.app.rex.close()
+    if not MAC:  # On a Mac, Vapor starts Rex's app, and this machine has none. There, Rex's server goes on without it.
+        home.stop("rex")
     shown = home.x / "logs/terminal.log"
     shell = subprocess.Popen([sys.executable, "-c", "import pty; pty.spawn(['/bin/bash', '-i'])"], env=home.env, cwd=home.root / "work",
                              stdin=subprocess.PIPE, stdout=shown.open("wb"), stderr=subprocess.STDOUT, start_new_session=True)
     home.running["terminal"] = shell
+    began = time.monotonic()
     shell.stdin.write(b"vapor claude 'Sort the shelves'\n")
     shell.stdin.flush()
-    began = time.monotonic()
-    until(home.clients, lambda: f"it doesn't start: {home.log('terminal')!r}", 40)
-    home.say(f"runs {time.monotonic() - began:.1f} s after somebody typed it")
-    until(lambda: "Rex" in home.log("terminal").partition("shelves'")[2], lambda: f"the terminal says {home.log('terminal')!r}")
-    home.picture("terminal", shown.read_text())
-    home.app = App(str(home.root / "run/rex/server.sock"), *home.window)
-    home.app.show(next(id for id, name, _ in home.app.tree() if name == "Sessions"))
+    until(lambda: 'in the group "Sessions". Open Rex to see it.' in home.log("terminal"), lambda: f"the terminal says {home.log('terminal')!r}", 40)
+    home.say(f"its line comes after {time.monotonic() - began:.1f} s")
+    home.picture("terminal", shown.read_text(errors="replace"))
+    home.app = window(home, *home.window[:2])
+    until(lambda: home.app.shown, "Rex's app doesn't go to the session")
     home.front("They are sorted.")
-    home.run("rex", "server", "stop")
 
 
 @journey("sessions.chapters", limit=200)

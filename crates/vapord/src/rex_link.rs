@@ -259,7 +259,12 @@ async fn bring(
     if !why.is_empty() {
         eprintln!("vapord: Rex didn't switch groups: {why}");
     }
-    let say = format!("Rex didn't switch groups. {place}");
+    let say = if from.is_none() && why.is_empty() {
+        // No app is open. The next one goes there.
+        place
+    } else {
+        format!("Rex didn't switch groups. {place}")
+    };
     Ok(Some(No::new(Refusal::Rex, say)))
 }
 
