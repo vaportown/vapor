@@ -103,6 +103,7 @@ pub(crate) fn local_person_refusal(
         Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
         Err((status, _)) => return Some(status.into_response()),
     }
+    let peer = peer.map(|peer| peer.named_by(headers));
     crate::connections::not_from_a_session(state, peer)
         .err()
         .map(IntoResponse::into_response)
@@ -390,10 +391,27 @@ pub(crate) enum Peer {
         server: std::net::SocketAddr,
         client: std::net::SocketAddr,
     },
-    /// The process on the other end of a Unix socket.
+    /// The process on the other end of a Unix socket, or one that a request named and that
+    /// holds its connection.
     Process(u32),
     /// Not known.
     Unknown,
+}
+
+impl Peer {
+    /// Looks first at the process that a request names. Without a name, the daemon has to
+    /// search every process for the one behind a TCP connection, which takes long on a busy
+    /// computer. Anyone can write a name, so it counts only for the holder of this connection.
+    pub(crate) fn named_by(self, headers: &axum::http::HeaderMap) -> Self {
+        let Self::Tcp { server, client } = self else {
+            return self;
+        };
+        headers
+            .get(vapor_proto::home::PROCESS)
+            .and_then(|id| id.to_str().ok()?.parse().ok())
+            .filter(|id| vapor_os::peer::owns_loopback_connection(*id, client, server))
+            .map_or(self, Self::Process)
+    }
 }
 
 // Where the API listener is a plain TCP listener, the accepted stream gives both
