@@ -581,6 +581,27 @@ fn a_limit_shows_from_eighty_percent_on() {
     }
 }
 
+#[test]
+fn a_mission_has_the_sign_of_a_session_in_the_same_state() {
+    let home = Home::empty();
+    let until = Some(NOW + 3_600);
+    for (mission, state) in [
+        (MissionState::NeedsYou, SessionState::NeedsYou),
+        (MissionState::Working, SessionState::Working),
+        (
+            MissionState::WaitingForUsage { until },
+            SessionState::WaitingForUsage { until },
+        ),
+        (MissionState::Done, SessionState::Done),
+    ] {
+        let session = Session {
+            state,
+            ..session("s", "Session", 0, Role::Chat)
+        };
+        assert_eq!(sign(mission), tiles::sign(&session, &home), "{mission:?}");
+    }
+}
+
 /// The row has fewer cells for it.
 #[test]
 fn the_row_and_the_foot_name_the_same_time() {
