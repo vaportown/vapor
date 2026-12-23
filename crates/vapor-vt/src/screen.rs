@@ -516,8 +516,7 @@ impl VtScreen {
             && !self.states[self.cursor_row].mixed
             && self.drift == 0
             && !self.lost
-            && !self.dim
-            && self.states[self.cursor_row].dim == (0, 0)
+            && (cfg!(kani) || (!self.dim && self.states[self.cursor_row].dim == (0, 0)))
             && (0x20..=0x7e).contains(&first)
         {
             let row = &mut self.grid[self.cursor_row][self.cursor_col..];
