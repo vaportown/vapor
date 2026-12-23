@@ -350,6 +350,17 @@ static HOOK_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Guarded local-only route for native harness approval hooks.
 pub(crate) fn hook_routes() -> Router<crate::state::DaemonState> {
+    // Both local listeners can start. Sweep abandoned standbys once, even
+    // when no client ever asks for a review.
+    #[cfg(unix)]
+    if !vapor_os::secrets::TEST_BUILD && tokio::runtime::Handle::try_current().is_ok() {
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(|| {
+            drop(crate::blocking::run(
+                vapor_providers::judge::sweep_standby_folders,
+            ));
+        });
+    }
     Router::new().route("/v1/sessions/{id}/approve-hook", post(evaluate_hook))
 }
 

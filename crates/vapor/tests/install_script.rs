@@ -12,6 +12,12 @@ use vapor::daemon::{LaunchAgentConfig, default_plist_path, render_launch_agent_p
 use vapor::systemd::{UnitConfig, render_unit};
 use vapor_test_support::write_executable;
 
+fn installer_functions() -> &'static str {
+    include_str!("../../../scripts/install.sh")
+        .strip_suffix("main \"$@\"\n")
+        .unwrap()
+}
+
 /// A home folder where the script has installed Vapor, and where another copy is too.
 struct Computer {
     home: TempDir,
@@ -56,8 +62,7 @@ impl Computer {
     /// What one function of the script says after it installed 0.8.0, while a daemon of this
     /// version runs.
     fn script(&self, folders: &[PathBuf], system: &str, daemon: &str, function: &str) -> String {
-        let script = include_str!("../../../scripts/install.sh");
-        let functions = script.strip_suffix("main \"$@\"\n").unwrap();
+        let functions = installer_functions();
         let run = format!(
             "{functions}
              uname() {{ echo {system}; }}
@@ -103,9 +108,13 @@ fn the_installer_checks_both_the_latest_and_a_named_release_for_withdrawal() {
     let computer = Computer::new();
     let home = computer.home.path();
     let tools = computer.other();
-    write_executable(
-        tools.join("curl"),
-        r#"#!/bin/sh
+    // Only the release and reply change. Probe the machine once for all fifteen installs.
+    let functions = installer_functions();
+    let target = computer.shell(&[], &format!("{functions}\ndetect_target"));
+    let mocks = r#"
+detect_target() { printf '%s' "$TARGET"; }
+sleep() { :; }
+curl() (
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -o) out="$2"; shift ;;
@@ -121,17 +130,17 @@ case "$url" in
         printf '%s' "$ANSWER" > "$out" ;;
     *) echo "$url" >> "$HOME/downloads"; : > "$out" ;;
 esac
-"#,
-        0o755,
-    );
-    write_executable(tools.join("sleep"), "#!/bin/sh\nexit 0\n", 0o755);
+)
+"#;
+    let script = format!("{functions}\n{mocks}\nmain \"$@\"");
     let downloads = home.join("downloads");
     let install = |tag: &str, answer: &str| {
         let result = Command::new("/bin/sh")
-            .args(["-c", include_str!("../../../scripts/install.sh")])
+            .args(["-c", &script])
             .env_clear()
             .env("HOME", home)
             .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("TARGET", &target)
             .env("VAPOR_VERSION", tag)
             .env("ANSWER", answer)
             .output()

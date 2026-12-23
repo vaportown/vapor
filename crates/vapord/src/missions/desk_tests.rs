@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::home::actions::lost_pane;
-use crate::missions::bench::task;
+use crate::missions::bench::{git, task};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::process::Command;
@@ -1668,24 +1668,10 @@ fn three_managers_think_at_a_time_and_none_begins_while_an_update_waits() {
     assert_eq!(ids.iter().filter(|id| left(id)).count(), 1);
 }
 
-fn git(at: &Path, args: &[&str]) {
-    let own = [
-        "-c",
-        "user.name=T",
-        "-c",
-        "user.email=t@example.com",
-        "-c",
-        "commit.gpgsign=false",
-    ];
-    let mut git = Command::new("git");
-    let done = git.arg("-C").arg(at).args(own).args(args).output();
-    assert!(done.unwrap().status.success(), "git {args:?}");
-}
-
 fn repository(bed: &Bed) -> PathBuf {
     let app = bed.home.path().join("work");
     std::fs::create_dir_all(&app).unwrap();
-    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["init", "-q", "--template=", "-b", "main"]);
     git(&app, &["commit", "-qm", "Start", "--allow-empty"]);
     app
 }

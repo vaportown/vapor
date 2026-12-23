@@ -873,6 +873,25 @@ mod tests {
     }
 
     #[test]
+    fn provider_readiness_with_and_without_a_temporary_hold() {
+        use AccountReadiness::{Ready, SignedOut};
+
+        for provider in [Ready, SignedOut] {
+            let mut account = make_account("claude:a", ProviderKind::Claude);
+            account.readiness = provider.clone();
+            assert_eq!(provider_readiness(&account).as_ref(), &provider);
+
+            let id = account.id.clone();
+            let mut ledger = PoolLedger::new();
+            ledger.upsert_account(account);
+            let hold = crate::ranking::hold_readiness("maintenance".into(), Some(120));
+            let held = ledger.set_account_readiness(&id, hold.clone()).unwrap();
+            assert_eq!(held.readiness, hold);
+            assert_eq!(provider_readiness(&held).as_ref(), &provider);
+        }
+    }
+
+    #[test]
     fn full_harness_is_skipped_for_initial_and_fallback_leases_until_reset() {
         use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
 

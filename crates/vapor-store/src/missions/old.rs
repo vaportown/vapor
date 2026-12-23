@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Brings each Mission from before 0.8 into the new tables, once.
+//! Imports each mission once and checks for changes after a rollback.
 //!
 //! Keep the old tables for rollback, with the missions we took over paused there.
 //! This file goes together with those tables.
@@ -9,6 +9,7 @@
 use super::*;
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use vapor_os::private_file;
@@ -22,6 +23,8 @@ const FORUM: &str = "Its brief names Vapor Forum, which is gone. Change the brie
                      It is paused until you resume it.";
 const DISPUTED: &str = "Your devices have different answers to its question. Answer it again. \
                         It is paused until you resume it.";
+const SPARE: &str = "Vapor no longer checks for spare capacity, keeps your fuel reserve, or \
+                     waits for a reset within your time limit.";
 
 #[derive(Deserialize)]
 struct Ledger {
@@ -53,6 +56,7 @@ struct Brief {
     cwd: String,
     instructions: String,
     wake: Wake,
+    spare_capacity: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +123,7 @@ impl VaporStore {
         now: Secs,
     ) -> Result<Vec<String>, String> {
         if !self.read_missions(|conn| has_table(conn, "mission_records"))? {
+            self.write_missions(move_answers)?;
             return Ok(Vec::new());
         }
         // Files take a while, and nobody else can write to the database during a transaction.
@@ -127,48 +132,169 @@ impl VaporStore {
             None => BTreeMap::new(),
         };
         self.write_missions(|conn| {
+            conn.exec_batch("CREATE TABLE IF NOT EXISTS _vapor_mission_imports(
+                id TEXT PRIMARY KEY, version TEXT NOT NULL, brief TEXT NOT NULL)")?;
             let (mut waiting, mut unread) = (Vec::new(), Vec::new());
             for row in conn.query(
-                "SELECT id,data FROM mission_records o
-                 WHERE host=?1 AND NOT EXISTS(SELECT 1 FROM missions m WHERE m.id=o.id)
-                 ORDER BY id",
+                "SELECT o.id,o.data,m.status,m.title,i.version,i.brief
+                 FROM mission_records o LEFT JOIN missions m ON m.id=o.id
+                 LEFT JOIN _vapor_mission_imports i ON i.id=o.id
+                 WHERE o.host=?1 ORDER BY o.id",
                 &[host.into()],
             )? {
-                let files = files.get(row.text(0)).map_or(&[][..], Vec::as_slice);
-                match row.json::<Ledger>(1) {
-                    Ok(old) => waiting.extend(move_one(conn, host, &old.mission, files, now)?),
-                    Err(e) => {
-                        unread.push(format!("The Mission {} can't be read: {e}", row.text(0)))
+                let id = row.text(0);
+                let (mut version, mut brief) = fingerprint(row.text(1));
+                if row.text(2).is_empty() {
+                    let old = match row.json::<Ledger>(1) {
+                        Ok(old) if old.mission.id == id => old,
+                        Ok(_) => {
+                            unread.push(format!("The Mission {id} has a different ID in its record."));
+                            continue;
+                        }
+                        Err(e) => {
+                            unread.push(format!("The Mission {id} can't be read: {e}"));
+                            continue;
+                        }
+                    };
+                    let files = files.get(id).map_or(&[][..], Vec::as_slice);
+                    waiting.extend(move_one(conn, host, &old.mission, files, now)?);
+                } else {
+                    if row.text(4) == version && row.text(5) == brief {
+                        continue;
                     }
+                    reconcile(conn, host, &row, &brief, now)?;
                 }
+                // Remember the record after our own pause and any refund. Neither is an edit
+                // by the person on the next start.
+                if let Some(paused) = pause_old(conn, host, id)? {
+                    (version, brief) = fingerprint(&paused);
+                }
+                conn.execute_cached(
+                    "INSERT OR REPLACE INTO _vapor_mission_imports(id,version,brief) VALUES(?1,?2,?3)",
+                    &[id.into(), version.into(), brief.into()],
+                )?;
             }
+            move_answers(conn)?;
             move_questions(conn, host)?;
             if !waiting.is_empty() {
                 list_waiting(conn, host, &waiting, now)?;
             }
-            pause_old(conn, host)?;
             Ok(unread)
         })
     }
 }
 
+/// An edit advances the revision even if the status ends up paused again. Save a digest
+/// of the brief separately so we can say when it changed without keeping another copy.
+fn fingerprint(data: &str) -> (String, String) {
+    let ledger = serde_json::from_str::<Value>(data).unwrap_or_default();
+    let mission = &ledger["mission"];
+    let version = match mission["revision"].as_u64() {
+        Some(revision) => format!("{revision}/{}", mission["status"]),
+        None => format!("{:x}", Sha256::digest(data)),
+    };
+    let brief = format!("{:x}", Sha256::digest(mission["brief"].to_string()));
+    (version, brief)
+}
+
+/// The two versions can have different briefs. Keep this one, and never restart work
+/// because the person changed the other one.
+fn reconcile(
+    conn: &SqliteConn,
+    host: &str,
+    row: &SqlRow,
+    brief: &str,
+    now: Secs,
+) -> Result<(), String> {
+    let id = row.text(0);
+    let key = format!("missions/changed/{id}");
+    let data = row.json::<Value>(1).unwrap_or_default();
+    let old = &data["mission"];
+    if row.text(2) == "archived" {
+        return Ok(());
+    }
+    if old["status"] == "ended" {
+        withdraw_all(conn, host, id, now)?;
+        notifications::clear_in(conn, &by_vapor(host, now), &key)?;
+        conn.execute_cached(
+            "UPDATE missions SET status='archived',check_at=NULL WHERE id=?1",
+            &[id.into()],
+        )?;
+        return note(
+            conn,
+            id,
+            "Ended in the previous version of Vapor. Archived.",
+            now,
+        );
+    }
+    let change = if old["status"].is_null() {
+        "Vapor couldn't read the previous version's mission record."
+    } else if row.text(4).is_empty() {
+        "Vapor can't tell whether this mission changed since its first import."
+    } else if row.text(5) != brief {
+        "The brief changed in the previous version of Vapor. This version kept its own brief."
+    } else if old["status"] == "active" {
+        "The mission resumed in the previous version of Vapor."
+    } else {
+        "The mission changed in the previous version of Vapor and is paused there."
+    };
+    let mut reason = change.to_owned();
+    if !old["brief"]["spare_capacity"].is_null() {
+        reason.push(' ');
+        reason.push_str(SPARE);
+    }
+    if row.text(2) == "active" {
+        let line = format!("{reason} It is paused until you resume it.");
+        conn.execute_cached(
+            "UPDATE missions SET status='paused',check_at=NULL,status_line=?2 WHERE id=?1",
+            &[id.into(), line.into()],
+        )?;
+        append(
+            conn,
+            id,
+            &NewEntry {
+                author: Author::Vapor,
+                kind: EntryKind::Note,
+                text: reason.clone(),
+                session: None,
+                key: None,
+            },
+            now,
+        )?;
+    }
+    let title = one_line(row.text(3));
+    let body =
+        format!("{title}\n\n{reason}\n\nReview the brief and schedule before you resume it.");
+    review(
+        conn,
+        host,
+        &key,
+        "A mission needs your review".into(),
+        body,
+        now,
+    )
+}
+
 /// A rollback may have resumed an old mission since the first move. On every
 /// start clear both the dates 0.7 reads and the status it uses to rebuild them.
-fn pause_old(conn: &SqliteConn, host: &str) -> Result<(), String> {
-    let paused = conn.query(
+fn pause_old(conn: &SqliteConn, host: &str, id: &str) -> Result<Option<String>, String> {
+    let paused = conn.query_cached(
         "UPDATE mission_records SET data=json_set(data,'$.mission.status','paused'),
              due=NULL,affordable_at=NULL,waiting_question=NULL
-         WHERE host=?1 AND CASE WHEN json_valid(data) THEN json_extract(data,'$.mission.status') END='active'
-           AND EXISTS(SELECT 1 FROM missions m WHERE m.id=mission_records.id)
-         RETURNING id,json_extract(data,'$.mission.active_run_id')",
-        &[host.into()],
+         WHERE host=?1 AND id=?2 AND CASE WHEN json_valid(data) THEN json_extract(data,'$.mission.status') END='active'
+         RETURNING json_extract(data,'$.mission.active_run_id')",
+        &[host.into(),id.into()],
     )?;
-    for row in paused {
-        if let Some(run) = row.get_opt_string(1) {
-            release_unclaimed(conn, host, row.text(0), &run)?;
-        }
+    let Some(row) = paused.first() else {
+        return Ok(None);
+    };
+    if let Some(run) = row.get_opt_string(0) {
+        release_unclaimed(conn, host, id, &run)?;
     }
-    Ok(())
+    Ok(conn
+        .query_cached("SELECT data FROM mission_records WHERE id=?1", &[id.into()])?
+        .first()
+        .map(|row| row.get_string(0)))
 }
 
 /// 0.7 also launches reserved passes from its recovery queue, without checking
@@ -284,8 +410,23 @@ fn move_one(
         .iter()
         .any(|name| brief.instructions.contains(name));
     let title = one_line(&brief.title);
+    let spare;
     let (status, line, waiting) = match old.status {
         Was::Ended => (Status::Archived, "", None),
+        _ if brief.spare_capacity.is_some() => {
+            let body =
+                format!("{title}\n\n{SPARE}\n\nResume it only if it can run without these limits.");
+            review(
+                conn,
+                host,
+                &format!("missions/changed/{id}"),
+                "A mission lost its usage limits".into(),
+                body,
+                now,
+            )?;
+            spare = format!("{SPARE} It is paused until you resume it.");
+            (Status::Paused, spare.as_str(), None)
+        }
         Was::Paused => (Status::Paused, "", None),
         Was::Active if names_forum => (
             Status::Paused,
@@ -518,6 +659,35 @@ fn answered(conn: &SqliteConn, id: &str) -> Result<Vec<Asked>, String> {
     Ok(rows.iter().map(in_forum).collect())
 }
 
+/// The old daemon resolves the shared question without writing the mission log.
+/// A question can belong to a mission created here, with no old record at all.
+fn move_answers(conn: &SqliteConn) -> Result<(), String> {
+    for row in conn.query(
+        "SELECT n.mission,n.id,coalesce(n.body,n.title),n.resolution,n.session
+         FROM notifications n JOIN missions m ON m.id=n.mission
+         WHERE n.state='resolved' AND n.need='question' AND n.title<>''
+           AND NOT EXISTS(SELECT 1 FROM mission_log l WHERE l.mission_id=n.mission AND l.request_id=n.id)
+         ORDER BY n.changed,n.id",
+        &[],
+    )? {
+        let Ok(end) = row.json::<Resolution>(3) else { continue };
+        if end.reason != Reason::Answered {
+            continue;
+        }
+        if let Some((author, kind, answer)) = ending(&end) {
+            let entry = NewEntry {
+                author,
+                kind,
+                text: format!("{}\n\n{answer}", row.text(2)),
+                session: row.get_opt_string(4),
+                key: Some(row.get_string(1)),
+            };
+            append(conn, row.text(0), &entry, end.at.millis() / 1000)?;
+        }
+    }
+    Ok(())
+}
+
 /// Puts each open question to the person from Forum into Needs you. The Mission that asked it
 /// and every Mission that waits for it get one of their own, because an answer goes to one.
 fn move_questions(conn: &SqliteConn, host: &str) -> Result<(), String> {
@@ -600,6 +770,17 @@ fn list_waiting(
         body.push_str(&format!("\n- and {} more", waiting.len() - NAMED));
     }
     body.push_str("\n\nResume or archive each one in the list of missions.");
+    review(conn, host, "missions/moved", title, body, now)
+}
+
+fn review(
+    conn: &SqliteConn,
+    host: &str,
+    key: &str,
+    title: String,
+    body: String,
+    now: Secs,
+) -> Result<(), String> {
     let content = Content {
         need: Need::Review,
         origin: Origin {
@@ -625,7 +806,7 @@ fn list_waiting(
     };
     content.check()?;
     let id = notifications::fresh_id()?;
-    notifications::open_in(conn, &by_vapor(host, now), &id, "missions/moved", content).map(drop)
+    notifications::open_in(conn, &by_vapor(host, now), &id, key, content).map(drop)
 }
 
 /// Writes each Forum thread that a result names to a file. Returns the log lines that link
@@ -712,5 +893,174 @@ fn one_line(text: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "old_tests.rs"]
-mod tests;
+mod tests {
+    include!("old_tests.rs");
+
+    fn ask_day(db: &VaporStore, key: &str) {
+        let day = NewQuestion {
+            key: key.into(),
+            question: "Which day?".into(),
+            choices: vec![],
+        };
+        db.write_missions(|conn| ask(conn, HOST, "news", &day, NOW))
+            .unwrap();
+    }
+
+    #[test]
+    fn ending_a_mission_during_rollback_archives_it_and_withdraws_its_questions() {
+        let db = before();
+        mission(&db, "news", "active", "Write the news.", daily());
+        moved(&db);
+        ask_day(&db, "day");
+        sql(
+            &db,
+            "UPDATE mission_records SET data=json_set(data,
+            '$.mission.revision',5,'$.mission.status','ended')",
+            &[],
+        );
+        moved(&db);
+        let archived = get(&db, "news");
+        assert_eq!(archived.mission.status, Status::Archived);
+        assert_eq!(archived.mission.check_at, None);
+        assert!(open_items(&db).is_empty());
+        moved(&db);
+        assert_eq!(get(&db, "news"), archived);
+    }
+
+    #[test]
+    fn retry_after_interruption_still_notices_a_new_revision_with_the_same_status() {
+        let db = before();
+        mission(&db, "news", "active", "Write the news.", daily());
+        moved(&db);
+        // Resume and pause on 0.7.85. Only the revision differs.
+        sql(
+            &db,
+            "UPDATE mission_records SET data=json_set(data,'$.mission.revision',6)",
+            &[],
+        );
+        sql(
+            &db,
+            "CREATE TRIGGER interrupt BEFORE INSERT ON _vapor_mission_imports
+                  BEGIN SELECT raise(ABORT,'interrupted'); END",
+            &[],
+        );
+        assert!(db.move_old_missions(HOST, None, NOW).is_err());
+        assert!(open_items(&db).is_empty());
+        sql(&db, "DROP TRIGGER interrupt", &[]);
+        moved(&db);
+        assert_eq!(get(&db, "news").mission.status, Status::Paused);
+        assert_eq!(open_items(&db).len(), 1);
+    }
+
+    #[test]
+    fn an_old_edit_pauses_once_and_never_overwrites_the_new_brief() {
+        for has_revision in [true, false] {
+            let db = before();
+            mission(&db, "news", "active", "Write the news.", daily());
+            if !has_revision {
+                sql(
+                    &db,
+                    "UPDATE mission_records SET data=json_remove(data,'$.mission.revision')",
+                    &[],
+                );
+            }
+            moved(&db);
+            moved(&db);
+            assert_eq!(get(&db, "news").mission.status, Status::Active);
+            sql(
+                &db,
+                "UPDATE mission_records SET data=json_set(data,
+                '$.mission.brief.instructions','Read the news.')",
+                &[],
+            );
+            if has_revision {
+                sql(
+                    &db,
+                    "UPDATE mission_records SET data=json_set(data,'$.mission.revision',5)",
+                    &[],
+                );
+            }
+            moved(&db);
+            let paused = get(&db, "news").mission;
+            assert_eq!((paused.status, paused.check_at), (Status::Paused, None));
+            assert_eq!(paused.brief, "Write the news.");
+            let items = open_items(&db);
+            assert_eq!(items.len(), 1);
+            assert!(items[0].content.body.as_deref().unwrap().contains("brief"));
+            db.set_mission(HOST, "news", MissionAct::Resume, NOW)
+                .unwrap();
+            moved(&db);
+            assert_eq!(get(&db, "news").mission.status, Status::Active);
+            assert_eq!(open_items(&db), items);
+        }
+    }
+
+    #[test]
+    fn a_daily_mission_waits_for_review_when_its_spare_capacity_limits_are_gone() {
+        let db = before();
+        mission(&db, "news", "active", "Write the news.", daily());
+        sql(
+            &db,
+            "UPDATE mission_records SET data=json_set(data,'$.mission.brief.spare_capacity',
+            json_object('interactive_reserve_microfuel',20000000,'within_secs',3600))",
+            &[],
+        );
+        moved(&db);
+        let m = get(&db, "news").mission;
+        assert_eq!((m.status, m.check_at), (Status::Paused, None));
+        assert_eq!(manager(&db, "news")["check_at"], Value::Null);
+        let items = open_items(&db);
+        assert_eq!(items.len(), 1);
+        let body = items[0].content.body.as_deref().unwrap();
+        assert!(body.contains("reserve") && body.contains("reset"), "{body}");
+        db.set_mission(HOST, "news", MissionAct::Resume, NOW)
+            .unwrap();
+        moved(&db);
+        assert_eq!(get(&db, "news").mission.status, Status::Active);
+    }
+
+    #[test]
+    fn an_answer_during_rollback_reaches_the_manager_once_per_question() {
+        let db = before();
+        mission(&db, "news", "active", "Write the news.", daily());
+        moved(&db);
+        ask_day(&db, "first");
+        ask_day(&db, "second");
+        let items = open_items(&db);
+        assert_eq!(items.len(), 2);
+        // The old daemon resolves the shared notification without writing the new log.
+        let end = Resolution {
+            reason: Reason::Answered,
+            action: Some("reply".into()),
+            value: None,
+            text: Some("Friday.".into()),
+            at: Timestamp::from_millis((NOW + 1) * 1000),
+        };
+        sql(
+            &db,
+            "UPDATE notifications SET state='resolved',resolution=?1,changed=?2",
+            &[
+                serde_json::to_string(&end).unwrap().into(),
+                end.at.millis().into(),
+            ],
+        );
+        moved(&db);
+        moved(&db);
+        let unread = db.managed_mission("news").unwrap().unwrap().unread;
+        assert_eq!(unread.len(), 2);
+        assert!(
+            unread
+                .iter()
+                .all(|e| e.text == "Which day?\n\nAnswer: Friday.")
+        );
+        // The manager sees the answer. The log keeps the notification ID.
+        let log = get(&db, "news").log;
+        for item in items {
+            let line = log
+                .iter()
+                .find(|e| e.key.as_ref() == Some(&item.id))
+                .unwrap();
+            assert_eq!(line.at, NOW + 1);
+        }
+    }
+}
