@@ -502,6 +502,24 @@ mod unix_e2e {
         .unwrap();
     }
 
+    /// What the person told Codex about `folder` on the login with this profile, in Codex's own
+    /// settings.
+    fn codex_keeps(profile: &Path, folder: &Path, level: &str) {
+        fs::create_dir_all(profile).unwrap();
+        let settings = format!(
+            "model = \"gpt-6.3-astra\"\n\n[projects.\"{}\"]\ntrust_level = \"{level}\"\n",
+            folder.display()
+        );
+        fs::write(profile.join("config.toml"), settings).unwrap();
+    }
+
+    /// Codex's question about `folder`.
+    fn codex_folder_question(folder: &Path) -> String {
+        let frame = samples::CODEX_FOLDER_QUESTION;
+        assert!(frame.contains(samples::FOLDER));
+        frame.replace(samples::FOLDER, &folder.to_string_lossy())
+    }
+
     /// A mock Claude Code that asks `question` the way the real client does: the pointer
     /// starts on "No, exit" and moves only when an arrow key arrives. It records the exact
     /// keys it was sent, then runs `after`.
@@ -723,6 +741,12 @@ esac
         });
     }
 
+    // The person may have said no to a question about trust. The new release has to know that,
+    // because the next login's client asks again.
+    fn real_pty_a_newer_release_learns_that_a_question_could_be_declined() {
+        release_handover(Release::Told(r#"s/"declinable":true/$&/"#));
+    }
+
     // Once Vapor lists the login again, the session finds the client's records.
     fn real_pty_a_moved_session_looks_for_its_login_again() {
         release_handover(Release::Bare {
@@ -785,6 +809,8 @@ esac
         Bare {
             login_returns: bool,
         },
+        /// The client first asks what the person can decline, and the message has to say so.
+        Told(&'static str),
         /// This change to the message leaves it without the client.
         Fails(&'static str),
     }
@@ -828,8 +854,15 @@ exec perl -e '
                 r#"s/"config_dir":"[^"]*",//"#,
                 "no-such-command --approvals",
             ),
-            Release::Fails(change) => stand_in(change, r#""$@""#),
+            Release::Told(change) | Release::Fails(change) => stand_in(change, r#""$@""#),
         };
+        let asks = matches!(release, Release::Told(_));
+        if asks {
+            let first = samples::CODEX_FOLDER_QUESTION;
+            let restricted = first.replace("Trust and continue", "Open restricted");
+            assert_ne!(restricted, first);
+            fs::write(home.join("asks"), restricted).unwrap();
+        }
         let idle = frame_file(&home, "idle", samples::CODEX_IDLE);
         // A WINCH trap can interrupt /bin/sh's read on macOS and drop the
         // last character. Keep the bytes across redraws, including a short read.
@@ -838,6 +871,10 @@ exec perl -e '
             &format!(
                 r#"#!/bin/sh
 stty -echo || exit 2
+if [ -e "$HOME/asks" ]; then
+  cat "$HOME/asks"
+  IFS= read -r answer || exit 5
+fi
 exec perl -e '
   use IO::Select;
   $| = 1;
@@ -924,6 +961,11 @@ exec perl -e '
         drop(cmd);
         drop(pair.slave);
         let shell = terminal();
+        let mut keys = pair.master.take_writer().unwrap();
+        if asks {
+            wait_for("\x1b]7501;state=blocked", 0);
+            keys.write_all(b"\r").unwrap();
+        }
         wait_for(" ready\r", 0);
         let pid = shown()
             .split_once("pid=")
@@ -946,7 +988,6 @@ exec perl -e '
         // The new copy makes the client draw everything once it holds the terminal: one row
         // smaller, then at the size of the terminal.
         wait_for("REDRAW 24\r", 0);
-        let mut keys = pair.master.take_writer().unwrap();
         keys.write_all(b"hello\r").unwrap();
         wait_for(&format!("GOT:hello pid={pid}\r"), 0);
         if let Release::Bare {
@@ -5431,7 +5472,18 @@ perl -0777 -MIO::Select -e '
     fn real_pty_a_move_leaves_a_repository_that_no_login_trusts() {
         let dir = unique_temp_dir("trust-nobody");
         let (root, below, _) = repository(&dir);
-        leaves_the_replacements_question(&dir, &below, &claude_repository_question(&root, None));
+        let question = claude_repository_question(&root, None);
+        leaves_the_replacements_question(&dir, ProviderKind::Claude, &below, &question);
+    }
+
+    /// Codex keeps a no on the login where the person gave it. The next login knows nothing of
+    /// it and asks again.
+    fn real_pty_a_move_leaves_a_folder_declined_on_another_codex_login() {
+        let dir = unique_temp_dir("trust-codex-no");
+        let folder = dir.canonicalize().unwrap();
+        codex_keeps(&dir.join("codex-a"), &folder, "untrusted");
+        let question = codex_folder_question(&folder);
+        leaves_the_replacements_question(&dir, ProviderKind::Codex, &folder, &question);
     }
 
     /// Claude Code asked again on the first login, where an earlier yes is still on record,
@@ -5444,12 +5496,21 @@ perl -0777 -MIO::Select -e '
         let again = question.replace("No, exit", "No, continue without trusting the repository");
         assert_ne!(again, question);
         fs::write(dir.join("begins"), again).unwrap();
-        leaves_the_replacements_question(&dir, &below, &question);
+        leaves_the_replacements_question(&dir, ProviderKind::Claude, &below, &question);
     }
 
     /// The first client shows `begins`, if there is such a file, until Vapor reports that it
     /// needs the person. Then it stands at its limit until Vapor reports a missed move.
-    fn leaves_the_replacements_question(dir: &Path, cwd: &Path, question: &str) {
+    fn leaves_the_replacements_question(
+        dir: &Path,
+        provider: ProviderKind,
+        cwd: &Path,
+        question: &str,
+    ) {
+        let limit = match provider {
+            ProviderKind::Codex => samples::CODEX_USAGE_LIMIT,
+            _ => samples::CLAUDE_LIMIT_MENU,
+        };
         let (first, second) = (dir.join("first"), dir.join("second"));
         let (seen, missed) = (dir.join("seen.fifo"), dir.join("missed.fifo"));
         let pressed = dir.join("pressed");
@@ -5472,7 +5533,7 @@ perl -0777 -MIO::Select -e '
                  exit 0\n",
                 begins = dir.join("begins").display(),
                 seen = seen.display(),
-                limit = frame_file(dir, "limit", samples::CLAUDE_LIMIT_MENU),
+                limit = frame_file(dir, "limit", limit),
                 missed = missed.display()
             ),
         );
@@ -5488,15 +5549,17 @@ perl -0777 -MIO::Select -e '
         );
 
         let store = LocalPoolStore::in_memory();
-        for (id, label) in [("claude:a", "Account A"), ("claude:b", "Account B")] {
-            let profile = dir.join(id.replace(':', "-"));
+        for (name, label) in [("a", "Account A"), ("b", "Account B")] {
+            let profile = dir.join(format!("{}-{name}", provider.as_str()));
             fs::create_dir_all(&profile).unwrap();
-            store
-                .upsert_account(make_claude_account(id, label, &profile))
-                .unwrap();
+            let id = format!("{}:{name}", provider.as_str());
+            let mut login = make_claude_account(&id, label, &profile);
+            login.provider = provider;
+            store.upsert_account(login).unwrap();
         }
-        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.to_string_lossy().as_ref());
+        let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-trust-left".to_string());
+        config.primer = false;
         config.pace = fast_pace();
         config.pace.needs_you_hold = Duration::from_millis(50);
         config.cols = 200;
@@ -5504,7 +5567,7 @@ perl -0777 -MIO::Select -e '
         let screen = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |account, mut spec| {
-                let script = if account.id.0 == "claude:a" {
+                let script = if account.id.0.ends_with(":a") {
                     &first
                 } else {
                     &second
@@ -5744,7 +5807,56 @@ perl -0777 -MIO::Select -e '
         let dir = unique_temp_dir("other-folder");
         let question = claude_folder_question("/srv/somewhere-else");
         let named = "Trust the folder /srv/somewhere-else?";
-        leaves_the_question_to_the_person(&dir, &dir.to_string_lossy(), &question, named);
+        leaves_the_question_to_the_person(&dir, ProviderKind::Claude, &dir, &question, named);
+    }
+
+    /// The person told Codex not to trust the folder on a login that is signed out by now.
+    fn real_pty_leaves_a_folder_declined_on_another_codex_login_and_reports_it_needs_you() {
+        let dir = unique_temp_dir("codex-no");
+        let folder = dir.canonicalize().unwrap();
+        codex_keeps(&dir.join("other"), &folder, "untrusted");
+        let question = codex_folder_question(&folder);
+        let named = format!("Trust the folder {}?", folder.display());
+        leaves_the_question_to_the_person(&dir, ProviderKind::Codex, &folder, &question, &named);
+    }
+
+    /// The pointer opens on the accepting choice. A no to another folder changes nothing.
+    fn real_pty_answers_codexs_launch_question_for_its_own_folder() {
+        let dir = unique_temp_dir("launch-codex");
+        let (folder, cfg) = (dir.canonicalize().unwrap(), dir.join("cfg"));
+        codex_keeps(&cfg, &folder.join("other"), "untrusted");
+        let script = dir.join("mock_codex.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+                 key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 printf \"\\033[2J\\033[HKEY=[%s]\\r\\n\" \"$key\"\nexit 0\n",
+                frame_file(&dir, "question", &codex_folder_question(&folder))
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut login = make_claude_account("codex:a", "Account A", &cfg);
+        login.provider = ProviderKind::Codex;
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, folder.to_string_lossy());
+        config.cols = 200;
+        config.primer = false;
+        config.pace = fast_pace();
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert!(screen.contains("KEY=[0d]"), "{screen}");
+        assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
     }
 
     /// A new session in a repository that no login trusts: its root is for the person.
@@ -5753,13 +5865,18 @@ perl -0777 -MIO::Select -e '
         let (root, below, _) = repository(&dir);
         let question = claude_repository_question(&root, None);
         let named = format!("Trust the repository {}?", root.display());
-        leaves_the_question_to_the_person(&dir, &below.to_string_lossy(), &question, &named);
+        leaves_the_question_to_the_person(&dir, ProviderKind::Claude, &below, &question, &named);
     }
 
-    fn leaves_the_question_to_the_person(dir: &Path, cwd: &str, question: &str, named: &str) {
-        let cfg = dir.join("cfg");
-        fs::create_dir_all(&cfg).unwrap();
-
+    /// The session starts on a login with the profile `cfg`. The one with the profile `other`
+    /// is signed out.
+    fn leaves_the_question_to_the_person(
+        dir: &Path,
+        provider: ProviderKind,
+        cwd: &Path,
+        question: &str,
+        named: &str,
+    ) {
         // The mock keeps the question on screen until Vapor reports that it needs the
         // person, then reports every key queued by then or sent in the next 0.1 s. A fixed
         // wait here was shorter than a loaded runner takes to report, so the session ended
@@ -5796,12 +5913,21 @@ perl -0777 -MIO::Select -e '
             .unwrap();
 
         let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
-            .unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        for (name, readiness) in [
+            ("cfg", AccountReadiness::Ready),
+            ("other", AccountReadiness::SignedOut),
+        ] {
+            let profile = dir.join(name);
+            fs::create_dir_all(&profile).unwrap();
+            let id = format!("{}:{name}", provider.as_str());
+            let mut login = make_claude_account(&id, name, &profile);
+            (login.provider, login.readiness) = (provider, readiness);
+            store.upsert_account(login).unwrap();
+        }
+        let mut config = RunnerConfig::new(provider, cwd.to_string_lossy());
         config.session_id = SessionId("e2e-other-1".to_string());
         config.cols = 200;
+        config.primer = false;
         config.pace = fast_pace();
         config.pace.needs_you_hold = Duration::from_millis(50);
 
@@ -12974,6 +13100,7 @@ exit 8
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
+        real_pty_a_newer_release_learns_that_a_question_could_be_declined,
         real_pty_a_moved_session_looks_for_its_login_again,
         real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
         real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
@@ -12986,6 +13113,9 @@ exit 8
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_leaves_a_repository_nobody_trusts_and_reports_it_needs_you,
+        real_pty_a_move_leaves_a_folder_declined_on_another_codex_login,
+        real_pty_leaves_a_folder_declined_on_another_codex_login_and_reports_it_needs_you,
+        real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
