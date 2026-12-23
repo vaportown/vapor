@@ -271,6 +271,13 @@ mod tests {
         .place(cols, 20, &mut Scroll::default())
     }
 
+    fn shift_enter() -> Input {
+        Input::Key(Key {
+            shift: true,
+            ..Key::plain(Code::Enter)
+        })
+    }
+
     fn answers() -> Vec<Line> {
         vec![
             Line {
@@ -563,12 +570,16 @@ mod tests {
         screen.daemon(all(home.clone()), 0);
         let (col, row) = button(screen.frame(), "1 mission active");
         screen.input(Input::Tap { col, row }, 500);
+        // Show the actions, then move from Open to Pause.
         screen.input(Input::Key(Key::plain(Code::Right)), 600);
+        screen.input(Input::Key(Key::plain(Code::Right)), 700);
         let (col, row) = button(screen.frame(), "Pause");
         home.missions[0].state = MissionState::Paused;
         screen.daemon(all(home), 1_500);
         assert_eq!(button(screen.frame(), "Resume"), (col, row));
         screen.effects();
+        screen.input(shift_enter(), 1_800);
+        assert!(screen.effects().is_empty());
         screen.input(Input::Tap { col, row }, 1_899);
         assert!(screen.effects().is_empty());
         screen.input(Input::Tap { col, row }, 2_299);
@@ -638,6 +649,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    // [screen.guard]
+    #[test]
+    fn shift_enter_waits_for_the_setup_offer_like_enter() {
+        let mut home = sample::quiet();
+        home.summaries = Summaries::NotAsked;
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        screen.input_at(Input::Key(Key::plain(Code::Down)), 100, 100);
+        let frame = screen.prepare();
+        assert_eq!(frame.rows[frame.target().unwrap()].which, Which::Setup);
+        screen.shown(900);
+        screen.effects();
+
+        screen.input_at(shift_enter(), 1_400, 1_299);
+        assert!(screen.effects().is_empty());
+        // Releasing Shift between two presses doesn't make the second one count.
+        screen.input(Input::Key(Key::plain(Code::Enter)), 1_500);
+        assert!(screen.effects().is_empty());
+        screen.input(shift_enter(), 1_900);
+        assert!(matches!(
+            screen.effects().as_slice(),
+            [Effect::Ask(_, HomeRequest::Summaries { on: true })]
+        ));
+    }
+
+    #[test]
+    fn a_newline_in_the_prompt_does_not_count_as_a_first_enter() {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        screen.input(Input::Paste("first line".into()), 500);
+        screen.input(shift_enter(), 501);
+        assert_eq!(
+            screen.save(None).parts["prompt"]["field"]["text"],
+            "first line\n"
+        );
+        screen.input(Input::Key(Key::plain(Code::Enter)), 502);
+        assert!(screen.effects().contains(&Effect::Started));
     }
 
     // [screen.guard]
