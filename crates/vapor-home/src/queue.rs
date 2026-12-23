@@ -713,13 +713,7 @@ impl Queue {
                 };
                 return self.send(shown, given, home, cx);
             }
-            Choice::Later => {
-                self.later.retain(|(id, _)| *id != need.id);
-                self.later.push(version(need));
-                self.stand(self.next(cx), home, cx);
-                let need = need.id.clone();
-                return ask(HomeRequest::Later { need });
-            }
+            Choice::Later => return Did::And(self.put_off(need, home, cx)),
             Choice::Open => {
                 if let Some(session) = session(need) {
                     return ask(HomeRequest::Open {
@@ -730,6 +724,18 @@ impl Queue {
             }
         }
         Did::Done
+    }
+
+    /// The item goes behind all the others.
+    fn put_off(&mut self, need: &Need, home: &Home, cx: &Cx) -> Then {
+        if self.items(home, cx).len() < 2 {
+            return Then::Say("Nothing else needs you.".into());
+        }
+        self.later.retain(|(id, _)| *id != need.id);
+        self.later.push(version(need));
+        self.stand(self.next(cx), home, cx);
+        let need = need.id.clone();
+        Then::Ask(HomeRequest::Later { need })
     }
 
     /// The choices of an item, and the field for a written answer. `here` is whether the
@@ -1074,6 +1080,12 @@ impl Part for Queue {
         if key.ctrl || key.alt {
             return Did::Pass;
         }
+        if let Code::Char('l' | 'L') = key.code {
+            let then = self.put_off(need, home, cx);
+            // The next letter can be part of the same word, so it can't go into a field.
+            self.writing = false;
+            return Did::Letter(Some(then));
+        }
         let last = shown.choices.len() - 1;
         let to = |on| (Some(on), false);
         match (key.code, self.reads(&shown, cx)) {
@@ -1105,6 +1117,12 @@ impl Part for Queue {
             _ => return Did::Pass,
         }
         Did::Done
+    }
+
+    fn take_back(&mut self, asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
+        if let Some(HomeRequest::Later { need }) = asked {
+            self.later.retain(|(id, _)| id != need);
+        }
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
