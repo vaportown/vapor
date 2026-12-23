@@ -139,7 +139,10 @@ async fn sign_in(state: &DaemonState, title: String, login: String) -> Result<()
             group: OurGroup::Sessions,
             title,
             folder: state.effective_home_dir().to_string_lossy().into_owned(),
-            command: state.rex_client().vapor_command(&command),
+            command: state
+                .rex_client()
+                .try_vapor_command(&command)
+                .map_err(|why| No::new(Refusal::Failed, why))?,
             instead: None,
             closes: Closes::AfterSuccess,
         };
@@ -300,6 +303,30 @@ mod tests {
         assert_eq!(opens.next().unwrap()["key"], opens.next().unwrap()["key"]);
         assert!(opens.next().is_none());
         assert!(!asked.iter().any(|ask| ask["run"] == "focus"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_program_refuses_sign_in_and_the_screen_before_asking_rex() {
+        struct Missing;
+        impl crate::rex_client::RexClient for Missing {
+            fn try_vapor_command(&self, _: &[&str]) -> Result<Vec<String>, &'static str> {
+                Err("Run vapor update.")
+            }
+        }
+        let fake = FakeRex::new();
+        let connected = fake.daemon();
+        let rex = fake.serve(groups(), willing);
+        until(&connected, Rex::Connected).await;
+        let state = connected
+            .clone()
+            .with_rex_client(std::sync::Arc::new(Missing));
+        let no = No::new(Refusal::Failed, "Run vapor update.");
+        assert_eq!(
+            sign_in(&state, "Sign in".into(), "claude".into()).await,
+            Err(no.clone())
+        );
+        assert_eq!(rex_link::show(&state, None).await, Err(no));
+        assert!(rex.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

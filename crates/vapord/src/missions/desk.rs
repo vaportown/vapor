@@ -596,6 +596,10 @@ impl Desk {
             Ok(session) => news(key, Pane::Asked(session)),
             // Nothing is wrong with this pane. Rex went away, and may come back.
             Err(No(Refusal::Rex, _)) if !self.hands.rex() => News::Again,
+            // The worker hasn't run. An update or a restart can make the wrapper available.
+            Err(No(Refusal::Failed, why)) if crate::rex_client::program_unavailable(&why) => {
+                news(key, Pane::Later(why))
+            }
             Err(No(Refusal::UsedUp | Refusal::SignedOut, why)) => news(key, Pane::Later(why)),
             Err(No(_, why)) => news(key, Pane::Never(why)),
         };

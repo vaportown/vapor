@@ -12,6 +12,7 @@
 //!
 //! The per-provider modules hold the rules.
 
+use crate::claude_screen::ClaudeLimitNotice;
 pub use crate::claude_screen::{LimitMenu, LimitedModel};
 use crate::screen::VtScreen;
 use crate::{antigravity_screen, claude_screen, codex_screen};
@@ -175,7 +176,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     // Claude's reset timer says "esc to cancel". Only rows below its live
     // editor can be choices, even if the conversation contains a numbered list.
     let lines = match claude_screen::composer_with_status(lines) {
-        Some((editor, status)) if editor.limit_notice => status,
+        Some((editor, status)) if editor.limit_notice.is_some() => status,
         _ => lines,
     };
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
@@ -334,7 +335,7 @@ pub fn has_empty_working_composer_lines(
             claude_screen::folder_question(lines, columns).is_none()
                 && claude_screen::composer(lines).is_some_and(|c| {
                     c.working
-                        && !c.limit_notice
+                        && c.limit_notice.is_none()
                         && (c.empty || (cursor.is_some() && c.placeholder == cursor))
                 })
         }
@@ -372,12 +373,15 @@ fn prompt_echo_inner(
             (&main.0, main.1, &['›', '»'])
         }
         ProviderKind::ClaudeCode => {
+            let editor = claude_screen::composer(&lines)?;
+            if editor.empty || editor.placeholder.is_some() {
+                return None;
+            }
             let draft_ok = if allow_working {
-                claude_screen::folder_question(&lines, Some(screen.cols())).is_none()
-                    && claude_screen::composer(&lines)
-                        .is_some_and(|c| !c.empty && c.placeholder.is_none() && !c.limit_notice)
+                editor.limit_notice.is_none()
+                    && claude_screen::folder_question(&lines, Some(screen.cols())).is_none()
             } else {
-                shows_draft_lines(provider, &lines)
+                !editor.working && editor.limit_notice != Some(ClaudeLimitNotice::UsageCredits)
             };
             if !draft_ok {
                 return None;
@@ -544,7 +548,7 @@ pub fn classify_claude_code_lines(lines: &[String]) -> ClaudeCodeState {
 /// - `EmptyInputBox`: the composer is empty, or holds one of the client's own placeholders
 ///   with the cursor on its first letter, where the client keeps it.
 /// - `LimitDialog`: with no composer on screen, the screen ends in the client's limit menu.
-/// - `Unknown`: anything else, a typed draft included.
+/// - `Unknown`: anything else, including a draft or a credit notice without a running turn.
 fn claude_code_state(
     lines: &[String],
     columns: Option<usize>,
@@ -560,10 +564,12 @@ fn claude_code_state(
     match composer {
         Some(composer) if composer.working => ClaudeCodeState::Working,
         // A draft under the notice keeps the screen unknown: a move would discard it.
-        Some(composer) if composer.limit_notice && empty => ClaudeCodeState::ClientResetWait,
-        Some(composer) if composer.limit_notice => ClaudeCodeState::Unknown,
-        Some(_) if empty => ClaudeCodeState::EmptyInputBox,
-        Some(_) => ClaudeCodeState::Unknown,
+        Some(_) if !empty => ClaudeCodeState::Unknown,
+        Some(composer) => match composer.limit_notice {
+            Some(ClaudeLimitNotice::Refusal) => ClaudeCodeState::ClientResetWait,
+            Some(ClaudeLimitNotice::UsageCredits) => ClaudeCodeState::Unknown,
+            None => ClaudeCodeState::EmptyInputBox,
+        },
         None if claude_screen::model_limit_menu(lines)
             || claude_screen::legacy_limit_menu(lines) =>
         {
