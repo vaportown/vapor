@@ -264,7 +264,7 @@ async fn a_session_whose_program_still_runs_isnt_opened_twice() {
     let mut task = working(&state);
     task.facets.insert(ENDED.into(), json!(Ended::Closed));
     state.hold_tasks().upsert(task);
-    let rex = fake.serve(groups(), willing);
+    let rex = fake.serve(json!([groups()[1]]), willing);
     until(&state, Rex::Connected).await;
     // Rex keeps the program of a closed pane for a minute.
     assert!(mission_receipts::claim(
