@@ -31,7 +31,7 @@ use vapor_providers::model_cache::{self, Lists, Offer};
 use vapor_telemetry::fsutil::write_private_atomic;
 
 /// OpenCode has no login record. Its wrapper uses this name too.
-const OPENCODE: &str = "opencode";
+pub(super) const OPENCODE: &str = "opencode";
 
 /// How often to look for a login whose list is old, or that is new.
 const LOOK: Duration = Duration::from_secs(60);

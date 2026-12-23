@@ -555,6 +555,27 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }
 
+// [sessions.reopen]
+#[tokio::test]
+async fn an_opencode_session_started_by_hand_opens_again_in_opencode() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    task.state = TaskState::Exited;
+    task.provider = ProviderKind::Claude;
+    task.account_id = Some(AccountId("opencode".into()));
+    state.hold_tasks().upsert(task);
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    reopen(&state, "one", "again", None).await.unwrap();
+    let asked = rex.lock().unwrap().clone();
+    let command = opens(&asked)[0]["command"].to_string();
+    assert!(
+        command.contains("\"opencode\",\"--task\",\"one\""),
+        "{command}"
+    );
+}
+
 // [sessions.options]
 #[tokio::test]
 async fn an_older_session_uses_current_settings_unless_the_person_turned_approvals_off() {
