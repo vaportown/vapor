@@ -7,12 +7,48 @@
 
 use super::PtySessionRunner;
 use super::running::Kept;
-use vapor_core::contracts::PoolTransport;
+use portable_pty::CommandBuilder;
+use vapor_core::contracts::{PoolTransport, SpawnSpec};
 use vapor_core::strength;
-use vapor_proto::AccountRecord;
 use vapor_proto::dispatch::Started;
 use vapor_proto::settings::Quality;
+use vapor_proto::{AccountRecord, ProviderKind};
+use vapor_providers::claude_payer;
 use vapor_providers::model_cache::{self, Lists};
+
+/// The login pays for a session, and its options name the level. Claude Code would prefer what
+/// the shell says about either. Returns what to tell the person.
+pub(super) fn nothing_else_decides(
+    cmd: &mut CommandBuilder,
+    spec: &SpawnSpec,
+    provider: ProviderKind,
+) -> Option<&'static str> {
+    if provider != ProviderKind::Claude {
+        return None;
+    }
+    let mut options = spec.argv.iter().take_while(|arg| *arg != "--");
+    // Without an option the shell's level counts, and the client's record says which it was.
+    if options.any(|arg| arg == "--effort" || arg.starts_with("--effort=")) {
+        cmd.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
+    }
+    let keys = claude_payer::left_out(|name| cmd.get_env(name).map(Into::into));
+    if keys.is_empty() {
+        return None;
+    }
+    for (name, _) in &keys {
+        cmd.env_remove(name);
+    }
+    // If the script can't be written, the agent's commands go without the keys too.
+    let file = cmd.get_env("CLAUDE_ENV_FILE").map(Into::into);
+    if let Some(state) = vapor_os::paths::state_dir()
+        && let Ok(vars) = claude_payer::for_commands(&keys, file, &state)
+    {
+        for (name, value) in vars {
+            cmd.env(name, value);
+        }
+    }
+    Some(claude_payer::NOTICE)
+}
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// What the session last ran in its own client, else what it was started with. Nothing

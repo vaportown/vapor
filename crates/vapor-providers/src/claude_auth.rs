@@ -129,6 +129,10 @@ fn ask(
         Some(name) => cmd.env(FOLDER, name),
         None => cmd.env_remove(FOLDER),
     };
+    // With a key in the environment, it answers for the key.
+    for (name, _) in crate::claude_payer::left_out(|name| std::env::var_os(name)) {
+        cmd.env_remove(name);
+    }
     let (exit, bytes) = crate::native_output::read(cmd, timeout, 65536).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     if let Some(folder) = folder

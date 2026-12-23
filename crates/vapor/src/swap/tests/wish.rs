@@ -624,3 +624,72 @@ fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() 
         }
     }
 }
+
+/// Claude Code prefers each of these to the login in its folder, and the level in the shell to
+/// the one that its options name. The commands that the agent runs have all of them.
+#[test]
+fn a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it() {
+    const TEST: &str =
+        "swap::tests::wish::a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it";
+    const CHILD: &str = "VAPOR_TEST_SHELL_KEYS";
+    const SAY: &str = r#"printf '%s:%s,%s,%s,%s,%s;\r\n' "$1" "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-none}" "${CLAUDE_CODE_OAUTH_TOKEN-none}" "${CLAUDE_CODE_EFFORT_LEVEL-none}" "${FROM_OWN-none}""#;
+    if std::env::var_os(CHILD).is_none() {
+        for (service, client) in [
+            ("https://api.anthropic.com", "none,none,none,none,none"),
+            // The person chose who pays, so everything stays as it is.
+            ("https://gateway.example", "key,token,login,none,none"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let own = home.path().join("own.sh");
+            fs::write(&own, "export FROM_OWN=yes\n").unwrap();
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+                .env("HOME", home.path())
+                .env("ANTHROPIC_API_KEY", "key")
+                .env("ANTHROPIC_AUTH_TOKEN", "token")
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "login")
+                .env("ANTHROPIC_BASE_URL", service)
+                .env("CLAUDE_CODE_EFFORT_LEVEL", "low")
+                .env("CLAUDE_ENV_FILE", &own)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            assert!(ended.status.success(), "{said}");
+            assert!(said.contains(&format!("CLIENT:{client};")), "{said}");
+            assert!(said.contains("COMMAND:key,token,login,none,yes;"), "{said}");
+            let told = said.contains(vapor_providers::claude_payer::NOTICE);
+            assert_eq!(told, client.starts_with("none"), "{said}");
+        }
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    write_script(
+        &home.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+    echo '{{"loggedIn":true,"authMethod":"claude.ai","email":"ann@example.com"}}'
+    exit 0
+fi
+say() {{ {SAY}; }}
+say CLIENT
+. "$CLAUDE_ENV_FILE"
+say COMMAND
+"#
+        ),
+    );
+    let store = LocalPoolStore::in_memory();
+    store
+        .upsert_account(login(&home, ProviderKind::Claude, "one"))
+        .unwrap();
+    let mut config = RunnerConfig::new(ProviderKind::Claude, home.to_string_lossy());
+    config.extra_args = words("--effort max");
+    let out = BufWriter::default();
+    PtySessionRunner::new(config, store)
+        .run_with_writer(out.clone(), None)
+        .unwrap();
+    println!("{}", out.text());
+}
