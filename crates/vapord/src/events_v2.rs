@@ -962,8 +962,6 @@ async fn meta(
             "history-auto-summaries-v1",
             "history-auto-summaries-v2",
             "routing-review-v1",
-            vapor_proto::rex_grid::FEATURE,
-            vapor_proto::rex_grid::MOVE_FEATURE,
         ] {
             let levels = if name == vapor_proto::session_approval::FEATURE {
                 vec![
