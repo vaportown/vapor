@@ -33,7 +33,7 @@ const VERB: usize = 8;
 /// The times of chapters do the same in a preview with this many columns.
 const TIME: usize = 9;
 const WIDE: u16 = 60;
-/// Cells for the age of a session or the day it was closed, with a space before it.
+/// Cells for the age of a session, or for the time or the day it was closed, with a space before.
 const AGE: usize = 8;
 /// Rows of a command, or of what the person asked. The session itself has the rest.
 const LONG: usize = 6;
@@ -371,8 +371,9 @@ pub(crate) fn start(text: &str, width: usize, most: usize) -> Vec<String> {
 fn begin(text: &str, width: usize, most: usize, hang: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     for paragraph in text.lines().filter(|line| !line.trim().is_empty()) {
-        // An agent can write a page without a break, and nobody sees more of it than this.
-        let near: String = paragraph.chars().take(width * (most + 1)).collect();
+        // An agent can write a page without a break, and nobody sees more of it than this. A
+        // letter with marks takes one cell and has up to four characters.
+        let near: String = paragraph.chars().take(4 * width * (most + 1)).collect();
         for row in wrap(&near, width, hang) {
             if rows.len() == most {
                 if let Some(last) = rows.last_mut() {

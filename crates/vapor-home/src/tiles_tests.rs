@@ -511,6 +511,19 @@ fn any_moment() -> impl Strategy<Value = Moment> {
     })
 }
 
+#[test]
+fn a_text_never_ends_early_without_a_sign() {
+    // Arabic with its vowels, and a letter that macOS writes as three characters.
+    for word in [
+        "long ",
+        "\u{627}\u{62e}\u{652}\u{62a}\u{650}\u{628}\u{64e} ",
+        "e\u{302}\u{309}m ",
+    ] {
+        let rows = start(&word.repeat(60), 20, 3);
+        assert_eq!((rows.len(), rows[2].ends_with('…')), (3, true), "{rows:?}");
+    }
+}
+
 proptest! {
     #[test]
     fn any_record_fits(
