@@ -308,6 +308,7 @@ async fn the_screen_hears_in_which_folder_vapor_was_typed_also_without_rex() {
 #[tokio::test(start_paused = true)]
 async fn a_prompt_for_a_mission_becomes_its_brief() {
     let place = Place::new();
+    let folder = place.0.path().to_string_lossy();
     let prompt = "Keep the tests green.\nAsk before a release.";
     let start = HomeRequest::Start {
         key: "one".into(),
@@ -315,7 +316,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
         choice: Choice {
             target: Target::Mission,
             effort: None,
-            folder: Some("/src/api".into()),
+            folder: Some(folder.clone().into()),
         },
     };
     let reply = carry_out(&place.1, start).await;
@@ -323,7 +324,7 @@ async fn a_prompt_for_a_mission_becomes_its_brief() {
     let [mission] = &missions[..] else {
         panic!("{reply:?} left {} missions", missions.len());
     };
-    assert_eq!((&*mission.brief, &*mission.folder), (prompt, "/src/api"));
+    assert_eq!((&*mission.brief, &*mission.folder), (prompt, &*folder));
     let id = mission.id.clone();
     assert_eq!(reply, HomeReply::Started { id });
 }
