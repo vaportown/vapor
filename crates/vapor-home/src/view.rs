@@ -34,14 +34,19 @@ pub enum Tone {
     Name,
     /// Labels, ages, and anything that can wait.
     Dim,
-    /// A word in the choice line that differs from the default.
+    /// What works, has passed, or is ready: `✓`, `ready`, `100%`. Green.
+    Good,
+    /// What runs low, waits, or counts down: under a quarter left, a login on hold. Amber.
+    Caution,
+    /// A choice that differs from the default. Amber as well.
     Changed,
-    /// The highlighted answer, model, or effort. Give every answer one space on each side,
-    /// highlighted or not: the padding is part of the pill, and the words never move.
+    /// The highlighted answer, model, or effort: dark words on orange. Give every answer one
+    /// space on each side, highlighted or not: the padding is part of the pill, and the words
+    /// never move.
     On,
     /// Text that matched a search.
     Match,
-    /// Something runs. A piece that is only `●` in this tone breathes.
+    /// Something runs. Green, and a piece that is only `●` in this tone breathes.
     Working,
     /// Something has stopped, and only the person can get it going again. This is red, and
     /// nothing else is: what goes on by itself, such as at the next reset, is dim.
@@ -70,50 +75,6 @@ pub enum Ground {
     Soft,
     /// The same with a little red, for what waits for an answer.
     Alarm,
-}
-
-/// What a row draws of a card, which is a hairline around rows that belong together, such as
-/// the prompt and its list of models. Words in a card stand under the words outside of it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Card {
-    #[default]
-    None,
-    Top,
-    /// A row between the hairlines, with one at each end.
-    Side,
-    /// The hairline between two groups of rows.
-    Rule,
-    End,
-}
-
-impl Card {
-    /// The least cells between the margins for a frame, which a pane of 34 columns has. In a
-    /// narrower one, the words need the cells of the hairlines.
-    pub const LEAST: u16 = 31;
-
-    /// What a row draws in a column of this width.
-    #[must_use]
-    pub const fn within(self, width: u16) -> Self {
-        if width < Self::LEAST {
-            Self::None
-        } else {
-            self
-        }
-    }
-
-    /// It runs across the card, with words on it.
-    pub const fn is_line(self) -> bool {
-        matches!(self, Self::Top | Self::Rule | Self::End)
-    }
-
-    /// The cells for words where a row outside of a card has this many.
-    pub const fn room(self, width: u16) -> u16 {
-        match self.within(width) {
-            Self::None => width,
-            Self::Side => width - 1,
-            Self::Top | Self::Rule | Self::End => width - 3,
-        }
-    }
 }
 
 /// How the screen draws a row that it makes itself. A part returns a [`Head`] and a [`Foot`]
@@ -270,7 +231,6 @@ pub struct Line {
     /// In the preview it begins two cells before words with an indent of 2, and in a tile one
     /// cell before them. It ends at the right margin.
     pub ground: Ground,
-    pub card: Card,
     pub form: Form,
     /// The heading belongs to the part with the highlight.
     pub lit: bool,
@@ -297,12 +257,6 @@ impl Line {
     #[must_use]
     pub fn right(mut self, right: Vec<Piece>) -> Self {
         self.right = right;
-        self
-    }
-
-    #[must_use]
-    pub const fn card(mut self, card: Card) -> Self {
-        self.card = card;
         self
     }
 
