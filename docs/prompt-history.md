@@ -9,9 +9,11 @@ vapor sessions
 
 Use `vapor search "installer rollback" --project demo` to narrow the JSON results to one project.
 
-Run `vapor` in Rex to open the screen, then press Ctrl+F to search. Tab cycles through all, working, done, and closed sessions, skipping empty lists. With an empty search, press Shift+Tab to switch between Rex order and the latest updates first.
+Run `vapor` in Rex to open the screen. Press Ctrl+F to search, or `/` while a session has the highlight. Tab cycles through all, working, done, and closed sessions, skipping empty lists. With an empty search, press Shift+Tab to switch between Rex order and the latest updates first.
 
-Press Enter on a session to open its pane. If it has no saved conversation, select it in Closed and press Enter to put its request back in the prompt. Check the request, client, and folder before pressing Enter again to start it. `vapor sessions resume <id>` requires a saved conversation.
+At an empty prompt, press Up to bring back a prompt that you sent from this screen. Up again goes further back, and Down returns to newer ones and to the empty prompt. Enter starts it with the model in the heading.
+
+Press Enter on a session to open its pane. If it has no saved conversation, press Tab until the list shows the closed sessions, select it, and press Enter to put its request back in the prompt. Check the request, client, and folder before pressing Enter again to start it. `vapor sessions resume <id>` requires a saved conversation.
 
 A session that you start by hand takes its title from the first line of your first request, with keys and passwords removed. Its client’s own title or its first chapter replaces it. A name that you give the session stays.
 

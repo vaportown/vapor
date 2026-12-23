@@ -276,14 +276,18 @@ mod tests {
         FromDaemon::Event(HomeEvent::All(Box::new(home)))
     }
 
-    /// A tap on the first of these words.
+    /// A tap on the first of these words, which can stand in more than one piece.
     fn on(frame: &Frame, words: &str) -> Option<Input> {
-        let says = |spot: &&Spot| match &spot.what {
-            What::Words(text, _) => text.as_str().contains(words),
-            _ => false,
+        let says = |spots: &[Spot]| {
+            let text = spots.iter().filter_map(|spot| match &spot.what {
+                What::Words(text, _) => Some(text.as_str()),
+                _ => None,
+            });
+            text.collect::<String>().contains(words)
         };
         frame.rows.iter().find_map(|row| {
-            let col = row.spots.iter().find(says)?.x;
+            let mut from = (0..row.spots.len()).rev();
+            let col = row.spots[from.find(|at| says(&row.spots[*at..]))?].x;
             Some(Input::Tap { col, row: row.y })
         })
     }
@@ -591,6 +595,8 @@ mod tests {
         ] {
             let mut home = sample::morning(0);
             home.sessions.truncate(1);
+            // The row that leads to these would keep the highlight in the list.
+            home.recently_closed = 0;
             let mut screen = Screen::new(parts(), None, None);
             screen.clock(sample::NOW, 0);
             screen.resize(220, 24);

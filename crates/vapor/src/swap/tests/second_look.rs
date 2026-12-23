@@ -301,6 +301,9 @@ fn only_personal_input_or_a_new_question_can_take_the_editor() {
             client.screen = VtScreen::new(24, 54, SCREEN_SCROLLBACK);
         }
         client.draw(frame.as_bytes());
+        // A background workflow says on that it works.
+        assert!(is_limit_state(ScreenView::read(&client).classification).is_some());
+        client.draw(b"\x1b]7501;state=working:id=workflow\x07");
         let router = InputRouter::new(Arc::clone(&client.writer));
         let before = router.typing();
         router.forward(b"\x1b[I\x1b[8;24;80t\x1b[3;2R\x1b]11;rgb:0000/0000/0000\x07");
