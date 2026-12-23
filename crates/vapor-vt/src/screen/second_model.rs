@@ -408,7 +408,10 @@ impl Second {
             b'h' | b'l' if number(0) == 4 => self.inserts = last == b'h',
             b'b' => {
                 if let Some((text, columns)) = self.last {
-                    for _ in 0..n.min(height * width) {
+                    let room = width - col - usize::from(self.full);
+                    self.disputed |= n > room;
+                    let most = if self.tmux { room } else { height * width };
+                    for _ in 0..n.min(most) {
                         self.text(text, columns);
                     }
                 }

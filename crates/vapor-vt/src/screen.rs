@@ -874,6 +874,11 @@ impl VtScreen {
             b'Z' => self.go_to_tab(self.cursor_col.div_ceil(8).saturating_sub(n)),
             b'b' => {
                 if let Some(ch) = self.last_char {
+                    // One terminal stops at the end of the row, and another goes on below it.
+                    if n + self.cursor_col + usize::from(self.wrap_pending) > self.cols {
+                        self.drift = self.cols;
+                        self.lost |= self.wraps;
+                    }
                     for _ in 0..n.min(self.rows * self.cols) {
                         self.put_char(ch);
                     }
@@ -1118,6 +1123,11 @@ impl VtScreen {
     fn put_char(&mut self, ch: char) {
         let (place, slack) = self.cluster.add(ch);
         self.drift += slack;
+        if let Place::Own(columns @ 1..) | Place::Joins(columns @ 1..) = place {
+            // The cursor can already be in the next row.
+            let end = self.cursor_col + usize::from(self.wrap_pending) + columns;
+            self.lost |= self.wraps && self.drift > 0 && end + self.drift > self.cols;
+        }
         match place {
             Place::Own(columns) => {
                 self.last_char = Some(ch);
@@ -1144,7 +1154,6 @@ impl VtScreen {
     /// edge while the terminal doesn't wrap.
     fn make_room(&mut self, columns: usize) {
         let end = self.cursor_col + usize::from(self.wrap_pending) + columns;
-        self.lost |= self.wraps && self.drift > 0 && end + self.drift > self.cols;
         if end <= self.cols {
             return;
         }
@@ -1742,6 +1751,8 @@ mod tests {
             ("\x1b[1;8H🫩", TOP),
             ("\x1b[1;9H🫩", [true; 3]),
             ("\x1b[?7l\x1b[1;9H🫩", TOP),
+            ("-\x1b[8b", [false; 3]),
+            ("-\x1b[9b", [true; 3]),
             ("\x1b[1;9H🫩\x1b[2J\rX\x1b[2K", [true; 3]),
             ("\x1b[1;9H🫩\x1b[2J\x1b[2;1HX", [false; 3]),
         ] {
