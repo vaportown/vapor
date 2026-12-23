@@ -259,9 +259,11 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
         screen.resize(80, ROWS);
         let home = HomeEvent::All(Box::new(home.clone()));
         screen.daemon(FromDaemon::Event(home), 0);
+        screen.frame();
         let mut ms = 1_000;
         for code in keys {
             screen.input(Input::Key(Key::plain(*code)), ms);
+            screen.frame();
             ms += 1_000;
         }
         screen.effects();
