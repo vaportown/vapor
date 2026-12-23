@@ -700,6 +700,8 @@ struct LivePty {
     screen_digest: u64,
     /// The screen epoch at which `screen_digest` was last computed.
     digest_epoch: u64,
+    /// The person put a draft aside in Claude, and hasn't sent it since. It is lost with the client.
+    draft_aside: bool,
     /// Whether this client has started reporting native status.
     native_status: bool,
     /// Status frames can arrive without changing a terminal cell.
@@ -1186,6 +1188,7 @@ impl LivePty {
             approval_progress: None,
             screen_digest: 0,
             digest_epoch: 0,
+            draft_aside: false,
             native_status: false,
             report_epoch: 0,
             progress_seq: 0,
@@ -1524,6 +1527,7 @@ impl LivePty {
             }
             let event = self.screen.feed_next(&mut remaining);
             if synchronized && self.screen.frame_complete() && !remaining.is_empty() {
+                self.note_draft_aside();
                 observe(self);
             }
             let Some(event) = event else {
@@ -1593,6 +1597,7 @@ impl LivePty {
         let epoch = self.screen.screen_epoch();
         if epoch != self.digest_epoch {
             self.digest_epoch = epoch;
+            self.note_draft_aside();
             let digest = {
                 use std::hash::{Hash as _, Hasher as _};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1605,6 +1610,15 @@ impl LivePty {
             }
         }
         reported
+    }
+
+    /// The menu of a limit hides the editor and the words above it, so each frame counts.
+    fn note_draft_aside(&mut self) {
+        if self.provider == ProviderKind::Claude
+            && let Some(aside) = self.screen.claude_draft_put_aside()
+        {
+            self.draft_aside = aside;
+        }
     }
 
     fn supervision_status(&mut self, view: &ScreenView) -> Option<Status> {
@@ -3787,13 +3801,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let exit_code = loop {
             self.observe_limit(&active, &mut failures, park.is_some());
             let mut client_reported = false;
-            if active.redraw_restore.is_some_and(|at| Instant::now() >= at) {
-                active.redraw_restore = None;
+            if active.regains(self.size.get()) {
                 approver.withdraw_offer();
-                active.resize(self.size.get());
                 view = ScreenView::read(&active);
             }
-            let draws_again = self.look_again(&mut active, &view, &router, |client| {
+            let draws_again = self.look_again(&mut active, &view, Some(&router), |client| {
                 let parked = parked_transcript_failure.as_ref();
                 (client.provider == ProviderKind::Claude && failures.child_pid.is_some())
                     .then(|| failures.read_fresh_usage_limit(client.last_change))
@@ -4260,6 +4272,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ProviderKind::Antigravity => agy_limit.generation,
             };
             let untouched = router.can_leave_limit(active.provider)
+                && !active.draft_aside
                 && first_choice.is_none_or(|first| {
                     first == selection.generation && selection.current() && !router.has_draft()
                 });
@@ -6673,7 +6686,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn admit_replacement(
         &self,
         rep: &mut LivePty,
-        wanted: impl FnMut() -> bool,
+        mut wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
         let asks = self.config.auto_approve_folder && !self.declinable.get();
         let answerer = self.folder_answerer(asks, rep, Instant::now());
@@ -6682,7 +6695,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.admission_timeout,
             &self.approval_control,
             answerer,
-            wanted,
+            |rep, view| {
+                rep.regains(self.size.get());
+                self.look_again(rep, view, None, |_| None);
+                wanted()
+            },
         )
     }
 
@@ -12008,6 +12025,48 @@ mod tests {
         }
     }
 
+    /// Ctrl+S puts a draft aside in Claude Code, and the next prompt brings it back into the
+    /// editor. A move would lose it both times.
+    #[test]
+    fn a_draft_that_was_put_aside_is_still_there() {
+        macro_rules! recorded {
+            ($name:literal) => {
+                &include_bytes!(concat!(
+                    "../../vapor-vt/tests/fixtures/limits/",
+                    $name,
+                    ".raw"
+                ))[..]
+            };
+        }
+        let menu = recorded!("claude-put-aside");
+        let turn = recorded!("claude-put-aside-in-a-turn");
+        let none = recorded!("claude-week-claimed");
+        for (bytes, at, nothing) in [
+            // The editor is empty at the limit, and "draft stashed" stands above it.
+            (turn, 9_154, false),
+            // The menu hides the editor with the draft in it.
+            (menu, 5_040, false),
+            (none, 5_689, true),
+            (none, 7_404, true),
+        ] {
+            // One read can hold several frames.
+            for read in [64, 4_096] {
+                let (mut pty, _tx, _, _) = idle_handoff_client();
+                pty.screen = VtScreen::new(40, 120, SCREEN_SCROLLBACK);
+                bytes[..at].chunks(read).for_each(|read| pty.draw(read));
+                let view = ScreenView::read(&pty);
+                assert!(is_limit_state(view.classification).is_some(), "{at}");
+                let router = InputRouter::new(Arc::clone(&pty.writer));
+                let free = limit::nothing_typed(&pty, &view, &router, None);
+                assert_eq!(free, nothing, "{at}, {read} bytes at a time");
+                // An empty editor without these words: the draft is gone.
+                pty.draw(vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes());
+                let view = ScreenView::read(&pty);
+                assert!(limit::nothing_typed(&pty, &view, &router, None), "{at}");
+            }
+        }
+    }
+
     #[test]
     fn only_an_enter_that_submits_a_drafted_turn_away_from_a_limit_counts() {
         let submits = |chunks: &[&[u8]], at_limit: bool| {
@@ -13345,6 +13404,7 @@ mod tests {
             approval_progress: None,
             screen_digest: 0,
             digest_epoch: 0,
+            draft_aside: false,
             native_status: false,
             report_epoch: 0,
             progress_seq: 0,
@@ -15917,7 +15977,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(matches!(result, AdmissionResult::Limited(_)));
 
@@ -15929,7 +15989,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
     }
@@ -15961,7 +16021,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         client.join().unwrap();
         assert!(matches!(result, AdmissionResult::Admitted));
@@ -15976,7 +16036,7 @@ mod tests {
             Duration::from_millis(200),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
         assert_eq!(written.text(), "\x1b");
@@ -16069,7 +16129,7 @@ mod tests {
                     Duration::from_secs(1),
                     &SessionApproval::new(true),
                     FolderAnswerer::finished(Instant::now()),
-                    || true,
+                    |_, _| true,
                 );
                 assert_eq!(
                     matches!(result, AdmissionResult::Admitted),
@@ -19252,7 +19312,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 Duration::from_secs(1),
                 &SessionApproval::new(true),
                 FolderAnswerer::finished(Instant::now()),
-                || true,
+                |_, _| true,
             );
             assert_eq!(matches!(result, AdmissionResult::Admitted), admitted);
             assert_eq!(client.ready_for_swap().unwrap(), admitted);

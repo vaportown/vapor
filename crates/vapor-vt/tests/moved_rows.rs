@@ -28,3 +28,24 @@ fn the_second_question_is_read_after_its_rows_moved() {
     }
     assert_eq!(drawn, recording.len());
 }
+
+/// One control that the model doesn't know can spoil its picture for good, and the client has to
+/// draw its screen again then. A new recording with such a control fails here first.
+#[test]
+fn no_recorded_client_uses_a_control_that_moves_something_and_isnt_known() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut read = 0;
+    for folder in [fixtures.join("limits"), fixtures] {
+        for file in std::fs::read_dir(folder).unwrap() {
+            let file = file.unwrap().path();
+            if file.extension().is_none_or(|kind| kind != "raw") {
+                continue;
+            }
+            let mut screen = VtScreen::new(82, 156, 0);
+            screen.feed(&std::fs::read(&file).unwrap());
+            assert_eq!(screen.unread_moves(), 0, "{}", file.display());
+            read += 1;
+        }
+    }
+    assert!(read > 50, "{read}");
+}
