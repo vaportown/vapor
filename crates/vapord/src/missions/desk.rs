@@ -838,8 +838,8 @@ impl Desk {
             let call = call?;
             let client = call.provider;
             let ran = call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped);
-            let key = format!("{}/{}", turn.id, clock.now);
-            crate::home::used::add_turn(&self.state, mission, &key, client, ran.used.as_deref());
+            let when = (mission, turn.id, clock.now);
+            crate::home::used::add_turn(&self.state, when, client, ran.used.as_deref());
             ran.outcome
         });
         let _ = std::fs::remove_dir_all(&dir);

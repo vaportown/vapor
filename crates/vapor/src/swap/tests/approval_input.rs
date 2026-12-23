@@ -624,6 +624,68 @@ const UNNAMED: Option<ScreenQuestion> = Some(ScreenQuestion::Permission(
     std::borrow::Cow::Borrowed("Waiting for your answer"),
 ));
 
+/// A recording of Claude Code 2.1.357. The person opens the pane in two other sizes while
+/// its request waits, and allows it from Vapor's screen, once too early and once in time.
+#[test]
+fn an_answer_is_pressed_once_after_the_pane_changed_its_size_twice() {
+    use crate::approvals::{ApprovalMode, answers::Answers};
+    use vapor_notify::menu::Answer;
+    let recording =
+        include_bytes!("../../../../vapor-vt/tests/fixtures/claude-tall-request-80x24.raw");
+    let (mut pty, _reader, written, pace) = idle_handoff_client();
+    let answers = Answers::default();
+    let reports = answers.subscribe();
+    let mut approver =
+        Approver::new(ApprovalMode::Off, SessionId("s".into()), pace).with_answers(answers.clone());
+    let start = Instant::now();
+    let mut now = 0;
+    // The session loop reads each write of the client by itself, and looks twice.
+    let mut show = |pty: &mut LivePty, approver: &mut Approver, bytes: &[u8]| {
+        pty.reads.fetch_add(1, Ordering::Release);
+        LimitTurns::default().absorb_output(pty, bytes, false, approver);
+        for _ in 0..2 {
+            now += 20;
+            let at = start + Duration::from_millis(now);
+            terminal_step(approver, pty, at);
+            let view = ScreenView::read(pty);
+            let frame = pty.approval_frame(&view, at);
+            if let Some(key) = approver.person_key(|| Some(now), frame, true, &pty.modes) {
+                let sent = pty.send_keys_if(key, || approver.person_key_current(|| Some(now)));
+                approver.person_key_written(sent);
+            }
+        }
+        now
+    };
+    let offered = || reports.borrow().menu.as_ref().map(|menu| menu.id);
+    let took = || reports.borrow().took.map(|took| (took.id, took.pressed));
+
+    let mut drawn = 4625;
+    pty.resize(TermSize { rows: 24, cols: 80 });
+    show(&mut pty, &mut approver, &recording[..drawn]);
+    assert_eq!(offered(), None, "only the end of the request can be seen");
+    let mut early = None;
+    for (cols, rows, until) in [(80, 60, 9127), (120, 60, 14606)] {
+        approver.withdraw_offer();
+        pty.resize(TermSize { rows, cols });
+        let half = drawn + (until - drawn) / 2;
+        show(&mut pty, &mut approver, &recording[drawn..half]);
+        assert_eq!((offered(), written.text().as_str()), (None, ""));
+        assert_eq!(took(), early.map(|id| (id, false)));
+        let now = show(&mut pty, &mut approver, &recording[half..until]);
+        drawn = until;
+        // The next size comes before the loop can press this one.
+        let id = offered().expect("the whole request has answers");
+        answers.give(Answer::new(id, true, now));
+        early = Some(id);
+    }
+    assert_eq!(written.text(), "");
+    for _ in 0..3 {
+        show(&mut pty, &mut approver, b"");
+        assert_eq!(written.text(), "\r");
+    }
+    assert_eq!((offered(), took()), (None, early.map(|id| (id, true))));
+}
+
 /// `menu` in a pane that has room only for its rows from `from` on.
 fn cut(menu: &str, from: &str) -> String {
     let (_, end) = menu.split_once(from).unwrap();

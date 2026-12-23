@@ -1,0 +1,490 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What a session does at a limit. It takes the first line that fits:
+//!
+//! 1. Its own login has room, or will within ten minutes, or Vapor is claiming its free reset.
+//! 2. Claim the free reset of its own login, if a third of a week comes back. On the last day
+//!    of an offer: that of any login of its client, if a seventh comes back.
+//! 3. Another login of its client with room. When only the limit of its own model is full, and
+//!    no other login has room for that model: Opus on its own login.
+//! 4. Claim the free reset of a login of its client, if a seventh of a week comes back.
+//! 5. Another client: the one that the session began in, then Claude Code and Codex, then
+//!    Antigravity.
+//! 6. A login with little left.
+//! 7. Any free reset that gives back five points.
+//! 8. Wait for the login that has room first.
+//!
+//! The session, the daemon's free resets, and the forecast all ask here, so they can't disagree.
+//! The caller describes every login for the model that would run there.
+
+use std::cmp::Reverse;
+
+use vapor_proto::{AccountId, ProviderKind, QuotaWindow};
+
+const MINUTE: u64 = 60;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+const WEEK: u64 = 7 * DAY;
+
+/// A session waits this long for its own login. A move would end its shells and helpers, and
+/// the next login would read the whole conversation again.
+const SOON: u64 = 10 * MINUTE;
+/// How long a session waits for the answer to a claim.
+pub const CLAIM_SECS: u64 = 3 * MINUTE;
+
+/// Shares of a limit, in basis points.
+const ALL: u64 = 10_000;
+const THIRD: u64 = ALL / 3;
+const SEVENTH: u64 = ALL / 7;
+const TENTH: u64 = ALL / 10;
+const FIVE_POINTS: u64 = ALL / 20;
+/// What a session at work uses within an hour.
+const HOUR_OF_WEEK: u64 = 250;
+const HOUR_OF_FIVE: u64 = 1_000;
+/// So little left counts as nothing. Several sessions use it up between two readings.
+const ONE_TURN: u64 = 100;
+const SEVERAL_TURNS: u64 = 300;
+
+/// What a login offers for the session's work, the best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Offered {
+    /// The session's model at its level, or an equal one of another client.
+    Same,
+    /// The login's list lacks the model. The lower the number, the nearer what it has instead.
+    Less(u8),
+    Nothing,
+}
+
+/// Whether a login takes turns, apart from its meters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Door {
+    Open,
+    /// It refused the session, and no reading since then shows less use. The client may have
+    /// named the end.
+    Refused(Option<u64>),
+    /// On hold or signed out.
+    Shut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeReset {
+    pub ends: Option<u64>,
+    /// Since when Vapor is claiming it.
+    pub claimed_at: Option<u64>,
+}
+
+/// One login as the session finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub id: AccountId,
+    pub client: ProviderKind,
+    pub five_hour: Option<QuotaWindow>,
+    pub week: Option<QuotaWindow>,
+    /// The week of the model that would run, where that model has its own.
+    pub model: Option<QuotaWindow>,
+    pub door: Door,
+    /// It has never shown a limit, so every turn there costs money.
+    pub per_token: bool,
+    /// Its last tenth is kept for missions.
+    pub reserve: bool,
+    /// Other sessions in a turn there.
+    pub at_work: u32,
+    pub reset: Option<FreeReset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub login: AccountId,
+    pub client: ProviderKind,
+    /// The client that the session began in.
+    pub home: ProviderKind,
+    /// The session runs another model of Claude, and Opus has room in its own limit there.
+    pub opus: bool,
+    /// The person's settings.
+    pub switch_logins: bool,
+    pub other_clients: bool,
+    pub claim_resets: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// Which line of the list fitted.
+    pub line: u8,
+    pub step: Step,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Stay,
+    /// Go on in the same login with the newest Opus at the same level.
+    StayWithOpus,
+    /// Claim the free reset of this login unless that is under way, then ask again.
+    Claim(AccountId),
+    Move(AccountId),
+    /// The login that has room first, and when. Empty when nobody knows.
+    Wait(Option<(AccountId, u64)>),
+}
+
+/// Answers for one session at its limit. `logins` may hold logins that it can't use.
+pub fn at_limit(
+    session: &Session,
+    logins: &[Login],
+    offers: impl Fn(&Login) -> Offered,
+    now: u64,
+) -> Answer {
+    List {
+        session,
+        logins,
+        offers,
+        now,
+        off: None,
+    }
+    .answer()
+}
+
+macro_rules! rules {
+    ($($rule:ident)*) => {
+        /// What the list goes by. A test turns off each one alone, and some case has to notice.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Rule { $($rule),* }
+
+        #[cfg(test)]
+        const RULES: &[Rule] = &[$(Rule::$rule),*];
+    };
+}
+
+rules! {
+    OwnRoom Soon ClaimRuns NoAnswer OwnReset Third LastDay OtherLogin Opus OtherReset
+    OtherClient LittleLeft AnyReset
+    Refused Shut PerToken Reserve Listed OneTurn SeveralTurns AtWork Lasts
+    DayAhead HourAhead FivePoints WeekShort RoomAfter CodexWeek CodexFiveHours
+    HomeFirst AntigravityLast SoonestReset MostLeft
+    SwitchLogins OtherClients ClaimResets
+}
+
+struct List<'a, F> {
+    session: &'a Session,
+    logins: &'a [Login],
+    offers: F,
+    now: u64,
+    off: Option<Rule>,
+}
+
+/// The limits of a login, each with what a session at work uses of it within an hour.
+fn limits(login: &Login) -> impl Iterator<Item = (&QuotaWindow, u64)> {
+    let weeks = login.week.iter().chain(&login.model);
+    let five_hour = login.five_hour.iter().map(|limit| (limit, HOUR_OF_FIVE));
+    five_hour.chain(weeks.map(|limit| (limit, HOUR_OF_WEEK)))
+}
+
+fn offer_ends(login: &Login) -> Option<u64> {
+    login.reset.and_then(|reset| reset.ends)
+}
+
+impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
+    fn on(&self, rule: Rule) -> bool {
+        self.off != Some(rule)
+    }
+
+    /// What is left of a limit. All of it, once its reset has passed.
+    fn left(&self, limit: &QuotaWindow) -> u64 {
+        match limit.resets_at_secs {
+            Some(at) if at <= self.now => ALL,
+            _ => limit.used.remaining().into(),
+        }
+    }
+
+    fn is_full(&self, login: &Login, limit: &QuotaWindow) -> bool {
+        let nothing = match login.at_work {
+            1.. if self.on(Rule::SeveralTurns) => SEVERAL_TURNS,
+            _ if self.on(Rule::OneTurn) => ONE_TURN,
+            _ => 0,
+        };
+        self.left(limit) <= nothing
+    }
+
+    /// From when the login takes turns. `None` when nobody knows.
+    fn back(&self, login: &Login) -> Option<u64> {
+        let (mut from, mut full, mut known) = (self.now, false, true);
+        for (limit, _) in limits(login) {
+            let is_full = self.is_full(login, limit);
+            let is_kept = login.reserve && self.left(limit) <= TENTH && self.on(Rule::Reserve);
+            if is_full || is_kept {
+                // The reserve ends an hour before the reset, which would waste it.
+                let early = if is_full { 0 } else { HOUR };
+                let ends = limit.resets_at_secs.map(|at| at.saturating_sub(early));
+                from = from.max(ends.unwrap_or(0));
+                known &= ends.is_some();
+                full |= is_full;
+            }
+        }
+        match login.door {
+            // The refusal can be newer than the meters. Then only the client knows the end.
+            Door::Refused(until) if self.on(Rule::Refused) => {
+                let ends = until.map(|at| at.max(from));
+                ends.or((full && known).then_some(from))
+            }
+            Door::Shut if self.on(Rule::Shut) => None,
+            _ => known.then_some(from),
+        }
+    }
+
+    fn takes_turns(&self, login: &Login) -> bool {
+        self.back(login).is_some_and(|at| at <= self.now)
+    }
+
+    /// Whether the login takes turns for a while: more than a tenth is left after what the
+    /// sessions there need, or what is left lasts until the reset.
+    fn has_room(&self, login: &Login) -> bool {
+        let at_work = u64::from(login.at_work) * u64::from(self.on(Rule::AtWork));
+        self.takes_turns(login)
+            && limits(login).all(|(limit, hour)| {
+                let left = self.left(limit);
+                let lasts = limit.resets_at_secs.is_some_and(|at| {
+                    let need = (at_work + 1) * hour;
+                    left * HOUR >= need.saturating_mul(at.saturating_sub(self.now))
+                });
+                left > TENTH + at_work * hour || (lasts && self.on(Rule::Lasts))
+            })
+    }
+
+    /// What a claim gives back, as a share of a week. Claude keeps the day of its reset. Codex
+    /// starts a new week, so what is left of the old one is lost.
+    fn worth(&self, login: &Login, week: &QuotaWindow) -> u64 {
+        let used = if self.is_full(login, week) {
+            ALL
+        } else {
+            ALL - self.left(week)
+        };
+        match login.client {
+            ProviderKind::Antigravity => 0,
+            ProviderKind::Codex if self.on(Rule::CodexWeek) => {
+                let ahead = week.resets_at_secs.unwrap_or(0).saturating_sub(self.now);
+                (used + ahead.min(WEEK) * ALL / WEEK).saturating_sub(ALL)
+            }
+            ProviderKind::Claude | ProviderKind::Codex => used,
+        }
+    }
+
+    fn last_day(&self, login: &Login) -> bool {
+        self.on(Rule::LastDay) && offer_ends(login).is_some_and(|at| at <= self.now + DAY)
+    }
+
+    /// Whether a claim is under way that can still get its answer.
+    fn claim_runs(&self, login: &Login) -> bool {
+        let since = login.reset.and_then(|reset| reset.claimed_at);
+        since.is_some_and(|at| self.now < at.saturating_add(CLAIM_SECS) || !self.on(Rule::NoAnswer))
+    }
+
+    /// From when a claim pays: at least `share` of a week comes back, the week goes on for
+    /// longer than `ahead`, and the session can go on there afterwards.
+    fn claim(&self, login: &Login, share: u64, ahead: u64) -> Option<u64> {
+        let (reset, week) = (login.reset?, login.week.as_ref()?);
+        let (last_day, own) = (self.last_day(login), login.id == self.session.login);
+        // An offer that ends would be lost otherwise.
+        let (share, ahead) = if last_day {
+            (share.min(SEVENTH), ahead.min(HOUR))
+        } else {
+            (share, ahead)
+        };
+        // A full five-hour limit alone never uses one up.
+        let short = last_day || self.left(week) <= TENTH || !self.on(Rule::WeekShort);
+        let pressed = reset.claimed_at.is_some() && !self.claim_runs(login);
+        let wanted = self.session.claim_resets || !self.on(Rule::ClaimResets);
+        let open = login.door != Door::Shut || !self.on(Rule::Shut);
+        if !(wanted && open && short) || pressed || self.worth(login, week) < share {
+            return None;
+        }
+        let five_too = login.client == ProviderKind::Codex && self.on(Rule::CodexFiveHours);
+        let from = self.back(&Login {
+            week: None,
+            five_hour: login.five_hour.clone().filter(|_| !five_too),
+            model: login.model.clone().filter(|_| !(own && self.session.opus)),
+            door: Door::Open,
+            reserve: false,
+            ..login.clone()
+        });
+        let from = if self.on(Rule::RoomAfter) {
+            from?
+        } else {
+            self.now
+        };
+        let goes_on = |at: u64| at > from.saturating_add(ahead);
+        week.resets_at_secs.is_none_or(goes_on).then_some(from)
+    }
+
+    /// Whether what a login offers is enough. One whose list lacks the model comes only when no
+    /// login of the session's client lists it, full or not.
+    fn fits(&self, login: &Login) -> bool {
+        let lists = |other: &Login| {
+            other.client == self.session.client
+                && other.door != Door::Shut
+                && (self.offers)(other) == Offered::Same
+        };
+        match (self.offers)(login) {
+            Offered::Same => true,
+            Offered::Less(_) => {
+                !self.on(Rule::Listed)
+                    || login.client == self.session.client && !self.logins.iter().any(lists)
+            }
+            Offered::Nothing => false,
+        }
+    }
+
+    /// The logins that the session may go to.
+    fn others(&self) -> Vec<&'a Login> {
+        let session = self.session;
+        let switch = session.switch_logins || !self.on(Rule::SwitchLogins);
+        let cross = session.other_clients || !self.on(Rule::OtherClients);
+        let logins = self.logins.iter().filter(|login| {
+            login.id != session.login
+                && switch
+                && (login.client == session.client || cross)
+                && !(login.per_token && self.on(Rule::PerToken))
+                && self.fits(login)
+        });
+        logins.collect()
+    }
+
+    /// The clients in their order: the session's own, the one it began in, and Antigravity
+    /// last, because one login serves all of its sessions.
+    fn place(&self, login: &Login) -> (bool, bool, bool) {
+        (
+            login.client != self.session.client,
+            login.client != self.session.home && self.on(Rule::HomeFirst),
+            login.client == ProviderKind::Antigravity && self.on(Rule::AntigravityLast),
+        )
+    }
+
+    /// What expires first goes first. Without a date nothing expires.
+    fn expires(&self, login: &Login) -> (bool, u64) {
+        let limit = login.week.as_ref().or(login.five_hour.as_ref());
+        let at = limit
+            .and_then(|limit| limit.resets_at_secs)
+            .filter(|at| *at > self.now && self.on(Rule::SoonestReset));
+        (at.is_none(), at.unwrap_or(0))
+    }
+
+    fn best_move(&self, logins: impl Iterator<Item = &'a Login>) -> Option<Step> {
+        logins
+            .filter(|login| self.has_room(login))
+            .min_by_key(|l| (self.place(l), (self.offers)(l), self.expires(l), &l.id))
+            .map(|login| Step::Move(login.id.clone()))
+    }
+
+    /// The own login goes first, then the offer that ends first.
+    fn best_claim(
+        &self,
+        logins: impl Iterator<Item = &'a Login>,
+        share: u64,
+        ahead: u64,
+    ) -> Option<Step> {
+        let pays = |login: &Login| {
+            let from = self.claim(login, share, ahead);
+            from.is_some_and(|at| at <= self.now)
+        };
+        logins
+            .filter(|login| pays(login))
+            .min_by_key(|l| {
+                let ends = offer_ends(l);
+                let own = l.id == self.session.login;
+                (!own, self.place(l), ends.is_none(), ends, &l.id)
+            })
+            .map(|login| Step::Claim(login.id.clone()))
+    }
+
+    fn answer(&self) -> Answer {
+        let say = |line, step| Answer { line, step };
+        let session = self.session;
+        let own = self.logins.iter().find(|l| l.id == session.login);
+        let others = self.others();
+        let same_client = |login: &&'a Login| login.client == session.client;
+        let siblings = || others.iter().copied().filter(same_client);
+        let mine = || own.into_iter().chain(siblings());
+        let all = || own.into_iter().chain(others.iter().copied());
+
+        if let Some(own) = own {
+            if self.takes_turns(own) && self.on(Rule::OwnRoom) {
+                return say(1, Step::Stay);
+            }
+            let claimed_at = own.reset.and_then(|reset| reset.claimed_at);
+            let answer = claimed_at
+                .filter(|_| self.claim_runs(own) && self.on(Rule::ClaimRuns))
+                .map(|at| at.saturating_add(CLAIM_SECS));
+            let soon = self
+                .back(own)
+                .filter(|at| *at <= self.now + SOON && self.on(Rule::Soon));
+            if let Some(at) = answer.or(soon) {
+                return say(1, Step::Wait(Some((own.id.clone(), at))));
+            }
+        }
+        let share = if self.on(Rule::Third) { THIRD } else { SEVENTH };
+        let day = if self.on(Rule::DayAhead) { DAY } else { HOUR };
+        let is_own = |login: &Login| login.id == session.login;
+        let first =
+            mine().filter(|login| is_own(login) && self.on(Rule::OwnReset) || self.last_day(login));
+        if let Some(step) = self.best_claim(first, share, day) {
+            return say(2, step);
+        }
+        if self.on(Rule::OtherLogin)
+            && let Some(step) = self.best_move(siblings())
+        {
+            return say(3, step);
+        }
+        if let Some(own) = own.filter(|_| session.opus && self.on(Rule::Opus)) {
+            let shared = Login {
+                model: None,
+                ..own.clone()
+            };
+            if self.takes_turns(&shared) {
+                return say(3, Step::StayWithOpus);
+            }
+        }
+        if self.on(Rule::OtherReset)
+            && let Some(step) = self.best_claim(mine(), SEVENTH, day)
+        {
+            return say(4, step);
+        }
+        if self.on(Rule::OtherClient) {
+            let elsewhere = others.iter().copied().filter(|login| !same_client(login));
+            if let Some(step) = self.best_move(elsewhere) {
+                return say(5, step);
+            }
+        }
+        if self.on(Rule::LittleLeft) {
+            let left = |login: &Login| limits(login).map(|(limit, _)| self.left(limit)).min();
+            let most = |login: &Login| Reverse(left(login).filter(|_| self.on(Rule::MostLeft)));
+            let little = others.iter().copied();
+            let little = little.filter(|login| self.takes_turns(login));
+            if let Some(login) =
+                little.min_by_key(|l| (self.place(l), (self.offers)(l), most(l), &l.id))
+            {
+                return say(6, Step::Move(login.id.clone()));
+            }
+        }
+        let share = if self.on(Rule::FivePoints) {
+            FIVE_POINTS
+        } else {
+            0
+        };
+        let hour = if self.on(Rule::HourAhead) { HOUR } else { 0 };
+        if self.on(Rule::AnyReset)
+            && let Some(step) = self.best_claim(all(), share, hour)
+        {
+            return say(7, step);
+        }
+        // Claude can't give back five full hours. Its free reset helps once they are over.
+        let from = |login: &Login| {
+            let claimed = self.claim(login, share, hour);
+            [self.back(login), claimed].into_iter().flatten().min()
+        };
+        let first = all().filter_map(|login| Some((from(login)?, !is_own(login), &login.id)));
+        let first = first.min().map(|(at, _, id)| (id.clone(), at));
+        say(8, Step::Wait(first))
+    }
+}
+
+#[cfg(test)]
+#[path = "order_tests.rs"]
+mod tests;

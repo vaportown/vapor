@@ -1121,12 +1121,19 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
             continue;
         }
         label = label[marker.len_utf8()..].trim_start();
-        if label.starts_with("Thinking…")
-            || label.starts_with("Thinking...")
-            || label.starts_with("Thinking (")
-            || label == "Thinking"
-        {
+        // A sentence of the agent can begin with the same words, and goes on.
+        let says = |words: &str| {
+            let rest = label.strip_prefix(words);
+            rest.is_some_and(|rest| {
+                rest.is_empty() || ["…", "...", " ("].iter().any(|end| rest.starts_with(end))
+            })
+        };
+        if says("Thinking") {
             return LiveActivity::Thinking;
+        }
+        // Codex shortens its context, and the others their conversation.
+        if says("Compacting conversation") || says("Compacting context") {
+            return LiveActivity::Compacting;
         }
         if label.starts_with("Running ") || label.starts_with("Running…") {
             return LiveActivity::RunningCommands;
@@ -3008,8 +3015,28 @@ mod tests {
             (Antigravity, "✦ Searching for example", "Searching"),
             (
                 Claude,
+                "✻ Compacting conversation… (12s · esc to interrupt)",
+                "Compacting the conversation",
+            ),
+            (
+                Claude,
+                "⏺ Compacting conversation logs saves room.",
+                "Working",
+            ),
+            (
+                Codex,
+                "• Compacting context (54s • esc to interrupt)",
+                "Compacting the conversation",
+            ),
+            (
+                Claude,
                 "⏺ mcp__server__action(private argument)",
                 "Calling tools",
+            ),
+            (
+                Antigravity,
+                "⣾ Compacting conversation...",
+                "Compacting the conversation",
             ),
             (
                 Codex,

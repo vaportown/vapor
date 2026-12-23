@@ -15,7 +15,6 @@ use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
 use vapor_proto::home::{Client, Login, Refusal, Rex};
-use vapor_proto::settings::Quality;
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -243,7 +242,7 @@ fn the_prompt_the_choice_and_the_answers_fit() {
         screen.daemon(FromDaemon::Event(home), 0);
         let prompt = "Fix the flaky upload test";
         screen.input(Input::Paste(prompt.into()), 1_000);
-        let choice = ["Claude  Opus  max", "api"];
+        let choice = ["Opus 5.6 · max", "/src/api"];
         let answers = ["Allow once", "Reject", "Later", "Open"];
         let text = Canvas::new(screen.frame(), 24, &Theme::default())
             .grid
@@ -263,9 +262,6 @@ fn finger(frame: &Frame) -> Option<(u16, u16)> {
     let item = rows.filter(|(_, row)| (row.which, &row.key) == (target.which, &target.key));
     let mut spots = item.flat_map(|(y, row)| row.spots.iter().map(move |spot| (y, spot)));
     let button = spots.find(|(_, spot)| matches!(spot.what, What::Words(_, Tone::On)));
-    // The filled word of the quality is what it has. Enter gives it the other one, as a tap on
-    // its name does.
-    let button = button.filter(|_| target.key != Quality::NAME);
     let words = target.spots.iter().find(|spot| spot.tap.is_none());
     let (y, spot) = button.or(words.map(|spot| (at, spot)))?;
     let cell = (spot.x + spot.width / 2, y as u16);
@@ -329,14 +325,11 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
         };
         tapped.insert(which);
         let (mut by_tap, _) = after(&path);
-        let (mut done, after) = tap(&mut by_tap, at, ms);
+        let (done, after) = tap(&mut by_tap, at, ms);
         if asked.is_empty() {
             let mut rows = key.1.lines().zip(after.1.lines());
             let differs = rows.find(|(key, tap)| key != tap);
             assert_eq!((&path, None, key.0), (&path, differs, after.0));
-        } else if let (Which::Missions, Some(at)) = (which, after.0.filter(|_| done.is_empty())) {
-            // The first tap on a mission shows more about it, and the second is an answer.
-            done = tap(&mut by_tap, at, ms + 1_000).0;
         }
         assert_eq!((&path, asked), (&path, done));
     }
@@ -642,6 +635,35 @@ fn the_list_has_the_screen_until_somebody_keeps_it() {
     }
 }
 
+// [settings.first-run]
+#[test]
+fn a_terminal_of_24_rows_shows_the_whole_list() {
+    for cols in [54, 80, 156] {
+        let mut screen = opened(sample::defaults(), true, cols, 24);
+        let shown = text(&mut screen);
+        for words in ["Model quality", "Money,", "cents a day.", "Keep these"] {
+            assert!(shown.contains(words), "{words} at {cols}\n{shown}");
+        }
+        keeps(&press(&mut screen, Code::Enter, 1_000));
+    }
+}
+
+// [settings.first-run]
+#[test]
+fn the_shade_in_the_list_is_behind_one_item() {
+    let mut screen = opened(sample::defaults(), true, 80, 30);
+    let shaded = |screen: &mut Screen| {
+        let lit = screen.frame().lit().into_iter();
+        lit.filter(|lit| *lit).count()
+    };
+    // The button, the two rows about summaries, and the one about switching.
+    assert_eq!(shaded(&mut screen), 1);
+    for (ms, rows) in [(1_000, 2), (2_000, 1)] {
+        press(&mut screen, Code::Up, ms);
+        assert_eq!(shaded(&mut screen), rows);
+    }
+}
+
 // [settings.first-run] [screen.guard]
 #[test]
 fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button() {
@@ -686,7 +708,7 @@ fn the_list_opens_with_the_first_login_whoever_sees_it_first() {
 // [settings.first-run]
 #[test]
 fn somebody_who_types_finds_the_list_as_one_row() {
-    for (cols, rows) in [(40, 40), (80, 30), (156, 50)] {
+    for (cols, rows) in [(40, 50), (80, 30), (156, 50)] {
         let mut screen = Screen::new(parts(), None, None);
         screen.clock(sample::NOW, 3_600);
         screen.resize(cols, rows);
@@ -908,7 +930,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
     screen.frame();
     let key = |code| Input::Key(Key::plain(code));
-    for ms in [1_000, 2_000, 3_000] {
+    for ms in [1_000, 2_000] {
         screen.input(key(Code::Down), ms);
         screen.frame();
     }
@@ -941,6 +963,49 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     for words in ["Pause", "Archive", "Claude B"] {
         assert!(text.contains(words), "{words} missing\n{text}");
     }
+}
+
+// [screen.rows] [sessions.count]
+#[test]
+fn a_few_sessions_stay_in_view_in_every_low_pane() {
+    let sizes = [(54, 38), (104, 39), (54, 40), (99, 45)];
+    let asked = sizes.map(|at| (at, true));
+    let quiet = [(54, 24), (80, 30)].into_iter().chain(sizes);
+    for ((cols, rows), asked) in asked.into_iter().chain(quiet.map(|at| (at, false))) {
+        let mut home = sample::busy();
+        if !asked {
+            home.needs.clear();
+        }
+        let ids: Vec<_> = home.sessions.iter().map(|s| s.id.clone()).collect();
+        let mut screen = opened(home, true, cols, rows);
+        let main = filled(screen.frame()).filter(|row| row.region == Region::Main);
+        let keys: HashSet<_> = main.map(|row| row.key.clone()).collect();
+        let shown = ids.iter().filter(|id| keys.contains(*id)).count();
+        let text = text(&mut screen);
+        assert!(shown >= 4, "{shown} at {cols}x{rows}\n{text}");
+        assert_eq!(text.contains("Allow once"), asked, "{cols}x{rows}\n{text}");
+        assert!(text.contains("USAGE"), "{cols}x{rows}\n{text}");
+    }
+}
+
+// [screen.wide]
+#[test]
+fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
+    let asks = |cols, rows| {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        screen.frame();
+        screen.settle(1_000);
+        let mut effects = screen.effects().into_iter();
+        let look = effects.find_map(|effect| match effect {
+            Effect::Ask(_, HomeRequest::Look { sessions, rows }) => Some((sessions, rows)),
+            _ => None,
+        });
+        let (sessions, rows) = look.unwrap();
+        let has = |ids: &[String]| ["s0", "s7"].map(|id| ids.iter().any(|has| has == id));
+        (has(&sessions), has(&rows))
+    };
+    assert_eq!(asks(156, 82), ([false; 2], [true; 2]));
+    assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
 }
 
 #[test]
@@ -1274,13 +1339,19 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     };
     let before = text(&mut screen);
     assert_eq!(screen.scroll.offset, 4);
-    let choice = before.lines().position(|row| row.contains("Opus  max"));
-    let row = choice.unwrap() as u16;
+    let head = before
+        .lines()
+        .position(|row| row.contains("Opus 5.6 · max"));
+    let row = head.unwrap() as u16;
     screen.input(Input::Tap { col: 4, row }, 3_000);
     let after = text(&mut screen);
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
-    assert!(rows.any(|row| row.contains("Opus  max")), "{after}");
-    assert!(rows.next().unwrap().contains("Fable"), "{after}");
+    assert!(rows.any(|row| row.contains("MODELS")), "{after}");
+    let first = rows.next().unwrap();
+    assert!(
+        first.contains("Claude") && first.contains("Fable"),
+        "{after}"
+    );
 }
 
 // [screen.way-back] [sessions.reopen]

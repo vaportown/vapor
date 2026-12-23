@@ -665,6 +665,20 @@ async fn a_question_with_a_deadline_stays_answerable_after_its_session_ends() {
     assert!(read(&state).is_empty());
 }
 
+#[tokio::test]
+async fn an_error_can_be_told_from_finished_work() {
+    let state = state();
+    for (at, need) in [(1, Asks::Error), (2, Asks::Review)] {
+        let mut notice = content(need.as_str(), None, CHOICE);
+        notice.need = need;
+        open(&state, notice, at);
+    }
+    let items = read(&state);
+    let told: Vec<_> = items.iter().map(|item| (item.kind, item.failed)).collect();
+    let look = NeedKind::Review;
+    assert_eq!(told, [(look, true), (look, false)]);
+}
+
 // [queue.changed]
 #[tokio::test]
 async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
