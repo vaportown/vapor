@@ -29,6 +29,7 @@ pub struct Prompt {
     field: Field,
     pick: Pick,
     from: Option<String>,
+    origins: Origins,
     under: Under,
     /// In the order they go out. The first is on its way, and the next one waits for its
     /// reply, so a reply always belongs to the first.
@@ -49,6 +50,15 @@ pub struct Prompt {
     pub(crate) reader: Option<crate::run::FolderReader>,
     /// The last shell in which they typed `vapor`, so that each time counts once.
     came_from: Option<TypedIn>,
+}
+
+/// The field remembers the words. Only crossing an empty prompt can change
+/// which session they belong to. A new request has no session, even if it
+/// spells out the same words as a closed one.
+#[derive(Debug, Clone, Default)]
+struct Origins {
+    undo: VecDeque<Option<String>>,
+    redo: VecDeque<Option<String>>,
 }
 
 /// What shows under the choice line.
@@ -170,6 +180,7 @@ impl Default for Prompt {
             field: Field::default(),
             pick: Pick::default(),
             from: None,
+            origins: Origins::default(),
             under: Under::Nothing,
             asks: VecDeque::new(),
             started: None,
@@ -370,7 +381,7 @@ impl Prompt {
                     typed.end += 1;
                 }
                 self.field.replace(typed, "");
-                self.detach_empty_request();
+                self.track_request(false, None);
             }
         }
         if *word == Word::Folders {
@@ -393,15 +404,41 @@ impl Prompt {
         };
     }
 
-    fn detach_empty_request(&mut self) {
-        if self.from.is_some() && self.field.text().trim().is_empty() {
-            self.from = None;
+    fn blank(&self) -> bool {
+        self.field.text().trim_start().is_empty()
+    }
+
+    fn track_request(&mut self, was_blank: bool, key: Option<Key>) {
+        let blank = self.blank();
+        if blank == was_blank {
+            return;
+        }
+        let ctrl = key.filter(|k| k.ctrl);
+        let undo = ctrl.is_some_and(|k| !k.shift && k.code == Code::Char('z'));
+        let redo = ctrl.is_some_and(|k| {
+            k.code == Code::Char('y') || k.shift && matches!(k.code, Code::Char('z' | 'Z'))
+        });
+        let Origins {
+            undo: past,
+            redo: future,
+        } = &mut self.origins;
+        if !undo && !redo {
+            future.clear();
+        }
+        let (save, restore) = if undo { (future, past) } else { (past, future) };
+        if !blank {
+            self.from = restore.pop_back().flatten();
+        } else if self.from.is_some() || !save.is_empty() {
+            save.push_back(self.from.take());
+            // Field keeps at most 200 undo steps.
+            if save.len() > 200 {
+                save.pop_front();
+            }
         }
     }
 
     /// The text changed. Letters close the board and keep the choice.
     fn typed(&mut self, home: &Home) {
-        self.detach_empty_request();
         self.under = Under::Nothing;
         let text = self.field.text();
         let name = |at: &usize| text.get(*at..).is_some_and(|t| t.starts_with('@'));
@@ -436,7 +473,6 @@ impl Prompt {
 
     /// Text came in one piece, with these names at its ends.
     fn pasted(&mut self, names: &[Word], fits: bool, home: &Home) -> Did {
-        self.detach_empty_request();
         self.under = Under::Nothing;
         for name in names {
             self.pick.take(name, home);
@@ -476,7 +512,7 @@ impl Prompt {
             return Did::Done;
         }
         let choice = self.pick.choice(home);
-        let from = self.from.take();
+        let from = self.from.clone();
         let same = |s: &Start| s.prompt == prompt && s.choice == choice && s.from == from;
         let start = match self.again.take().filter(same) {
             Some(start) => start,
@@ -490,6 +526,7 @@ impl Prompt {
             },
         };
         self.field.take();
+        self.track_request(false, None);
         self.pick = Pick::after(&start.choice);
         self.under = Under::Nothing;
         (self.said, self.started, self.kept) = (None, None, None);
@@ -526,6 +563,7 @@ impl Prompt {
         }
         let (start, why) = self.unsent.remove(0);
         self.field.restore(start.field.clone());
+        self.origins = Origins::default();
         self.pick = Pick::of(&start.choice);
         self.from.clone_from(&start.from);
         self.again = Some(start);
@@ -576,9 +614,18 @@ impl Prompt {
                 {
                     return Did::Done;
                 }
+                let tracking = self.from.is_some()
+                    || !self.origins.undo.is_empty()
+                    || !self.origins.redo.is_empty();
+                let was_blank = tracking && self.blank();
                 match self.field.key(key, cx) {
                     Typed::Pass => return Did::Pass,
-                    Typed::Changed => self.typed(home),
+                    Typed::Changed => {
+                        if tracking {
+                            self.track_request(was_blank, Some(key));
+                        }
+                        self.typed(home);
+                    }
                     Typed::Moved => {
                         if let Under::Names { .. } = self.under {
                             self.under = Under::Nothing;
@@ -655,8 +702,9 @@ impl Prompt {
         match mem::take(&mut self.under) {
             Under::Folders(_, board) => self.under = Under::back_to(board),
             under if !self.field.is_empty() => {
+                let was_blank = self.blank();
                 self.field.take();
-                self.from = None;
+                self.track_request(was_blank, None);
                 self.kept = None;
                 if let Under::Board(_) = under {
                     self.under = under;
@@ -786,7 +834,9 @@ impl Part for Prompt {
             return Did::Done;
         }
         let (names, rest) = names::split(text, home, true, true);
+        let was_blank = self.blank();
         let fits = self.field.set(rest);
+        self.track_request(was_blank, None);
         self.pasted(&names, fits, home)
     }
 
@@ -920,9 +970,9 @@ impl Part for Prompt {
         }
         let shell = self.came_from.take();
         self.field.restore(saved["field"].clone());
+        self.origins = Origins::default();
         self.pick = read(&saved["pick"]);
-        self.from = read(&saved["from"]);
-        self.detach_empty_request();
+        self.from = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());
         self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
@@ -1509,10 +1559,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(busy.sent.is_empty());
     }
 
-    /// Second look at start-fixes. What the old session was allowed belongs to its request, and not
-    /// to the next one in the same field.
-    #[test]
-    fn second_look_another_request_leaves_the_limits_of_the_closed_session_behind() {
+    fn closed_request() -> Try {
         let mut t = Try::empty();
         let open = HomeRequest::Open {
             session: "old".into(),
@@ -1527,49 +1574,131 @@ Claude A   1 session                    resets Mon 7pm   71%
             },
         };
         t.prompt.reply_to(&open, draft, &t.home, &t.cx);
-        t.press("back back back");
-        assert_eq!(t.text(), "");
-        t.press("Look enter");
-        assert!(
-            matches!(t.sent.as_slice(), [HomeRequest::Start { from: None, .. }]),
-            "{:?}",
-            t.sent
-        );
+        t
     }
 
-    /// Second look at start-fixes. Undo brings the whole request back, also what its session was
-    /// not allowed to do.
+    // [sessions.options]
     #[test]
-    fn second_look_an_undone_clearing_keeps_the_limits_of_the_closed_session() {
-        for clear in ["ctrl+c", "back back back"] {
-            let mut t = Try::empty();
-            let open = HomeRequest::Open {
-                session: "old".into(),
-                from: None,
-            };
-            let draft = HomeReply::Draft {
-                prompt: "Fix".into(),
-                choice: Choice {
-                    target: Target::Model(Family::Sol),
-                    effort: Some(Effort::High),
-                    folder: Some("/work".into()),
-                },
-            };
-            t.prompt.reply_to(&open, draft, &t.home, &t.cx);
+    fn second_look_another_request_leaves_the_limits_of_the_closed_session_behind() {
+        for (clear, keys) in [
+            ("back back back", "Look"),
+            ("ctrl+c", "Fix"),
+            ("ctrl+c", "Fix ctrl+c ctrl+z"),
+        ] {
+            let mut t = closed_request();
             t.press(clear);
             assert_eq!(t.text(), "");
-            for _ in 0..3 {
-                if t.text() != "Fix" {
-                    t.press("ctrl+z");
-                }
-            }
-            assert_eq!(t.text(), "Fix");
+            t.press(keys);
+            t.press("enter");
+            assert!(
+                matches!(t.sent.as_slice(), [HomeRequest::Start { from: None, .. }]),
+                "after {clear} {keys}: {:?}",
+                t.sent
+            );
+        }
+    }
+
+    // [sessions.options]
+    #[test]
+    fn second_look_an_undone_clearing_keeps_the_limits_of_the_closed_session() {
+        for (clear, keys) in [
+            ("ctrl+c", "ctrl+z"),
+            ("back back back", "ctrl+z"),
+            ("ctrl+c", "ctrl+z ctrl+y ctrl+z"),
+            ("ctrl+z", "ctrl+y"),
+            ("ctrl+c", "Look ctrl+z ctrl+z"),
+        ] {
+            let mut t = closed_request();
+            t.press(clear);
+            assert_eq!(t.text(), "");
+            t.press(keys);
+            assert_eq!(t.text(), "Fix", "{clear} {keys}");
+            t.restart(None);
             t.press("enter");
             assert!(
                 matches!(t.sent.as_slice(), [HomeRequest::Start { from: Some(id), .. }] if id == "old"),
-                "after {clear}: {:?}",
+                "after {clear} {keys}: {:?}",
                 t.sent
             );
+        }
+    }
+
+    proptest! {
+        /// Second look at start-fixes. Whatever the person types, deletes, undoes, pastes, or
+        /// sends, a request keeps the limits of the closed session that it came from, and no other
+        /// request gets them.
+        #[test]
+        fn second_look_any_keys_keep_a_request_with_its_session(
+            actions in proptest::collection::vec(0_usize..36, 1..90),
+        ) {
+            const KEYS: [&str; 15] = [
+                "ctrl+z", "ctrl+z", "ctrl+z", "ctrl+z", "ctrl+y", "ctrl+y", "ctrl+c", "ctrl+c",
+                "back", "back back back", "ctrl+w", "ctrl+u", "space", "left", "@opus tab",
+            ];
+            let mut t = closed_request();
+            // No letter comes twice, so each one tells which session its request came from.
+            let of_old = |c| (c, Some("old".to_owned()));
+            let mut owners: BTreeMap<char, Option<String>> = "Fix".chars().map(of_old).collect();
+            let mut letters = '一'..='龥';
+            for action in actions {
+                let letter = letters.next().unwrap();
+                let word = letter.to_string();
+                let before = t.text().trim();
+                let owner = if action < 2 {
+                    Some(Some(word.clone()))
+                } else if before.is_empty() {
+                    Some(None)
+                } else {
+                    before.chars().find_map(|c| owners.get(&c).cloned())
+                };
+                owners.extend(owner.map(|owner| (letter, owner)));
+                match action {
+                    0 | 1 => {
+                        let open = HomeRequest::Open { session: word.clone(), from: None };
+                        let choice = Choice {
+                            target: Target::Model(Family::Sol),
+                            effort: None,
+                            folder: None,
+                        };
+                        let draft = HomeReply::Draft { prompt: word, choice };
+                        t.prompt.reply_to(&open, draft, &t.home, &t.cx);
+                    }
+                    2..=7 => { t.press(&word); }
+                    8 | 9 => t.paste(&word),
+                    10 => t.paste(" "),
+                    11 => { t.prompt.paste_fragment(&word, &t.home, &t.cx); }
+                    12 => { t.prompt.edited(word, &t.home, &t.cx); }
+                    13 => { t.prompt.edited(String::new(), &t.home, &t.cx); }
+                    14 => t.restart(None),
+                    15 | 16 => { t.press("enter"); }
+                    17 | 18 => match t.prompt.asks.front() {
+                        Some(Ask::Start(_)) if action == 17 => t.refuse("No."),
+                        Some(Ask::Start(_)) => t.reply(HomeReply::Started { id: "new".into() }),
+                        Some(_) => t.reply(HomeReply::Done),
+                        None => {}
+                    },
+                    19 => {
+                        let key = Key { ctrl: true, shift: true, ..Key::plain(Code::Char('Z')) };
+                        t.prompt.key(key, &t.home, &t.cx);
+                    }
+                    20 => { t.prompt.key(Key::plain(Code::Delete), &t.home, &t.cx); }
+                    n => { t.press(KEYS[n - 21]); }
+                }
+                let owner = |text: &str| text.chars().find_map(|c| owners.get(&c));
+                for request in t.sent.drain(..) {
+                    if let HomeRequest::Start { prompt, from, .. } = request
+                        && let Some(owner) = owner(&prompt)
+                    {
+                        prop_assert_eq!(&from, owner, "sent {}", prompt);
+                    }
+                }
+                let text = t.text();
+                if text.trim().is_empty() {
+                    prop_assert_eq!(&t.prompt.from, &None);
+                } else if let Some(owner) = owner(text) {
+                    prop_assert_eq!(&t.prompt.from, owner, "{}", text);
+                }
+            }
         }
     }
 

@@ -66,6 +66,9 @@ pub struct Queue {
     /// What is typed goes to the answer.
     writing: bool,
     written: HashMap<(String, String), Field>,
+    /// Titles of refused answers that can still be tried again. The update
+    /// that removes the question may be waiting for a pause in the typing.
+    refused: HashMap<(String, String), String>,
     from: String,
     /// An open field or a refused answer stays with its old title. More than one
     /// answer can come back while the person is still reading the first.
@@ -73,6 +76,17 @@ pub struct Queue {
     sent: Vec<Sent>,
     /// Items that the person put off here, in this order, and their versions.
     later: Vec<(String, String)>,
+}
+
+/// The place in an answer survives even if the next program cannot read the old feed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Place {
+    version: (String, String),
+    from: String,
+    on: Option<usize>,
+    page: Option<(usize, u16)>,
+    writing: bool,
+    open: bool,
 }
 
 /// An item that was answered here.
@@ -466,6 +480,18 @@ fn ask(request: HomeRequest) -> Did {
 }
 
 impl Queue {
+    /// Before the first feed, the answer can take more words but cannot go out.
+    fn waiting(&self, home: &Home) -> Option<&(String, String)> {
+        self.at
+            .as_ref()
+            .filter(|_| self.writing && home.needs.is_empty())
+    }
+
+    fn waiting_field(&mut self, home: &Home) -> Option<&mut Field> {
+        let at = self.waiting(home)?.clone();
+        Some(self.written.entry(at).or_default())
+    }
+
     /// A late refusal waits its turn behind the field that has the cursor.
     fn finished(&self) -> Option<&(String, Field)> {
         self.finished.front().filter(|_| !self.writing || self.rest)
@@ -622,8 +648,10 @@ impl Queue {
             return Did::And(Then::Say("Read these rows first.".into()));
         }
         let need = shown.need;
+        let version = version(need);
+        self.refused.remove(&version);
         self.sent.push(Sent {
-            version: version(need),
+            version,
             from: need.from.clone(),
             until: cx.now + HIDE,
             awaiting_text_reply: matches!(given, Given::Text(_)),
@@ -815,6 +843,23 @@ impl Queue {
 impl Part for Queue {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let cx = &under(cx);
+        if let Some(at) = self.waiting(home) {
+            let mut lines = vec![Line::new(
+                "waiting",
+                vec![Piece::new(Tone::Title, &self.from)],
+            )];
+            let empty = Field::default();
+            let field = self.written.get(at).unwrap_or(&empty);
+            lines.extend(field.lines(
+                "waiting",
+                HINT,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            ));
+            return lines;
+        }
         if let Some((from, field)) = self.finished() {
             let name = "finished";
             let close = |key: &str, piece| Line {
@@ -940,6 +985,19 @@ impl Part for Queue {
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         let cx = &under(cx);
+        if let Some(field) = self.waiting_field(home) {
+            if key == Key::plain(Code::Esc) {
+                return Did::Pass;
+            }
+            field.key(
+                key,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            );
+            return Did::Done;
+        }
         if let Some(field) = self.finished_field() {
             if key == Key::plain(Code::Esc) {
                 self.finished.pop_front();
@@ -1096,6 +1154,10 @@ impl Part for Queue {
             rows: WRITTEN,
             ..under(cx)
         };
+        if let Some(field) = self.waiting_field(home) {
+            field.tap(tap, cell, &drawn);
+            return Did::Done;
+        }
         if let Some(field) = self.finished_field() {
             if field.tap(tap, cell, &drawn) {
                 return Did::Done;
@@ -1122,6 +1184,10 @@ impl Part for Queue {
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
+        if let Some(field) = self.waiting_field(home) {
+            field.paste(text);
+            return Did::Done;
+        }
         if let Some(field) = self.finished_field() {
             field.paste(text);
             return Did::Done;
@@ -1211,6 +1277,17 @@ impl Part for Queue {
             }
             sent.field.is_some()
         });
+        self.refused.retain(|v, from| {
+            if needs.iter().any(|n| is(n, v)) {
+                return true;
+            }
+            if let Some(field) = self.written.remove(v)
+                && !field.is_empty()
+            {
+                self.finished.push_back((std::mem::take(from), field));
+            }
+            false
+        });
         self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
         if self.finished().is_some() {
             return;
@@ -1256,14 +1333,20 @@ impl Part for Queue {
         let say = if let Some(index) = sent {
             let sent = self.sent.remove(index);
             let message = format!("{}: {say}", sent.from);
-            if why == Refusal::Changed
-                && sent.awaiting_text_reply
-                && let Some(field) = sent.field.or_else(|| self.written.remove(&sent.version))
-            {
-                if self.at.as_ref() == Some(&sent.version) {
-                    self.writing = false;
+            if sent.awaiting_text_reply {
+                let ended = matches!(why, Refusal::Gone | Refusal::Changed);
+                // A field already taken out of the list stays with the old question.
+                if !ended && sent.field.is_none() && home.needs.iter().any(|n| is(n, &sent.version))
+                {
+                    self.refused.insert(sent.version, sent.from);
+                } else if let Some(field) =
+                    sent.field.or_else(|| self.written.remove(&sent.version))
+                {
+                    if self.at.as_ref() == Some(&sent.version) {
+                        self.writing = false;
+                    }
+                    self.finished.push_back((sent.from, field));
                 }
-                self.finished.push_back((sent.from, field));
             }
             message
         } else if let HomeRequest::Later { need } = to {
@@ -1278,15 +1361,57 @@ impl Part for Queue {
         Did::And(Then::Say(say))
     }
 
-    /// Only the person's own words. A request may hold secrets, and stays in memory.
+    /// Keep the field and its title. The body of a request can contain a secret.
     fn save(&self) -> Value {
         let written = self.written.iter().filter(|(_, field)| !field.is_empty());
-        written
+        let written: Value = written
             .map(|((id, seen), field)| (id.clone(), serde_json::json!([seen, field.save()])))
-            .collect()
+            .collect();
+        let place = self
+            .at
+            .as_ref()
+            .filter(|_| !self.rest && self.finished().is_none())
+            .map(|at| Place {
+                version: at.clone(),
+                from: self.from.clone(),
+                on: self.on,
+                page: self.page,
+                writing: self.writing,
+                open: self.open,
+            });
+        if place.is_none() && self.finished.is_empty() {
+            return written;
+        }
+        let finished: Vec<_> = self
+            .finished
+            .iter()
+            .map(|(title, field)| (title, field.save()))
+            .collect();
+        serde_json::json!({ "written": written, "place": place, "finished": finished })
     }
 
-    fn restore(&mut self, saved: Value) {
+    fn restore(&mut self, mut saved: Value) {
+        // Older screens saved just the map of drafts, with a pair for each ID.
+        if saved["written"].is_object() {
+            if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take()) {
+                self.at = Some(place.version);
+                self.from = place.from;
+                self.on = place.on;
+                self.page = place.page;
+                self.writing = place.writing;
+                self.open = place.open;
+            }
+            if let Ok(fields) =
+                serde_json::from_value::<Vec<(String, Value)>>(saved["finished"].take())
+            {
+                for (title, saved) in fields {
+                    let mut field = Field::default();
+                    field.restore(saved);
+                    self.finished.push_back((title, field));
+                }
+            }
+            saved = saved["written"].take();
+        }
         let Value::Object(saved) = saved else {
             return;
         };
