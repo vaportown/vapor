@@ -82,6 +82,7 @@ impl Bench {
             model: Family::Opus,
             reserve: false,
             read: 3,
+            shown: vec![3],
             brief: 1,
             why: "A worker finished.".into(),
             repair: false,
@@ -361,6 +362,39 @@ fn a_client_without_tools_gets_everything_in_its_prompt() {
         let prompt = prompt(model);
         assert!(prompt.contains("You have no tools") && prompt.contains("End 5."));
         assert!(!prompt.contains("read files") && !prompt.contains(&*dir.to_string_lossy()));
+    }
+}
+
+#[test]
+fn an_answer_read_ahead_of_a_worker_report_is_only_context_next_time() {
+    let mut bench = Bench::new();
+    bench.log.push(Entry {
+        seq: 4,
+        at: NOW - 30,
+        author: Author::Person,
+        kind: EntryKind::Answer,
+        text: "Wait.".into(),
+        session: None,
+        key: None,
+    });
+    bench.log.push(Entry {
+        seq: 5,
+        text: "Go on.".into(),
+        ..bench.log[3].clone()
+    });
+    bench.mission.last_line = 5;
+    let turn = bench.manager.turn.as_mut().unwrap();
+    turn.read = 5;
+    turn.shown.push(5);
+    bench.manager.read_ahead.insert(4);
+    let dir = test_dir();
+    let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+    let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+    for text in [&prompt, &log] {
+        let (_, rest) = text.split_once("NEW 3,").unwrap();
+        let (_, context) = rest.split_once("NEW 5,").unwrap();
+        assert!(context.contains("\n4, T999970, the person, answer:\nWait."));
+        assert!(!text.contains("NEW 4,"));
     }
 }
 
