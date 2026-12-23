@@ -85,6 +85,7 @@ Use property tests for parsers and fixed seeds for failures that depend on event
 Use `vapor_test_support::write_executable` for test scripts and `vapor_store::sqlite_ffi::open_raw_for_tests` for raw test connections.
 
 - For the screen, start at 40, 60, and 80 columns. Test keys and taps while rows move, and reconnect after a lost reply.
+  To see it, draw every view with `cargo run -p vapor-home --example look -- --all target/look`, or open it in your Rex pane with `vapor --here`.
   Draw whole frames, register hit targets where you draw labels, and keep blocking work off the drawing thread.
   Never send a draft without an explicit action. An unchanged screen should write nothing.
 - For terminal input, add cases for partial and malformed byte sequences. CI runs `python3 scripts/check-kani.py`.
