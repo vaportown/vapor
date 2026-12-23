@@ -1249,6 +1249,34 @@ fn phase_of(row: &LandingRow) -> LandingPhase {
     serde_json::from_value(Value::String(row.phase.clone())).unwrap_or(LandingPhase::Abandoned)
 }
 
+/// The task facet can be ahead of the store, or belong to an earlier watch.
+/// Cleanup needs the same merge in the worker's own saved landing.
+pub(crate) fn merged_head(
+    row: &LandingRow,
+    session: &str,
+    landing: &vapor_proto::TaskLanding,
+) -> Option<String> {
+    let state: LandingState = serde_json::from_str(&row.state_json).ok()?;
+    let head = state.merged_head?;
+    (matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory)
+        && row.phase == state.phase.as_str()
+        && landing.phase == state.phase
+        && row.url == landing.url
+        && row.url == state.url
+        && row.repo == landing.repo
+        && row.repo == state.repo
+        && row.pr == landing.pr
+        && row.pr == state.pr
+        && row
+            .sessions
+            .iter()
+            .any(|s| s.session == session && !s.muted)
+        && valid_sha(&head)
+        && row.head_sha.as_ref() == Some(&head)
+        && state.head_sha == head)
+        .then_some(head)
+}
+
 /// Strips any trailing [`UNDELIVERED`] suffix appended when no live session was
 /// registered to receive an earlier message.
 fn base_detail(detail: &str) -> &str {
@@ -1289,12 +1317,16 @@ fn record(row: &LandingRow) -> LandingRecord {
 /// that had just merged. Merged is merged, no queued merge is recalled, and
 /// anything else, an unreadable pull request included, is a failed recall. Two
 /// `gh` calls, each within [`GH_SECS`], and every outcome ends the landing.
-async fn recall(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> MergeRecall {
+async fn recall(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> Observation {
     let asked = forge.recall_merge_for_url(url, repo, pr).await;
     let view = forge.pr_for_url(url, repo, pr).await;
     match &view {
-        Ok(view) if view.state == PrState::Merged => return MergeRecall::Merged,
-        Ok(view) if !view.auto_merge => return MergeRecall::Recalled,
+        Ok(view) if view.state == PrState::Merged => {
+            return Observation::RecallMerged {
+                head_sha: view.head_sha.clone(),
+            };
+        }
+        Ok(view) if !view.auto_merge => return Observation::Recall(MergeRecall::Recalled),
         _ => {}
     }
     let reason = asked
@@ -1305,7 +1337,7 @@ async fn recall(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> MergeRecal
         "vapord: landing {repo}#{pr}: the merge was not recalled: {}",
         brief(&reason)
     );
-    MergeRecall::Failed
+    Observation::Recall(MergeRecall::Failed)
 }
 
 /// The end of a failed log as it is saved: its last [`LOG_LINES`] lines with
@@ -3089,7 +3121,7 @@ impl DaemonState {
                 }
                 Effect::RecallMerge => {
                     let outcome = recall(forge, &row.url, &row.repo, row.pr).await;
-                    effects.extend(step(state, Observation::Recall(outcome), now));
+                    effects.extend(step(state, outcome, now));
                 }
                 Effect::Stop => {}
             }
@@ -3140,10 +3172,8 @@ impl DaemonState {
             if row.cancel_requested.is_some() && row.merge_sha.is_some() {
                 let outcome = recall(forge, &row.url, &row.repo, row.pr).await;
                 eprintln!(
-                    "vapord: landing {}#{}: cancelled with a state this build cannot read; its merge: {}",
-                    row.repo,
-                    row.pr,
-                    outcome.as_str()
+                    "vapord: landing {}#{}: cancelled with a state this build cannot read; its merge: {outcome:?}",
+                    row.repo, row.pr,
                 );
             }
             let save = LandingSave {
@@ -4512,6 +4542,42 @@ mod tests {
             "merge": false, "types_lines": true,
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancellation_records_the_head_that_merged_after_a_force_push() {
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (session, _) = h.adopt_session("original").await;
+        let mut request = wait_for_original();
+        request.merge = true;
+        let id = h.state.register_landing(request).await.unwrap().landing.id;
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+        h.state.landing_tick(now + 5).await.unwrap();
+        let queued = db.landing(&id).unwrap().unwrap();
+        assert_eq!(queued.merge_sha.as_deref(), Some(HEAD));
+        h.state.cancel_landing(&id).await.unwrap();
+        let replacement = "b".repeat(40);
+        h.forge.update(|f| {
+            f.pr.head_sha.clone_from(&replacement);
+            f.pr.state = PrState::Merged;
+        });
+        h.state.landing_tick(now + 25).await.unwrap();
+        let mut row = db.landing(&id).unwrap().unwrap();
+        assert_eq!(row.head_sha.as_ref(), Some(&replacement));
+        let landing = h.state.get_task(&session).unwrap().landing().unwrap();
+        assert_eq!(merged_head(&row, &session, &landing), Some(replacement));
+        // The task can be published before the landing is saved.
+        assert_eq!(merged_head(&queued, &session, &landing), None);
+        row.head_sha = Some(HEAD.into());
+        assert_eq!(merged_head(&row, &session, &landing), None);
+        // Older daemons saved the queued SHA in both places on recall.
+        let mut old: Value = serde_json::from_str(&row.state_json).unwrap();
+        old.as_object_mut().unwrap().remove("merged_head");
+        old["head_sha"] = HEAD.into();
+        row.state_json = old.to_string();
+        assert_eq!(merged_head(&row, &session, &landing), None);
     }
 
     #[tokio::test]

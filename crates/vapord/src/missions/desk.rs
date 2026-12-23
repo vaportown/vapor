@@ -23,8 +23,8 @@ use vapor_core::missions::{
 };
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
-use vapor_proto::missions::{Act, MissionRecord, Status};
-use vapor_proto::{AccountId, LandingPhase, TaskRecord, TaskState};
+use vapor_proto::missions::{Act, Author, EntryKind, MissionRecord, Status};
+use vapor_proto::{AccountId, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
 use vapor_store::VaporStore;
@@ -424,7 +424,7 @@ impl Desk {
     pub(super) fn carry_out(&self, task: &Task, clock: Clock) -> News {
         match task {
             Task::Tidy => {
-                self.tidy();
+                self.tidy(clock.now);
                 News::Nothing
             }
             Task::Do {
@@ -734,11 +734,12 @@ impl Desk {
     }
 
     /// Removes the worktrees of workers that ended, once all they made is merged.
-    fn tidy(&self) {
+    fn tidy(&self, now: Secs) {
+        let Ok(db) = self.db() else { return };
         for kept in git::kept(&folder_of(&self.state)) {
             // No worker starts in a worktree while it goes away.
             let _copying = lock(&self.copying);
-            let managed = self.db().and_then(|db| db.managed_mission(&kept.mission));
+            let managed = db.managed_mission(&kept.mission);
             let Ok(Some(managed)) = managed else { continue };
             let (manager, lost) = Manager::read(&managed.manager, 0);
             let worker = manager.workers.iter().find(|w| w.name == kept.worker);
@@ -750,20 +751,40 @@ impl Desk {
             if lost.is_some() || worker.is_some_and(needed) || self.state.count_tasks(inside) > 0 {
                 continue;
             }
-            let merged = worker.and_then(|worker| self.merged(worker));
+            let session = worker.and_then(|worker| worker.session.as_deref());
+            let merged = session.and_then(|id| self.merged(&db, id));
             let folder = Path::new(&managed.mission.folder);
-            git::tidy(folder, &kept, merged.as_deref());
+            if !git::tidy(folder, &kept, merged.as_deref()) {
+                let reason = if merged.is_none() {
+                    "Vapor couldn't confirm which commit GitHub merged."
+                } else {
+                    "Git couldn't confirm a clean, unlocked worktree at the merged commit."
+                };
+                let entry = NewEntry {
+                    author: Author::Vapor,
+                    kind: EntryKind::Note,
+                    text: format!(
+                        "Vapor kept the worktree and branch for {}. {reason}",
+                        kept.worker
+                    ),
+                    session: session.map(str::to_owned),
+                    key: Some(format!(
+                        "kept/{}/{}",
+                        kept.worker,
+                        session.unwrap_or_default()
+                    )),
+                };
+                let _ = db.add_to_mission(&kept.mission, &entry, now);
+            }
         }
     }
 
     /// The commit that was merged from a worker's pull request.
-    fn merged(&self, worker: &Worker) -> Option<String> {
-        let landing = self.state.get_task(worker.session.as_ref()?)?.landing()?;
-        let merged = matches!(landing.phase, LandingPhase::Merged | LandingPhase::Advisory);
+    fn merged(&self, db: &VaporStore, session: &str) -> Option<String> {
+        let landing = self.state.get_task(session)?.landing()?;
         let host = &self.state.host_id().0;
-        let row = self.db().ok()?;
-        let row = row.landing_for_pr(host, &landing.repo, landing.pr).ok()??;
-        row.head_sha.filter(|_| merged)
+        let row = db.landing_for_pr(host, &landing.repo, landing.pr).ok()??;
+        crate::landing::merged_head(&row, session, &landing)
     }
 }
 

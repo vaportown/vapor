@@ -340,7 +340,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     let mut last_complete: Option<(String, BTreeSet<String>)> = None;
     let mut stopped = false;
     // The answer to a recall, handed to the reducer on the next step.
-    let mut recall: Option<MergeRecall> = None;
+    let mut recall: Option<Observation> = None;
     // The store keeps an accepted cancel and the merge the forge took, so a
     // daemon that crashed has both.
     let mut cancel_stored = false;
@@ -354,7 +354,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         );
         forge.advance(now);
         let seen = if let Some(outcome) = recall.take() {
-            Observation::Recall(outcome)
+            outcome
         } else if let Some(sha) = refused.take() {
             Observation::MergeFailed { sha }
         } else if cancel_stored || forge.hit(faults.cancel) {
@@ -435,14 +435,16 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                     // The daemon reads the pull request after it asked.
                     recall = Some(if forge.state == PrState::Merged {
                         report.recalls_merged += 1;
-                        MergeRecall::Merged
+                        Observation::RecallMerged {
+                            head_sha: forge.sha(),
+                        }
                     } else if forge.hit(faults.refuse_recall) {
                         report.recalls_refused += 1;
-                        MergeRecall::Failed
+                        Observation::Recall(MergeRecall::Failed)
                     } else {
                         report.merges_recalled += 1;
                         forge.auto_merge = false;
-                        MergeRecall::Recalled
+                        Observation::Recall(MergeRecall::Recalled)
                     });
                 }
                 Effect::Notify { key, kind } => {
@@ -508,6 +510,16 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         .count();
     match state.phase {
         LandingPhase::Merged => {
+            assert_eq!(
+                state.head_sha,
+                forge.sha(),
+                "seed {seed}: stale merged head"
+            );
+            assert_eq!(
+                state.merged_head.as_ref(),
+                Some(&state.head_sha),
+                "seed {seed}"
+            );
             assert_eq!(
                 forge.state,
                 PrState::Merged,
