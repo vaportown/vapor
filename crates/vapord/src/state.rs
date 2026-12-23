@@ -4038,16 +4038,33 @@ impl DaemonState {
             return Ok(0);
         }
         let (dead, closed_panes, saved) = self.inspect_lost_sessions(dead, check_panes).await?;
-        // When the machine last started: pid 1 has run since then.
-        let booted_at = if closed_panes.is_empty() {
-            None
-        } else {
-            crate::blocking::run(|| vapor_os::process::age_secs(1))
-                .await
-                .ok()
-                .flatten()
-                .map(|age| now.saturating_sub(age))
-        };
+        let home = self.effective_home_dir();
+        let check_boot = !closed_panes.is_empty();
+        let (dead, booted_at) = crate::blocking::run(move || {
+            // A wrapper that couldn't report its exit may have left the code on disk.
+            let dead = dead
+                .into_iter()
+                .map(|task| {
+                    let code = task
+                        .session_id
+                        .as_ref()
+                        .zip(task.pid)
+                        .and_then(|(session, pid)| {
+                            vapor_providers::mission_receipts::exit_code(&home, session, pid)
+                        });
+                    (task, code)
+                })
+                .collect::<Vec<_>>();
+            // When the machine last started: pid 1 has run since then.
+            let booted_at = if check_boot {
+                vapor_os::process::age_secs(1).map(|age| now.saturating_sub(age))
+            } else {
+                None
+            };
+            (dead, booted_at)
+        })
+        .await
+        .map_err(io::Error::other)?;
         let mut ended_sessions = Vec::new();
         let settled: Vec<PoolEvent> = {
             let mut store = self
@@ -4055,8 +4072,8 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            dead.iter()
-                .filter_map(|t| {
+            dead.into_iter()
+                .filter_map(|(t, code)| {
                     // Re-read under the write lock: while Rex was asked, the session may
                     // have ended on its own or registered again with a live process.
                     let current = store.get(&t.id)?;
@@ -4078,6 +4095,12 @@ impl DaemonState {
                         .filter(|item| rex_recovery::eligible(&current, item));
                     let task = if pane_closed {
                         store.close(&t.id, CLOSED_IN_REX, now)?
+                    } else if let Some(code) = code {
+                        let task = store.session_ended(&t.id, code, now)?;
+                        if task.origin == TaskOrigin::Terminal {
+                            store.remove(&t.id);
+                        }
+                        task
                     } else if let Some(item) = pending {
                         store.lost_with_recovery(&item.session, now, Some(&item.conversation))?
                     } else {

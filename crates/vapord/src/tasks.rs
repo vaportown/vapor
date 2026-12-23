@@ -577,6 +577,30 @@ impl TaskStore {
         removed
     }
 
+    /// Apply the wrapper's exit, whether reported live or found after a daemon outage.
+    pub(crate) fn session_ended(
+        &mut self,
+        id: &str,
+        exit_code: i32,
+        now_secs: u64,
+    ) -> Option<TaskRecord> {
+        let task = self.tasks.get_mut(id)?;
+        // Closing the pane can cause the hangup. Keep the person's action in that case.
+        if is_closed(task) {
+            return None;
+        }
+        task.state = if exit_code == 0 {
+            TaskState::Exited
+        } else {
+            TaskState::Failed
+        };
+        task.attention = None;
+        task.headline = format!("Exited with status {exit_code}");
+        task.updated_at_secs = now_secs;
+        self.dirty.insert(task.id.clone());
+        Some(task.clone())
+    }
+
     /// Applies a `PoolEvent` (`LeaseAcquired`, `SessionStarted`, `LimitHit`, `HandoffCommitted`,
     /// `SessionStatus`, `SessionEnded`) to any matching task (by `session_id`), returning the
     /// updated `TaskRecord` if changed.
@@ -704,26 +728,8 @@ impl TaskStore {
                 exit_code,
                 ..
             } => {
-                let task = self
-                    .tasks
-                    .values_mut()
-                    .find(|t| t.session_id.as_ref() == Some(session_id))?;
-                // Closed (from Vapor or in Rex), then the wrapper reported the hangup that
-                // closing sent it: keep what the person did, not the signal's status. Any
-                // other settled state may still be corrected by the real exit.
-                if is_closed(task) {
-                    return None;
-                }
-                task.state = if *exit_code == 0 {
-                    TaskState::Exited
-                } else {
-                    TaskState::Failed
-                };
-                task.attention = None;
-                task.headline = format!("Exited with status {exit_code}");
-                task.updated_at_secs = now_secs;
-                self.dirty.insert(task.id.clone());
-                Some(task.clone())
+                let id = self.id_for_session(&session_id.0)?;
+                self.session_ended(&id, *exit_code, now_secs)
             }
             _ => None,
         }

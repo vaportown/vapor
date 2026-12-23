@@ -2042,6 +2042,80 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
 }
 
 #[tokio::test]
+async fn the_reaper_uses_exit_codes_saved_while_the_daemon_was_away() {
+    let mut wrapper = std::process::Command::new("true").spawn().unwrap();
+    let pid = wrapper.id();
+    wrapper.wait().unwrap();
+    let mock = Arc::new(MockRexClient::new());
+    let exits = [
+        ("done", pid, 0),
+        ("failed", pid, 7),
+        ("closed", pid, 1),
+        ("terminal", pid, 0),
+        ("other", pid + 1, 0),
+    ];
+    let tasks = exits.map(|(id, _, _)| {
+        let mut task = launching(id, "Check the build");
+        task.session_id = Some(SessionId(id.into()));
+        task.pid = Some(pid);
+        task.state = TaskState::Waiting;
+        task.attention = Some(TaskAttention {
+            kind: AttentionKind::Limit,
+            message: "Waiting for usage".into(),
+            since_secs: 1,
+        });
+        // A lost terminal session with a known conversation would stay for recovery.
+        if id == "terminal" {
+            task.origin = TaskOrigin::Terminal;
+            task.facets.insert(
+                vapor_proto::NATIVE_SESSION_FACET.into(),
+                serde_json::json!({"id":"thread","provider":"claude","account_id":"claude:a"}),
+            );
+        }
+        task
+    });
+    mock.inner.lock().unwrap().live_blocks = Some(
+        tasks
+            .iter()
+            .filter(|task| task.id != "closed")
+            .filter_map(|task| task.rex_block.clone())
+            .collect(),
+    );
+    let (dir, state) = state_with("missed-exit", &mock, &tasks);
+    for (id, wrapper_pid, code) in exits {
+        vapor_providers::mission_receipts::record_exit(
+            &dir.join("home"),
+            &SessionId(id.into()),
+            wrapper_pid,
+            code,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 5);
+    for (id, expected, code) in [
+        ("done", TaskState::Exited, 0),
+        ("failed", TaskState::Failed, 7),
+    ] {
+        let task = state.get_task(id).unwrap();
+        assert_eq!(task.state, expected);
+        assert_eq!(task.headline, format!("Exited with status {code}"));
+        assert!(task.attention.is_none());
+        assert!(!task.facets.contains_key(vapor_proto::LOST_FACET));
+    }
+    assert_eq!(state.get_task("closed").unwrap().headline, "Closed in Rex");
+    assert!(state.get_task("terminal").is_none());
+    assert!(
+        state
+            .get_task("other")
+            .unwrap()
+            .facets
+            .contains_key(vapor_proto::LOST_FACET)
+    );
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn panes_closed_in_rex_or_from_vapor_list_the_session_as_closed_and_working_ones_stop() {
     let mock_rex = Arc::new(MockRexClient::new());
     mock_rex.inner.lock().unwrap().live_blocks = Some(vec![
