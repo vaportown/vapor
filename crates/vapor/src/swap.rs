@@ -3783,12 +3783,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         approver.set_review_route(active.review_route);
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, ReviewResult)>();
 
-        emit_osc(
-            &mut host_out,
-            ProgramStatus::Working,
-            &format!("Running on {}", active.account.label),
-            &mut last_osc_status,
-        )?;
+        // A session that changes to a new release rests, and its client starts nothing.
+        if !adopted {
+            emit_osc(
+                &mut host_out,
+                ProgramStatus::Working,
+                &format!("Running on {}", active.account.label),
+                &mut last_osc_status,
+            )?;
+        }
 
         // When an idle session next looks for a newer installed release.
         let handover_timing = handover::timing();
