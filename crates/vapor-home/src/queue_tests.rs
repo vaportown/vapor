@@ -3337,6 +3337,26 @@ fn enter_on_another_answer_sends_that_answer_and_not_the_words() {
     assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
 }
 
+/// Outside the field, Enter opens it again. The last row says so.
+// [queue.person-answers]
+#[test]
+fn enter_outside_the_field_opens_it_and_sends_nothing() {
+    let reply = Reply::One {
+        answers: answers(&[("yes", "Yes"), ("other", "Other…")]),
+    };
+    let home = home([need("go", "Go on", "Go on with it?", reply)]);
+    let (mut queue, voice) = speaking_to(&home, 1);
+    press(&mut queue, &home, &[Code::Up]);
+    assert_eq!(voice.now().state, State::Finishing);
+    let last = foot(&queue, &home, WIDE);
+    assert_eq!(last, "Question · Your own words  ↵ write");
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert!(foot(&queue, &home, WIDE).contains("↵ send"));
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+    let sent = Did::And(Then::Ask(said(&home.needs[0], "Settings and themes.")));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), sent);
+}
+
 /// "Send" is about the words from wherever the highlight is.
 // [queue.answer-once]
 #[test]
