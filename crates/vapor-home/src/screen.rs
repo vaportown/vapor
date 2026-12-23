@@ -992,6 +992,16 @@ impl Screen {
             }
         }
         let last = self.rows - 1;
+        let hidden = self.count_hidden();
+        // A very low pane has no line above it. That something needs the person comes first.
+        if self.foot_rows == 1
+            && let Some(count) = hidden
+        {
+            let form = Form::Foot;
+            let count = (Which::Queue, Line { form, ..count });
+            self.frame.foot(Region::Main, margins, last, count);
+            return;
+        }
         if self.foot_rows > 1 {
             let all = Margins {
                 from: 0,
@@ -999,7 +1009,6 @@ impl Screen {
                 width: self.cols.saturating_sub(margins.left + 1),
                 ..margins
             };
-            let hidden = self.count_hidden();
             let (which, rule) =
                 hidden.map_or((Which::Prompt, Line::blank()), |l| (Which::Queue, l));
             let form = Form::Rule;
@@ -1045,7 +1054,7 @@ impl Screen {
     }
 
     /// An open list and the board can fill a small pane, also while something needs the person.
-    /// The line above the last row says so.
+    /// The line above the last row says so, or the last row itself.
     fn count_hidden(&self) -> Option<Line> {
         let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
         if self.frame.rows.iter().any(asks) {

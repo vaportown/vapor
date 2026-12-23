@@ -1363,6 +1363,14 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
         assert_eq!((target.which, target.key.clone()), first);
         assert!(!screen.board && !screen.parts[Which::Sessions as usize].open());
     }
+    // A pane without room for that line says it in the last row.
+    let mut screen = opened(sample::busy(), true, 54, 8);
+    assert!(text(&mut screen).ends_with("↵ start\n"));
+    press(&mut screen, Code::Tab, 1_000);
+    let words = text(&mut screen);
+    assert!(words.ends_with(" ◆ 4 need you\n"), "{words}");
+    screen.input(Input::Tap { col: 50, row: 7 }, 9_000);
+    assert_eq!((screen.board, screen.focus), (false, Which::Queue));
 }
 
 /// A screen with the parts that ship, after the daemon's first answer.
