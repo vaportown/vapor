@@ -3,7 +3,7 @@
 
 //! What Vapor does by itself, and where the person keeps each choice.
 
-use crate::home::{self, No, Reply, sessions, usage};
+use crate::home::{self, No, Reply, models, sessions, usage};
 use crate::state::{DaemonState, save_snapshot_atomic};
 use serde_json::{Map, Value};
 use std::cell::OnceCell;
@@ -12,9 +12,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Mutex;
+use vapor_core::strength;
 use vapor_notify::{Need, Reason};
 use vapor_proto::home::{HomeReply, Refusal};
-use vapor_proto::settings::{Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders};
+use vapor_proto::settings::{
+    Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
+};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 
 #[derive(Debug, Default)]
@@ -214,6 +217,12 @@ impl<'a> Current<'a> {
 fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String {
     use vapor_store::summaries::automatic::Fallback;
     let cents = policy.daily_microfuel / 1_000_000;
+    let unit = if cents == 1 { "cent" } else { "cents" };
+    if policy.source == "claude" {
+        return format!(
+            "Text of Claude Code sessions goes to Claude, at most {cents} {unit} a day."
+        );
+    }
     if cents == u64::from(vapor_proto::home::SUMMARY_FUEL) {
         if policy.fallbacks.is_empty() {
             return SummaryReaders::Claude.notice().into();
@@ -240,7 +249,6 @@ fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String 
             Fallback::Opencode => "local OpenCode",
         });
     }
-    let unit = if cents == 1 { "cent" } else { "cents" };
     format!("Session text goes to {readers}, at most {cents} {unit} a day.")
 }
 
@@ -277,20 +285,36 @@ pub(crate) fn read(state: &DaemonState) -> Settings {
     list(&Current::new(state))
 }
 
+/// How strong new sessions start. A file that can't be read, or a word from a later Vapor,
+/// means the usual one, because no quality is off.
+pub(crate) fn quality(state: &DaemonState) -> Quality {
+    let current = Current::new(state);
+    let saved = current.saved().ok().and_then(Saved::quality);
+    saved.unwrap_or_default()
+}
+
 fn list(current: &Current<'_>) -> Settings {
-    let (confirmed, value, fixed) = match current.saved() {
+    let (confirmed, value, later, fixed) = match current.saved() {
         Ok(file) => (
             file.confirmed.is_some(),
-            file.model_quality.unwrap_or_default(),
+            file.quality().unwrap_or_default(),
+            matches!(file.model_quality, Some(Word::Later(_))),
             None,
         ),
-        Err(why) => (false, Quality::default(), Some(why)),
+        Err(why) => (false, Quality::default(), false, Some(why)),
+    };
+    let clients = models::clients(current.state);
+    let means = |quality| {
+        let starts = clients.iter().filter_map(|c| strength::start(*c, quality));
+        strength::words(&starts.collect::<Vec<_>>())
     };
     let quality = QualityRow {
         value,
         fixed,
-        best: String::new(),
-        balanced: String::new(),
+        best: means(Quality::Best),
+        balanced: means(Quality::Balanced),
+        saved: models::saved_start(current.state).map(|start| start.words()),
+        note: later.then(|| LATER.to_owned()),
     };
     let rows = Setting::ALL
         .into_iter()
@@ -313,6 +337,8 @@ fn list(current: &Current<'_>) -> Settings {
         quality: Some(quality),
     }
 }
+
+const LATER: &str = "This Vapor doesn't know the saved word, so it uses Best.";
 
 fn failed(why: impl Into<String>) -> No {
     No::new(Refusal::Failed, why)
@@ -384,11 +410,14 @@ fn prepare(
     }
     if confirm || quality.is_some() {
         let before = current.saved().map_err(failed)?;
-        if let Some(value) = quality
-            && value != before.model_quality.unwrap_or_default()
-        {
-            let file = changes.saved.get_or_insert_with(|| before.clone());
-            file.model_quality = Some(value);
+        if let Some(value) = quality {
+            let word = Some(Word::Known(value));
+            // Best is there from the beginning, so choosing it writes nothing.
+            let usual = before.model_quality.is_none() && value == Quality::default();
+            if !usual && before.model_quality != word {
+                let file = changes.saved.get_or_insert_with(|| before.clone());
+                file.model_quality = word;
+            }
         }
         if confirm && before.confirmed.is_none() {
             let file = changes.saved.get_or_insert_with(|| before.clone());
@@ -449,6 +478,16 @@ async fn change(
         crate::blocking::run(move || save(&path, &saved))
             .await
             .map_err(|_| failed("Vapor couldn't save the settings. Try again."))??;
+    }
+    if quality.is_some() {
+        // Last, so that a refusal above leaves the saved models alone.
+        let writer = state.clone();
+        let forgot = crate::blocking::run(move || models::forget_levels(&writer)).await;
+        if !matches!(forgot, Ok(Ok(()))) {
+            return Err(failed(
+                "Vapor saved the setting but couldn't let go of the models saved before. Try again.",
+            ));
+        }
     }
     Ok(HomeReply::Done)
 }
@@ -614,7 +653,7 @@ mod tests {
         assert_eq!(policy(&state).revision(), custom.revision());
         assert_eq!(
             notice(&state),
-            "Session text goes to Claude, at most 10 cents a day."
+            "Text of Claude Code sessions goes to Claude, at most 10 cents a day."
         );
         use vapor_store::summaries::automatic::{Fallback, Settings};
         db.configure_summary_destinations(
@@ -654,6 +693,55 @@ mod tests {
             .unwrap();
         assert_eq!(after.vendors().len(), 3);
         assert_eq!(after.since, before.since);
+    }
+
+    /// Second look at digest. The setup of 0.7.75 to 0.7.85 had "Claude Code only" chosen
+    /// beforehand, with the limits of today. Whoever took it as it was then says yes to a sentence
+    /// that names three readers and leaves out no session.
+    #[tokio::test]
+    async fn second_look_the_usual_yes_of_an_older_release_gets_what_the_new_sentence_says() {
+        let dir = crate::TempDir::new("summary-older-yes");
+        let state = daemon(&dir);
+        let host = state.host_id().0.clone();
+        let db = state.vapor_store().unwrap();
+        let before = db.set_auto_summary(&host, "claude", 20, 2, 1).unwrap();
+        // An older screen can confirm the list without naming the other readers.
+        let old = Setting::FIRST_RUN.map(|setting| (setting, true));
+        set(&state, old.into(), true).await.unwrap();
+        let kept = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        assert_eq!(kept.revision(), before.revision());
+        assert!(!kept.allows_provider("codex") && !kept.allows_provider("antigravity"));
+
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        let choices = Setting::FIRST_RUN.map(|setting| (setting.answer(true, notice), true));
+        set(&state, choices.into(), true).await.unwrap();
+        let policy = db
+            .auto_summary_status(&host, DaemonState::now_secs())
+            .unwrap();
+        let sessions = ["claude", "codex", "antigravity"].map(|of| policy.allows_provider(of));
+        assert_eq!((sessions, policy.vendors().len()), ([true; 3], 3));
+        assert_eq!(policy.revision(), before.revision() + 1);
+        assert_eq!(read(&state).row(SummarizeSessions).unwrap().says(), notice);
+        // The Claude Code sessions that already run still get their chapters.
+        assert_eq!(policy.since, 1);
+    }
+
+    /// Until that yes, the setting must not look as if it held for every session.
+    #[tokio::test]
+    async fn second_look_the_setting_says_that_only_claude_code_sessions_are_summarized() {
+        let dir = crate::TempDir::new("summary-claude-code-only");
+        let state = daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        db.set_auto_summary(&state.host_id().0, "claude", 20, 2, 1)
+            .unwrap();
+        let settings = read(&state);
+        let note = settings.row(SummarizeSessions).unwrap().says();
+        assert_eq!(
+            note,
+            "Text of Claude Code sessions goes to Claude, at most 20 cents a day."
+        );
     }
 
     #[test]
@@ -707,6 +795,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn choosing_a_quality_forgets_the_models_saved_before() {
+        use vapor_proto::home::{Choice, Client, Effort, Family, HomeRequest, Target};
+
+        let dir = crate::TempDir::new("settings-saved-model");
+        let state = daemon(&dir);
+        let start = |target, effort| Choice {
+            target,
+            effort,
+            ultra: false,
+            folder: None,
+        };
+        let sonnet = start(Target::Model(Family::Sonnet), Some(Effort::Low));
+        models::set_default(&state, sonnet).await.unwrap();
+        let astra = start(Target::Model(Family::Astra), Some(Effort::High));
+        models::set_default(&state, astra).await.unwrap();
+        let row = read(&state).quality.unwrap();
+        assert_eq!(row.value, Quality::Best);
+        assert_eq!(row.saved.as_deref(), Some("Astra high"));
+        assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Low));
+
+        // The same word again also counts, because the saved models went before it.
+        let best = HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: Some(Quality::Best),
+            confirm: false,
+        };
+        assert_eq!(home::carry_out(&state, best).await, HomeReply::Done);
+        assert_eq!(read(&state).quality.unwrap().saved, None);
+        assert_eq!(models::usual(&state, Family::Sonnet), Some(Effort::Max));
+        let choices = models::choices(&state);
+        // Codex stays the person's client. Only its model and level follow the setting.
+        assert_eq!(
+            choices.default,
+            start(Target::Model(Family::Astra), Some(Effort::Max))
+        );
+        let first = |client| vapor_core::choice::first_model(&choices, client);
+        assert_eq!(first(Client::Claude), Family::Opus);
+
+        // A change of other settings keeps what was saved.
+        let mission = start(Target::Mission, None);
+        models::set_default(&state, mission.clone()).await.unwrap();
+        set(&state, [(ClaimResets, false)].into(), true)
+            .await
+            .unwrap();
+        assert_eq!(models::choices(&state).default, mission);
+        set_choices(&state, BTreeMap::new(), Some(Quality::Balanced), false)
+            .await
+            .unwrap();
+        assert_eq!(models::choices(&state).default, mission);
+        assert_eq!(models::usual(&state, Family::Opus), Some(Effort::Medium));
+    }
+
+    #[tokio::test]
     async fn quality_survives_restart_and_a_broken_file_refuses_even_the_default() {
         use vapor_proto::home::HomeRequest;
 
@@ -741,7 +882,21 @@ mod tests {
         let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.rest["later"], 42);
 
-        let broken = r#"{"model-quality":"unknown"}"#;
+        // A word from a later Vapor changes nothing else, and it goes when they choose again.
+        fs::write(&path, r#"{"model-quality":"deepest","claim-resets":false}"#).unwrap();
+        let row = read(&state).quality.unwrap();
+        assert_eq!((row.value, row.fixed), (Quality::Best, None));
+        assert_eq!(row.note.as_deref(), Some(LATER));
+        assert!(!is_on(&state, ClaimResets));
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Best)).await,
+            HomeReply::Done
+        );
+        let row = read(&state).quality.unwrap();
+        assert_eq!((row.value, row.note), (Quality::Best, None));
+        assert!(!is_on(&state, ClaimResets));
+
+        let broken = r#"{"model-quality":"best""#;
         fs::write(&path, broken).unwrap();
         let reason = read(&state).quality.unwrap().fixed.unwrap();
         assert!(reason.contains("settings.json"));
@@ -1107,7 +1262,7 @@ mod tests {
         assert_eq!(pending.quality.unwrap().value, Quality::Best);
         assert_eq!(home::carry_out(&state, change).await, HomeReply::Done);
         let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.model_quality, Some(Quality::Balanced));
+        assert_eq!(saved.model_quality, Some(Word::Known(Quality::Balanced)));
         assert_eq!(saved.claim_resets, Some(false));
         assert!(saved.confirmed.is_some());
     }

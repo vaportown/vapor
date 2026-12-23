@@ -25,6 +25,7 @@ pub mod rotation;
 pub mod script;
 pub mod secrets;
 pub mod shepherd;
+pub mod strength;
 pub mod typed_input;
 pub mod usage_outlook;
 

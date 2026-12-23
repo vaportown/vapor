@@ -1290,7 +1290,7 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};
     use vapor_proto::ProviderKind;
     let prompt = "Read the handoff.";
-    for (provider, request, action, refusal) in [
+    let claude_refuses = |refusal: Value| {
         (
             ProviderKind::Claude,
             claude(
@@ -1301,8 +1301,21 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
                 7_000,
                 json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use"}]}}),
             ),
-            usage_limit(),
-        ),
+            refusal,
+        )
+    };
+    for (provider, request, action, refusal) in [
+        claude_refuses(usage_limit()),
+        claude_refuses(api_error(
+            5_000,
+            "authentication_failed",
+            Value::Null,
+            json!(401),
+        )),
+        claude_refuses(worded(
+            api_error(5_000, "unknown", Value::Null, json!(403)),
+            CLAUDE_ACCOUNT_HELD,
+        )),
         (
             ProviderKind::Codex,
             codex(8_000, json!({"type":"user_message","message":prompt})),

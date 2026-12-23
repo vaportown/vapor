@@ -20,7 +20,7 @@ use crate::claude::{
     main_record, parse_claude_turn, request_text, same_answer, strip_media_from_jsonl_line,
 };
 use crate::interrupted::{
-    WINDOW_MS, claude_failed, claude_transient, claude_turn_failure, claude_usage_limit, record_ms,
+    WINDOW_MS, claude_failed, claude_refused, claude_transient, claude_turn_failure, record_ms,
 };
 
 /// A kept row, and its number in the file.
@@ -138,7 +138,7 @@ impl Fold {
             self.forms.push(whole);
         }
         let at_ms = record_ms(&row["timestamp"]);
-        if at_ms.is_some() && !claude_usage_limit(row) {
+        if at_ms.is_some() && !claude_refused(row) {
             self.work = Some(kept.clone());
         }
         if let Some(at_ms) = at_ms.filter(|_| claude_transient(row)) {
