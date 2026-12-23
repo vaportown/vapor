@@ -3853,6 +3853,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let mut client_reported = false;
             if active.redraw_restore.is_some_and(|at| Instant::now() >= at) {
                 active.redraw_restore = None;
+                approver.withdraw_offer();
                 active.resize(self.size.get());
                 view = ScreenView::read(&active);
             }
@@ -3864,13 +3865,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     self.size.set(size);
                     // The host's own resize makes the client redraw; no nudge is owed.
                     active.redraw_restore = None;
+                    approver.withdraw_offer();
                     active.resize(size);
                     if let Some(rep) = pending_pty.as_mut() {
                         rep.resize(size);
                     }
-                    // Rows cut or padded to the new width are not something the client
-                    // drew. Read the screen as it now stands (nothing, until the client
-                    // redraws) instead of acting on what was read at the old width.
+                    // A new size invalidates even an identical-looking menu.
                     view = ScreenView::read(&active);
                 }
             }
@@ -8183,7 +8183,7 @@ impl ScreenView {
                 && vapor_vt::codex_model_change_lines(&lines),
             recap_card: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_recap_card_lines(&lines),
-            approval: read_approval_request_lines(provider, &lines, cols),
+            approval: vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines),
             account_copy: (pty.provider == ProviderKind::Claude)
                 .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
@@ -12123,6 +12123,47 @@ mod tests {
         assert_eq!(
             (a.request_to_write_ms.count, a.request_to_write_ms.p50),
             (1, Some(40))
+        );
+    }
+
+    // [queue.unsure] A status update cannot turn the surviving prefix into a new request.
+    #[test]
+    fn a_resized_menu_waits_for_the_whole_command() {
+        use crate::approvals::ApprovalMode;
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let mut approver = Approver::new(ApprovalMode::Auto, SessionId("resize".into()), pace);
+        let start = Instant::now();
+        let menu = approval_screens()[1].1;
+        let long = menu
+            .replace("\x1b[H", "\x1b[H.\r\n")
+            .replace("cargo test", &format!("ls{}&& echo more", " ".repeat(68)));
+        pty.draw(long.as_bytes());
+        assert!(
+            ScreenView::read(&pty)
+                .approval
+                .unwrap()
+                .summary
+                .ends_with("echo more")
+        );
+        pty.resize(TermSize { rows: 24, cols: 70 });
+        pty.draw(b"\x1b[1;1H*");
+        let prefix = read_approval_request_lines(
+            vapor_vt::ProviderKind::Codex,
+            &pty.screen.visible_lines(),
+            70,
+        );
+        assert_eq!(prefix.unwrap().summary, "ls");
+        let view = ScreenView::read(&pty);
+        assert!(view.approval.is_none());
+        for ms in [0, 100] {
+            let step = terminal_step(&mut approver, &mut pty, start + Duration::from_millis(ms));
+            assert!(step.keys.is_none() && step.judge.is_none() && step.records.is_empty());
+        }
+        pty.draw(menu.as_bytes());
+        assert_eq!(
+            ScreenView::read(&pty).approval.unwrap().summary,
+            "cargo test"
         );
     }
 
