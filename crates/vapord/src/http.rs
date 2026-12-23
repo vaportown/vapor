@@ -1867,6 +1867,111 @@ mod tests {
         }
     }
 
+    // The list of sessions keeps what a client asks from other programs. The queue holds the
+    // same words, and what the person answered. A search shows the status line.
+    #[tokio::test]
+    async fn another_session_reads_no_question_and_no_answer() {
+        use axum::body::{Body, to_bytes};
+        use serde_json::{Value, json};
+        use std::process::{Command, Stdio};
+        use tower::ServiceExt;
+        use vapor_proto::{AttentionKind, SessionActivity, SessionId, TaskAttention};
+
+        const TYPED: &str = "hunter2";
+        const ASKED: &str = "Kf8sQz2LmX9vTb4R";
+
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let send = async |path: &str, token: &str, program: u32, write: Option<Value>| {
+            let request = match &write {
+                Some(_) => Request::post(path).header("content-type", "application/json"),
+                None => Request::get(path),
+            };
+            let request = request
+                .header("authorization", format!("Bearer {token}"))
+                .extension(ConnectInfo(Peer::Process(program)))
+                .body(write.map_or_else(Body::empty, |write| Body::from(write.to_string())))
+                .unwrap();
+            let reply = router(state.clone()).oneshot(request).await.unwrap();
+            let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+
+        // A program that this process starts belongs to this process too, so the session that
+        // asks is the started one.
+        let mut asker = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let (asks, reads, outside) = (asker.id(), std::process::id(), 1);
+        let mut tokens = Vec::new();
+        for (record, pid) in [("one", asks), ("two", reads)] {
+            let mut task = crate::missions::bench::task(record);
+            task.title = "Move the database".into();
+            state.hold_tasks().upsert(task);
+            let wrapper = format!("wrapper-{record}");
+            let attach = vapor_proto::AttachTaskRequest {
+                pid,
+                session_id: SessionId(wrapper.clone()),
+                rex_block: Some(format!("block:{record}")),
+                ..local_wrapper(&state)
+            };
+            state.attach_task(record, attach).await.unwrap().unwrap();
+            let (_, token) = state.tokens().issue(&wrapper, "report").unwrap().unwrap();
+            tokens.push(token);
+        }
+        let (one, two) = (&*tokens[0], &*tokens[1]);
+
+        // The first session asks, the person types a password, and then its client asks.
+        let question = json!({"request_id": "q", "title": "What opens the test database?"});
+        let opened = send("/v2/notifications", one, asks, Some(question)).await;
+        let opened: Value = serde_json::from_str(&opened).unwrap();
+        let id = opened["notification"]["id"].as_str().unwrap();
+        let (record, answer) = (
+            format!("/v2/notifications/{id}"),
+            format!("/v2/notifications/{id}/answer"),
+        );
+        let typed = json!({"request_id": "a", "action": "reply", "text": TYPED});
+        send(&answer, "person", outside, Some(typed)).await;
+        state.emit_event(PoolEvent::SessionStatus {
+            session_id: SessionId("wrapper-one".into()),
+            activity: SessionActivity::NeedsYou,
+            attention: Some(TaskAttention {
+                kind: AttentionKind::Permission,
+                message: format!("Allow Bash: mysql --password={ASKED}"),
+                since_secs: 1,
+            }),
+            detail: None,
+        });
+
+        let all = "/v2/notifications?all=true";
+        let held = async |path: &str, token: &str, program: u32| {
+            let body = send(path, token, program, None).await;
+            [TYPED, ASKED].map(|text| body.contains(text))
+        };
+        // The person and the session that asked read them. Its own wait sends no token.
+        for (token, program) in [("person", outside), (one, asks)] {
+            assert_eq!(held(all, token, program).await, [true, true]);
+            assert_eq!(held(&record, token, program).await, [true, false]);
+        }
+        assert_eq!(held(&answer, "", asks).await, [true, false]);
+
+        let mut read = Vec::new();
+        for path in [all, &*record, &*answer, "/v1/search?q=database"] {
+            for (who, token, program) in [
+                ("another session", two, reads),
+                ("another session without its token", "", reads),
+                ("a program without a token", "", outside),
+            ] {
+                let [typed, asked] = held(path, token, program).await;
+                if typed || asked {
+                    read.push((path.replace(id, "<id>"), who, typed, asked));
+                }
+            }
+        }
+        assert!(read.is_empty(), "{read:#?}");
+
+        drop(asker.stdin.take());
+        asker.wait().unwrap();
+    }
+
     #[tokio::test]
     async fn registering_the_same_wrapper_leaves_the_browser_request_visible() {
         let state = DaemonState::new(Default::default(), None, None);
