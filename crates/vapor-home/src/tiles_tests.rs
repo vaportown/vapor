@@ -526,6 +526,8 @@ fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
         assert!(!rows.windows(2).any(|two| two.iter().all(blank)));
         assert!(!rows.last().is_some_and(blank), "{:?}", text(&rows));
     }
+    let long = home.needs.iter().map(|need| need.text.lines().count());
+    assert_eq!(long.collect::<Vec<_>>(), [25, 1, 1, 1]);
     let answer = home.session("s5").unwrap();
     let rows = text(&preview(answer, home.recent("s5"), &[], &home, &cx(81, 80)));
     assert!(rows.contains(&"- #412, #415, and #420".into()), "{rows:?}");

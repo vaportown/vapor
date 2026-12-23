@@ -50,8 +50,8 @@ pub fn busy() -> Home {
     }
 }
 
-/// The busy day as it can be, too: titles and answers that don't fit, sessions that have said
-/// nothing yet, and letters that take two cells.
+/// The busy day as it can be, too: titles, answers, and requests that don't fit, sessions that
+/// have said nothing yet, and letters that take two cells.
 pub fn rough() -> Home {
     let mut home = busy();
     let records = serde_json::from_str(include_str!("sample/rough.json"));
@@ -68,6 +68,7 @@ pub fn rough() -> Home {
             "アップロードのテストが時々失敗する原因を調べて直す",
             "再試行がロックの解放より先に始まるため、二つのジョブが同じ部分を書き込む。",
         ),
+        ("s2", "Rotate the signing keys", ""),
         ("s6", "🚀 Ship it 👩‍🚀 🇯🇵", "👍"),
         (
             "s7",
@@ -82,6 +83,33 @@ pub fn rough() -> Home {
         let mut needs = home.needs.iter_mut();
         if let Some(need) = needs.find(|need| need.session.as_deref() == Some(id)) {
             need.from = title.into();
+        }
+    }
+    let requests = [
+        (
+            "s1",
+            include_str!("sample/rotate-keys.txt").trim_end(),
+            "The script makes a new key for staging, copies its public half to every machine, \
+             and waits until all of them know it. The old key stays valid for 24 hours.",
+        ),
+        (
+            "s2",
+            "docker run --rm --read-only -v \"$PWD/config/keys:/keys:ro\" -v \"$PWD/out:/out\" \
+             --env ENV=staging --env KEEP_OLD_FOR=24h registry.example.com/ops/rotate-keys:2.4 \
+             rotate --input /keys/current.pem --output /out/next.pem --algorithm ed25519 \
+             --notify \"https://hooks.example.com/ops?channel=keys&env=staging\" \
+             && ./scripts/check-keys.sh --env staging --expect next --timeout 300 \
+             | tee \"out/rotate-$(date +%F).log\"",
+            "The container makes the new key, and a second script waits until every machine \
+             knows it. The old key stays valid for 24 hours.",
+        ),
+    ];
+    let answers = home.needs[0].reply.clone();
+    for (id, text, why) in requests {
+        let mut needs = home.needs.iter_mut();
+        if let Some(need) = needs.find(|need| need.session.as_deref() == Some(id)) {
+            (need.kind, need.reply) = (NeedKind::Permission, answers.clone());
+            (need.text, need.detail) = (text.into(), Some(why.into()));
         }
     }
     for session in home
