@@ -261,10 +261,10 @@ fn a_session_that_opens_again_keeps_its_earlier_conversations() {
 }
 
 #[test]
-fn only_the_four_most_recent_distinct_sources_survive() {
+fn only_the_most_recent_distinct_sources_survive() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let mut all = Vec::new();
-    for n in 1..=7 {
+    for n in 1..=15 {
         if n > 1 {
             switch(
                 &db,
@@ -274,7 +274,8 @@ fn only_the_four_most_recent_distinct_sources_survive() {
                 Trust::Internal,
             );
         }
-        let row = select(&db, &n.to_string(), ProviderKind::Claude, &n.to_string());
+        let digit = format!("{n:x}");
+        let row = select(&db, &n.to_string(), ProviderKind::Claude, &digit);
         let trail = format!("claude:{}", &identity(HOST, &row).unwrap().1[..24]);
         db.remember_chapter_source(HOST, &row, BIRTH, &trail)
             .unwrap();
