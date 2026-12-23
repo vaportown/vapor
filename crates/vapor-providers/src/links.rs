@@ -4,9 +4,21 @@
 //! Where a path leads on this computer's disk, for the rules of automatic approval.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use vapor_core::approval::Links;
+
+/// Where other disks and servers appear. One that doesn't answer would hold up the session that
+/// waits for this, so a path is followed only this far.
+const AWAY: [&str; 6] = [
+    "/volumes",
+    "/network",
+    "/net",
+    "/mnt",
+    "/media",
+    "/run/media",
+];
 
 /// One request is read in many ways, so this remembers each answer. Make one per request.
 #[derive(Debug)]
@@ -37,18 +49,49 @@ impl Disk {
     }
 
     fn look(&self, path: &Path) -> Option<String> {
-        // What doesn't exist so far counts as a part of the nearest folder that does.
-        let real = path.ancestors().find_map(|at| {
-            let rest = path.strip_prefix(at).ok()?;
-            Some(at.canonicalize().ok()?.join(rest))
-        })?;
+        let real = walk(path)?;
         let own = self.own.iter().find_map(|(folder, name)| {
-            let rest = real.strip_prefix(folder).ok()?;
+            let real = lower(&real);
+            let rest = real.strip_prefix(lower(folder)).ok()?;
             Some(Path::new(name).join(rest))
         });
         let real = own.unwrap_or(real);
         (real != path).then(|| real.to_string_lossy().into_owned())
     }
+}
+
+/// A Mac opens a path in any case.
+fn lower(path: &Path) -> PathBuf {
+    path.to_string_lossy().to_lowercase().into()
+}
+
+/// The path without links. What doesn't exist so far keeps its name.
+fn walk(path: &Path) -> Option<PathBuf> {
+    let parts = |path: &Path| -> Vec<OsString> {
+        let parts = path.components().rev();
+        parts.map(|part| part.as_os_str().to_owned()).collect()
+    };
+    let (mut real, mut left, mut links) = (PathBuf::new(), parts(path), 0);
+    while let Some(part) = left.pop() {
+        if part == Component::ParentDir.as_os_str() {
+            real.pop();
+            continue;
+        }
+        real.push(part);
+        if AWAY.iter().any(|away| lower(&real) == Path::new(away)) {
+            break;
+        }
+        if let Ok(target) = real.read_link() {
+            links += 1;
+            if links > 40 {
+                return None;
+            }
+            real.pop();
+            left.extend(parts(&target));
+        }
+    }
+    real.extend(left.into_iter().rev());
+    Some(real)
 }
 
 impl Links for Disk {
@@ -76,12 +119,14 @@ mod tests {
         }
         fs::write(at(".ssh/id_rsa"), "").unwrap();
         for (place, link) in [
-            ("moved/settings", "work/settings"),
-            ("moved", "work/all"),
-            (".ssh/id_rsa", "work/notes.txt"),
-            ("work/src", "work/code"),
+            (at("moved/settings"), "work/settings"),
+            ("../moved/../moved".into(), "work/all"),
+            (at(".ssh/id_rsa"), "work/notes.txt"),
+            (at("work/src"), "work/code"),
+            ("circle".into(), "work/circle"),
+            ("/Volumes/away".into(), "work/away"),
         ] {
-            symlink(&at(place), &at(link)).unwrap();
+            symlink(&place, &at(link)).unwrap();
         }
         let disk = Disk::with(Some((at("moved/settings"), at("moved/data"))));
         let (cwd, me) = (at("work"), home.path().to_str().unwrap());
@@ -108,11 +153,17 @@ mod tests {
             );
         }
         for (kind, request) in [
-            (Command, "cat code/lib.rs new/file.txt"),
+            (Command, "cat code/lib.rs new/file.txt circle/x away/../y"),
             (Command, "all/data/versions/1/vapor report done"),
             (Edit, "Edit file: code/lib.rs"),
         ] {
             assert_eq!(hard_floor_with(kind, request, &facts), None, "{request}");
+        }
+        for cwd in ["work/settings", "MOVED/Settings"] {
+            let cwd = at(cwd);
+            let cwd = cwd.to_str().unwrap();
+            let inside = FloorFacts { cwd, ..facts };
+            assert!(hard_floor_with(Command, "ls", &inside).is_some(), "{cwd}");
         }
     }
 }

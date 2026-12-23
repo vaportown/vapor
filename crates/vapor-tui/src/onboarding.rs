@@ -16,7 +16,6 @@ use ratatui::{
     widgets::{Block, Paragraph, Wrap},
 };
 use std::{io, thread::JoinHandle, time::Duration};
-use vapor_core::mission_routing::MissionRoutingPreferences;
 use vapor_proto::{ProviderKind, surface};
 
 mod summaries;
@@ -50,7 +49,6 @@ pub enum Step {
     Routing {
         ready: Vec<ProviderKind>,
         unavailable: usize,
-        preferences: Option<MissionRoutingPreferences>,
     },
     Summaries(SummarySetup),
     Review(SummarySetup),
@@ -63,7 +61,6 @@ pub enum Step {
 pub struct Panel {
     step: Step,
     offer_opencode: bool,
-    details: bool,
     offset: u16,
     last: u16,
     visible: u16,
@@ -75,7 +72,6 @@ impl Panel {
         Self {
             step,
             offer_opencode: false,
-            details: false,
             offset: 0,
             last: 0,
             visible: 0,
@@ -127,8 +123,6 @@ impl Panel {
                 return self.finish(Step::Workspace);
             }
             (Step::Waiting(_), _) => return None,
-            (Step::Routing { .. }, Char('d')) if !self.details => return self.show_details(true),
-            (Step::Routing { .. }, Esc) if self.details => return self.show_details(false),
             (Step::Routing { .. } | Step::Unavailable, Esc) => {
                 return self.finish(Step::AddHarnesses);
             }
@@ -173,13 +167,6 @@ impl Panel {
 
     fn finish(&mut self, step: Step) -> Option<Action> {
         self.update(step);
-        None
-    }
-
-    fn show_details(&mut self, show: bool) -> Option<Action> {
-        self.details = show;
-        self.offset = 0;
-        self.targets.clear();
         None
     }
 
@@ -251,24 +238,7 @@ impl Panel {
                 "Sign in from a second terminal if needed, then choose Find and import.".into(),
                 "For limits and holds, open the workspace and press 2 for Pool.".into(),
             ]),
-            Step::Routing { preferences, .. } if self.details => {
-                let mut lines = Vec::new();
-                if let Some(prefs) = preferences {
-                    lines.push("For Missions, Vapor tries available model families in this order.".into());
-                    for (label, families) in [
-                        ("Writing and design", &prefs.taste),
-                        ("Complex work", &prefs.complex),
-                        ("Routine work", &prefs.routine),
-                    ] {
-                        let names = families.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>();
-                        lines.push(format!("{label} · {}", names.join(", ")).into());
-                    }
-                } else {
-                    lines.push("Vapor could not read your Mission settings. Check ~/.config/vapor/mission-routing.json.".into());
-                }
-                ("Routing details", lines)
-            }
-            Step::Routing { ready, unavailable, .. } => {
+            Step::Routing { ready, unavailable } => {
                 let mut lines = vec!["Start a session in your project folder.".into()];
                 for (provider, name, command) in [
                     (ProviderKind::Claude, "Claude Code", "vapor claude"),
@@ -345,9 +315,6 @@ impl Panel {
         };
         if self.can_start_opencode() {
             keys.push(("o OpenCode · local or paid", Char('o')));
-        }
-        if matches!(self.step, Step::Routing { .. }) && !self.details {
-            keys.push(("d Details", Char('d')));
         }
         if !matches!(
             self.step,
@@ -554,7 +521,6 @@ mod tests {
         let mut panel = Panel::new(Step::Routing {
             ready: vec![ProviderKind::Claude],
             unavailable: 0,
-            preferences: None,
         });
         let compact = screen(&mut panel, 30, 13);
         assert!(
@@ -658,10 +624,9 @@ mod tests {
             let mut panel = Panel::new(Step::Routing {
                 ready: vec![ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity],
                 unavailable: 1,
-                preferences: Some(Default::default()),
             });
             for (width, height, index) in events {
-                let key = [KeyCode::Down, KeyCode::Up, KeyCode::Char('d'), KeyCode::Esc][index];
+                let key = [KeyCode::Down, KeyCode::Up, KeyCode::End, KeyCode::Esc][index];
                 prop_assert_eq!(panel.key(key), None);
                 screen(&mut panel, width, height);
                 prop_assert!(panel.offset <= panel.last);

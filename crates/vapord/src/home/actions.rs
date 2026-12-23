@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
+use tokio::time::Instant;
 use vapor_core::dispatch::check_direct_prompt;
 use vapor_core::naming::tidy_title;
 pub(crate) use vapor_proto::dispatch::Started;
@@ -62,6 +64,13 @@ pub(crate) enum Ended {
     /// The Rex server went away.
     Lost,
 }
+
+/// For how many seconds Rex surely remembers a key.
+const REMEMBERED: u64 = 6 * 60;
+
+/// How long the wrapper of a closed pane may take to end. Rex hangs it up, and ends it by force
+/// four seconds later.
+const CLOSING: Duration = Duration::from_secs(6);
 
 /// The facet that says how a pane went away while the client in it still ran.
 pub(crate) const ENDED: &str = "vapor.ended";
@@ -356,6 +365,34 @@ async fn launch(state: &DaemonState, task: &TaskRecord, instead: Option<String>)
     opened.map(drop)
 }
 
+/// Goes on with the starts that Rex never answered, because Rex or this daemon went away. While
+/// Rex knows the key, a new try finds the pane of the first one. A later try could open a second
+/// pane, so by then the start has failed.
+pub(crate) fn finish_starts(state: &DaemonState) {
+    let unanswered = |task: &TaskRecord| {
+        task.state == TaskState::Launching && opened_here(task) && !task.has_launch_evidence()
+    };
+    let state = state.clone();
+    crate::spawn_background(async move {
+        let ids = state.with_tasks(|tasks| {
+            let left = tasks.records().filter(|task| unanswered(task));
+            left.map(|task| task.id.clone()).collect::<Vec<_>>()
+        });
+        for id in ids.unwrap_or_default() {
+            let turn = state.session_turn().lock().await;
+            let Some(task) = state.get_task(&id).filter(unanswered) else {
+                continue;
+            };
+            if DaemonState::now_secs().saturating_sub(task.updated_at_secs) < REMEMBERED {
+                let _ = launch(&state, &task, None).await;
+            } else {
+                drop(turn);
+                settle(&state, &id).await;
+            }
+        }
+    });
+}
+
 /// Finds out whether the start with this key ran, and stops one that hasn't.
 pub(crate) async fn settle(state: &DaemonState, key: &str) -> Settled {
     let id = session_id(key);
@@ -398,6 +435,7 @@ pub(crate) async fn reopen(
 ) -> Result<String, No> {
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
+        let_end(&state, &id).await;
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
         let again = task.facets.get(OPENING).is_some_and(|last| *last == *key);
@@ -428,6 +466,20 @@ pub(crate) async fn reopen(
         ))
     };
     opened.await.unwrap_or_else(failed)
+}
+
+/// Waits a moment for the wrapper of a session that ended.
+async fn let_end(state: &DaemonState, id: &str) {
+    let began = Instant::now();
+    let closed = |task: TaskRecord| ended(&task).is_some();
+    while state.get_task(id).is_some_and(closed) && began.elapsed() < CLOSING {
+        let (home, id) = (state.effective_home_dir(), id.to_owned());
+        let runs = crate::blocking::run(move || mission_receipts::runs(&home, &id)).await;
+        if !matches!(runs, Ok(true)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran

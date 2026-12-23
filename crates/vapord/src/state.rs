@@ -33,7 +33,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
 use vapor_core::naming::title_from_intent;
 use vapor_core::{
-    NameSignals, PoolLedger, RemoveAccountError, RoutingPolicy, builtin_session_name,
+    NameSignals, PoolLedger, RemoveAccountError, Renewal, RoutingPolicy, builtin_session_name,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
@@ -112,7 +112,7 @@ const MAX_SCANNED_PROJECTS: usize = 200;
 /// How long `POST /v1/probe` waits for the usage pass before it answers with what the pool
 /// holds. Shorter than the 45 seconds the apps give the request, so a slow pass is an
 /// answer and not a timeout; the pass goes on, and its readings reach clients as events.
-pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(25);
 const MAX_LISTED_PROJECTS: usize = 25;
 #[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2824,7 +2824,10 @@ impl DaemonState {
                             ));
                         }
                         updated = ledger.update_account_usage(&account.id, usage);
-                        self.inner.runtime.usage_payers.note(&account.id, payer);
+                        // A limit that a session reached belongs to the account it ran on.
+                        if self.inner.runtime.usage_payers.note(&account.id, payer) {
+                            updated = ledger.confirm_account_quota_reset(&account.id).or(updated);
+                        }
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
                     }
@@ -3649,13 +3652,15 @@ impl DaemonState {
 
     /// Attempts to acquire a lease for a caller on this host.
     pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {
-        self.acquire_from(req, true).await
+        self.acquire_from(req, true, false).await
     }
 
+    /// `use_reserve` lets this one session use what is left for mission managers.
     pub(crate) async fn acquire_from(
         &self,
         mut req: AcquireLeaseRequest,
         local: bool,
+        use_reserve: bool,
     ) -> io::Result<Option<Lease>> {
         // The person's choice holds for every session, also one that an earlier version of
         // the wrapper runs.
@@ -3675,6 +3680,7 @@ impl DaemonState {
                 Some(self.host_id().clone())
             });
             let reserve = crate::home::usage::reserve(self, ledger.accounts(), now);
+            let reserve = reserve.filter(|_| !use_reserve);
             let acquired = ledger.acquire_with_selection(
                 &req,
                 now,
@@ -3729,7 +3735,7 @@ impl DaemonState {
     }
 
     /// Renews a live, non-expired lease until `now + ttl_secs`.
-    pub async fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> io::Result<bool> {
+    pub async fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> io::Result<Renewal> {
         self.renew_lease_with_clock(token, ttl_secs, Self::now_secs)
             .await
     }
@@ -3739,22 +3745,26 @@ impl DaemonState {
         token: LeaseToken,
         ttl_secs: u64,
         clock: impl FnOnce() -> u64,
-    ) -> io::Result<bool> {
-        let renewed = {
+    ) -> io::Result<Renewal> {
+        let renewal = {
             let mut ledger = self.inner.ledger.write().await;
             // A switch ahead of us can already have seen this lease expire.
-            let renewed = ledger.renew(token, clock(), ttl_secs);
-            if renewed && let Some(lease) = ledger.get_lease(token) {
+            let now = clock();
+            let reserve = crate::home::usage::reserve(self, ledger.accounts(), now);
+            let renewal = ledger.renew_or_leave(token, now, ttl_secs, reserve.as_deref());
+            if renewal != Renewal::Lost
+                && let Some(lease) = ledger.get_lease(token)
+            {
                 self.local_leases().renewed(lease);
             }
-            renewed
+            renewal
         };
 
-        if renewed {
+        if renewal != Renewal::Lost {
             self.persist().await?;
         }
 
-        Ok(renewed)
+        Ok(renewal)
     }
 
     /// Releases a live lease by fencing token, persisting and broadcasting on success.
@@ -4442,7 +4452,7 @@ mod tests {
         assert!(futures_util::poll!(&mut renewal).is_pending());
         now.set(lease.expires_at_secs);
         drop(ledger);
-        assert!(!renewal.await.unwrap());
+        assert_eq!(renewal.await.unwrap(), Renewal::Lost);
         assert_eq!(
             state.ledger().read().await.get_lease(lease.token),
             Some(&lease)

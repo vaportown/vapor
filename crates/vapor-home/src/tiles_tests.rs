@@ -141,6 +141,11 @@ fn the_ground_shows_who_needs_the_person_and_who_works() {
             assert_eq!((rows.len(), grounds(&rows)), (12, 8), "{state:?}");
             assert_eq!(grounds(&empty), 8, "{state:?}");
         }
+        // With many sessions there is no room for words, and the title gets the ground. Tiles
+        // of two rows stand directly under each other, so theirs would run together.
+        let low = |rows| tile(&session, None, &busy(), &cx(49, rows));
+        assert_eq!(grounds(&low(3)), 3, "{state:?}");
+        assert!(low(2).iter().all(|row| row.ground == Ground::None));
     }
 }
 
@@ -402,4 +407,39 @@ proptest! {
             prop_assert!(text(&shown).contains(newest), "{newest:?} {:?}", text(&shown));
         }
     }
+}
+
+#[test]
+fn the_words_above_a_request_never_hide_a_step() {
+    let moments = upload().moments;
+    let said = |moment: &Moment| moment.kind == MomentKind::Said;
+    let at = moments.iter().rposition(said).unwrap();
+    assert!(at + 1 < moments.len());
+
+    let (rows, rest) = last_words(&moments[..=at], 60, 6);
+    assert_eq!(text(&rows).join(" "), moments[at].text);
+    assert_eq!(rest, &moments[..at]);
+    // Something happened after the words, so the record needs all of it.
+    let (_, rest) = last_words(&moments, 60, 6);
+    assert_eq!(rest, moments);
+
+    let silent: Vec<_> = moments.iter().filter(|m| !said(m)).cloned().collect();
+    assert_eq!(last_words(&silent, 60, 6), (Vec::new(), &silent[..]));
+    let (rows, _) = last_words(&moments, 20, 2);
+    assert_eq!((rows.len(), text(&rows)[1].ends_with('…')), (2, true));
+}
+
+#[test]
+fn facts_break_between_each_other() {
+    let facts = ["Opus high", "~/src/api", "1 worker"].map(String::from);
+    let rows = |width| text(&in_rows(facts.clone(), width));
+    assert_eq!(rows(60), ["Opus high   ~/src/api   1 worker"]);
+    assert_eq!(rows(22), ["Opus high   ~/src/api", "1 worker"]);
+}
+
+#[test]
+fn a_folder_of_the_person_starts_with_a_tilde() {
+    let home = vapor_os::paths::local_client_home().unwrap();
+    assert_eq!(folder(home.join("src").to_str().unwrap()), "~/src");
+    assert_eq!(folder("/src/api"), "/src/api");
 }

@@ -334,6 +334,32 @@ fn inbox_reset_clears_recipient_claim_and_retires_pre_reset_stamped_messages() {
 }
 
 #[test]
+fn the_mission_reserve_blocks_automatic_turns_but_not_answers() {
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let heartbeat = LeaseHeartbeat::default();
+    pty.heartbeat = Some(Arc::clone(&heartbeat.shared));
+    let renew = |answer| {
+        heartbeat.shared.0.lock().unwrap().renewal = Some(renewal::test_renewal(answer));
+    };
+    let send = |bytes: &[u8]| {
+        pty.send_turn(bytes, &router, router.input_generation())
+            .unwrap()
+    };
+    assert!(send(b"First"));
+    renew(Some(vapor_core::Renewal::Leave));
+    assert!(!send(b"\r"));
+    assert!(!send(b"Second"));
+    assert!(pty.send_keys_if(b"y", || true).unwrap());
+    assert_eq!(written.text(), "Firsty");
+    assert_eq!(pty.enters_written.get(), 0);
+
+    renew(None);
+    assert!(send(b"Second"));
+    assert_eq!(written.text(), "FirstySecond");
+}
+
+#[test]
 fn a_completed_read_before_enqueue_withholds_an_inbox_turn() {
     let (pty, reader, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
