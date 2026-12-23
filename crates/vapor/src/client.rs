@@ -514,6 +514,11 @@ impl LocalPoolStore {
             account.readiness.clone_from(&live.readiness);
         }
         let id = account.id.clone();
+        if let Some(saved) = guard.ledger.get_account(&id)
+            && saved.provider == account.provider
+        {
+            account.keep_sharing_of(saved);
+        }
         guard.ledger.upsert_account(account);
         let stored = guard
             .ledger
@@ -3702,6 +3707,27 @@ exit 1
                 .unwrap()
                 .contains("old@example.test")
         );
+    }
+
+    #[test]
+    fn a_sign_in_without_the_daemon_keeps_what_the_person_chose_about_sharing() {
+        use vapor_proto::Sharing;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::open(dir.path().join("private/pool.json")).unwrap();
+        let mut login = sample_account("claude:b");
+        login.set_sharing(Sharing::Separate);
+        let saved = store.save_account(login, AccountEdit::Add).unwrap();
+        assert_eq!(saved.sharing(), Sharing::Separate);
+
+        for edit in [AccountEdit::SignIn, AccountEdit::Replace] {
+            let mut before = sample_account(&saved.id.0);
+            before.set_sharing(Sharing::With("/home/ann/.claude"));
+            let again = store.save_account(before, edit).unwrap();
+            assert_eq!(again.sharing(), Sharing::Separate);
+        }
+        let reopened = LocalPoolStore::open(dir.path().join("private/pool.json")).unwrap();
+        let row = reopened.snapshot().unwrap().accounts.remove(0);
+        assert_eq!(row.sharing(), Sharing::Separate);
     }
 
     #[test]

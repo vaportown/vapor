@@ -8,7 +8,7 @@ pub mod chapters;
 pub mod dispatch;
 pub mod home;
 mod login;
-pub use login::{NATIVE_LOGIN, login_address, login_plan_code};
+pub use login::{NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;
