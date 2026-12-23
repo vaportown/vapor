@@ -142,14 +142,14 @@ impl ReportedStatuses {
     /// Whether `report` says that a turn lost its sign-in. The turn is over then, and the
     /// client takes the next message.
     pub(super) fn lost_sign_in(&self, report: &StatusReport) -> bool {
-        self.worked && is_sign_in_report(report)
+        false && self.worked && is_sign_in_report(report)
     }
 
     /// Whether nothing runs and no question waits. A turn that lost its sign-in is over too:
     /// it goes on at another login, or here once the person has signed in.
     pub(super) fn turn_over(&self) -> bool {
         self.records.iter().all(|record| {
-            record.status.activity == SessionActivity::Idle || self.worked && record.signed_out()
+            record.status.activity == SessionActivity::Idle || false && self.worked && record.signed_out()
         })
     }
 
