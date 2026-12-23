@@ -29,7 +29,7 @@ mod program_status;
 mod prompt;
 mod recap;
 mod renewal;
-mod running;
+pub(crate) mod running;
 mod selection;
 use program_status::ReportedStatuses;
 
@@ -3129,6 +3129,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// The model and effort that each client last ran with in this session.
     kept: RefCell<BTreeMap<ProviderKind, running::Kept>>,
     follower: RefCell<Option<running::Follower>>,
+    /// The model and effort that the running client was started with.
+    chosen: RefCell<running::Kept>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
     /// The session an earlier copy of Vapor in this process handed over across `exec`.
@@ -3186,6 +3188,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             size: Cell::new(size),
             kept: RefCell::default(),
             follower: RefCell::default(),
+            chosen: RefCell::default(),
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
@@ -3630,6 +3633,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
+    /// What the client of `provider` runs with, for a restore after Rex restarts.
+    fn used(&self, provider: ProviderKind) -> running::Kept {
+        let mut used = self.chosen.borrow().clone();
+        if let Some(kept) = self.kept.borrow().get(&provider) {
+            used.over(kept);
+        }
+        used
+    }
+
     /// Keeps up with the record of the running client, so that a move never waits for it.
     fn follow_running(&self, active: &LivePty, now: Instant) {
         let due = self.follower.borrow().as_ref().is_none_or(|f| f.due(now));
@@ -3690,6 +3702,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             recorder.follow(
                 &self.config,
                 &active.account,
+                Some(&self.used(active.account.provider)),
                 None,
                 active.child.process_id(),
                 active.native_id.as_deref(),
@@ -4931,6 +4944,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         recorder.follow(
                             &self.config,
                             &active.account,
+                            Some(&self.used(active.account.provider)),
                             None,
                             active.child.process_id(),
                             active.native_id.as_deref(),
@@ -5338,6 +5352,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     recorder.follow(
                         &self.config,
                         &active.account,
+                        Some(&self.used(active.account.provider)),
                         None,
                         active.child.process_id(),
                         active.native_id.as_deref(),
@@ -7525,6 +7540,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.resumed = resumed;
         pty.forks = forks;
         pty.review_route = review_route;
+        self.chosen
+            .replace(running::Kept::of(account.provider, &spec.argv));
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.

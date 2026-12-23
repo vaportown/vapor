@@ -4,6 +4,7 @@
 //! Save the client's model and permission choices without saving an argv.
 
 use crate::swap::RunnerConfig;
+use crate::swap::running::Kept;
 use vapor_proto::AccountId;
 use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex};
 use vapor_providers::model_cache;
@@ -14,6 +15,7 @@ pub(super) fn capture(
     config: &RunnerConfig,
     kind: ProviderKind,
     login: &AccountId,
+    used: Option<&Kept>,
     route: Option<&vapor_providers::mission_routing::ModelRoute>,
 ) -> Option<Options> {
     let mut opts = Options {
@@ -36,6 +38,8 @@ pub(super) fn capture(
         return Some(opts);
     }
     if kind != config.provider {
+        note(&mut opts, used);
+        arguments(kind, &opts)?;
         return Some(opts);
     }
     opts.model.clone_from(&config.model);
@@ -88,8 +92,26 @@ pub(super) fn capture(
             _ => return None,
         }
     }
+    note(&mut opts, used);
     arguments(kind, &opts)?;
     Some(opts)
+}
+
+/// What the launch really used outranks what the session's own options say.
+fn note(opts: &mut Options, used: Option<&Kept>) {
+    let Some(used) = used else {
+        return;
+    };
+    if let Some(model) = used.model() {
+        opts.model = Some(model.to_owned());
+    }
+    // Ultracode is no level. The client's own record brings it back.
+    if let Some(effort) = used
+        .effort()
+        .filter(|e| vapor_providers::mission_routing::supported_effort(e))
+    {
+        opts.effort = Some(effort.to_owned());
+    }
 }
 
 pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String>> {
@@ -148,7 +170,7 @@ mod tests {
         let mut config = RunnerConfig::new(kind, "/work");
         config.initial_prompt = Some("private turn".into());
         config.extra_args = args.iter().map(|s| s.to_string()).collect();
-        capture(&config, kind, &AccountId("a".into()), None)
+        capture(&config, kind, &AccountId("a".into()), None, None)
     }
 
     #[test]
@@ -170,7 +192,7 @@ mod tests {
                 effort: Some(vapor_proto::home::Effort::High),
             },
         ));
-        let options = capture(&config, Claude, &AccountId("a".into()), None).unwrap();
+        let options = capture(&config, Claude, &AccountId("a".into()), None, None).unwrap();
         assert_eq!(
             arguments(Claude, &options).unwrap(),
             ["--model", "claude-opus-9", "--effort", "high"]

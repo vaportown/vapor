@@ -99,6 +99,39 @@ impl Follower {
 }
 
 impl Kept {
+    /// What a launch of `kind` with these arguments runs with.
+    pub(super) fn of(kind: ProviderKind, args: &[String]) -> Self {
+        let mut kept = Self::default();
+        for (start, words, is_model) in settings(kind, args) {
+            let word = &args[start + words - 1];
+            let value = match words {
+                1 => word.split_once('=').map_or("", |(_, value)| value),
+                _ => word,
+            };
+            // Codex spells its level `model_reasoning_effort="high"`.
+            let value = value.rsplit('=').next().unwrap_or(value).trim_matches('"');
+            match is_model {
+                true => kept.model = Some(value.to_owned()),
+                false => kept.effort = Some(value.to_owned()),
+            }
+        }
+        kept
+    }
+
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub(crate) fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
+    /// Takes what is newer over what was known. What it doesn't say stays.
+    fn over(&mut self, newer: &Self) {
+        self.model = newer.model.clone().or(self.model.take());
+        self.effort = newer.effort.clone().or(self.effort.take());
+    }
+
     /// Takes what a record says over what was known. What it doesn't say stays.
     pub(super) fn take_in(&mut self, found: &Running) {
         self.model = found.model.clone().or(self.model.take());
@@ -261,6 +294,16 @@ mod tests {
             words("--settings mine.json --model claude-opus-5-6 --effort ultracode")
         );
 
+        let used = words("--model claude-fable-5-5 --effort=high");
+        assert_eq!(
+            Kept::of(ProviderKind::Claude, &used),
+            kept("claude-fable-5-5", "high")
+        );
+        let used = words("--model gpt-6-sol -c model_reasoning_effort=\"low\"");
+        assert_eq!(
+            Kept::of(ProviderKind::Codex, &used),
+            kept("gpt-6-sol", "low")
+        );
         let mut args = words("-m old -c model_reasoning_effort=low -c other=1");
         kept("gpt-6-sol", "high").apply(ProviderKind::Codex, &mut args);
         assert_eq!(
