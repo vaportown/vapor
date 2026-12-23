@@ -2171,6 +2171,117 @@ fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_whe
     assert!(!copy.exists());
 }
 
+// [missions.recover]
+#[test]
+fn a_worker_whose_merged_worktree_is_gone_gets_one_again_for_its_next_work() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    let folder = || PathBuf::from(bed.stand.state.get_task(&worker).unwrap().cwd);
+    let copy = folder();
+    std::fs::write(copy.join("a.txt"), "new\n").unwrap();
+    git(&copy, &["add", "-A"]);
+    git(&copy, &["commit", "-qm", "Add a"]);
+    bed.finish(&worker, "Done.");
+    let end = json!([{"do": "stop", "session": "w1"}]);
+    bed.clients([says("w1 is done.", bed.now() + DAY, end)]);
+    bed.wait(60);
+    git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
+    bed.wait(600);
+    assert!(!copy.exists(), "its work is merged");
+
+    let tell = Act::Tell {
+        session: "w1".into(),
+        text: "Add b too.".into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+    bed.run();
+    assert_eq!(bed.panes().len(), 2, "it opens again");
+    let (to, said) = bed.stand.world().said.last().unwrap().clone();
+    assert!(to == worker && said.contains("Add b too."), "{to}: {said}");
+    assert!(
+        folder().join(".git").is_file(),
+        "Rex was asked for a pane in {:?}, which is gone",
+        folder()
+    );
+}
+
+#[test]
+fn a_worker_waits_if_its_subfolder_is_missing_from_the_checkout() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.start("Uploads");
+    // An empty directory exists in the original, but Git won't copy it.
+    let folder = app.join("uploads");
+    std::fs::create_dir(&folder).unwrap();
+    let edit = vapor_proto::missions::Edit {
+        folder: Some(folder.to_string_lossy().into()),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    let start = bed.pending_start();
+    let news = bed.desk.carry_out(&start, bed.clock());
+    assert!(
+        matches!(&news, News::Pane { pane: Pane::Stuck(why), .. } if why.contains("uploads")),
+        "{news:?}"
+    );
+    bed.desk.hear(news, bed.clock());
+    assert!(bed.panes().is_empty());
+    assert_eq!(bed.worker(&id).failed, 0);
+}
+
+// [missions.recover]
+#[test]
+fn a_retry_waits_for_the_saved_folder_even_if_the_mission_has_moved() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    bed.crash(&session);
+    let original = bed.home.path().join("work");
+    let moved = bed.home.path().join("elsewhere");
+    std::fs::rename(&original, &moved).unwrap();
+    let edit = vapor_proto::missions::Edit {
+        folder: Some(moved.to_string_lossy().into()),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.wait(30);
+    assert_eq!(bed.panes().len(), 1);
+    assert_eq!(bed.worker(&id).stage, Stage::Queued);
+    assert_eq!(bed.worker(&id).failed, 1);
+    assert!(
+        bed.log(&id, EntryKind::Problem)
+            .iter()
+            .any(|line| line.contains("work"))
+    );
+
+    std::fs::create_dir(&original).unwrap();
+    bed.wait(60);
+    assert_eq!(bed.panes().len(), 2);
+    assert!(bed.stand.world().running.contains(&session));
+}
+
+#[test]
+fn a_chat_retry_waits_for_its_saved_folder() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let chat = bed.mission(&id).0.chat.unwrap();
+    let folder = bed.home.path().join("missing");
+    bed.stand
+        .change(&chat, |task| task.cwd = folder.to_string_lossy().into());
+    bed.crash(&chat);
+    bed.run();
+    assert!(!bed.stand.world().running.contains(&chat));
+    std::fs::create_dir(folder).unwrap();
+    bed.wait(60);
+    assert!(bed.stand.world().running.contains(&chat));
+}
+
 /// One turn of a real client, to see by hand whether its installed version takes our options and
 /// gives an answer that counts. The mission is made up and lives in a temporary folder, but the
 /// turn uses up a little of the login. VAPOR_TEST_TURN is `claude`, `codex`, or `antigravity`

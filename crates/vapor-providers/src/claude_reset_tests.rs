@@ -231,7 +231,7 @@ impl Scene {
         let visit = self.visit(browser, now);
         let answer = visit.claim(&self.journal(), Some(ends), by);
         assert_eq!(*browser.open.lock().unwrap(), 0, "a tab stayed open");
-        answer
+        answer.map(|claim| claim.offer)
     }
 }
 
@@ -413,6 +413,19 @@ fn vapor_presses_once_for_an_offer() {
 }
 
 #[test]
+fn only_the_success_dialog_confirms_the_press() {
+    for (answer, confirmed) in [(DONE, true), ("Try again later", false), ("", false)] {
+        let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
+        browser.answer = answer;
+        let claim = scene
+            .visit(&browser, now())
+            .claim(&scene.journal(), None, ClaimRequester::Person)
+            .unwrap();
+        assert_eq!(claim.confirmed, confirmed);
+    }
+}
+
+#[test]
 fn a_press_takes_the_offer_that_was_meant() {
     let next = "Weekly reset Expires Jan 3 at 4 PM PST Reset for free";
     let january = at(2027, 1, 4, 0);
@@ -420,7 +433,10 @@ fn a_press_takes_the_offer_that_was_meant() {
         let (scene, browser) = (Scene::new(), Fake::new(rows));
         let visit = scene.visit(&browser, now());
         let claimed = visit.claim(&scene.journal(), ends, ClaimRequester::Person);
-        (claimed, browser.log().pop().unwrap())
+        (
+            claimed.map(|claim| claim.offer),
+            browser.log().pop().unwrap(),
+        )
     };
     let pressed = |ends, row| (Ok(known(ends)), format!("press {row}"));
     let both = [next, CARD, ROW];

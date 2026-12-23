@@ -124,6 +124,7 @@ fn only_complete_terminal_replies_preserve_the_handoff() {
 }
 
 #[test]
+#[ignore = "waits for the editor to settle before each of 12 pastes (scripts/long-tests.sh)"]
 fn a_changed_codex_prefix_cannot_authorize_a_later_matching_draft() {
     let prompt = "You are continuing an active session with a pending request";
     let idle = vapor_vt::samples::CODEX_IDLE;
@@ -812,6 +813,7 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
 }
 
 #[test]
+#[ignore = "waits for the first echo and the retry across 16 handoffs (scripts/long-tests.sh)"]
 fn only_a_delayed_first_echo_can_retry_enter() {
     struct LateEcho {
         output: ScriptedReader,
@@ -1541,6 +1543,7 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
 }
 
 #[test]
+#[ignore = "waits for the editor to settle across 12 handoffs (scripts/long-tests.sh)"]
 fn a_title_at_the_writer_lock_does_not_strand_the_handoff() {
     for typed in [false, true] {
         for case in ["title", "burst", "editor", "dialog", "mode", "person"] {

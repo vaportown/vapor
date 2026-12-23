@@ -655,6 +655,7 @@ impl Week {
         let mut tried = Vec::new();
         for _ in 0..200 {
             let mut rests = true;
+            let mut refresh = 0;
             let mut snapshots = Vec::with_capacity(self.missions.len());
             for i in 0..self.missions.len() {
                 let mut looks = 0;
@@ -665,21 +666,28 @@ impl Week {
                         break;
                     }
                     (rests, looks) = (false, looks + 1);
+                    // Only earlier missions were observed before this change.
+                    refresh = i;
                     if looks > 32 {
                         return Err(format!("m-{i} doesn't come to rest"));
                     }
                 }
             }
-            rests &= !self.groups()?;
-            // Reuse the same observations until a mission, group, or pane changes.
+            for (i, seen) in snapshots[..refresh].iter_mut().enumerate() {
+                *seen = self.seen(i);
+            }
+            // Groups and pending actions see the same state until something changes.
+            let mut current = !self.groups(&snapshots)?;
+            rests &= current;
             for (i, seen) in snapshots.into_iter().enumerate() {
-                let seen = if rests { seen } else { self.seen(i) };
+                let seen = if current { seen } else { self.seen(i) };
                 for what in self.missions[i].view(&seen, self.now).todo() {
                     if tried.contains(&what) {
                         continue;
                     }
                     tried.push(what.clone());
                     rests = false;
+                    current = false;
                     if self.faults && self.chance(1) {
                         self.stops();
                         return Ok(false);
@@ -717,12 +725,11 @@ impl Week {
         Ok((false, seen))
     }
 
-    fn groups(&mut self) -> Result<bool, String> {
+    fn groups(&mut self, seen: &[Seen]) -> Result<bool, String> {
         if self.missions.iter().all(|m| m.manager.group.is_none()) {
             return Ok(false);
         }
-        let seen: Vec<_> = (0..self.missions.len()).map(|i| self.seen(i)).collect();
-        let views = self.missions.iter().zip(&seen);
+        let views = self.missions.iter().zip(seen);
         let views = views.filter(|(m, _)| m.active() || m.busy);
         let views: Vec<_> = views.map(|(m, seen)| m.view(seen, self.now)).collect();
         let steps = group(&views);
