@@ -407,6 +407,9 @@ pub type ClaimResetCallback =
 /// Optional callback invoked when launch-time verification observes a signed-out Claude harness.
 pub type ClaudeSignedOutCallback = Arc<dyn Fn(&AccountId) + Send + Sync>;
 
+/// Whether a running session has the conversation with this ID open.
+type IsOpen = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[cfg(test)]
 type ClaudeAuthCheck = Arc<dyn Fn(&AccountRecord) -> Option<bool> + Send + Sync>;
 
@@ -2751,8 +2754,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     followup_judge: Option<FollowupJudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_claude_signed_out: Option<ClaudeSignedOutCallback>,
-    /// Whether a running session has the conversation with this ID open.
-    is_open: Option<Box<dyn Fn(&str) -> bool + Send + Sync>>,
+    is_open: Option<IsOpen>,
     #[cfg(test)]
     claude_auth_check: Option<ClaudeAuthCheck>,
     #[cfg(test)]
@@ -3467,6 +3469,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }),
             None => self.config.resume.clone(),
         }
+    }
+
+    /// Two clients never write to one conversation. A copy that the person asks for with
+    /// `--fork-session` has a file of its own, and a script means what it says.
+    fn opens_it_alone(&self) -> Result<(), String> {
+        let args = &self.config.extra_args;
+        let is_open = self.is_open.as_ref();
+        if self.config.provider == ProviderKind::Claude
+            && self.opens().is_none()
+            && !claude::prints(args)
+            && let Some((_, id)) = claude::resumed_conversation(args)
+            && is_open.is_some_and(|is_open| is_open(&id))
+        {
+            return Err(format!(
+                "Another session has this conversation open. Go there with \
+                 `vapor sessions resume {id}`, or close that session first."
+            ));
+        }
+        Ok(())
     }
 
     /// The conversation that this session starts from, also one that the person named.

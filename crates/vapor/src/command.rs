@@ -2682,6 +2682,11 @@ fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::S
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
 }
 
+/// A mission's chat stays open for the person. Workers and nested commands end on their own.
+fn follows_releases(mission: Option<Role>, nested: bool) -> bool {
+    !nested && mission != Some(Role::Worker)
+}
+
 /// Whether this session has the conversation open. A record can outlive its process.
 fn has_open(task: &vapor_proto::TaskRecord, host: Option<&vapor_proto::HostId>, id: &str) -> bool {
     use vapor_proto::TaskState::{Exited, Failed};
@@ -2690,11 +2695,6 @@ fn has_open(task: &vapor_proto::TaskRecord, host: Option<&vapor_proto::HostId>, 
         && !matches!(task.state, Exited | Failed)
         && task.host_id.as_ref().is_none_or(|its| Some(its) == host)
         && task.pid.and_then(vapor_os::process::is_alive) == Some(true)
-}
-
-/// A mission's chat stays open for the person. Workers and nested commands end on their own.
-fn follows_releases(mission: Option<Role>, nested: bool) -> bool {
-    !nested && mission != Some(Role::Worker)
 }
 
 /// What a session's record says about how Vapor runs it.

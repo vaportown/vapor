@@ -86,25 +86,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }))
     }
 
-    /// Two clients never write to one conversation. A copy that the person asks for with
-    /// `--fork-session` has a file of its own, and a script means what it says.
-    pub(super) fn opens_it_alone(&self) -> Result<(), String> {
-        let args = &self.config.extra_args;
-        let is_open = self.is_open.as_ref();
-        if self.config.provider == ProviderKind::Claude
-            && self.opens().is_none()
-            && !claude::prints(args)
-            && let Some((_, id)) = claude::resumed_conversation(args)
-            && is_open.is_some_and(|is_open| is_open(&id))
-        {
-            return Err(format!(
-                "Another session has this conversation open. Go there with \
-                 `vapor sessions resume {id}`, or close that session first."
-            ));
-        }
-        Ok(())
-    }
-
     /// What the session last ran in its own client, else what it was started with. Nothing
     /// when nobody said.
     fn at_home(&self) -> Option<Started> {
