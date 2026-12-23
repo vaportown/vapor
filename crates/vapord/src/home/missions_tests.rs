@@ -479,14 +479,18 @@ async fn a_session_reads_no_password_that_a_worker_saw() {
     let id = new_mission(&state, "k").await;
     let (_, worker) = session(&state, "s1", Some((&id, Role::Worker))).await;
     let (_, stranger) = session(&state, "s2", None).await;
-    let write = |text: &str| Request::Log {
-        to: Some(id.clone()),
-        kind: EntryKind::Result,
-        text: text.into(),
-        key: text.into(),
-    };
-    ask(&state, &worker, &write("It runs with DB_PASSWORD=hunter2.")).await;
-    ask(&state, "person", &write("Log in with PASSWORD=theirs.")).await;
+    for (token, key, text) in [
+        (worker.as_str(), "1", "It runs with DB_PASSWORD=hunter2."),
+        ("person", "2", "Log in with PASSWORD=theirs."),
+    ] {
+        let write = Request::Log {
+            to: Some(id.clone()),
+            kind: EntryKind::Result,
+            text: text.into(),
+            key: key.into(),
+        };
+        ask(&state, token, &write).await;
+    }
     let show = Request::Show {
         mission: Some(id.clone()),
         log: 50,
@@ -529,7 +533,7 @@ fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
 fn a_prompt_gives_a_short_title() {
     assert_eq!(title("\n# Fix the tests\nThen ship."), "Fix the tests");
     assert_eq!(title(" \n"), "Mission");
-    assert_eq!(title("Use TOKEN=hunter2."), "Use TOKEN=[redacted]");
+    assert_eq!(title("Use TOKEN=hunter2."), "Use TOKEN=[redacted].");
     let long = title(&"word ".repeat(40));
     assert!(
         long.ends_with("word…") && long.chars().count() <= 61,
