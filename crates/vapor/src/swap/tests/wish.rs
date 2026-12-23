@@ -851,6 +851,9 @@ fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
     config.extra_args = words("--continue");
     let mut runner = PtySessionRunner::new(config, store);
     assert_eq!(runner.name_what_continues(), Ok(None));
+    assert_eq!(runner.opens_it_alone(), Ok(()));
+    runner.open_in = Some(Box::new(|id| (id == CONVERSATION).then(String::new)));
+    assert!(runner.opens_it_alone().is_err(), "a session has it open");
     runner.remember_what_it_resumes();
     let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
     assert_eq!(given(Claude, &argv), "claude-opus-5-6 max with ultracode");

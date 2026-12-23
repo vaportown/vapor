@@ -13,6 +13,7 @@
 mod letters;
 
 use crate::state::DaemonState;
+use crate::tasks::EARLIER;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -319,13 +320,19 @@ impl Books {
                 let when = task.updated_at_secs;
                 let name = format!("{}/{}", task.id, day(when, (at.offset)(when)));
                 gaps.push(unknown("opencode", &name, when));
-            } else if let Some((path, writer, id)) = self.conversation(&task, at) {
-                self.follow(
-                    &mission.id,
-                    path,
-                    Reader::new(writer, &id),
-                    task.created_at_secs,
-                );
+                continue;
+            }
+            let now = task.facets.get(NATIVE_SESSION_FACET);
+            let earlier = task.facets.get(EARLIER).and_then(|all| all.as_array());
+            for its in now.into_iter().chain(earlier.into_iter().flatten()) {
+                if let Some((path, writer, id)) = self.conversation(&task, its, at) {
+                    self.follow(
+                        &mission.id,
+                        path,
+                        Reader::new(writer, &id),
+                        task.created_at_secs,
+                    );
+                }
             }
         }
         if gaps.is_empty() {
@@ -334,26 +341,30 @@ impl Books {
         db.count_used(&mission.id, None, &gaps)
     }
 
-    /// The file of a session's conversation, once for each login that has it.
+    /// The file of one of a session's conversations, once for each login that has it.
     fn conversation(
         &mut self,
         task: &TaskRecord,
+        its: &serde_json::Value,
         at: &At<'_>,
     ) -> Option<(PathBuf, Writer, String)> {
-        let id = task.facets.get(NATIVE_SESSION_FACET)?["id"].as_str()?;
-        let key = (id.to_owned(), task.conversation_account()?);
+        let id = its["id"].as_str()?;
+        let login = its["account_id"].as_str().map(|id| AccountId(id.into()));
+        let key = (id.to_owned(), login.or_else(|| task.account_id.clone())?);
         let changed = task.updated_at_secs;
         let silent = at.now > changed + SEARCH && self.missing.get(&key) == Some(&changed);
         if silent || self.found.contains(&key) {
             return None;
         }
         let login = at.logins.iter().find(|login| login.id == key.1);
-        let login = login.filter(|login| login.provider == task.provider);
+        // Older records don't name the client.
+        let client = its["provider"].as_str().unwrap_or(task.provider.as_str());
+        let login = login.filter(|login| login.provider.as_str() == client);
         let Some(path) = login.and_then(|login| transcript(login, at.home, &task.cwd, id)) else {
             self.missing.insert(key, changed);
             return None;
         };
-        let writer = match task.provider {
+        let writer = match login?.provider {
             ProviderKind::Claude => Writer::Claude,
             ProviderKind::Codex => Writer::Codex,
             ProviderKind::Antigravity => Writer::Antigravity,
