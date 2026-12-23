@@ -472,6 +472,54 @@ async fn a_chat_is_told_what_state_its_mission_is_in() {
     assert!(prompt(&entries).contains(CHAT_PAUSED));
 }
 
+/// The model that reads the log can be another one than the model that wrote it.
+#[tokio::test]
+async fn a_session_reads_no_password_that_a_worker_saw() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let (_, worker) = session(&state, "s1", Some((&id, Role::Worker))).await;
+    let (_, stranger) = session(&state, "s2", None).await;
+    for (token, key, text) in [
+        (worker.as_str(), "1", "It runs with DB_PASSWORD=hunter2."),
+        ("person", "2", "Log in with PASSWORD=theirs."),
+    ] {
+        let write = Request::Log {
+            to: Some(id.clone()),
+            kind: EntryKind::Result,
+            text: text.into(),
+            key: key.into(),
+        };
+        ask(&state, token, &write).await;
+    }
+    let show = Request::Show {
+        mission: Some(id.clone()),
+        log: 50,
+    };
+    let mut seen = Vec::new();
+    let readers = [
+        ("person", "person"),
+        ("worker", worker.as_str()),
+        ("other", stranger.as_str()),
+    ];
+    for (who, token) in readers {
+        let said = ask(&state, token, &show).await;
+        let text = serde_json::to_string(&said).unwrap();
+        assert!(text.contains("PASSWORD=theirs"), "{text}");
+        seen.push((who, text.contains("hunter2")));
+    }
+    let db = state.vapor_store().unwrap();
+    let chat = chat_prompt(&db.mission_record(&id).unwrap().unwrap(), &log(&state, &id));
+    assert!(chat.contains("PASSWORD=theirs"), "{chat}");
+    seen.push(("chat", chat.contains("hunter2")));
+    let only = [
+        ("person", true),
+        ("worker", false),
+        ("other", false),
+        ("chat", false),
+    ];
+    assert_eq!(seen, only);
+}
+
 #[test]
 fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
     let (opus, sol, terra) = (Family::Opus, Family::Sol, Family::Terra);
@@ -485,6 +533,7 @@ fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
 fn a_prompt_gives_a_short_title() {
     assert_eq!(title("\n# Fix the tests\nThen ship."), "Fix the tests");
     assert_eq!(title(" \n"), "Mission");
+    assert_eq!(title("Use TOKEN=hunter2."), "Use TOKEN=[redacted].");
     let long = title(&"word ".repeat(40));
     assert!(
         long.ends_with("word…") && long.chars().count() <= 61,

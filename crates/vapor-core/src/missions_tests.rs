@@ -1277,6 +1277,22 @@ fn a_finished_turn_is_logged_once_and_wakes_the_manager() {
 }
 
 #[test]
+fn a_long_result_leaves_no_half_password_in_the_log() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    let key = "Kf8sQz2LmX9vTb4R";
+    bed.finishes(
+        W1,
+        "t1",
+        &format!("{} {key} ends it.", "x".repeat(RESULT - 10)),
+    );
+    bed.wait(20);
+    let text = &bed.last().text;
+    assert_eq!(text.chars().count(), RESULT);
+    assert!(!text.contains(&key[..6]), "{text}");
+}
+
+#[test]
 fn the_result_that_a_worker_wrote_is_enough() {
     let mut bed = Bed::checked();
     bed.hire();
