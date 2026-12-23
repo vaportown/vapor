@@ -54,13 +54,17 @@ pub(super) fn patience(
     }
 }
 
-/// Hangs up on a client and waits for its end. Only one that is still there at `until` is
-/// killed.
-pub(super) fn hang_up(child: &mut (dyn Child + Send + Sync), until: Instant) {
+/// Asks a client to end.
+pub(super) fn hang_up(child: &mut (dyn Child + Send + Sync)) {
     if matches!(child.try_wait(), Ok(None)) {
         // This killer only hangs up.
         let _ = child.clone_killer().kill();
     }
+}
+
+/// Waits for the end of a client that was asked to. One that is still there at `until` is
+/// killed.
+pub(super) fn wait_for_end(child: &mut (dyn Child + Send + Sync), until: Instant) {
     while matches!(child.try_wait(), Ok(None)) {
         if Instant::now() >= until {
             let _ = child.kill();

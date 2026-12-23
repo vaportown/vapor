@@ -2147,7 +2147,8 @@ impl LivePty {
     }
 
     fn kill_and_reap(&mut self) {
-        renderer::hang_up(&mut *self.child, Instant::now() + END_GRACE);
+        renderer::hang_up(&mut *self.child);
+        renderer::wait_for_end(&mut *self.child, Instant::now() + END_GRACE);
     }
 
     /// Ends the client out of sight. What it prints then, and how it ends, is no part of the
@@ -2161,8 +2162,9 @@ impl LivePty {
             master,
             ..
         } = self;
+        renderer::hang_up(&mut *child);
         std::thread::spawn(move || {
-            renderer::hang_up(&mut *child, until);
+            renderer::wait_for_end(&mut *child, until);
             // Its output needs a reader until here, or it could wait forever to print. And a
             // terminal that closes sends an Enter, which a client could still take.
             drop((rx, writer, master));
