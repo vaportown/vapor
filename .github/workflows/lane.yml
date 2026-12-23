@@ -1,116 +1,182 @@
 name: Lane check
 
-# A try. It finds out why the restart test hangs on the Mac, with programs that two earlier runs have left.
+# One answer for the whole workspace on each push to a rebuild branch.
+# Pushes to rex-first also save their build, so a lane compiles only what it changed.
+# Remove this file and scripts/lane.sh before rex-first merges to main.
 on:
   push:
-    branches: ["rex/ci-speed"]
+    branches: ["rex/**", rex-first]
 
 permissions:
   actions: read
   contents: read
 
+# One check at a time for each branch: a newer push cancels the older one. On rex-first it cancels only the parts,
+# each through its own group below, so that a trial there always comes to its end.
 concurrency:
-  group: lane-${{ github.ref }}
+  group: lane-${{ github.ref == 'refs/heads/rex-first' && github.sha || github.ref }}
   cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
   part:
-    name: Lane try-${{ matrix.machine }}
+    name: Lane ${{ matrix.part }}
+    # Every ARM machine is equally fast. Of the others, some take twice as long.
+    runs-on: ${{ startsWith(matrix.part, 'mac') && 'macos-latest' || startsWith(matrix.part, 'test') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 40
+    concurrency:
+      group: lane-${{ github.ref }}-${{ matrix.part }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        # rex/next holds a merge that isn't on rex-first yet. It only has to compile.
+        # Marks in the message of a lane's newest commit add parts, and rex-first always has them.
+        part: >-
+          ${{ fromJSON(format('["lint"{0}{1}{2}{3}]',
+          github.ref != 'refs/heads/rex/next' && ', "test-vapor", "test-vapord", "test-providers", "test-rest"' || '',
+          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]')) && ', "mac-core", "mac-rest"' || '',
+          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]') || contains(github.event.head_commit.message, '[trial]')) && ', "mac-programs"' || '',
+          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) && ', "programs"' || '')) }}
+    steps:
+      - &checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - name: Ensure system libsqlite3-dev
+        if: runner.os == 'Linux'
+        run: |
+          if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          fi
+      - name: Install Lua for the scripts that run inside Rex
+        if: matrix.part == 'lint'
+        run: sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends lua5.4
+      - name: Start from the last build of rex-first
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/lane.sh restore ${{ matrix.part }}
+      - name: Check the workspace
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: bash scripts/lane.sh ${{ matrix.part }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        # GitHub sometimes never answers an upload. The check itself is over by then.
+        timeout-minutes: 8
+        continue-on-error: true
+        if: always()
+        with:
+          name: result-${{ matrix.part }}
+          path: |
+            ${{ runner.temp }}/result.txt
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/look/
+          retention-days: 3
+      # The programs themselves, for the trial below and for whoever wants to try them without building.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 8
+        continue-on-error: true
+        if: always() && (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]'))
+        with:
+          name: bin-${{ matrix.part == 'programs' && 'linux' || matrix.part == 'mac-programs' && 'mac' || format('linux-arm-{0}', matrix.part) }}
+          path: ${{ runner.temp }}/bin/
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Pack this build for the lanes
+        if: always() && github.ref == 'refs/heads/rex-first'
+        run: bash scripts/lane.sh pack
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 8
+        continue-on-error: true
+        if: always() && github.ref == 'refs/heads/rex-first'
+        with:
+          name: base-${{ matrix.part }}
+          path: ${{ runner.temp }}/base.tar.zst
+          compression-level: 0
+          retention-days: 3
+
+  trial:
+    name: Lane trial-${{ matrix.machine }}-${{ matrix.shard }}
+    needs: part
+    if: ${{ !cancelled() && needs.part.result != 'cancelled' && (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) }}
+    # A journey that fails doesn't fail the check until the journeys are complete.
+    continue-on-error: true
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 15
+    # The trial of the merge before ends first. Of those that wait, GitHub keeps only the newest.
+    concurrency:
+      group: trial-${{ github.ref }}-${{ matrix.machine }}-${{ matrix.shard }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { machine: mac, runner: macos-latest }
-          - { machine: linux, runner: ubuntu-latest }
+          - { machine: mac, runner: macos-latest, bins: bin-mac, shard: 1, of: 1 }
+          - { machine: linux, runner: ubuntu-latest, bins: bin-linux, shard: 1, of: 1 }
+          - { machine: linux-arm, runner: ubuntu-24.04-arm, bins: bin-linux-arm-*, shard: 1, of: 1 }
+    env:
+      VAPOR_TRIAL_CACHE: ${{ github.workspace }}/target/trial-cache
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
         with:
-          name: try-bin-${{ matrix.machine }}
-          path: ${{ runner.temp }}/passed
-          run-id: 51357796461
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+          pattern: ${{ matrix.bins }}
+          path: ${{ runner.temp }}/bins
+          merge-multiple: true
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          name: bin-${{ matrix.machine }}
-          path: ${{ runner.temp }}/hangs
-          run-id: 51364091260
-          github-token: ${{ github.token }}
-      - name: Look at a session that ends while nobody reads its terminal
-        timeout-minutes: 6
-        shell: bash
-        run: |
-          chmod 755 "$RUNNER_TEMP"/passed/* "$RUNNER_TEMP"/hangs/*
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          text = Path("scripts/test-daemon-restart.py").read_text()
-          old = "            _, status = os.waitpid(wrapper, 0)\n"
-          assert text.count(old) == 1
-          new = '''
-              def ended(seconds, reads):
-                  got, end = b"", time.monotonic() + seconds
-                  while time.monotonic() < end:
-                      if reads and select.select([terminal], [], [], 0.05)[0]:
-                          try: got += os.read(terminal, 65536)
-                          except OSError: pass
-                      else: time.sleep(0.05)
-                      found = os.waitpid(wrapper, os.WNOHANG)
-                      if found[0]: return found[1], got
-                  return None, got
-              seen, begun = {}, time.monotonic()
-              if sys.platform == "darwin":
-                  tty = subprocess.run(["ps", "-o", "tty=", "-p", str(wrapper)], capture_output=True, text=True).stdout.strip()
-                  print("terminal", tty, flush=True)
-                  while time.monotonic() < begun + 1.5:
-                      lines = subprocess.run(["ps", "-axo", "pid,ppid,pgid,sess,tty,stat,command"], capture_output=True, text=True).stdout.splitlines()
-                      for l in lines:
-                          if (tty in l or f" {wrapper} " in l or str(home) in l) and l not in seen:
-                              seen[l] = 1; print(f"{time.monotonic() - begun:.2f}", l[:220], flush=True)
-              status, _ = ended(10, False)
-              print("without a reader:", "never ended" if status is None else f"ended after {time.monotonic() - begun:.1f} s", flush=True)
-              if status is None:
-                  subprocess.run(["ps", "-o", "pid,ppid,pgid,stat,wchan,command", "-p", str(wrapper)])
-                  shown = subprocess.run(["ps", "-axo", "pid,ppid,pgid,stat,command"], capture_output=True, text=True).stdout
-                  print(*[l for l in shown.splitlines() if str(home) in l or "vapor" in l.lower().split()[-1] or "codex" in l], sep="\\n", flush=True)
-                  if sys.platform == "darwin":
-                      subprocess.run(f"sample {wrapper} 1 -mayDie -f /dev/stdout | head -150", shell=True)
-                  status, got = ended(10, True)
-                  print("with a reader:", "never ended" if status is None else "ended", got[-3000:], flush=True)
-              else:
-                  got = b""
-                  while select.select([terminal], [], [], 0.2)[0]:
-                      try: more = os.read(terminal, 65536)
-                      except OSError: break
-                      if not more: break
-                      got += more
-                  print("left in the terminal:", got[-3000:], flush=True)
-              if status is None:
-                  os.close(terminal)
-                  raise SystemExit("the session itself hangs")
-          '''
-          import textwrap
-          text = text.replace(old, textwrap.indent(textwrap.dedent(new), " " * 12))
-          kill = "                os.kill(wrapper, signal.SIGKILL)\n"
-          assert text.count(kill) == 1
-          text = text.replace(kill, "                try: os.close(terminal)\n                except OSError: pass\n" + kill)
-          Path(os.environ["RUNNER_TEMP"], "restart.py").write_text(text)
-          PY
-          python3 -m py_compile "$RUNNER_TEMP/restart.py"
-          # Which of the two programs makes the difference?
-          for which in passed hangs; do
-            echo "== vapor that $which"
-            python3 -X faulthandler "$RUNNER_TEMP/restart.py" "$RUNNER_TEMP/$which" || true
-          done
-          # The repaired test, and one in which something fails before the end.
-          base64 -d > "$RUNNER_TEMP/fixed.py" <<< "IyBDb3B5cmlnaHQgMjAyNiBYVEUgSW5kdXN0cmllcyBMTEMKIyBTUERYLUxpY2Vuc2UtSWRlbnRpZmllcjogRlNMLTEuMS1NSVQKCiIiIlJlc3RhcnQgdGhlIGRhZW1vbiB1bmRlciBhIHJ1bm5pbmcgc2Vzc2lvbiwgb25jZSB3aXRoIGEga2lsbCBhbmQgb25jZSBhcyBhbiB1cGRhdGUgZG9lcy4KClVzYWdlOiB0ZXN0LWRhZW1vbi1yZXN0YXJ0LnB5IDxmb2xkZXIgd2l0aCB2YXBvciBhbmQgdmFwb3JkPgpUaGUgY2xpZW50IGluIHRoZSBzZXNzaW9uIGlzIGEgc3RhbmQtaW4uIEV2ZXJ5dGhpbmcgaXQgbmVlZHMgaXMgaW4gYSB0ZW1wb3JhcnkgZm9sZGVyLgoiIiIKaW1wb3J0IGNvbnRleHRsaWIKaW1wb3J0IGpzb24KaW1wb3J0IG9zCmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0aAppbXBvcnQgcHR5CmltcG9ydCByZQppbXBvcnQgc2VsZWN0CmltcG9ydCBzaWduYWwKaW1wb3J0IHNvY2tldAppbXBvcnQgc3VicHJvY2VzcwppbXBvcnQgc3lzCmltcG9ydCB0ZW1wZmlsZQppbXBvcnQgdGltZQoKcHJvZ3JhbXMgPSBQYXRoKHN5cy5hcmd2WzFdKS5yZXNvbHZlKHN0cmljdD1UcnVlKQpJRExFID0gKCJceDFiWzJKXHgxYltI4oCiIERvbmUuXHJcblxyXG7igLogQXNrIENvZGV4IHRvIGRvIGFueXRoaW5nXHJcblxyXG4iCiAgICAgICAgIiAgR1BULTYuMi1Bc3RyYSBoaWdoIMK3IH4vd29ya1xyXG4gIOKGkCBmb3IgYWdlbnRzIMK3ID8gZm9yIHNob3J0Y3V0cyIpCiMgSXQgcmVwZWF0cyBldmVyeSBsaW5lIHRoYXQgaXQgZ2V0cywgYW5kIGRyYXdzIHRoZSBzY3JlZW4gb2YgYW4gaWRsZSBvciBhIHdvcmtpbmcgQ29kZXguIEEgcmVhZGluZwojIG9mIGl0cyB1c2FnZSBnZXRzIG5vIGFuc3dlci4KQ0xJRU5UID0gIiIiIyEvYmluL3NoCmNhc2UgIiQqIiBpbiAqYXBwLXNlcnZlciopIGVjaG8gJFBQSUQgPj4gIiRIT01FL3JlYWRpbmdzIjsgd2hpbGUgcmVhZCAtciBfOyBkbyA6OyBkb25lOyBleGl0IDs7IGVzYWMKc3R0eSAtZWNobwpzY3JlZW49aWRsZQpzYXkoKSB7IGVjaG8gIiQxIGZyb20gJCQuIjsgY2F0ICIkSE9NRS8kc2NyZWVuIjsgfQpzYXkgc3RhcnRlZAp3aGlsZSBJRlM9IHJlYWQgLXIgbGluZTsgZG8KICBjYXNlICIkbGluZSIgaW4KICAgIHF1aXQpIGV4aXQgMyA7OwogICAgYXNrKSB2YXBvciBhc2sgLS1uby13YWl0ICJXaGljaCBjb2xvcj8iID4gIiRIT01FL2FzayIgMj4mMTsgbGluZT0iYXNrICQ/IiA7OwogICAgcGVybWl0KSB2YXBvciBhc2sgLS1wZXJtaXNzaW9uICJXcml0ZSBmaXh0dXJlLnR4dD8iID4gIiRIT01FL3Blcm1pdCIgMj4mMTsgbGluZT0icGVybWl0ICQ/IiA7OwogICAgaWRsZXx3b3JraW5nKSBzY3JlZW49JGxpbmUgOzsKICBlc2FjCiAgc2F5ICIkbGluZSIKZG9uZQoiIiIKCiMgVGhlIGNvbW1hbmRzIGluIGEgc2Vzc2lvbiBnZXQgdGhlaXIgYWNjZXNzIHRocm91Z2ggYSBzb2NrZXQgdW5kZXIgdGhpcyBmb2xkZXIsIGFuZCBvbiBhIE1hYyB0aGUKIyBwYXRoIG9mIGEgc29ja2V0IGhhcyByb29tIGZvciAxMDMgY2hhcmFjdGVycy4gQSBsb25nZXIgbmFtZSBoZXJlIHdvdWxkIGxlYXZlIHRoZW0gd2l0aG91dCBpdC4Kd2l0aCB0ZW1wZmlsZS5UZW1wb3JhcnlEaXJlY3RvcnkocHJlZml4PSJ2YXBvci0iLCBkaXI9Ii90bXAiKSBhcyB0ZW1wb3Jhcnk6CiAgICBob21lID0gUGF0aCh0ZW1wb3JhcnkpLnJlc29sdmUoKQogICAgYWRkcmVzcyA9IHN0cihob21lIC8gImQuc29jayIpCiAgICBmb3IgZm9sZGVyIGluICgiYmluIiwgImNvZGV4IiwgIndvcmsiKToKICAgICAgICAoaG9tZSAvIGZvbGRlcikubWtkaXIoKQogICAgKGhvbWUgLyAiaWRsZSIpLndyaXRlX3RleHQoSURMRSkKICAgIChob21lIC8gIndvcmtpbmciKS53cml0ZV90ZXh0KElETEUucmVwbGFjZSgiRG9uZS4iLCAiV29ya2luZyAoMTJzIOKAoiBlc2MgdG8gaW50ZXJydXB0KSIpKQogICAgKGhvbWUgLyAiYmluL2NvZGV4Iikud3JpdGVfdGV4dChDTElFTlQpCiAgICAoaG9tZSAvICJiaW4vY29kZXgiKS5jaG1vZCgwbzc1NSkKICAgIChob21lIC8gImNvZGV4L2F1dGguanNvbiIpLndyaXRlX3RleHQoJ3sidG9rZW5zIjogeyJhY2NvdW50X2lkIjogIndvcmsifX0nKQogICAgKGhvbWUgLyAicmVhZGluZ3MiKS50b3VjaCgpCiAgICBlbnYgPSBkaWN0KEhPTUU9c3RyKGhvbWUpLCBQQVRIPWYie3Byb2dyYW1zfTp7aG9tZX0vYmluOi91c3IvYmluOi9iaW4iLCBURVJNPSJ4dGVybS0yNTZjb2xvciIsCiAgICAgICAgICAgICAgIExBTkc9ImVuX1VTLlVURi04IiwgRE9fTk9UX1RSQUNLPSIxIiwgVkFQT1JfRElTQUJMRV9VUERBVEVTPSIxIiwKICAgICAgICAgICAgICAgVkFQT1JfREFFTU9OX1VSTD1mInVuaXg6Ly97YWRkcmVzc30iKQogICAgY29tbWFuZCA9IFtwcm9ncmFtcyAvICJ2YXBvcmQiLCAiLS1zdGF0ZSIsIGhvbWUgLyAiLmNvbmZpZy92YXBvci9wb29sLmpzb24iLCAiLS1wcm9iZS1pbnRlcnZhbC1zZWNzIiwgIjYwMCJdCiAgICBzaG93biA9IGJ5dGVhcnJheSgpCiAgICB0ZXJtaW5hbCA9IHdyYXBwZXIgPSBkYWVtb24gPSBOb25lCgogICAgZGVmIHNlbmQobWV0aG9kLCBwYXRoLCBib2R5PU5vbmUpOgogICAgICAgICIiIlNlbmRzIHRoZSBwZXJzb24ncyByZXF1ZXN0IGFuZCByZXR1cm5zIGl0cyBjb25uZWN0aW9uLiBOb3RoaW5nIHdoaWxlIG5vIGRhZW1vbiBydW5zLiIiIgogICAgICAgIGRhdGEgPSBiIiIgaWYgYm9keSBpcyBOb25lIGVsc2UganNvbi5kdW1wcyhib2R5KS5lbmNvZGUoKQogICAgICAgIGNvbm5lY3Rpb24gPSBzb2NrZXQuc29ja2V0KHNvY2tldC5BRl9VTklYKQogICAgICAgIGNvbm5lY3Rpb24uc2V0dGltZW91dCgxMCkKICAgICAgICB0cnk6CiAgICAgICAgICAgIGNvbm5lY3Rpb24uY29ubmVjdChhZGRyZXNzKQogICAgICAgIGV4Y2VwdCAoQ29ubmVjdGlvblJlZnVzZWRFcnJvciwgRmlsZU5vdEZvdW5kRXJyb3IpOgogICAgICAgICAgICByZXR1cm4gY29ubmVjdGlvbi5jbG9zZSgpCiAgICAgICAgdG9rZW4gPSBob21lIC8gIi5sb2NhbC9zaGFyZS92YXBvci9sb2NhbC10b2tlbiIKICAgICAgICB0b2tlbiA9IHRva2VuLnJlYWRfdGV4dCgpIGlmIHRva2VuLmV4aXN0cygpIGVsc2UgIiIKICAgICAgICBjb25uZWN0aW9uLnNlbmRhbGwoZiJ7bWV0aG9kfSB7cGF0aH0gSFRUUC8xLjFcclxuSG9zdDogbG9jYWxob3N0XHJcbkNvbm5lY3Rpb246IGNsb3NlXHJcbiIKICAgICAgICAgICAgICAgICAgICAgICAgICAgZiJBdXRob3JpemF0aW9uOiBCZWFyZXIge3Rva2VufVxyXG5Db250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL2pzb25cclxuIgogICAgICAgICAgICAgICAgICAgICAgICAgICBmIkNvbnRlbnQtTGVuZ3RoOiB7bGVuKGRhdGEpfVxyXG5cclxuIi5lbmNvZGUoKSArIGRhdGEpCiAgICAgICAgcmV0dXJuIGNvbm5lY3Rpb24KCiAgICBkZWYgYXNrKG1ldGhvZCwgcGF0aCwgYm9keT1Ob25lKToKICAgICAgICBjb25uZWN0aW9uID0gc2VuZChtZXRob2QsIHBhdGgsIGJvZHkpCiAgICAgICAgaWYgbm90IGNvbm5lY3Rpb246CiAgICAgICAgICAgIHJldHVybiBOb25lCiAgICAgICAgd2l0aCBjb25uZWN0aW9uOgogICAgICAgICAgICBhbnN3ZXIgPSBiIiIuam9pbihpdGVyKGxhbWJkYTogY29ubmVjdGlvbi5yZWN2KDY1NTM2KSwgYiIiKSkKICAgICAgICBoZWFkLCBfLCBib2R5ID0gYW5zd2VyLnBhcnRpdGlvbihiIlxyXG5cclxuIikKICAgICAgICBhc3NlcnQgaGVhZC5zdGFydHN3aXRoKGIiSFRUUC8xLjEgMjAwIiksIChwYXRoLCBhbnN3ZXIpCiAgICAgICAgcmV0dXJuIGpzb24ubG9hZHMoYm9keSkKCiAgICBkZWYgdW50aWwod2hhdCwgZm91bmQpOgogICAgICAgICIiIldhaXRzIGZvciBzb21ldGhpbmcsIGFuZCByZWFkcyB3aGF0IHRoZSB0ZXJtaW5hbCBzaG93cyBtZWFud2hpbGUuIiIiCiAgICAgICAgZW5kID0gdGltZS5tb25vdG9uaWMoKSArIDIwCiAgICAgICAgd2hpbGUgbm90ICh2YWx1ZSA6PSBmb3VuZCgpKToKICAgICAgICAgICAgYXNzZXJ0IHRpbWUubW9ub3RvbmljKCkgPCBlbmQsICh3aGF0LCBieXRlcyhzaG93blstMzAwMDpdKSwgKGhvbWUgLyAibG9nIikucmVhZF90ZXh0KCkpCiAgICAgICAgICAgIGlmIHRlcm1pbmFsIGFuZCBzZWxlY3Quc2VsZWN0KFt0ZXJtaW5hbF0sIFtdLCBbXSwgMC4wMilbMF06CiAgICAgICAgICAgICAgICB3aXRoIGNvbnRleHRsaWIuc3VwcHJlc3MoT1NFcnJvcik6ICAjIExpbnV4IHJlZnVzZXMgb25jZSB0aGUgd3JhcHBlciBpcyBnb25lLgogICAgICAgICAgICAgICAgICAgIHNob3duLmV4dGVuZChvcy5yZWFkKHRlcm1pbmFsLCA2NTUzNikpCiAgICAgICAgICAgIGVsaWYgbm90IHRlcm1pbmFsOgogICAgICAgICAgICAgICAgdGltZS5zbGVlcCgwLjAyKQogICAgICAgIHJldHVybiB2YWx1ZQoKICAgIGRlZiBzZXJ2ZSgpOgogICAgICAgIHJldHVybiBzdWJwcm9jZXNzLlBvcGVuKFsqY29tbWFuZCwgIi0tc29ja2V0IiwgYWRkcmVzc10sIGVudj1lbnYsIHN0ZGluPXN1YnByb2Nlc3MuREVWTlVMTCwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBzdGRvdXQ9bG9nLCBzdGRlcnI9bG9nKQoKICAgIGRlZiBzZXNzaW9uKCk6CiAgICAgICAgc2Vzc2lvbnMgPSBhc2soIkdFVCIsICIvdjEvdGFza3MiKQogICAgICAgIGFzc2VydCBsZW4oc2Vzc2lvbnMpID09IDEsIHNlc3Npb25zCiAgICAgICAgcmV0dXJuIHNlc3Npb25zWzBdCgogICAgZGVmIHNheXMobGluZSwgYW5zd2VyPU5vbmUsIG1lYW53aGlsZT1Ob25lKToKICAgICAgICAiIiJUeXBlcyBhIGxpbmUgaW50byB0aGUgY2xpZW50LCBhbmQgd2FpdHMgZm9yIHdoYXQgaXQgc2F5cyB0byB0aGF0LiIiIgogICAgICAgIGJlZm9yZSA9IGxlbihzaG93bikKICAgICAgICBvcy53cml0ZSh0ZXJtaW5hbCwgbGluZS5lbmNvZGUoKSArIGIiXHIiKQogICAgICAgIGlmIG1lYW53aGlsZToKICAgICAgICAgICAgbWVhbndoaWxlKCkKICAgICAgICBhbnN3ZXIgPSByZiIoe2Fuc3dlciBvciBsaW5lfSkgZnJvbSB7Y2xpZW50fVwuIi5lbmNvZGUoKQogICAgICAgIHJldHVybiB1bnRpbChsaW5lLCBsYW1iZGE6IHJlLnNlYXJjaChhbnN3ZXIsIHNob3duW2JlZm9yZTpdKSlbMV0uZGVjb2RlKCkKCiAgICBkZWYgZGVjaWRlKGFjdGlvbik6CiAgICAgICAgIiIiQW5zd2VycyB0aGUgcGVybWlzc2lvbiB0aGF0IGEgY29tbWFuZCBpbiB0aGUgc2Vzc2lvbiB3YWl0cyBmb3IsIGFzIHRoZSBwZXJzb24gd291bGQuIiIiCiAgICAgICAgZGVmIHdhaXRpbmcoKToKICAgICAgICAgICAgb3Blbl9vbmVzID0gYXNrKCJHRVQiLCAiL3YyL25vdGlmaWNhdGlvbnMiKVsibm90aWZpY2F0aW9ucyJdCiAgICAgICAgICAgIHJldHVybiBbb25lWyJpZCJdIGZvciBvbmUgaW4gb3Blbl9vbmVzIGlmIG9uZVsidGl0bGUiXSA9PSAiV3JpdGUgZml4dHVyZS50eHQ/Il0KICAgICAgICBbcmVxdWVzdF0gPSB1bnRpbCgiYSByZXF1ZXN0Iiwgd2FpdGluZykKICAgICAgICBkb25lID0gc3VicHJvY2Vzcy5ydW4oW3Byb2dyYW1zIC8gInZhcG9yIiwgIm5vdGlmaWNhdGlvbiIsICJhbnN3ZXIiLCByZXF1ZXN0LCAiLS1hY3Rpb24iLCBhY3Rpb25dLCBlbnY9ZW52LAogICAgICAgICAgICAgICAgICAgICAgICAgICAgICBzdGRpbj1zdWJwcm9jZXNzLkRFVk5VTEwsIGNhcHR1cmVfb3V0cHV0PVRydWUsIHRleHQ9VHJ1ZSwgdGltZW91dD0yMCkKICAgICAgICBhc3NlcnQgZG9uZS5yZXR1cm5jb2RlID09IDAsIGRvbmUKCiAgICB3aXRoIG9wZW4oaG9tZSAvICJsb2ciLCAidyIpIGFzIGxvZzoKICAgICAgICB0cnk6CiAgICAgICAgICAgIGRhZW1vbiA9IHNlcnZlKCkKICAgICAgICAgICAgdW50aWwoImEgZGFlbW9uIiwgbGFtYmRhOiBhc2soIkdFVCIsICIvdjEvaGVhbHRoIikpCiAgICAgICAgICAgIGFzaygiUE9TVCIsICIvdjEvYWNjb3VudHMiLCBkaWN0KAogICAgICAgICAgICAgICAgaWQ9ImNvZGV4OndvcmsiLCBsYWJlbD0iV29yayIsIHByb3ZpZGVyPSJjb2RleCIsIGNvbmZpZ19kaXI9c3RyKGhvbWUgLyAiY29kZXgiKSwgcmVhZGluZXNzPSJyZWFkeSIsCiAgICAgICAgICAgICAgICBhY3RpdmVfc2Vzc2lvbnM9MCwgYWN0aXZlX2Zyb250aWVyX3Nlc3Npb25zPTAsIHN1cHBvcnRzX2ltYWdlcz1UcnVlKSkKICAgICAgICAgICAgd3JhcHBlciwgdGVybWluYWwgPSBwdHkuZm9yaygpCiAgICAgICAgICAgIGlmIHdyYXBwZXIgPT0gMDoKICAgICAgICAgICAgICAgIG9zLmNoZGlyKGhvbWUgLyAid29yayIpCiAgICAgICAgICAgICAgICBvcy5leGVjdmUocHJvZ3JhbXMgLyAidmFwb3IiLCBbInZhcG9yIiwgImNvZGV4IiwgIi0tbm8tcHJpbWVyIiwgIi0tYXBwcm92YWxzIiwgIm9mZiJdLCBlbnYpCiAgICAgICAgICAgIGNsaWVudCA9IHVudGlsKCJhIGNsaWVudCIsIGxhbWJkYTogcmUuc2VhcmNoKHJiInN0YXJ0ZWQgZnJvbSAoXGQrKVwuIiwgc2hvd24pKVsxXS5kZWNvZGUoKQogICAgICAgICAgICB1bnRpbCgiYW4gaWRsZSBzZXNzaW9uIiwgbGFtYmRhOiBzZXNzaW9uKClbInN0YXRlIl0gPT0gImlkbGUiKQogICAgICAgICAgICBrbm93biA9IHtrZXk6IHNlc3Npb24oKVtrZXldIGZvciBrZXkgaW4gKCJpZCIsICJzZXNzaW9uX2lkIiwgInBpZCIsICJhY2NvdW50X2lkIil9CiAgICAgICAgICAgIGFzc2VydCBrbm93blsicGlkIl0gPT0gd3JhcHBlciwga25vd24KCiAgICAgICAgICAgIGZvciBlbmQsIGFjdGlvbiwgY29kZSBpbiAoKHNpZ25hbC5TSUdLSUxMLCAiYWxsb3dfb25jZSIsIDApLCAoc2lnbmFsLlNJR1RFUk0sICJyZWplY3Rfb25jZSIsIDYpKToKICAgICAgICAgICAgICAgICMgTmVpdGhlciBhIHJlYWRpbmcgbm9yIGEgcmVxdWVzdCB0aGF0IHdhaXRzIGZvciBpdCBrZWVwcyBhbiB1cGRhdGUgZnJvbSBnb2luZyBvbi4KICAgICAgICAgICAgICAgIHdhaXRzID0gc2VuZCgiUE9TVCIsICIvdjEvcHJvYmUiKQogICAgICAgICAgICAgICAgdW50aWwoImEgcmVhZGluZyIsIGxhbWJkYTogc3RyKGRhZW1vbi5waWQpIGluIChob21lIC8gInJlYWRpbmdzIikucmVhZF90ZXh0KCkuc3BsaXQoKSkKICAgICAgICAgICAgICAgIGRhZW1vbi5zZW5kX3NpZ25hbChlbmQpCiAgICAgICAgICAgICAgICBkYWVtb24ud2FpdCgxMCkKICAgICAgICAgICAgICAgIHdhaXRzLmNsb3NlKCkKICAgICAgICAgICAgICAgIHNheXMoImFsb25lIikKICAgICAgICAgICAgICAgIGRhZW1vbiA9IHNlcnZlKCkKICAgICAgICAgICAgICAgIHVudGlsKCJ0aGUgbmV4dCBkYWVtb24iLCBsYW1iZGE6IGFzaygiR0VUIiwgIi92MS9oZWFsdGgiKSkKICAgICAgICAgICAgICAgIGFzc2VydCBrbm93bi5pdGVtcygpIDw9IHNlc3Npb24oKS5pdGVtcygpLCAoa25vd24sIHNlc3Npb24oKSkKICAgICAgICAgICAgICAgIGFzc2VydCBsZW4oYXNrKCJHRVQiLCAiL3YxL3NuYXBzaG90IilbImxlYXNlcyJdKSA9PSAxCiAgICAgICAgICAgICAgICAjIFdoYXQgdGhlIGNsaWVudCBkb2VzIHJlYWNoZXMgdGhlIG5ldyBkYWVtb24sIGFuZCBjb21tYW5kcyBpbiB0aGUgc2Vzc2lvbiB3b3JrLgogICAgICAgICAgICAgICAgZm9yIHN0YXRlIGluICgid29ya2luZyIsICJpZGxlIik6CiAgICAgICAgICAgICAgICAgICAgc2F5cyhzdGF0ZSkKICAgICAgICAgICAgICAgICAgICB1bnRpbChzdGF0ZSwgbGFtYmRhOiBzZXNzaW9uKClbInN0YXRlIl0gPT0gc3RhdGUpCiAgICAgICAgICAgICAgICBhc3NlcnQgc2F5cygiYXNrIiwgciJhc2sgXGQrIikgPT0gImFzayAwIiwgKGhvbWUgLyAiYXNrIikucmVhZF90ZXh0KCkKICAgICAgICAgICAgICAgIHBlcm1pdCA9IHNheXMoInBlcm1pdCIsIHIicGVybWl0IFxkKyIsIGxhbWJkYTogZGVjaWRlKGFjdGlvbikpCiAgICAgICAgICAgICAgICBhc3NlcnQgcGVybWl0ID09IGYicGVybWl0IHtjb2RlfSIsIChob21lIC8gInBlcm1pdCIpLnJlYWRfdGV4dCgpCgogICAgICAgICAgICAjIFRoZSBzYW1lIGRhdGFiYXNlIG5ldmVyIGdldHMgYSBzZWNvbmQgZGFlbW9uLgogICAgICAgICAgICBzZWNvbmQgPSBzdWJwcm9jZXNzLnJ1bihbKmNvbW1hbmQsICItLXNvY2tldCIsIGhvbWUgLyAic2Vjb25kLnNvY2siXSwgZW52PWVudiwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgc3RkaW49c3VicHJvY2Vzcy5ERVZOVUxMLCBjYXB0dXJlX291dHB1dD1UcnVlLCB0ZXh0PVRydWUsIHRpbWVvdXQ9MzApCiAgICAgICAgICAgIHdvcmRzID0gcmYidmFwb3JkOiBWYXBvciBcUysgYWxyZWFkeSBydW5zIGF0IHVuaXg6Ly97YWRkcmVzc30gYXMgcHJvY2VzcyB7ZGFlbW9uLnBpZH1cLlxuIgogICAgICAgICAgICBhc3NlcnQgc2Vjb25kLnJldHVybmNvZGUgPT0gMSBhbmQgcmUuZnVsbG1hdGNoKHdvcmRzLCBzZWNvbmQuc3RkZXJyKSwgc2Vjb25kCgogICAgICAgICAgICBvcy53cml0ZSh0ZXJtaW5hbCwgYiJxdWl0XHIiKQogICAgICAgICAgICAjIEEgTWFjIGRvZXNuJ3QgbGV0IGEgcHJvZ3JhbSBlbmQgYmVmb3JlIGl0cyBsYXN0IG91dHB1dCBpcyByZWFkLiBBIHRlcm1pbmFsIGFsd2F5cyByZWFkcy4KICAgICAgICAgICAgXywgc3RhdHVzID0gdW50aWwoInRoZSBlbmQgb2YgdGhlIHdyYXBwZXIiLCBsYW1iZGE6IChnb25lIDo9IG9zLndhaXRwaWQod3JhcHBlciwgb3MuV05PSEFORykpWzBdIGFuZCBnb25lKQogICAgICAgICAgICB3cmFwcGVyID0gdGVybWluYWwgPSBOb25lCiAgICAgICAgICAgIGFzc2VydCBvcy53YWl0c3RhdHVzX3RvX2V4aXRjb2RlKHN0YXR1cykgPT0gMywgc3RhdHVzCiAgICAgICAgICAgIHVudGlsKCJ0aGUgZW5kIG9mIHRoZSBzZXNzaW9uIiwgbGFtYmRhOiBhc2soIkdFVCIsICIvdjEvdGFza3MiKSA9PSBbXSkKICAgICAgICBmaW5hbGx5OgogICAgICAgICAgICBpZiB3cmFwcGVyOgogICAgICAgICAgICAgICAgaWYgdGVybWluYWw6CiAgICAgICAgICAgICAgICAgICAgb3MuY2xvc2UodGVybWluYWwpICAjIE9yIHRoZSB3YWl0IGJlbG93IG5ldmVyIGVuZHMgb24gYSBNYWMsIGFuZCBoaWRlcyB3aGF0IGZhaWxlZC4KICAgICAgICAgICAgICAgIG9zLmtpbGwod3JhcHBlciwgc2lnbmFsLlNJR0tJTEwpCiAgICAgICAgICAgICAgICBvcy53YWl0cGlkKHdyYXBwZXIsIDApCiAgICAgICAgICAgIGlmIGRhZW1vbjoKICAgICAgICAgICAgICAgIGRhZW1vbi5raWxsKCkKICAgICAgICAgICAgICAgIGRhZW1vbi53YWl0KCkKcHJpbnQoIkEgc2Vzc2lvbiB3ZW50IG9uIHRocm91Z2ggdHdvIHJlc3RhcnRzIG9mIGl0cyBkYWVtb24sIGEgY29tbWFuZCBpbiBpdCBnb3QgdGhlIHBlcnNvbidzIGFuc3dlcnMsICIKICAgICAgImFuZCBpdHMgZGF0YWJhc2UgaGFkIG9uZSBkYWVtb24gYXQgYSB0aW1lLiIpCg=="
-          sed 's/== "ask 0"/== "ask 9"/' "$RUNNER_TEMP/fixed.py" > "$RUNNER_TEMP/fails.py"
-          for name in fixed fixed fixed fails; do
-            echo "== $name"; SECONDS=0
-            code=0; python3 -X faulthandler "$RUNNER_TEMP/$name.py" "$RUNNER_TEMP/hangs" 2>&1 | tail -4 | cut -c1-400 || code=$?
-            echo "exit code $code after $SECONDS s"
-          done
+          path: ${{ env.VAPOR_TRIAL_CACHE }}
+          key: trial-rex-${{ matrix.machine }}-${{ hashFiles('scripts/trial/rex.json') }}
+      - name: Use the programs as a person would
+        # A job that runs out of time counts as cancelled, and then the whole check does. A step only fails.
+        timeout-minutes: 10
+        run: bash scripts/lane.sh trial ${{ matrix.shard }}/${{ matrix.of }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 8
+        continue-on-error: true
+        if: always()
+        with:
+          name: result-trial-${{ matrix.machine }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  lean:
+    name: Lane lean
+    if: contains(github.event.head_commit.message, '[lean]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: llvm-tools-preview
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            proofs/.lake
+            ~/.elan
+          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-
+      - name: Check the proofs
+        run: bash scripts/lane.sh lean
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 8
+        continue-on-error: true
+        if: always()
+        with:
+          name: result-lean
+          path: |
+            ${{ runner.temp }}/result.txt
+            ${{ runner.temp }}/logs/
+          retention-days: 3
