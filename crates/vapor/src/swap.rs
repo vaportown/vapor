@@ -4863,9 +4863,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &router,
                         input_at_detection,
                         &mut host_out,
-                        &mut last_osc_status,
                     )?;
                 let (outcome, delivery, before_lease) = if here {
+                    emit_osc_force(
+                        &mut host_out,
+                        ProgramStatus::Working,
+                        &format!("Continued on {}", active.account.label),
+                        &mut last_osc_status,
+                    )?;
                     let before = availability::Snapshot::default();
                     (WalkOutcome::Committed, SwitchDelivery::Other, before)
                 } else {

@@ -129,7 +129,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         router: &InputRouter,
         observed: u64,
         host_out: &mut W,
-        last_osc_status: &mut Option<TerminalNotice>,
     ) -> Result<bool, String> {
         if active.provider == ProviderKind::Antigravity
             || router.has_draft()
@@ -179,12 +178,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .and_then(|()| host_out.flush())
             .map_err(written)?;
         active.paint_screen(host_out).map_err(written)?;
-        emit_osc_force(
-            host_out,
-            ProgramStatus::Working,
-            &format!("Continued on {}", active.account.label),
-            last_osc_status,
-        )?;
         Ok(true)
     }
 }
