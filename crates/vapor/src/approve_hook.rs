@@ -254,14 +254,29 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         emit_fallback(None);
         return Ok(0);
     };
-    match client.evaluate_approve_hook(&session_id, &req).await {
-        Ok(Some(resp)) => {
+    // Claude keeps its menu usable and cancels the hook when the person answers.
+    // During a restart wait for the daemon and the wrapper to reconnect before
+    // submitting. A lost reply might already have cost one judgment.
+    let review = async {
+        if provider == ProviderKind::Claude {
+            while !client.health().await?
+                || crate::shared::token(&client)
+                    .await
+                    .is_err_and(|err| err == crate::client::session_access::PENDING)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        client.evaluate_approve_hook(&session_id, &req).await
+    };
+    match tokio::time::timeout(vapor_providers::approval_hook::HOOK_CLIENT_TIMEOUT, review).await {
+        Ok(Ok(Some(resp))) => {
             let allow = resp.decision == "allow";
             if let Some(line) = format_hook_output(provider, allow, Some(&resp.rationale)) {
                 println!("{line}");
             }
         }
-        Ok(None) | Err(_) => {
+        _ => {
             emit_fallback(None);
         }
     }

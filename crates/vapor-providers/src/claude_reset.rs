@@ -269,8 +269,8 @@ impl<'a> Visit<'a> {
         Ok((tab, page))
     }
 
-    /// The profile that is signed in to this login's organization. Its name proves nothing,
-    /// because a person can sign in to any account in it.
+    /// Members of one organization have separate resets. Check the login's own profile
+    /// first and verify the organization on the account page every time.
     fn profile(&self) -> Result<String, Problem> {
         let profiles = self.browser.list_connected_profiles(self.until);
         let mut profiles = profiles.map_err(|_| Problem::NoBrowser)?;
@@ -281,7 +281,7 @@ impl<'a> Visit<'a> {
             recent.then(|| org.as_deref() == Some(self.org))
         };
         profiles.retain(|name| name.starts_with("claude:") && ours(name) != Some(false));
-        profiles.sort_by_key(|name| (ours(name).is_none(), name != self.login));
+        profiles.sort_by_key(|name| (name != self.login, ours(name).is_none()));
         let mut problem = Problem::SignedOut;
         for profile in profiles {
             let says = |page: &Page| page.is_signed_out() || page.organization().is_some();
@@ -292,6 +292,7 @@ impl<'a> Visit<'a> {
             };
             let page = match tab.and_then(read) {
                 Ok(page) => page,
+                Err(why) if profile == self.login => return Err(why),
                 Err(why) => {
                     problem = why;
                     continue;

@@ -311,12 +311,53 @@ pub fn write_handoff_json(dir: &Path, bundle: &HandoffBundle) -> io::Result<Path
     Ok(final_path)
 }
 
-/// Keep the last request and final answer inside the message budget even
-/// when a long turn produces more progress messages than the budget.
+/// What a message means for the work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// It gave the agent something to do.
+    Request,
+    /// A request whose turn came to its end without a word.
+    Done,
+    /// Vapor asked for a recap, and for nothing else.
+    Recap,
+    /// News that asks for nothing.
+    News,
+    /// The answer to a question. It belongs to the request that led to the question.
+    Reply,
+    /// The person stopped the agent.
+    Stop,
+    /// The agent's words before its final answer.
+    Progress,
+    Answer,
+}
+
+impl Kind {
+    fn of(turn: &PublicTurn, final_answer: bool) -> Self {
+        if turn.role != "user" {
+            return if final_answer && turn.role == "assistant" {
+                Self::Answer
+            } else {
+                Self::Progress
+            };
+        }
+        if vapor_core::followup::is_question_reply(&turn.text) {
+            Self::Reply
+        } else if turn.text.starts_with(STOPPED) {
+            Self::Stop
+        } else if is_recap_prompt(&turn.text) {
+            Self::Recap
+        } else if is_notice(&turn.text) {
+            Self::News
+        } else {
+            Self::Request
+        }
+    }
+}
+
+/// Keep what the agent was asked and its final answer inside the message budget
+/// even when a long turn produces more progress messages than the budget.
 pub(crate) struct HandoffHistory {
-    /// Every message, and whether it is a final answer, or news that the agent
-    /// went to work on.
-    turns: Vec<(PublicTurn, bool)>,
+    turns: Vec<(PublicTurn, Kind)>,
     limit: usize,
 }
 
@@ -331,50 +372,59 @@ impl HandoffHistory {
     pub fn push(&mut self, turn: PublicTurn, final_answer: bool) {
         // Vapor's word to go on belongs to the request before it, and takes up
         // again what a client noted as stopped when it was closed.
-        if turn.role == "user" && turn.text.trim() == crate::interrupted::CONTINUE_PROMPT {
-            self.turns.pop_if(|(last, _)| is_stop(last));
-            return;
+        let go_on = crate::interrupted::CONTINUE_PROMPT;
+        if turn.role == "user" && turn.text.trim_start().starts_with(go_on) {
+            self.turns.pop_if(|(_, last)| *last == Kind::Stop);
+            // What came in meanwhile can stand after it. That is part of the work too.
+            if turn.text.trim() == go_on {
+                return;
+            }
         }
-        let complete = final_answer && turn.role == "assistant";
+        let kind = Kind::of(&turn, final_answer);
         // Codex can repeat the final text on the completion event.
-        if complete
+        if kind == Kind::Answer
             && let Some((last, marked)) = self.turns.last_mut()
             && *last == turn
         {
-            *marked = true;
+            *marked = kind;
             return;
         }
-        self.turns.push((turn, complete));
-        if self.turns.len() > self.limit {
-            let request = self.request_index();
-            let answer = self.answer_index();
-            // Drop progress before an answer to the current request.
-            // Keep the request and final answer when even the form cannot fit.
-            let oldest = self
-                .turns
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| self.limit < 2 || (Some(*i) != request && Some(*i) != answer))
-                .min_by_key(|(i, (turn, _))| {
-                    self.limit >= 2 && request.is_some_and(|r| *i > r) && turn.role == "user"
-                })
-                .map_or(0, |(i, _)| i);
-            // Only the request, final answer and current choices remain.
-            // Group adjacent reply envelopes in order before losing a
-            // choice. Bound the extra space to one review of UTF-8 text.
-            if request.is_some_and(|r| oldest > r)
-                && let Some([(first, _), (next, _)]) = self.turns.get(oldest..oldest + 2)
-                && is_reply(first)
-                && is_reply(next)
-                && first.text.len() + next.text.len() < vapor_core::followup::MAX_CONTEXT_CHARS * 4
-            {
-                let (next, _) = self.turns.remove(oldest + 1);
-                let text = &mut self.turns[oldest].0.text;
-                text.push('\n');
-                text.push_str(&next.text);
-            } else {
-                self.turns.remove(oldest);
-            }
+        self.insert(turn, kind);
+    }
+
+    fn insert(&mut self, turn: PublicTurn, kind: Kind) {
+        self.turns.push((turn, kind));
+        if self.turns.len() <= self.limit {
+            return;
+        }
+        // Drop earlier messages and progress first, the oldest before the newest. Keep the
+        // final answer, and the first and the last thing that the agent was asked since,
+        // even when the form cannot fit.
+        let asked = self.asked();
+        let first = self.open().first().copied().or(asked);
+        let keep = [first, asked, self.newest(&[Kind::Answer])];
+        let last = self.turns.len() - 1;
+        let oldest = (0..=last)
+            .filter(|i| self.limit < 2 || !keep.contains(&Some(*i)))
+            .min_by_key(|i| {
+                let answers_it = self.turns[*i].0.role == "user" && Some(*i) > first;
+                (*i == last, self.limit >= 2 && answers_it)
+            })
+            .unwrap_or(0);
+        // Only the requests, final answer and current choices remain.
+        // Group adjacent reply envelopes in order before losing a
+        // choice. Bound the extra space to one review of UTF-8 text.
+        if Some(oldest) > first
+            && let Some([(first, Kind::Reply), (next, Kind::Reply)]) =
+                self.turns.get(oldest..oldest + 2)
+            && first.text.len() + next.text.len() < vapor_core::followup::MAX_CONTEXT_CHARS * 4
+        {
+            let (next, _) = self.turns.remove(oldest + 1);
+            let text = &mut self.turns[oldest].0.text;
+            text.push('\n');
+            text.push_str(&next.text);
+        } else {
+            self.turns.remove(oldest);
         }
     }
 
@@ -385,26 +435,26 @@ impl HandoffHistory {
         if replies.is_empty() {
             return;
         }
-        let at = self.request_index().map_or(0, |i| i + 1);
+        let at = self.asked().map_or(0, |i| i + 1);
         let rest = self.turns.split_off(at);
         for reply in replies {
             self.push(reply, false);
         }
-        for (turn, final_answer) in rest {
-            self.push(turn, final_answer);
+        for (turn, kind) in rest {
+            self.insert(turn, kind);
         }
     }
 
     // A completion can identify a message already in history. Preserve
     // its place, or restore it if later progress displaced it.
     pub fn mark_answer(&mut self, answer: PublicTurn) {
-        if let Some((_, marked)) = self
+        if let Some((_, kind)) = self
             .turns
             .iter_mut()
             .rev()
             .find(|(turn, _)| turn == &answer)
         {
-            *marked = true;
+            *kind = Kind::of(&answer, true);
         } else {
             self.push(answer, true);
         }
@@ -414,101 +464,131 @@ impl HandoffHistory {
         self.turns.last().is_some_and(|(last, _)| last == turn)
     }
 
+    /// The turn came to its end. Its requests are done, also if the agent said nothing.
+    pub fn close(&mut self) {
+        for i in self.open() {
+            self.turns[i].1 = Kind::Done;
+        }
+    }
+
     /// The agent ran a tool. When nothing was left open before the news it was
     /// told, that news has become its task. Returns whether this tool made it one.
     pub fn ran_tool(&mut self) -> bool {
         let ended = self.ended();
-        match self.last_line() {
-            Some(i) if self.request_index() <= ended && Some(i) > ended => {
-                self.turns[i].1 = true;
+        match self.newest(&[Kind::News]) {
+            Some(i) if self.asked() <= ended && Some(i) > ended => {
+                self.turns[i].1 = Kind::Request;
                 true
             }
             _ => false,
         }
     }
 
-    /// The newest line from the person or from Vapor. The reply to a question
-    /// belongs to the request that asked it.
-    fn last_line(&self) -> Option<usize> {
-        self.turns.iter().rposition(|(turn, _)| is_line(turn))
-    }
-
-    /// The newest line that gave the agent something to do.
-    fn request_index(&self) -> Option<usize> {
+    fn newest(&self, kinds: &[Kind]) -> Option<usize> {
         self.turns
             .iter()
-            .rposition(|(turn, worked_on)| is_line(turn) && (*worked_on || !is_notice(&turn.text)))
+            .rposition(|(_, kind)| kinds.contains(kind))
     }
 
-    fn answer_index(&self) -> Option<usize> {
-        self.turns
-            .iter()
-            .rposition(|(turn, complete)| *complete && turn.role == "assistant")
+    /// The newest message that asked for something, whether it is done or not.
+    fn asked(&self) -> Option<usize> {
+        self.newest(&[Kind::Request, Kind::Done, Kind::Recap])
     }
 
     /// Where the newest work came to its end: by an answer, or by the person.
     fn ended(&self) -> Option<usize> {
-        let stopped = self.turns.iter().rposition(|(turn, _)| is_stop(turn));
-        self.answer_index().max(stopped)
+        self.newest(&[Kind::Answer, Kind::Stop, Kind::Done])
     }
 
+    /// The requests since then. The person can add to a request while the agent works on it.
+    fn open(&self) -> Vec<usize> {
+        let from = self.ended().map_or(0, |i| i + 1);
+        (from..self.turns.len())
+            .filter(|i| self.turns[*i].1 == Kind::Request)
+            .collect()
+    }
+
+    pub fn has_open_request(&self) -> bool {
+        !self.open().is_empty()
+    }
+
+    fn join(&self, requests: &[usize]) -> Option<String> {
+        let texts: Vec<_> = (requests.iter())
+            .map(|i| self.turns[*i].0.text.as_str())
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
+    /// Everything that the agent was asked and has not answered. With nothing left open, the
+    /// request that was answered last.
     pub fn last_request(&self) -> Option<String> {
-        self.request_index().map(|i| self.turns[i].0.text.clone())
+        self.join(&self.open())
+            .or_else(|| self.join(&[self.asked()?]))
     }
 
     /// The work the next client goes on with, or a recap when nothing is left.
     ///
-    /// A replacement can start work and then hit a second limit. Splice its
-    /// public progress onto the history the person saw, only when the last
-    /// request is the exact handoff and no newer answer has superseded it.
+    /// A replacement can start work and then hit a second limit. Name the work that its
+    /// handoff named, with what was asked since, and splice its public progress onto the
+    /// history the person saw. An answer that came after the handoff ends all of that.
     /// The job reminder belongs to the same request, never to its staged file.
     pub fn inherit(
         &mut self,
         source: &mut HandoffSource<'_>,
         request: &mut Option<String>,
+        dir: &Path,
     ) -> Option<String> {
-        let asked = self.request_index();
-        let answered = self.answer_index() > asked;
-        // News that reaches a session with nothing left to do can itself hit a
-        // limit. Keep it in the public turns without making it a task. A request
-        // that is still open goes on, whatever news came after it.
-        if self.last_line() > asked && self.ended() >= asked {
-            source.action = HandoffAction::Recap;
-            *request = None;
+        let open = self.open();
+        let from = self.ended().map_or(0, |i| i + 1);
+        let recap = open.is_empty() && self.newest(&[Kind::Recap]) >= Some(from);
+        if open.is_empty() && !recap {
+            // News that reaches a session with nothing left to do can itself hit a
+            // limit. Keep it in the public turns without making it a task.
+            if self.newest(&[Kind::News]) > self.asked() {
+                source.action = HandoffAction::Recap;
+                *request = None;
+            }
             return None;
         }
-        let i = asked?;
-        let prompt = &self.turns[i].0.text;
-        if answered || request.as_ref() != Some(prompt) {
+        if *request != self.last_request() {
             return None;
         }
-        let recap = is_recap_prompt(prompt);
         if recap {
             source.action = HandoffAction::Recap;
         }
-        let Some(prior) = source.previous.filter(|prior| {
-            *prompt == vapor_core::typed_input::join_lines(&prior.continuation_prompt)
-        }) else {
+        let typed = (from..self.turns.len()).rev().find_map(|i| {
+            let line = &self.turns[i].0.text;
+            let known = source.previous.filter(|prior| typed_as(prior, line));
+            Some((i, known.cloned().or_else(|| saved_handoff(line, dir))?))
+        });
+        let Some((at, prior)) = typed else {
             // A recap is no request, also when its own handoff is not known.
             if recap {
                 *request = None;
             }
             return None;
         };
-        request.clone_from(&prior.active_prompt);
-        let progress = self.turns.split_off(i + 1);
+        let later: Vec<_> = open.into_iter().filter(|i| *i > at).collect();
+        *request = if self.turns[at].1 == Kind::Recap && !recap {
+            // The recap is overtaken. Only what was asked after it is left to do.
+            self.join(&later)
+        } else {
+            let named = prior.active_prompt.into_iter().chain(self.join(&later));
+            Some(named.collect::<Vec<_>>().join("\n\n")).filter(|names| !names.is_empty())
+        };
+        let progress = self.turns.split_off(at + 1);
         self.turns.clear();
-        for (j, turn) in prior.recent_turns.iter().enumerate() {
-            self.push(turn.clone(), prior.last_final_answer_index == Some(j));
+        for (j, turn) in prior.recent_turns.into_iter().enumerate() {
+            self.push(turn, prior.last_final_answer_index == Some(j));
         }
-        for (turn, complete) in progress {
-            self.push(turn, complete);
+        for (turn, kind) in progress {
+            self.insert(turn, kind);
         }
-        prior.background_note.clone()
+        prior.background_note
     }
 
     pub fn finish(self) -> (Vec<PublicTurn>, Option<usize>) {
-        let answer = self.answer_index();
+        let answer = self.newest(&[Kind::Answer]);
         (
             self.turns.into_iter().map(|(turn, _)| turn).collect(),
             answer,
@@ -516,20 +596,27 @@ impl HandoffHistory {
     }
 }
 
-fn is_reply(turn: &PublicTurn) -> bool {
-    vapor_core::followup::is_question_reply(&turn.text)
-}
-
 /// Claude Code writes this when the person stops it. Codex has a record of its
 /// own, which becomes the same words.
 pub(crate) const STOPPED: &str = "[Request interrupted by user";
 
-fn is_stop(turn: &PublicTurn) -> bool {
-    turn.role == "user" && turn.text.starts_with(STOPPED)
+fn typed_as(handoff: &HandoffBundle, line: &str) -> bool {
+    vapor_core::typed_input::join_lines(&handoff.continuation_prompt) == line
 }
 
-fn is_line(turn: &PublicTurn) -> bool {
-    turn.role == "user" && !is_reply(turn) && !is_stop(turn)
+/// The handoff that Vapor typed as this line, from the file that the line names. The person
+/// can have typed since, and then the running session does not remember it.
+fn saved_handoff(line: &str, dir: &Path) -> Option<HandoffBundle> {
+    let (_, rest) = line.split_once("Read the handoff bundle at `")?;
+    let (path, _) = rest.split_once('`')?;
+    let id = path.rsplit('/').next()?.strip_suffix(".json")?;
+    let hex = id.strip_prefix("handoff-")?;
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = fs::read(handoff_json_path(dir, id)).ok()?;
+    let handoff: HandoffBundle = serde_json::from_slice(&bytes).ok()?;
+    typed_as(&handoff, line).then_some(handoff)
 }
 
 /// The live wrapper identifies the conversation once, before staging.
@@ -823,13 +910,26 @@ mod tests {
     }
 
     /// What the next client goes on with after these lines, or `None` for a
-    /// recap. `+` is a final answer, `-` is progress, and `$` is a tool.
+    /// recap. `+` is a final answer, `-` is progress, `$` is a tool, and `.` is
+    /// the end of a turn.
     fn goes_on_with(lines: &[&str], previous: Option<&HandoffBundle>) -> Option<String> {
+        handed_over(lines, previous, Path::new("/nowhere")).0
+    }
+
+    fn handed_over(
+        lines: &[&str],
+        previous: Option<&HandoffBundle>,
+        dir: &Path,
+    ) -> (Option<String>, Vec<PublicTurn>) {
         let mut history = HandoffHistory::new(6);
         for line in lines {
             let (role, text, complete) = match line.split_at(1) {
                 ("$", _) => {
                     history.ran_tool();
+                    continue;
+                }
+                (".", _) => {
+                    history.close();
                     continue;
                 }
                 ("+", text) => ("assistant", text, true),
@@ -845,11 +945,12 @@ mod tests {
             action: HandoffAction::Resume,
             previous,
         };
-        history.inherit(&mut source, &mut active);
+        history.inherit(&mut source, &mut active, dir);
         if source.action == HandoffAction::Recap && previous.is_none() {
             assert_eq!(active, None);
         }
-        (source.action == HandoffAction::Resume).then(|| active.unwrap())
+        let goes_on = (source.action == HandoffAction::Resume).then(|| active.unwrap());
+        (goes_on, history.finish().0)
     }
 
     const MERGED: &str = "  Vapor: Pull request example/repo#7 merged.";
@@ -939,6 +1040,13 @@ mod tests {
         for lines in [&lines[..4], &lines] {
             assert_eq!(goes_on_with(lines, None).unwrap(), "Check both builds.");
         }
+        // Vapor can tell the agent in the same line what came in meanwhile.
+        let more = format!("{} Job b1 ended.", lines[2]);
+        let lines = [lines[0], lines[1], &more, lines[3]];
+        assert_eq!(
+            goes_on_with(&lines, None).unwrap(),
+            format!("Check both builds.\n\n{more}")
+        );
     }
 
     #[test]
@@ -954,6 +1062,80 @@ mod tests {
             let next = [&*typed, "+You had one build left.", "Run it."];
             assert_eq!(goes_on_with(&next, previous).as_deref(), Some("Run it."));
         }
+    }
+
+    #[test]
+    fn everything_asked_since_the_last_answer_is_named() {
+        let lines = [
+            "Check both builds.",
+            "+Both passed.",
+            "Fix the parser.",
+            "-I look.",
+            "Also add a test.",
+            "$",
+            "Vapor: [from manager] Report back when it is done.",
+        ];
+        let both = "Fix the parser.\n\nAlso add a test.";
+        assert_eq!(goes_on_with(&lines[..6], None).unwrap(), both);
+        assert_eq!(
+            goes_on_with(&lines, None).unwrap(),
+            format!("{both}\n\n{}", lines[6])
+        );
+        // A turn that ended without a word is over. Its request is not open work.
+        let quiet = ["Delete the branch.", "$", ".", "Fix the parser."];
+        assert_eq!(goes_on_with(&quiet, None).unwrap(), quiet[3]);
+    }
+
+    #[test]
+    fn the_first_and_the_last_request_stay_named_through_any_amount_of_work() {
+        let mut lines = vec!["Fix the parser."];
+        lines.extend(["-Still at it.", "Look at this too."].repeat(30));
+        lines.push("Then push.");
+        lines.extend(["-Nearly."; 50]);
+        let (named, turns) = handed_over(&lines, None, Path::new("/nowhere"));
+        let named = named.unwrap();
+        assert!(named.starts_with("Fix the parser."), "{named}");
+        assert!(named.ends_with("Then push."), "{named}");
+        assert_eq!(turns.last().unwrap().text, "Nearly.");
+    }
+
+    #[test]
+    fn a_request_after_a_handoff_joins_the_work_that_the_handoff_named() {
+        let dir = unique_temp_dir("saved-handoff");
+        let mut prior = sample_bundle("handoff-0a1b");
+        prior.background_note = Some("Check the build.".into());
+        for (action, named) in [
+            (
+                HandoffAction::Resume,
+                "continue fixing tests\n\nAlso add a test.",
+            ),
+            // Nothing was left to do but the recap, and the new request overtakes it.
+            (HandoffAction::Recap, "Also add a test."),
+        ] {
+            let path = handoff_json_path(&dir, &prior.handoff_id);
+            prior.continuation_prompt = action.prompt("/work", &path, &[]);
+            write_handoff_json(&dir, &prior).unwrap();
+            let typed = vapor_core::typed_input::join_lines(&prior.continuation_prompt);
+            let lines = [&*typed, "-I read it.", "Also add a test.", "-On it."];
+            let (goes_on, turns) = handed_over(&lines, None, &dir);
+            assert_eq!(goes_on.as_deref(), Some(named));
+            assert_eq!(turns[0], prior.recent_turns[0]);
+            assert!(turns.iter().all(|turn| turn.text != typed));
+            // Another file, or a line that only looks like it, brings nothing back.
+            for (line, dir) in [
+                (typed.replace("handoff-0a1b", "../handoff-0a1b"), &*dir),
+                (typed.replace("Stop", "stop"), &*dir),
+                (typed.clone(), Path::new("/nowhere")),
+            ] {
+                let (goes_on, _) = handed_over(&[&line, "Also add a test."], None, dir);
+                assert_ne!(
+                    goes_on.as_deref(),
+                    Some("continue fixing tests\n\nAlso add a test.")
+                );
+                assert!(goes_on.unwrap().ends_with("Also add a test."));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -993,7 +1175,7 @@ mod tests {
                 );
             }
             let mut active = history.last_request();
-            let reminder = history.inherit(&mut source, &mut active);
+            let reminder = history.inherit(&mut source, &mut active, Path::new("/nowhere"));
             assert_eq!(reminder.is_some(), inherit);
             let (turns, index) = history.finish();
             assert_eq!(turns.len(), 4);
