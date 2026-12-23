@@ -293,6 +293,10 @@ fn stopped(moment: &mut Moment) {
 /// Keep the proposal and its outcome. The client's instructions to the model
 /// and the lines of a proposed edit don't belong in the preview.
 fn unsuccessful(moment: &mut Moment, refused: bool) {
+    failed_tool(moment, if refused { "refused" } else { "failed" });
+}
+
+fn failed_tool(moment: &mut Moment, reason: &str) {
     let tool = match moment.kind {
         MomentKind::Ran => "Command ",
         MomentKind::Edited => "Edit ",
@@ -301,8 +305,7 @@ fn unsuccessful(moment: &mut Moment, refused: bool) {
     moment.kind = MomentKind::Used;
     moment.text.insert_str(0, tool);
     (moment.added, moment.removed) = (None, None);
-    let outcome = if refused { "refused" } else { "failed" };
-    came_back(moment, outcome, LineKind::Failed);
+    came_back(moment, reason, LineKind::Failed);
 }
 
 /// Counts the lines that an edit changed, and puts the first ones under a moment.

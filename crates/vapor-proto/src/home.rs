@@ -328,6 +328,9 @@ pub struct Session {
     pub launch: Option<crate::dispatch::Launched>,
     pub folder: String,
     pub state: SessionState,
+    /// Rex ended during work or a request, and nobody has visited or resumed work since.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut_off: bool,
     pub place: Place,
     pub started: Secs,
     pub updated: Secs,
@@ -1190,6 +1193,7 @@ mod tests {
             role: None,
             login: None,
             launch: None,
+            cut_off: false,
             branch: None,
         }
     }

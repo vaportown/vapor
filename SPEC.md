@@ -52,7 +52,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The list shows all, working, done, or closed sessions, in Rex's order or by last update. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
 - Opening a session brings its pane forward, with a median response time under 20 ms within a Rex group. `[sessions.open]`
-- Reopening a closed session resumes its saved conversation or, if it has none, puts its request and choice back in the prompt for Enter to start it again. After a restart of Rex, one item offers to reopen the sessions that ended with it. `[sessions.reopen]`
+- Reopening a closed session resumes its saved conversation or, if it has none, puts its request and choice back in the prompt for Enter to start it again. After Rex restarts, one item offers to reopen the sessions that ended with it and counts those cut off during work or a request. The list marks each until you open it or it works again. `[sessions.reopen]`
 - Reopening a session keeps its model, effort, and limits on automatic help even with Rex recovery off, and the preview shows what the client actually runs. `[sessions.options]`
 
 ## Missions
