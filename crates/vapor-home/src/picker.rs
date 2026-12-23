@@ -70,7 +70,7 @@ pub(crate) struct Pick {
     target: Option<Target>,
     /// The level they asked for. It stays while they look at a model that lacks it.
     effort: Option<Effort>,
-    folder: Option<String>,
+    pub(crate) folder: Option<String>,
 }
 
 /// The last different choices that can be made again, newest first. The default isn't one of
@@ -99,6 +99,15 @@ impl Pick {
             target: Some(choice.target),
             effort: choice.effort,
             folder: choice.folder.clone(),
+        }
+    }
+
+    /// What a start leaves for the next prompt: its folder. The daemon needs a moment to put
+    /// that first in its list, and the next Enter may come sooner.
+    pub(crate) fn after(started: &Choice) -> Self {
+        Self {
+            folder: started.folder.clone(),
+            ..Self::default()
         }
     }
 

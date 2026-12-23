@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
 use unicode_width::UnicodeWidthStr;
-use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target};
+use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
 
 const HINT: &str = "Describe the work";
 const TOO_LONG: &str = "A prompt holds 1 MB. Save this as a file and name the file.";
@@ -45,6 +45,8 @@ pub struct Prompt {
     kept: Option<usize>,
     /// The person's own folder, which reads as `~`.
     me: Option<String>,
+    /// The last shell in which they typed `vapor`, so that each time counts once.
+    came_from: Option<TypedIn>,
 }
 
 /// What shows under the choice line.
@@ -134,6 +136,7 @@ impl Default for Prompt {
             said: None,
             kept: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
+            came_from: None,
         }
     }
 }
@@ -174,6 +177,28 @@ fn started(choice: &Choice, home: &Home, me: Option<&str>) -> String {
 }
 
 impl Prompt {
+    /// The prompt of a screen that starts in this shell.
+    pub(crate) fn opened_in(shell: TypedIn) -> Self {
+        let mut new = Self::default();
+        new.come_from(&shell);
+        new
+    }
+
+    /// The person typed `vapor` in a shell. What they write next most likely belongs to its
+    /// folder. What they have already written stays where it was meant to go.
+    fn come_from(&mut self, shell: &TypedIn) {
+        let last = self.came_from.as_ref();
+        if last.is_some_and(|last| last.at >= shell.at) {
+            return;
+        }
+        self.came_from = Some(shell.clone());
+        if self.field.is_empty() {
+            // The choice line shows the folder, so nothing else may stand in its place.
+            self.leave();
+            self.pick.folder = Some(shell.folder.clone());
+        }
+    }
+
     // ---- Words ----
 
     fn say(&mut self, tone: Tone, words: impl Into<String>, until: Secs) {
@@ -206,7 +231,7 @@ impl Prompt {
             }
             return Some(lines);
         }
-        if self.quiet() && self.starting() {
+        if self.starting().is_some_and(|start| self.quiet_since(start)) {
             let mark = Piece::new(Tone::Working, "●");
             let words = Piece::new(Tone::Dim, " Starting");
             return Some(vec![Line::new(CHOICE, vec![mark, words])]);
@@ -225,15 +250,22 @@ impl Prompt {
         }])
     }
 
-    /// Nothing is written, chosen, or open.
-    fn quiet(&self) -> bool {
-        self.field.is_empty()
-            && self.pick == Pick::default()
-            && matches!(self.under, Under::Nothing)
+    /// Nothing is written or open.
+    fn free(&self) -> bool {
+        self.field.is_empty() && matches!(self.under, Under::Nothing)
     }
 
-    fn starting(&self) -> bool {
-        self.asks.iter().any(|ask| matches!(ask, Ask::Start(_)))
+    /// Nothing is written, chosen, or open since this start.
+    fn quiet_since(&self, start: &Start) -> bool {
+        self.free() && self.pick == Pick::after(&start.choice)
+    }
+
+    /// The newest start that has no answer yet.
+    fn starting(&self) -> Option<&Start> {
+        self.asks.iter().rev().find_map(|ask| match ask {
+            Ask::Start(start) => Some(start),
+            _ => None,
+        })
     }
 
     // ---- Names ----
@@ -372,7 +404,7 @@ impl Prompt {
             },
         };
         self.field.take();
-        self.pick = Pick::default();
+        self.pick = Pick::after(&start.choice);
         self.under = Under::Nothing;
         (self.said, self.started, self.kept) = (None, None, None);
         self.bring_back(0);
@@ -403,8 +435,7 @@ impl Prompt {
 
     /// Puts the oldest prompt that didn't start back, once nothing else is in the way.
     fn bring_back(&mut self, until: Secs) -> bool {
-        let free = self.field.is_empty() && matches!(self.under, Under::Nothing);
-        if !free || self.unsent.is_empty() {
+        if !self.free() || self.unsent.is_empty() {
             return false;
         }
         let (start, why) = self.unsent.remove(0);
@@ -671,6 +702,9 @@ impl Part for Prompt {
         if !ready(home) {
             self.under = Under::Nothing;
         }
+        if let Some(shell) = &home.choices.typed {
+            self.come_from(shell);
+        }
         self.bring_back(cx.now + READ);
     }
 
@@ -678,7 +712,7 @@ impl Part for Prompt {
         let until = cx.now + READ;
         match (self.asks.pop_front(), reply) {
             (Some(Ask::Start(start)), HomeReply::Started { id }) => {
-                if self.quiet() && !self.starting() {
+                if self.starting().is_none() && self.quiet_since(&start) {
                     self.started = Some((id, start.words));
                 }
             }
@@ -694,7 +728,7 @@ impl Part for Prompt {
                 }
             }
             // A start that came after it has the newer words.
-            (Some(Ask::Default(choice)), HomeReply::Done) if !self.starting() => {
+            (Some(Ask::Default(choice)), HomeReply::Done) if self.starting().is_none() => {
                 let words = format!("{} is the default.", named(&choice));
                 self.say(Tone::Done, words, until);
             }
@@ -718,6 +752,7 @@ impl Part for Prompt {
             "pick": self.pick,
             "unsent": unsent,
             "again": self.again,
+            "came_from": self.came_from,
         })
     }
 
@@ -726,10 +761,15 @@ impl Part for Prompt {
         fn read<T: DeserializeOwned + Default>(saved: &Value) -> T {
             T::deserialize(saved).unwrap_or_default()
         }
+        let shell = self.came_from.take();
         self.field.restore(saved["field"].clone());
         self.pick = read(&saved["pick"]);
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
+        self.came_from = read(&saved["came_from"]);
+        if let Some(shell) = shell {
+            self.come_from(&shell);
+        }
         self.bring_back(0);
     }
 }
@@ -841,6 +881,20 @@ mod tests {
                 why: Refusal::Rex,
                 say: say.into(),
             });
+        }
+
+        /// The daemon says that the person typed `vapor` in this folder at this time.
+        fn typed_in(&mut self, folder: &str, at: Secs) {
+            let folder = folder.into();
+            self.home.choices.typed = Some(TypedIn { folder, at });
+            self.prompt.changed(&self.home, &self.cx);
+        }
+
+        /// The screen starts again in this shell, or not from a shell.
+        fn restart(&mut self, shell: Option<TypedIn>) {
+            let saved = self.prompt.save();
+            self.prompt = shell.map_or_else(Prompt::default, Prompt::opened_in);
+            self.prompt.restore(saved);
         }
 
         /// Taps the word that reads `text`.
@@ -1334,6 +1388,78 @@ mod tests {
         t.prompt.restore(Value::Null);
     }
 
+    // ---- The folder ----
+
+    const API: &str = "/Users/me/src/api";
+    const SITE: &str = "/Users/me/src/site";
+
+    /// Where the next start goes.
+    fn folder(t: &Try) -> String {
+        t.prompt.pick.choice(&t.home).folder.unwrap()
+    }
+
+    #[test]
+    fn the_next_prompt_goes_to_the_folder_where_vapor_was_typed() {
+        let mut t = Try::empty();
+        t.press("a enter");
+        t.reply(HomeReply::Started { id: "s1".into() });
+        assert_eq!(
+            (&*t.line(), &*folder(&t)),
+            ("Started. Enter opens it.", API)
+        );
+        t.typed_in(SITE, 1);
+        assert!(t.line().ends_with("~/src/site"), "{}", t.line());
+
+        // Each time counts once, so another folder stays until the person comes again.
+        t.press("@api space tab");
+        t.typed_in(SITE, 1);
+        assert!(matches!(t.prompt.under, Under::Board(_)));
+        assert_eq!(folder(&t), API);
+        t.typed_in(SITE, 2);
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        assert_eq!(folder(&t), SITE);
+    }
+
+    #[test]
+    fn a_draft_keeps_its_folder_when_vapor_is_typed_in_another() {
+        let mut t = Try::new();
+        t.typed_in(SITE, 1);
+        assert_eq!(folder(&t), API);
+        // Also in a screen that starts there, and once the draft is gone.
+        let shell = |at| TypedIn {
+            folder: SITE.into(),
+            at,
+        };
+        t.restart(Some(shell(2)));
+        assert_eq!((t.text(), &*folder(&t)), (TEXT, API));
+        t.press("enter");
+        t.prompt.changed(&t.home, &t.cx);
+        assert_eq!(folder(&t), API);
+        t.reply(HomeReply::Started { id: "s1".into() });
+
+        t.restart(Some(shell(3)));
+        assert_eq!(folder(&t), SITE);
+        // An update of Vapor starts the screen again, and nobody typed anything.
+        t.press("@api space");
+        t.restart(None);
+        t.typed_in(SITE, 3);
+        assert_eq!(folder(&t), API);
+    }
+
+    #[test]
+    fn the_next_start_goes_to_the_same_folder_before_the_daemon_says_so() {
+        let mut t = Try::empty();
+        t.press("a space @site space enter");
+        assert_eq!(t.line(), "● Starting");
+        t.press("b enter");
+        t.reply(HomeReply::Started { id: "s1".into() });
+        let folders = t.sent.iter().map(|request| match request {
+            HomeRequest::Start { choice, .. } => choice.folder.as_deref(),
+            _ => None,
+        });
+        assert_eq!(folders.collect::<Vec<_>>(), [Some(SITE), Some(SITE)]);
+    }
+
     #[test]
     fn a_choice_becomes_the_default() {
         let mut t = Try::new();
@@ -1468,12 +1594,11 @@ mod tests {
 
     #[test]
     fn a_folder_is_picked_from_the_list_by_name_or_by_path() {
-        let folder = |t: &Try| t.prompt.pick.choice(&t.home).folder.unwrap();
         let mut t = Try::new();
         t.press("@site space");
-        assert_eq!((folder(&t), t.text()), ("/Users/me/src/site".into(), TEXT));
+        assert_eq!((&*folder(&t), t.text()), (SITE, TEXT));
         t.press("@fold enter si enter");
-        assert_eq!(folder(&t), "/Users/me/src/site");
+        assert_eq!(folder(&t), SITE);
         assert!(t.sent.is_empty(), "the list's Enter picks the folder");
         t.press("tab");
         t.tap("Other…");
@@ -1481,7 +1606,7 @@ mod tests {
         assert_eq!(folder(&t), "/Users/me/new");
         assert!(matches!(t.prompt.under, Under::Board(_)));
         t.tap("~/src/api");
-        assert_eq!(folder(&t), "/Users/me/src/api");
+        assert_eq!(folder(&t), API);
         assert_eq!(t.text(), TEXT);
     }
 

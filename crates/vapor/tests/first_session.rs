@@ -8,6 +8,7 @@ use portable_pty::{Child, CommandBuilder, PtyPair, PtySize, native_pty_system};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use tempfile::TempDir;
 use vapor::client;
 use vapor_home::sample;
 use vapor_proto::home::{
-    self as wire, Client, HomeEvent, HomeReply, HomeRequest, Place, Session, SessionState,
+    self as wire, Client, HomeEvent, HomeReply, HomeRequest, Place, Session, SessionState, TypedIn,
 };
 use vapor_vt::VtScreen;
 
@@ -38,7 +39,7 @@ struct Window {
 }
 
 impl Window {
-    fn open(args: &[&str], environment: &[(&'static str, OsString)]) -> Self {
+    fn open(folder: &Path, args: &[&str], environment: &[(&'static str, OsString)]) -> Self {
         let (rows, cols) = (40, 100);
         let size = PtySize {
             rows,
@@ -48,6 +49,7 @@ impl Window {
         let pair = native_pty_system().openpty(size).unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_vapor"));
         command.args(args);
+        command.cwd(folder);
         command.env_clear();
         command.env("TERM", "xterm-256color");
         for (name, value) in environment {
@@ -143,12 +145,16 @@ struct Daemon {
     environment: OnceLock<Vec<(&'static str, OsString)>>,
     feeds: Mutex<Vec<TcpStream>>,
     pane: Mutex<Option<Window>>,
-    /// The prompts that started a session.
-    started: Mutex<Vec<String>>,
+    /// Where the person typed `vapor`, once the terminal has said so.
+    typed: Mutex<Option<TypedIn>>,
+    /// The prompts that started a session, and where.
+    started: Mutex<Vec<(String, Option<String>)>>,
 }
 
 /// The pane in Rex with the person's shell.
 const SHELL: &str = "shell";
+/// The folder of that shell, in the home folder.
+const WORK: &str = "work";
 
 impl Daemon {
     /// Also returns the home folder's owner, which removes it at the end of the test.
@@ -159,6 +165,7 @@ impl Daemon {
             environment: OnceLock::new(),
             feeds: Mutex::default(),
             pane: Mutex::default(),
+            typed: Mutex::default(),
             started: Mutex::default(),
         });
         let answers = daemon.clone();
@@ -169,11 +176,19 @@ impl Daemon {
         }
         daemon.environment.set(environment).unwrap();
         daemon.home.daemon_runs();
+        fs::create_dir(daemon.home.0.join(WORK)).unwrap();
         (folder, daemon)
     }
 
+    /// Rex opens its panes in the home folder.
     fn open(&self, args: &[&str]) -> Window {
-        Window::open(args, self.environment.get().unwrap())
+        Window::open(&self.home.0, args, self.environment.get().unwrap())
+    }
+
+    /// The person types `vapor` in the folder of their project.
+    fn vapor(&self) -> Window {
+        let folder = self.home.0.join(WORK);
+        Window::open(&folder, &[], self.environment.get().unwrap())
     }
 
     fn state(&self) -> wire::Home {
@@ -185,7 +200,8 @@ impl Daemon {
         state.usage.logins.retain(|l| l.client == Client::Claude);
         state.usage.logins.truncate(1);
         (state.usage.logins[0].id, state.usage.logins[0].name) = (id.clone(), name.clone());
-        let session = |_: &String| Session {
+        state.choices.typed.clone_from(&self.typed.lock().unwrap());
+        let session = |_| Session {
             id: "first".into(),
             title: PROMPT.into(),
             client: Client::Claude,
@@ -225,10 +241,12 @@ impl Daemon {
         }
         if asked.what == format!("POST {}", wire::ACT) {
             let reply = match serde_json::from_slice(&asked.body).unwrap() {
-                HomeRequest::Show { from } => {
+                HomeRequest::Show { from, folder } => {
                     // Rex's own key names no pane.
                     if let Some(pane) = from {
                         assert_eq!(pane, SHELL);
+                        let typed = folder.map(|folder| TypedIn { folder, at: 1 });
+                        *self.typed.lock().unwrap() = typed;
                         *self.pane.lock().unwrap() = Some(self.open(&["--here"]));
                     }
                     HomeReply::Shown {
@@ -244,8 +262,8 @@ impl Daemon {
                     pane.get_or_insert_with(|| self.open(&sign_in));
                     HomeReply::Done
                 }
-                HomeRequest::Start { prompt, .. } => {
-                    self.started.lock().unwrap().push(prompt);
+                HomeRequest::Start { prompt, choice, .. } => {
+                    self.started.lock().unwrap().push((prompt, choice.folder));
                     HomeReply::Started { id: "first".into() }
                 }
                 other => panic!("nobody pressed anything for {other:?}"),
@@ -264,7 +282,9 @@ impl Daemon {
         screen.until(|text| text.contains(PROMPT));
         screen.enter_until("Started");
         screen.until(|text| text.contains("1 working"));
-        assert_eq!(*self.started.lock().unwrap(), [PROMPT]);
+        // It runs where the person typed `vapor`.
+        let work = self.home.0.join(WORK).to_str().map(str::to_owned);
+        assert_eq!(*self.started.lock().unwrap(), [(PROMPT.to_owned(), work)]);
         assert_eq!(self.home.logins()[0].1, "ann@example.com");
     }
 }
@@ -278,7 +298,7 @@ fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
     assert!(made.unwrap().success());
     home.person_picks(&["ann@example.com/1"]);
 
-    let mut screen = daemon.open(&[]);
+    let mut screen = daemon.vapor();
     screen.until(|text| text.contains("Sign in to Claude Code"));
     // 1. The button.
     screen.enter_until("in the pane that opened");
@@ -297,7 +317,7 @@ fn someone_in_rex_who_uses_claude_code_already_starts_a_session_in_two_steps() {
     let (_folder, daemon) = Daemon::start(true);
     daemon.home.uses_claude("ann@example.com/1");
     // Vapor opens in a group of its own, and the shell is free again.
-    let mut shell = daemon.open(&[]);
+    let mut shell = daemon.vapor();
     assert!(shell.child.wait().unwrap().success());
     let mut screen = daemon.pane.lock().unwrap().take().unwrap();
     screen.until(|text| text.contains("Add Claude Code"));
