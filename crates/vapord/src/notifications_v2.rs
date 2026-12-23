@@ -14,9 +14,9 @@
 //!
 //! A question and its answer can hold a password. A session needs no token to read its own,
 //! because the daemon forgets them when it restarts and 0.7.85 sends none: the program that
-//! asks has to run in that session. When the terminal that a program began in has closed, the
-//! daemon can't tell where it runs. Then `vapor ask` reads what it asked with the ID of its
-//! request. Everybody can read the count.
+//! asks has to run in that session. A program can outlive the terminal or the client that it
+//! began in, and then the daemon can't place it there. So `vapor ask` can also read what it
+//! asked with the ID of its request. Everybody can read the count.
 //!
 //! Every write is refused unless it was made on this host: through a listener on
 //! another interface, nothing here changes. The person's token counts as the

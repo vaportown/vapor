@@ -481,6 +481,13 @@ async fn a_command_reads_the_answer_to_what_it_asked_after_its_terminal_closed()
         let (status, _) = get(&state, "/v2/notifications?all=1", Some(*request)).await;
         assert_eq!(status, 403, "{n}");
     }
+    // The ID also counts for a sender that the daemon can place, such as a command that
+    // outlived its client and belongs to no session.
+    let record = format!("/v2/notifications/{}", asked[0].0);
+    for (shown, status) in [(Some(&*script), 200), (None, 403)] {
+        let (got, _) = send(&state, ("GET", &record), shown, inside, &Value::Null).await;
+        assert_eq!(got.as_u16(), status, "{shown:?}");
+    }
     // What such a command prints may go nowhere, so its session gets the answer too.
     let db = state.vapor_store().unwrap();
     let to_come = db.pending_ask_answers(i64::MAX as u64).unwrap();

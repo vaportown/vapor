@@ -201,7 +201,7 @@ pub(crate) fn outside_sessions(
         None => Err(refuse(
             StatusCode::FORBIDDEN,
             "the daemon could not tell whether a session sent this request; send it from an open \
-             terminal outside every session",
+             terminal on this computer, outside every session",
         )),
     }
 }
