@@ -20,6 +20,7 @@ use vapor_store::VaporStore;
 
 /// What the key of a login's item begins with. Its ID follows.
 const HELD: &str = "usage-held:";
+const PROVIDER_HOLD: &str = "usage-provider-hold:";
 const SIGN_IN: &str = "usage-sign-in:";
 /// The key of the one item for everything that waits.
 const EMPTY: &str = "usage-empty";
@@ -56,6 +57,13 @@ fn look(state: &DaemonState, now: Secs) -> Result<(), String> {
         return Ok(());
     };
     for row in &open {
+        if let Some(id) = row.key.strip_prefix(PROVIDER_HOLD)
+            && !logins
+                .iter()
+                .any(|login| login.id.0 == id && vapor_providers::interrupted::account_held(login))
+        {
+            settle(state, &row.key);
+        }
         if let Some(id) = row.key.strip_prefix(SIGN_IN)
             && logins
                 .iter()
@@ -172,7 +180,7 @@ fn empty(state: &DaemonState, logins: &[AccountRecord], told: bool, now: Secs) -
     };
     // A manager can also run on a ready login whose first reading hasn't arrived.
     let super::ManagerRoom::Empty { until: managers } =
-        super::room_for_manager(logins, state.host_id(), &[], now)
+        super::room_for_manager(logins, state.host_id(), &[], 0, now)
     else {
         return None;
     };
@@ -227,6 +235,20 @@ fn answered_before(db: &VaporStore, item: &Item, now: Secs) -> Result<bool, Stri
     Ok(answered
         && last.life.opened >= Timestamp::from_secs(item.since)
         && ends.is_none_or(|at| at > Timestamp::from_secs(now)))
+}
+
+/// Only the provider can lift this restriction. Keep its appeal link and
+/// give the person no renewal or reset action.
+pub(crate) fn provider_held(state: &DaemonState, login: &AccountRecord, reason: &str) {
+    settle(state, &format!("{SIGN_IN}{}", login.id.0));
+    let mut notice = item(
+        Some(&login.id),
+        format!("{} account on hold", client(login.provider).name()),
+        reason.to_owned(),
+        None,
+    );
+    notice.need = vapor_notify::Need::Error;
+    tell(state, &format!("{PROVIDER_HOLD}{}", login.id.0), notice);
 }
 
 /// Only a turn interrupted by this login opens the request. A later
@@ -329,8 +351,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claude_appeal_leaves_the_queue_when_the_login_works_again() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let reason = vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD;
+        let row = AccountRecord {
+            provider: vapor_proto::ProviderKind::Claude,
+            readiness: AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: reason.into(),
+            },
+            usage: None,
+            ..login("claude:work", 0, 0)
+        };
+        state.upsert_account(row.clone()).await.unwrap();
+        provider_held(&state, &row, reason);
+        look(&state, DaemonState::now_secs()).unwrap();
+        let open = texts(&state);
+        assert_eq!(open.len(), 1);
+        assert!(open[0].contains(reason));
+        state
+            .ledger()
+            .write()
+            .await
+            .observe_account_readiness(&row.id, AccountReadiness::Ready)
+            .unwrap();
+        look(&state, DaemonState::now_secs()).unwrap();
+        assert!(texts(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deactivated_codex_account_gets_one_notice_without_a_sign_in_action() {
+        let reason = "Your account has been deactivated. https://help.openai.com/";
+        check_login_item(
+            login("codex:work", 0, 0),
+            reason,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: reason.into(),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn an_expired_codex_sign_in_opens_one_item_until_the_login_returns() {
-        check_sign_in_item(
+        check_login_item(
             login("codex:work", 0, 0),
             vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED,
             vapor_providers::onboarding::signed_out_of_codex(),
@@ -339,8 +404,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blocked_antigravity_login_gets_one_appeal_without_a_sign_in_action() {
+        let reason = "Your account is blocked due to a Terms of Service violation. https://forms.gle/ExampleAppeal";
+        check_login_item(
+            AccountRecord {
+                provider: vapor_proto::ProviderKind::Antigravity,
+                ..login("antigravity:local", 0, 0)
+            },
+            reason,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: reason.into(),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn an_expired_antigravity_sign_in_opens_one_item_until_the_login_returns() {
-        check_sign_in_item(
+        check_login_item(
             AccountRecord {
                 provider: vapor_proto::ProviderKind::Antigravity,
                 ..login("antigravity:local", 0, 0)
@@ -351,10 +433,10 @@ mod tests {
         .await;
     }
 
-    async fn check_sign_in_item(
+    async fn check_login_item(
         mut original: AccountRecord,
         reason: &str,
-        signed_out: AccountReadiness,
+        expected: AccountReadiness,
     ) {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
@@ -384,20 +466,37 @@ mod tests {
         };
         report(&vapor_proto::SessionId("other".into())).await;
         assert!(texts(&state).is_empty());
+        let held = vapor_providers::interrupted::provider_hold(original.provider, reason);
         for _ in 0..2 {
             report(&lease.session_id).await;
             look(&state, now).unwrap();
             let row = state.account(id).await.unwrap();
-            assert_eq!(row.readiness, signed_out);
+            assert_eq!(row.readiness, expected);
             assert_eq!(row.usage, original.usage);
             assert_eq!(texts(&state).len(), 1);
             let need = needs::read(&state).remove(0);
             let Reply::One { answers } = need.reply else {
-                panic!("missing sign-in action")
+                panic!("missing login actions")
             };
-            assert_eq!(answers[0].label, "Sign in");
+            if held {
+                assert!(need.text.contains(reason));
+                assert!(!crate::auto_claim::unattended_allowed(&row));
+                assert_eq!(answers.len(), 1);
+                assert_eq!(answers[0].label, "Dismiss");
+            } else {
+                assert_eq!(answers[0].label, "Sign in");
+            }
         }
-        state.upsert_account(original).await.unwrap();
+        if held {
+            state
+                .ledger()
+                .write()
+                .await
+                .observe_account_readiness(id, AccountReadiness::Ready)
+                .unwrap();
+        } else {
+            state.upsert_account(original).await.unwrap();
+        }
         look(&state, now).unwrap();
         assert!(texts(&state).is_empty());
     }

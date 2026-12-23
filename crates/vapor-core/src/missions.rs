@@ -19,11 +19,14 @@
 //!    doesn't come is stopped for good before there is another opening.
 
 use crate::messaging::max_inbox_text_chars;
+use crate::secrets::redact_secrets;
 use crate::typed_input::typed_line;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::home::{Client, Effort, Family, MissionState, Secs, SessionState};
-use vapor_proto::missions::{Act, Author, Entry, EntryKind, ManagerAnswer, MissionRecord, Status};
+use vapor_proto::missions::{
+    ANSWER, Act, Author, Entry, EntryKind, ManagerAnswer, MissionRecord, NO_ANSWER, Status,
+};
 use vapor_proto::{AccountId, MessageDeliveryMode};
 
 const MINUTE: Secs = 60;
@@ -661,6 +664,19 @@ impl Manager {
         entry.seq <= mission.read_to || self.read_ahead.contains(&entry.seq)
     }
 
+    /// Login selection and the turn must agree on whether this is another repair.
+    /// A scheduled check after two repairs still uses the usual model.
+    pub fn repairs_for(&self, mission: &MissionRecord, unread: &[Entry]) -> Option<u32> {
+        unread
+            .iter()
+            .any(|e| {
+                e.kind == EntryKind::Problem
+                    && e.author != Author::Manager
+                    && !self.has_read(mission, e)
+            })
+            .then_some(self.repairs)
+    }
+
     fn charge(&mut self, now: Secs) {
         let Some(turn) = self.turn.as_mut() else {
             return;
@@ -714,6 +730,22 @@ pub fn manager_model(client: Client, repairs: u32) -> Option<Family> {
         Client::Antigravity => Some(Family::Neon),
         Client::OpenCode => None,
     }
+}
+
+/// What a model may read of a log entry. The model can run on another login than the worker that
+/// saw a password and wrote it down. What the person or the chat wrote stays whole, because the
+/// manager passes it on to workers. Of an answer, that is the part behind the question.
+#[must_use]
+pub fn for_a_model(entry: &Entry) -> String {
+    let text = &entry.text;
+    let own = match (&entry.author, entry.kind) {
+        (Author::Person, EntryKind::Answer) if text.ends_with(NO_ANSWER) => None,
+        (Author::Person, EntryKind::Answer) => text.rfind(ANSWER),
+        (Author::Person | Author::Chat, _) => Some(0),
+        _ => None,
+    };
+    let (others, own) = text.split_at(own.unwrap_or(text.len()));
+    redact_secrets(others) + own
 }
 
 /// What the list shows. `asked` says whether a question of this mission is open.
@@ -1863,9 +1895,8 @@ impl<'a> Work<'a> {
                 return;
             }
         };
-        let repair = waking.iter().any(|e| e.kind == EntryKind::Problem);
-        let before = if repair { manager.repairs } else { 0 };
-        let Some(model) = manager_model(login.client, before) else {
+        let repairs = self.view.manager.repairs_for(mission, self.view.unread);
+        let Some(model) = manager_model(login.client, repairs.unwrap_or_default()) else {
             self.wait = Some(now + HOUR / 2);
             return;
         };
@@ -1889,7 +1920,7 @@ impl<'a> Work<'a> {
             shown,
             brief: mission.brief_revision,
             why,
-            repair,
+            repair: repairs.is_some(),
         });
     }
 
@@ -1968,7 +1999,8 @@ impl<'a> Work<'a> {
 
     fn apply(&mut self, turn: &Turn, answer: &ManagerAnswer, next: Secs) -> Result<(), String> {
         let View { mission, now, .. } = self.view;
-        let status = head(&one_line(&answer.status), HEADLINE);
+        // Every session can read it, on any login.
+        let status = head(&redact_secrets(&one_line(&answer.status)), HEADLINE);
         if status.is_empty() {
             return Err("The status is empty.".into());
         }
@@ -2354,9 +2386,16 @@ fn one_line(text: &str) -> String {
     line
 }
 
+/// The start of a text that is longer than `most` characters. The filter comes before the cut,
+/// because it wouldn't know half of a password. A text that fits stays as it was written.
 fn head(text: &str, most: usize) -> String {
-    if text.chars().count() <= most {
+    let fits = |text: &str| text.chars().count() <= most;
+    if fits(text) {
         return text.into();
+    }
+    let text = redact_secrets(text);
+    if fits(&text) {
+        return text;
     }
     text.chars().take(most - 1).chain(['…']).collect()
 }

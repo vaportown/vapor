@@ -34,13 +34,26 @@ pub enum Exit {
     Quit,
     /// Vapor was updated. Start the same command again.
     Restart,
+    /// Start again and tell the person that this screen couldn't save their draft.
+    RestartWithoutDraft,
+}
+
+impl Exit {
+    /// The replacement alone gets the file name or the reason there is no file.
+    pub fn restart_marker(self) -> Option<String> {
+        match self {
+            Self::Quit => None,
+            Self::Restart => Some(Saved::restart_name()),
+            Self::RestartWithoutDraft => Some(format!("draft-lost-{}", std::process::id())),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The file that keeps the last screen and the unsent prompt. Without one, nothing is kept.
     pub saved: Option<PathBuf>,
-    /// Only the process replacing this screen gets its private file name.
+    /// Only the process replacing this screen gets its restart marker.
     pub restart: Option<String>,
     /// The Rex block that shows this screen.
     pub block: Option<String>,
@@ -410,6 +423,9 @@ fn drive_loop<'a>(
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
+    if options.restart.is_some() && options.restart == Exit::RestartWithoutDraft.restart_marker() {
+        screen.draft_lost();
+    }
     let mut rows = resize(host, &mut screen, &mut painter)?;
     tell_time(&mut screen);
     // Input can arrive while even the first write waits for the terminal.
@@ -444,7 +460,7 @@ fn drive_loop<'a>(
     let mut arrived = 0;
     let mut read_at = Instant::now();
     let mut keep_due: Option<u64> = None;
-    let ended = 'ended: loop {
+    let mut ended = 'ended: loop {
         let changes = clock.ms() + screen.changes_in() * 1_000;
         let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
         let wake = wake.flatten().fold(changes, u64::min);
@@ -616,18 +632,18 @@ fn drive_loop<'a>(
     let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
         let mut last = screen.save(own.look(options));
-        let handoff = if ended == Ended::Exit(Exit::Restart)
+        if ended == Ended::Exit(Exit::Restart)
             && let Some(path) = &options.saved
         {
             // The shared prompt may already belong to another screen. Hand
             // off our own state even when the person only moved the cursor.
             last.edited = edits.at;
-            last.write_restart(path)
-        } else {
-            Ok(())
-        };
+            // Returning the write error here would close the pane in Rex.
+            if last.write_restart(path).is_err() && last.has_draft() {
+                ended = Ended::Exit(Exit::RestartWithoutDraft);
+            }
+        }
         let _ = into.send(edits.save(last, None));
-        handoff?;
     }
     Ok(ended)
 }
@@ -1936,6 +1952,68 @@ mod tests {
                 if text == "Because it is clearer")
         };
         assert!(sent.iter().any(answer), "{sent:?}");
+    }
+
+    // The disk is full, or the folder belongs to somebody else. The next program needs nothing from
+    // this one, and a pane in Rex closes with its program.
+    // [screen.restart]
+    #[test]
+    fn a_screen_that_cannot_hand_over_its_answers_starts_again_all_the_same() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let screen = show(Options {
+            // Nothing fits below a file, not even for root.
+            saved: Some(file.path().join("screen.json")),
+            ..Options::default()
+        });
+        let restart = Event::Daemon(1, FromDaemon::Restart);
+        screen.input.send(restart).unwrap();
+        let ended = screen.ended.join().unwrap();
+        assert!(matches!(ended, Ok(Ended::Exit(Exit::Restart))), "{ended:?}");
+    }
+
+    // [screen.restart]
+    #[test]
+    fn only_a_failed_save_with_a_draft_warns_on_the_next_screen() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let options = Options {
+            saved: Some(file.path().join("screen.json")),
+            ..Options::default()
+        };
+        let warning = "Vapor couldn't keep your draft.";
+        let feed = |home| Event::Daemon(1, FromDaemon::Event(HomeEvent::All(Box::new(home))));
+        for (keys, gone, warn) in [
+            ("draft", false, true),
+            ("\x1b[B", false, false),
+            ("\x1b[B", true, false),
+            ("\x1b[Banswer", false, true),
+            ("\x1b[Banswer", true, true),
+        ] {
+            let mut home = a_question();
+            if gone {
+                home.needs.clear();
+            }
+            let events = vec![
+                (100, feed(a_question())),
+                (1_000, Event::bytes(keys)),
+                (2_000, feed(home)),
+                (3_000, Event::Daemon(1, FromDaemon::Restart)),
+            ];
+            let (ended, _) = play_until(&options, events, 4_000, &[]);
+            let Ended::Exit(exit) = ended else {
+                panic!("{ended:?}");
+            };
+            let next = Options {
+                restart: Some(exit.restart_marker().unwrap()),
+                ..options.clone()
+            };
+            let played = play_with(&next, vec![(100, feed(a_question()))], 500);
+            assert_eq!(
+                played.shown.contains(warning),
+                warn,
+                "{keys:?}, gone={gone}: {}",
+                played.shown
+            );
+        }
     }
 
     // [screen.letters]
