@@ -674,6 +674,44 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn settings_first_run_waits_for_broken_links_to_be_repaired() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::TempDir::new("settings-repair");
+        let state = daemon(&dir);
+        let settings = dir.join(Saved::FILE);
+        let approvals = ApprovalSettings::path(&dir);
+        let choices = Setting::FIRST_RUN.map(|setting| {
+            (
+                setting,
+                !matches!(setting, ClaimResets | ApprovePermissions),
+            )
+        });
+        symlink("choices", &settings).unwrap();
+        symlink("permissions", &approvals).unwrap();
+        for (link, setting) in [(&settings, ClaimResets), (&approvals, ApprovePermissions)] {
+            let pending = read(&state);
+            let row = pending.row(setting).unwrap();
+            assert!(!row.on && row.fixed.is_some());
+            assert_eq!(home::needs::read(&state).len(), 1);
+            assert!(set(&state, choices.into(), true).await.is_err());
+            assert!(!read(&state).confirmed);
+            assert!(!is_on(&state, SummarizeSessions));
+            assert!(link.is_symlink() && !link.exists());
+            fs::write(link, "{}").unwrap();
+        }
+        assert!(home::needs::read(&state).is_empty());
+        set(&state, choices.into(), true).await.unwrap();
+        assert!(settings.is_symlink() && approvals.is_symlink());
+        let saved = read(&daemon(&dir));
+        assert!(saved.confirmed);
+        for (setting, on) in choices {
+            assert_eq!(saved.row(setting).unwrap().on, on);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn changing_clients_and_permissions_writes_through_relative_links() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 

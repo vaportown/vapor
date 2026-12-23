@@ -1,32 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Observe a handoff after Enter. A cleared editor can precede either work
-//! or a silent loss. This check has no write access to the replacement.
+//! Follow the active writer and validate completed turns.
 
 use super::{
-    CompletedTurnRead, FailureReader, LivePty, Pace, PendingHandoff, PromptDelivery, ProviderKind,
-    PtyEvent, ScreenView, SessionActivity, at_work, codex, codex_completed_turn, is_limit_state,
-    offers_paid_usage, read_turn_tail, stage::TranscriptRevision, typed_input, unix_ms,
+    CompletedTurnRead, FailureReader, Pace, ProviderKind, PtyEvent, codex, codex_completed_turn,
+    read_turn_tail, stage::TranscriptRevision,
 };
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-/// Changes to the notice owned by this check. No other hold can be cleared.
-pub(super) enum Notice {
-    Unchanged,
-    Show,
-    Clear,
-}
-
-pub(super) struct DeliveryCheck {
-    next: Instant,
-    updates: TranscriptWatch,
-    notify: Instant,
-    expires: Option<Instant>,
-    warned: bool,
-}
 
 impl FailureReader {
     // A negative writer scan normally lasts five seconds. A replacement
@@ -121,171 +104,6 @@ impl TranscriptWatch {
         self.revision = Some(revision);
         self.full = full;
         true
-    }
-}
-
-impl DeliveryCheck {
-    /// Only a single handoff may be associated with a later response. A
-    /// second queued prompt would make attribution ambiguous.
-    pub(super) fn after(
-        delivery: PromptDelivery,
-        active: &LivePty,
-        pace: Pace,
-        single: bool,
-    ) -> Option<Box<Self>> {
-        let sent = matches!(
-            delivery,
-            PromptDelivery::Sent { .. } | PromptDelivery::Unconfirmed
-        );
-        if !single || !sent || seen_on_screen(active, &ScreenView::read(active)).is_some() {
-            return None;
-        }
-        let now = Instant::now();
-        let notify = now + pace.answer_grace * 2;
-        Some(Box::new(Self {
-            next: now,
-            updates: TranscriptWatch::default(),
-            notify,
-            expires: Some(notify + pace.idle_recheck * 4),
-            warned: false,
-        }))
-    }
-}
-
-/// What the screen says about a handoff that was sent.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Seen {
-    /// The client is at work.
-    Working,
-    /// A limit or a question is on screen, whether or not the handoff arrived.
-    Interrupted,
-}
-
-fn seen_on_screen(active: &LivePty, view: &ScreenView) -> Option<Seen> {
-    if !active.output_current()
-        || !active.screen.frame_complete()
-        || !active.screen.drawn_since_resize()
-    {
-        return None;
-    }
-    if is_limit_state(view.classification).is_some() || offers_paid_usage(&active.screen) {
-        Some(Seen::Interrupted)
-    } else if view.dialog.is_some() {
-        // The panel takes priority in the status bar. Its appearance
-        // proves neither delivery nor withdrawal. Keep looking for a
-        // receipt and restore any warning when it disappears.
-        None
-    } else if view.folder_question.is_some()
-        || view.account_copy.is_some()
-        || view.approval.is_some()
-        || active.native_activity() == SessionActivity::NeedsYou
-    {
-        Some(Seen::Interrupted)
-    } else if at_work(view.classification) || active.native_activity() == SessionActivity::Working {
-        Some(Seen::Working)
-    } else {
-        None
-    }
-}
-
-impl LivePty {
-    /// Claude can consume Enter before displaying the first draft. A fresh
-    /// session with no log is the only one eligible for that compatibility
-    /// retry. Check again at the writer lock. Even an incomplete log might
-    /// already contain the accepted prompt.
-    pub(super) fn may_retry_first_echo(&self) -> bool {
-        if self.provider != super::ProviderKind::Claude || self.resumed.is_some() {
-            return false;
-        }
-        let reader = FailureReader::new(self, &self.cwd);
-        let (Some(root), Some((id, false))) = (&reader.config_dir, reader.claude_session()) else {
-            return false;
-        };
-        if !vapor_providers::trail::uuid(&id) || self.native_id.as_ref() != Some(&id) {
-            return false;
-        }
-        let path = root
-            .join("projects")
-            .join(super::claude::slug_for_cwd(&self.cwd))
-            .join(format!("{id}.jsonl"));
-        std::fs::symlink_metadata(path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    }
-}
-
-/// A confirmed switch retains its bundle for another limit. Only an open
-/// delivery check withholds the empty prompt.
-pub(super) fn handoff_verification_pending(pending: Option<&PendingHandoff>) -> bool {
-    pending.is_some_and(|handoff| handoff.check.is_some())
-}
-
-impl PendingHandoff {
-    /// Allow a slow writer to catch up even after displaying the saved
-    /// handoff. Never paste again or interpret another turn as a receipt.
-    pub(super) fn verify(
-        &mut self,
-        active: &LivePty,
-        view: &ScreenView,
-        reader: &mut FailureReader,
-        now: Instant,
-        pace: Pace,
-    ) -> Notice {
-        let Some(check) = &mut self.check else {
-            return Notice::Unchanged;
-        };
-        let warned = check.warned;
-        if check.expires.is_some_and(|expires| now >= expires) {
-            check.expires = None;
-        }
-        // After the ordinary window a spinner alone may belong to a later
-        // turn. Only a matching transcript can confirm delivery. Keep
-        // a full idle recheck even when no revision change was visible.
-        let overdue = check.expires.is_none();
-        let mut settled =
-            seen_on_screen(active, view).is_some_and(|seen| !overdue || seen != Seen::Working);
-        // The client can repaint a stale copy of the draft even after
-        // logging the answer. An exact receipt is sufficient to close this
-        // observation. The independent editor checks still govern all input.
-        if !settled
-            && active.output_current()
-            && ((overdue && check.updates.changed(reader, active.last_change, now, pace))
-                || now >= check.next)
-        {
-            let delay = if overdue {
-                pace.idle_recheck
-            } else if warned {
-                sample_interval(pace)
-            } else {
-                pace.output_quiet
-            };
-            check.next = now + delay.max(Duration::from_millis(50));
-            let read = reader.read_completed_turn(active.last_change);
-            if matches!(read, CompletedTurnRead::Pending) {
-                check.next = now + pace.output_quiet;
-            }
-            if let CompletedTurnRead::Found(turn) = read
-                && turn.at_ms >= unix_ms(active.started_at)
-                && !turn.assistant_response.trim().is_empty()
-                && turn.earlier_requests.is_empty()
-                && turn.user_prompt.as_deref()
-                    == Some(typed_input::join_lines(&self.bundle.continuation_prompt).as_str())
-            {
-                settled = true;
-            }
-        }
-        if settled {
-            self.check = None;
-            return if warned {
-                Notice::Clear
-            } else {
-                Notice::Unchanged
-            };
-        }
-        if !warned && now >= check.notify {
-            check.warned = true;
-            return Notice::Show;
-        }
-        Notice::Unchanged
     }
 }
 
