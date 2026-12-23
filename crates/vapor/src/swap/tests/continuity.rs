@@ -2847,10 +2847,11 @@ fn a_hidden_client_gets_every_key_although_it_writes_at_the_same_moment() {
 /// person, so the question waits. Only when they turn answers off does the client count as lost.
 #[test]
 fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
-    use vapor_vt::samples::{CLAUDE_ACCOUNT_COPY_QUESTION, CLAUDE_FOLDER_QUESTION};
+    use vapor_vt::samples;
     for (question, accept) in [
-        (CLAUDE_ACCOUNT_COPY_QUESTION, "Copy to"),
-        (CLAUDE_FOLDER_QUESTION, "Yes, I trust"),
+        (samples::CLAUDE_ACCOUNT_COPY_QUESTION, "Copy to"),
+        (samples::CLAUDE_FOLDER_QUESTION, "Yes, I trust"),
+        (samples::CLAUDE_ADDED_FOLDER_QUESTION, "Yes, add it"),
     ] {
         let question = question.replace('❯', " ");
         let question = question.replace(&format!("  {accept}"), &format!("❯ {accept}"));
@@ -2862,7 +2863,8 @@ fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
             let (now, mut pace) = (Instant::now(), Pace::default().faster(20));
             pace.deadline = Duration::from_secs(if away_from == 1 { 30 } else { 0 });
             pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
-            let project = vec!["/tmp/vapor-fixture/project".to_owned()];
+            let project = vec![samples::FOLDER.to_owned()];
+            pty.adds = vec![AddedAnswerer::new(true, project.clone(), now, pace)];
             let mut looks = 0;
             let result = wait_for_replacement_admission(
                 &mut pty,
@@ -2883,7 +2885,7 @@ fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
                             gate.set_enabled(allowed);
                         }
                         _ if !written.text().is_empty() => reader
-                            .send(PtyEvent::Output(vapor_vt::samples::CLAUDE_IDLE.into()))
+                            .send(PtyEvent::Output(samples::CLAUDE_IDLE.into()))
                             .unwrap(),
                         _ => {}
                     }
