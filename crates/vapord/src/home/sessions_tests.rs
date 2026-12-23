@@ -6,7 +6,7 @@ use crate::http::Peer;
 use axum::{Extension, extract::ConnectInfo};
 use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
-use vapor_proto::home::{Effort, Home, Login};
+use vapor_proto::home::{Effort, Home, Login, Model};
 use vapor_proto::{
     AccountId, HandoffReceipt, PoolEvent, ProviderKind, SessionId, SwapEpoch, TaskAttention,
     missions,
@@ -350,6 +350,46 @@ fn a_session_names_the_model_it_runs() {
     assert_eq!(
         runs(codex, "", choice(Family::Opus, Some(Effort::High))),
         (Client::Codex, None, None)
+    );
+}
+
+#[test]
+fn a_session_that_waits_says_when_usage_returns() {
+    let model = |family, room| Model {
+        family,
+        release: None,
+        newest: None,
+        by_effort: Vec::new(),
+        order: Vec::new(),
+        efforts: Vec::new(),
+        room,
+    };
+    let rows = [
+        ModelRow {
+            client: Client::Codex,
+            models: vec![model(Family::Sol, Room::UsedUp { until: Some(100) })],
+        },
+        ModelRow {
+            client: Client::Claude,
+            models: vec![
+                model(Family::Opus, Room::UsedUp { until: Some(500) }),
+                model(Family::Sonnet, Room::Ready),
+            ],
+        },
+    ];
+    let until = |state, family| {
+        let mut sessions = [shown("a")];
+        (sessions[0].state, sessions[0].family) = (state, family);
+        say_until(&rows, &mut sessions);
+        sessions[0].state
+    };
+    let at = |until| SessionState::WaitingForUsage { until };
+    assert_eq!(until(WAITS, Some(Family::Opus)), at(Some(500)));
+    assert_eq!(until(WAITS, Some(Family::Sonnet)), at(None));
+    assert_eq!(until(WAITS, None), at(Some(500)));
+    assert_eq!(
+        until(SessionState::Done, Some(Family::Opus)),
+        SessionState::Done
     );
 }
 

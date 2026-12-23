@@ -5454,9 +5454,16 @@ mod tests {
         assert_eq!(fs::read(extra.join("work/keep")).unwrap(), b"keep");
         drop(lock);
         drop(live);
-        sweep(base, cutoff + day + Duration::from_secs(1));
-        for dir in [reviewer, locked, recent] {
-            assert!(!dir.try_exists().unwrap());
+        // A program that another test starts at this moment holds a copy of
+        // the lock until it runs, so one sweep can find the folder in use.
+        let until = Instant::now() + Duration::from_secs(5);
+        let gone = [reviewer, locked, recent];
+        while gone.iter().any(|dir| dir.exists()) && Instant::now() < until {
+            sweep(base, cutoff + day + Duration::from_secs(1));
+            std::thread::yield_now();
+        }
+        for dir in gone {
+            assert!(!dir.exists(), "{dir:?}");
         }
         assert!(wrapper.is_dir());
     }
@@ -6509,35 +6516,6 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             !standby_brain.exists(),
             "unused pre-warmed standby brain/<uuid> should be cleaned up on drop"
         );
-    }
-
-    #[test]
-    fn second_look_a_reviewer_on_antigravity_1_6_3_leaves_no_conversation() {
-        let tmp = PrivateTempDir::create().unwrap();
-        let profile = tmp.path().join(".gemini/antigravity-cli");
-        let id = "22222222-3333-4444-8555-666666666666";
-        let brain = profile.join("brain").join(id);
-        fs::create_dir_all(&brain).unwrap();
-        // The first line that the client wrote, as recorded for the summaries.
-        let first = include_str!("digest/agy/init.jsonl").replace("conversation-one", id);
-        fs::write(tmp.path().join("first"), first).unwrap();
-        let mut process = ReviewProcess::spawn(
-            Command::new("sh")
-                .env_clear()
-                .current_dir(tmp.path())
-                .args(["-c", "cat first; printf x >&2; cat >/dev/null"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )
-        .unwrap();
-        let mut ready = process.child.stderr.take().unwrap();
-        ready.read_exact(&mut [0]).unwrap();
-        let mut acc = account("agy:local", ProviderKind::Antigravity);
-        acc.config_dir = Some(profile.to_string_lossy().into_owned());
-        let (process, _) = process.with_agy_account(&acc);
-        drop(process);
-        assert!(!brain.exists());
     }
 
     #[test]

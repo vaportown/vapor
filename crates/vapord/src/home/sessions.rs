@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
-    Chapter, Client, Family, Group, HomeReply, LoginState, Need, NeedKind, Place, Refusal, Role,
-    SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
+    Chapter, Client, Family, Group, HomeReply, LoginState, ModelRow, Need, NeedKind, Place,
+    Refusal, Role, Room, SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
@@ -109,7 +109,10 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
         session.branch = branch(state, &session.folder);
         story.fill(session, &mut chapters);
     }
-    say_until(state, sessions.iter_mut().zip(&sources));
+    // Reading the models costs something, and a session rarely waits for usage.
+    if sessions.iter().any(|session| session.state == WAITS) {
+        say_until(&super::models::read(state), &mut sessions);
+    }
     (
         groups(layout, &sessions),
         sessions,
@@ -182,10 +185,6 @@ fn matching_in(
             && (project.is_empty() || Path::new(&session.folder).ends_with(project))
     });
 
-    say_until(
-        state,
-        rows.iter_mut().map(|(session, source)| (session, &*source)),
-    );
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.
     for some in rows.chunks(16) {
@@ -522,7 +521,6 @@ impl Kept {
 /// What the chapters of a session are found by.
 struct Source {
     session: String,
-    reopened: bool,
     wrapper: Option<String>,
     conversation: Option<String>,
 }
@@ -531,7 +529,6 @@ impl Source {
     fn of(task: &TaskRecord) -> Self {
         Self {
             session: task.id.clone(),
-            reopened: task.facets.contains_key(vapor_proto::RESUME_FACET),
             wrapper: task.session_id.as_ref().map(|wrapper| wrapper.0.clone()),
             conversation: conversation(task),
         }
@@ -945,56 +942,20 @@ pub(super) fn family(model: &str, client: Client) -> Option<Family> {
     })
 }
 
-/// A resumed conversation stays with its client, even when other sessions may move.
-fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Session, &'a Source)>) {
-    let mut waiting = rows
-        .filter(|(session, _)| session.state == WAITS)
-        .peekable();
-    if waiting.peek().is_none() {
-        return;
-    }
-    let switch = switch_logins(state);
-    let cross = switch && state.policy().allow_cross_provider && !state.usage_notes().same_client();
-    let resets = super::models::resets(state);
-    for (session, source) in waiting {
-        let allowed = |reset: &&super::models::Reset| {
-            if !switch && session.login.as_ref() != Some(&reset.login.0) {
-                return false;
-            }
-            if reset.family.client() == session.client {
-                session.family.is_none_or(|own| own == reset.family)
-            } else {
-                cross && !source.reopened && session.client != Client::OpenCode
-            }
-        };
-        // If a retry can come first, no meter can tell us when work will resume.
-        let first = resets.iter().filter(allowed).min_by_key(|r| r.at);
-        let until = first.filter(|r| r.known).map(|r| r.at);
+/// Says when usage returns, for the sessions that wait for it.
+fn say_until(rows: &[ModelRow], sessions: &mut [Session]) {
+    let waiting = sessions.iter_mut().filter(|session| session.state == WAITS);
+    for session in waiting {
+        let until = rows
+            .iter()
+            .filter(|row| row.client == session.client)
+            .flat_map(|row| &row.models)
+            .filter(|model| session.family.is_none_or(|family| family == model.family))
+            .find_map(|model| match model.room {
+                Room::UsedUp { until } => until,
+                Room::Ready | Room::NoLogin => None,
+            });
         session.state = SessionState::WaitingForUsage { until };
-    }
-}
-
-fn switch_logins(state: &DaemonState) -> bool {
-    if !crate::auto_claim::enabled(std::env::var("VAPOR_AUTO_SWITCH_SLOT").ok().as_deref()) {
-        return false;
-    }
-    let home = state.effective_home_dir();
-    if cfg!(test) && home == crate::state::default_home_dir() {
-        return true;
-    }
-    #[derive(serde::Deserialize)]
-    struct Saved {
-        #[serde(rename = "switch-logins")]
-        switch_logins: Option<bool>,
-    }
-    let path = home.join(".config/vapor/settings.json");
-    match std::fs::symlink_metadata(&path) {
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        Ok(_) if !path.is_file() => false,
-        Ok(_) => std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-            .is_some_and(|saved| saved.switch_logins.unwrap_or(true)),
     }
 }
 

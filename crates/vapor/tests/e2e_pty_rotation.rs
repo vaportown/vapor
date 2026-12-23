@@ -4084,7 +4084,7 @@ perl -0777 -MIO::Select -e '
         );
         if limited {
             assert!(
-                captured.contains("No harness has capacity"),
+                captured.contains("No login has room. Vapor will try again"),
                 "the session did not say it waits: {captured}"
             );
         }
@@ -4647,6 +4647,111 @@ perl -0777 -MIO::Select -e '
             needs_you_kinds(&events.lock().unwrap()),
             vec![AttentionKind::Permission],
             "the unanswered question is reported once"
+        );
+    }
+
+    fn session_with_settings(dir: &Path, script: &str) -> PtySessionRunner<LocalPoolStore> {
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy());
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.pace.idle_settle = Duration::from_millis(60);
+        config.pace.idle_recheck = Duration::from_millis(50);
+        config.continue_policy.first_wait_ms = 1200;
+        let (_, warnings) = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(config.follow_settings(
+                Default::default(),
+                false,
+                Some(dir.to_owned()),
+                |_| None,
+            ))
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let program = dir.join("client.sh");
+        write_executable_script(&program, script);
+        PtySessionRunner::new(config, store).with_spawn_customizer(move |_, mut spec| {
+            spec.program = program.to_string_lossy().into_owned();
+            spec
+        })
+    }
+
+    // [settings.now] [settings.quiet]
+    fn real_pty_turning_off_continue_turns_cancels_a_retry_in_wait() {
+        let dir = unique_temp_dir("live-retry");
+        let project = dir
+            .join("cfg/projects")
+            .join(slug_for_cwd(&dir.to_string_lossy()));
+        fs::create_dir_all(&project).unwrap();
+        let saved = dir.join(vapor_proto::settings::Saved::FILE);
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        let working = signal_fifo(&dir.join("working.fifo"));
+        let waiting = signal_fifo(&dir.join("waiting.fifo"));
+        // Acknowledgements prove that the turn was seen and that the retry
+        // was scheduled before we replace the file. Keep the failure visible
+        // through its deadline and after turning retries back on.
+        let script = format!(
+            r#"#!/bin/sh
+{WATCHDOG}
+set -e
+stty raw -echo
+log="{project}/$2.jsonl"
+fail_turn() {{
+    cat '{working}'
+    IFS= read -r ack < working.fifo
+    printf '{{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","apiError":null,"apiErrorStatus":429,"apiErrorIsTransient":true,"sessionId":"s","timestamp":"%s","message":{{"role":"assistant","content":[{{"type":"text","text":"API Error"}}]}}}}\n' "$({STAMP})" > "$log"
+    cat '{idle}'
+}}
+fail_turn
+IFS= read -r ack < waiting.fifo
+printf '%s' '{{"continue-turns":false}}' > next
+mv next '{saved}'
+stty raw -echo min 0 time 20
+{during}
+printf '%s' '{{"continue-turns":true}}' > next
+mv next '{saved}'
+stty raw -echo min 0 time 6
+{after}
+stty raw -echo min 1 time 0
+fail_turn
+line=$(dd bs=1 count={size} 2>/dev/null)
+printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$line"
+"#,
+            project = project.display(),
+            saved = saved.display(),
+            working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
+            idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+            during = read_key("during"),
+            after = read_key("after"),
+            size = CONTINUE_PROMPT.len(),
+        );
+        let host = SharedBuf::default();
+        let outcome = session_with_settings(&dir, &script)
+            .with_event_callback(move |event| {
+                if matches!(
+                    event,
+                    PoolEvent::SessionStatus {
+                        activity: SessionActivity::Working,
+                        ..
+                    }
+                ) {
+                    (&working).write_all(b"working\n").unwrap();
+                }
+            })
+            .with_retry_wait_callback(move || (&waiting).write_all(b"waiting\n").unwrap())
+            .run_with_writer(host.clone(), None)
+            .unwrap();
+        let output = host.as_string();
+        assert_eq!(outcome.exit_code, 0, "{output}");
+        assert!(
+            output.contains(&format!("DURING=[] AFTER=[] NEW=[{CONTINUE_PROMPT}]")),
+            "{output}"
         );
     }
 
@@ -5403,6 +5508,19 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     /// at `fast_pace`), so a key sent by mistake after the escalation lands inside this.
     const STOP_GRACE_TENTHS: u32 = 5;
 
+    fn approve_marker() -> (Verdict, ApprovalJudge) {
+        (
+            Verdict::Approve {
+                rationale: "Writes a marker file.".into(),
+            },
+            ApprovalJudge {
+                provider: ProviderKind::Claude,
+                model: "opus".into(),
+                account_id: AccountId("claude:judge".into()),
+            },
+        )
+    }
+
     /// Runs one approval question through a session whose judge approves everything, and
     /// returns what the client printed and the approval records the session reported.
     fn run_approval(
@@ -5452,18 +5570,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 spec.program = script_str.clone();
                 spec
             })
-            .with_judge(|_| {
-                Ok((
-                    Verdict::Approve {
-                        rationale: "Writes a marker file.".into(),
-                    },
-                    ApprovalJudge {
-                        provider: ProviderKind::Claude,
-                        model: "opus".into(),
-                        account_id: AccountId("claude:judge".into()),
-                    },
-                ))
-            })
+            .with_judge(|_| Ok(approve_marker()))
             .with_event_callback(sink)
             .run_with_writer(host_out.clone(), None)
             .expect("session should run");
@@ -5484,6 +5591,87 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
 
     fn approval_states(records: &[ApprovalRecord]) -> Vec<ApprovalState> {
         records.iter().map(|r| r.state).collect()
+    }
+
+    // [settings.now] [approvals.off] [approvals.judge]
+    fn real_pty_permission_changes_apply_between_two_requests() {
+        for initially_auto in [false, true] {
+            let dir = unique_temp_dir("live-approvals");
+            let path = vapor::approvals::ApprovalSettings::path(&dir);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mode = |auto| if auto { "auto" } else { "off" };
+            fs::write(&path, format!(r#"{{"mode":"{}"}}"#, mode(initially_auto))).unwrap();
+            let settled = signal_fifo(&dir.join("settled.fifo"));
+            let other = samples::CLAUDE_COMMAND_APPROVAL.replace("vapor-ok", "second");
+            // Release each question on its decision. After Enter, the client
+            // must show progress before Vapor can confirm the answer.
+            let script = format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+set -e
+ask() {{
+    cat "$1"
+    if [ "$2" = auto ]; then
+        stty raw -echo min 0 time 40
+        {read}
+        cat '{idle}'
+        IFS= read -r ack < settled.fifo
+    else
+        IFS= read -r ack < settled.fifo
+        stty raw -echo min 0 time 3
+        {read}
+    fi
+}}
+stty raw -echo
+ask '{first}' {before}
+first=$key
+printf '%s' '{{"mode":"{after}"}}' > next
+mv next '{path}'
+ask '{second}' {after}
+printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
+"#,
+                first = frame_file(&dir, "first", samples::CLAUDE_COMMAND_APPROVAL),
+                second = frame_file(&dir, "second", &other),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                read = read_key("key"),
+                before = mode(initially_auto),
+                after = mode(!initially_auto),
+                path = path.display(),
+            );
+            let calls = Arc::new(AtomicU64::new(0));
+            let judged = Arc::clone(&calls);
+            let host = SharedBuf::default();
+            let outcome = session_with_settings(&dir, &script)
+                .with_judge(move |_| {
+                    judged.fetch_add(1, Ordering::Relaxed);
+                    Ok(approve_marker())
+                })
+                .with_event_callback(move |event| {
+                    if let PoolEvent::ApprovalUpdated(record) = event
+                        && matches!(
+                            record.state,
+                            ApprovalState::Escalated | ApprovalState::Approved
+                        )
+                    {
+                        assert_eq!(
+                            record.judge.is_some(),
+                            record.state == ApprovalState::Approved
+                        );
+                        (&settled).write_all(b"settled\n").unwrap();
+                    }
+                })
+                .run_with_writer(host.clone(), None)
+                .unwrap();
+            let output = host.as_string();
+            assert_eq!(outcome.exit_code, 0, "{output}");
+            let keys = if initially_auto {
+                "FIRST=[0d] SECOND=[]"
+            } else {
+                "FIRST=[] SECOND=[0d]"
+            };
+            assert!(output.contains(keys), "{output}");
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{output}");
+        }
     }
 
     fn real_pty_approves_a_harmless_command_with_one_enter() {
@@ -6667,7 +6855,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
 
     struct AddAfterNotice {
         input: Option<(std::sync::mpsc::Sender<Vec<u8>>, &'static [u8])>,
-        trigger: &'static str,
+        trigger: String,
         screen: SharedBuf,
         client: vapor::client::VaporClient,
         spare: Option<AccountRecord>,
@@ -6684,7 +6872,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 tx.send(keys.to_vec()).unwrap();
             }
             if self.spare.is_some()
-                && self.screen.as_string().contains(self.trigger)
+                && self.screen.as_string().contains(&self.trigger)
                 && let Some(spare) = self.spare.take()
             {
                 tokio::runtime::Builder::new_current_thread()
@@ -6766,7 +6954,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         let client = vapor::client::VaporClient::standalone(store);
         let output = AddAfterNotice {
             input: split.then(|| (host_tx.clone(), keys)),
-            trigger: "No harness has capacity",
+            trigger: "No login has room. Vapor will try again".into(),
             screen: host.clone(),
             client: client.clone(),
             spare: (!ready).then_some(spare),
@@ -7081,7 +7269,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert!(!captured.contains("BAD_KEY"), "captured:\n{captured}");
         assert!(captured.contains("CHOSE_WAIT"), "captured:\n{captured}");
         assert!(
-            captured.contains("No harness has capacity"),
+            captured.contains("No login has room. Vapor will try again"),
             "captured:\n{captured}"
         );
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
@@ -7338,7 +7526,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 captured.contains("Original session recovered"),
                 "{captured}"
             );
-            assert!(!captured.contains("No harness has capacity"), "{captured}");
+            assert!(
+                !captured.contains("No login has room. Vapor will try again"),
+                "{captured}"
+            );
             assert_eq!(outcome.active_account_id, a);
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert!(outcome.handoff_receipts.is_empty());
@@ -7420,13 +7611,16 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
 
     // [limit.wait]
     fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
-        check_new_capacity(Some("No harness has capacity"));
+        check_new_capacity(Some("No login has room. Vapor will try again"));
     }
 
     /// The failed lease and the wait notice are separate. A new harness
     /// in that gap was never considered by the failed search.
     fn real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait() {
-        check_new_capacity(Some("No other harness is available"));
+        check_new_capacity(Some(&vapor_vt::encode_osc_7501(
+            vapor_vt::ProgramStatus::Blocked,
+            "No login has room.",
+        )));
     }
 
     fn real_pty_moves_to_a_new_harness_after_a_single_startup_exit() {
@@ -7434,7 +7628,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     }
 
     /// There is no known reset and the fallback delay exceeds the watchdog.
-    fn check_new_capacity(add_after: Option<&'static str>) {
+    fn check_new_capacity(add_after: Option<&str>) {
         let dir = unique_temp_dir("park-added");
         let store = LocalPoolStore::in_memory();
         let account = |id: &str| {
@@ -7453,7 +7647,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         let screen = SharedBuf::default();
         let output = AddAfterNotice {
             input: None,
-            trigger: add_after.unwrap_or_default(),
+            trigger: add_after.unwrap_or_default().into(),
             screen: screen.clone(),
             client: client.clone(),
             spare,
@@ -7509,9 +7703,13 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         let notice = if add_after.is_none() {
             "A replacement failed to start"
         } else {
-            "No harness has capacity"
+            "No login has room. Vapor will try again"
         };
         assert_eq!(captured.matches(notice).count(), 1, "{captured}");
+        assert!(
+            !captured.contains("Press Enter to try the mission reserve."),
+            "{captured}"
+        );
         assert_eq!(outcome.handoff_receipts.len(), 1, "{captured}");
         assert_eq!(captured.matches("RECEIVED_HANDOFF").count(), 1);
         assert_eq!(
@@ -8723,7 +8921,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
             }
             assert!(!captured.contains("CODEX_RECEIVED_HANDOFF"));
-            assert!(!captured.contains("No harness has capacity"));
+            assert!(!captured.contains("No login has room. Vapor will try again"));
             assert!(
                 !events
                     .lock()
@@ -10094,6 +10292,7 @@ perl -0777 -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
         real_pty_a_moved_session_looks_for_its_login_again,
@@ -10103,6 +10302,7 @@ perl -0777 -e '
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
+        real_pty_permission_changes_apply_between_two_requests,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,

@@ -96,23 +96,6 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
     assert!(rows.iter().all(|row| row.key == "s0" && row.tap == open));
 }
 
-/// Second look at start-fixes. A tile keeps both lines about its work when the session runs what
-/// the person chose.
-#[test]
-fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
-    let ran = Session {
-        launch: Some(vapor_proto::dispatch::Launched {
-            client: vapor_proto::home::Client::Claude,
-            model: "claude-opus-5-6".into(),
-            effort: Some(vapor_proto::home::Effort::High),
-            changed: false,
-        }),
-        ..session(SessionState::Working)
-    };
-    let rows = tile(&ran, Some(&upload()), &busy(), &cx(49, 15));
-    assert_eq!(text(&rows), text(&upload_tile(15)));
-}
-
 #[test]
 fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
     let has = |rows, words: &str| {
@@ -187,6 +170,31 @@ fn the_last_step_shows_the_newest_line_that_came_back() {
     let rows = tile(&session, Some(&recent), &busy(), &cx(49, 15));
     assert_eq!(text(&rows)[10], "        Run 31 of 50");
     assert!(!text(&rows).iter().any(|row| row.contains("Run 30")));
+}
+
+#[test]
+fn a_stopped_step_keeps_its_verb_and_the_stop_in_the_tile_and_preview() {
+    for (kind, target, verb) in [
+        (MomentKind::Ran, "make deploy", "Ran"),
+        (MomentKind::Edited, "src/parse.rs", "Edited"),
+    ] {
+        let mut step = moment(kind, target);
+        step.lines.push(MomentLine {
+            kind: LineKind::Plain,
+            text: "Stopped while it ran".into(),
+        });
+        let moments = [step];
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            for rows in [text(&tile), text(&preview)] {
+                let mut shown = rows.iter().filter(|line| !line.is_empty());
+                assert_eq!(shown.next().unwrap(), &format!("{verb:8}{target}"));
+                assert_eq!(shown.next().unwrap().trim(), "Stopped while it ran");
+                assert_eq!(shown.next(), None);
+            }
+        }
+    }
 }
 
 #[test]

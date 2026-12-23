@@ -246,7 +246,6 @@ struct RuntimeNotes {
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
-    auto_claim_reset: std::sync::atomic::AtomicBool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
@@ -311,10 +310,6 @@ impl Default for RuntimeNotes {
             #[cfg(test)]
             skip_auto_name: false.into(),
             panes: Default::default(),
-            auto_claim_reset: crate::auto_claim::enabled(
-                std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
-            )
-            .into(),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
@@ -2047,6 +2042,19 @@ impl DaemonState {
             )
         };
         snapshot.accounts.iter_mut().for_each(only_slot);
+        // A waiting session sees only these rows. Mark the room a normal lease
+        // would leave for managers, without changing the stored login.
+        let now = snapshot.generated_at_secs;
+        if let Some(holders) = crate::home::usage::reserve(self, snapshot.accounts.iter(), now) {
+            for row in &mut snapshot.accounts {
+                if crate::trail::local_ready(row, self.host_id(), now)
+                    && vapor_core::ranking::left_at(row, now).is_some_and(|left| left > 0)
+                    && !vapor_core::ranking::leaves_reserve(row, &holders, now)
+                {
+                    row.facets.insert("mission_reserve".into(), true.into());
+                }
+            }
+        }
         snapshot
             .metadata
             .insert(panel::SNAPSHOT_KEY.into(), "1".into());
@@ -2579,10 +2587,6 @@ impl DaemonState {
 
     pub(crate) fn hook_judge_standby(&self) -> &StdMutex<vapor_providers::judge::JudgeStandby> {
         &self.inner.runtime.hook_judge_standby
-    }
-
-    pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
-        &self.inner.runtime.auto_claim_reset
     }
 
     pub(crate) async fn account(&self, id: &AccountId) -> Option<AccountRecord> {
@@ -3444,6 +3448,20 @@ impl DaemonState {
         codex_bin: &str,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
+        // A session at a limit asks directly, without going through the probe.
+        if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended
+            && !self.claims_resets()
+        {
+            return Ok(ClaimResetResponse {
+                account_id: account.id,
+                provider: account.provider,
+                status: ClaimResetStatus::NotClaimed,
+                reason: Some("Automatic claims are off.".into()),
+                reason_code: None,
+                claim_url: None,
+                source: "pool".into(),
+            });
+        }
         if !self
             .codex_claim_current(&account.id, revision, requester)
             .await
@@ -3592,6 +3610,9 @@ impl DaemonState {
 
         self.record_quota_marks(&claimed);
         self.persist().await?;
+        self.mission_accounts_changed();
+        crate::home::touch(self);
+        crate::home::usage::items::refresh(self);
         self.publish_meter(account, committed, MeterUpdate::Reset, |event| {
             self.emit_event(event);
         })
@@ -4275,6 +4296,9 @@ pub fn load_snapshot(path: &Path) -> io::Result<PoolSnapshot> {
 
 /// Writes `snapshot` as pretty JSON to a temporary file in the same directory and atomically renames it.
 pub fn save_snapshot_atomic(path: &Path, snapshot: &impl Serialize) -> io::Result<()> {
+    // Stage beside the target so the rename leaves the person's link in place.
+    let target = path.is_symlink().then(|| path.canonicalize()).transpose()?;
+    let path = target.as_deref().unwrap_or(path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -4514,6 +4538,51 @@ mod tests {
             tier: vapor_proto::ModelTier::Standard,
             acquired_at_secs: now,
             expires_at_secs: now + 60,
+        }
+    }
+
+    // [missions.reserve]
+    #[tokio::test]
+    async fn only_the_local_snapshot_marks_room_held_back_for_a_mission() {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let login = metered_account(&state, "codex:work", now).await;
+        for (active, used, reset, expected) in [
+            (false, 9_500, 9_000, false),
+            (true, 10_000, 9_000, false),
+            (true, 9_500, 9_000, true),
+            (true, 9_500, 1_800, false),
+            (true, 8_000, 9_000, false),
+        ] {
+            state.mission_memory().note(active, 0);
+            let usage = UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints(used),
+                    resets_at_secs: Some(now + reset),
+                    window_secs: 18_000,
+                }),
+                ..Default::default()
+            };
+            state
+                .inner
+                .ledger
+                .write()
+                .await
+                .update_account_usage(&login.id, usage)
+                .unwrap();
+            let local = state.local_snapshot().await;
+            assert_eq!(
+                local.accounts[0].facets.get("mission_reserve"),
+                expected.then_some(&serde_json::Value::Bool(true))
+            );
+            assert!(
+                !state.snapshot().await.accounts[0]
+                    .facets
+                    .contains_key("mission_reserve")
+            );
         }
     }
 

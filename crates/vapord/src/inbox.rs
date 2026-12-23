@@ -147,7 +147,6 @@ fn ask_answer_line(row: &NotificationRow) -> Option<String> {
     let answer = match resolution.action.as_deref()? {
         "reply" => serde_json::json!(resolution.text.as_deref()?),
         "choose" | "choose_many" => resolution.value.clone()?,
-        "dismiss" => serde_json::json!("Dismiss"),
         _ => return None,
     };
     let line = format!("You asked {question}. The person answered {answer}.");
@@ -172,7 +171,12 @@ impl DaemonState {
         if !row.key.starts_with(&format!("session/{session}/ask/")) {
             return Ok(Queued::NoSession);
         }
-        let Some(line) = ask_answer_line(row) else {
+        let Some(line) = ask_answer_line(row).filter(|_| !row.content.title.is_empty()) else {
+            // An earlier build could leave a dismissal pending. A closed
+            // session can also outlive the retention period for the text.
+            self.vapor_store()?
+                .finish_ask_answer(&row.id)
+                .map_err(io::Error::other)?;
             return Ok(Queued::NoSession);
         };
         self.queue_session_message(session, &format!("ask/{}", row.id), &line)
@@ -224,9 +228,13 @@ impl DaemonState {
             text: &text,
             source: key.split('/').next().unwrap_or(key),
         };
-        self.vapor_store()?
-            .inbox_put_checked(&put, None, landing, Self::now_secs())
-            .map_err(io::Error::other)
+        let db = self.vapor_store()?;
+        if put.source == "ask" {
+            db.enqueue_ask_answer(&put, Self::now_secs())
+        } else {
+            db.inbox_put_checked(&put, None, landing, Self::now_secs())
+        }
+        .map_err(io::Error::other)
     }
 
     /// Remembers that wrapper session `wrapper_session` types its messages: it
@@ -602,8 +610,11 @@ impl DaemonState {
         let record_id = self
             .newest_wrapper_task(wrapper_session, |_| true)
             .map(|task| task.id);
-        self.vapor_store()?
-            .inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
+        let db = self.vapor_store()?;
+        if let Some(id) = record_id.as_deref() {
+            crate::notifications_v2::reset_asks(self, &db, id).map_err(io::Error::other)?;
+        }
+        db.inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
             .map_err(io::Error::other)
     }
 }
@@ -990,8 +1001,12 @@ mod tests {
         for text in ["a".repeat(4000), "user@example.com".into()] {
             long.life.resolution.as_mut().unwrap().text = Some(text);
             let line = ask_answer_line(&long).unwrap();
-            assert!(line.contains(&format!("vapor notification show {id}")));
-            assert!(!line.contains("aaaa") && !line.contains("userexample.com"));
+            assert_eq!(
+                line,
+                format!(
+                    "The person answered your question. Read the full question and answer with `vapor notification show {id}`."
+                )
+            );
         }
     }
 

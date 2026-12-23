@@ -70,7 +70,7 @@ case "$1" in
     ;;
   wrapper)
     # Other ignored tests in this library need an installed client.
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor --lib --quiet -- --ignored swap::tests::
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor --lib --quiet -- --ignored swap::tests:: home_link::tests::
     ;;
   providers)
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor-providers --lib --quiet -- --ignored

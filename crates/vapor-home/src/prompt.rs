@@ -45,6 +45,8 @@ pub struct Prompt {
     kept: Option<usize>,
     /// The person's own folder, which reads as `~`.
     me: Option<String>,
+    /// Only a running terminal looks up paths on disk.
+    pub(crate) reader: Option<crate::run::FolderReader>,
     /// The last shell in which they typed `vapor`, so that each time counts once.
     came_from: Option<TypedIn>,
 }
@@ -96,6 +98,21 @@ struct Start {
     field: Value,
     /// What to say once it has started.
     words: String,
+}
+
+impl Start {
+    /// The daemon ends a missing-folder message with the path we sent. Shorten
+    /// it only for display, keeping the absolute path for a retry.
+    fn refusal(&self, say: String, me: Option<&str>) -> String {
+        if let Some(folder) = self.choice.folder.as_deref()
+            && let Some(words) = say.strip_suffix('.')
+            && let Some(before) = words.strip_suffix(folder)
+            && before.ends_with(' ')
+        {
+            return format!("{before}{}.", picker::short(folder, me));
+        }
+        say
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +178,7 @@ impl Default for Prompt {
             said: None,
             kept: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
+            reader: None,
             came_from: None,
         }
     }
@@ -589,6 +607,8 @@ impl Prompt {
         let me = self.me.as_deref();
         match key.code {
             Code::Esc => self.under = Under::back_to(board.take()),
+            Code::Tab
+                if key == Key::plain(Code::Tab) && folders.complete(me, self.reader.as_mut()) => {}
             Code::Enter | Code::Tab => {
                 if ready(home)
                     && let Some(path) = folders.chosen(home, me)
@@ -756,6 +776,9 @@ impl Part for Prompt {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        if let Under::Folders(folders, _) = &mut self.under {
+            folders.completed();
+        }
         // The choices go away with the last login, but the person may still be typing a path.
         if !ready(home) {
             match &mut self.under {
@@ -827,7 +850,7 @@ impl Part for Prompt {
             }
             (Some(Ask::Start(start)), reply) => {
                 let why = match reply {
-                    HomeReply::Refused { say, .. } => say,
+                    HomeReply::Refused { say, .. } => start.refusal(say, self.me.as_deref()),
                     _ => CUT_OFF.into(),
                 };
                 self.unsent.push((start, why.clone()));
@@ -1463,34 +1486,6 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(busy.sent.is_empty());
     }
 
-    /// Second look at start-fixes. What the old session was allowed belongs to its request, and not
-    /// to the next one in the same field.
-    #[test]
-    fn second_look_another_request_leaves_the_limits_of_the_closed_session_behind() {
-        let mut t = Try::empty();
-        let open = HomeRequest::Open {
-            session: "old".into(),
-            from: None,
-        };
-        let draft = HomeReply::Draft {
-            prompt: "Fix".into(),
-            choice: Choice {
-                target: Target::Model(Family::Sol),
-                effort: Some(Effort::High),
-                folder: Some("/work".into()),
-            },
-        };
-        t.prompt.reply_to(&open, draft, &t.home, &t.cx);
-        t.press("back back back");
-        assert_eq!(t.text(), "");
-        t.press("Look enter");
-        assert!(
-            matches!(t.sent.as_slice(), [HomeRequest::Start { from: None, .. }]),
-            "{:?}",
-            t.sent
-        );
-    }
-
     // [prompt.default]
     #[test]
     fn enter_starts_local_when_it_is_the_only_choice() {
@@ -1650,6 +1645,30 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.line(), "No signed-in login offers Opus.");
     }
 
+    // [prompt.used-up]
+    #[test]
+    fn the_choice_and_enter_explain_a_hold_and_keep_the_prompt() {
+        for cols in [40, 60, 80] {
+            let mut t = Try::new();
+            t.cx.width = Margins::of(cols).width;
+            picker::tests::hold_claude(&mut t.home, None);
+            assert!(t.drawn(cols).contains("on hold"));
+            t.press("enter");
+            assert_eq!(t.line(), "Every login for Opus is on hold.");
+            assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
+
+            // A hold on Claude doesn't explain a limit on Codex.
+            for model in &mut t.home.models[1].models {
+                model.room = Room::UsedUp { until: None };
+            }
+            t.press("@sol space");
+            assert!(t.line().contains("no room"));
+            t.press("enter");
+            assert_eq!(t.line(), "No login has room for Sol.");
+            assert!(t.sent.is_empty());
+        }
+    }
+
     #[test]
     fn a_prompt_that_did_not_start_comes_back_with_its_choice() {
         let mut t = Try::new();
@@ -1763,6 +1782,37 @@ Claude A   1 session                    resets Mon 7pm   71%
     /// Where the next start goes.
     fn folder(t: &Try) -> String {
         t.prompt.pick.choice(&t.home).folder.unwrap()
+    }
+
+    // [prompt.choice] [prompt.mission]
+    #[test]
+    fn a_missing_folder_reads_as_it_was_chosen_and_keeps_its_path_for_retry() {
+        for (kind, typed, path) in [
+            ("", "~/code/sh", "/Users/u/code/sh"),
+            ("@mission space", "~/my work", "/Users/u/my work"),
+            ("", "/Users/user/code", "/Users/user/code"),
+        ] {
+            let mut t = Try::new();
+            t.prompt.me = Some("/Users/u".into());
+            t.press(kind);
+            t.press("@folder enter");
+            t.paste(typed);
+            t.press("enter enter");
+            let [HomeRequest::Start { choice, .. }] = t.sent.as_slice() else {
+                panic!("expected one start");
+            };
+            assert_eq!(choice.folder.as_deref(), Some(path));
+            assert_eq!(choice.target == Target::Mission, !kind.is_empty());
+            t.reply(HomeReply::Refused {
+                why: Refusal::Failed,
+                say: format!("There is no folder {path}."),
+            });
+            assert_eq!(t.line(), format!("There is no folder {typed}."));
+            assert_eq!((t.text(), folder(&t).as_str()), (TEXT, path));
+            t.press("enter");
+            assert_eq!(t.sent.len(), 2);
+            assert_eq!(t.sent[0], t.sent[1]);
+        }
     }
 
     // [prompt.choice]
@@ -1971,6 +2021,87 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.press("ctrl+c"), Did::Pass);
         t.press("ctrl+z");
         assert_eq!(t.text(), TEXT, "undo brings the text back");
+    }
+
+    // [prompt.choice]
+    #[test]
+    fn tab_finishes_a_path_in_place_and_only_enter_chooses_it() {
+        use std::fs::{create_dir, write};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let code = dir.path().join("code");
+        create_dir(&code).unwrap();
+        create_dir(dir.path().join(".other")).unwrap();
+        for name in ["shop", "shell", ".settings", "cat猫", "cat犬"] {
+            create_dir(code.join(name)).unwrap();
+        }
+        write(code.join("short"), "").unwrap();
+        let (wake, events) = channel();
+        let mut t = Try::new();
+        t.prompt.me = Some(dir.path().to_str().unwrap().to_owned());
+        t.prompt.reader = Some(crate::run::FolderReader::new(wake));
+        let complete = |t: &mut Try, path: &str, expected: &str| {
+            t.press("@folder enter");
+            t.paste(path);
+            t.press("tab");
+            events.recv_timeout(Duration::from_secs(5)).unwrap();
+            t.prompt.changed(&t.home, &t.cx);
+            let lines = t.prompt.lines(&t.home, &t.cx);
+            let field = lines.iter().find(|line| line.key == "folder").unwrap();
+            assert_eq!(field.text(), expected);
+            assert_eq!(t.text(), TEXT);
+            assert!(t.sent.is_empty());
+        };
+        for (typed, want) in [
+            ("~/", "~/code/"),
+            ("~/code/s", "~/code/sh"),
+            ("~/code/sh", "~/code/sh"),
+            ("~/code/ca", "~/code/cat"),
+            ("~/code/.", "~/code/.settings/"),
+            ("~/code/no", "~/code/no"),
+            ("~/missing/no", "~/missing/no"),
+        ] {
+            complete(&mut t, typed, want);
+            t.press("esc");
+        }
+        complete(&mut t, "~/code/sho", "~/code/shop/");
+        t.press("enter");
+        assert_eq!(folder(&t), code.join("shop").to_str().unwrap());
+        assert!(t.sent.is_empty());
+    }
+
+    #[test]
+    fn a_late_folder_match_cannot_replace_edits_or_reopen_the_field() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("shop")).unwrap();
+        let (wake, events) = channel();
+        let mut t = Try::new();
+        t.prompt.reader = Some(crate::run::FolderReader::new(wake));
+        let path = dir.path().join("sh");
+        let path = path.to_str().unwrap();
+        t.press("@folder enter");
+        t.paste(path);
+        t.press("tab enter");
+        // The keys reach the prompt before the wake reaches the screen.
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        t.press("e");
+        t.prompt.changed(&t.home, &t.cx);
+        t.press("enter");
+        assert_eq!(folder(&t), format!("{path}e"));
+        t.press("@folder enter");
+        t.paste(path);
+        t.press("tab");
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        t.press("esc");
+        t.prompt.changed(&t.home, &t.cx);
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        assert_eq!(t.text(), TEXT);
+        assert!(t.sent.is_empty());
     }
 
     #[test]

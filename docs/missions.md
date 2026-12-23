@@ -33,13 +33,16 @@ Claude Code can also open files in the mission's folder and its copies in the wo
 
 After six turns in an hour, the manager waits before starting another automatic turn. The mission shows the hourly limit. You can still answer a question or send a note with `vapor mission log "Check the links first." --to "Tutorial"`. Vapor waits 30 seconds for you to finish writing, then starts one turn for your new messages if a login has room. That turn also counts toward the hourly limit.
 
+When you allow or deny a permission request, Vapor logs your choice. The choice starts no turn of its own. If the manager was already working on an answer, Vapor discards that answer and tries again with your decision in the log.
+
 - Vapor retries a worker once if it fails to start, fails to resume, or crashes mid-turn. A reopened worker keeps its conversation. After two failures without a completed turn, **Needs you** shows the error and asks what to try next. The wait before another attempt starts at 30 seconds and doubles with each failure, up to six hours.
 - If the mission chat fails, Vapor tries to reopen it. If that fails, Vapor waits 30 seconds and starts a new chat. After a third failure, **Needs you** asks what to try next. The mission continues without the chat.
 - In a Git repository, each worker gets a branch of its own and a worktree in `~/.local/state/vapor/worktrees`. If Git can't create one, the log shows Git's message, and Vapor tries again every minute. In any other folder, one worker works at a time.
-- After a merge, Vapor removes the worktree if it's clean. It can clear ignored caches such as `node_modules` and a `target` folder with a valid `CACHEDIR.TAG`. Other ignored files, such as `build/results.pdf`, keep the worktree and branch. The mission log tells you where to find them.
+- After a merge, Vapor removes the worktree if it's clean. It can clear ignored caches such as `node_modules` and a `target` folder with a valid `CACHEDIR.TAG`. Other ignored files, such as `build/results.pdf`, keep the worktree and branch. The mission log tells you where to find them. If the worker gets more work after cleanup, Vapor creates a new worktree before reopening the session.
 - When no login has room, nothing starts. The mission shows when the first one resets and goes on then.
 - After three failed manager turns in a row, you can choose **Try again now** or **Pause the mission** in **Needs you**. If you leave the question open, the workers carry on, and the manager tries again after an hour.
 - After a restart of Vapor, Rex, or the computer, the mission goes on from its log. Sessions that went away with Rex open again.
+- If Vapor can't read a mission's saved records, the list shows why. Open workers keep their folders. Vapor checks again on each pass and alerts you in **Needs you** after ten minutes. When it can read the records again, the alert clears and the mission follows its previous schedule. A mission you paused stays paused.
 - If Vapor can't read missions from a previous version, managers and new workers wait. Open sessions stay open. Vapor retries after a minute. After two failures, **Needs you** shows one notice until the import succeeds or you dismiss it.
 
 If you close the chat, Vapor archives the mission a minute later. If you close the whole Missions group in Rex, its missions pause, and **Needs you** asks whether to resume them.
