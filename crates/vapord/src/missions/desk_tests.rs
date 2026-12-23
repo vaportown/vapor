@@ -639,6 +639,110 @@ fn a_pause_archive_or_stop_cancels_a_pending_worker() {
     }
 }
 
+// [missions.stop]
+#[test]
+fn archiving_waits_for_the_opening_before_settling_it_and_closes_a_late_pane() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    bed.db()
+        .set_mission(
+            &bed.desk.state.host_id().0,
+            &id,
+            MissionAct::Archive,
+            bed.now(),
+        )
+        .unwrap();
+
+    // Checkout is still running. There is no session to settle yet.
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    let settle = tasks
+        .iter()
+        .find(|task| {
+            matches!(
+                task,
+                Task::Do {
+                    what: Do::Settle { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        settle.key(),
+        start.key(),
+        "the scheduler must keep settlement waiting"
+    );
+
+    // A request that was already on its way comes back after the archive.
+    let session = bed
+        .stand
+        .begin(NewSession {
+            mission: Some((id.clone(), Role::Worker)),
+            ..chat(&id, &start.key())
+        })
+        .unwrap();
+    let late = News::Pane {
+        mission: id.clone(),
+        key: start.key(),
+        pane: Pane::Asked(session.clone()),
+    };
+    bed.desk.hear(late, bed.clock());
+    bed.run();
+    assert!(!bed.stand.world().running.contains(&session));
+    assert!(matches!(
+        bed.worker(&id).stage,
+        Stage::Ended { closing: false, .. }
+    ));
+}
+
+// [missions.chat]
+#[tokio::test]
+async fn a_paused_mission_can_open_and_reopen_its_chat() {
+    use crate::home::{actions, missions};
+    use crate::rex_link::tests::{FakeRex, groups, until, willing};
+    use vapor_proto::home::Rex;
+
+    let fake = FakeRex::new();
+    let state = actions::tests::daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let db = state.vapor_store().unwrap();
+    let new = NewMission {
+        key: "uploads".into(),
+        title: "Uploads".into(),
+        brief: "Fix uploads.".into(),
+        folder: "/".into(),
+        by: Author::Person,
+    };
+    let id = db.create_mission(&new, T0).unwrap().0.id;
+    // A worker can hold this lock for as long as Rex takes to reply.
+    let turn = state.session_turn().lock().await;
+    let pause = missions::act(&state, id.clone(), MissionAct::Pause);
+    tokio::time::timeout(Duration::from_secs(10), pause)
+        .await
+        .expect("pausing waited for Rex")
+        .unwrap();
+    drop(turn);
+    let session = missions::chat(&state, id.clone()).await.unwrap();
+    state
+        .change_session(&session, |task| {
+            closed(task);
+            task.rex_block = None;
+        })
+        .await;
+    let key = format!("{id}-chat-2");
+    actions::reopen(&state, &session, &key, None).await.unwrap();
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        Status::Paused
+    );
+    let asked = rex.lock().unwrap();
+    let opened = actions::tests::opens(&asked);
+    assert_eq!(opened.len(), 2);
+    assert_eq!(opened[1]["key"], key);
+}
+
 #[test]
 fn only_the_current_opening_can_send_while_mission_writes_wait() {
     use crate::missions::hands::dispatch;
@@ -651,7 +755,7 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
     let db = SqliteConn::open_file(&path).unwrap();
     let writer = SqliteConn::open_file(&path).unwrap();
     let send = |key: &str| {
-        dispatch(&db, &id, Role::Worker, key, || {
+        dispatch(&db, &id, key, || {
             assert!(
                 writer.try_immediate().is_err(),
                 "a pause could slip through"
