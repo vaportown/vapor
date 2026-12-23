@@ -19,7 +19,7 @@ use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
     age, cut, wrap,
 };
-use vapor_core::usage_outlook::{day, short, until, when};
+use vapor_core::usage_outlook::{clock, day, short, until, when};
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Secs, Session,
     SessionState,
@@ -204,8 +204,13 @@ fn check(mission: &Mission, cx: &Cx) -> Option<String> {
     if let MissionState::WaitingForUsage { until: Some(_) } = mission.state {
         return None;
     }
-    let at = when(mission.next_check?, cx.now, cx.utc_offset);
-    Some(format!("check {at}"))
+    let at = mission.next_check?;
+    // The row has the minute, so this has it, too. `when` rounds to hours after `in 59m`.
+    let words = match at.saturating_sub(cx.now) {
+        3_570.. => clock(at, cx.now, cx.utc_offset),
+        _ => when(at, cx.now, cx.utc_offset),
+    };
+    Some(format!("check {words}"))
 }
 
 /// What it used in the last seven days. Vapor may not know.

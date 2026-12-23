@@ -581,6 +581,30 @@ fn a_limit_shows_from_eighty_percent_on() {
     }
 }
 
+/// The row has fewer cells for it.
+#[test]
+fn the_row_and_the_foot_name_the_same_time() {
+    let mut home = many(1);
+    let cx = Cx {
+        now: NOW + 47 * 60,
+        ..tall(76, 1)
+    };
+    for (left, row, foot) in [
+        (44 * 60, "7:31p", "in 44m"),
+        (3_590, "7:47p", "7:47pm"),
+        (30 * 3_600, "Thu 12:47a", "Thu 12:47am"),
+        (9 * 86_400, "31 Dec", "31 Dec"),
+    ] {
+        home.missions[0].next_check = Some(cx.now + left);
+        let part = entered(&home, &cx);
+        let shown = text(&part.lines(&home, &cx));
+        assert!(shown.ends_with(&format!(" {row}")), "{shown}");
+        let said = part.foot(&home, &cx);
+        let said = fit::line(said.left, said.right, 76).text();
+        assert!(said.contains(&format!("next check {foot} ")), "{said}");
+    }
+}
+
 #[test]
 fn a_mission_that_waits_for_usage_says_until_when() {
     let mut home = home();
