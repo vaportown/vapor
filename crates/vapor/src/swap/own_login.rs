@@ -425,9 +425,12 @@ impl LivePty {
         let epoch = self.screen.screen_epoch();
         let progress = self.turn_progress();
         let delay = config.pace.enter_delay;
-        if !self.handoff_allowed(host, config.answer_status_query)? {
+        let allowed = self.handoff_allowed(host, config.answer_status_query)?;
+        if allowed == Allowed::No {
             self.blocked_handoff =
                 PromptDelivery::Paused { typed: false }.blocked(&self.account.label, false);
+        }
+        if allowed != Allowed::Yes {
             return Ok(false);
         }
         if !self
@@ -483,9 +486,12 @@ impl LivePty {
         {
             return Ok(false);
         }
-        if !self.handoff_allowed(host, config.answer_status_query)? {
+        let allowed = self.handoff_allowed(host, config.answer_status_query)?;
+        if allowed == Allowed::No {
             self.blocked_handoff =
                 PromptDelivery::Paused { typed: true }.blocked(&self.account.label, false);
+        }
+        if allowed != Allowed::Yes {
             return Ok(false);
         }
         Ok(self

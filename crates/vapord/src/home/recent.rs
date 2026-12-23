@@ -253,7 +253,8 @@ impl Eyes {
             let Some(entry) = seen.get(&id) else {
                 continue;
             };
-            // The client may have changed even during the very first read.
+            // The client may have changed even during the very first read. What its terminal
+            // shows is there before anybody knows its conversation.
             let place = entry.place.as_ref();
             let place = place.filter(|place| place.current(&self.state, &id));
             if place.is_none() {
@@ -508,8 +509,8 @@ impl Seen {
             steps: self.record.as_mut().map_or_else(Vec::new, |record| {
                 record.steps(std::time::SystemTime::now())
             }),
-            // What a terminal says goes on right now. A record can know only what has ended.
-            doing: runs.or_else(|| self.record.as_ref()?.doing()),
+            runs,
+            doing: self.record.as_ref().and_then(Record::doing),
             beside: beside.max(recorded),
         }
     }
