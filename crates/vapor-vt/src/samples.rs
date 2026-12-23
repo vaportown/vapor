@@ -40,6 +40,14 @@ pub const CLAUDE_LIMIT_MENU: &str = "\x1b[2J\x1b[H You've hit your limit for thi
 /// `ClaudeCodeState::FolderTrustDialog`. Accepting takes Down, then Enter.
 pub const CLAUDE_FOLDER_QUESTION: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n Accessing workspace:\r\n\r\n /tmp/vapor-fixture/project\r\n\r\n Quick safety check: Is this a project you trust?\r\n\r\n ❯ No, exit\r\n   Yes, I trust this folder\r\n\r\n Enter to confirm · Esc to cancel";
 
+/// The worktree beside [`FOLDER`] that [`CLAUDE_REPOSITORY_QUESTION`] was opened from.
+pub const WORKTREE: &str = "/tmp/vapor-fixture/worktree";
+
+/// Claude Code's question about the repository at [`FOLDER`], asked in [`WORKTREE`], pointer
+/// on "No, exit": `ClaudeCodeState::FolderTrustDialog`. In a folder below the root the row
+/// "Opened from" is missing.
+pub const CLAUDE_REPOSITORY_QUESTION: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n Trust this repository?\r\n\r\n /tmp/vapor-fixture/project\r\n Opened from /tmp/vapor-fixture/worktree\r\n\r\n Files here can run code without asking. Learn more\r\n\r\n ❯ No, exit\r\n   Yes, I trust this repository\r\n\r\n Enter to confirm · Esc to cancel";
+
 /// Codex with an empty editor: `CodexState::EmptyInputBox`.
 pub const CODEX_IDLE: &str = "\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
 
@@ -199,7 +207,7 @@ mod tests {
         screen
     }
 
-    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 15] {
+    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 16] {
         use ScreenClassification::{Antigravity, ClaudeCode, Codex};
         [
             (
@@ -230,6 +238,11 @@ mod tests {
             (
                 ProviderKind::ClaudeCode,
                 CLAUDE_FOLDER_QUESTION,
+                ClaudeCode(ClaudeCodeState::FolderTrustDialog),
+            ),
+            (
+                ProviderKind::ClaudeCode,
+                CLAUDE_REPOSITORY_QUESTION,
                 ClaudeCode(ClaudeCodeState::FolderTrustDialog),
             ),
             (
@@ -376,7 +389,7 @@ mod tests {
             ),
         ] {
             let question = read_folder_question(provider, &shown(frame)).expect(frame);
-            assert_eq!(question.names_only(&[FOLDER]), Some(true), "{frame}");
+            assert_eq!(question.names_only(&[FOLDER], &[]), Some(true), "{frame}");
             assert_eq!(question.next_step(), step, "{frame}");
             // No other provider's reader takes the question for its own.
             for other in [
