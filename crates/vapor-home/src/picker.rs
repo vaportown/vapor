@@ -5,6 +5,8 @@
 //! of names and folders.
 
 use crate::cursor::{Field, Typed};
+use crate::ends;
+use crate::files::Found;
 use crate::names::{Word, last, words};
 use crate::view::{CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
 use crate::{curve, usage};
@@ -14,7 +16,7 @@ use vapor_core::choice;
 use vapor_core::strength;
 use vapor_core::usage_outlook::{back, when};
 use vapor_proto::home::{
-    Choice, Client, Effort, Family, Home, Login, LoginState, Model, Room, Target, Window,
+    Choice, Client, Cost, Effort, Family, Home, Login, LoginState, Model, Room, Target, Window,
 };
 
 /// How many earlier choices the list of models offers.
@@ -244,7 +246,7 @@ impl Pick {
                 }
             }
             Word::Folder(path) => self.folder = Some(path.clone()),
-            Word::Folders => {}
+            Word::Folders | Word::File(_) | Word::Command(_) => {}
         }
     }
 }
@@ -540,49 +542,151 @@ fn login_rows(login: &Login, name: &str, family: Family, cx: &Cx) -> Vec<Line> {
 // ---- The lists ----
 
 /// The part of a list that shows: a phone's keyboard covers the rest.
-fn shown(at: usize, len: usize, cx: &Cx) -> std::ops::Range<usize> {
-    let most = if cx.narrow() { 4 } else { 6 };
+fn shown(at: usize, len: usize, most: usize, cx: &Cx) -> std::ops::Range<usize> {
+    let most = if cx.narrow() { 4 } else { most };
     let top = (at + 1).saturating_sub(most);
     top..len.min(top + most)
 }
 
-/// The names that fit what is typed, one in a row.
-pub(crate) fn list(names: &[Word], at: usize, home: &Home, cx: &Cx, me: Option<&str>) -> Vec<Line> {
-    let mut lines = Vec::new();
-    for i in shown(at, names.len(), cx) {
-        let name = &names[i];
-        let target = match name {
-            Word::Target(target) => Some(*target),
-            Word::Again(choice) => Some(choice.target),
-            _ => None,
+/// What a name stands for, from the most words to the fewest.
+fn about(name: &Word, choice: &Choice, home: &Home, me: Option<&str>) -> Vec<String> {
+    let model = |family: Family| {
+        let mark = match find(home, family).map(Model::cost) {
+            Some(Cost::PerRequest) => " $",
+            Some(Cost::Local) => " local",
+            _ => "",
         };
-        let about = match (name, target) {
-            (Word::Folder(path), _) => short(path, me),
-            (Word::Folders, _) => "lists your folders".into(),
-            (Word::Effort(_), _) => "effort".into(),
-            (Word::Client(_), _) => {
-                let mut pick = Pick::default();
+        let client = family.client().name();
+        let full = full(family, home);
+        vec![format!("{client} · {full}{mark}"), client.into()]
+    };
+    let both = |words: [&str; 2]| words.map(str::to_owned).to_vec();
+    match (name, choice.target) {
+        (Word::Folder(path), _) => vec![short(path, me)],
+        (Word::Folders, _) => both(["lists your folders", "folders"]),
+        (Word::File(_), _) => Vec::new(),
+        (Word::Command(command), _) => both(command.about()),
+        (Word::Effort(Effort::Ultra), _) => {
+            both(["splits large tasks among agents", "splits large tasks"])
+        }
+        (Word::Effort(_), _) => both(["effort", "effort"]),
+        (_, Target::Model(family)) => model(family),
+        (_, Target::Mission) => both(["a manager picks the models", "a manager picks"]),
+    }
+}
+
+/// A path with the letters that were typed. Its start gives way when there is no room.
+fn path(file: &Found, tone: Tone, room: usize) -> Vec<Piece> {
+    let shown = tail(&file.path, room.saturating_sub(1));
+    let words = shown.trim_start_matches('…');
+    let mut pieces = vec![Piece::new(tone, "@")];
+    if !file.path.ends_with(words) {
+        // Even the name of the file is too long.
+        pieces.push(Piece::new(tone, shown));
+        return pieces;
+    }
+    pieces.extend((words.len() < shown.len()).then(|| Piece::new(Tone::Dim, "…")));
+    let gone = file.path.len() - words.len();
+    let mut at = gone;
+    let mut push = |tone, end: usize, at: &mut usize| {
+        if end > *at {
+            pieces.push(Piece::new(tone, &file.path[*at..end]));
+            *at = end;
+        }
+    };
+    for mark in file.marks.iter().filter(|mark| mark.start >= gone) {
+        push(tone, mark.start, &mut at);
+        push(Tone::Match, mark.end, &mut at);
+    }
+    push(tone, file.path.len(), &mut at);
+    pieces
+}
+
+/// The names, files, or commands that fit what is typed, one in a row.
+pub(crate) fn list(
+    (names, at): &(Vec<Word>, Option<usize>),
+    files: &[Found],
+    pick: &Pick,
+    home: &Home,
+    cx: &Cx,
+    me: Option<&str>,
+) -> Vec<Line> {
+    let commands = matches!(names.first(), Some(Word::Command(_)));
+    let seen = shown(
+        at.unwrap_or(0),
+        names.len(),
+        if commands { 8 } else { 6 },
+        cx,
+    );
+    let width = usize::from(cx.width);
+    let labels = names.iter().filter(|name| !matches!(name, Word::File(_)));
+    let label = labels.map(|name| name.typed().width()).max().unwrap_or(0);
+    let label = label.min(width / 3) + 2;
+
+    let choices: Vec<_> = names[seen.clone()]
+        .iter()
+        .map(|name| match name {
+            Word::Again(_) | Word::Client(_) | Word::Target(_) => {
+                let mut pick = pick.clone();
                 pick.take(name, home);
-                Word::Target(pick.choice(home).target).text()
+                pick.choice(home)
             }
-            (_, Some(Target::Model(family))) => family.client().name().into(),
-            _ => "a manager picks models".into(),
-        };
-        let back = target.and_then(|t| away(t, home, cx));
-        let tone = match &back {
-            _ if i == at => Tone::On,
+            // A mission has no login, so nothing stands at the right of these.
+            _ => pick.with(Target::Mission).choice(home),
+        })
+        .collect();
+    let mut ends = ends::column(&choices, width / 3, home, cx).into_iter();
+    let first_file = names.len() - files.len();
+
+    let mut lines = Vec::new();
+    for ((i, name), choice) in seen.map(|i| (i, &names[i])).zip(&choices) {
+        let mut end = ends.next().unwrap_or_default();
+        let on = *at == Some(i);
+        let tap = Hit::Pick(name.clone()).tap();
+        let tone = match away(choice.target, home, cx) {
+            _ if on => Tone::Title,
             None => Tone::Text,
             Some(_) => Tone::Dim,
         };
-        let text = name.text();
-        let mut left = vec![word(tone, &text, name.clone())];
-        // The word starts one cell early, so the space after it is the next cell.
-        left.extend(space(12_usize.saturating_sub(text.width()).max(1)));
-        left.push(Piece::new(Tone::Dim, about));
-        let right = back.map(|back| Piece::new(Tone::Dim, back));
+        let left = if let Some(file) = i.checked_sub(first_file).and_then(|i| files.get(i)) {
+            path(file, tone, width)
+        } else {
+            if let Word::Command(command) = name
+                && let Some([word, sign]) = command.key()
+            {
+                end.push(Piece::new(Tone::Dim, ends::key(cx, word, sign)));
+            }
+            let text = cut(&name.typed(), width);
+            let used = label.max(text.width() + 2);
+            let mut left = vec![Piece::tap(tone, &*text, tap.clone())];
+            left.extend(space(used - text.width()));
+            let about = about(name, choice, home, me);
+            let fitting = |end: &[Piece]| {
+                let taken = used
+                    + if end.is_empty() {
+                        0
+                    } else {
+                        self::width(end) + 2
+                    };
+                let room = width.saturating_sub(taken);
+                let words = about.iter().find(|words| words.width() <= room).cloned();
+                // The end of a path says the most.
+                let path = matches!(name, Word::Folder(_)) && room > 4;
+                words.or_else(|| Some(tail(about.last()?, room)).filter(|_| path))
+            };
+            let mut words = fitting(&end);
+            if words.is_none() && matches!(name, Word::Command(_)) {
+                end.clear();
+                words = fitting(&end);
+            }
+            let words = words.unwrap_or_default();
+            left.push(Piece::new(Tone::Dim, words));
+            left
+        };
         lines.push(Line {
-            tap: Some(Tap(Hit::Pick(name.clone()).tap())),
-            ..Line::new(format!("name {i}"), left).right(right.into_iter().collect())
+            tap: Some(Tap(tap)),
+            marked: on,
+            ..Line::new(format!("name {i}"), left).right(end)
         });
         lines.extend(thumb(cx));
     }
@@ -695,7 +799,7 @@ impl Folders {
     pub(crate) fn lines(&self, home: &Home, cx: &Cx, me: Option<&str>) -> Vec<Line> {
         let mut lines = self.field_lines(cx);
         let all = self.matches(home, me);
-        for i in shown(self.at, all.len(), cx) {
+        for i in shown(self.at, all.len(), 6, cx) {
             let tone = if i == self.at { Tone::On } else { Tone::Text };
             let text = tail(&short(&all[i], me), cx.width.into());
             let name = Word::Folder(all[i].clone());

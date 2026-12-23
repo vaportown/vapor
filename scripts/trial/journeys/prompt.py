@@ -44,7 +44,7 @@ def names(home):
     home.begin()
     me = home.screen()
     me.type("Ask ben@home.example @s")
-    me.sees("Sol", "Sonnet")
+    me.sees("@ PICK", "@sol", "@sonnet")
     me.picture("names")
     me.type("ol")
     me.key("enter")
