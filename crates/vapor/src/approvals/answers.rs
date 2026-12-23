@@ -11,21 +11,16 @@
 //! - Every key needs that same menu on screen, whole, at the time of the key. Enter needs
 //!   the pointer on the chosen answer too.
 //! - To allow takes one key, so a menu is offered only while its pointer is on that answer.
-//! - To reject takes several. Once the pointer has moved, the rest follow however slow the
-//!   client is, because half-way the pointer may be on an answer that lasts.
+//! - A rejection can take several keys. Every key must meet the same deadline, even
+//!   when the wrapper sleeps between an arrow and Enter.
 //! - A menu gets one attempt. When that fails, the request stays in the terminal.
 
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use vapor_notify::menu::{Answer, MAX_TEXT, Menu, Took};
 use vapor_vt::{ApprovalRequest, FolderStep};
-
-/// How long the loop tries to begin with an answer. The person waits for it, and the daemon
-/// waits a little longer.
-const PRESS_FOR: Duration = Duration::from_secs(3);
 
 /// What the session loop and the task that talks to the daemon share.
 #[derive(Clone)]
@@ -36,17 +31,11 @@ pub(crate) struct Exchange {
     /// The menu on screen, while the person can answer it.
     pub(crate) menu: Option<Arc<Menu>>,
     /// Keep the deadline through redraws and every pointer move.
-    answer: Option<PendingAnswer>,
+    answer: Option<Answer>,
     /// What came of the last answer, until the daemon knows.
     pub(crate) took: Option<Took>,
     /// Counts every menu of this process, so that an answer can't meet a later one.
     last_id: u64,
-}
-
-#[derive(Clone, Copy)]
-struct PendingAnswer {
-    choice: Answer,
-    deadline: Instant,
 }
 
 impl Default for Answers {
@@ -69,14 +58,8 @@ impl Answers {
 
     /// The person's answer. One to a menu that has left the screen is refused at once.
     pub(crate) fn give(&self, answer: Answer) {
-        self.give_until(answer, Instant::now() + PRESS_FOR);
-    }
-
-    fn give_until(&self, answer: Answer, deadline: Instant) {
         self.0.send_if_modified(|now| {
-            if now
-                .answer
-                .is_some_and(|pending| pending.choice.id == answer.id)
+            if now.answer.is_some_and(|pending| pending.id == answer.id)
                 || now.took.is_some_and(|took| took.id == answer.id)
             {
                 return false;
@@ -84,10 +67,7 @@ impl Answers {
             // A restarted daemon has no record of sending this answer. Stop
             // listing the menu before the first key, even during a redraw.
             if now.menu.take_if(|menu| menu.id == answer.id).is_some() {
-                now.answer = Some(PendingAnswer {
-                    choice: answer,
-                    deadline,
-                });
+                now.answer = Some(answer);
             } else {
                 now.took = Some(Took {
                     id: answer.id,
@@ -147,20 +127,24 @@ impl Offers {
 
     /// One pass. It offers the menu on screen, withdraws one that is gone, and returns the
     /// next key of an answer. The caller reports with [`Self::written`] what came of a key.
-    pub(super) fn step(&mut self, now: Instant, seen: Seen<'_>) -> Option<FolderStep> {
+    pub(super) fn step(
+        &mut self,
+        now: impl FnOnce() -> Option<u64>,
+        seen: Seen<'_>,
+    ) -> Option<FolderStep> {
         // Take the answer even during a redraw. A slow client cannot give it more time.
         if self.offered.is_some()
             && self.press.is_none()
-            && let Some(pending) = self.answers.0.borrow().answer
+            && let Some(answer) = self.answers.0.borrow().answer
         {
             self.press = Some(Press {
-                answer: pending.choice,
+                answer,
                 key: None,
                 moved_from: None,
             });
         }
-        if self.press.is_some() && !self.current(|| now) {
-            self.close(false);
+        if self.press.is_some() && !self.current(now) {
+            return None;
         }
         let menu = match seen {
             Seen::Menu(menu) => menu,
@@ -198,17 +182,21 @@ impl Offers {
         Some(key)
     }
 
-    fn current(&self, now: impl FnOnce() -> Instant) -> bool {
+    fn current(&mut self, now: impl FnOnce() -> Option<u64>) -> bool {
         let (Some((id, _)), Some(press)) = (&self.offered, &self.press) else {
             return false;
         };
-        let exchange = self.answers.0.borrow();
-        let begun = press.moved_from.is_some();
-        press.answer.id == *id
-            && exchange.last_id == *id
-            && exchange.answer.is_some_and(|pending| {
-                pending.choice == press.answer && (begun || now() < pending.deadline)
-            })
+        let current = {
+            let exchange = self.answers.0.borrow();
+            press.answer.id == *id
+                && exchange.last_id == *id
+                && exchange.answer == Some(press.answer)
+                && press.answer.current(now())
+        };
+        if !current {
+            self.close(false);
+        }
+        current
     }
 
     /// What came of the key that [`Self::step`] returned. `true` once the answer itself was
@@ -296,7 +284,7 @@ impl super::Approver {
     }
 
     /// Check again after taking the writer lock, even for a single arrow.
-    pub(crate) fn person_key_current(&self, now: impl FnOnce() -> Instant) -> bool {
+    pub(crate) fn person_key_current(&mut self, now: impl FnOnce() -> Option<u64>) -> bool {
         self.offers.current(now)
     }
 }
@@ -307,6 +295,7 @@ mod tests {
     use super::*;
     use crate::autopilot::{Pace, TermModes};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::time::{Duration, Instant};
     use vapor_core::approval::Verdict;
     use vapor_proto::{AccountId, ApprovalJudge, ApprovalRecord, ApprovalState};
     use vapor_proto::{ProviderKind, SessionId};
@@ -379,6 +368,9 @@ mod tests {
         seed: u64,
         random: u64,
         start: Instant,
+        wall_start: u64,
+        // On macOS only the continuous clock advances during sleep.
+        asleep_ms: u64,
         ms: u64,
         approver: Approver,
         answers: Answers,
@@ -410,6 +402,8 @@ mod tests {
                 seed,
                 random: seed,
                 start: Instant::now(),
+                wall_start: 1_000,
+                asleep_ms: 0,
                 ms: 0,
                 approver,
                 answers,
@@ -447,7 +441,6 @@ mod tests {
                 .borrow()
                 .answer
                 .expect("a key needs a pending answer")
-                .choice
                 .id
         }
 
@@ -482,8 +475,8 @@ mod tests {
         /// The person answers at Vapor's own screen, which may show a menu that is gone.
         fn answer(&mut self, id: u64, allow: bool) {
             assert_eq!(self.given.insert(id, allow), None);
-            let deadline = self.start + Duration::from_millis(self.ms) + PRESS_FOR;
-            self.answers.give_until(Answer { id, allow }, deadline);
+            self.answers
+                .give(Answer::new(id, allow, self.ms + self.asleep_ms));
             self.hear();
         }
 
@@ -526,7 +519,8 @@ mod tests {
         fn pass(&mut self, glitch: Glitch) {
             self.ms += 20;
             let now = self.start + Duration::from_millis(self.ms);
-            let secs = 1_000 + self.ms / 1_000;
+            let continuous = self.ms + self.asleep_ms;
+            let secs = self.wall_start + continuous / 1_000;
             let modes = TermModes::default();
             let screen = self.screen.clone();
             if self.read.0 != screen {
@@ -570,7 +564,9 @@ mod tests {
             self.records.append(&mut step.records);
 
             let untouched = menu_start == typed;
-            let key = self.approver.person_key(now, frame, untouched, &modes);
+            let key = self
+                .approver
+                .person_key(|| Some(continuous), frame, untouched, &modes);
             if let Some(menu) = self.answers.0.borrow().menu.as_deref()
                 && !self.offered.contains_key(&menu.id)
             {
@@ -589,7 +585,10 @@ mod tests {
                     _ => {}
                 }
                 // The loop checks both again while it holds the writer.
-                let written = if self.typed != menu_start || self.screen != screen {
+                let written = if self.typed != menu_start
+                    || self.screen != screen
+                    || !self.approver.person_key_current(|| Some(continuous))
+                {
                     Ok(false)
                 } else if let Glitch::Failed { arrived } = glitch {
                     self.failed.insert(self.answering());
@@ -835,17 +834,17 @@ mod tests {
         let reports = answers.subscribe();
         let mut offers = Offers::new(answers.clone());
         let request = menu("cargo test", None, 3);
-        let at = Instant::now();
+        let at = || Some(100);
         assert_eq!(offers.step(at, Seen::Menu(&request)), None);
         let id = reports.borrow().menu.as_ref().unwrap().id;
-        let answer = Answer { id, allow: true };
-        answers.give_until(answer, at + PRESS_FOR);
+        let answer = Answer::new(id, true, 100);
+        answers.give(answer);
         assert_eq!(
             offers.step(at, Seen::Menu(&request)),
             Some(FolderStep::Confirm)
         );
         assert!(offers.written(Ok(true)));
-        answers.give_until(answer, at + PRESS_FOR);
+        answers.give(answer);
         assert_eq!(reports.borrow().took, Some(Took { id, pressed: true }));
         assert_eq!(offers.step(at, Seen::Menu(&request)), None);
     }
@@ -865,45 +864,74 @@ mod tests {
 
     #[test]
     fn an_answer_can_expire_while_waiting_for_the_writer() {
+        for allow in [true, false] {
+            let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 2));
+            let id = world.offer().unwrap();
+            let issued = world.ms;
+            world.answer(id, allow);
+            if !allow {
+                world.pass(Glitch::None);
+                assert_eq!(world.sent, Some(DOWN));
+                world.take_key(Screen::Working);
+            }
+            let Screen::Menu(request) = &world.screen else {
+                unreachable!()
+            };
+            let key = world.approver.person_key(
+                || Some(world.ms),
+                ApprovalFrame::Visible(request, Duration::from_secs(1)),
+                true,
+                &TermModes::default(),
+            );
+            assert_eq!(key, Some(ENTER));
+            assert!(
+                !world
+                    .approver
+                    .person_key_current(|| Some(issued + Answer::LIFETIME_MS))
+            );
+            world.approver.person_key_written(Ok(false));
+            world.hear();
+            assert_eq!(world.heard.get(&id), Some(&false));
+            assert!(world.finish().is_empty());
+        }
+    }
+
+    // [queue.answer-once] The wrapper was asleep when the daemon sent Allow.
+    #[test]
+    fn waking_up_on_the_same_menu_cannot_renew_an_answer() {
         let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
         let id = world.offer().unwrap();
-        world.answer(id, true);
-        let at = world.start + Duration::from_millis(world.ms);
-        let Screen::Menu(request) = &world.screen else {
-            unreachable!()
-        };
-        let key = world.approver.person_key(
-            at,
-            ApprovalFrame::Visible(request, Duration::from_secs(1)),
-            true,
-            &TermModes::default(),
-        );
-        assert_eq!(key, Some(ENTER));
-        assert!(world.approver.person_key_current(|| at));
-        assert!(!world.approver.person_key_current(|| at + PRESS_FOR));
-        world.approver.person_key_written(Ok(false));
-        world.ms += 3_000;
+        let issued = Answer::new(id, true, world.ms);
+        let reply = serde_json::to_vec(&issued).unwrap();
+        world.asleep_ms += 8_000;
+        world.answers.give(serde_json::from_slice(&reply).unwrap());
+        assert!(world.finish().is_empty());
+        assert_eq!(world.heard.get(&id), Some(&false));
+        assert_eq!(world.offer(), None);
+    }
+
+    #[test]
+    fn a_reject_cannot_resume_after_sleep_between_keys() {
+        let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
+        let id = world.offer().unwrap();
+        world.answer(id, false);
+        world.pass(Glitch::None);
+        assert_eq!(world.sent, Some(DOWN));
+        world.take_key(Screen::Working);
+        world.asleep_ms += 8_000;
         assert!(world.finish().is_empty());
         assert_eq!(world.heard.get(&id), Some(&false));
     }
 
-    // Half-way, the pointer is on an answer that would allow the command from then on.
     #[test]
-    fn a_reject_that_has_begun_goes_on_however_slow_the_client_is() {
+    fn setting_the_wall_clock_back_does_not_extend_an_answer() {
         let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
         let id = world.offer().unwrap();
-        world.answer(id, false);
-        let mut keys = Vec::new();
-        for pass in 1..=800 {
-            world.pass(Glitch::None);
-            // The client takes four seconds for each key.
-            if pass % 200 == 0 {
-                keys.extend(world.sent);
-                world.take_key(Screen::Working);
-            }
-        }
-        assert_eq!(keys, [DOWN, DOWN, ENTER]);
-        assert_eq!(world.heard, BTreeMap::from([(id, true)]));
+        world.answer(id, true);
+        world.asleep_ms += 8_000;
+        world.wall_start -= 600;
+        assert!(world.finish().is_empty());
+        assert_eq!(world.heard.get(&id), Some(&false));
     }
 
     #[test]
