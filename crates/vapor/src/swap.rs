@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vapor_core::approval::{OversightLevel, oversight_for_model};
 use vapor_core::contracts::{
     OscStatus, PoolTransport, RotationEffect, RotationInput, RotationPhase, SpawnSpec,
 };
@@ -1350,6 +1351,8 @@ impl CopyWatch {
 /// The parts of a client's launch the PTY keeps reading after it starts.
 #[derive(Debug, Clone)]
 struct Launch {
+    /// The model this child received, even if the login's catalog changes later.
+    model: Option<String>,
     explicit_id: Option<String>,
     named: Option<String>,
     started_at: SystemTime,
@@ -1455,6 +1458,7 @@ impl LivePty {
             pair.master,
             child,
             Launch {
+                model: model_argument(&spec.argv).map(str::to_owned),
                 explicit_id,
                 named,
                 started_at,
@@ -1485,6 +1489,7 @@ impl LivePty {
             master,
             child,
             Launch {
+                model: carry.model.clone(),
                 explicit_id: carry.explicit_id.clone(),
                 named: carry.native_id.clone(),
                 started_at,
@@ -1508,6 +1513,7 @@ impl LivePty {
             cwd: self.cwd.clone(),
             home: self.cwd_program.1.clone(),
             started_at_ms: unix_ms(self.started_at),
+            model: self.launch.model.clone(),
             explicit_id: self.launch.explicit_id.clone(),
             native_id: self.native_id.clone(),
             collect: self.launch.collect,
@@ -1537,6 +1543,7 @@ impl LivePty {
             started_at,
             collect,
             index_metadata,
+            ..
         } = launch.clone();
         let mut reader = master
             .try_clone_reader()
@@ -2966,95 +2973,68 @@ fn unquote_toml_str(value: &str) -> &str {
     }
 }
 
-/// Resolves auto-approval oversight from the effective model and provider flags that will
-/// actually be passed to the active client (matching `build_spawn_spec` precedence).
-fn resolve_session_oversight(
-    configured_provider: ProviderKind,
-    active_provider: ProviderKind,
-    routed_model: Option<&str>,
-    config_model: Option<&str>,
-    config_tier: ModelTier,
-    extra_args: &[String],
-) -> vapor_core::approval::OversightLevel {
-    if let Some(model) = routed_model {
-        return vapor_core::approval::oversight_for_model(Some(model));
+/// A login's default can change without the wrapper knowing which model it runs.
+fn model_oversight(model: Option<&str>) -> OversightLevel {
+    match model {
+        Some(id) if !id.trim().is_empty() => oversight_for_model(Some(id)),
+        _ => OversightLevel::Elevated,
     }
-    if active_provider != configured_provider {
-        return if config_tier == ModelTier::Hydrogen {
-            vapor_core::approval::OversightLevel::Elevated
-        } else {
-            vapor_core::approval::OversightLevel::Fast
-        };
-    }
-    let Ok(last_arg_model) = model_argument(extra_args) else {
-        return vapor_core::approval::OversightLevel::Elevated;
-    };
-    // `extra_args` appear after `--model <config_model>` on the spawned command line, so
-    // an explicit model in `extra_args` overrides `config_model`.
-    let active_model = last_arg_model.or(config_model);
-    if active_model.is_none() && config_tier == ModelTier::Hydrogen {
-        return vapor_core::approval::OversightLevel::Elevated;
-    }
-    vapor_core::approval::oversight_for_model(active_model)
 }
 
-/// An unknown local model provider must keep the elevated oversight floor.
-/// Share argument precedence with the model dimension in Health.
-fn model_argument(extra_args: &[String]) -> Result<Option<&str>, ()> {
-    let mut last_arg_model: Option<&str> = None;
-    let mut i = 0;
-    while let Some(arg) = extra_args.get(i) {
-        if arg == "--" {
-            break;
+/// Read the final command line. The last model option wins, but a local provider
+/// can use the name of a hosted model, so its name cannot establish the review level.
+fn model_argument(argv: &[String]) -> Option<&str> {
+    let mut options = argv
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--");
+    let mut model = None;
+    while let Some(arg) = options.next() {
+        if matches!(arg, "--oss" | "--local-provider") || arg.starts_with("--local-provider=") {
+            return None;
         }
-        if arg == "--oss" || arg == "--local-provider" || arg.starts_with("--local-provider=") {
-            return Err(());
-        }
-        if matches!(arg.as_str(), "--model" | "-m") {
-            if let Some(val) = extra_args.get(i + 1) {
-                last_arg_model = Some(val.as_str());
-                i += 2;
-                continue;
-            }
-        } else if let Some(val) = arg
+        if matches!(arg, "--model" | "-m") {
+            model = Some(options.next()?);
+        } else if let Some(value) = arg
             .strip_prefix("--model=")
             .or_else(|| arg.strip_prefix("-m="))
+            .or_else(|| arg.strip_prefix("-m"))
         {
-            last_arg_model = Some(val);
-        } else if matches!(arg.as_str(), "-c" | "--config") {
-            if let Some(kv) = extra_args.get(i + 1) {
-                if let Some((k, v)) = kv.split_once('=') {
-                    let key = k.trim();
-                    let val = unquote_toml_str(v);
-                    if key == "model_provider" {
-                        let provider = val.to_ascii_lowercase();
-                        if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
-                            return Err(());
-                        }
-                    } else if key == "model" && !val.is_empty() {
-                        last_arg_model = Some(val);
-                    }
+            model = Some(value);
+        } else if matches!(
+            arg,
+            "--prompt-interactive" | "-i" | "--append-system-prompt" | "--system-prompt"
+        ) {
+            options.next()?;
+        } else {
+            let setting = match arg {
+                "-c" | "--config" => options.next()?,
+                _ => match arg
+                    .strip_prefix("--config=")
+                    .or_else(|| arg.strip_prefix("-c="))
+                    .or_else(|| arg.strip_prefix("-c"))
+                {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            let (key, value) = setting.split_once('=')?;
+            let value = unquote_toml_str(value);
+            match unquote_toml_str(key) {
+                "model" => model = Some(value),
+                "model_provider"
+                    if !matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "openai" | "anthropic" | "google"
+                    ) =>
+                {
+                    return None;
                 }
-                i += 2;
-                continue;
-            }
-        } else if let Some(kv) = arg.strip_prefix("--config=")
-            && let Some((k, v)) = kv.split_once('=')
-        {
-            let key = k.trim();
-            let val = unquote_toml_str(v);
-            if key == "model_provider" {
-                let provider = val.to_ascii_lowercase();
-                if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
-                    return Err(());
-                }
-            } else if key == "model" && !val.is_empty() {
-                last_arg_model = Some(val);
+                _ => {}
             }
         }
-        i += 1;
     }
-    Ok(last_arg_model)
+    model
 }
 
 struct InboxAtExit<'a> {
@@ -3465,6 +3445,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
+    fn session_oversight(&self, active: &LivePty) -> OversightLevel {
+        let model = active.launch.model.as_deref();
+        self.health.model(model);
+        model_oversight(model)
+    }
+
     fn guard_approver(&self, approver: Approver) -> ApproverAtExit {
         ApproverAtExit {
             approver,
@@ -3868,31 +3854,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut view = ScreenView::default();
         let mut context = ConversationContext::new(&self.config);
         // Requests for permission: judged off this thread, answered here.
-        let session_oversight =
-            |active_provider: ProviderKind| -> vapor_core::approval::OversightLevel {
-                let routed = self
-                    .mission_route
-                    .borrow()
-                    .as_ref()
-                    .map(|r| r.model.clone());
-                self.health.model(routed.as_deref().or_else(|| {
-                    if active_provider != self.config.provider {
-                        return None;
-                    }
-                    model_argument(&self.config.extra_args)
-                        .ok()?
-                        .or(self.config.model.as_deref())
-                }));
-                resolve_session_oversight(
-                    self.config.provider,
-                    active_provider,
-                    routed.as_deref(),
-                    self.config.model.as_deref(),
-                    self.config.tier,
-                    &self.config.extra_args,
-                )
-            };
-        let mut oversight = session_oversight(active.provider);
+        let mut oversight = self.session_oversight(&active);
         let judge_deadline = self
             .config
             .approvals
@@ -4907,7 +4869,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(record) = approver.client_switched(now_secs()) {
                         approver.emit(record);
                     }
-                    oversight = session_oversight(active.provider);
+                    oversight = self.session_oversight(&active);
                     approver.set_oversight(oversight);
                     let updated_judges = self.config.approvals.judges.effective_for(oversight);
                     approver.set_judge_deadline(updated_judges.review_deadline());
@@ -7925,19 +7887,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         } else {
             ReviewRoute::Terminal
         };
+        // The daemon's hook sees the task record, which can omit the picked
+        // model or name a previous client. Keep stricter reviews in this wrapper.
         if review_route == ReviewRoute::Native
-            && !std::env::current_exe().is_ok_and(|vapor_exe| {
-                matches!(
-                    vapor_providers::approval_hook::apply(
-                        account.provider,
-                        &mut spec,
-                        &vapor_exe,
-                        home.as_deref().map(Path::new),
-                    ),
-                    vapor_providers::approval_hook::Applied::Added
-                        | vapor_providers::approval_hook::Applied::Merged
-                )
-            })
+            && (model_oversight(model_argument(&spec.argv)) == OversightLevel::Elevated
+                || !std::env::current_exe().is_ok_and(|vapor_exe| {
+                    matches!(
+                        vapor_providers::approval_hook::apply(
+                            account.provider,
+                            &mut spec,
+                            &vapor_exe,
+                            home.as_deref().map(Path::new),
+                        ),
+                        vapor_providers::approval_hook::Applied::Added
+                            | vapor_providers::approval_hook::Applied::Merged
+                    )
+                }))
         {
             review_route = ReviewRoute::Terminal;
         }
@@ -11724,6 +11689,7 @@ mod tests {
             cwd: "/tmp/example".into(),
             cwd_program: ("claude".into(), None),
             launch: Launch {
+                model: None,
                 explicit_id: None,
                 named: None,
                 started_at: SystemTime::now(),
@@ -14521,6 +14487,97 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     }
 
     #[test]
+    fn the_picked_model_decides_whether_cargo_test_needs_a_judge_on_each_launch() {
+        use vapor_core::approval::{FloorFacts, fast_allow_for_oversight};
+        use vapor_proto::{ApprovalActionKind::Command, dispatch::Started, home::Family};
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = dir.path().join("client");
+        write_script(&client, "#!/bin/sh\nexit 0\n");
+        let codex = codex_account("codex:a", "A", dir.path(), false);
+        let claude = claude_account("claude:b", dir.path(), AccountReadiness::Ready);
+        for (family, fast) in [(Family::Terra, false), (Family::Astra, true)] {
+            let mut config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_string_lossy());
+            config.primer = false;
+            config.started = Some((
+                dir.path().to_owned(),
+                Started {
+                    family,
+                    effort: None,
+                },
+            ));
+            config.initial_prompt = Some("--model=astra".into());
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            for (login, first, allowed) in [
+                (&codex, true, fast),
+                (&claude, false, false),
+                (&codex, false, fast),
+            ] {
+                let mut spec = runner.build_spawn_spec(login, first).unwrap();
+                spec.program = client.to_string_lossy().into_owned();
+                let mut active = LivePty::spawn(
+                    &spec,
+                    login.clone(),
+                    login.provider,
+                    runner.size.get(),
+                    ClientIdentity::default(),
+                    None,
+                    false,
+                )
+                .unwrap();
+                active.child.wait().unwrap();
+                let facts = FloorFacts {
+                    cwd: &spec.cwd,
+                    ..Default::default()
+                };
+                let decision = fast_allow_for_oversight(
+                    Command,
+                    "cargo test",
+                    &facts,
+                    runner.session_oversight(&active),
+                );
+                assert_eq!(
+                    decision.is_some(),
+                    allowed,
+                    "{family:?} {:?} {first}",
+                    login.provider
+                );
+                assert_eq!(active.client_carry().model, active.launch.model);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hook_without_the_picked_model_cannot_weaken_terminal_checks() {
+        use vapor_proto::{dispatch::Started, home::Family};
+        let dir = tempfile::tempdir().unwrap();
+        let claude = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+        for (family, expected) in [
+            (Some(Family::Opus), ReviewRoute::Native),
+            (Some(Family::Sonnet), ReviewRoute::Terminal),
+            (None, ReviewRoute::Terminal),
+        ] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/fixture");
+            config.approvals.mode = crate::approvals::ApprovalMode::Auto;
+            config.native_auto_review = true;
+            config.started = family.map(|family| {
+                (
+                    dir.path().to_owned(),
+                    Started {
+                        family,
+                        effort: None,
+                    },
+                )
+            });
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            for first in [true, false] {
+                let (_, route) = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
+                assert_eq!(route, expected);
+            }
+        }
+    }
+
+    #[test]
     fn every_launch_names_the_model_the_session_was_started_with() {
         use vapor_proto::{dispatch::Started, home::Family};
         let dir = tempfile::tempdir().unwrap();
@@ -14761,6 +14818,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             config.approvals.mode = crate::approvals::ApprovalMode::Auto;
             config.native_auto_review = true;
             config.primer = false;
+            config
+                .extra_args
+                .push(if account.provider == ProviderKind::Claude {
+                    "--model=opus".into()
+                } else {
+                    "--model=gemini-4-neon".into()
+                });
             let control = SessionApproval::watched("wrapper", Arc::default());
             control.set_enabled(true);
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
@@ -17309,81 +17373,44 @@ esac
     }
 
     #[test]
-    fn resolve_session_oversight_respects_extra_args_precedence_and_local_providers() {
+    fn oversight_follows_the_last_model_option_and_fails_closed() {
         use vapor_core::approval::OversightLevel::{Elevated, Fast};
-
-        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-
-        // extra_args override config.model, and the LAST --model/-m wins.
+        let level = |args: &[&str]| {
+            let argv = args.iter().map(ToString::to_string).collect::<Vec<_>>();
+            model_oversight(model_argument(&argv))
+        };
+        assert_eq!(level(&["--model", "opus", "-m", "sonnet"]), Elevated);
         assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Claude,
-                ProviderKind::Claude,
-                None,
-                Some("opus"),
-                ModelTier::Standard,
-                &args(&["--model", "opus", "-m", "sonnet"]),
-            ),
-            Elevated
-        );
-        // Flags after `--` are prompt text, not model flags.
-        assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Claude,
-                ProviderKind::Claude,
-                None,
-                Some("opus"),
-                ModelTier::Standard,
-                &args(&["--", "--model", "sonnet", "--oss"]),
-            ),
+            level(&["--model=opus", "--", "--model", "sonnet", "--oss"]),
             Fast
         );
-        // Codex `-c model=...` and `-c model_provider=...` are respected.
+        assert_eq!(level(&["-m=sonnet"]), Elevated);
         assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Codex,
-                ProviderKind::Codex,
-                None,
-                Some("gpt-6.2-sol"),
-                ModelTier::Standard,
-                &args(&["-c", r#"model="gpt-6.1-terra""#]),
-            ),
+            level(&["--model=terra", "--prompt-interactive", "--model=astra"]),
             Elevated
         );
+        assert_eq!(level(&["-mgpt-6.2-sol"]), Fast);
         assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Codex,
-                ProviderKind::Codex,
-                None,
-                Some("gpt-6.2-sol"),
-                ModelTier::Standard,
-                &args(&["-c", "model_provider=ollama"]),
-            ),
+            level(&["-m", "sol", "-c", r#"model="gpt-6.1-terra""#]),
             Elevated
         );
-        // `-m=sonnet` form is handled.
+        assert_eq!(level(&["-m", "terra", "--config=model='sol'"]), Fast);
+        assert_eq!(level(&["-m", "sol", "-cmodel=terra"]), Elevated);
         assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Claude,
-                ProviderKind::Claude,
-                None,
-                Some("opus"),
-                ModelTier::Standard,
-                &args(&["-m=sonnet"]),
-            ),
+            level(&["-m", "sol", "-c", "model_provider=ollama"]),
             Elevated
         );
-        // Foreign provider swap does not apply original provider's extra_args.
-        assert_eq!(
-            resolve_session_oversight(
-                ProviderKind::Claude,
-                ProviderKind::Antigravity,
-                None,
-                Some("sonnet"),
-                ModelTier::Standard,
-                &args(&["--model", "sonnet"]),
-            ),
-            Fast
-        );
+        assert_eq!(level(&["--oss", "-m", "sol"]), Elevated);
+        assert_eq!(level(&["--model=gemini-4-neon-high"]), Fast);
+        assert_eq!(level(&["--model=gemini-helium-high"]), Elevated);
+        for tail in [
+            "--model=",
+            "--model",
+            "--config=model=''",
+            "--model=unknown",
+        ] {
+            assert_eq!(level(&["--model=opus", tail]), Elevated, "{tail}");
+        }
+        assert_eq!(level(&[]), Elevated);
     }
 }

@@ -118,6 +118,8 @@ pub(crate) struct ClientCarry {
     pub cwd: String,
     pub home: Option<String>,
     pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub explicit_id: Option<String>,
     pub native_id: Option<String>,
     pub collect: bool,
@@ -320,6 +322,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 home: Some("/tmp/home".into()),
                 started_at_ms: 5,
+                model: Some("gpt-6.1-terra".into()),
                 explicit_id: None,
                 native_id: Some("abc".into()),
                 collect: true,
@@ -338,6 +341,11 @@ mod tests {
         assert!(bytes.len() < MAX_MESSAGE);
         let back: Handover = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back.swap_epoch, 2);
+        assert_eq!(back.client.model, handover.client.model);
+        let mut older = serde_json::to_value(&handover.client).unwrap();
+        older.as_object_mut().unwrap().remove("model");
+        let client: ClientCarry = serde_json::from_value(older).unwrap();
+        assert!(client.model.is_none());
         assert_eq!(
             back.client.spec().env,
             [("HOME".into(), "/tmp/home".into())]
