@@ -368,7 +368,12 @@ sub add {
 # One frame is one unit, as in the installed clients.
 sub show { print encode_utf8("\e[?2026h$_[0]\e[?2026l") }
 
-sub now { return strftime('%Y-%m-%dT%H:%M:%S.000Z', gmtime) }
+# With milliseconds, as the clients write it. Vapor takes no row for this client's work that is
+# older than the client.
+sub now {
+    my $now = time;
+    return strftime('%Y-%m-%dT%H:%M:%S', gmtime $now) . sprintf '.%03dZ', ($now - int $now) * 1000;
+}
 
 sub contents {
     my ($path) = @_;
