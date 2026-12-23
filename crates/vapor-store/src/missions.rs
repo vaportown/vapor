@@ -1363,7 +1363,7 @@ impl VaporStore {
 /// words to a new pane's first prompt. Check the saved instruction in the
 /// transaction that queues or claims it.
 pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bool, String> {
-    let Some((id, _)) = key
+    let Some((id, event)) = key
         .strip_prefix("mission/")
         .and_then(|s| s.rsplit_once('/'))
     else {
@@ -1380,6 +1380,11 @@ pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bo
     let Ok(manager) = serde_json::from_str::<serde_json::Value>(manager_text(row, 0)) else {
         return Ok(false);
     };
+    // The one model notice goes only to the mission's own chat.
+    if event == "weaker" {
+        return Ok(manager["chat"]["weaker"].is_string()
+            && get(conn, id)?.chat.as_deref() == Some(session));
+    }
     Ok(manager["workers"].as_array().is_some_and(|workers| {
         workers.iter().any(|worker| {
             worker["stage"] == "open"
