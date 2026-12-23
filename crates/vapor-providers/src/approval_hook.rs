@@ -349,9 +349,10 @@ pub fn apply(
 }
 
 /// Returns whether a `--settings` JSON string contains only what Vapor itself puts there: its
-/// `PermissionRequest` hook, Ultra on or off, the folder of the memory, or several of these (and
-/// optionally `skipWorkflowUsageWarning: true`). None of them changes what a launch is billed as
-/// or which conversation it opens, so such a launch counts as one without settings.
+/// `PermissionRequest` hook, Ultra on or off, the folder of the memory, fast mode asked for in
+/// each session, or several of these (and optionally `skipWorkflowUsageWarning: true` and
+/// `autoContinueAtUsageLimit: false`). None of them changes what a launch is billed as or which
+/// conversation it opens, so such a launch counts as one without settings.
 pub fn is_vapor_claude_settings(raw: &str) -> bool {
     let Ok(obj) = serde_json::from_str::<Map<String, Value>>(raw) else {
         return false;
@@ -360,6 +361,8 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
     for (k, v) in &obj {
         match k.as_str() {
             "skipWorkflowUsageWarning" if v == &Value::Bool(true) => {}
+            "autoContinueAtUsageLimit" if v == &Value::Bool(false) => {}
+            "fastModePerSessionOptIn" if v == &Value::Bool(true) => from_vapor = true,
             "ultracode" if v.is_boolean() => from_vapor = true,
             // Where the first login keeps the project's memory.
             "autoMemoryDirectory" if v.is_string() => from_vapor = true,
@@ -533,6 +536,26 @@ mod tests {
             (r#"{"autoMemoryDirectory":["/a/memory"]}"#, false),
             (
                 r#"{"autoMemoryDirectory":"/a/memory","apiKeyHelper":"key"}"#,
+                false,
+            ),
+        ] {
+            assert_eq!(is_vapor_claude_settings(settings), counts, "{settings}");
+        }
+    }
+
+    #[test]
+    fn a_launch_that_asks_first_still_counts_as_one_without_settings() {
+        for (settings, counts) in [
+            (r#"{"fastModePerSessionOptIn":true}"#, true),
+            (
+                r#"{"autoContinueAtUsageLimit":false,"fastModePerSessionOptIn":true}"#,
+                true,
+            ),
+            // These would pay, or go on, without the person.
+            (r#"{"fastModePerSessionOptIn":false}"#, false),
+            (r#"{"fastMode":true,"fastModePerSessionOptIn":true}"#, false),
+            (
+                r#"{"autoContinueAtUsageLimit":true,"fastModePerSessionOptIn":true}"#,
                 false,
             ),
         ] {

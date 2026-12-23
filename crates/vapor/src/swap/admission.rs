@@ -79,10 +79,12 @@ impl LivePty {
     ) -> bool {
         let quiet = now.duration_since(self.last_output);
         if let Some(key) = answerer.observe(now, question, quiet, false, &self.modes) {
-            if !matches!(self.send_keys_if(key, || true), Ok(true)) {
-                answerer.key_withheld();
-            } else if key == b"\r" {
-                self.pressed_enter();
+            let mut unread = false;
+            match self.send_keys_or_defer(key, || true, || unread = true) {
+                Ok(true) if key == b"\r" => self.pressed_enter(),
+                Ok(true) => {}
+                _ if unread => answerer.key_deferred_for_output(),
+                _ => answerer.key_withheld(),
             }
         }
         question.is_some() && answerer.answering(now)
@@ -112,7 +114,6 @@ pub(super) fn wait_for_replacement_admission(
     let (mut drew, mut ended) = (None, None);
     let mut view = ScreenView::default();
     let mut last = Instant::now();
-    let admitted_policy = gate.current();
     let mut starting = true;
     let mut pending_output = None;
     let mut switching = settings::Watch::default();
@@ -210,17 +211,23 @@ pub(super) fn wait_for_replacement_admission(
         if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
             continue;
         }
-        let permitted = gate.if_current(admitted_policy, || {
+        let policy = gate.current();
+        let added = gate.if_current(policy, || {
             rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
             rep.answer_copy(now, view.account_copy.as_ref(), None);
+            rep.answer_added(now, None)
         });
         // No person can answer on the hidden terminal. Wait for a redraw
         // after Enter and consume any newer output before giving up.
-        let cannot_answer_folder = view.folder_question.is_some()
+        let cannot_answer_folder = policy.known
+            && view.folder_question.is_some()
             && !answerer.engaged()
             && !answerer.answered()
             && rep.output_current();
-        if (permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()))
+        // Only the person turns answers off. While the service is away, the question waits.
+        let refused = policy.setting() == Some(false)
+            && (view.folder_question.is_some() || view.account_copy.is_some());
+        if refused
             || cannot_answer_folder
             || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
         {
@@ -230,6 +237,9 @@ pub(super) fn wait_for_replacement_admission(
             } else {
                 AdmissionResult::TimedOut
             };
+        }
+        if added == Some(true) {
+            continue;
         }
         // The conversation goes on, however long it is.
         let question = vapor_vt::read_resume_question(&rep.screen);

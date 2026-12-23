@@ -10,7 +10,7 @@
 use crate::approvals::normalize_lexical;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use vapor_store::locks::{Mutex, MutexGuard};
 
 /// More requests than this rarely wait at once. A forgotten reason costs one line.
 const MOST: usize = 256;

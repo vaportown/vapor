@@ -334,6 +334,15 @@ pub(crate) fn before(folder: &Path, place: &Path) -> PathBuf {
     target.unwrap_or(kept)
 }
 
+/// Whether a login of Claude Code has to keep its own settings. `None` while somebody writes them
+/// or has made a mistake in them.
+pub fn keeps_settings(client: ProviderKind, folder: &Path, from: &Path) -> Option<bool> {
+    let login = Login::new(client, folder, from);
+    let is_one = login.is_same() || client != ProviderKind::Claude;
+    let usable = is_one || login.usable(Path::new("settings.json")).ok()?;
+    Some(!usable)
+}
+
 /// What the login in `folder` has of its own. A login that shares can have something, too, when
 /// a client or the person put a file in place of a link.
 pub fn own(client: ProviderKind, folder: &Path, from: &Path) -> Own {

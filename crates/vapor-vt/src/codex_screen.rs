@@ -15,10 +15,10 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    contains_ci, display_width, ends_with_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter,
-    hint_eq_clauses, is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option,
-    norm_char, split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame,
-    strip_prefix_ci, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
+    contains_ci, ends_with_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
+    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char,
+    split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci,
+    strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm, text_width,
 };
 
 const HEADING: &str = "Folder access";
@@ -331,6 +331,37 @@ fn status_footer(text: &str, after_model: bool) -> bool {
         })
 }
 
+/// How many rows under the model go on with the folder's path. Codex breaks it after a slash or a
+/// hyphen, as often as it has to.
+fn path_rows(below: &[String], model: usize) -> usize {
+    let mut clauses = crate::rows::hint_clauses(strip_box_frame(&below[model]));
+    let mut above = clauses.nth(1).unwrap_or_default();
+    if !above.starts_with(['~', '/']) || clauses.next().is_some() {
+        return 0;
+    }
+    let is_part = |part: &str| {
+        let whole = part.strip_suffix('/').unwrap_or(part);
+        menu_option(part).is_none()
+            && !is_dialog_hint(part)
+            && whole
+                .split('/')
+                .all(|name| !matches!(name, "" | "." | ".."))
+            && whole
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+    };
+    let mut rows = 0;
+    for line in &below[model + 1..] {
+        let part = line.strip_prefix(INDENT).unwrap_or_default().trim_end();
+        if !above.ends_with(['/', '-']) || !is_part(part) {
+            break;
+        }
+        above = part;
+        rows += 1;
+    }
+    rows
+}
+
 /// A title or directory can wrap below the model even without the shortcut
 /// row. An isolated badge or ellipsis needs the rule and shortcuts as well.
 fn wrapped_model_footer(
@@ -340,11 +371,16 @@ fn wrapped_model_footer(
     columns: Option<usize>,
 ) -> bool {
     let Some(model) = model_at else { return false };
-    if model == 0 || index != model + 1 {
+    if model == 0 || index <= model {
+        return false;
+    }
+    let path = path_rows(below, model);
+    let last = model + path.max(1);
+    if index > last {
         return false;
     }
     let ruled = is_decorative(&below[model - 1]);
-    let next = below.get(index + 1);
+    let next = below.get(last + 1);
     if (!ruled && !is_blank(&below[model - 1]))
         || next.is_some_and(|line| {
             let row = strip_box_frame(line);
@@ -352,6 +388,9 @@ fn wrapped_model_footer(
         })
     {
         return false;
+    }
+    if path > 0 {
+        return true;
     }
     let Some(title) = below[index].strip_prefix(INDENT) else {
         return false;
@@ -378,35 +417,27 @@ fn wrapped_model_footer(
     if !path.starts_with(['~', '/']) {
         return false;
     }
-    if let Some(start) = clauses.next() {
-        // In a single pane a session title can wrap without a Main badge.
-        // Require a known hint below it and an actual word break at the
-        // right margin. An extra row under a short model is not a title.
-        if let (Some(width), Some(keys), Some(word)) =
-            (columns, next, title.split_whitespace().next())
-            && (shortcut_footer(keys.trim(), false) || draft_footer(keys.trim(), true))
-            && clauses.next().is_none()
-            && start != "Main"
-            && !title.contains(is_hint_separator)
-        {
-            let used = crate::rows::text_width(below[model].trim_end());
-            if used <= width && used + 1 + crate::rows::text_width(word) > width.saturating_sub(1) {
-                return true;
-            }
+    let Some(start) = clauses.next() else {
+        return false;
+    };
+    // In a single pane a session title can wrap without a Main badge.
+    // Require a known hint below it and an actual word break at the
+    // right margin. An extra row under a short model is not a title.
+    if let (Some(width), Some(keys), Some(word)) = (columns, next, title.split_whitespace().next())
+        && (shortcut_footer(keys.trim(), false) || draft_footer(keys.trim(), true))
+        && clauses.next().is_none()
+        && start != "Main"
+        && !title.contains(is_hint_separator)
+    {
+        let used = crate::rows::text_width(below[model].trim_end());
+        if used <= width && used + 1 + crate::rows::text_width(word) > width.saturating_sub(1) {
+            return true;
         }
-        return title
-            .strip_suffix(" · Main [default]")
-            .or_else(|| title.strip_suffix(" · Main"))
-            .is_some_and(|prefix| !prefix.trim().is_empty());
     }
-    path.ends_with('/')
-        && !title.contains(char::is_whitespace)
-        && title
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | ".."))
-        && title
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+    title
+        .strip_suffix(" · Main [default]")
+        .or_else(|| title.strip_suffix(" · Main"))
+        .is_some_and(|prefix| !prefix.trim().is_empty())
 }
 
 /// The editor at the bottom of a Codex screen.
@@ -437,8 +468,8 @@ const PLACEHOLDERS: [&str; 3] = [
 
 /// One of the client's placeholders for an empty editor.
 ///
-/// A placeholder in other words reads as a draft: nothing but its dim ink, which the grid
-/// does not keep, tells the two apart.
+/// A placeholder in other words reads as a draft: nothing but its dim ink, which this reader
+/// doesn't look at, tells the two apart.
 fn empty_prompt(prompt: &str) -> bool {
     let Some(rest) = prompt.strip_prefix(PROMPTS) else {
         return false;
@@ -1310,11 +1341,7 @@ pub(crate) fn pane_has_dialog(lines: &[String]) -> bool {
         || crate::read_approval_request_lines(
             crate::ProviderKind::Codex,
             lines,
-            lines
-                .iter()
-                .map(|line| line.chars().map(display_width).sum::<usize>())
-                .max()
-                .unwrap_or(0),
+            lines.iter().map(|line| text_width(line)).max().unwrap_or(0),
         )
         .is_some()
 }
@@ -1507,28 +1534,20 @@ fn limit_advice(lines: &[String]) -> Option<Reading> {
     })
 }
 
-/// Splits `line` at an interior `│` divider located at character column `col` or display
-/// width `col`, tolerating rows drawn either sequentially or via `CSI row;col H` across wide
-/// glyphs.
+/// Each `│` of `line`, with its place in the text and its column.
+fn dividers(line: &str) -> impl Iterator<Item = (usize, usize)> {
+    line.match_indices('│')
+        .map(move |(at, _)| (at, text_width(&line[..at])))
+}
+
+/// Splits `line` at the `│` in column `col`, which is not its first one.
 fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
     if line.starts_with('│') {
         return None;
     }
-    let mut chars = 0usize;
-    let mut width = 0usize;
-    for (byte_idx, ch) in line.char_indices() {
-        if ch == '│' && (chars == col || width == col) {
-            let left = line[..byte_idx].trim_end();
-            let right = line[byte_idx + ch.len_utf8()..].trim_end();
-            return Some((left, right));
-        }
-        chars += 1;
-        width += display_width(ch);
-        if chars > col && width > col {
-            break;
-        }
-    }
-    None
+    let (at, _) = dividers(line).find(|(_, column)| *column == col)?;
+    let right = &line[at + '│'.len_utf8()..];
+    Some((line[..at].trim_end(), right.trim_end()))
 }
 
 /// Shell output can remain above the tab bar with --no-alt-screen.
@@ -1554,10 +1573,9 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     let side = &mut lines[top..=last];
     // A question can contain │ in its title. Require a divider on every
     // row, even when neither pane's wrapped status fits the editor parser.
-    if let Some(col) = divider_columns(&side[0])
-        .into_iter()
-        .find(|&col| side.iter().all(|row| split_at_divider(row, col).is_some()))
-    {
+    let divider = divider_columns(&side[0])
+        .find(|&col| side.iter().all(|row| split_at_divider(row, col).is_some()));
+    if let Some(col) = divider {
         for row in side.iter_mut() {
             *row = split_at_divider(row, col)?.1.to_owned();
         }
@@ -1576,21 +1594,10 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     Some(body[start..end].to_vec())
 }
 
-fn divider_columns(row: &str) -> Vec<usize> {
-    let mut candidates = Vec::new();
-    let mut width = 0usize;
-    for (chars, ch) in row.chars().enumerate() {
-        if ch == '│' {
-            if chars >= 8 && !candidates.contains(&chars) {
-                candidates.push(chars);
-            }
-            if width >= 8 && !candidates.contains(&width) {
-                candidates.push(width);
-            }
-        }
-        width += display_width(ch);
-    }
-    candidates
+fn divider_columns(row: &str) -> impl Iterator<Item = usize> {
+    dividers(row)
+        .map(|(_, column)| column)
+        .filter(|column| *column >= 8)
 }
 
 /// Projects Codex's side-by-side agent split (`⌃/ for side`) into its left (Main) and right
@@ -2834,6 +2841,10 @@ mod tests {
             path.replace("demo/core", "../"),
             path.replace("demo/core", "› yes"),
             path.replace("projects/", "projects"),
+            path.replace("demo/core", "demo/\n  my notes"),
+            path.replace("demo/core", "demo/core\n  more"),
+            path.replace("demo/core", "demo-\n  › yes"),
+            path.replace("demo/core", "demo-\n  yes"),
             format!("{path}\n  Enter to confirm"),
             format!("{title}\n  1. Allow"),
         ] {
@@ -2851,7 +2862,7 @@ mod tests {
 
     #[test]
     fn wrapped_main_badge_requires_the_complete_codex_footer() {
-        use crate::{CodexState, ProviderKind, VtScreen, classify_codex, prompt_echo};
+        use crate::{CodexState, PromptEcho, ProviderKind, VtScreen, classify_codex, prompt_echo};
 
         let rule = "─".repeat(80);
         let frame = [
@@ -2903,10 +2914,12 @@ mod tests {
             80,
         );
         assert_eq!(classify_codex(&hidden), CodexState::Unknown);
-        assert_eq!(
-            prompt_echo(ProviderKind::Codex, &hidden, &"x".repeat(4777)),
-            None
-        );
+        for (count, echo) in [(4777, Some(PromptEcho::Complete)), (4776, None)] {
+            assert_eq!(
+                prompt_echo(ProviderKind::Codex, &hidden, &"x".repeat(count)),
+                echo
+            );
+        }
     }
 
     #[test]

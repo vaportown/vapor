@@ -27,6 +27,7 @@ def alone(name, root, programs, out):
         JOURNEYS[name](home)
         if not name.startswith("update"):  # The version before this one did that, and there its programs still run.
             home.none_killed()
+            home.none_panicked()
     except Skip as e:
         home.end()
         print(e, flush=True)
@@ -59,7 +60,9 @@ def together(names, programs, out):
             name, root = names.pop(0), Path(tempfile.mkdtemp(prefix=PREFIX, dir=TMP))
             (out / name).mkdir(parents=True, exist_ok=True)
             with open(out / name / "steps.txt", "w") as steps:
+                # Each has ten ports of its own. Another journey could take one while its server starts again.
                 program = subprocess.Popen([sys.executable, __file__, "--home", root, "--bins", programs, "--out", out / name, name],
+                                           env={**os.environ, "VAPOR_TRIAL_PORT": str(20_000 + 10 * len(names))},
                                            stdin=subprocess.DEVNULL, stdout=steps, stderr=steps, start_new_session=True)
             running[name] = program, root, time.monotonic()
         time.sleep(0.1)

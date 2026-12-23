@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=3` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=4` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 /// Raise this when an earlier screen could not read a new feed, and in each release that changes
 /// the screen: one that is open changes to the new program only when the daemon refuses its format.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 pub const FEED: &str = "/v1/home/feed";
 pub const ACT: &str = "/v1/home/act";
 /// A request may name the process that sends it, so that the daemon needn't search all of
@@ -1012,7 +1012,7 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientUse {
     pub client: Client,
-    /// The same forecast as for all logins, from this client's alone.
+    /// The forecast for the logins of this client, with the work that moves there.
     pub outlook: Outlook,
     /// Percent left. 100 is a full week on every login that can take work.
     #[serde(default, skip_serializing_if = "Option::is_none")]

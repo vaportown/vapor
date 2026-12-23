@@ -10,9 +10,9 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use vapor_proto::home::Sight;
 use vapor_providers::recent::Doing;
+use vapor_store::locks::Mutex;
 
 /// By the name that the wrapper has for its session. Nothing is here for an empty sight.
 #[derive(Debug, Default)]
@@ -41,7 +41,7 @@ pub(crate) async fn sight(
 }
 
 impl Sights {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Seen>> {
+    fn lock(&self) -> vapor_store::locks::MutexGuard<'_, HashMap<String, Seen>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 

@@ -20,7 +20,7 @@
 
 mod limit;
 
-pub use limit::{FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
+pub use limit::{Count, FUEL, Full, Held, Week, grouped, unclear, weekday, whole};
 
 use crate::messaging::max_inbox_text_chars;
 use crate::secrets::redact_secrets;
@@ -366,6 +366,8 @@ pub struct Seen {
     pub usual: Family,
     /// Absent until Vapor has counted what the mission used.
     pub week: Option<Week>,
+    /// Vapor has tried to count for minutes and couldn't.
+    pub count_fails: bool,
 }
 
 /// Where the next turn of the manager could run.
@@ -1194,7 +1196,7 @@ impl<'a> View<'a> {
             ..
         } = self;
         let may_open = mission.status == Status::Active && self.seen.rex;
-        let new_work = manager.limit.full.is_none() && !self.uncounted();
+        let new_work = manager.limit.full.is_none() && !self.uncounted(manager);
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
@@ -1704,7 +1706,7 @@ impl<'a> Work<'a> {
     fn tell(&mut self, i: usize, session: &SeenSession) {
         let now = self.view.now;
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
-        let ready = self.active() && !self.view.uncounted();
+        let ready = self.active() && !self.view.uncounted(&self.step.manager);
         let ready = ready && self.view.folder_free(&self.step.manager.workers, i);
         let manager = &mut self.step.manager;
         let ready = ready && manager.limit.full.is_none();
@@ -1921,8 +1923,9 @@ impl<'a> Work<'a> {
 
     /// Opens a pane for every worker that waits, as long as there are places.
     fn start_workers(&mut self) {
-        let full = self.step.manager.limit.full.is_some() || self.view.uncounted();
-        if !self.view.seen.rex || full {
+        let manager = &self.step.manager;
+        let held = manager.limit.full.is_some() || self.view.uncounted(manager);
+        if !self.view.seen.rex || held {
             return;
         }
         loop {
@@ -2344,7 +2347,7 @@ impl<'a> Work<'a> {
             }
             // Only the rules that asked these questions can take them back.
             Act::Ask { key, .. } | Act::Withdraw { key }
-                if [FAILING, GROUP, limit::LIMIT].contains(&key.as_str())
+                if [FAILING, GROUP, limit::LIMIT, limit::COUNT].contains(&key.as_str())
                     || key.starts_with(SESSION_FAILURE) =>
             {
                 return Err(format!("Use another key than {key}."));

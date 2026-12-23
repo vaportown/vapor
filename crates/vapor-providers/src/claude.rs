@@ -188,6 +188,16 @@ pub fn resumed_conversation(args: &[String]) -> Option<(usize, String)> {
     resume_source(args)
 }
 
+/// Whether a Claude command line opens the client's own list of conversations. What follows
+/// `--resume` or `-r` then is no ID, but words to look for.
+pub fn opens_its_list(args: &[String]) -> bool {
+    let options = options(args);
+    let named = |arg: &String| matches!(arg.split('=').next(), Some("--resume" | "-r"));
+    options.iter().any(named)
+        && resume_source(args).is_none()
+        && !options.iter().any(|arg| arg == "--fork-session")
+}
+
 /// The conversation a Claude command line forks (`--resume <id> --fork-session`), with the
 /// index of the argument that holds the id. The client reads it and writes the fork under
 /// a new id.
@@ -2651,6 +2661,26 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_without_an_id_opens_the_clients_own_list() {
+        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let named = format!("--resume={id}");
+        for (line, list) in [
+            (&["--resume"][..], true),
+            (&["--model", "opus", "-r"], true),
+            (&["-r", "export"], true),
+            (&["--resume=export"], true),
+            (&["--resume", id], false),
+            (&[named.as_str()], false),
+            (&["--resume", "--fork-session"], false),
+            (&["--continue"], false),
+            (&["--", "--resume"], false),
+        ] {
+            let args: Vec<String> = line.iter().map(|&arg| arg.to_owned()).collect();
+            assert_eq!(opens_its_list(&args), list, "{line:?}");
+        }
+    }
+
+    #[test]
     fn a_resumed_conversation_is_found_and_replaced_in_its_own_spelling() {
         let id = "0f8e6c1a-1111-4222-8333-444455556666";
         let branch = "0f8e6c1a-9999-4222-8333-444455556666";
@@ -3100,9 +3130,13 @@ mod tests {
         );
         let all = format!("{first}{last}");
         write_at(&conversation_path(&src, cwd, id), &all, 4_000);
-        write_at(&placed, &format!("{first}{{\"type\":\"mode\"}}\n"), 5_000);
-        place_conversation(&src, &dst, cwd, id, 78).unwrap();
-        assert_eq!(fs::read_to_string(&placed).unwrap(), all);
+        let refusal = said("2026-12-23T10:00:00.000Z").replace("user", "assistant");
+        let refusal = refusal.replace('}', r#","isApiErrorMessage":true}"#);
+        for (now, own) in [(78, "{\"type\":\"mode\"}\n"), (79, &refusal)] {
+            write_at(&placed, &format!("{first}{own}"), 5_000);
+            place_conversation(&src, &dst, cwd, id, now).unwrap();
+            assert_eq!(fs::read_to_string(&placed).unwrap(), all, "{own}");
+        }
     }
 
     /// Some people let several logins share their conversations: `projects` is a link there.

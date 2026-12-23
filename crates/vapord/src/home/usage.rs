@@ -15,7 +15,6 @@ use crate::state::DaemonState;
 use rows::Facts;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use vapor_core::missions::manager_model;
 use vapor_core::ranking::{
     account_limit_until, for_new_work, leaves_reserve, lifts_at, limit_is_a_guess, per_token,
@@ -33,6 +32,7 @@ use vapor_proto::{
 };
 use vapor_providers::model_cache;
 use vapor_store::VaporStore;
+use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_store::missions::Managed;
 
 /// The history that the speeds and the forecast look at.
@@ -251,14 +251,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let db = state.vapor_store().map_err(|e| e.to_string());
             let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK), now));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
-            let said = last.as_ref().map(|last| last.usage.outlook);
-            usage.outlook = steady(said, usage.outlook, now);
-            for new in &mut usage.clients {
-                let mut before = last.iter().flat_map(|last| &last.usage.clients);
-                let said = before.find(|old| old.client == new.client);
-                new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
-            }
-            facts.end_together(&mut usage);
+            keep_times(last.as_ref().map(|last| &last.usage), &mut usage, now);
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {
@@ -288,6 +281,22 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
         }
     };
     shown.insert(last).usage.clone()
+}
+
+/// Keeps each time that the screen shows, until it has moved by enough. Once every login is
+/// empty, those of each client are, so the time of a client never passes that of all.
+fn keep_times(last: Option<&Usage>, usage: &mut Usage, now: Secs) {
+    usage.outlook = steady(last.map(|last| last.outlook), usage.outlook, now);
+    for new in &mut usage.clients {
+        let mut before = last.into_iter().flat_map(|last| &last.clients);
+        let said = before.find(|old| old.client == new.client);
+        new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
+        if let (Outlook::Depleted { at, .. }, Outlook::Depleted { at: end, .. }) =
+            (&mut new.outlook, usage.outlook)
+        {
+            *at = (*at).min(end);
+        }
+    }
 }
 
 /// Whether no login has room, so that everything which waits for usage goes on at one reset.
@@ -504,6 +513,7 @@ pub(crate) async fn manager_limit(state: &DaemonState, login: &AccountId, model:
 mod tests {
     use super::*;
     use vapor_core::ranking::hold_readiness;
+    use vapor_proto::home::{Client, ClientUse};
     use vapor_proto::{
         AcquireLeaseRequest, BasisPoints, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
     };
@@ -538,6 +548,37 @@ mod tests {
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
         room_for_manager(rows, &HostId("here".into()), &avoid, true, 0, NOW)
+    }
+
+    // [usage.line]
+    #[test]
+    fn the_time_that_a_client_keeps_never_passes_that_of_all_logins() {
+        let usage = |all, codex| {
+            let depleted = |quarters: u64| Outlook::Depleted {
+                at: NOW + quarters * 900,
+                resets: None,
+                to_claim: 0,
+            };
+            Usage {
+                outlook: depleted(all),
+                logins: Vec::new(),
+                clients: vec![ClientUse {
+                    client: Client::Codex,
+                    outlook: depleted(codex),
+                    left: Some(50),
+                    next: None,
+                }],
+                curve: None,
+            }
+        };
+        let shown = usage(80, 64);
+        let next = |mut new| {
+            keep_times(Some(&shown), &mut new, NOW);
+            new
+        };
+        assert_eq!(next(usage(76, 60)), shown, "both moved by little");
+        // By itself, the client would keep its 64.
+        assert_eq!(next(usage(60, 58)), usage(60, 60));
     }
 
     // Finding 2. [usage.forecast]

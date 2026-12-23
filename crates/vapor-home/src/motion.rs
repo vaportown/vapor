@@ -1,7 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Small motion: the sign of whatever works, and the ring around a new start.
+//! Small motion: the sign of whatever works, the ring around a new start, and the light behind
+//! words that have just changed.
 
 use crate::pictures::{Image, transmit};
 use crate::theme::Rgb;
@@ -11,6 +12,13 @@ use std::fmt::Write;
 pub struct Film {
     pub each: u16,
     pub frames: Vec<Image>,
+}
+
+impl Film {
+    /// How long it plays, in milliseconds.
+    pub fn long(&self) -> u64 {
+        u64::from(self.each) * self.frames.len() as u64
+    }
 }
 
 /// Sends the frames under this number, and the terminal plays them once by itself. The picture
@@ -39,7 +47,7 @@ pub fn sign(step: usize, row: u16) -> char {
 }
 
 /// How long the ripple of a new session takes, in milliseconds.
-pub const RIPPLE: u16 = 440;
+const RIPPLE: u16 = 440;
 const RINGS: u16 = 11;
 /// How far it goes, in cells to the left and right.
 pub const REACH: u16 = 26;
@@ -72,6 +80,21 @@ pub fn ripple(color: Rgb, area: (u16, u16), from: (u16, u16)) -> Film {
     Film {
         each: RIPPLE / RINGS,
         frames: (1..=RINGS).map(frame).collect(),
+    }
+}
+
+/// A light behind words of this many cells. It is there at once and fades, and the last frame is
+/// empty.
+pub fn flash(color: Rgb, cells: u16) -> Film {
+    const FADES: u16 = 9;
+    let size = [cells * COARSE.0, COARSE.1].map(u32::from);
+    let frame = |step: u16| {
+        let light = 0.4 * f32::from(FADES - step) / f32::from(FADES);
+        Image::paint((size[0], size[1]), |_, _| vec![(color, light)])
+    };
+    Film {
+        each: 40,
+        frames: (0..=FADES).map(frame).collect(),
     }
 }
 
@@ -118,5 +141,17 @@ mod tests {
             "plays once"
         );
         assert!(out.len() < 24_000, "{} bytes", out.len());
+    }
+
+    #[test]
+    fn a_flash_is_there_at_once_and_fades() {
+        let film = flash(Rgb([232, 93, 42]), 10);
+        let light: Vec<_> = film.frames.iter().map(strongest).collect();
+        assert!(light[0] > 0.3 && light[light.len() - 1] < 0.01, "{light:?}");
+        assert!(light.windows(2).all(|pair| pair[1] < pair[0]), "{light:?}");
+        assert!(film.long() <= 400);
+        let mut out = String::new();
+        play(&mut out, 7, &film);
+        assert!(out.len() < 3_000, "{} bytes", out.len());
     }
 }

@@ -28,7 +28,8 @@ fn first(home: Home) -> Saved {
 }
 
 /// A key, up to the bytes for the terminal, with 500 sessions, a full field, and 50,000 files.
-/// `[speed]` in a commit's message runs it in a release build.
+/// The loop also compares what is saved before a key and after it. `[speed]` in a commit's
+/// message runs it in a release build.
 #[test]
 #[ignore = "measures time"]
 fn a_key_takes_under_eight_milliseconds() {
@@ -70,9 +71,11 @@ fn a_key_takes_under_eight_milliseconds() {
         let mut press = |key| {
             ms += 1_000;
             let start = Instant::now();
+            let before = screen.saved_parts();
             screen.input(Input::Key(key), ms);
+            let changed = screen.saved_parts() != before;
             let bytes = painter.draw(screen.frame(), 87, ms);
-            std::hint::black_box(bytes);
+            std::hint::black_box((bytes, changed));
             start.elapsed()
         };
         for key in keys(before) {
@@ -387,11 +390,11 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1_000))]
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
     /// Now and then the few walks above miss something, and somebody else finds it.
     #[test]
     #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
-    fn no_word_gets_lost_on_a_thousand_walks(acts in walk()) {
+    fn no_word_gets_lost_on_thousands_of_walks(acts in walk()) {
         every_word_stays(acts)?;
     }
 }

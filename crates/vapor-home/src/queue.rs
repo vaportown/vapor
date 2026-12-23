@@ -429,8 +429,8 @@ fn page(cx: &Cx) -> usize {
     usize::from(cx.rows).saturating_sub(5).max(1)
 }
 
-/// What an item is. Each sign says one thing.
-fn sign(need: &Need) -> Piece {
+/// What an item is. Each sign says one thing, and its session has the same one.
+pub(crate) fn sign(need: &Need) -> Piece {
     let (tone, sign) = match need.kind {
         _ if need.failed => (Tone::NeedsYou, "✗"),
         NeedKind::Permission if need.care => (Tone::NeedsYou, "!"),
@@ -441,6 +441,13 @@ fn sign(need: &Need) -> Piece {
         NeedKind::Review => (Tone::Good, "✓"),
     };
     Piece::new(tone, sign)
+}
+
+/// Whether an agent waits for the answer. Finished work and an empty login are in the queue as
+/// well, and can come first there.
+pub(crate) const fn stops(need: &Need) -> bool {
+    use NeedKind::{Permission, Question, SignIn};
+    matches!(need.kind, Permission | Question | SignIn)
 }
 
 /// The same in words, and in fewer letters.
@@ -455,7 +462,7 @@ const fn name(kind: NeedKind) -> (&'static str, &'static str) {
 }
 
 /// The same for the foot, which has more room.
-const fn called(need: &Need) -> &'static str {
+pub(crate) const fn called(need: &Need) -> &'static str {
     match need.kind {
         _ if need.failed => "Problem",
         NeedKind::Permission if need.care => "High-risk permission",
@@ -711,12 +718,8 @@ impl Queue {
     /// about a download.
     fn sends_spoken(&self, tap: &Tap, home: &Home, cx: &Cx) -> Option<usize> {
         let send = |need: &&Need| self.hears(need) && tap.0 == target(Choice::Send, need);
-        let asks = self
-            .voice
-            .now()
-            .is_some_and(|now| now.state == State::Asking);
         let items = self.items(home, &under(cx));
-        items.iter().position(send).filter(|_| !asks)
+        items.iter().position(send).filter(|_| !self.asks())
     }
 
     /// Ends the recording, because the person goes on in another way. The words stay.
@@ -910,6 +913,21 @@ impl Queue {
             .is_none_or(|row| row == shown.text.len())
     }
 
+    /// Enter sends what the person wrote or said, and the last row says so.
+    fn is_on_words(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
+        let words = match shown.choice() {
+            Some(Choice::Write) => self.writing,
+            choice => choice == Some(Choice::Send),
+        };
+        words && self.can_choose(shown, cx)
+    }
+
+    /// Enter is a yes to a download, which has nothing to do with the request.
+    fn asks(&self) -> bool {
+        let now = self.voice.now();
+        now.is_some_and(|now| now.state == State::Asking)
+    }
+
     /// The first row that was never in view, while the person reads a request by itself.
     fn unread(&self, shown: &Shown<'_>, cx: &Cx) -> Option<usize> {
         self.page?;
@@ -972,7 +990,8 @@ impl Queue {
                 };
                 let fits = all.height(home, cx) <= usize::from(cx.rows);
                 self.page = Some((if fits { shown.text.len() } else { 0 }, cx.width));
-                self.on = None;
+                // Someone who has words in the field comes back to them.
+                self.on = self.writing.then_some(Choice::Write);
             }
             Choice::Answer(n) if ticks(need, n) => {
                 let ticked = self.ticked.entry(version(need)).or_default();
@@ -1364,7 +1383,9 @@ impl Part for Queue {
                     cancel,
                     enter: send,
                 };
-                self.voice.keys(&now, "↵", "send", taps)
+                let sends = self.voice.sends() || self.is_on_words(&shown, cx);
+                let does = if sends { "send" } else { "show all" };
+                self.voice.keys(&now, "↵", does, taps)
             }
             None if self.writing && self.voice.hears() => {
                 let key = dim("F2 voice").or(1, "F2").tap(speak);
@@ -1494,8 +1515,18 @@ impl Part for Queue {
                 return Did::Pass;
             }
             let moves = sends && matches!(key.code, Code::Up | Code::Down);
+            // The last words can be on their way while another answer has the highlight, or only
+            // the start of the request fits by now.
+            let shown = self.shown(need, home, cx);
+            let other = key == Key::plain(Code::Enter)
+                && !sends
+                && !self.asks()
+                && !self.is_on_words(&shown, cx);
+            if other {
+                self.stop();
+            }
             let field = self.written.entry(version(need)).or_default();
-            if !moves && self.voice.key(key, field) {
+            if !moves && !other && self.voice.key(key, field) {
                 if !self.voice.is_open() {
                     self.spoken = None;
                 }
@@ -1593,6 +1624,7 @@ impl Part for Queue {
             if !self.is_at(self.items(home, &under(cx))[index]) {
                 self.stand(index, home, &under(cx));
             }
+            self.on = Some(Choice::Send);
             return self.key(Key::plain(Code::Enter), home, cx);
         }
         self.stop();

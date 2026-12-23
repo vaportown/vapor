@@ -2236,6 +2236,7 @@ async fn run_provider(
     config.auto_approve_folder = autopilot.approve_folder;
     config.auto_continue = autopilot.continue_turns;
     config.auto_followup &= autopilot.followup_turns;
+    config.mission = mission.is_some();
     config.primer = autopilot.primer;
     let auto_review_scope = if attach_task_id.is_some() {
         LaunchAutoReviewScope::Task {

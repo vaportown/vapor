@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use std::sync::Arc;
-use vapor_core::missions::{Manager, Stage, Worker as Hired, for_a_model, model_for, shown};
+use vapor_core::missions::{Count, Manager, Stage, Worker as Hired, for_a_model, model_for, shown};
 use vapor_core::naming::title_from_intent;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
@@ -134,7 +134,8 @@ fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager
             let now = DaemonState::now_secs();
             full.words(now, vapor_os::terminal::utc_offset(now).unwrap_or(0))
         });
-        for why in weaker.into_iter().chain(full) {
+        let count = manager.limit.count.words().map(str::to_owned);
+        for why in weaker.into_iter().chain(full).chain(count) {
             let line = format!("{why} {}", mission.status_line);
             mission.to_mut().status_line = line.trim_end().into();
         }
@@ -218,6 +219,7 @@ fn waits(
         Stage::Open | Stage::Ended { .. } => None,
         Stage::Queued if mission.status != Status::Active => Some("waits".into()),
         Stage::Queued if manager.limit.full.is_some() => Some("waits for the limit".into()),
+        Stage::Queued if manager.limit.count == Count::Fails => Some("waits for the count".into()),
         // The log says why.
         Stage::Queued | Stage::Opening { asked: false, .. } if worker.silent => {
             Some("can't start yet".into())

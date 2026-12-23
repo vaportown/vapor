@@ -570,6 +570,14 @@ impl PoolLedger {
         Some(account.clone())
     }
 
+    /// Takes over what this copy of a login says about sharing.
+    pub fn copy_account_sharing(&mut self, copy: &AccountRecord) -> Option<AccountRecord> {
+        let (_, account) = self.accounts.get_mut(&copy.id)?;
+        account.set_sharing(copy.sharing());
+        account.hide_sharing(copy.hides_sharing());
+        Some(account.clone())
+    }
+
     /// Removes an account from the ledger.
     ///
     /// - Returns `Err(RemoveAccountError::NotFound)` if `id` does not exist.

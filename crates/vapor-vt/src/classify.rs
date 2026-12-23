@@ -80,10 +80,21 @@ pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassificati
     }
     classify_lines(
         provider,
-        &screen.visible_lines(),
+        &client_rows(provider, screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
+}
+
+/// The visible rows as the readers of a client's state take them: without the words that Claude
+/// Code itself puts into an empty editor, such as its suggestion for the next prompt. Rows alone
+/// don't show whose words they are.
+#[must_use]
+pub fn client_rows(provider: ProviderKind, screen: &VtScreen) -> Vec<String> {
+    match provider {
+        ProviderKind::ClaudeCode => claude_screen::rows(screen),
+        ProviderKind::Codex | ProviderKind::Antigravity => screen.visible_lines(),
+    }
 }
 
 /// Classifies already-extracted visible screen lines for `provider`, avoiding repeated
@@ -244,7 +255,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
 /// and neither does one without an editor this crate recognises.
 #[must_use]
 pub fn shows_draft(provider: ProviderKind, screen: &VtScreen) -> bool {
-    settled(screen) && shows_draft_lines(provider, &screen.visible_lines())
+    settled(screen) && shows_draft_lines(provider, &client_rows(provider, screen))
 }
 
 /// [`shows_draft`] for screen lines read directly.
@@ -316,7 +327,7 @@ pub fn has_empty_working_composer(provider: ProviderKind, screen: &VtScreen) -> 
     }
     has_empty_working_composer_lines(
         provider,
-        &screen.visible_lines(),
+        &client_rows(provider, screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
@@ -361,7 +372,7 @@ fn prompt_echo_inner(
     if !settled(screen) {
         return None;
     }
-    let lines = screen.visible_lines();
+    let lines = client_rows(provider, screen);
     let main;
     let (rows, width, marks): (&[String], usize, &[char]) = match provider {
         ProviderKind::Codex => {
@@ -389,7 +400,7 @@ fn prompt_echo_inner(
             let (top, bottom, _) = claude_screen::composer_bounds(&lines)?;
             (
                 &lines[top + 1..bottom],
-                lines[bottom].trim_end().chars().count(),
+                crate::rows::text_width(lines[bottom].trim_end()),
                 &['❯', '>'],
             )
         }
@@ -418,6 +429,29 @@ fn prompt_echo_inner(
     prompt_rows(rows, marks, prompt, width.min(screen.cols()))
 }
 
+/// Whether a client draws `prompt` as the label that is all its editor shows. Claude Code does that
+/// with a paste of more than 800 characters, Codex with one of more than 1,000, and Antigravity has
+/// such a label, too. None shows a word of it, so this holds for a text that Vapor has pasted into an empty editor, for as long as
+/// nobody types. Vapor pastes one line: a label that counts lines stands for somebody else's text.
+fn folded(label: &str, prompt: &str) -> bool {
+    // Half of what a client folds today. A short text is always drawn in its own words.
+    const LONG: usize = 400;
+    let long = prompt.chars().count();
+    let between = |start: &str, end: &str| label.strip_prefix(start)?.strip_suffix(end);
+    let number = |text: &str| text.parse::<u32>().is_ok();
+    // Antigravity counts, too. Whether it counts letters or bytes isn't documented.
+    let counted = |text: &str| {
+        text.split_once(' ').is_some_and(|(pasted, count)| {
+            number(pasted) && (count.parse() == Ok(long) || count.parse() == Ok(prompt.len()))
+        })
+    };
+    long > LONG
+        && (between("[Pasted text #", "]").is_some_and(number)
+            || between("[Pasted text #", " chars]").is_some_and(counted)
+            || between("[Pasted Content ", " chars]")
+                .is_some_and(|count| count.parse::<usize>() == Ok(long)))
+}
+
 fn prompt_rows(
     rows: &[String],
     marks: &[char],
@@ -426,6 +460,14 @@ fn prompt_rows(
 ) -> Option<PromptProgress> {
     let (line, rest) = rows.split_first()?;
     let first = line.trim_start().strip_prefix(marks)?;
+    let drawn = std::iter::once(first).chain(rest.iter().map(String::as_str));
+    let label: Vec<&str> = drawn.flat_map(str::split_whitespace).collect();
+    if folded(&label.join(" "), prompt) {
+        return Some(PromptProgress {
+            visible: prompt.chars().filter(|c| !c.is_whitespace()).count(),
+            echo: Some(PromptEcho::Complete),
+        });
+    }
     let mut remaining = prompt;
     let mut visible = 0;
     // A wrapped row can break a word. Within a row, spaces separate words
@@ -450,12 +492,7 @@ fn prompt_rows(
     }
     // An arbitrary prefix can be a different message, even when long. For
     // clients that clip a paste, the last draft row must run to the edge.
-    let used: usize = rows
-        .last()?
-        .trim_end()
-        .chars()
-        .map(crate::rows::display_width)
-        .sum();
+    let used = crate::rows::text_width(rows.last()?.trim_end());
     Some(PromptProgress {
         visible,
         echo: (visible >= 24 && used >= width).then_some(PromptEcho::AtEdge),
@@ -521,7 +558,7 @@ pub fn classify_claude_code(screen: &VtScreen) -> ClaudeCodeState {
         return ClaudeCodeState::Unknown;
     }
     claude_code_state(
-        &screen.visible_lines(),
+        &claude_screen::rows(screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
@@ -545,8 +582,8 @@ pub fn classify_claude_code_lines(lines: &[String]) -> ClaudeCodeState {
 ///   progress.
 /// - `Working`: the composer's status rows offer `esc to interrupt`, or a progress row sits
 ///   at the margin right above the composer.
-/// - `EmptyInputBox`: the composer is empty, or holds one of the client's own placeholders
-///   with the cursor on its first letter, where the client keeps it.
+/// - `EmptyInputBox`: the composer is empty, or holds the client's own words with the cursor on
+///   their first letter, where the client keeps it.
 /// - `LimitDialog`: with no composer on screen, the screen ends in the client's limit menu.
 /// - `Unknown`: anything else, including a draft or a credit notice without a running turn.
 fn claude_code_state(
@@ -634,34 +671,27 @@ pub fn classify_antigravity(screen: &VtScreen) -> AntigravityState {
 /// only marks when the person could have responded, never a reason to switch.
 #[must_use]
 pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {
-    let Some((start, _)) = screen
-        .grid()
+    let lines = screen.visible_lines();
+    let Some((start, _)) = lines
         .iter()
         .enumerate()
         .rev()
-        .skip_while(|(_, row)| row.iter().all(|cell| *cell == ' '))
+        .skip_while(|(_, row)| row.is_empty())
         .take(32)
         .find(|(_, row)| {
-            if row.first() != Some(&'⚠') {
-                return false;
-            }
-            let text = &row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)];
-            antigravity_screen::limit_openings().any(|prefix| {
-                text.iter()
-                    .copied()
-                    .map(crate::rows::norm_char)
-                    .zip(prefix.chars().map(crate::rows::norm_char))
-                    .all(|(cell, expected)| cell == expected)
-            })
+            row.starts_with('⚠')
+                && antigravity_screen::limit_openings().any(|prefix| {
+                    let expected = prefix.chars().map(crate::rows::norm_char);
+                    let mut both = row.chars().map(crate::rows::norm_char).zip(expected);
+                    both.all(|(ch, expected)| ch == expected)
+                })
         })
     else {
         return false;
     };
     // A completed refusal can stay above the next draft or working footer.
     // Its ID precedes a new partial notice, so search only below the marker.
-    previous.is_none_or(|id| {
-        antigravity_screen::quota_id(&screen.visible_lines()[start..]).as_deref() != Some(id)
-    })
+    previous.is_none_or(|id| antigravity_screen::quota_id(&lines[start..]).as_deref() != Some(id))
 }
 
 /// The validated refusal identity survives a redraw or a rewrapped ID.
@@ -1577,6 +1607,154 @@ mod tests {
         }
         screen.feed(b"!");
         assert!(prompt_progress(provider, &screen, line).is_none());
+    }
+
+    #[test]
+    fn a_label_counts_as_the_long_text_that_a_client_folded_into_it() {
+        use crate::samples::{CLAUDE_IDLE, CODEX_IDLE};
+        let long = format!("Go on in `/work/{}`.", "a-long-name/".repeat(73));
+        let count = long.chars().count();
+        let echo = |provider, editor: &str, prompt: &str| {
+            let frame = match provider {
+                ProviderKind::ClaudeCode => CLAUDE_IDLE.replace("❯ ", &format!("❯ {editor}")),
+                _ => CODEX_IDLE.replace("Ask Codex to do anything", editor),
+            };
+            prompt_echo(provider, &feed_screen(12, 80, &frame), prompt)
+        };
+        let claude = |editor, prompt| echo(ProviderKind::ClaudeCode, editor, prompt);
+        for label in ["[Pasted text #1]", "[Pasted text #12]"] {
+            assert_eq!(claude(label, &long), Some(PromptEcho::Complete), "{label}");
+            assert_eq!(claude(label, "Go on."), None, "{label}");
+        }
+        for other in [
+            // Vapor pastes one line, so somebody else pasted these.
+            "[Pasted text #1 +2 lines]",
+            "[Pasted text #1] and more",
+            "[Pasted text #1]\r\n  and more",
+            "Look at [Pasted text #1]",
+            "[Pasted text #1][Pasted text #2]",
+            "[Pasted text #1] [Pasted text #2]",
+            "[Pasted text #]",
+            "[Pasted text #1",
+            "[Image #1]",
+        ] {
+            assert_eq!(claude(other, &long), None, "{other}");
+        }
+        let wide = "é".repeat(500);
+        for (label, prompt, ours) in [
+            (format!("[Pasted text #1 {count} chars]"), &long, true),
+            (
+                format!("[Pasted text #1 {} chars]", count + 1),
+                &long,
+                false,
+            ),
+            (format!("[Pasted text #1 +{count} lines]"), &long, false),
+            (format!("[Pasted text #a {count} chars]"), &long, false),
+            ("[Pasted text #1 chars]".into(), &long, false),
+            ("[Pasted text #2 500 chars]".into(), &wide, true),
+            ("[Pasted text #2 1000 chars]".into(), &wide, true),
+        ] {
+            assert_eq!(folded(&label, prompt), ours, "{label}");
+        }
+        let codex = |editor: String| echo(ProviderKind::Codex, &editor, &long);
+        let label = |count: usize| format!("[Pasted Content {count} chars]");
+        assert_eq!(codex(label(count)), Some(PromptEcho::Complete));
+        for other in [
+            label(count - 1),
+            label(count + 1),
+            format!("{} and more", label(count)),
+            format!("{}{}", label(count), label(count)),
+        ] {
+            assert_eq!(codex(other.clone()), None, "{other}");
+        }
+    }
+
+    /// The updates are as Claude Code 2.1.357 drew them in its two renderers, with other words.
+    #[test]
+    fn a_suggestion_for_the_next_prompt_is_an_empty_editor() {
+        use crate::samples::CLAUDE_IDLE;
+        let claude = ProviderKind::ClaudeCode;
+        let screen = |updates: &[&str]| {
+            let mut screen = feed_screen(12, 80, CLAUDE_IDLE);
+            for update in updates {
+                screen.feed(format!("\x1b[?2026h{update}\x1b[?25h\x1b[?2026l").as_bytes());
+            }
+            screen
+        };
+        const SUGGESTS: &str = "\x1b[4;3H\x1b[2mRun the tests again.\x1b[m\x1b[3G";
+        for again in [
+            &[SUGGESTS][..],
+            // One that is cut off at the edge.
+            &["\x1b[4;3H\x1b[2mLook at the made-up configur…\x1b[m\x1b[3G"],
+            // Drawn a second time, over another suggestion, and after a draft was deleted.
+            &[SUGGESTS, SUGGESTS],
+            &[
+                "\x1b[4;3H\x1b[2mAsk for a review of it.\x1b[m\x1b[3G",
+                SUGGESTS,
+                "\x1b[4;23H\x1b[K\x1b[3G",
+            ],
+            &["\x1b[4;3Hrun\x1b[K", "\x1b[4;3H\x1b[K", SUGGESTS],
+        ] {
+            let screen = screen(again);
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::EmptyInputBox
+            );
+            assert!(!shows_draft(claude, &screen), "{again:?}");
+            // Vapor never takes the client's words for its own, even if they are the same.
+            assert_eq!(prompt_echo(claude, &screen, "Run the tests again."), None);
+            // Rows without their ink could as well be a draft.
+            let (rows, cursor) = (screen.visible_lines(), Some(screen.cursor()));
+            let state = classify_lines(claude, &rows, Some(80), cursor);
+            assert_eq!(
+                state,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+            );
+        }
+        let suggested = screen(&[SUGGESTS]);
+        for (what, updates) in [
+            (
+                "a text pasted over it",
+                &["\x1b[4;3HLook at the log.\x1b[K"][..],
+            ),
+            ("its first letter typed", &["\x1b[4;3HR\x1b[K"]),
+            ("taken over with Tab", &["\x1b[4;3HRun the tests again."]),
+            (
+                "taken over, and Home",
+                &["\x1b[4;3HRun the tests again.", "\x1b[4;3H"],
+            ),
+            ("the cursor behind it", &["\x1b[4;23H"]),
+            ("the cursor inside it", &["\x1b[4;4H"]),
+            ("one letter in other ink", &["\x1b[4;7Ht\x1b[3G"]),
+            (
+                "a hint behind a command",
+                &["\x1b[4;3H/model \x1b[2m[model]\x1b[m\x1b[K\x1b[10G"],
+            ),
+            (
+                "a second row",
+                &[
+                    "\x1b[5;1H  of it\x1b[K\x1b[6;1H────────────────────────────────────────\x1b[4;3H",
+                ],
+            ),
+            ("a shell command", &["\x1b[4;1H!\x1b[4;3H"]),
+        ] {
+            let mut screen = suggested.clone();
+            let epoch = screen.screen_epoch();
+            for update in updates {
+                screen.feed(format!("\x1b[?2026h{update}\x1b[?25h\x1b[?2026l").as_bytes());
+            }
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::Unknown,
+                "{what}"
+            );
+            assert!(shows_draft(claude, &screen), "{what}");
+            let moved_only = what.starts_with("the cursor");
+            assert_eq!(screen.screen_epoch() == epoch, moved_only, "{what}");
+        }
+        let pasted = screen(&[SUGGESTS, "\x1b[4;3HLook at the log.\x1b[K"]);
+        let echo = prompt_echo(claude, &pasted, "Look at the log.");
+        assert_eq!(echo, Some(PromptEcho::Complete));
     }
 
     #[test]

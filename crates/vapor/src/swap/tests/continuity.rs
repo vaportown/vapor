@@ -828,6 +828,99 @@ fn a_handoff_echo_queued_at_the_deadline_still_needs_a_matching_editor() {
     }
 }
 
+/// A text that a client draws as a label. Real paths of folders make the first one after a move this
+/// long.
+fn long_text() -> String {
+    format!("Go on in `/work/{}`.", "a-long-name/".repeat(73))
+}
+
+#[test]
+fn a_long_handoff_that_the_client_folds_gets_its_enter() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CODEX_IDLE};
+    let line = long_text();
+    let count = line.chars().count();
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    for (provider, label, person, enters) in [
+        (claude, "[Pasted text #1]".to_owned(), false, 1),
+        (claude, "[Pasted text #1]".to_owned(), true, 0),
+        (claude, "[Pasted text #1 +2 lines]".to_owned(), false, 0),
+        (claude, "[Pasted text #1] and more".to_owned(), false, 0),
+        (codex, format!("[Pasted Content {count} chars]"), false, 1),
+        (codex, format!("[Pasted Content {count} chars]"), true, 0),
+        (
+            codex,
+            format!("[Pasted Content {} chars]", count + 1),
+            false,
+            0,
+        ),
+    ] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = provider;
+        let (idle, editor, drawn) = match provider {
+            ProviderKind::Claude => (CLAUDE_IDLE, "❯ ", format!("❯ {label}")),
+            _ => (CODEX_IDLE, "Ask Codex to do anything", label.clone()),
+        };
+        pty.draw(idle.as_bytes());
+        let frame = idle.replace(editor, &drawn);
+        let queued = Cell::new(false);
+        let outcome = pty
+            .deliver_prompt_with_timing(
+                &line,
+                &mut Vec::new(),
+                pace.enter_delay,
+                Duration::ZERO,
+                false,
+                || {
+                    let typed = !written.text().is_empty();
+                    if typed && !queued.replace(true) {
+                        tx.send(PtyEvent::Output(frame.clone().into_bytes()))
+                            .unwrap();
+                    }
+                    typed && person
+                },
+            )
+            .unwrap();
+        assert_eq!(pty.enters_written.get(), enters, "{outcome:?} {label}");
+        let end = if enters == 1 { "\r" } else { "" };
+        assert_eq!(written.text(), format!("{line}{end}"));
+    }
+}
+
+#[test]
+fn a_fold_that_waits_gets_enter_again_until_the_person_types() {
+    use vapor_vt::samples::CLAUDE_IDLE;
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let mut reader = FailureReader::new(&pty, "/work");
+    let mut config = RunnerConfig::new(pty.provider, "/work");
+    config.pace = pace;
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::new(keeper::Kind::Own, &long_text(), 0, now);
+    keep.wrote(Some(pty.last_change), false, now);
+    pty.keeper = Some(Box::new(keep));
+    let mut tick = |pty: &mut LivePty, seconds| {
+        pty.keep_prompt(
+            &mut io::sink(),
+            router.typing(),
+            &config,
+            &mut reader,
+            &ScreenView::read(pty),
+            now + Duration::from_secs(seconds),
+        )
+        .unwrap()
+    };
+    pty.draw(CLAUDE_IDLE.replace("❯ ", "❯ [Pasted text #1]").as_bytes());
+    for (at, count) in [(1, 1), (2, 2), (4, 2), (5, 3)] {
+        tick(&mut pty, at);
+        assert_eq!(written.text(), "\r".repeat(count), "at {at}");
+        assert!(pty.blocked_handoff.is_none());
+    }
+    router.forward(b"\x1b[200~A text of the person\x1b[201~");
+    let typed = written.text();
+    tick(&mut pty, 60);
+    assert_eq!(written.text(), typed);
+}
+
 #[test]
 fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     struct Reports {
@@ -1696,7 +1789,7 @@ fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
     let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification).is_some();
     pty.draw(conversation);
     assert!(limited(&pty), "a client that opened nothing");
-    pty.opening_history = Some(0);
+    pty.opening_history = Some((0, 0));
     // A client draws the conversation again after its window changed.
     for _ in 0..2 {
         pty.draw(conversation);
@@ -1723,7 +1816,7 @@ fn an_old_refusal_in_a_codex_conversation_is_history() {
     };
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (true, false), "a client that opened nothing");
-    pty.opening_history = Some(0);
+    pty.opening_history = Some((0, 0));
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (false, true));
     pty.enters_written.set(1);
@@ -2358,6 +2451,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         wake_tx,
         cwd: cwd_str.clone(),
         started_at: started_after,
+        opened_at: None,
         probed_output: None,
         probe: None,
         probe_finished: None,
@@ -2474,6 +2568,7 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         wake_tx,
         cwd: "/Users/dev/src/vapor".into(),
         started_at: UNIX_EPOCH,
+        opened_at: None,
         probed_output: Some(output),
         probe: Some(ConversationProbe { output, result }),
         probe_finished: Some(output),
@@ -2668,6 +2763,253 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
         ));
         assert!(written.0.lock().unwrap().is_empty());
         assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+    }
+}
+
+/// The client can write something at the very moment when Vapor has a key for its question. The key
+/// stays back then. Nobody else can answer a hidden client, so Vapor reads and decides again.
+#[test]
+fn a_hidden_client_gets_every_key_although_it_writes_at_the_same_moment() {
+    use vapor_vt::samples::{
+        CLAUDE_ACCOUNT_COPY_CONFIRM as CONFIRM, CLAUDE_ACCOUNT_COPY_QUESTION as COPY,
+        CLAUDE_FOLDER_QUESTION as FOLDER, CLAUDE_IDLE as IDLE,
+    };
+    const DOWN: &str = "\x1b[B";
+    const UP: &str = "\x1b[A";
+    let point = |frame: &str, to: &str| {
+        let frame = frame.replace('❯', " ");
+        frame.replace(&format!("  {to}"), &format!("❯ {to}"))
+    };
+    let copy = [
+        (COPY.to_owned(), DOWN),
+        (point(COPY, "Change login"), DOWN),
+        (point(COPY, "Copy to"), "\r"),
+        (CONFIRM.to_owned(), UP),
+        (point(CONFIRM, "Continue\r"), "\r"),
+    ];
+    let folder = [
+        (FOLDER.to_owned(), DOWN),
+        (point(FOLDER, "Yes, I trust"), "\r"),
+    ];
+    let pace = Pace {
+        deadline: Duration::from_secs(30),
+        ..Pace::default().faster(20)
+    };
+    for pictures in [&copy[..], &folder] {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        let now = Instant::now();
+        let login = Some("user@example.com".to_owned());
+        pty.copier = AccountCopier::new(true, login, now, pace);
+        let project = vec!["/tmp/vapor-fixture/project".to_owned()];
+        let answerer = FolderAnswerer::new(true, project, now, pace);
+        let mut next = pictures.iter();
+        let (mut got, mut needs) = (String::new(), "");
+        // How often Vapor has looked at this picture. A key is due after the third time.
+        let mut looks = 0;
+        let result = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(30),
+            &SessionApproval::new(true),
+            answerer,
+            |_, _| {
+                looks += 1;
+                if !needs.is_empty() && written.text() == got {
+                    if looks == 5 {
+                        let title = PtyEvent::Output(b"\x1b]0;made up\x07".to_vec());
+                        reader.tx.send(title).unwrap();
+                    }
+                    return true;
+                }
+                got.push_str(needs);
+                assert_eq!(written.text(), got);
+                looks = 0;
+                if let Some((picture, key)) = next.next() {
+                    needs = key;
+                    reader
+                        .send(PtyEvent::Output(picture.clone().into()))
+                        .unwrap();
+                    // It has written more, and that is still on its way.
+                    reader.reads.fetch_add(1, Ordering::Release);
+                } else {
+                    needs = "";
+                    reader.send(PtyEvent::Output(IDLE.into())).unwrap();
+                }
+                true
+            },
+        );
+        assert!(matches!(result, AdmissionResult::Admitted), "{got:?}");
+        assert_eq!(written.text(), got);
+        assert!(next.next().is_none());
+    }
+}
+
+/// The service can be away for a moment while a hidden client asks. That is no choice of the
+/// person, so the question waits. Only when they turn answers off does the client count as lost.
+#[test]
+fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
+    use vapor_vt::samples::{CLAUDE_ACCOUNT_COPY_QUESTION, CLAUDE_FOLDER_QUESTION};
+    for (question, accept) in [
+        (CLAUDE_ACCOUNT_COPY_QUESTION, "Copy to"),
+        (CLAUDE_FOLDER_QUESTION, "Yes, I trust"),
+    ] {
+        let question = question.replace('❯', " ");
+        let question = question.replace(&format!("  {accept}"), &format!("❯ {accept}"));
+        for (away_from, allowed) in [(1, true), (2, true), (2, false)] {
+            let (mut pty, reader, written, _) = idle_handoff_client();
+            let gate = SessionApproval::new(true);
+            // The eight looks take as long as the machine needs. Only the other waits are short.
+            let (now, mut pace) = (Instant::now(), Pace::default().faster(20));
+            pace.deadline = Duration::from_secs(30);
+            pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+            let project = vec!["/tmp/vapor-fixture/project".to_owned()];
+            let mut looks = 0;
+            let result = wait_for_replacement_admission(
+                &mut pty,
+                Duration::from_secs(30),
+                &gate,
+                FolderAnswerer::new(true, project, now, pace),
+                |_, _| {
+                    looks += 1;
+                    if looks == away_from {
+                        gate.disconnected();
+                    }
+                    match looks {
+                        1 => reader
+                            .send(PtyEvent::Output(question.clone().into()))
+                            .unwrap(),
+                        8 => {
+                            assert_eq!(written.text(), "");
+                            gate.set_enabled(allowed);
+                        }
+                        _ if !written.text().is_empty() => reader
+                            .send(PtyEvent::Output(vapor_vt::samples::CLAUDE_IDLE.into()))
+                            .unwrap(),
+                        _ => {}
+                    }
+                    true
+                },
+            );
+            assert_eq!(matches!(result, AdmissionResult::Admitted), allowed);
+            assert_eq!(written.text(), if allowed { "\r" } else { "" });
+            assert!(looks >= 8);
+        }
+    }
+}
+
+/// After a passing error a session waits up to half an hour for its next try, and the service
+/// can restart in that time. Only the person's own change of the setting ends the wait.
+#[test]
+fn a_waiting_retry_and_a_question_outlive_a_service_that_was_away() {
+    use crate::autopilot::LeftToPerson::Disabled;
+    use vapor_providers::interrupted::{FailureKind, TurnFailure};
+    for by_person in [false, true] {
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        let now = Instant::now();
+        pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+        let question = AccountCopyQuestion {
+            stage: vapor_vt::AccountCopyStage::OtherAccount,
+            login: "user@example.com".into(),
+            selected: 2,
+            accept: 2,
+            choice_count: 3,
+        };
+        pty.answer_copy(now, Some(&question), None);
+        let mut answerer = FolderAnswerer::new(true, Vec::new(), now, pace);
+
+        let failed_at = 60_000;
+        let look = |retry: &mut Continuation, secs: u64, working: bool| {
+            let seen = Observed {
+                now: now + Duration::from_secs(secs),
+                now_ms: failed_at + secs * 1_000,
+                at_empty_prompt: !working,
+                working,
+                last_typed_ms: None,
+                clear_to_submit: !working,
+            };
+            let failure = TurnFailure {
+                id: "failure".into(),
+                kind: FailureKind::Transient,
+                at_ms: failed_at,
+                summary: "API error: overloaded".into(),
+                recent: 1,
+            };
+            retry.tick(seen, &TermModes::default(), &mut || Some(failure.clone()))
+        };
+        let mut retry = Continuation::new(true, 1);
+        for (secs, working) in [(0, true), (1, false), (4, false)] {
+            assert_eq!(look(&mut retry, secs, working), ContinueAction::Nothing);
+        }
+        assert!(!retry.is_quiet(), "the next try waits for its time");
+
+        let gate = SessionApproval::new(true);
+        let mut earlier = gate.current();
+        for back in [false, true] {
+            if back || by_person {
+                gate.set_enabled(back);
+            } else {
+                gate.disconnected();
+            }
+            let policy = gate.current();
+            let copier = &mut pty.copier;
+            end_if_person_changed(
+                policy,
+                earlier,
+                failed_at + 5_000,
+                &mut retry,
+                &mut answerer,
+                copier,
+            );
+            earlier = policy;
+        }
+        let (typed, left) = if by_person {
+            (ContinueAction::Nothing, Some(Disabled))
+        } else {
+            let sentence = CONTINUE_PROMPT.as_bytes().to_vec();
+            (ContinueAction::Type(sentence), None)
+        };
+        assert_eq!(look(&mut retry, 60, false), typed);
+        assert_eq!(pty.copier.left_to_person(), left);
+    }
+}
+
+/// In a pane that the person sees, a key that stayed back goes out only if they haven't typed.
+#[test]
+fn a_key_that_stayed_back_waits_for_the_output_and_never_follows_the_person() {
+    use crate::autopilot::LeftToPerson::{Stuck, Typed};
+    for (types, arrives, secs, sent, left) in [
+        ("", true, 2, "\r", None),
+        ("x", true, 2, "x", Some(Typed)),
+        ("", false, 7, "", None),
+        // The time for a question is over.
+        ("", false, 20, "", Some(Stuck)),
+    ] {
+        let (mut pty, reader, written, pace) = idle_handoff_client();
+        let now = Instant::now();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+        let question = AccountCopyQuestion {
+            stage: vapor_vt::AccountCopyStage::OtherAccount,
+            login: "user@example.com".into(),
+            selected: 2,
+            accept: 2,
+            choice_count: 3,
+        };
+        let look = |pty: &mut LivePty, secs| {
+            let at = now + Duration::from_secs(secs);
+            pty.answer_copy(at, Some(&question), Some(router.selection()));
+        };
+        look(&mut pty, 0);
+        reader.reads.fetch_add(1, Ordering::Release);
+        look(&mut pty, 1);
+        assert_eq!(written.text(), "");
+        assert_eq!(pty.copier.left_to_person(), None);
+        if !types.is_empty() {
+            router.forward(types.as_bytes());
+        }
+        pty.absorbed_reads += u64::from(arrives);
+        look(&mut pty, secs);
+        assert_eq!(written.text(), sent);
+        assert_eq!(pty.copier.left_to_person(), left);
     }
 }
 

@@ -1958,8 +1958,19 @@ fn look_b_the_update_brings_the_scripts_back() {
 /// A session that has worked since before the update starts its next client with the code of
 /// 0.8.1, which is `sharing_081.rs` here.
 fn starts_with_081(two: &Two) {
+    starts_after_a_look(two, hides(two));
+}
+
+/// Whether the daemon hides from such a session whose files the login uses.
+fn hides(two: &Two) -> bool {
+    keeps_settings(two.client, &two.second, &two.first).unwrap()
+}
+
+/// The daemon looked a while ago, and `hides` is what it found.
+fn starts_after_a_look(two: &Two, hides: bool) {
     let first = two.first.to_str().unwrap();
-    let row = login(two.client, Some(&two.second), Sharing::With(first));
+    let mut row = login(two.client, Some(&two.second), Sharing::With(first));
+    row.hide_sharing(hides);
     let mut spec = SpawnSpec {
         program: "claude".into(),
         argv: vec!["hello".into()],
@@ -1991,4 +2002,64 @@ fn look_b_the_next_start_repairs_what_081_did() {
     starts_with_081(&two);
     two.refresh();
     assert_eq!(read(&two.second, "settings.json"), own);
+}
+
+const LONG: &str = r#"{"cleanupPeriodDays":365}"#;
+
+/// The small release shares without a note. It leaves the first login's settings away where the
+/// other login has conversations, no settings, and more days than the first one.
+#[test]
+fn look_b_a_login_of_the_small_release_keeps_its_usual_days() {
+    let first = [
+        ("settings.json", r#"{"cleanupPeriodDays":7}"#),
+        ("CLAUDE.md", "Be brief."),
+    ];
+    let two = Two::claude(&first, &[("projects/a/b.jsonl", "{}")]);
+    fs::create_dir_all(two.second.join(BEFORE)).unwrap();
+    let place = "CLAUDE.md";
+    link(&two.first.join(place), &two.second.join(place)).unwrap();
+    two.refresh();
+    assert!(!two.second.join("settings.json").exists());
+    assert!(hides(&two));
+}
+
+/// The first login's number is as long as the other one's for a while.
+#[test]
+fn look_b_a_number_that_was_raised_and_lowered_again() {
+    let mine = [("settings.json", LONG), ("projects/a/b.jsonl", "{}")];
+    let two = Two::claude(&[("settings.json", "{}")], &mine);
+    two.share().unwrap();
+    assert!(hides(&two));
+    write(&two.first, &[("settings.json", LONG)]);
+    assert!(!hides(&two));
+    starts_with_081(&two);
+    write(&two.first, &[("settings.json", "{}")]);
+    two.refresh();
+    assert_eq!(read(&two.second, "settings.json"), LONG);
+}
+
+/// The login gets a longer number of its own between two looks of the daemon.
+#[test]
+fn look_b_a_number_that_came_since_the_last_look() {
+    let mine = [("projects/a/b.jsonl", "{}")];
+    let two = Two::claude(&[("settings.json", "{}")], &mine);
+    two.share().unwrap();
+    let hid = hides(&two);
+    assert!(!hid);
+    replace(&two.second, "settings.json", LONG);
+    starts_after_a_look(&two, hid);
+    two.refresh();
+    assert_eq!(read(&two.second, "settings.json"), LONG);
+}
+
+/// The first login's number gets shorter while a session of 0.8.1 runs.
+#[test]
+fn look_b_a_number_that_was_lowered_while_an_old_session_runs() {
+    let mine = [("settings.json", LONG), ("projects/a/b.jsonl", "{}")];
+    let two = Two::claude(&[("settings.json", LONG)], &mine);
+    two.share().unwrap();
+    write(&two.first, &[("settings.json", "{}")]);
+    assert!(hides(&two));
+    starts_with_081(&two);
+    assert_eq!(read(&two.second, "settings.json"), LONG);
 }

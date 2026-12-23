@@ -66,6 +66,10 @@ pub struct Prompt {
     voice: Dictation,
     /// A start that no key asks for, because the last words came after Enter.
     wish: Option<HomeRequest>,
+    /// What [`Prompt::ultra`] was before the keys and taps since the last frame.
+    before: Option<((Target, usize), bool)>,
+    /// A default was saved, which is worth a short light behind the effort.
+    flash: bool,
     /// Words came that nobody may send unread. The screen asks for it once.
     unread: bool,
     /// When the last key came.
@@ -257,6 +261,8 @@ impl Default for Prompt {
             files: None,
             voice: Dictation::default(),
             wish: None,
+            before: None,
+            flash: false,
             unread: false,
             now: 0,
             came_from: None,
@@ -445,8 +451,11 @@ impl Prompt {
 
     /// The names and commands that fit the word at the cursor.
     fn matches(&self, home: &Home) -> Vec<Word> {
-        let mut names = names::matches(self.word(), home);
-        names.retain(|name| self.voice.hears() || *name != Word::Command(Command::Voice));
+        let typed = self.word();
+        let mut names = names::matches(typed, home);
+        // Where nobody is heard, only somebody who writes it out finds it, and it says why.
+        let voice = self.voice.hears() || self.voice.answers() && typed == "/voice";
+        names.retain(|name| voice || *name != Word::Command(Command::Voice));
         names
     }
 
@@ -467,7 +476,8 @@ impl Prompt {
 
     /// Takes the highlighted name, because the heading already shows it.
     fn accept(&mut self, home: &Home) {
-        let choice = |name: &Word| !matches!(name, Word::File(_) | Word::Command(_));
+        let choice =
+            |name: &Word| !matches!(name, Word::File(_) | Word::Command(_) | Word::Folders);
         if let Some(name) = self.lit(home).filter(choice) {
             self.choose(&name, home);
         }
@@ -910,12 +920,32 @@ impl Prompt {
 
     // ---- Keys ----
 
+    /// The model of the next session, how many wait to start, and whether it gets Ultra.
+    fn ultra(&self, home: &Home) -> ((Target, usize), bool) {
+        let choice = self.pick.choice(home);
+        ((choice.target, self.asks.len()), choice.ultra)
+    }
+
+    /// A key or a tap comes, and it may switch Ultra.
+    fn note_ultra(&mut self, home: &Home) {
+        if self.before.is_none() {
+            self.before = Some(self.ultra(home));
+        }
+    }
+
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        let enter = key == Key::plain(Code::Enter);
         // The words came with this key, so nobody has read them yet.
-        if self.hear(home, cx) && key == Key::plain(Code::Enter) {
+        if self.hear(home, cx) && enter {
             return Did::Done;
         }
-        if ready(home) || self.voice.is_open() {
+        // Whoever goes on while the last words come has the keys back. An open list keeps its
+        // Enter then, and only a start waits for the words.
+        let back = self.voice.is_open() && self.voice.now().is_none();
+        if (ready(home) || self.voice.is_open()) && !(enter && back) {
+            if key == Key::plain(Code::F2) && self.voice.hears() {
+                self.accept(home);
+            }
             let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
             if taken {
                 self.under = Under::Nothing;
@@ -936,6 +966,7 @@ impl Prompt {
         if let Under::Folders(..) = self.under {
             return self.press_in_folders(key, home, cx);
         }
+        let list = !matches!(self.under, Under::Nothing);
         if let Some(did) = self.press_in_names(key, home) {
             return did;
         }
@@ -944,6 +975,10 @@ impl Prompt {
                 return Did::And(Then::Focus(Which::Setup));
             }
             Code::Enter if plain && self.new_row() => self.typed(home),
+            // A choice in a list waits for the next prompt when nothing is written yet.
+            Code::Enter if plain && !(list && self.blank()) && self.voice.wait() => {
+                self.under = Under::Nothing;
+            }
             Code::Enter if plain => return self.start(home, cx),
             Code::Tab if plain => match &self.under {
                 Under::Models(_) => self.under = Under::Nothing,
@@ -1262,9 +1297,11 @@ impl Part for Prompt {
         let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
         let enter = match self.lit(home) {
             Some(Word::Command(_)) => Enter::Run,
+            Some(Word::Folders) => Enter::Choose,
             Some(Word::File(path)) if path != letters => Enter::Choose,
             Some(Word::File(_)) => Enter::Start,
             None if typing => Enter::Start,
+            _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
             _ if open && blank => Enter::Choose,
             _ => Enter::Start,
         };
@@ -1368,6 +1405,7 @@ impl Part for Prompt {
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         self.unsay(cx);
         self.now = cx.now;
+        self.note_ultra(home);
         let did = self.press(key, home, cx);
         // What was started makes way for the choice once the person does anything else.
         if did != Did::Pass && key != Key::plain(Code::Enter) {
@@ -1394,6 +1432,7 @@ impl Part for Prompt {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
+        self.note_ultra(home);
         self.unsay(cx);
         self.now = cx.now;
         let hit = Hit::read(tap);
@@ -1446,6 +1485,14 @@ impl Part for Prompt {
             Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) | Hit::Login(_) => {}
         }
         Did::Done
+    }
+
+    fn flashes(&mut self, home: &Home) -> Option<Tap> {
+        let (chosen, ultra) = self.ultra(home);
+        // Only for the model that was chosen already, and not when a session took it away.
+        let before = self.before.take();
+        let switched = before.is_some_and(|before| before == (chosen, !ultra));
+        (mem::take(&mut self.flash) || switched).then(|| Tap(Hit::Raise.tap()))
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
@@ -1603,6 +1650,7 @@ impl Part for Prompt {
             (Some(Ask::Default(choice)), HomeReply::Done) if self.starting().is_none() => {
                 let words = format!("{} is the default.", named(&choice));
                 self.say(Tone::Done, words, until);
+                self.flash = true;
             }
             (Some(Ask::Open(_)), HomeReply::Done) => self.started = None,
             (_, HomeReply::Refused { say, .. }) => self.say(Tone::Low, say, until),
@@ -1620,9 +1668,10 @@ impl Part for Prompt {
                 _ => None,
             })
             .collect();
+        let field = self.voice.kept(&self.field);
         json!({
             "from": self.from,
-            "field": self.field.save(),
+            "field": field.as_ref().unwrap_or(&self.field).save(),
             "history": self.history,
             "pick": self.pick,
             "unsent": self.unsent,
@@ -1666,6 +1715,7 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
+    mod flash;
     mod instead;
     mod limits;
     mod spoken;
@@ -3383,7 +3433,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.tall = true;
         t.press("@site space");
         assert_eq!((&*folder(&t), t.text()), (SITE, TEXT));
-        t.press("@fold enter si enter");
+        t.press("@fold");
+        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        t.press("enter si");
+        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        t.press("enter");
         assert_eq!(folder(&t), SITE);
         assert!(t.sent.is_empty(), "the list's Enter picks the folder");
         t.press("tab");

@@ -4,6 +4,7 @@
 //! Minimal 2D VT screen, provider screen classifiers, and the OSC 7501 status protocol codec.
 
 pub mod account_copy;
+mod added_folder;
 mod antigravity_screen;
 pub mod approval;
 pub mod classify;
@@ -19,11 +20,13 @@ mod rows;
 pub mod samples;
 pub mod screen;
 mod terminal_input;
+mod undrawn;
 
 pub use account_copy::{
     AccountCopyQuestion, AccountCopyStage, read_account_copy_question,
     read_account_copy_question_lines,
 };
+pub use added_folder::{AddedFolder, read_added_folder};
 pub use approval::{
     ApprovalKind, ApprovalRequest, CodexApprovalContext, read_approval_request,
     read_approval_request_lines,
@@ -34,7 +37,7 @@ pub use classify::{
     antigravity_limit_started, antigravity_retry_interrupted, classify, classify_antigravity,
     classify_antigravity_lines, classify_claude_code, classify_claude_code_lines, classify_codex,
     classify_codex_lines, classify_lines, claude_limited_model, claude_limited_model_lines,
-    has_empty_working_composer, has_empty_working_composer_lines, offers_paid_usage,
+    client_rows, has_empty_working_composer, has_empty_working_composer_lines, offers_paid_usage,
     offers_paid_usage_lines, prompt_echo, prompt_echo_while_working, read_claude_limit_menu,
     shows_draft, shows_draft_lines,
 };
@@ -56,5 +59,6 @@ pub use osc7501::{
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,
 };
 pub use resume_question::{ResumeQuestion, read_resume_question};
-pub use screen::VtScreen;
+pub use screen::{UnreadControl, VtScreen};
 pub use terminal_input::{InputJoiner, TerminalInput, terminal_inputs};
+pub use undrawn::Undrawn;

@@ -16,7 +16,7 @@ without one it works for three seconds and says "Done.".
   ["helpers", [["words", seconds], …], "command"]  Claude's agents in the background, and a shell that runs on
 `Home.tell` replaces the steps while it runs.
 
-Who is signed in and how much is used comes from trial.json in the login's own folder."""
+Who is signed in and how much is used comes from trial.json in the login's own folder. There, `free` is when a free reset ends."""
 import base64, codecs, contextlib, datetime, fcntl, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
@@ -27,6 +27,10 @@ CFG = {"claude": os.environ.get("CLAUDE_CONFIG_DIR") or f"{HOME}/.claude",
        "agy": f"{HOME}/.gemini/antigravity-cli"}[NAME]
 VERSION = {"claude": "2.1.357 (Claude Code)", "codex": "codex-cli 0.179.0", "agy": "1.14.2"}[NAME]
 PROFILE = f"{CFG}/.claude.json" if os.environ.get("CLAUDE_CONFIG_DIR") else f"{HOME}/.claude.json"
+# After an answer Claude Code writes into the empty editor what the person could ask next, in dim ink. The real one begins after the
+# second or third answer. A letter in dim ink has a number far behind its own here, so that a row keeps its width.
+SUGGESTS = NAME == "claude" and os.environ.get("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION") != "false"
+DIM = 0xE0000
 BORN = time.time()
 CWD = os.getcwd()          # the folder may be deleted while it runs, as a worktree is after its merge
 
@@ -131,6 +135,17 @@ LEVELS = {"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", 
 # Claude Code writes both into its conversation: the level with each answer, and a row of its own when a turn starts with ultracode.
 LEVEL = next((b for a, b in zip(sys.argv, sys.argv[1:]) if a == "--effort"), "medium")
 ULTRACODE = any('"ultracode":true' in b.replace(" ", "") for a, b in zip(sys.argv, sys.argv[1:]) if a == "--settings")
+
+
+def permissions():
+    """What the options say about them: Claude's mode, or what Codex writes with each turn. Only a journey that sets `modes` is about that."""
+    if NAME == "claude" or not read(f"{X}/modes.json", False):
+        return opt("--permission-mode")
+    named = dict(a.replace('"', "").split("=", 1) for flag, a in zip(ARGS, ARGS[1:]) if flag == "-c" and "=" in a)
+    sandbox = named.get("sandbox_mode") or opt("--sandbox", "-s")
+    profile = {"read-only": ":read-only", "workspace-write": ":workspace", "danger-full-access": ":danger-full-access"}.get(sandbox)
+    return {"approval_policy": opt("--ask-for-approval", "-a", default="on-request"), "approvals_reviewer": named.get("approvals_reviewer", "user"),
+            "active_permission_profile": {"id": profile}} if profile else None
 
 
 def reset(key, other):
@@ -279,6 +294,16 @@ def codex_server():
                      "rateLimitReachedType": "rate_limit_reached" if full else None}
             a["result"] = {"rateLimits": meter, "rateLimitsByLimitId": {"codex": meter}, "ordinaryUsageAllowed": not full,
                            "rateLimitReachedType": meter["rateLimitReachedType"]}
+            if LOGIN.get("free"):
+                credit = {"creditId": "free-week", "resetType": "codexRateLimits", "status": "available", "expiresAt": LOGIN["free"]}
+                a["result"]["rateLimitResetCredits"] = {"availableCount": 1, "credits": [credit]}
+        elif way == "account/rateLimitResetCredit/consume":
+            note("reset claimed", login=LOGIN["email"])
+            a["result"] = {"outcome": "reset" if LOGIN.get("free") else "noCredit"}
+            if LOGIN.get("free"):  # Codex begins a new week. Claude keeps the end of the old one.
+                now = int(time.time())
+                LOGIN.update(free=None, five=0, five_resets=now + 18000, week=0, week_resets=now + 604800)
+                save(LOGIN, f"{CFG}/trial.json")
         elif way == "model/list":
             a["result"] = {"data": [{"id": m, "model": m, "displayName": m, "hidden": False, "defaultReasoningEffort": "medium",
                                      "supportedReasoningEfforts": [{"reasoningEffort": e, "description": e} for e in LEVELS["codex"]]}
@@ -434,11 +459,13 @@ class Client:
         self.code, self.size = None, None
         self.hook, self.unheard, self.slow = None, [], 0
         self.refusal, self.closed, self.drawn = "", 0, (None, 0)
+        self.late, self.pasted, self.stirs, self.wrote = None, [], 0, 0
         self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
         self.columns, self.moves, self.framed = [], True, False
         if NAME == "claude" and not self.old:
             self.title = read(f"{X}/title.json", "")  # As if the person had typed /rename.
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
+        self.effort, self.may = EFFORT, permissions()
         self.model = opt("--model", "-m", default={"claude": "opus", "codex": "gpt-6.3-astra", "agy": "gemini-4-carbon-medium"}[NAME])
 
     def arguments(self):
@@ -482,6 +509,8 @@ class Client:
 
     def write(self, who, text, final=True, limit=False, called=False):
         """`final` is false for words in the middle of a turn: a tool call and its result follow them."""
+        if self.late is not None:
+            return self.late.append((who, text, final, limit, called))
         path = self.record()
         new = not os.path.exists(path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -494,6 +523,9 @@ class Client:
                 "usage": {"input_tokens": 1200, "output_tokens": 180, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}
             named = [{"type": "custom-title", "customTitle": self.title, "sessionId": self.id}] if self.title else []
             rows = [self.owner(), *named, row] if new else [row]
+            if who == "user" and read(f"{X}/modes.json", False):
+                row["permissionMode"] = self.may or "default"
+                rows.insert(-1, {"type": "permission-mode", "permissionMode": row["permissionMode"], "sessionId": self.id})
             if who == "user" and ULTRACODE:
                 rows.insert(-1, self.row(type="attachment", attachment={"type": "ultra_effort_enter"}))
             elif who != "user":
@@ -522,7 +554,8 @@ class Client:
             if who == "user":
                 self.turn = str(uuid.uuid4())
                 rows += [{"timestamp": stamp(), "type": "event_msg", "payload": {"type": "task_started", "turn_id": self.turn}},
-                         {"timestamp": stamp(), "type": "turn_context", "payload": {"turn_id": self.turn, "cwd": CWD, "model": self.model, "effort": EFFORT}},
+                         {"timestamp": stamp(), "type": "turn_context", "payload": {"turn_id": self.turn, "cwd": CWD, "model": self.model,
+                                                                                    "effort": self.effort, **(self.may or {})}},
                          {"timestamp": stamp(), "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}},
                          {"timestamp": stamp(), "type": "event_msg", "payload": {"type": "user_message", "message": text}}]
             elif limit:
@@ -622,7 +655,7 @@ class Client:
             name, given, text = {
                 "read": lambda: ("read_file", {"Path": at(more[0])}, "fn main() {}"),
                 "search": lambda: ("search_files", {"query": more[0], "Path": at(more[1])}, more[2]),
-                "ran": lambda: ("run_command", {"CommandLine": more[0], "Cwd": CWD}, f"Command exited with code {code}.\nCommand output:\n{more[1]}\n"),
+                "ran": lambda: ("run_command", {"CommandLine": more[0]}, f"Command exited with code {code}.\nCommand output:\n{more[1]}\n"),
                 "edit": lambda: ("edit_file", {"Path": at(more[0]), "Target": old, "Replacement": new}, "Edited."),
             }[what]()
             rows = [self.step("PLANNER_RESPONSE", "", [{"name": name, "args": given}]),
@@ -630,11 +663,13 @@ class Client:
         self.keep(path, rows)
 
     def calls(self, asked):
-        """Claude writes a call into its record before it asks for permission."""
+        """Claude and Antigravity write a call into their records before they ask for permission."""
         if NAME == "claude":
             given = {"command": asked["command"], **({"description": asked["why"]} if asked["why"] else {})}
             self.called = self.used("Bash", given, "", {})[0]
             self.keep(self.record(), [self.called])
+        elif NAME == "agy":
+            self.keep(self.record(), [self.planned(asked["command"])])
 
     def settled(self, asked, allowed):
         """What the record says after the person has answered. The words for Antigravity's refusal are a guess."""
@@ -655,12 +690,11 @@ class Client:
             self.keep(self.record(), rows)
         else:
             text = f"Command exited with code 0.\nCommand output:\n{out}\n" if allowed else "The user denied permission to run this command."
-            rows = [] if asked is self.open else [self.planned(command)]
-            self.keep(self.record(), rows + [self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
+            self.keep(self.record(), [self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
 
     def planned(self, command):
-        """Antigravity's row with a call. What comes back gets a row of its own."""
-        return self.step("PLANNER_RESPONSE", "", [{"name": "run_command", "args": {"CommandLine": command, "Cwd": CWD}}])
+        """Antigravity's row with a call, which can't name a folder in 1.6.3. What comes back gets a row of its own."""
+        return self.step("PLANNER_RESPONSE", "", [{"name": "run_command", "args": {"CommandLine": command}}])
 
     def hold(self):
         """Antigravity keeps a database and a lock per conversation. Vapor finds the conversation by the lock that is open."""
@@ -728,7 +762,7 @@ class Client:
 
     def asks(self, head, choices, safe, hint, chosen):
         """The pointer begins on the safe answer, and Esc gives it."""
-        self.question, self.pointer = (head, choices, safe, hint, chosen), safe
+        self.question, self.pointer, self.stirs = (head, choices, safe, hint, chosen), safe, 5
         self.go("question")
 
     def take_screen(self):
@@ -943,11 +977,25 @@ class Client:
         title = self.title if len(self.title) <= w - 3 else self.title[:w - 4] + "…"
         return f"{'─' * (w - len(title) - 3)} {title} ─" if title else "─" * w
 
+    def draft(self):
+        """A long paste is only a label in the real clients. `folds.json` can say from how many letters on. Nobody has measured that in Antigravity."""
+        text = self.typed
+        for n, paste in enumerate(self.pasted, 1):
+            more = f" +{paste.count(chr(10))} lines" if "\n" in paste else ""
+            text = text.replace(paste, {"claude": f"[Pasted text #{n}{more}]", "codex": f"[Pasted Content {len(paste)} chars]",
+                                        "agy": f"[Pasted text #{n} {len(paste)} chars]"}[NAME], 1)
+        return text
+
     def box(self, w):
         """The draft. A long one goes on in the next line, as in the real clients: Vapor compares what the box shows with its message."""
-        first, *more = sum((textwrap.wrap(t, max(10, w - 3), break_on_hyphens=False, drop_whitespace=False) or [""] for t in self.typed.split("\n")), [])
+        first, *more = sum((textwrap.wrap(t, max(10, w - 3), break_on_hyphens=False, drop_whitespace=False) or [""] for t in self.draft().split("\n")), [])
         mark = {"claude": "❯ ", "codex": "› ", "agy": ("> " if first else ">")}[NAME]
+        if self.suggests():
+            first = "".join(chr(DIM + ord(c)) for c in "Run the tests again."[:w - 3])
         return [mark + (first or ("Ask Codex to do anything" if NAME == "codex" else ""))] + ["  " + t for t in more]
+
+    def suggests(self):
+        return SUGGESTS and self.state == "idle" and not self.limited and not self.typed and self.said[-1:] and self.said[-1][0] == "agent"
 
     def choices(self):
         what = self.menu["command"].split()[0]
@@ -1024,17 +1072,18 @@ class Client:
         return panel if len(panel) <= room else [*body[len(body) - keep:], f" ↑ {len(body) - keep} more lines", *panel[-foot:]]
 
     def put(self, text):
-        data = text.encode()
+        text = re.sub(f"[{chr(DIM)}-{chr(DIM + 0xffff)}]+", lambda dim: "\x1b[2m" + "".join(chr(ord(c) - DIM) for c in dim[0]) + "\x1b[m", text)
+        data, self.wrote = text.encode(), time.time()
         while data:
             data = data[os.write(1, data):]
 
     def cursor(self, lines, w):
-        """The row and the column where Claude leaves it: at the pointer of a question, or behind the draft."""
+        """The row and the column where Claude leaves it: at the pointer of a question, behind the draft, or before its own words."""
         row = max((i for i, line in enumerate(lines) if line.lstrip().startswith("❯")), default=len(lines) - 1)
         if self.question or self.menu or self.limited and self.pointer >= 0:
             return row, lines[row].find("❯") + 1 or 1
         box = self.box(w)
-        return row + len(box) - 1, min(w, len(box[-1]) + 1)
+        return row + len(box) - 1, 3 if self.suggests() else min(w, len(box[-1]) + 1)
 
     def fill(self, lines, panel, w, h):
         """The screen that takes the whole terminal: the conversation at the top, the panel down to the last row. A frame is one unit, and
@@ -1117,15 +1166,22 @@ class Client:
         note("prompt", prompt=prompt, conversation=self.id)
         self.first = self.first or prompt
         self.said.append(("user", prompt))
-        self.write("user", prompt)
         # Somebody may have signed in or claimed a reset since this client came up.
         login = read(f"{CFG}/trial.json", {})
         full = [(login[key + "_resets"], key) for key in ("five", "week") if login.get(key, 0) >= 100 and login.get(key + "_resets", 0) > time.time()]
-        if full:
-            return self.refuse(*max(full))
+        self.save_late(full)
+        self.write("user", prompt)
+        if full:  # A refusal needs its way from the server, too.
+            self.steps = [["work", 0.4], ["refused", *max(full)]]
+            return self.next()
         plans = read(f"{X}/plan.json", {})
         self.steps = next((list(steps) for key, steps in plans.items() if key in prompt), [["work", 3], ["say", "Done."]])
         self.next()
+
+    def save_late(self, refused):
+        """Claude's classic screen shows a refusal before the request and the refusal are in its file."""
+        if refused and NAME == "claude" and self.whole is False:
+            self.late = self.late or []
 
     def refuse(self, until, key):
         """The login is used up. Claude Code waits by itself for a reset within 90 minutes, and it asks when the reset is days away.
@@ -1137,6 +1193,7 @@ class Client:
             words = f"You've hit your {'weekly' if key == 'week' else '5-hour'} limit · resets {claude_words(until)} (UTC)" + " · out of usage credits" * bool(LOGIN.get("out_of_credits"))
             self.said.append(("note", words))
             self.refusal, self.closed = words, 0
+        self.save_late(True)
         self.write("assistant", words, limit=True)
         self.go("limit")
 
@@ -1166,8 +1223,6 @@ class Client:
         elif what == "runs":
             self.open = {"command": more[0], "why": None}
             self.calls(self.open)
-            if NAME == "agy":
-                self.keep(self.record(), [self.planned(more[0])])
             self.go("work", secs=more[1])
         elif what == "run":
             asked = {"command": more[0], "why": more[1] if len(more) > 1 else None, "out": more[2] if len(more) > 2 else "ok"}
@@ -1191,6 +1246,8 @@ class Client:
             LOGIN.update({key: 100, **({key + "_resets": -int(-(time.time() + more[1]) // 60) * 60} if more[1:] else {})})
             save(LOGIN, f"{CFG}/trial.json")
             self.refuse(LOGIN[key + "_resets"], key)
+        elif what == "refused":
+            self.refuse(*more)
         elif what == "end":
             self.code = more[0] if more else 0
         elif what == "wait":
@@ -1212,8 +1269,7 @@ class Client:
                 for h in hooks.values():
                     command = h["PreToolUse"][0]["hooks"][0]["command"]
             what = {"cwd": CWD, "hookEventName": "PreToolUse", "lastUserInput": next((t for w, t in self.said[::-1] if w == "user"), ""),
-                    "toolCall": {"id": "1", "name": "run_command", "args": {"CommandLine": asked["command"], "Cwd": CWD,
-                                 **({"toolSummary": asked["why"]} if asked["why"] else {})}}}
+                    "toolCall": {"id": "1", "name": "run_command", "args": {"CommandLine": asked["command"], **({"toolSummary": asked["why"]} if asked["why"] else {})}}}
         if not command:
             return
         plain = not re.search(r"[|&;<>()$`]", command)
@@ -1336,7 +1392,12 @@ class Client:
         elif k == "ctrl+d" and not self.typed:
             self.code = 0
         elif len(k) == 1 or k.startswith("paste:"):
-            self.typed += k[6:] if k.startswith("paste:") else k
+            text = k[6:] if k.startswith("paste:") else k
+            most = read(f"{X}/folds.json", 800 if NAME == "claude" else 1000)
+            if most and len(text) > most:
+                note("label", letters=len(text))
+                self.pasted.append(text)
+            self.typed += text
 
     def input(self, data):
         self.keys += self.decode.decode(data)
@@ -1393,9 +1454,15 @@ class Client:
             self.key(q["key"])
         elif q["do"] == "slow":
             self.slow = q["secs"]
+        elif q["do"] == "pick":
+            # The person chose this level in Codex's own menu.
+            self.effort = q["level"]
+            self.keep(self.record(), [{"timestamp": stamp(), "type": "event_msg", "payload": {
+                "type": "thread_settings_applied", "thread_id": self.id,
+                "thread_settings": {"model": self.model, "reasoning_effort": self.effort, "collaboration_mode": {"mode": "default"}}}}])
         return {"id": self.id, "pid": os.getpid(), "client": NAME, "state": self.state, "session": os.environ.get("VAPOR_SESSION_ID"),
                 "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "login": LOGIN.get("email"), "menu": self.menu, "pointer": self.pointer, "first": self.first, "said": self.said[-2:],
-                "typed": self.typed, "model": release(self.model), "args": ARGS}
+                "typed": self.typed, "model": release(self.model), "may": self.may, "args": ARGS, "suggests": SUGGESTS}
 
     def run(self):
         door = f"{X}/c/{os.getpid()}"
@@ -1431,18 +1498,28 @@ class Client:
                     asked = True
                     self.ask_terminal()
                 self.report()
+                if self.late and self.state == "limit":
+                    time.sleep(0.07 + secrets.randbelow(31) / 1000)
+                    late, self.late = self.late, None
+                    for row in late:
+                        self.write(*row)
                 wait = 1 - time.time() % 1
                 # Claude Code goes on by itself a little more than a minute after the reset.
                 until = self.limited + 71 if self.limited and self.pointer < 0 else self.until
                 if self.marked and time.time() >= self.marked:
                     self.unmark(good=True)
                 due = [at for at in (self.since + 0.6, self.closed + 0.1) if self.refusal and at > time.time()]  # The next report.
-                for at in (self.marked, *due, *(ends for ends, _, _ in self.helpers[:1])):
+                # The real one writes something in the very moment of a key. Vapor's comes after a fifth of a second of quiet.
+                stir = self.question and self.stirs and self.wrote + 0.2 + secrets.randbelow(100) / 10000
+                for at in (self.marked, stir, *due, *(ends for ends, _, _ in self.helpers[:1])):
                     until = min(until or at, at) if at else until
                 if until:
                     wait = min(wait, max(0, until - time.time()))
                 ready, _, _ = select.select([0, wake_r, s] + ([self.child.stdout] if self.child else []) + (
                     [self.hook.stdout] if self.hook else []), [], [], wait)
+                if stir and time.time() >= stir:
+                    self.stirs -= 1
+                    self.put("\x1b[0m")
                 if wake_r in ready:
                     os.read(wake_r, 64)
                     self.last = self.last and ((0, 0), self.last[1])
@@ -1491,6 +1568,11 @@ class Client:
             for line in open(self.record()):
                 r = json.loads(line)
                 p = r.get("payload") or {}
+                # Without an option for it, a conversation goes on with the permissions of its last turn.
+                if r.get("type") == "permission-mode" and not permissions():
+                    self.may = r["permissionMode"]
+                if "active_permission_profile" in p and not permissions():
+                    self.may = {key: p[key] for key in ("approval_policy", "approvals_reviewer", "active_permission_profile")}
                 if r.get("type") == "session-owner":
                     self.whose = r["accountUuid"]
                 self.title = r.get("customTitle", self.title)

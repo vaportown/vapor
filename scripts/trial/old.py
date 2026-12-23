@@ -21,7 +21,13 @@ RELEASES = {
               "aarch64-apple-darwin": "4137c09cf5d3579a5d9be5bf6b5240ce23f8da7846477d2331b3a4b983fc9b44",
               "x86_64-unknown-linux-gnu": "4bd20554fd847610362297742460ea5b32abf5cce1d283abf662b8e6ed46e81f",
               "aarch64-unknown-linux-musl": "cb99e16f670c43ee3412aaee9b52ca903296bbd1049b431f391d4c02a0ae6206"},
+    "0.8.1": {"SHA256SUMS": "6eb465c2c7da8d6f61f6427c3d1a510db415ac2e70a87a932fd83b48ff78e2d4",
+              "aarch64-apple-darwin": "09544bbd20c5e558c62a019c9385bd796dc85243df193b63e8469d3a4cff42e8",
+              "x86_64-unknown-linux-gnu": "fe510679f5c3f0dc342e50bba8c49c8b271af2301fec404117ff9f21c028a76a",
+              "aarch64-unknown-linux-musl": "acdf1c8d7b350648d87ce8c9f8c3417d4cf060cdc876d4fb6c5d03b6c4ee541a"},
 }
+# The one that most people have when the programs under test come out.
+LAST = list(RELEASES)[-1]
 
 
 def digest(file):

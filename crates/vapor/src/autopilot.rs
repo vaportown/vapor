@@ -35,7 +35,7 @@ use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
 };
 use vapor_vt::{
-    AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep,
+    AccountCopyQuestion, AccountCopyStage, AddedFolder, BlockedKind, FolderQuestion, FolderStep,
     ImportsQuestion, ProgramStatus, ResumeQuestion, StatusReport,
 };
 
@@ -578,6 +578,21 @@ impl LaunchQuestion for AccountCopyQuestion {
     }
 }
 
+impl LaunchQuestion for AddedFolder {
+    fn next_step(&self) -> FolderStep {
+        AddedFolder::next_step(self)
+    }
+
+    /// `allowed` holds a folder that the person added in this session.
+    fn names_only(&self, allowed: &[String], _repositories: &[String]) -> Option<bool> {
+        Some(allowed.iter().any(|folder| self.names(folder)))
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.moved_from(previous)
+    }
+}
+
 impl LaunchQuestion for ResumeQuestion {
     fn next_step(&self) -> FolderStep {
         ResumeQuestion::next_step(self)
@@ -632,11 +647,15 @@ pub struct LaunchAnswerer<Q> {
     first_seen: Option<Instant>,
     left: Option<LeftToPerson>,
     acted_on: Option<Q>,
+    /// The moves, `acted_on`, and `last_sent` from before the last key.
+    undo: Option<(u32, Option<Q>, Option<Instant>)>,
     pace: Pace,
 }
 
 /// Answers the folder question a client asks at launch.
 pub type FolderAnswerer = LaunchAnswerer<FolderQuestion>;
+/// Answers for one folder beside the session's own. Claude Code asks about one after the other.
+pub(crate) type AddedAnswerer = LaunchAnswerer<AddedFolder>;
 
 impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
     /// `allowed_folders` is what the question may name: the session's folder in every
@@ -654,6 +673,7 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             reading: None,
             reading_since: started,
             acted_on: None,
+            undo: None,
             last_sent: None,
             moves: 0,
             answered: false,
@@ -664,6 +684,11 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
     /// An answerer for another question of the same client.
     pub(crate) fn beside<R: LaunchQuestion>(&self) -> LaunchAnswerer<R> {
         LaunchAnswerer::new(true, Vec::new(), self.started, self.pace)
+    }
+
+    /// Whether this one is for what the question names.
+    pub(crate) fn is_for(&self, question: &Q) -> bool {
+        question.names_only(&self.allowed_folders, &self.repositories) == Some(true)
     }
 
     /// Lets an answer cover the repositories with these roots.
@@ -793,6 +818,7 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             }
         }
         let step = question.next_step();
+        let before = (self.moves, self.acted_on.clone(), self.last_sent);
         if step == FolderStep::Confirm {
             self.answered = true;
         } else {
@@ -802,9 +828,19 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             }
             self.moves += 1;
         }
+        self.undo = Some(before);
         self.acted_on = Some(question.clone());
         self.last_sent = Some(now);
         Some(modes.key_for(step))
+    }
+
+    /// The client wrote something before the key could go out, so it never got the key. The
+    /// next pass reads that and decides again, until the same deadline.
+    pub(crate) fn key_deferred_for_output(&mut self) {
+        if let Some((moves, acted_on, last_sent)) = self.undo.take() {
+            self.answered = false;
+            (self.moves, self.acted_on, self.last_sent) = (moves, acted_on, last_sent);
+        }
     }
 
     /// A withheld or failed key cannot confirm the displayed choice. The
@@ -915,6 +951,14 @@ impl AccountCopier {
             self.copied_at = Some(SystemTime::now());
         }
         Some(key)
+    }
+
+    pub(crate) fn key_deferred_for_output(&mut self, stage: AccountCopyStage) {
+        match stage {
+            AccountCopyStage::OtherAccount => self.other.key_deferred_for_output(),
+            AccountCopyStage::ConfirmCopy => self.confirm.key_deferred_for_output(),
+        }
+        self.copied_at = None;
     }
 
     pub(crate) fn key_withheld(&mut self, stage: AccountCopyStage) {
@@ -2189,22 +2233,15 @@ impl Inbox {
     /// frame was part-way drawn, or the screen offered paid usage. Text that never went
     /// in is typed later, from the start. A first Enter that never went in is tried
     /// again on a later step, under every rule it was first sent under. A later Enter
-    /// counts as pressed.
+    /// counts as pressed. A person's reply that meets a turn, a question, or local input
+    /// on that later step is given up there.
     pub fn withheld(&mut self) {
         match (self.unconfirmed.take(), self.typing.take()) {
             (Some(InboxWrite::Text), Some(typing)) => {
-                if typing.message.id.starts_with(session_input::INBOX_REF) {
-                    self.settle(typing.message.id, INBOX_REFUSED);
-                    return;
-                }
                 self.waiting.push_front(typing.message);
                 self.idle_since = None;
             }
             (Some(InboxWrite::Enter), Some(mut typing)) => {
-                if typing.message.id.starts_with(session_input::INBOX_REF) {
-                    self.settle(typing.message.id, InboxSettle::LEFT_IN_EDITOR);
-                    return;
-                }
                 if typing.enters == 1 {
                     typing.enters = 0;
                     typing.step = InboxStep::Enter;
@@ -4793,6 +4830,72 @@ mod tests {
                 blind(&mut inbox, quiet(start, Duration::from_secs(9))),
                 InboxAction::Nothing
             );
+        }
+    }
+
+    #[test]
+    fn person_reply_goes_in_later_when_its_keys_stayed_back() {
+        let (mut inbox, start) = reply_ready();
+        let text = || InboxAction::Type(RAW.as_bytes().to_vec());
+        assert_eq!(blind(&mut inbox, quiet(start, IDLE_SETTLE)), text());
+        // Output came in with the key, so nothing was written.
+        inbox.withheld();
+        let later = IDLE_SETTLE + Duration::from_millis(1);
+        assert_eq!(blind(&mut inbox, quiet(start, later)), InboxAction::Nothing);
+        let again = later + IDLE_SETTLE;
+        assert_eq!(blind(&mut inbox, quiet(start, again)), text());
+        let due = again + ENTER_DELAY;
+        for _ in 0..2 {
+            assert_eq!(
+                inbox.tick(drafted(start, due), &TermModes::default(), &mut |_| true),
+                enter()
+            );
+            inbox.withheld();
+        }
+        assert_eq!(
+            inbox.tick(drafted(start, due), &TermModes::default(), &mut |_| true),
+            enter()
+        );
+        let mut works = quiet(start, due + ENTER_DELAY);
+        works.working = true;
+        assert_eq!(blind(&mut inbox, works), settled(REPLY, InboxSettle::SENT));
+    }
+
+    #[test]
+    fn person_reply_whose_keys_stayed_back_never_waits_for_another_prompt() {
+        for entering in [false, true] {
+            for i in 0..4 {
+                let (mut inbox, start) = reply_ready();
+                assert!(matches!(
+                    blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                    InboxAction::Type(_)
+                ));
+                let mut frame = quiet(start, IDLE_SETTLE);
+                if entering {
+                    frame = drafted(start, IDLE_SETTLE + ENTER_DELAY);
+                    let shown = &mut |_: &str| true;
+                    assert_eq!(inbox.tick(frame, &TermModes::default(), shown), enter());
+                }
+                inbox.withheld();
+                match i {
+                    0 => frame.working = true,
+                    1 => frame.clear_to_submit = false,
+                    2 if entering => frame.now += ANSWER_GRACE,
+                    2 => frame.at_empty_prompt = false,
+                    _ => frame.last_typed_ms = Some(frame.now_ms),
+                }
+                let outcome = if entering {
+                    InboxSettle::LEFT_IN_EDITOR
+                } else {
+                    INBOX_REFUSED
+                };
+                assert_eq!(
+                    blind(&mut inbox, frame),
+                    settled(REPLY, outcome),
+                    "entering: {entering}, case {i}"
+                );
+                assert!(!inbox.holding());
+            }
         }
     }
 
