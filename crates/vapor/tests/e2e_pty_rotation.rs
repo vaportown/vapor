@@ -3028,6 +3028,60 @@ exit 8
         }
     }
 
+    /// After the hangup Claude Code stops the shells that it started, and needs up to a second
+    /// and a half for it. Killed before that, it leaves them running without an owner.
+    fn real_pty_the_old_client_has_time_to_end_after_a_move() {
+        let dir = unique_temp_dir("old-client-ends");
+        let store = LocalPoolStore::in_memory();
+        for id in ["first", "next"] {
+            let profile = dir.join(format!("profile-{id}"));
+            fs::create_dir_all(&profile).unwrap();
+            store
+                .upsert_account(make_claude_account(id, id, &profile))
+                .unwrap();
+        }
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, next) = (dir.join("first"), dir.join("next"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\ntrap 'sleep 0.6; : > ended; exit 0' HUP\n\
+                 stty -echo\ncat '{limit}'\nwhile :; do sleep 0.05; done\n"
+            ),
+        );
+        write_executable_script(
+            &next,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n\
+                 n=0\nwhile [ ! -e ended ]; do\n  n=$((n + 1))\n  \
+                 [ \"$n\" -lt 100 ] || exit 7\n  sleep 0.05\ndone\n"
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "first" {
+                    &first
+                } else {
+                    &next
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert_eq!(outcome.active_account_id.0, "next", "{screen}");
+        assert_eq!(
+            outcome.exit_code, 0,
+            "the old client was killed before it had stopped its shells:\n{screen}"
+        );
+    }
+
     const LIMITS_ON_SCREEN: [(ProviderKind, &str); 2] = [
         (ProviderKind::Claude, samples::CLAUDE_LIMIT_MENU),
         (ProviderKind::Codex, samples::CODEX_USAGE_LIMIT),
@@ -12163,6 +12217,7 @@ exit 8
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
+        real_pty_the_old_client_has_time_to_end_after_a_move,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,

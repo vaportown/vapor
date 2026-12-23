@@ -401,6 +401,28 @@ mod tests {
         assert_eq!(child.wait().unwrap().exit_code(), 5);
     }
 
+    /// After an update of Vapor the client is an adopted one, and nothing else would end it.
+    #[cfg(unix)]
+    #[test]
+    fn an_adopted_child_that_ignores_the_hangup_is_stopped() {
+        use std::io::Read;
+        let pair = portable_pty::native_pty_system()
+            .openpty(Default::default())
+            .unwrap();
+        let mut command = portable_pty::CommandBuilder::new("sh");
+        command.args(["-c", "trap '' HUP; echo ready; exec sleep 30"]);
+        let running = pair.slave.spawn_command(command).unwrap();
+        let mut ready = [0; 5];
+        let mut output = pair.master.try_clone_reader().unwrap();
+        output.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready");
+        // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+        let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+        let (_terminal, mut child) = adopt(master, running.process_id().unwrap()).unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+
     #[test]
     fn adopt_refuses_what_is_not_a_terminal_and_child() {
         if !cfg!(unix) {
