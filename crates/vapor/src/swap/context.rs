@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::{
-    AutoFollowup, Continuation, InboxAtExit, PendingHandoff, RecoveryOutcome, RunnerConfig,
-    SessionFacts, TitleWatch, unix_ms,
+    AutoFollowup, Continuation, InboxAtExit, PendingHandoff, RunnerConfig, SessionFacts,
+    TitleWatch, unix_ms,
 };
 use std::time::{Instant, SystemTime};
 
@@ -56,9 +56,7 @@ impl<'a> ConversationContext<'a> {
         self.initial_goal = None;
         self.facts.task = None;
         self.titles.reset();
-        if let Some(mut handoff) = pending.take() {
-            handoff.finish_check(RecoveryOutcome::Withdrawn);
-        }
+        *pending = None;
         let now_ms = unix_ms(SystemTime::now());
         continuation.client_replaced(now_ms);
         followup.policy_changed(now_ms);

@@ -5,9 +5,8 @@
 
 use super::{
     AntigravityState, CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus,
-    PromptDelivery, ProviderKind, PtyEvent, RecoveryOutcome, ScreenClassification, SessionActivity,
-    at_work, classify, health, is_admitted_state, osc_status_for_screen, shows_draft,
-    to_vt_provider, typed_input,
+    PromptDelivery, ProviderKind, PtyEvent, ScreenClassification, SessionActivity, at_work,
+    classify, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider, typed_input,
 };
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -49,7 +48,6 @@ impl LivePty {
         host_out: &mut W,
         pace: &Pace,
         answer_query: bool,
-        watch: &mut health::RecoveryWatch,
         person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
         let collapsed = match typed_input::typed_line(line, self.modes.bracketed_paste) {
@@ -111,7 +109,6 @@ impl LivePty {
             // The first welcome redraw can outlast the ordinary draw window.
             // No bytes have been written. Allow one longer wait, yielding
             // immediately to input. There is never a second paste.
-            watch.note(RecoveryOutcome::Retrying, Instant::now());
             settled = self.pump_while(
                 host_out,
                 answer_query,

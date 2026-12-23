@@ -210,7 +210,6 @@ impl WalkEvidence<'_> {
 pub(super) enum StartupRetry {
     #[default]
     Available,
-    Scheduled,
     Spent,
 }
 
@@ -226,20 +225,10 @@ impl StartupRetry {
         {
             return false;
         }
-        *self = Self::Scheduled;
+        *self = Self::Spent;
         waiting.rewalk_at = waiting
             .rewalk_at
             .min(Instant::now() + Duration::from_secs(3));
-        true
-    }
-
-    /// Attribute only a walk that actually started. Input or recovery can
-    /// withdraw the wait before the timer or a capacity update wakes it.
-    pub(super) fn take(&mut self) -> bool {
-        if *self != Self::Scheduled {
-            return false;
-        }
-        *self = Self::Spent;
         true
     }
 }

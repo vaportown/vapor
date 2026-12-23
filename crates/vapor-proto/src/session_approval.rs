@@ -51,22 +51,6 @@ pub struct ReportEnrollment {
     pub birth: String,
 }
 
-/// First reviewer process attempted for this request. Local Health only.
-/// A successful spawn says nothing about when the client became responsive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReviewerStartup {
-    Standby,
-    Starting,
-    Failed {
-        spawn_ms: u64,
-    },
-    Started {
-        spawn_ms: u64,
-        first_output_ms: Option<u64>,
-    },
-}
-
 /// A host-local record and the exact wrapper session currently attached to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
