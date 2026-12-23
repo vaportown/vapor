@@ -11,7 +11,8 @@ use crate::home::actions::{self, Ended};
 use crate::home::needs::lost::{self, pending};
 use std::io;
 use vapor_proto::{
-    AdoptSessionRequest, LOST_FACET, REX_RECOVERY_LIMIT as STOPPED, TaskRecord, TaskState,
+    AdoptSessionRequest, AttentionKind, LOST_FACET, REX_RECOVERY_LIMIT as STOPPED, TaskRecord,
+    TaskState,
 };
 use vapor_providers::interrupted::CONTINUE_PROMPT;
 pub(super) use vapor_providers::rex_recovery::eligible;
@@ -131,8 +132,9 @@ impl DaemonState {
             files.save(&run).map_err(|_| conflict())?;
             let settings = files.consume(&item).map_err(|_| conflict())?;
             let allowed = settings.continue_work
-                && item.working
-                && prior.as_ref().is_some_and(|task| interrupted(task, &db));
+                && prior
+                    .as_ref()
+                    .is_some_and(|task| interrupted(task, &item, &db));
             // The earlier service can discard a terminal while Rex is closed.
             // Reserve the conversation under a new registration before releasing
             // the lock. Never resurrect the deleted row or infer work from it.
@@ -291,22 +293,31 @@ fn reopen(
     task.updated_at_secs = DaemonState::now_secs();
 }
 
-fn interrupted(task: &TaskRecord, db: &vapor_store::VaporStore) -> bool {
-    let working = task.attention.is_none()
-        && match task.state {
-            TaskState::Working => true,
-            TaskState::Failed => task
+/// Whether the session has a turn to finish: one was under way, or the client stood at a limit.
+/// The limit may still hold. Then the wrapper waits for it, as it does for every other session.
+fn interrupted(task: &TaskRecord, run: &Checkpoint, db: &vapor_store::VaporStore) -> bool {
+    let lost = |what: &str| {
+        task.state == TaskState::Failed
+            && task
                 .facets
                 .get(LOST_FACET)
-                .is_some_and(|f| f["working"] == true),
-            _ => false,
-        };
+                .is_some_and(|lost| lost[what] == true)
+    };
+    let worked = run.working
+        && task.attention.is_none()
+        && (task.state == TaskState::Working || lost("working"));
+    // Nothing works at a limit, so the checkpoint can't say that a turn is open.
+    let limited = task
+        .attention
+        .as_ref()
+        .is_some_and(|attention| attention.kind == AttentionKind::Limit);
+    let waited = run.options.retries && (limited || lost("limit"));
     let (Some(host), Some(session)) = (&task.host_id, &task.session_id) else {
         return false;
     };
     // The person's Off can land after the wrapper's last checkpoint.
     // Read the old binding while holding the task write lock.
-    working
+    (worked || waited)
         && db
             .session_approval(&vapor_proto::session_approval::Subject {
                 host_id: host.0.clone(),
@@ -438,7 +449,12 @@ impl DaemonState {
             return;
         };
         let Some(run) = self.saved_run(&task).await else {
-            self.offer_lost(&task, "Recovery is off.").await;
+            let files = Recovery::new(&self.effective_home_dir());
+            let reason = match crate::blocking::run(move || files.settings()).await {
+                Ok(None) => "Recovery is off.",
+                _ => "Vapor couldn't restore the saved session.",
+            };
+            self.offer_lost(&task, reason).await;
             return;
         };
         let (state, lost, item) = (self.clone(), task.clone(), run.clone());
@@ -459,8 +475,7 @@ impl DaemonState {
             let view = state.inner.rex_client.recovery_view(&item.block)?;
             let next = next(item.server.as_ref(), killed, &view, Self::now_secs());
             let goes_on = files.settings()?.continue_work
-                && item.working
-                && interrupted(&lost, &state.vapor_store().ok()?);
+                && interrupted(&lost, &item, &state.vapor_store().ok()?);
             Some((next, goes_on))
         };
         match crate::blocking::run(look).await.ok().flatten() {
@@ -542,10 +557,35 @@ mod tests {
         })).unwrap()
     }
 
+    /// What the wrapper of `working` had saved.
+    fn checkpoint(generation: &str, host: &str) -> Checkpoint {
+        serde_json::from_value(json!({
+            "generation": generation, "host": host,
+            "session": "before", "block": "b-2", "server": server("local", "first"),
+            "wrapper": i32::MAX, "wrapper_birth": "1", "child": i32::MAX, "child_birth": "1",
+            "saved": 1, "cwd": "/", "cwd_key": "", "account": "claude:a", "provider": "claude",
+            "profile_key": "", "conversation": "11111111-2222-4333-8444-555555555555",
+            "relative_file": "", "working": true, "options": {
+                "mode": "plan", "permissions": "off", "native_review": false,
+                "launch_questions": false, "retries": true, "followup": true, "primer": true,
+            },
+        }))
+        .unwrap()
+    }
+
+    fn attention(kind: AttentionKind) -> Option<vapor_proto::TaskAttention> {
+        Some(vapor_proto::TaskAttention {
+            kind,
+            message: "No login has room.".into(),
+            since_secs: 5,
+        })
+    }
+
     #[test]
     fn an_off_decision_after_the_last_working_checkpoint_vetoes_continuation() {
         use vapor_proto::session_approval::Subject;
         let db = vapor_store::VaporStore::open_in_memory("local").unwrap();
+        let run = checkpoint("", "local");
         let mut task = working();
         let subject = Subject {
             host_id: "local".into(),
@@ -553,21 +593,47 @@ mod tests {
             created_at_secs: task.created_at_secs,
             session_id: "before".into(),
         };
-        assert!(interrupted(&task, &db));
+        assert!(interrupted(&task, &run, &db));
         assert_eq!(
             db.change_session_approval(&subject, 1, false).unwrap(),
             Some((2, false))
         );
-        assert!(!interrupted(&task, &db));
+        assert!(!interrupted(&task, &run, &db));
         task.state = TaskState::Failed;
         task.facets
             .insert(LOST_FACET.to_owned(), json!({"working":true}));
-        assert!(!interrupted(&task, &db));
+        assert!(!interrupted(&task, &run, &db));
         assert_eq!(
             db.change_session_approval(&subject, 2, true).unwrap(),
             Some((3, true))
         );
-        assert!(interrupted(&task, &db));
+        assert!(interrupted(&task, &run, &db));
+    }
+
+    // [limit.wait] Nothing works at a limit, so the checkpoint alone can't say that a turn is open.
+    #[test]
+    fn a_session_at_its_limit_has_a_turn_to_finish() {
+        let db = vapor_store::VaporStore::open_in_memory("local").unwrap();
+        let mut run = checkpoint("", "local");
+        run.working = false;
+        let mut quiet = run.clone();
+        quiet.options.retries = false;
+        let mut waits = working();
+        waits.state = TaskState::Waiting;
+        waits.attention = attention(AttentionKind::Limit);
+        let mut lost = working();
+        lost.state = TaskState::Failed;
+        lost.facets
+            .insert(LOST_FACET.to_owned(), json!({"waiting":true, "limit":true}));
+        for task in [&waits, &lost] {
+            assert!(interrupted(task, &run, &db));
+            assert!(!interrupted(task, &quiet, &db), "nothing types into it");
+        }
+        // It asked the person something, or it had nothing to do.
+        waits.attention = attention(AttentionKind::Permission);
+        assert!(!interrupted(&waits, &run, &db));
+        waits.attention = None;
+        assert!(!interrupted(&waits, &run, &db));
     }
 
     #[test]
@@ -643,18 +709,7 @@ mod tests {
     fn lose(state: &DaemonState) -> Checkpoint {
         let files = Recovery::new(&state.effective_home_dir());
         files.configure(Some(true)).unwrap();
-        let run: Checkpoint = serde_json::from_value(json!({
-            "generation": files.settings().unwrap().generation, "host": state.host_id(),
-            "session": "before", "block": "b-2", "server": server("local", "first"),
-            "wrapper": i32::MAX, "wrapper_birth": "1", "child": i32::MAX, "child_birth": "1",
-            "saved": 1, "cwd": "/", "cwd_key": "", "account": "claude:a", "provider": "claude",
-            "profile_key": "", "conversation": "11111111-2222-4333-8444-555555555555",
-            "relative_file": "", "working": true, "options": {
-                "mode": "plan", "permissions": "off", "native_review": false,
-                "launch_questions": false, "retries": true, "followup": true, "primer": true,
-            },
-        }))
-        .unwrap();
+        let run = checkpoint(&files.settings().unwrap().generation, &state.host_id().0);
         files.save(&run).unwrap();
         let mut task = working();
         task.host_id = Some(run.host.clone());
@@ -893,6 +948,64 @@ mod tests {
         assert_eq!(task.facets[RESUME_FACET], resume);
     }
 
+    // [limit.wait] A session at its limit has a turn to finish as soon as there is room. Rex or
+    // the whole Mac can restart while it waits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_that_waited_at_its_limit_goes_on_after_a_restart() {
+        // The wrapper saves that nothing works, because the client stands at its limit.
+        let wait = |state: &DaemonState| {
+            let mut run = lose(state);
+            run.working = false;
+            let files = Recovery::new(&state.effective_home_dir());
+            files.save(&run).unwrap();
+            let mut task = state.get_task("original").unwrap();
+            task.state = TaskState::Waiting;
+            task.attention = attention(AttentionKind::Limit);
+            state.hold_tasks().upsert(task);
+            run
+        };
+
+        // Vapor opens the pane again.
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let shell = seen(&server("local", "first"), Some(true));
+        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
+        wait(&state);
+        let _rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        state.recover_lost_sessions().unwrap().await.unwrap();
+        let resume = state.get_task("original").unwrap().facets[RESUME_FACET].clone();
+
+        // Rex brings the pane back by itself.
+        let mut wrapper = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut pane = seen(&server("local", "second"), Some(false));
+        pane["pane"]["foreground"] = wrapper.id().into();
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let state = linked.clone().with_rex_client(Arc::new(Says(pane)));
+        let run = wait(&state);
+        let claim = Claim {
+            reference: reference(&run.session),
+            session: SessionId("after".into()),
+            block: run.block.clone(),
+            pid: wrapper.id(),
+            digest: run.digest(),
+        };
+        let restored = state.claim_rex_restore(claim).await;
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        assert_eq!(
+            (resume["prompt"] == CONTINUE_PROMPT, restored.unwrap()),
+            (true, true),
+            "goes on when Vapor opens it, and when Rex restores it"
+        );
+    }
+
     // [sessions.reopen] Recovery hands a refused session back to the person.
     #[tokio::test]
     async fn a_lost_session_that_rex_refuses_to_open_is_not_forgotten() {
@@ -1008,6 +1121,15 @@ mod tests {
     // [sessions.reopen] The person turns the recovery off while a session waits for it.
     #[tokio::test]
     async fn a_session_that_waits_for_the_recovery_is_offered_once_that_is_off() {
+        check_recovery_offer(false, "Recovery is off.").await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_checkpoint_does_not_mean_recovery_is_off() {
+        check_recovery_offer(true, "Vapor couldn't restore the saved session.").await;
+    }
+
+    async fn check_recovery_offer(enabled: bool, reason: &str) {
         let fake = FakeRex::new();
         let linked = fake.daemon();
         // Rex has a minute to bring the pane back by itself.
@@ -1027,7 +1149,11 @@ mod tests {
         lost::look(&state).await;
         assert!(crate::home::needs::read(&state).is_empty());
 
-        files.configure(None).unwrap();
+        if enabled {
+            files.consume(&run).unwrap();
+        } else {
+            files.configure(None).unwrap();
+        }
         if let Some(job) = state.recover_lost_sessions() {
             job.await.unwrap();
         }
@@ -1035,7 +1161,7 @@ mod tests {
         let needs = crate::home::needs::read(&state);
         assert_eq!(needs.len(), 1, "it stays closed, and nobody hears of it");
         assert!(needs[0].text.starts_with("1 session ended with Rex"));
-        assert!(needs[0].text.contains("Recovery is off."));
+        assert!(needs[0].text.contains(reason));
         assert!(state.recover_lost_sessions().is_none());
     }
 

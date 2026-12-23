@@ -8,7 +8,7 @@ use crate::daemon::{
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::rex::{RexEnv, rex_status_summary};
-use crate::swap::{PtySessionRunner, RunnerConfig};
+use crate::swap::{PtySessionRunner, RunnerConfig, handover::Opening};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -18,6 +18,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant};
+use vapor_proto::home::Role;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, ProviderKind, TaskRecord,
@@ -1034,8 +1035,12 @@ pub async fn run_from_env() -> ExitCode {
             let (provider, extra_args) = match parse_args(args) {
                 Ok(Command::RunProvider {
                     provider,
-                    extra_args,
-                }) => (provider, extra_args),
+                    mut extra_args,
+                }) => {
+                    // The opening in the pipe owns the task. Never pass its flag to the client.
+                    let _ = extract_task_flag(&mut extra_args);
+                    (provider, extra_args)
+                }
                 _ => (handed.client.provider, Vec::new()),
             };
             let launch = SessionLaunch::Handed(Box::new(handed));
@@ -1095,7 +1100,14 @@ pub async fn run_from_env() -> ExitCode {
         crate::update_cli::daily_notice();
     }
     let result = match handed {
-        Some(unread) if matches!(cmd, Command::RunProvider { .. }) => {
+        Some(unread)
+            if matches!(
+                cmd,
+                Command::RunProvider { .. }
+                    | Command::NativeResumeWrapper { .. }
+                    | Command::RexRestore(_)
+            ) =>
+        {
             crate::host_tty::reset_lost_handover();
             Err(unread)
         }
@@ -1942,24 +1954,26 @@ async fn run_session_command(
     result
 }
 
+const START_WAIT: Duration = Duration::from_secs(30);
+const START_PAUSE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(500)
+};
+
 /// The record of the session that this wrapper runs. A daemon that is starting again answers
 /// after a few seconds.
 async fn own_record(client: &VaporClient, id: &str) -> Result<TaskRecord, String> {
-    const PAUSE: Duration = if cfg!(test) {
-        Duration::ZERO
-    } else {
-        Duration::from_millis(500)
-    };
     let record = client.get_task(id).await;
     if record.is_ok() {
         return record;
     }
     let (since, mut said) = (Instant::now(), false);
-    while !matches!(client.health().await, Ok(true)) && since.elapsed() < Duration::from_secs(30) {
+    while !matches!(client.health().await, Ok(true)) && since.elapsed() < START_WAIT {
         if !std::mem::replace(&mut said, true) {
             eprintln!("Waiting for the Vapor service.");
         }
-        tokio::time::sleep(PAUSE).await;
+        tokio::time::sleep(START_PAUSE).await;
     }
     client.get_task(id).await
 }
@@ -1991,14 +2005,29 @@ async fn run_provider(
             .into_owned(),
     };
     let rex_env = RexEnv::detect();
+    let carried = handover.as_mut().and_then(|h| h.opening.take());
+    let provider = carried.as_ref().map_or(provider, |o| o.provider);
     let mut config = RunnerConfig::new(provider, cwd.clone());
-    // A bare client command selects the first provider.
-    config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
-    let mut mission = false;
+    let mut mission = None;
     let mut kept = restore.as_ref().map(|item| item.options.clone());
     let mut recoverable = task_id.is_none();
-    if let Some(tid) = task_id {
+    let mut receipt_fd = None;
+    let mut attach_task_id = task_id.map(str::to_owned);
+    config.pin_initial_provider = task_id.is_none();
+    if let Some(opening) = carried {
+        // The first wrapper already claimed this opening and delivered its prompt.
+        attach_task_id = opening.task_id;
+        receipt_fd = opening.receipt_fd;
+        mission = opening.mission;
+        recoverable = opening.recoverable;
+        kept = opening.options;
+        config.started = vapor_os::paths::local_client_home().zip(opening.started);
+        config.native_auto_review = opening.native_review;
+        config.auto_followup = mission.is_none();
+        config.allow_cross_provider = opening.allow_cross_provider;
+        config.resume = opening.resume;
+    } else if let Some(tid) = task_id {
         use vapor_providers::mission_receipts;
 
         // An error goes to task_launch_failed. A duplicate pane must leave
@@ -2007,12 +2036,18 @@ async fn run_provider(
             .filter(|path| path.is_absolute())
             .ok_or("Set HOME to an absolute path before starting this session.")?;
         let opening = mission_receipts::opening(tid);
-        let claimed = mission_receipts::try_claim(&home, tid, &opening, std::process::id())
-            .map_err(|error| mission_receipts::start_error(&error))?;
-        if !claimed {
+        let Some(receipt) = mission_receipts::hold(&home, tid, &opening, std::process::id())
+            .map_err(|error| mission_receipts::start_error(&error))?
+        else {
             eprintln!("This session was closed or is already running.");
             return Ok(1);
+        };
+        // The lock lives as long as this process, including across a release change.
+        #[cfg(unix)]
+        {
+            receipt_fd = Some(std::os::fd::AsRawFd::as_raw_fd(&receipt));
         }
+        std::mem::forget(receipt);
         let task = own_record(&client, tid).await?;
         recoverable = !task.facets.contains_key("vapor.trigger");
         mission = follow_record(&mut config, &task);
@@ -2058,23 +2093,21 @@ async fn run_provider(
     // An ordinary first registration would erase that ID before Claude starts.
     if let (Some(id), Some(resume)) = (task_id, &config.resume) {
         // A timed-out Rex launch cannot claim a retired task.
-        client
-            .attach_task(
-                id,
-                &AttachTaskRequest {
-                    pid: std::process::id(),
-                    host_id: host_id.clone(),
-                    session_id: config.session_id.clone(),
-                    account_id: resume.account.clone(),
-                    rex_block: rex_env.block.clone(),
-                    native_session_id: Some(resume.id.clone()),
-                },
-            )
-            .await?;
+        let request = AttachTaskRequest {
+            pid: std::process::id(),
+            host_id: host_id.clone(),
+            session_id: config.session_id.clone(),
+            account_id: resume.account.clone(),
+            rex_block: rex_env.block.clone(),
+            native_session_id: Some(resume.id.clone()),
+        };
+        to_daemon::register_resume(&client, id, &request).await?;
         native_resume = true;
     }
     config.extra_args = extra_args;
     if let Some(handed) = &mut handover {
+        // Re-register even when the client hasn't reported its conversation ID yet.
+        spawned.store(true, Ordering::Relaxed);
         config.session_id = handed.session_id.clone();
         client.adopt_report_carry(std::mem::take(&mut handed.reports));
     }
@@ -2085,7 +2118,7 @@ async fn run_provider(
     config.auto_continue = autopilot.continue_turns;
     config.auto_followup &= autopilot.followup_turns;
     config.primer = autopilot.primer;
-    let auto_review_scope = if task_id.is_some() {
+    let auto_review_scope = if attach_task_id.is_some() {
         LaunchAutoReviewScope::Task {
             opted_out: !config.native_auto_review,
         }
@@ -2113,7 +2146,7 @@ async fn run_provider(
     let (permission_limit, problems) = config
         .follow_settings(
             permissions,
-            mission,
+            mission.is_some(),
             vapor_os::paths::local_client_home(),
             |name| env::var(name).ok(),
         )
@@ -2133,7 +2166,6 @@ async fn run_provider(
             Arc::clone(&input),
         ),
     );
-    let attach_task_id = task_id.map(str::to_owned);
     let limits = vapor_proto::session_approval::Limits {
         permissions: match permission_limit {
             crate::approvals::ApprovalMode::Auto => {
@@ -2376,10 +2408,19 @@ async fn run_provider(
             };
         let first = register.clone();
         let reopening = restore.as_ref().map(|item| item.conversation.clone());
-        // Only a session a person started here by hand moves to a newer release.
-        let moves = attach_task_id.is_none()
-            && restore.is_none()
-            && env::var_os(crate::swap::SESSION_ID_ENV).is_none();
+        let moves = follows_releases(mission, env::var_os(crate::swap::SESSION_ID_ENV).is_some());
+        let opening = (attach_task_id.is_some() || kept.is_some()).then(|| Opening {
+            provider,
+            task_id: attach_task_id,
+            receipt_fd,
+            started: config.started.as_ref().map(|(_, choice)| choice.clone()),
+            resume: config.resume.clone(),
+            allow_cross_provider: config.allow_cross_provider,
+            options: kept,
+            native_review: config.native_auto_review,
+            mission,
+            recoverable,
+        });
         let carry_client = client.clone();
         let mut runner = PtySessionRunner::new(config, client)
             .with_handover(handover)
@@ -2419,7 +2460,7 @@ async fn run_provider(
                         ..
                     } => std::time::Duration::from_millis(100),
                     _ => {
-                        let _ = event_tx.send(ToDaemon::Event(Box::new(event), None));
+                        let _ = event_tx.send(ToDaemon::event(event));
                         return;
                     }
                 };
@@ -2467,7 +2508,9 @@ async fn run_provider(
                 .with_inbox_recipient(inbox_recipient);
         }
         if moves {
-            runner = runner.with_release_handover(Box::new(move || carry_client.report_carry()));
+            runner = runner.with_release_handover(Box::new(move || {
+                (carry_client.report_carry(), opening.clone())
+            }));
         }
         runner = runner.with_launch_callback(
             move |pid, session_id, account_id, provider, native, launch| {
@@ -2508,7 +2551,7 @@ async fn run_provider(
     }
 
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
+    to_daemon::finish(event_sender).await;
     Ok(outcome?.exit_code)
 }
 
@@ -2521,8 +2564,13 @@ fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::S
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
 }
 
+/// A mission's chat stays open for the person. Workers and nested commands end on their own.
+fn follows_releases(mission: Option<Role>, nested: bool) -> bool {
+    !nested && mission != Some(Role::Worker)
+}
+
 /// What a session's record says about how Vapor runs it.
-fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> bool {
+fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> Option<Role> {
     let says = |facet: &str, value: bool| {
         let said = task.facets.get(facet).and_then(serde_json::Value::as_bool);
         said == Some(value)
@@ -2531,8 +2579,8 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> b
     config.native_auto_review = !says("vapor.native_auto_review", false);
     // The manager of a mission says what its sessions do next. A follow-up from somebody else
     // would come between.
-    let mission = vapor_proto::missions::mission_of(task).is_some();
-    config.auto_followup = !mission;
+    let mission = vapor_proto::missions::mission_of(task).map(|(_, role)| role);
+    config.auto_followup = mission.is_none();
     mission
 }
 
@@ -2899,16 +2947,17 @@ mod tests {
             "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
         }))
         .unwrap();
-        let follows_up = |task: &vapor_proto::TaskRecord| {
+        let behavior = |task: &vapor_proto::TaskRecord| {
             let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
-            follow_record(&mut config, task);
-            config.auto_followup
+            let mission = follow_record(&mut config, task);
+            assert!(!follows_releases(mission, true));
+            (config.auto_followup, follows_releases(mission, false))
         };
-        assert!(follows_up(&task));
-        for role in [Role::Chat, Role::Worker] {
-            task.facets.insert(FACET.into(), facet("m-1", role));
-            assert!(!follows_up(&task));
-        }
+        assert_eq!(behavior(&task), (true, true));
+        task.facets.insert(FACET.into(), facet("m-1", Role::Chat));
+        assert_eq!(behavior(&task), (false, true));
+        task.facets.insert(FACET.into(), facet("m-1", Role::Worker));
+        assert_eq!(behavior(&task), (false, false));
     }
 
     #[test]

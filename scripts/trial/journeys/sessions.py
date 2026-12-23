@@ -50,10 +50,33 @@ def in_the_list(home):
 @journey("sessions.chapters", limit=200)
 def chapters(home):
     """Sonnet writes a chapter even when Trail only has a price for an earlier Sonnet."""
-    model = "claude-sonnet-5-6"
+    # Indexing an unpriced model can refresh Trail's rates midway through the journey.
+    home.env.update(VAPOR_TRAIL_OFFLINE="1", VAPOR_TRAIL_NO_CACHE="1")
+    trail = str(next(home.bin.glob("vapor-trail*")))
+
+    def price(release):
+        # The counts the stand-in reports for its summary.
+        usage = dict(provider="anthropic", model=release, input=1200, output=90, cache_read=0, cache_write=0)
+        receipt = home.run(trail, "helper-receipt", text=json.dumps(usage))
+        home.check(receipt.returncode == 0, f"Trail could not price {release}. {receipt.stderr}")
+        return json.loads(receipt.stdout)["microfuel"]
+
+    # Trail 0.6.17 prices 5.5. Keep testing the next release when it learns 5.6.
+    release = "claude-sonnet-5-5"
+    amount = price(release)
+    home.check(amount, f"Trail has no price for {release}")
+    for minor in range(6, 100):
+        model = f"claude-sonnet-5-{minor}"
+        newer = price(model)
+        if newer is None:
+            break
+        release, amount = model, newer
+    else:
+        raise Miss("The trial needs a Sonnet release without a price")
+
     home.login("claude", models={"sonnet": model})
     home.begin()
-    home.act(do="set", to={"summarize-sessions": True}, confirm=True)
+    home.act(do="set", to={"summarize-sessions": True})
     time.sleep(2)  # Vapor leaves out what began before the yes, and it counts in whole seconds.
     home.plan(**{"Fix the upload": [["work", 2], ["say", "The retry starts before the lock is released."]]})
     me = home.screen()
@@ -74,17 +97,6 @@ def chapters(home):
     me.sees(summary["answer"]["chapter_title"], within=40)
     me.picture("chapter")
 
-    # Ask Trail for the stand-in's measured tokens. A later Trail may price 5.6 itself.
-    trail = str(next(home.bin.glob("vapor-trail*")))
-    for release in (model, "claude-sonnet-5-5"):
-        usage = dict(provider="anthropic", model=release, input=1200, output=90, cache_read=0, cache_write=0)
-        receipt = home.run(trail, "helper-receipt", text=json.dumps(usage))
-        home.check(receipt.returncode == 0, f"Trail could not price {release}. {receipt.stderr}")
-        amount = json.loads(receipt.stdout)["microfuel"]
-        if amount:
-            break
-    else:
-        raise Miss("Trail has no price for either Sonnet release")
     with sqlite3.connect(database) as store:
         charges = store.execute("SELECT model, amount FROM mission_digest_calls WHERE mission='automatic-summaries'").fetchall()
         daily, = store.execute("SELECT daily FROM automatic_summaries").fetchone()

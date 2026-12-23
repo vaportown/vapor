@@ -199,7 +199,7 @@ impl FailureReader {
             .for_failure()
             .and_then(|records| self.parse_failure(records))
             .filter(|failure| {
-                failure.kind == FailureKind::UsageLimit || tail.for_automation().is_some()
+                failure.kind != FailureKind::Transient || tail.for_automation().is_some()
             });
         // A writer can replace or truncate and regrow the file while
         // preserving both length and mtime. Do not cache a moving read.
@@ -216,6 +216,12 @@ impl FailureReader {
             return claude_session_failure(tail, &id);
         }
         let failure = parse_provider_failure(self.provider, tail)?;
+        if self.provider == ProviderKind::Antigravity
+            && failure.kind == FailureKind::SignInExpired
+            && !tail.ends_with('\n')
+        {
+            return None;
+        }
         if self.provider == ProviderKind::Codex
             && failure.kind == FailureKind::Transient
             && vapor_providers::codex::turn_status(tail).waiting()

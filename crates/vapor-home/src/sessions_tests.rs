@@ -148,6 +148,100 @@ fn only_the_recent_count_is_shown_until_enter_or_a_tap() {
     assert!(Sessions::default().lines(&home, &cx(60)).is_empty());
 }
 
+// [screen.way-back] [sessions.reopen]
+#[test]
+fn reopening_the_last_session_closes_the_closed_list() {
+    for width in [40, 60, 80, 240] {
+        let cx = Cx {
+            tiles: width == 240,
+            room: Some(20),
+            ..cx(width)
+        };
+        for tap in [false, true] {
+            let mut home = Home::empty();
+            home.recently_closed = 1;
+            let mut part = Sessions::default();
+            part.tap(&Tap("list".into()), &home, &cx);
+            assert_eq!(part.wants(&home, &cx), Some(closed("")));
+            answer(&mut part, &home, "", &[("s0", "Build")]);
+            if cx.tiles {
+                part.go_to("s0", &home, &cx);
+            }
+            let did = if tap {
+                part.tap(&Tap("open s0".into()), &home, &cx)
+            } else {
+                part.key(Key::plain(Code::Enter), &home, &cx)
+            };
+            let request = asks(&did).unwrap();
+            assert!(matches!(request, HomeRequest::Open { session, .. } if session == "s0"));
+            if tap {
+                part.reply_to(request, HomeReply::Done, &home, &cx);
+            }
+            assert!(part.open(), "the feed still shows no open session");
+            home.recently_closed = 0;
+            let mut session = busy().sessions.remove(0);
+            session.state = SessionState::Done;
+            home.sessions.push(session);
+            part.changed(&home, &cx);
+            if !tap {
+                part.reply_to(request, HomeReply::Done, &home, &cx);
+            }
+            assert!(!part.open());
+            let rows = if cx.tiles {
+                let wall = part.tiles(&home, &cx);
+                assert_eq!(wall.groups[0].items, ["s0"]);
+                wall.head
+            } else {
+                part.lines(&home, &cx)
+            };
+            assert!(rows[0].text().contains("1 done"), "{}", text(&rows));
+            assert!(!rows.iter().any(|row| row.key == "find"));
+        }
+    }
+}
+
+// [screen.letters] [screen.way-back]
+#[test]
+fn a_reopened_session_leaves_another_search_alone() {
+    let mut home = Home::empty();
+    home.recently_closed = 1;
+    let mut next = Home::empty();
+    next.sessions.push(busy().sessions.remove(0));
+    let search = || {
+        let mut part = opened(&home);
+        answer(&mut part, &home, "", &[("s0", "Build")]);
+        part
+    };
+    // Somebody else reopens it while this search is still empty.
+    let mut part = search();
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+
+    let mut part = search();
+    let did = press(&mut part, &home, &[Code::Enter]);
+    let no = HomeReply::Refused {
+        why: vapor_proto::home::Refusal::Failed,
+        say: "Rex is away.".into(),
+    };
+    part.reply_to(asks(&did).unwrap(), no, &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+
+    let mut part = search();
+    press(&mut part, &home, &[Code::Enter]);
+    part.paste("test", &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+    assert_eq!(part.field.text(), "test");
+
+    let mut part = opened(&home);
+    answer(&mut part, &home, "", &[("s0", "Build"), ("older", "Older")]);
+    part.tap(&Tap("open s0".into()), &home, &cx(75));
+    part.changed(&next, &cx(75));
+    assert!(part.open());
+    assert_eq!(titles(&part, &next), ["Older"]);
+}
+
 // [sessions.count]
 #[test]
 fn the_count_opens_the_list() {
@@ -659,6 +753,28 @@ fn a_session_that_closes_is_looked_up_again() {
     home.sessions.push(gone);
     part.changed(&home, &cx(75));
     assert!(part.closed.is_empty());
+}
+
+thread_local! {
+    pub(super) static LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// [sessions.search]
+#[test]
+fn a_search_edit_builds_the_list_only_once() {
+    let home = busy();
+    let mut part = opened(&home);
+    say(&mut part, &home, "lock");
+    press(&mut part, &home, &[Code::Down]);
+    assert_ne!(part.index, 0);
+    for code in [Code::Char(' '), Code::Backspace] {
+        LISTS.set(0);
+        press(&mut part, &home, &[code]);
+        let shown = draw(&part, &home, 75);
+        assert_eq!(LISTS.get(), 1);
+        assert_eq!(part.index, 0);
+        assert!(shown.contains(">● Fix the flaky upload test"), "{shown}");
+    }
 }
 
 // [sessions.search]

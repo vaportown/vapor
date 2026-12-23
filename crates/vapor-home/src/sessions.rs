@@ -107,6 +107,8 @@ pub struct Sessions {
     closed: Vec<Session>,
     closed_chapters: Vec<Chapter>,
     closed_for: Option<String>,
+    /// The last key or tap asked to reopen this session from Closed.
+    reopening: Option<String>,
     /// What it was asked for last: [`Home::closed`] and the words.
     asked: Option<(u64, String)>,
     /// It was away then.
@@ -409,6 +411,8 @@ impl Sessions {
     }
 
     fn list(&self, home: &Home, cx: &Cx) -> Vec<Row> {
+        #[cfg(test)]
+        tests::LISTS.with(|lists| lists.update(|n| n + 1));
         let sections = self.sections(home);
         let draw = self.draw(&sections, None, home, cx);
         let mut rows = self.header(home, cx);
@@ -820,6 +824,12 @@ impl Sessions {
     fn best(&mut self, home: &Home, cx: &Cx) {
         if self.searches() {
             self.at = self.first(home).unwrap_or_default();
+            // Search results have no group headings. The first match is
+            // always item zero, even when its chapters are open.
+            if matches!(self.at, Item::Session(_)) {
+                self.index = 0;
+                return;
+            }
         }
         self.settle(true, home, cx);
     }
@@ -878,6 +888,18 @@ impl Sessions {
         self.filter(show, home, cx);
     }
 
+    /// Another screen can reopen the last session too. Only leave the
+    /// empty search when the person asked to reopen it here.
+    fn note_open(&mut self, did: &Did) {
+        self.reopening = None;
+        if self.show == Show::Closed
+            && self.field.is_empty()
+            && let Did::And(Then::Ask(HomeRequest::Open { session, .. })) = did
+        {
+            self.reopening = Some(session.clone());
+        }
+    }
+
     /// The other order. In a search nobody would see it change.
     fn reorder(&mut self, home: &Home, cx: &Cx) {
         if !self.searches() {
@@ -917,7 +939,8 @@ impl Sessions {
             self.reorder(home, cx);
             return Did::Done;
         }
-        if !plain {
+        // Editing the search needs no rows from the previous results.
+        if !plain || matches!(key.code, Code::Char(_) | Code::Backspace | Code::Delete) {
             return self.write(key, home, cx);
         }
         let items = self.items(home, cx);
@@ -991,7 +1014,9 @@ impl Part for Sessions {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        self.press(key, home, cx)
+        let did = self.press(key, home, cx);
+        self.note_open(&did);
+        did
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
@@ -1023,6 +1048,7 @@ impl Part for Sessions {
             }
         }
         self.settle(true, home, cx);
+        self.note_open(&did);
         did
     }
 
@@ -1030,6 +1056,7 @@ impl Part for Sessions {
         if !self.open {
             return Did::Pass;
         }
+        self.reopening = None;
         self.field.paste(text);
         self.typed(home, cx);
         Did::Done
@@ -1053,6 +1080,11 @@ impl Part for Sessions {
         self.closed.retain(|session| !open.contains(&*session.id));
         self.closed_chapters
             .retain(|chapter| !open.contains(&*chapter.session));
+        // The feed can show the session before or after the reply to Open.
+        let reopened = self.reopening.take_if(|id| open.contains(id.as_str()));
+        if reopened.is_some() && !self.all(home).any(|s| s.state == SessionState::Closed) {
+            self.close(cx);
+        }
         if std::mem::take(&mut self.unanswered) {
             self.asked = None;
         }
@@ -1095,7 +1127,12 @@ impl Part for Sessions {
                 self.unanswered = true;
                 Did::Done
             }
-            (_, HomeReply::Refused { say, .. }) => Did::And(Then::Say(say)),
+            (_, HomeReply::Refused { say, .. }) => {
+                if let HomeRequest::Open { session, .. } = to {
+                    self.reopening.take_if(|id| id == session);
+                }
+                Did::And(Then::Say(say))
+            }
             _ => Did::Done,
         }
     }

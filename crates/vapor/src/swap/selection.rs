@@ -50,8 +50,11 @@ impl LivePty {
         {
             return Ok(None);
         }
+        // A refusal stands beside background work that goes on reporting.
         let current = |pty: &LivePty| {
-            router.input_current(input) && pty.progress_seq == progress && !pty.eof_seen
+            router.input_current(input)
+                && !pty.eof_seen
+                && (pty.progress_seq == progress || pty.limit_stands(original))
         };
         let mut reply = None;
         let ready = self.pump_while(
@@ -62,7 +65,8 @@ impl LivePty {
                 if !current(pty) {
                     return true;
                 }
-                if !pty.output_current() {
+                // The answer is judged by a whole frame below.
+                if !pty.output_current() || !pty.screen.frame_complete() {
                     return false;
                 }
                 match receive.try_recv() {

@@ -1521,6 +1521,10 @@ exit 8
         antigravity_quota_to_codex(AgyTurn::LateHistory, b"");
     }
 
+    fn real_pty_antigravity_moves_when_its_sign_in_expires() {
+        agy_notice_to_codex(AgyTurn::SignInExpired, b"", samples::ANTIGRAVITY_IDLE);
+    }
+
     /// Type as soon as the notice appears. The client reads the bytes before
     /// painting the idle editor, with no echo of the draft yet.
     struct TypeAtNotice {
@@ -1558,6 +1562,7 @@ exit 8
 
     enum AgyTurn {
         Interrupted,
+        SignInExpired,
         RecapOnly,
         Completed,
         ShortAnswer,
@@ -1640,6 +1645,7 @@ exit 8
             || matches!(
                 turn,
                 AgyTurn::Completed
+                    | AgyTurn::SignInExpired
                     | AgyTurn::ShortAnswer
                     | AgyTurn::QuotaAfterShortAnswer
                     | AgyTurn::FullAnswerFirst
@@ -1679,6 +1685,13 @@ exit 8
         };
         let log = if late || writer.is_empty() {
             String::new()
+        } else if matches!(turn, AgyTurn::SignInExpired) {
+            format!(
+                r#"{writer}
+stamp=$({STAMP})
+printf '{{"step_index":1,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"private request"}}\n' "$stamp" >&3
+printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"authentication expired; please sign in again"}}\n' "$stamp" >&3"#
+            )
         } else if full_writer
             || matches!(
                 turn,
@@ -1927,7 +1940,10 @@ perl -MTime::HiRes=sleep -e '
             vapor_providers::stage::is_recap_prompt(&prompt),
             !matches!(
                 turn,
-                AgyTurn::Interrupted | AgyTurn::LateHistory | AgyTurn::PreviewCatchesUp
+                AgyTurn::Interrupted
+                    | AgyTurn::SignInExpired
+                    | AgyTurn::LateHistory
+                    | AgyTurn::PreviewCatchesUp
             )
         );
         assert!(prompt.contains(&bundle.handoff_id));
@@ -1937,6 +1953,12 @@ perl -MTime::HiRes=sleep -e '
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let events = events.lock().unwrap();
+        if matches!(turn, AgyTurn::SignInExpired) {
+            assert!(events.iter().any(|event| matches!(event,
+                PoolEvent::LimitHit { reason, .. }
+                    if reason == vapor_providers::interrupted::ANTIGRAVITY_SIGN_IN_EXPIRED
+            )));
+        }
         assert_eq!(
             events
                 .iter()
@@ -2626,6 +2648,158 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
             captured.contains("RECEIVED_HANDOFF:"),
             "expected handoff on Account B:\n{captured}"
         );
+    }
+
+    /// A pool whose answer takes as long as two more reports of the first client. The answer
+    /// waits for the daemon in life, and for the client's own sign-in check.
+    struct UnhurriedPool<P> {
+        store: P,
+        reports: PathBuf,
+    }
+
+    impl<P: vapor_core::contracts::PoolTransport> vapor_core::contracts::PoolTransport
+        for UnhurriedPool<P>
+    {
+        fn acquire_lease(
+            &self,
+            req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            if !req.exclude_accounts.is_empty() {
+                let reports = || fs::metadata(&self.reports).map_or(0, |file| file.len());
+                let enough = reports() + 2;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while reports() < enough && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            self.store.acquire_lease(req)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            self.store.renew_lease(token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            self.store.release_lease(token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            self.store.list_accounts()
+        }
+    }
+
+    /// Runs a Claude session that shows its weekly limit menu, and nobody answers it. Its
+    /// background workflow goes on and says so in the terminal ten times a second. The last
+    /// reading of its login still shows room in the week. With `wait`, the other login has room
+    /// only after two and a half seconds.
+    fn weekly_menu_beside_a_workflow(wait: bool) {
+        let dir = unique_temp_dir("weekly-menu-workflow");
+        let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let menu = frame_file(
+            &dir,
+            "menu",
+            concat!(
+                "\x1b[2J\x1b[H  ⎿  You've hit your weekly limit · resets Dec 28 at 1pm\r\n",
+                "────────────────────────────────────────────────────────\r\n",
+                " What do you want to do?\r\n\r\n ❯ 1. Stop and wait for limit to reset\r\n",
+                "   2. Wait here, then continue automatically at Dec 28 at 1pm\r\n",
+                "   3. Switch to usage credits\r\n\r\n",
+                " enter to confirm · esc to cancel"
+            ),
+        );
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+printf '\033]7501;state=working:id=workflow:app=claude-code\007'
+cat '{menu}'
+printf '\033]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\007'
+n=0
+while [ "$n" -lt 100 ]; do
+  n=$((n + 1))
+  printf '\033]7501;state=working:id=workflow:app=claude-code:progress=%d\007' "$n"
+  printf x >> reports
+  [ "$n" -ne 25 ] || : > room
+  sleep 0.1
+done
+exit 8
+"#
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nprintf x >> starts\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut a = make_claude_account("claude:a", "Account A", &cfg_a);
+        a.usage = Some(claude_reading(1_200, 20, 38));
+        store.upsert_account(a).unwrap();
+        let mut b = make_claude_account("claude:b", "Account B", &cfg_b);
+        b.usage = Some(claude_reading(60, if wait { 100 } else { 50 }, 60));
+        store.upsert_account(b.clone()).unwrap();
+        b.usage = Some(claude_reading(0, 0, 60));
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.pace.limit_background_grace = Duration::from_millis(120);
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        let pool = UnhurriedPool {
+            store: ChangingPool::new(store, dir.join("room"), b),
+            reports: dir.join("reports"),
+        };
+        let outcome = PtySessionRunner::new(config, pool)
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "claude:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let limits = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, PoolEvent::LimitHit { .. }))
+            .count();
+        let screen = screen.as_string();
+        assert_eq!(
+            outcome.active_account_id,
+            AccountId("claude:b".to_string()),
+            "the session stayed at the menu, and Vapor reported its limit {limits} times:\n{screen}"
+        );
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert_eq!(limits, 1, "one refusal is one limit:\n{screen}");
+        assert_eq!(fs::read(dir.join("starts")).unwrap(), b"x");
+        assert!(dir.join("received").exists());
+        let waited = screen
+            .matches("No login has room. Vapor will try again")
+            .count();
+        assert_eq!(waited, usize::from(wait), "{screen}");
+    }
+
+    /// The session moves once the menu has stood through the grace period. A report that
+    /// arrives while the pool decides is no reason to stay.
+    fn real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting() {
+        weekly_menu_beside_a_workflow(false);
+    }
+
+    /// With every login full, the session says once that it waits, and moves as soon as a login
+    /// has room. The reports of the workflow end neither the wait nor the search.
+    fn real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting() {
+        weekly_menu_beside_a_workflow(true);
     }
 
     fn real_pty_resizes_the_attached_replacement_for_a_full_redraw() {
@@ -8267,6 +8441,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_rollout_limit(RolloutLimit::UnknownScreen);
     }
 
+    fn real_pty_codex_moves_after_losing_its_sign_in_without_claiming_a_reset() {
+        check_rollout_limit(RolloutLimit::SignInExpired);
+    }
+
     fn real_pty_codex_question_holds_a_logged_limit_until_the_person_answers() {
         check_rollout_limit(RolloutLimit::Question);
     }
@@ -8424,6 +8602,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         Replaced,
         Append,
         UnknownScreen,
+        SignInExpired,
         Question,
         QueuedQuestion,
         RedrawDuringAdmission,
@@ -8577,7 +8756,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             || stale
             || appended
             || rewritten
-            || matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
+            || matches!(
+                case,
+                RolloutLimit::UnknownScreen | RolloutLimit::SignInExpired | RolloutLimit::Resumed
+            );
         let publish = format!(
             "exec 3>&-\nmv '{}' '{}'",
             pending.display(),
@@ -8725,10 +8907,13 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
             ),
+            RolloutLimit::SignInExpired => format!("cat '{}'", frame_file(&dir, "expired", samples::CODEX_IDLE)),
             RolloutLimit::UnknownScreen | RolloutLimit::Resumed => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
         };
         let child_client = dir.join("mock_codex_child.sh");
-        let result = if warning {
+        let result = if case == RolloutLimit::SignInExpired {
+            r#""last_agent_message":null,"error":{"message":"Your access token could not be refreshed. Please log out and sign in again.","codex_error_info":"unauthorized"}"#
+        } else if warning {
             r#""last_agent_message":"Ready to publish.""#
         } else if matches!(
             case,
@@ -9028,7 +9213,16 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             .count();
         let refused = attempted && !warning;
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
-        assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
+        if case == RolloutLimit::SignInExpired {
+            assert!(events.lock().unwrap().iter().any(|event| matches!(event,
+                PoolEvent::LimitHit { reason, resolved_by_reset: false, .. }
+                if reason == vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED
+            )));
+        }
+        assert_eq!(
+            claims.load(Ordering::SeqCst),
+            u64::from(refused && case != RolloutLimit::SignInExpired)
+        );
         if resumed
             || typing_at_launch
             || new_turn
@@ -10505,6 +10699,300 @@ exit 8
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
+    /// A reading of a Claude login: how much of its five hours and of its week is used.
+    fn claude_reading(age_secs: u64, five_hour: u16, week: u16) -> vapor_proto::UsageSnapshot {
+        let observed_at_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - age_secs;
+        let window = |percent: u16, window_secs: u64| {
+            Some(vapor_proto::QuotaWindow {
+                used: vapor_proto::BasisPoints(percent * 100),
+                resets_at_secs: Some(observed_at_secs + window_secs / 2),
+                window_secs,
+            })
+        };
+        vapor_proto::UsageSnapshot {
+            observed_at_secs,
+            five_hour: window(five_hour, 5 * 3_600),
+            weekly: window(week, 7 * 86_400),
+            ..Default::default()
+        }
+    }
+
+    /// A pool in which one login changes once the file `when` exists.
+    struct ChangingPool {
+        store: LocalPoolStore,
+        when: PathBuf,
+        then: Mutex<Option<AccountRecord>>,
+    }
+
+    impl ChangingPool {
+        fn new(store: LocalPoolStore, when: PathBuf, then: AccountRecord) -> Self {
+            let then = Mutex::new(Some(then));
+            Self { store, when, then }
+        }
+
+        fn change(&self) {
+            if self.when.exists()
+                && let Some(account) = self.then.lock().unwrap().take()
+            {
+                self.store.upsert_account(account).unwrap();
+            }
+        }
+    }
+
+    impl vapor_core::contracts::PoolTransport for ChangingPool {
+        fn acquire_lease(
+            &self,
+            req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            self.change();
+            self.store.acquire_lease(req)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            self.store.renew_lease(token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            self.store.release_lease(token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            self.change();
+            self.store.list_accounts()
+        }
+    }
+
+    // [limit.switch] Codex ran the second turn on Reserve. The next login
+    // must use the model and effort the person chose before that turn.
+    fn real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room() {
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        let dir = unique_temp_dir("codex-reserve-model");
+        let cwd = dir.to_string_lossy().into_owned();
+        let message = |role: &str, kind: &str, text: &str| {
+            serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"response_item",
+                "payload":{"type":"message","role":role,"content":[{"type":kind,"text":text}]}})
+        };
+        let turn = |id: &str, model: &str, effort: &str, request: &str, answer: &str| {
+            let event = |kind: &str| {
+                serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"event_msg",
+                    "payload":{"type":kind,"turn_id":id}})
+            };
+            vec![
+                event("task_started"),
+                serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"turn_context",
+                    "payload":{"turn_id":id,"cwd":cwd,"model":model,"effort":effort}}),
+                message("user", "input_text", request),
+                message("assistant", "output_text", answer),
+                event("task_complete"),
+            ]
+        };
+        let mut rows = vec![
+            serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
+            "payload":{"id":ID,"cwd":cwd,"source":"cli","model_provider":"openai"}}),
+        ];
+        rows.extend(turn(
+            "turn-1",
+            "gpt-6.3-astra",
+            "ultra",
+            "Move the export to the new interface.",
+            "Done.",
+        ));
+        rows.extend(turn(
+            "turn-2",
+            "gpt-reserve",
+            "medium",
+            "Now update its tests.",
+            "The tests are updated.",
+        ));
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(dir.join("rows"), rows).unwrap();
+        let shown = samples::CODEX_IDLE
+            .replace(
+                "• Done.",
+                "› Now update its tests.\r\n\r\n• Automatically switched to Luna Reserve medium due to usage limits.\r\n\r\n• The tests are updated.",
+            )
+            .replace("GPT-6.2-Astra high", "Luna Reserve medium");
+        assert!(shown.contains("switched to Luna") && shown.contains("Luna Reserve medium ·"));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nday=\"$CODEX_HOME/sessions/2026/12/22\"\nmkdir -p \"$day\"\n\
+                 exec 3>>\"$day/rollout-2026-12-22T12-00-00-{ID}.jsonl\"\ncat rows >&3\n\
+                 stty raw -echo min 0 time 50\n: > typed-first\ncat '{}'\n\
+                 dd bs=1 count=1 >> typed-first 2>/dev/null\nexit 8\n",
+                frame_file(&dir, "reserve", &shown)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nprintf '%s\\n' \"$@\" > options\n\
+                 stty raw -echo min 0 time 20\ncat '{}'\n\
+                 dd bs=65536 count=1 of=typed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "idle", samples::CODEX_IDLE)
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        // The first login's week ends sooner. Its last reading still shows room.
+        for (id, age_secs) in [("codex:a", 3_600), ("codex:b", 0)] {
+            let profile = dir.join(id.replace(':', "-"));
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(id, id, &profile);
+            account.provider = ProviderKind::Codex;
+            account.usage = Some(claude_reading(age_secs, 50, 50));
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+        config.extra_args = [
+            "--model",
+            "gpt-6.3-astra",
+            "-c",
+            r#"model_reasoning_effort="ultra""#,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        assert_eq!(
+            outcome.active_account_id.0,
+            "codex:b",
+            "the session stayed on the weaker model:\n{}",
+            screen.as_string()
+        );
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert!(fs::read(dir.join("typed-first")).unwrap().is_empty());
+        let options = fs::read_to_string(dir.join("options")).unwrap();
+        assert!(
+            options.lines().any(|arg| arg == "gpt-6.3-astra"),
+            "{options}"
+        );
+        assert!(
+            options
+                .lines()
+                .any(|arg| arg == r#"model_reasoning_effort="ultra""#),
+            "{options}"
+        );
+        assert!(!options.contains("gpt-reserve"), "{options}");
+    }
+
+    /// A sign-in can run out in the middle of a turn, or end because the person signed in
+    /// somewhere else. Claude Code then ends the turn with a row of its own and stands at its
+    /// empty prompt. Another login has room, so it must receive the unfinished request.
+    fn real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone() {
+        const LOST: &str = "Login expired · Please run /login";
+        let dir = unique_temp_dir("lost-sign-in");
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(cfg_a.join("projects").join(&slug)).unwrap();
+        fs::create_dir_all(cfg_a.join("sessions")).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let history: String = claude_turn("Move the export to the new interface.", 1)
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect();
+        fs::write(dir.join("history"), history).unwrap();
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let shown = samples::CLAUDE_IDLE.replace(
+            "⏺ Done.",
+            &format!("❯ Move the export to the new interface.\r\n  ⎿  {LOST}"),
+        );
+        assert!(shown.contains(LOST));
+        let shown = frame_file(&dir, "lost", &shown);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+[ "$1" = "--session-id" ] || exit 7
+id=$2
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+cat history > "$log"
+now=$({STAMP})
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"authentication_failed","apiErrorStatus":401,"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"{LOST}"}}]}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+stty raw -echo min 0 time 60
+cat '{shown}'
+: > lost
+dd bs=1 count=1 of=typed-first 2>/dev/null
+exit 8
+"#
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut a = make_claude_account("claude:a", "Account A", &cfg_a);
+        // The first login is used first: its week ends sooner.
+        a.usage = Some(claude_reading(0, 50, 50));
+        store.upsert_account(a.clone()).unwrap();
+        a.readiness = AccountReadiness::SignedOut;
+        store
+            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        let pool = ChangingPool::new(store, dir.join("lost"), a);
+        let outcome = PtySessionRunner::new(config, pool)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "claude:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        assert!(dir.join("lost").exists(), "{}", screen.as_string());
+        let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
+        let goes_on = outcome.active_account_id.0 == "claude:b"
+            && received.contains("Resume only the interrupted request");
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            PoolEvent::LimitHit { account_id, reason, resolved_by_reset: false, .. }
+                if account_id.0 == "claude:a" && reason == vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED
+        )));
+        assert!(
+            !dir.join("typed-first").exists()
+                || fs::read(dir.join("typed-first")).unwrap().is_empty()
+        );
+        assert!(
+            goes_on,
+            "the request did not resume on the second login, active {}, received {received:?}\n{}",
+            outcome.active_account_id.0,
+            screen.as_string()
+        );
+    }
+
     /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
@@ -10532,6 +11020,10 @@ exit 8
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
+        real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
+        real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
+        real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
+        real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
@@ -10670,6 +11162,7 @@ exit 8
         real_pty_new_work_in_the_log_cancels_a_continuation_enter,
         real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
+        real_pty_codex_moves_after_losing_its_sign_in_without_claiming_a_reset,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
         real_pty_input_during_admission_stays_with_the_original,
@@ -10721,6 +11214,7 @@ exit 8
         real_pty_antigravity_quota_redraw_after_log_progress_cannot_retry_the_old_refusal,
         real_pty_antigravity_quota_late_writer_with_new_work_keeps_the_original,
         real_pty_antigravity_quota_late_writer_with_older_work_can_switch,
+        real_pty_antigravity_moves_when_its_sign_in_expires,
         real_pty_gemini_limit_tries_available_opus_in_the_same_conversation,
         real_pty_gemini_limit_wraps_the_full_opus_command_in_54_columns,
         real_pty_gemini_limit_yields_when_the_original_logs_work_during_the_lookup,
