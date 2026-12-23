@@ -27,6 +27,8 @@ After you archive the last mission, the mission count stays on the screen in dim
 
 The manager runs in `vapord`. It wakes a model on one of your logins when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
 
+Workers use your chosen model or a stronger one. On another client, the manager picks that client's first model. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
+
 The model reads the log, each worker's last answer, and the changes each worker committed inside the mission's folder. For changes elsewhere in the repository, Git shows only file names and counts of lines added and removed.
 
 The model can run on another login than the worker it reads about, so Vapor puts `[redacted]` in place of passwords, keys, and tokens in these texts. A session that runs `vapor mission show` gets the log the same way. In your own terminal, the command prints each entry as it was written, but an answer that Vapor shortened for the log has the marks there too. What you or the chat write stays whole, because the manager passes it on to workers.
