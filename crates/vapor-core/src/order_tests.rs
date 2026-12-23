@@ -189,6 +189,7 @@ fn cases() -> Vec<Case> {
     };
     let from_claude = |session: &mut Session| session.home = ProviderKind::Claude;
     let from_codex = |session: &mut Session| session.home = ProviderKind::Codex;
+    let from_antigravity = |session: &mut Session| session.home = ProviderKind::Antigravity;
     let has_opus = |session: &mut Session| session.opus = true;
     vec![
         at_limit(
@@ -424,7 +425,40 @@ fn cases() -> Vec<Case> {
                 week("X", 70.0, 90.0).door(Door::Shut),
                 week("G", 80.0, 100.0).five(90.0, 3.0),
             ],
-            "5 go to G",
+            "6 go to G",
+        ),
+        at_limit(
+            "Codex has little left, and Antigravity has much",
+            "A",
+            vec![
+                week("A", 0.0, 72.0),
+                week("X", 8.0, 90.0),
+                week("G", 80.0, 30.0).five(90.0, 3.0),
+            ],
+            "6 go to X",
+        ),
+        at_limit(
+            "only Antigravity has a little left",
+            "A",
+            vec![
+                week("A", 0.0, 72.0),
+                week("X", 0.0, 90.0),
+                week("G", 8.0, 100.0).five(90.0, 3.0),
+            ],
+            "6 go to G",
+        ),
+        with(
+            at_limit(
+                "the session began in Antigravity, and that has room again",
+                "X",
+                vec![
+                    week("X", 0.0, 90.0),
+                    week("A", 8.0, 60.0),
+                    week("G", 80.0, 100.0).five(90.0, 3.0),
+                ],
+                "5 go to G",
+            ),
+            from_antigravity,
         ),
         at_limit(
             "29: Antigravity expires first",

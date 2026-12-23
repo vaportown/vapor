@@ -9,9 +9,8 @@
 //! 3. Another login of its client with room. When only the limit of its own model is full, and
 //!    no other login has room for that model: Opus on its own login.
 //! 4. Claim the free reset of a login of its client, if a seventh of a week comes back.
-//! 5. Another client: the one that the session began in, then Claude Code and Codex, then
-//!    Antigravity.
-//! 6. A login with little left.
+//! 5. Another client: the one that the session began in, then Claude Code and Codex.
+//! 6. A login with little left, then Antigravity.
 //! 7. Any free reset that gives back five points.
 //! 8. Wait for the login that has room first.
 //!
@@ -388,14 +387,20 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         logins.collect()
     }
 
-    /// The clients in their order: the session's own, the one it began in, and Antigravity
-    /// last, because one login serves all of its sessions.
-    fn place(&self, login: &Login) -> (bool, bool, bool) {
+    /// The clients in their order: the session's own, then the one it began in.
+    fn place(&self, login: &Login) -> (bool, bool) {
         (
             login.client != self.session.client,
             login.client != self.session.home && self.on(Rule::HomeFirst),
-            login.client == ProviderKind::Antigravity && self.on(Rule::AntigravityLast),
         )
+    }
+
+    /// One login of Antigravity serves all of its sessions, so it comes after what little the
+    /// others have left, unless the session began there.
+    fn comes_last(&self, login: &Login) -> bool {
+        login.client == ProviderKind::Antigravity
+            && login.client != self.session.home
+            && self.on(Rule::AntigravityLast)
     }
 
     /// What expires first goes first. Without a date nothing expires.
@@ -487,17 +492,19 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         {
             return say(4, step);
         }
-        if self.on(Rule::OtherClient) {
-            let elsewhere = others.iter().copied().filter(|login| !same_client(login));
+        let left = |login: &Login| limits(login).map(|(limit, _)| self.left(limit)).min();
+        let most = |login: &Login| Reverse(left(login).filter(|_| self.on(Rule::MostLeft)));
+        for (line, last) in [(5, false), (6, true)] {
+            let group = || {
+                let others = others.iter().copied();
+                others.filter(move |login| self.comes_last(login) == last)
+            };
+            let elsewhere =
+                group().filter(|login| !same_client(login) && self.on(Rule::OtherClient));
             if let Some(step) = self.best_move(elsewhere) {
-                return say(5, step);
+                return say(line, step);
             }
-        }
-        if self.on(Rule::LittleLeft) {
-            let left = |login: &Login| limits(login).map(|(limit, _)| self.left(limit)).min();
-            let most = |login: &Login| Reverse(left(login).filter(|_| self.on(Rule::MostLeft)));
-            let little = others.iter().copied();
-            let little = little.filter(|login| self.takes_turns(login));
+            let little = group().filter(|l| self.takes_turns(l) && self.on(Rule::LittleLeft));
             if let Some(login) =
                 little.min_by_key(|l| (self.place(l), (self.offers)(l), most(l), &l.id))
             {
