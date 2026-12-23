@@ -653,6 +653,13 @@ fn second_look_a_worker_without_a_program_does_not_wait_for_usage() {
 fn opencode_retries_after_a_crash_and_reports_only_a_successful_exit() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
+    let edit = vapor_proto::missions::Edit {
+        models: Some(vec![Family::Local]),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
     let hire = json!([{
         "do": "start", "client": "opencode", "model": "local", "brief": "Fix uploads."
     }]);

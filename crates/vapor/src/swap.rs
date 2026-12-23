@@ -5,7 +5,7 @@
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
 mod admission;
-use admission::{AdmissionResult, StartupRetry, wait_for_replacement_admission};
+use admission::{AdmissionResult, StartQuestion, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
 mod availability;
 mod context;
@@ -6723,11 +6723,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
-                        AdmissionResult::ModelChange => Some(SwitchMiss::ModelChange),
+                        AdmissionResult::Asks(question) => {
+                            Some(SwitchMiss::Asks(question, command_to_open(&rep.account)))
+                        }
                     };
                     if let Some(miss) = miss {
+                        // Claude Code can also ask something about the conversation itself.
                         if falls_back
-                            && matches!(miss, SwitchMiss::StartupFailed | SwitchMiss::DidNotStart)
+                            && matches!(
+                                miss,
+                                SwitchMiss::StartupFailed
+                                    | SwitchMiss::DidNotStart
+                                    | SwitchMiss::Asks(StartQuestion::Other, _)
+                            )
                         {
                             unopened.push(rep.account.id.clone());
                         }
@@ -6746,7 +6754,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         AdmissionResult::Exited
                         | AdmissionResult::SwitchingOff
                         | AdmissionResult::TimedOut
-                        | AdmissionResult::ModelChange => RotationInput::ReplacementTimedOut {
+                        | AdmissionResult::Asks(_) => RotationInput::ReplacementTimedOut {
                             now_secs: now_secs(),
                         },
                     };
@@ -9925,8 +9933,8 @@ enum SwitchMiss {
     CodexRefused(String),
     /// A prompt did not become available. The client may need the person.
     DidNotStart,
-    /// Codex asked the person to change models.
-    ModelChange,
+    /// It waits for an answer that only the person gives. The command opens this login.
+    Asks(StartQuestion, String),
 }
 
 impl SwitchMiss {
@@ -9961,15 +9969,35 @@ fn rotation_wait_notice(
     if retry_start {
         return "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned();
     }
-    let why = if misses
-        .iter()
-        .any(|(_, miss)| *miss == SwitchMiss::ModelChange)
-    {
-        "Another login needs a model change in Codex. Retrying in"
-    } else {
-        "No login has room. Vapor will try again when space opens or in"
+    let asks = misses.iter().find_map(|(login, miss)| match miss {
+        SwitchMiss::Asks(question, _) => Some(format!("{} {}", label(login), question.words())),
+        _ => None,
+    });
+    format!(
+        "\r\n[vapor] {}. Vapor will try again when space opens or in {}.\r\n",
+        asks.as_deref().unwrap_or("No login has room"),
+        wait_words(wait)
+    )
+}
+
+/// The command that opens a login by itself, for the questions that it asks at its start.
+fn command_to_open(account: &AccountRecord) -> String {
+    let own = account.config_dir.as_deref().filter(|dir| !dir.is_empty());
+    let (variable, program, folder) = match account.provider {
+        ProviderKind::Claude => {
+            let folder = claude::login_folder(account);
+            ("CLAUDE_CONFIG_DIR", "claude", folder)
+        }
+        ProviderKind::Codex => ("CODEX_HOME", "codex", own.map(PathBuf::from)),
+        ProviderKind::Antigravity => return "agy".into(),
     };
-    format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
+    folder.map_or_else(
+        || program.into(),
+        |dir| {
+            let dir = vapor_providers::approval_hook::shell_quote(&dir.to_string_lossy());
+            label(&format!("{variable}={dir} {program}"))
+        },
+    )
 }
 
 /// What a session that stays at its limit tells the person: the limit, what became of each
@@ -10009,12 +10037,12 @@ fn rotation_failed_headline(
         [one] => outcomes.push(format!("{one} did not reach its prompt")),
         many => outcomes.push(format!("{} did not reach their prompts", series(many))),
     }
-    let changed = named(SwitchMiss::ModelChange);
-    if !changed.is_empty() {
-        outcomes.push(format!(
-            "Codex requires a model change on {}",
-            series(&changed)
-        ));
+    let mut commands = Vec::new();
+    for (login, miss) in misses {
+        if let SwitchMiss::Asks(question, command) = miss {
+            outcomes.push(format!("{login} {}", question.words()));
+            commands.push(format!("`{command}`"));
+        }
     }
     if outcomes.is_empty() {
         text.push_str(" No login has room.");
@@ -10022,6 +10050,13 @@ fn rotation_failed_headline(
         text.push_str(" No other harness took over: ");
         text.push_str(&outcomes.join(", and "));
         text.push('.');
+    }
+    if !commands.is_empty() {
+        let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+        text.push_str(&format!(
+            " To answer, run {} in this session's folder.",
+            series(&commands)
+        ));
     }
     if model.is_some() {
         text.push_str(" To keep working, press Esc and switch models with /model.");
@@ -19045,14 +19080,22 @@ esac
                 .map(|(l, m)| ((*l).to_string(), m.clone()))
                 .collect()
         };
+        let mut home = claude_account(
+            "home",
+            Path::new("/logins/my home"),
+            AccountReadiness::Ready,
+        );
+        home.provider = ProviderKind::Codex;
+        let asks = |question| SwitchMiss::Asks(question, command_to_open(&home));
         let mixed = tried(&[
             ("work", SwitchMiss::Limited),
-            ("home", SwitchMiss::ModelChange),
+            ("home", asks(StartQuestion::Hooks)),
         ]);
         let wait = Duration::from_secs(120);
         assert_eq!(
             rotation_wait_notice(wait, &mixed, false, false),
-            "\r\n[vapor] Another login needs a model change in Codex. Retrying in 2 minutes.\r\n"
+            "\r\n[vapor] home asks whether to trust its hooks. Vapor will try again when space \
+             opens or in 2 minutes.\r\n"
         );
         assert!(
             rotation_wait_notice(wait, &mixed[..1], false, false).contains("No login has room")
@@ -19060,8 +19103,11 @@ esac
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed),
             "Codex usage limit reached. No other harness took over: work is at its limit too, \
-             and Codex requires a model change on home."
+             and home asks whether to trust its hooks. To answer, run \
+             `CODEX_HOME='/logins/my home' codex` in this session's folder."
         );
+        home.config_dir = None;
+        assert_eq!(command_to_open(&home), "codex");
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", None, &[]),
             "Claude usage limit reached. No login has room."
