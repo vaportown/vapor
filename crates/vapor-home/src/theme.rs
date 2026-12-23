@@ -343,7 +343,7 @@ impl Paper {
         let plain = self.plain();
         // The terminal's own green, yellow, or red, when its background is unknown.
         let own = |index| Look {
-            ink: Some(Paint::Index(index)).filter(|_| self.depth != Depth::None),
+            ink: (self.depth != Depth::None).then_some(Paint::Index(index)),
             ..plain
         };
         match (tone, self.inks) {

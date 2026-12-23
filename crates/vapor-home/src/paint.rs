@@ -9,21 +9,9 @@ use crate::layout::{Frame, Region, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
 use crate::theme::{ACCENT, Look, Paint, Paper, Rgb, Theme};
-use crate::view::{Card, CellWidth, Form, Ground, Tone};
+use crate::view::{CellWidth, Form, Ground, Tone};
 use std::fmt::Write;
-use std::ops::Range;
 use vapor_os::terminal::Size;
-
-/// The signs at both ends of a card's row.
-const fn signs(card: Card) -> Option<[char; 2]> {
-    match card {
-        Card::None => None,
-        Card::Top => Some(['╭', '╮']),
-        Card::Side => Some(['│', '│']),
-        Card::Rule => Some(['├', '┤']),
-        Card::End => Some(['╰', '╯']),
-    }
-}
 
 /// Everything on screen, before it becomes bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +46,6 @@ impl Canvas {
         for (i, row) in frame.rows.iter().enumerate() {
             let y = row.y;
             let (own, ground) = papers.of(row);
-            canvas.card(row, line);
             if row.form == Form::Rule {
                 canvas.rule(row, if row.lit { papers.own.mark() } else { line });
             }
@@ -74,59 +61,26 @@ impl Canvas {
             if let Some(look) = ground.and_then(Paper::fill) {
                 canvas.grid.fill(row.on_ground(), y, look);
             }
-            let (start, end) = row.sides();
+            let start = row.margins.mark();
             let mark = if row.form != Form::Row {
                 None
             } else if main == Some(i) || tile.is_some_and(|tile| tile.item() == row.item()) {
                 canvas.cursor = row.cursor.map(|x| (x, y)).or(canvas.cursor);
-                // A corner in the color of the mark keeps the card closed.
-                let corner = signs(row.card).filter(|_| row.card.is_line());
-                let sign = corner.map_or('▎', |[first, _]| first);
-                Some((start, sign, papers.own.mark()))
+                Some(('▎', papers.own.mark()))
             } else if row.marked {
-                let inside = u16::from(row.card != Card::None);
-                Some((start + inside, '▸', papers.own.look(Tone::Text)))
+                Some(('▸', papers.own.look(Tone::Text)))
             } else {
-                row.edge.map(|c| (start, c, line))
+                row.edge.map(|c| (c, line))
             };
-            let mut put = |x: u16, sign: char, look| {
+            if let Some((sign, look)) = mark {
                 let sign = Safe::new(&sign.to_string());
-                canvas.grid.put_in(x..x + 1, y, &sign, look);
-            };
-            if let Some((x, sign, look)) = mark {
-                put(x, sign, look);
-            }
-            // On a small pane the end of a card has the cell that shows how far a list goes.
-            let scrolls = |(x, rows): &(u16, Range<u16>)| *x == end && rows.contains(&y);
-            if row.card == Card::Side && frame.thumbs.iter().any(scrolls) {
-                put(end, '┃', papers.own.look(Tone::Dim));
+                canvas.grid.put_in(start..start + 1, y, &sign, look);
             }
             for spot in &row.spots {
                 canvas.put(spot, row, ground.unwrap_or(own), theme.motion);
             }
         }
         canvas
-    }
-
-    /// The hairlines of a card. One that runs across leaves a space around its words.
-    fn card(&mut self, row: &Row, look: Look) {
-        let Some(signs) = signs(row.card) else {
-            return;
-        };
-        let (start, end) = row.sides();
-        if row.card.is_line() {
-            let across = Safe::new(&"─".repeat(usize::from(end - start - 1)));
-            self.grid.put_in(start + 1..end, row.y, &across, look);
-            for spot in row.spots.iter().filter(|spot| spot.width > 0) {
-                let around = spot.x - 1..(spot.x + spot.width + 1).min(end);
-                let space = Safe::new(&" ".repeat(around.len()));
-                self.grid.put_in(around, row.y, &space, Look::default());
-            }
-        }
-        for (x, sign) in [start, end].into_iter().zip(signs) {
-            let sign = Safe::new(&sign.to_string());
-            self.grid.put_in(x..x + 1, row.y, &sign, look);
-        }
     }
 
     /// The line through a heading leaves a space around its words.
@@ -441,7 +395,7 @@ mod tests {
     use crate::layout::{Scroll, Stack};
     use crate::pictures::tests::Wall;
     use crate::theme::{Colors, Depth};
-    use crate::view::{Card, Line, Piece, Which};
+    use crate::view::{Line, Piece, Which};
     use vapor_proto::home::Client;
 
     fn theme() -> Theme {
@@ -588,125 +542,6 @@ mod tests {
         both.rows[3].marked = true;
         let both = Canvas::new(&both, 6, &theme()).grid.text();
         assert_eq!(both, "\n▎ Fix\n\n▸ 9 working\n\n\n");
-    }
-
-    /// A row outside of a card, and a card with every kind of row.
-    fn card(cols: u16, on: Option<Card>) -> Frame {
-        let row = |card, left: &str, right: &str| {
-            let right = vec![Piece::new(Tone::Dim, right)];
-            Line::new(left, vec![Piece::new(Tone::Text, left)])
-                .right(right)
-                .card(card)
-        };
-        let mut lines = vec![
-            row(Card::None, "Above", "right"),
-            row(Card::Top, "Opus", "32%"),
-            row(Card::Side, "Fix it", "end"),
-            row(Card::Rule, "Models", "Esc"),
-            row(Card::Side, "Sonnet", "9%"),
-            row(Card::End, "api", "Enter"),
-        ];
-        for line in &mut lines {
-            line.marked = Some(line.card) == on;
-        }
-        Stack {
-            head: lines,
-            ..Stack::default()
-        }
-        .place(cols, 7, &mut Scroll::default())
-    }
-
-    #[test]
-    fn a_card_joins_its_rows_and_keeps_their_words_under_each_other() {
-        let text = |cols, on| {
-            let canvas = Canvas::new(&card(cols, on), 7, &theme());
-            canvas.grid.text()
-        };
-        let expected = "
-  Above                          right
-╭─ Opus ──────────────────────── 32% ─╮
-│ Fix it                          end │
-├─ Models ────────────────────── Esc ─┤
-│ Sonnet                           9% │
-╰─ api ─────────────────────── Enter ─╯
-";
-        assert_eq!(text(39, None), expected);
-        // One more column of the pane beside the frame, where a long list shows its place.
-        let expected = "
-   Above                                       right
- ╭─ Opus ───────────────────────────────────── 32% ─╮
- │ Fix it                                       end │
- ├─ Models ─────────────────────────────────── Esc ─┤
- │ Sonnet                                        9% │
- ╰─ api ──────────────────────────────────── Enter ─╯
-";
-        assert_eq!(text(54, None), expected);
-        for cols in 34..=130 {
-            for row in text(cols, None).lines().skip(2) {
-                let cells: Vec<char> = row.chars().collect();
-                let (start, end) = (usize::from(cols > 51), cells.len() - 1);
-                let sides = |cell: usize| "╭│├╰╮┤╯".contains(cells[cell]);
-                assert!(sides(start) && sides(end), "{cols}: {row}");
-                let lines = cells.iter().filter(|c| "╭│├╰╮┤╯".contains(**c)).count();
-                assert_eq!(lines, 2, "{cols}: {row}");
-            }
-        }
-        // The words need every cell of a narrower pane.
-        let expected = "
-  Above                    right
-  Opus                       32%
-  Fix it                     end
-  Models                     Esc
-  Sonnet                      9%
-  api                      Enter
-";
-        assert_eq!(text(33, None), expected);
-    }
-
-    #[test]
-    fn the_mark_leaves_a_card_closed() {
-        let signs = |on, cursor: Option<usize>| {
-            let mut frame = card(39, Some(on));
-            if let Some(row) = cursor {
-                frame.rows[row].cursor = Some(5);
-            }
-            let canvas = Canvas::new(&frame, 7, &theme());
-            let runs = canvas.grid.runs();
-            let marks = runs.iter().filter(|run| run.look == theme().paper().mark());
-            let marks: Vec<_> = marks.map(|run| run.text.clone()).collect();
-            let rows = canvas.grid.text();
-            let starts = rows
-                .lines()
-                .skip(2)
-                .map(|row| row.chars().take(2).collect::<String>());
-            (starts.collect::<Vec<_>>(), marks)
-        };
-        let (rows, marks) = signs(Card::Side, None);
-        assert_eq!(rows, ["╭─", "▎ ", "├─", "│▸", "╰─"]);
-        assert_eq!(marks, ["▎"]);
-        // A corner takes the color of the mark.
-        let (rows, marks) = signs(Card::End, None);
-        assert_eq!(rows, ["╭─", "│ ", "├─", "│ ", "╰─"]);
-        assert_eq!(marks, ["╰"]);
-        // The field has the text cursor, and the list its highlight.
-        let (rows, _) = signs(Card::Rule, Some(3));
-        assert_eq!(rows, ["╭─", "▎ ", "├▸", "│ ", "╰─"]);
-    }
-
-    #[test]
-    fn the_end_of_a_card_shows_how_far_its_list_goes_on_a_small_pane() {
-        let mut frame = card(39, None);
-        frame.thumbs.push((38, 3..5));
-        let text = Canvas::new(&frame, 7, &theme()).grid.text();
-        let ends: String = text.lines().filter_map(|row| row.chars().nth(38)).collect();
-        assert_eq!(ends, "╮┃┤│╯");
-        // A wider pane has a cell for it beside the card.
-        let mut frame = card(54, None);
-        frame.thumbs.push((53, 3..5));
-        let text = Canvas::new(&frame, 7, &theme()).grid.text();
-        let ends: Vec<_> = text.lines().filter(|row| row.ends_with('▕')).collect();
-        assert_eq!(ends.len(), 2);
-        assert!(ends[0].ends_with("│▕") && ends[1].ends_with("┤▕"));
     }
 
     // [screen.tap]
