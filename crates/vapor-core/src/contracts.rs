@@ -148,7 +148,22 @@ pub enum Renewal {
 /// Abstract pool transport implemented by HTTP/UDS client and by `SimNet` in DST.
 pub trait PoolTransport: Send + Sync {
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String>;
+    /// Like `acquire_lease`, for a session that the person lets use what is left for mission
+    /// managers.
+    fn acquire_reserve(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire_lease(req)
+    }
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String>;
+    /// Like `renew_lease`, and says when only a mission manager's reserve is left. A daemon of
+    /// an earlier version never says so.
+    fn renew_or_leave(&self, token: LeaseToken, ttl_secs: u64) -> Result<Renewal, String> {
+        let renewed = self.renew_lease(token, ttl_secs)?;
+        Ok(if renewed {
+            Renewal::Kept
+        } else {
+            Renewal::Lost
+        })
+    }
     fn release_lease(&self, token: LeaseToken) -> Result<(), String>;
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String>;
     fn trail_binding(&self, _token: LeaseToken) -> Option<vapor_proto::TrailLeaseBinding> {

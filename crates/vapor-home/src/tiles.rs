@@ -11,7 +11,9 @@
 //! without colors. A lower tile first loses what the session did, then what it said, and then
 //! its summary.
 
+use crate::picker::short;
 use crate::view::{Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
+use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
@@ -20,7 +22,8 @@ use vapor_proto::home::{
 
 /// Rows of a tile above what its session said: the title, two rows of summary, and a blank one.
 const HEAD: usize = 4;
-/// A ground needs a row of words and a blank one on each side. A lower tile has only its head.
+/// A ground of its own needs a row of words and a blank one on each side. A lower tile has only
+/// its head, and the ground lies behind that.
 const LOWEST: usize = HEAD + 3;
 /// The verbs stand in a column of their own, so that what they are about lines up.
 const VERB: usize = 8;
@@ -40,6 +43,9 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
     if height >= LOWEST {
         rows.resize(HEAD, Line::blank());
         rows.extend(body(session, past(session, recent), cx, height - HEAD));
+    } else if height > 2 {
+        rows.resize(height, Line::blank());
+        rows = on(ground(session), 0, rows);
     }
     rows.truncate(height);
     for row in &mut rows {
@@ -49,16 +55,24 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
     rows
 }
 
+fn ground(session: &Session) -> Ground {
+    match session.state {
+        SessionState::NeedsYou => Ground::Alarm,
+        SessionState::Working => Ground::Soft,
+        _ => Ground::None,
+    }
+}
+
 /// What a session said last and what it did since, on the ground that shows its state.
 fn body(session: &Session, moments: &[Moment], cx: &Cx, height: usize) -> Vec<Line> {
     // One cell stays free at the right end of the ground.
     let width = under(cx).saturating_sub(1);
-    let (ground, said) = match session.state {
-        SessionState::NeedsYou => (Ground::Alarm, 6),
-        // What it does matters more than what it said.
-        SessionState::Working => (Ground::Soft, 3),
-        _ => return gist(moments, width, 6, height, Tone::Dim),
-    };
+    let ground = ground(session);
+    if ground == Ground::None {
+        return gist(moments, width, 6, height, Tone::Dim);
+    }
+    // While it works, what it does matters more than what it said.
+    let said = if ground == Ground::Soft { 3 } else { 6 };
     let mut rows = vec![Line::blank()];
     rows.extend(gist(moments, width, said, height - 2, Tone::Quiet));
     rows.resize(height, Line::blank());
@@ -158,7 +172,7 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
 }
 
 /// What happened so far. A step that waits for the person's leave hasn't happened yet.
-fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
+pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
     let moments = recent.map_or(&[][..], |recent| &recent.moments[..]);
     match moments.split_last() {
         Some((last, before))
@@ -170,6 +184,18 @@ fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Moment] {
         }
         _ => moments,
     }
+}
+
+/// What the agent said last, in at most `most` rows, and the moments for the record below it.
+pub fn last_words(moments: &[Moment], width: usize, most: usize) -> (Vec<Line>, &[Moment]) {
+    let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Said) else {
+        return (Vec::new(), moments);
+    };
+    let rows = said(&moments[at], width, most).into_iter();
+    let rows = rows.map(|row| words(Tone::Text, row)).collect();
+    // The record has them a second time when something happened since, or that would be lost.
+    let newest = at + 1 == moments.len();
+    (rows, if newest { &moments[..at] } else { moments })
 }
 
 // ---- Rows ----
@@ -224,7 +250,7 @@ fn on(ground: Ground, edge: usize, mut rows: Vec<Line>) -> Vec<Line> {
 }
 
 /// The first rows of a text, without the blank ones. The last ends in `…` when more follows.
-fn start(text: &str, width: usize, most: usize) -> Vec<String> {
+pub(crate) fn start(text: &str, width: usize, most: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     for paragraph in text.lines().filter(|line| !line.trim().is_empty()) {
         // An agent can write a page without a break, and nobody sees more of it than this.
@@ -329,16 +355,19 @@ fn one_row(moment: &Moment, ink: Tone) -> Line {
     step(verb(moment.kind), ink, text).right(changed(moment))
 }
 
-/// What a session said last, in at most `said` rows, and a row for each thing it did since. The
+/// The first rows of what an agent said.
+fn said(moment: &Moment, width: usize, most: usize) -> Vec<String> {
+    // An agent can write pages, and a tile is drawn often. Nobody sees more of them than this.
+    let near = moment.text.chars().take(4 * width * most);
+    start(&plain(&near.collect::<String>()), width, most)
+}
+
+/// What a session said last, in at most `most` rows, and a row for each thing it did since. The
 /// last of them also has the newest line that came back.
-fn gist(moments: &[Moment], width: usize, said: usize, height: usize, ink: Tone) -> Vec<Line> {
+fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone) -> Vec<Line> {
     let last = moments.iter().rposition(|m| m.kind == MomentKind::Said);
-    let text = last.map_or(String::new(), |at| {
-        // An agent can write pages. A tile shows a few rows, and it is drawn often.
-        let near = moments[at].text.chars().take(4 * width * said);
-        plain(&near.collect::<String>())
-    });
-    let text = start(&text, width, said.min(height)).into_iter();
+    let text = last.map(|at| said(&moments[at], width, most.min(height)));
+    let text = text.unwrap_or_default().into_iter();
     let mut rows: Vec<_> = text.map(|row| words(ink, row)).collect();
     let gap = usize::from(!rows.is_empty());
     let since = &moments[last.map_or(0, |at| at + 1)..];
@@ -415,10 +444,21 @@ fn model(session: &Session) -> String {
     }
 }
 
-/// What runs the session and where, in as few rows as fit. No fact breaks in two.
-fn facts(session: &Session, width: usize) -> Vec<Line> {
+/// A folder as a person writes it, with `~` for their own.
+pub(crate) fn folder(path: &str) -> String {
+    let home = vapor_os::paths::local_client_home();
+    short(path, home.as_deref().and_then(Path::to_str))
+}
+
+/// What runs the session, and where.
+pub(crate) fn facts(session: &Session, width: usize) -> Vec<Line> {
+    in_rows([model(session), folder(&session.folder)], width)
+}
+
+/// Short facts, three cells apart, in as few rows as fit. None of them breaks in two.
+pub(crate) fn in_rows(facts: impl IntoIterator<Item = String>, width: usize) -> Vec<Line> {
     let mut rows: Vec<String> = Vec::new();
-    for fact in [model(session), session.folder.clone()] {
+    for fact in facts {
         match rows.last_mut() {
             Some(row) if row.width() + 3 + fact.width() <= width => {
                 row.push_str("   ");
@@ -431,7 +471,7 @@ fn facts(session: &Session, width: usize) -> Vec<Line> {
 }
 
 /// When something happened: `3:09pm` today, and `22 Dec` before.
-fn time(at: Secs, now: Secs, utc_offset: i32) -> String {
+pub(crate) fn time(at: Secs, now: Secs, utc_offset: i32) -> String {
     const DAY: i64 = 86_400;
     let wall = |at: Secs| at.cast_signed().saturating_add(i64::from(utc_offset));
     if wall(at).div_euclid(DAY) != wall(now).div_euclid(DAY) {
