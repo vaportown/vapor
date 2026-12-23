@@ -8542,6 +8542,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             reviewed: owned_auto_review,
         };
         let permissions = self.held.borrow_mut().settle(&start, &mut extra);
+        // The person sees what a client asks that they start themself.
+        let left_out = account.provider == ProviderKind::Claude
+            && typed.is_empty()
+            && mode::only_trusted(account, &self.config.cwd, &mut extra);
         let model = self
             .config
             .model
@@ -8634,7 +8638,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             vapor_providers::codex_options::session(&mut spec, &extra, permissions)?
         } else {
-            None
+            left_out.then_some(mode::LEFT_OUT)
         };
         Ok((spec, review_route, launch_notice))
     }
