@@ -1600,10 +1600,10 @@ mod tests {
     }
 
     /// The primer does not change what a launch is billed as, for the launch shapes
-    /// Vapor's routing chooses.
+    /// Vapor's routing chooses. Neither does turning off Codex's question about updates.
     #[test]
     fn the_primer_leaves_metering_as_it_was() {
-        let launches: [(ProviderKind, &str, &[&str]); 4] = [
+        let launches: [(ProviderKind, &str, &[&str]); 6] = [
             (ProviderKind::Claude, "claude", &["--model", "m"]),
             (
                 ProviderKind::Claude,
@@ -1620,6 +1620,8 @@ mod tests {
                 "codex",
                 &["--model", "m", "--", "-c not an option"],
             ),
+            (ProviderKind::Codex, "codex", &[]),
+            (ProviderKind::Codex, "codex", &["-m", "gpt-6.3-astra"]),
         ];
         let home = tempfile::tempdir().unwrap();
         for (kind, program, argv) in launches {
@@ -1631,6 +1633,10 @@ mod tests {
                 initial_prompt_via_queue: true,
             };
             let mut primed = plain.clone();
+            if kind == ProviderKind::Codex {
+                let words = vapor_providers::codex::NO_UPDATE_QUESTION;
+                primed.argv.splice(0..0, words.map(str::to_owned));
+            }
             vapor_providers::primer::apply(kind, &mut primed, Some(home.path()));
             assert_ne!(primed.argv, plain.argv, "{argv:?} got the primer");
             assert_eq!(
