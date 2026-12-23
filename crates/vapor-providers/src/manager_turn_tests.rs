@@ -188,6 +188,11 @@ impl Bench {
             waiting: Vec::new(),
             log: Vec::new(),
             updated: 0,
+            code: String::new(),
+            fuel: None,
+            limit: None,
+            models: Vec::new(),
+            every: None,
         };
         let missions = [
             other("m-1", MissionState::Working),

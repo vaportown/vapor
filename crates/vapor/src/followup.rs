@@ -101,8 +101,8 @@ impl TurnSnapshot {
 pub(crate) struct FollowupFrame {
     pub seen: Observed,
     pub policy: Policy,
-    /// Person-only input counter (`router.selection().generation`), unaffected by terminal
-    /// focus reports (`\x1b[I` / `\x1b[O`).
+    /// Counts the person's keys (`router.typing().generation`). A look at the pane, such as
+    /// a mouse movement or a focus report, leaves it alone.
     pub selection_generation: u64,
     /// True when any modal, approval, folder question, account copy, model change,
     /// Codex dialog, blocked handoff, paid-usage prompt, human draft, reminder,

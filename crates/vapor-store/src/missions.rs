@@ -1075,6 +1075,19 @@ impl VaporStore {
         })
     }
 
+    /// Moves the next check of an active mission that is still as the caller read it. Says
+    /// whether it was. A step of the manager from before can't undo this.
+    pub fn check_mission(&self, id: &str, revision: u64, at: Secs) -> Result<bool, String> {
+        self.write_missions(|conn| {
+            let changed = conn.execute_cached(
+                "UPDATE missions SET check_at=?3,revision=revision+1
+                 WHERE id=?1 AND revision=?2 AND status='active'",
+                &[id.into(), revision.into(), at.into()],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     /// Time a continuous read failure separately from the mission. Both the
     /// timer and a dismissal survive a restart. Recovery clears the notice
     /// and lets a later, unrelated failure get its own ten minutes.

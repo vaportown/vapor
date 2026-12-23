@@ -545,8 +545,11 @@ fn needs() -> Vec<Need> {
                 mission: None,
                 text: text.into(),
                 detail: None,
+                held: None,
+                care: false,
                 reply,
                 since: session.updated,
+                until: None,
                 seen: "1".into(),
             })
         })
@@ -622,6 +625,11 @@ fn missions() -> Vec<Mission> {
                     ]
                 },
                 updated,
+                code: String::new(),
+                fuel: None,
+                limit: None,
+                models: Vec::new(),
+                every: None,
             }
         })
         .collect()

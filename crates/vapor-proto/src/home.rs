@@ -597,8 +597,18 @@ pub struct Need {
     /// screen. The answers wait until all of both was shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Why Vapor left it to the person, in at most twelve words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// It is about money, secrets, or a delete that nothing brings back, so no answer may be
+    /// one key away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub care: bool,
     pub reply: Reply,
     pub since: Secs,
+    /// When the asker stops waiting. Nothing else ends by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Secs>,
     /// Names what the person saw. An answer to anything newer is refused.
     pub seen: String,
 }
@@ -666,6 +676,44 @@ pub struct Mission {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<LogLine>,
     pub updated: Secs,
+    /// Three letters for its repository. Empty from an earlier daemon.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// What it used. Absent until something was counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel: Option<MissionFuel>,
+    /// The most fuel it may use in seven days, once the person set a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// The models it may use. Empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<Family>,
+    /// It starts a worker this often, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<Secs>,
+}
+
+/// What a mission used: its chat, its manager, and all its workers, on every login. One fuel
+/// is one US cent at the price of the API, rounded up, so whatever was used is at least 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionFuel {
+    /// In the last seven days.
+    pub week: u32,
+    /// Since the mission began, or since `since`.
+    pub all: u32,
+    /// When Vapor began to count, for a mission that is older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Secs>,
+    /// Some of the use in these seven days has no price, so `week` is the least it can be.
+    /// With 0, nobody knows.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub week_at_least: bool,
+    /// The same for `all`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all_at_least: bool,
+    /// Its part of what Vapor saw all sessions use in these seven days, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<u8>,
 }
 
 // ---- Usage ----
@@ -1132,6 +1180,8 @@ pub enum MissionAct {
     Resume,
     Archive,
     Reopen,
+    /// The manager looks now, and not only at `Mission::next_check`.
+    CheckNow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1440,6 +1490,12 @@ mod tests {
         };
         let line = r#"{"do":"set","to":{},"quality":"balanced"}"#;
         assert_eq!(serde_json::to_string(&set).unwrap(), line);
+        let check = HomeRequest::Mission {
+            id: "m".into(),
+            act: MissionAct::CheckNow,
+        };
+        let line = r#"{"do":"mission","id":"m","act":"check_now"}"#;
+        assert_eq!(serde_json::to_string(&check).unwrap(), line);
     }
 
     #[test]
@@ -1546,6 +1602,32 @@ mod tests {
         next.sessions.clear();
         home.apply(home.change_to(&next).unwrap()).unwrap();
         assert_eq!(home.live("s0"), []);
+    }
+
+    #[test]
+    fn a_mission_from_an_earlier_daemon_reads_and_one_without_fuel_says_nothing_of_it() {
+        let earlier = r#"{"id":"m","title":"Docs","brief":"Write them.","folder":"/src/api","state":"resting","updated":9}"#;
+        let mut mission: Mission = serde_json::from_str(earlier).unwrap();
+        assert_eq!(mission.code, "");
+        assert_eq!(
+            (mission.fuel, mission.limit, mission.every),
+            (None, None, None)
+        );
+        assert!(mission.models.is_empty());
+        assert_eq!(serde_json::to_string(&mission).unwrap(), earlier);
+
+        // Every change sends all missions, so what a mission used has to stay short.
+        mission.fuel = Some(MissionFuel {
+            week: 1_840,
+            all: 12_690,
+            ..MissionFuel::default()
+        });
+        mission.code = "api".into();
+        let line = serde_json::to_string(&mission).unwrap();
+        let added = r#","code":"api","fuel":{"week":1840,"all":12690}"#;
+        assert_eq!(line.len(), earlier.len() + added.len());
+        assert!(line.contains(added), "{line}");
+        assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
     }
 
     #[test]
