@@ -473,6 +473,9 @@ impl SignIn {
                 ProviderKind::Claude => {
                     command.args(["auth", "login", "--claudeai"]);
                     if let Some(email) = email {
+                        // Keep --email so Claude opens the sign-in page for the right account.
+                        // The address appears in the arguments. Other programs running as this
+                        // user can already read it in Claude's own files.
                         command.args(["--email", email]);
                     }
                 }
