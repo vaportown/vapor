@@ -6,7 +6,8 @@
 //! `vapor land` registers a pull request for the session that pushed it. The
 //! supervisor reads the forge on the schedule [`vapor_core::landing`] sets, hands
 //! each read to its `step`, carries out the effects `step` returns, and stores the
-//! state. Every decision is `step`'s: this module only observes and carries out.
+//! state. The daemon ends watches from older versions on unsupported hosts
+//! before reading the forge.
 //!
 //! The forge is read through [`Forge`]. [`GhForge`] runs the `gh` command with its
 //! arguments as an argument list, never through a shell, and changes the forge in
@@ -48,7 +49,7 @@ use vapor_proto::{
 use vapor_store::VaporStore;
 use vapor_store::landings::{
     INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingLeave,
-    LandingNotice, LandingRecipient, LandingRow, LandingSave, NewLanding,
+    LandingNotice, LandingRecipient, LandingRow, LandingSave, LandingWaitMessage, NewLanding,
 };
 
 use crate::DaemonState;
@@ -200,8 +201,12 @@ pub trait Forge: Send + Sync {
 /// An error for a URL on a host Vapor does not watch, such as one stored by an
 /// earlier release, so that it is never read as a repository on `github.com`.
 fn ghe_host_for_url(url: &str) -> Result<Option<String>, String> {
+    // Stored URLs are canonical. A nested project on another forge can
+    // start with a GitHub-shaped path and still name a different request.
     let parsed = vapor_core::forge::parse_change_request_url(url, None)
-        .map_err(|_| "Vapor watches pull requests on GitHub only".to_owned())?;
+        .ok()
+        .filter(|parsed| parsed.url == url)
+        .ok_or_else(|| "Vapor watches pull requests on GitHub only".to_owned())?;
     Ok((!parsed.host.eq_ignore_ascii_case("github.com")).then_some(parsed.host))
 }
 
@@ -997,30 +1002,6 @@ struct WaiterLease {
     stale_sha: Option<String>,
 }
 
-#[derive(Clone)]
-struct HeldNotification {
-    seq: u64,
-    recipient: Arc<LandingRecipient>,
-    kind: NotifyKind,
-    key: String,
-    text: String,
-}
-
-impl HeldNotification {
-    fn has_reader(&self) -> bool {
-        self.recipient.current_record().is_some()
-    }
-}
-
-impl WaiterLease {
-    fn holds(&self, notice: &HeldNotification) -> bool {
-        self.recipient
-            .as_ref()
-            .is_some_and(|reader| Arc::ptr_eq(reader, &notice.recipient))
-    }
-}
-
-#[derive(Clone)]
 struct PendingNotify {
     kind: NotifyKind,
     key: String,
@@ -1032,7 +1013,6 @@ struct LandingWaiters {
     committed_seq: u64,
     committing: bool,
     leases: HashMap<String, WaiterLease>,
-    held_notifications: Vec<HeldNotification>,
     last_merge_refusal: Option<(String, String)>,
 }
 
@@ -1089,7 +1069,7 @@ pub(crate) struct LandingNotes {
     wake: tokio::sync::Notify,
     /// Bumped whenever a landing step or cancellation is stored, waking `--wait` polls.
     changed: WaitSignal,
-    /// Active `--wait` leases and notifications held while a waiter is attached.
+    /// Active `--wait` leases. SQLite keeps the unacknowledged lines.
     waiters: StdMutex<HashMap<String, LandingWaiters>>,
     /// The landings being advanced or cancelled at this moment: one at a time each.
     busy: StdMutex<HashSet<String>>,
@@ -1148,13 +1128,12 @@ impl LandingNotes {
         })
     }
 
-    /// Drops what is kept about a landing that is over, keeping active waiter
-    /// leases and unacknowledged held notifications until acknowledged or expired.
+    /// A finished landing can still have waiters that need to acknowledge it.
     fn forget(&self, id: &str) {
         let mut map = self.waiters();
         if let Some(entry) = map.get_mut(id) {
             entry.last_merge_refusal = None;
-            if !entry.committing && entry.leases.is_empty() && entry.held_notifications.is_empty() {
+            if !entry.committing && entry.leases.is_empty() {
                 map.remove(id);
             }
         }
@@ -1235,6 +1214,7 @@ impl LandingNotes {
 
     fn ack_waiter(
         &self,
+        db: &VaporStore,
         landing_id: &str,
         waiter_id: &str,
         writer: &crate::tokens::Writer,
@@ -1254,18 +1234,19 @@ impl LandingNotes {
                 "this waiter belongs to another session or token".into(),
             ));
         }
-        if let Some(lease) = entry.leases.remove(waiter_id) {
-            entry.held_notifications.retain(|n| {
-                !(lease.holds(n)
-                    && n.seq <= ack_seq
-                    && (lease.want_merge || n.kind != NotifyKind::MergeFailed))
-            });
+        // Keep the lease until the acknowledgment commits. A retry after
+        // a write error can then still confirm the same lines.
+        if let Some(recipient) = &existing.recipient {
+            db.landing_ack_waiter(
+                landing_id,
+                recipient,
+                ack_seq.min(entry.committed_seq),
+                existing.want_merge,
+            )
+            .map_err(store_error)?;
         }
-        if !entry.committing
-            && entry.leases.is_empty()
-            && entry.held_notifications.is_empty()
-            && entry.last_merge_refusal.is_none()
-        {
+        entry.leases.remove(waiter_id);
+        if !entry.committing && entry.leases.is_empty() && entry.last_merge_refusal.is_none() {
             map.remove(landing_id);
         }
         Ok(())
@@ -1289,7 +1270,6 @@ impl LandingNotes {
         if let Some(entry) = map.get_mut(landing_id) {
             entry.committing = false;
             if entry.leases.is_empty()
-                && entry.held_notifications.is_empty()
                 && entry.last_merge_refusal.is_none()
                 && entry.committed_seq == 0
             {
@@ -1298,38 +1278,12 @@ impl LandingNotes {
         }
     }
 
-    fn finish_commit(
-        &self,
-        landing_id: &str,
-        next_seq: u64,
-        staged: Vec<(Arc<LandingRecipient>, PendingNotify)>,
-    ) {
+    fn finish_commit(&self, landing_id: &str, next_seq: u64) {
         let mut map = self.waiters();
         let entry = map.entry(landing_id.to_owned()).or_default();
         entry.committed_seq = next_seq;
         entry.committing = false;
-        entry
-            .held_notifications
-            .retain(HeldNotification::has_reader);
-        for (recipient, item) in staged {
-            if !entry
-                .held_notifications
-                .iter()
-                .any(|h| h.key == item.key && Arc::ptr_eq(&h.recipient, &recipient))
-            {
-                entry.held_notifications.push(HeldNotification {
-                    seq: next_seq,
-                    recipient,
-                    kind: item.kind,
-                    key: item.key,
-                    text: item.text,
-                });
-            }
-        }
-        if entry.leases.is_empty()
-            && entry.held_notifications.is_empty()
-            && entry.last_merge_refusal.is_none()
-        {
+        if entry.leases.is_empty() && entry.last_merge_refusal.is_none() {
             map.remove(landing_id);
         }
     }
@@ -1345,7 +1299,7 @@ impl LandingNotes {
         let mut map = self.waiters();
         if let Some(entry) = map.get_mut(landing_id) {
             entry.last_merge_refusal = None;
-            if !entry.committing && entry.leases.is_empty() && entry.held_notifications.is_empty() {
+            if !entry.committing && entry.leases.is_empty() {
                 map.remove(landing_id);
             }
         }
@@ -1359,47 +1313,10 @@ impl LandingNotes {
             .map(|(_, reason)| reason.clone())
     }
 
-    fn take_expired_waiter_notifications(&self, now: u64) -> Vec<(String, Vec<HeldNotification>)> {
-        let mut map = self.waiters();
-        let mut expired = Vec::new();
-        map.retain(|landing_id, entry| {
-            entry.leases.retain(|_, lease| lease.expires_at > now);
-            let mut ready = Vec::new();
-            entry.held_notifications.retain(|n| {
-                if !n.has_reader() {
-                    return false;
-                }
-                if entry.leases.values().any(|lease| lease.holds(n)) {
-                    return true;
-                }
-                ready.push(n.clone());
-                false
-            });
-            if !ready.is_empty() {
-                expired.push((landing_id.clone(), ready));
-            }
-            entry.committing
-                || !entry.leases.is_empty()
-                || !entry.held_notifications.is_empty()
-                || entry.last_merge_refusal.is_some()
-        });
-        expired
-    }
-
-    fn next_held_waiter_expiry(&self) -> Option<u64> {
+    fn next_waiter_expiry(&self) -> Option<u64> {
         self.waiters()
             .values()
-            .flat_map(|entry| {
-                entry.held_notifications.iter().map(|n| {
-                    entry
-                        .leases
-                        .values()
-                        .filter(|lease| lease.holds(n))
-                        .map(|lease| lease.expires_at)
-                        .max()
-                        .unwrap_or(0)
-                })
-            })
+            .flat_map(|entry| entry.leases.values().map(|lease| lease.expires_at))
             .min()
     }
 }
@@ -1738,7 +1655,8 @@ fn file_check_name(name: &str) -> String {
 
 /// The longest line a message is, in characters: the wrapper types `Vapor: `
 /// before it and cuts the whole at 500.
-const LINE_MAX: usize = 500 - "Vapor: ".len();
+const LINE_MAX: usize =
+    vapor_core::messaging::max_inbox_text_chars(vapor_proto::MessageDeliveryMode::MainTurn);
 
 /// The longest path a message names. The longest sentence that names a path is
 /// 232 characters around its check name and its path, with a pull request named
@@ -2572,6 +2490,11 @@ impl DaemonState {
             notes.wake.notify_one();
             self.landing_record(&db, &find()?)
         };
+        if ghe_host_for_url(&row.url).is_err() {
+            // Report the end of an old watch even when cancellation
+            // reaches the daemon before the supervisor's first tick.
+            return later();
+        }
         let Some(held) = notes.hold(id) else {
             return later();
         };
@@ -2593,7 +2516,7 @@ impl DaemonState {
         }
         // Only `Stop` is left: there is nothing to carry out.
         self.publish_landing(&row, &state).await;
-        self.save_landing(&db, &row, &state, row.merge_sha.as_deref(), now)
+        self.save_landing(&db, &row, &state, now, 0, &[])
             .map_err(store_error)?;
         notes.forget(id);
         notes.bump_changed();
@@ -3030,8 +2953,8 @@ impl DaemonState {
         let now = notes.now_secs();
 
         if let Some(seq) = req.ack_seq {
-            notes.ack_waiter(id, &req.waiter_id, writer, seq, now)?;
-            self.flush_expired_waiters(&db, now);
+            notes.ack_waiter(&db, id, &req.waiter_id, writer, seq, now)?;
+            self.flush_expired_waiters(&db, now).map_err(store_error)?;
             return Ok(LandingWaitResponse {
                 done: true,
                 exit_code: 0,
@@ -3119,53 +3042,26 @@ impl DaemonState {
         })
     }
 
-    fn flush_expired_waiters(&self, db: &VaporStore, now: u64) {
-        for (landing_id, notifications) in
-            self.landing_notes().take_expired_waiter_notifications(now)
-        {
-            let Ok(Some(row)) = db.landing(&landing_id) else {
-                continue;
-            };
-            let mut undelivered = false;
-            for notice in notifications {
-                match self.message_landing(
-                    &row,
-                    &notice.key,
-                    &notice.text,
-                    std::slice::from_ref(&notice.recipient),
-                ) {
-                    Ok(sent) => undelivered |= !sent,
-                    Err(err) => {
-                        eprintln!(
-                            "vapord: landing {}#{}: could not deliver fallback message: {}",
-                            row.repo,
-                            row.pr,
-                            brief(&err)
-                        );
-                    }
-                }
-            }
-            if undelivered
-                && let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json)
-                && !state.detail.contains(UNDELIVERED)
-            {
-                state.detail = match state.detail.as_str() {
-                    "" => UNDELIVERED.to_owned(),
-                    detail => format!("{detail}; {UNDELIVERED}"),
-                };
-                if let Ok(state_json) = serde_json::to_string(&state) {
-                    let save = LandingSave {
-                        id: &row.id,
-                        phase: &row.phase,
-                        head_sha: row.head_sha.as_deref(),
-                        merge_sha: row.merge_sha.as_deref(),
-                        state_json: &state_json,
-                        next_poll: row.next_poll,
-                    };
-                    let _ = db.landing_save(&save, now);
-                }
-            }
-        }
+    /// No lease survives a restart. On the first tick even a finished
+    /// landing's unacknowledged lines therefore move into the ordinary inbox.
+    fn flush_expired_waiters(&self, db: &VaporStore, now: u64) -> Result<(), String> {
+        let mut map = self.landing_notes().waiters();
+        map.retain(|_, entry| {
+            entry.leases.retain(|_, lease| lease.expires_at > now);
+            entry.committing || !entry.leases.is_empty() || entry.last_merge_refusal.is_some()
+        });
+        db.landing_release_waiters(&self.host_id().0, |id, record, wrapper, seq| {
+            map.get(id).is_some_and(|entry| {
+                entry.committing
+                    || (entry.committed_seq >= seq
+                        && entry.leases.values().any(|lease| {
+                            lease
+                                .recipient
+                                .as_ref()
+                                .is_some_and(|r| r.matches(record, wrapper))
+                        }))
+            })
+        })
     }
 
     /// Stores a landing as a step left it, due again after the reducer's wait
@@ -3175,8 +3071,9 @@ impl DaemonState {
         db: &VaporStore,
         row: &LandingRow,
         state: &LandingState,
-        merge_sha: Option<&str>,
         at: u64,
+        seq: u64,
+        waiting: &[LandingWaitMessage<'_>],
     ) -> Result<bool, String> {
         let state_json = serde_json::to_string(state).map_err(|e| e.to_string())?;
         let head = Some(state.head_sha.as_str()).filter(|sha| !sha.is_empty());
@@ -3193,11 +3090,11 @@ impl DaemonState {
             id: &row.id,
             phase: state.phase.as_str(),
             head_sha: head,
-            merge_sha,
+            merge_sha: row.merge_sha.as_deref(),
             state_json: &state_json,
             next_poll: wait.map(|secs| at.saturating_add(secs)),
         };
-        db.landing_save(&save, at)?;
+        db.landing_save_with_waiters(&save, at, seq, waiting)?;
         Ok(wait.is_none())
     }
 
@@ -3341,6 +3238,11 @@ impl DaemonState {
                 }
                 Effect::Notify { key, kind } => {
                     let text = message(kind, state, log.as_deref());
+                    // Held lines can move directly from SQLite to the inbox
+                    // after restart. Check them before either delivery path.
+                    let text = vapor_proto::selection_effects::inbox_line_exact(&text, LINE_MAX)
+                        .map_err(|_| "The landing message is too long.")?;
+                    vapor_core::typed_input::check(&text).map_err(|err| err.reason())?;
                     let key = message_key(&row.id, &key);
                     pending.push(PendingNotify { kind, key, text });
                 }
@@ -3352,6 +3254,54 @@ impl DaemonState {
             }
         }
         Ok(pending)
+    }
+
+    /// An upgrade can leave a watch that this daemon cannot read or recall.
+    /// Keep any queued commit on record and never contact a different forge.
+    async fn end_unsupported_watch(
+        &self,
+        db: &VaporStore,
+        id: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        let Some((row, readers)) = self.landing_with_readers(db, id)? else {
+            return Ok(());
+        };
+        let mut state =
+            serde_json::from_str::<LandingState>(&row.state_json).unwrap_or_else(|_| {
+                LandingState::new(&row.repo, row.pr, &row.url, row.merge, row.created)
+            });
+        let merged = phase_of(&row) == LandingPhase::Advisory;
+        state.phase = if merged {
+            LandingPhase::Merged
+        } else {
+            LandingPhase::Abandoned
+        };
+        state.required_ready = false;
+        state.merge = row.merge;
+        state.merge_queued = row.merge_sha.is_some();
+        let warning = if state.merge_queued && !merged {
+            if row.cancel_requested.is_some() {
+                state.recall = Some(MergeRecall::Failed);
+            }
+            ", but a queued merge may still go through"
+        } else {
+            ""
+        };
+        let label = &pr_labels(&row.repo, row.pr)[0];
+        state.detail =
+            format!("Vapor stopped watching {label} because it now supports only GitHub{warning}.");
+        // This upgrade notice stays true even if a new watch replaces the
+        // row before the session reads it. Reuse its key if saving fails.
+        let key = format!("landing-ended/{id}");
+        if !self.message_landing(&row, &key, &state.detail, &readers)? {
+            state.detail = format!("{}; {UNDELIVERED}", state.detail.trim_end_matches('.'));
+        }
+        self.publish_landing(&row, &state).await;
+        self.save_landing(db, &row, &state, now, 0, &[])?;
+        self.landing_notes().forget(id);
+        self.landing_notes().bump_changed();
+        Ok(())
     }
 
     /// Reads the forge for one due landing, steps it, carries out the effects,
@@ -3373,6 +3323,9 @@ impl DaemonState {
         else {
             return Ok(());
         };
+        if ghe_host_for_url(&due.url).is_err() {
+            return self.end_unsupported_watch(db, id, now).await;
+        }
         // A stored cancel skips the checks. Recall does its own fresh read.
         let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
@@ -3467,22 +3420,24 @@ impl DaemonState {
             };
         }
         self.publish_landing(&row, &state).await;
-        let merge_sha = row.merge_sha.as_deref();
         let at = now.saturating_add(started.elapsed().as_secs());
-        let mut to_stage = Vec::new();
+        let (held, immediate): (Vec<_>, Vec<_>) = readers
+            .into_iter()
+            .partition(|r| notes.active_recipient(id, r, at));
+        let mut waiting = Vec::new();
         let mut undelivered = false;
-        if !pending_notifies.is_empty() {
-            let (held, immediate): (Vec<_>, Vec<_>) = readers
-                .into_iter()
-                .partition(|r| notes.active_recipient(id, r, at));
-            for item in pending_notifies {
-                let sent = self.message_landing(&row, &item.key, &item.text, &immediate)?;
-                if !sent && !notes.has_active_waiter(id, at) {
-                    undelivered = true;
-                }
-                for recipient in &held {
-                    to_stage.push((recipient.clone(), item.clone()));
-                }
+        for item in &pending_notifies {
+            let sent = self.message_landing(&row, &item.key, &item.text, &immediate)?;
+            if !sent && !notes.has_active_waiter(id, at) {
+                undelivered = true;
+            }
+            for recipient in &held {
+                waiting.push(LandingWaitMessage {
+                    recipient,
+                    key: &item.key,
+                    text: &item.text,
+                    merge_only: item.kind == NotifyKind::MergeFailed,
+                });
             }
         }
         if undelivered && !state.detail.contains(UNDELIVERED) {
@@ -3492,14 +3447,22 @@ impl DaemonState {
             };
         }
         let next_seq = notes.begin_commit(id);
-        let ended = match self.save_landing(db, &row, &state, merge_sha, at) {
+        let ended = match self.save_landing(db, &row, &state, at, next_seq, &waiting) {
             Ok(ended) => ended,
             Err(err) => {
                 notes.abort_commit(id);
                 return Err(err);
             }
         };
-        notes.finish_commit(id, next_seq, to_stage);
+        notes.finish_commit(id, next_seq);
+        // The last waiter may have acknowledged an earlier step while
+        // this one was being saved. It no longer has an expiry to wake us.
+        if held
+            .iter()
+            .any(|reader| !notes.active_recipient(id, reader, at))
+        {
+            notes.wake.notify_one();
+        }
         if ended {
             notes.forget(id);
         } else if db
@@ -3588,8 +3551,12 @@ impl DaemonState {
         let host = &self.host_id().0;
         let notes = self.landing_notes();
         notes.advance_clock(now);
-        self.flush_expired_waiters(&db, now);
-        if now.saturating_sub(notes.swept.load(Ordering::Relaxed)) >= SWEEP_SECS {
+        self.flush_expired_waiters(&db, now)?;
+        let swept = notes.swept.load(Ordering::Relaxed);
+        if swept == 0 {
+            db.landing_wake_where(host, now, |url| ghe_host_for_url(url).is_err())?;
+        }
+        if swept == 0 || now.saturating_sub(swept) >= SWEEP_SECS {
             notes.swept.store(now, Ordering::Relaxed);
             if let Err(err) = self.prune_landings(&db, now).await {
                 eprintln!("vapord: could not prune ended landings: {}", brief(&err));
@@ -3610,7 +3577,7 @@ impl DaemonState {
             .await;
         let done = now.saturating_add(started.elapsed().as_secs());
         let next_poll = db.landing_next_due(host)?;
-        let next_waiter = notes.next_held_waiter_expiry();
+        let next_waiter = notes.next_waiter_expiry();
         let next_due = match (next_poll, next_waiter) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -3756,9 +3723,6 @@ async fn cancel(
                 let notes = state.landing_notes();
                 if let Some(entry) = notes.waiters().get_mut(&id) {
                     entry.leases.retain(|_, lease| lease.owner != writer);
-                    entry
-                        .held_notifications
-                        .retain(|n| n.recipient.current_record() != Some(task.id.as_str()));
                 }
                 notes.bump_changed();
                 notes.wake.notify_one();
@@ -4030,6 +3994,9 @@ mod tests {
             );
         }
         assert!(ghe_host_for_url("https://gitlab.com/team/api/-/merge_requests/7").is_err());
+        assert!(
+            ghe_host_for_url("https://git.example/team/api/pull/7/-/merge_requests/8").is_err()
+        );
     }
 
     #[test]
@@ -5192,7 +5159,8 @@ mod tests {
             // Only a waiter from the new conversation can hold this failure.
             assert_eq!(db.inbox(&record).unwrap().is_empty(), fresh_waiter);
             h.state
-                .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10);
+                .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10)
+                .unwrap();
             let inbox = db.inbox(&record).unwrap();
             assert_eq!(inbox.len(), 1);
             assert!(inbox[0].text.contains("Required"));
@@ -5294,11 +5262,12 @@ mod tests {
                 db.inbox_reset("first", Some(&first), now + 7).unwrap();
                 h.state.register_landing(first_request()).await.unwrap();
             }
-            h.state.flush_expired_waiters(&db, now + 8);
+            h.state.flush_expired_waiters(&db, now + 8).unwrap();
             assert_eq!(db.inbox(&first).unwrap().len(), 1);
             for offset in [10, 11] {
                 h.state
-                    .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + offset);
+                    .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + offset)
+                    .unwrap();
             }
             assert!(db.inbox(&record).unwrap().is_empty());
             let inbox = db.inbox(&first).unwrap();
@@ -5328,7 +5297,8 @@ mod tests {
         db.inbox_reset("original", Some(&record), now + 6).unwrap();
         h.state.register_landing(wait_for_original()).await.unwrap();
         h.state
-            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10);
+            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10)
+            .unwrap();
         assert!(db.inbox(&record).unwrap().is_empty());
     }
 
@@ -6035,7 +6005,8 @@ mod tests {
             .await;
         assert_eq!(answer["exit_code"], 1);
         h.state
-            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 5);
+            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 5)
+            .unwrap();
         assert_eq!(db.inbox(&first).unwrap().len(), 1);
         assert_eq!(db.inbox(&second).unwrap().len(), 1);
     }

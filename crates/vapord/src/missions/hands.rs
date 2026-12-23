@@ -93,6 +93,10 @@ pub(super) trait Hands: Send + Sync {
     /// A session has the key of its first opening as its ID.
     fn settle(&self, session: &str) -> Settled;
     fn close(&self, session: &str) -> Result<(), No>;
+    /// The pane of a session that was lost with Rex, once Rex shows it again. It holds a shell.
+    fn left(&self, session: &str) -> Option<String>;
+    /// Closes the pane of a session that has ended, unless the person uses a shell in it.
+    fn clear(&self, session: &str);
     /// Types into an idle session. The same key is typed once.
     fn say(&self, session: &str, key: &str, text: &str) -> Result<(), String>;
     fn client(&self, job: &Job<'_>) -> Result<Call, String>;
@@ -177,6 +181,16 @@ impl Hands for Real {
 
     fn close(&self, session: &str) -> Result<(), No> {
         self.1.block_on(actions::close(&self.0, session))
+    }
+
+    fn left(&self, session: &str) -> Option<String> {
+        let task = self.0.get_task(session)?;
+        let layout = rex_link::layout(&self.0)?;
+        Some(layout.pane(actions::lost_pane(&task)?)?.block.clone())
+    }
+
+    fn clear(&self, session: &str) {
+        self.1.block_on(actions::clear(&self.0, session));
     }
 
     fn say(&self, session: &str, key: &str, text: &str) -> Result<(), String> {

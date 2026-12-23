@@ -104,6 +104,13 @@ pub(crate) fn ended(task: &TaskRecord) -> Option<Ended> {
     })
 }
 
+/// The pane of a session that went away with Rex. After its restart, Rex shows a shell there.
+/// The pane of a client that never started says why, so it isn't one of these.
+pub(crate) fn lost_pane(task: &TaskRecord) -> Option<&str> {
+    let lost = task.session_id.is_some() && ended(task) == Some(Ended::Lost);
+    task.rex_block.as_deref().filter(|_| lost)
+}
+
 /// Whether this daemon opened the session's pane. The wrapper in it runs on this machine then.
 pub(crate) fn opened_here(task: &TaskRecord) -> bool {
     [ONE_CLIENT, OPENING]
@@ -770,6 +777,27 @@ pub(crate) async fn close(state: &DaemonState, session: &str) -> Result<(), No> 
     };
     state.change_session(session, closed).await;
     Ok(())
+}
+
+/// Closes the pane of a session that ended by itself or went away with Rex. The pane stays while
+/// somebody uses a shell in it.
+pub(crate) async fn clear(state: &DaemonState, session: &str) {
+    let left = || {
+        let task = state.get_task(session)?;
+        let alone = matches!(ended(&task), Some(Ended::Exited | Ended::Lost));
+        task.rex_block.filter(|_| alone)
+    };
+    if left().is_none() {
+        return;
+    }
+    leaves(state, session).await;
+    let _turn = state.session_turn().lock().await;
+    // The person may have opened it again. A client that still runs only lost touch with Vapor.
+    if let Some(block) = left()
+        && !runs(state, session).await
+    {
+        let _ = rex_link::close(state, &block).await;
+    }
 }
 
 #[cfg(test)]
