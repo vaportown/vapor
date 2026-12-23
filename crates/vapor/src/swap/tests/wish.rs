@@ -1256,6 +1256,46 @@ fn a_question_about_another_added_folder_gets_no_key() {
     }
 }
 
+// [settings.quiet]
+/// No login's own settings let a client pay, or go on after a limit, without the person. What
+/// they typed for this session holds.
+#[test]
+fn a_client_asks_before_it_pays_or_goes_on() {
+    use ProviderKind::{Claude, Codex};
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join(vapor_proto::settings::Saved::FILE);
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::write(&saved, r#"{"continue-turns":false}"#).unwrap();
+    let (fast, goes_on) = (
+        r#"{"fastMode":true}"#,
+        r#"{"autoContinueAtUsageLimit":true}"#,
+    );
+    for (kind, mission, typed, asks) in [
+        (Claude, true, &["--settings", fast][..], [None, None]),
+        // A mission goes on whatever the person set for their own sessions.
+        (Claude, true, &[], [Some(true), None]),
+        (Claude, false, &[], [Some(true), Some(false)]),
+        (Claude, false, &["--settings", goes_on], [Some(true); 2]),
+        (Codex, false, &[], [None, None]),
+    ] {
+        let mut config = RunnerConfig::new(kind, dir.path().to_string_lossy());
+        config.extra_args = typed.iter().map(|word| (*word).to_owned()).collect();
+        let (choices, home) = (Default::default(), Some(dir.path().to_owned()));
+        let reader = settings::Reader::start(&config, choices, mission, home, |_| None).unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader, initial);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let one = login(dir.path(), kind, "one");
+        let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
+        let at = argv.iter().rposition(|word| word == "--settings");
+        let given: serde_json::Value = at.map_or_else(Default::default, |at| {
+            serde_json::from_str(&argv[at + 1]).unwrap()
+        });
+        let keys = ["fastModePerSessionOptIn", "autoContinueAtUsageLimit"];
+        assert_eq!(keys.map(|key| given[key].as_bool()), asks, "{argv:?}");
+    }
+}
+
 /// What a client writes down for one thing that happens.
 fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
     use serde_json::json;

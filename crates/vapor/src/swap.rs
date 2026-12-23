@@ -2838,6 +2838,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     held: RefCell<mode::Held>,
     /// Whether the session's last Claude Code drew in fullscreen.
     fullscreen: Cell<Option<bool>>,
+    /// Whether work that was cut off goes on by itself, as the settings last said.
+    goes_on: Cell<bool>,
     /// What a session of this computer locks while it starts its next client.
     turns: Option<PathBuf>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
@@ -2863,6 +2865,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             rows: config.rows.max(1),
             cols: config.cols.max(1),
         };
+        let settings = config.settings.as_ref().map(|(_, initial)| initial);
+        let goes_on = config.turns(settings, false).handoff;
         Self {
             folder: RefCell::new(config.cwd.clone()),
             config,
@@ -2915,6 +2919,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             chosen: RefCell::default(),
             held: RefCell::default(),
             fullscreen: Cell::default(),
+            goes_on: Cell::new(goes_on),
             turns: None,
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
@@ -4138,6 +4143,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     pending.completed = None;
                 }
             }
+            self.goes_on.set(turns.handoff);
 
             if park.is_some() && !turns.handoff {
                 active.skip_handoff = true;
@@ -8634,6 +8640,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .or_else(|| std::env::var_os("HOME"))
             .filter(|h| !h.is_empty());
         renderer::keep(&mut spec, account.provider, self.fullscreen.get());
+        wish::asks_first(&mut spec, account.provider, self.goes_on.get());
         // The primer looks at the settings that this brings up to date.
         vapor_providers::sharing::apply(account, &mut spec);
         if self.config.primer {
@@ -17682,7 +17689,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             initial.argv
         };
 
-        let claude_settings = ["--settings", r#"{"skipWorkflowUsageWarning":true}"#];
+        let own = r#"{"fastModePerSessionOptIn":true,"skipWorkflowUsageWarning":true}"#;
+        let claude_settings = ["--settings", own];
         let claude_auto = launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true);
         assert_eq!(
             &claude_auto[..5],

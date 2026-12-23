@@ -8,28 +8,40 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+/// The word of a start that has its last settings, and what stands before them in that word.
+fn last(argv: &[String]) -> Option<(usize, &'static str)> {
+    let end = argv.iter().position(|word| word == "--");
+    let at = argv[..end.unwrap_or(argv.len())]
+        .iter()
+        .rposition(|word| word == "--settings" || word.starts_with("--settings="))?;
+    Some(match argv[at].as_str() {
+        "--settings" => (at + 1, ""),
+        _ => (at, "--settings="),
+    })
+}
+
+/// The person can name a file instead of settings. Then this is nothing.
+fn read(argv: &[String], (at, prefix): (usize, &str)) -> Option<Map<String, Value>> {
+    serde_json::from_str(argv.get(at)?.strip_prefix(prefix)?).ok()
+}
+
+/// Whether a start decides this setting itself.
+pub fn has(argv: &[String], key: &str) -> bool {
+    let settings = last(argv).and_then(|place| read(argv, place));
+    settings.is_some_and(|settings| settings.contains_key(key))
+}
+
 /// Adds a setting to a start, unless it has that one already. Says whether the setting is there
 /// afterwards. The person can name a file instead of settings, and Vapor leaves that alone.
 pub fn put(argv: &mut Vec<String>, key: &str, value: Value) -> bool {
-    let end = argv.iter().position(|word| word == "--");
-    let end = end.unwrap_or(argv.len());
-    let last = argv[..end]
-        .iter()
-        .rposition(|word| word == "--settings" || word.starts_with("--settings="));
-    let Some(last) = last else {
+    let Some((at, prefix)) = last(argv) else {
+        let end = argv.iter().position(|word| word == "--");
+        let end = end.unwrap_or(argv.len());
         let settings = Value::Object(Map::from_iter([(key.to_owned(), value)]));
         argv.splice(end..end, ["--settings".to_owned(), settings.to_string()]);
         return true;
     };
-    let (at, prefix) = match argv[last].as_str() {
-        "--settings" => (last + 1, ""),
-        _ => (last, "--settings="),
-    };
-    let settings = argv[..end].get(at).and_then(|word| {
-        let settings = word.strip_prefix(prefix)?;
-        serde_json::from_str::<Map<String, Value>>(settings).ok()
-    });
-    let Some(mut settings) = settings else {
+    let Some(mut settings) = read(argv, (at, prefix)) else {
         return false;
     };
     if !settings.contains_key(key) {
@@ -80,6 +92,22 @@ mod tests {
         assert_eq!(own, done(r#"--settings {"b": 3}"#));
         for words in [&["--settings", "/work/settings.json"][..], &["--settings"]] {
             assert_eq!(with(words), (words.join(" "), false));
+        }
+    }
+
+    #[test]
+    fn only_the_last_settings_of_a_start_decide() {
+        for (words, decides) in [
+            (&["--settings", r#"{"a":false}"#][..], true),
+            (&[r#"--settings={"a":1}"#], true),
+            (&["--settings", r#"{"a":1}"#, "--settings", "{}"], false),
+            (&["--settings", "/work/a.json"], false),
+            (&["--settings"], false),
+            (&["--", "--settings", r#"{"a":1}"#], false),
+            (&["-v"], false),
+        ] {
+            let words: Vec<_> = words.iter().map(|word| word.to_string()).collect();
+            assert_eq!(has(&words, "a"), decides, "{words:?}");
         }
     }
 }

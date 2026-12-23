@@ -6296,6 +6296,72 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
         );
     }
 
+    // [settings.now]
+    /// The person turns the switch off while the session runs. Its next Claude Code doesn't go
+    /// on by itself after a limit any more.
+    fn real_pty_a_later_client_follows_the_switch_of_that_time() {
+        let dir = unique_temp_dir("later-switch");
+        let saved = dir.join(vapor_proto::settings::Saved::FILE);
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        let (first, next) = (dir.join("first"), dir.join("next"));
+        // The session reads its settings ten times a second.
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+printf '%s' "$*" > first-args
+stty raw -echo min 0 time 20
+cat '{}'
+printf '%s' '{{"continue-turns":false}}' > new
+mv new '{}'
+{}
+cat '{}'
+sleep 30
+"#,
+                frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                saved.display(),
+                read_key("nothing"),
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU),
+            ),
+        );
+        write_executable_script(
+            &next,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+printf '%s' "$*" > next-args
+stty raw -echo min 0 time 20
+cat '{}'
+{}
+"#,
+                dir.join("idle.frame").display(),
+                read_key("nothing"),
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let home = Some(dir.to_path_buf());
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(config.follow_settings(Default::default(), false, home, |_| None))
+            .unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for login in [&a, &b] {
+            fs::create_dir(login).unwrap();
+        }
+        let logins = [("claude:a", &*a, &*first), ("claude:b", &*b, &*next)];
+        let (outcome, screen, _, _) = run_claude_pool(config, &logins);
+        assert_eq!(outcome.unwrap().exit_code, 0, "{screen}");
+        for (args, asks) in [("first-args", false), ("next-args", true)] {
+            let args = fs::read_to_string(dir.join(args)).unwrap();
+            let key = r#""autoContinueAtUsageLimit":false"#;
+            assert_eq!(args.contains(key), asks, "{args}\n{screen}");
+        }
+    }
+
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
         check_continuation(true, false, false);
     }
@@ -15539,6 +15605,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_menu_that_comes_late_costs_no_second_start,
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
+        real_pty_a_later_client_follows_the_switch_of_that_time,
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,

@@ -20,7 +20,7 @@ use vapor_proto::{AccountId, AccountRecord, ProviderKind, TaskRecord};
 use vapor_providers::claude_running::Running;
 use vapor_providers::model_cache::{self, Lists};
 use vapor_providers::rex_recovery::Options;
-use vapor_providers::{claude, claude_payer, codex};
+use vapor_providers::{claude, claude_payer, claude_settings, codex};
 
 /// The login pays for a session, and its options name the level. Claude Code would prefer what
 /// the shell says about either. Returns what to tell the person.
@@ -66,6 +66,21 @@ pub(super) fn nothing_else_decides(
 pub(crate) struct Runs {
     pub(crate) launch: Option<Launched>,
     pub(crate) choice: Option<Started>,
+}
+
+/// Fast mode always costs credits, and a login that saved it can start on another model than the
+/// session's. So the person turns it on in each session, or types it for this one. After a limit
+/// Claude Code goes on by itself, unless the person switched that off.
+pub(super) fn asks_first(spec: &mut SpawnSpec, provider: ProviderKind, goes_on: bool) {
+    if provider != ProviderKind::Claude {
+        return;
+    }
+    if !claude_settings::has(&spec.argv, "fastMode") {
+        claude_settings::put(&mut spec.argv, "fastModePerSessionOptIn", true.into());
+    }
+    if !goes_on {
+        claude_settings::put(&mut spec.argv, "autoContinueAtUsageLimit", false.into());
+    }
 }
 
 impl RunnerConfig {
