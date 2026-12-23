@@ -521,15 +521,6 @@ pub fn is_recap_prompt(prompt: &str) -> bool {
             .is_some_and(|s| s.trim_start().starts_with(RECAP_REQUEST))
 }
 
-/// Builds the continuation prompt injected into a replacement provider session.
-pub fn build_continuation_prompt(
-    cwd: &str,
-    handoff_path: &Path,
-    extra_note: Option<&str>,
-) -> String {
-    HandoffAction::Resume.prompt(cwd, handoff_path, &[extra_note])
-}
-
 impl HandoffAction {
     /// An admitted client refused the handoff. Keep only the original public
     /// conversation. Native files belong to the client they were staged for.
@@ -1013,19 +1004,17 @@ mod tests {
     }
 
     #[test]
-    fn build_continuation_prompt_includes_cwd_path_and_optional_note() {
+    fn a_prompt_to_resume_names_the_folder_the_bundle_and_an_optional_note() {
         let p = Path::new("/tmp/handoffs/h1.json");
-        let without_note = build_continuation_prompt("/Users/dev/src/vapor", p, None);
+        let prompt =
+            |notes: &[Option<&str>]| HandoffAction::Resume.prompt("/Users/dev/src/vapor", p, notes);
+        let without_note = prompt(&[]);
         assert!(without_note.contains("/Users/dev/src/vapor"));
         assert!(without_note.contains("/tmp/handoffs/h1.json"));
         assert!(without_note.contains("If the request is unclear"));
         assert!(!without_note.contains("Note:"));
 
-        let with_note = build_continuation_prompt(
-            "/Users/dev/src/vapor",
-            p,
-            Some("Switched from Claude to Codex."),
-        );
+        let with_note = prompt(&[Some("Switched from Claude to Codex.")]);
         assert!(with_note.contains("Note: Switched from Claude to Codex."));
     }
 }

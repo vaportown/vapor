@@ -228,17 +228,6 @@ pub(crate) fn authorize_input(
     approval.grant(&mut live) && live()
 }
 
-/// The caller must admit a concrete release, the source's vendor, and its cap.
-/// Failure after dispatch leaves the host's reservation open for reconciliation.
-pub fn run(
-    account: &AccountRecord,
-    route: &crate::mission_routing::ModelRoute,
-    reserved_microfuel: u64,
-    input: &Input<'_>,
-) -> Result<Attempt, &'static str> {
-    run_unbound(account, route, reserved_microfuel, input, || true)
-}
-
 fn run_unbound(
     account: &AccountRecord,
     route: &crate::mission_routing::ModelRoute,
@@ -279,18 +268,6 @@ fn run_unbound(
     )
     .map_err(|_| "The digest harness did not return a result")?;
     Ok(parse(&raw, model, input))
-}
-
-/// A Codex worker must confirm the native payer on the very same
-/// connection that will receive the scrubbed turn.
-pub fn run_bound(
-    account: &AccountRecord,
-    route: &crate::mission_routing::ModelRoute,
-    reserved_microfuel: u64,
-    payer: &str,
-    input: &Input<'_>,
-) -> Result<Attempt, &'static str> {
-    run_authorized(account, route, reserved_microfuel, payer, input, || true)
 }
 
 /// Ask for the final grant once, on the checked process, before sending text.

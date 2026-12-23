@@ -15155,7 +15155,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         );
         assert_eq!(agy_auto[0], "--add-dir");
         assert!(
-            vapor_providers::approval_hook::is_vapor_agy_hook_dir(&agy_auto[1]),
+            agy_auto[1].contains("/.local/state/vapor/hooks/agy/"),
             "{agy_auto:?}"
         );
         assert_eq!(
