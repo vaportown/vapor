@@ -46,6 +46,7 @@ use vapor_core::contracts::{
 use vapor_core::rotation::InPlaceRotation;
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_os::process::{WriterScan, tree_writer_scan};
+use vapor_proto::home::Room;
 use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
@@ -66,7 +67,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
 use vapor_providers::mission_routing::{self, ModelRoute};
-use vapor_providers::{adapter_for, antigravity, claude, codex, stage};
+use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stage};
 use vapor_store::local_health::{LimitSignal, RecoveryKind, RecoveryOutcome};
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
@@ -7342,19 +7343,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<Option<vapor_proto::Lease>, String> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
 
-        // The session's model binds its own client: a login of it that doesn't offer the
-        // model can't take the session. Another client's login still can, at a limit.
+        // Use the same family meters as the picker. A limit on another family
+        // leaves this model available. A different client picks its own model.
+        let now = now_secs();
         if let Some((home, started)) = &self.config.started {
-            let lists = vapor_providers::model_cache::Lists::read(home);
+            let lists = model_cache::Lists::read(home);
             req.exclude_accounts.extend(
                 accounts
                     .iter()
                     .filter(|a| {
                         a.provider == self.config.provider
-                            && lists.offer(&a.id, started.family).is_none()
+                            && (model_cache::room(a, started.family, now) != Room::Ready
+                                || lists.offer(&a.id, started.family).is_none())
                     })
                     .map(|a| a.id.clone()),
             );
+            if self.config.provider == ProviderKind::Claude {
+                return self.transport.acquire_lease(req);
+            }
         }
 
         // A Claude login whose all-model meter is full cannot take the session, whatever
@@ -7362,7 +7368,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // (resuming a conversation by id, or falling back cross-provider to Claude), a login
         // whose model meter is full is tried only after the others.
         if req.provider == ProviderKind::Claude || req.allow_cross_provider {
-            let now = now_secs();
             // Cross-provider handoffs do not pass another provider's model or args to Claude.
             let client_picks_model = req.provider != ProviderKind::Claude
                 || (self.config.model.is_none() && !claude::picks_model(&self.config.extra_args));
@@ -7828,7 +7833,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             extra.extend([command.into(), resume.id.clone()]);
         }
         if !foreign && let Some((home, started)) = &self.config.started {
-            let offer = vapor_providers::model_cache::offer(home, &account.id, started.family)
+            // The lease can name a login that joined after the wrapper read the meters.
+            if model_cache::room(account, started.family, now_secs()) != Room::Ready {
+                return Err(format!(
+                    "This login has no room for {}. Try another login.",
+                    started.family.name()
+                ));
+            }
+            let offer = model_cache::offer(home, &account.id, started.family)
                 .ok_or("This harness doesn't offer the session's model.")?;
             extra.splice(0..0, offer.args(started.effort));
         }
@@ -16189,6 +16201,89 @@ exit 1
         assert!(runner.spawn_for_lease(&lease, true).is_err());
         lease.provider = ProviderKind::Claude;
         assert!(runner.spawn_for_lease(&lease, true).is_err());
+    }
+
+    // [prompt.used-up]
+    #[test]
+    fn opus_skips_a_login_out_of_opus_but_can_use_one_out_of_sonnet() {
+        use vapor_proto::{QuotaGroup, dispatch::Started, home::Family};
+
+        let home = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let login = |id: &str, full: &str, reset| {
+            metered(
+                id,
+                home.path(),
+                UsageSnapshot {
+                    observed_at_secs: now,
+                    weekly: Some(window(5_000, Some(reset))),
+                    groups: vec![QuotaGroup {
+                        name: full.into(),
+                        models: vec![full.into()],
+                        weekly: Some(window(10_000, Some(reset))),
+                        five_hour: None,
+                    }],
+                    ..UsageSnapshot::default()
+                },
+            )
+        };
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(login("claude:a", "opus", now + 3_600))
+            .unwrap();
+        store
+            .upsert_account(login("claude:b", "sonnet", now + 7_200))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, home.path().to_string_lossy());
+        config.started = Some((
+            home.path().to_owned(),
+            Started {
+                family: Family::Opus,
+                effort: None,
+            },
+        ));
+        let request = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: config.provider,
+            tier: config.tier,
+            exclude_accounts: vec![],
+            has_queued_images: false,
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            ttl_secs: 300,
+        };
+        let runner = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(|_, _| panic!("Opus has no room left"));
+        let lease = runner.acquire(request.clone(), None).unwrap().unwrap();
+        assert_eq!(lease.account_id.0, "claude:b");
+
+        // The second login can also reach its limit between the lease and the launch.
+        runner
+            .transport
+            .upsert_account(login("claude:b", "opus", now + 7_200))
+            .unwrap();
+        assert!(runner.spawn_for_lease(&lease, true).is_err());
+        runner.transport.release_lease(lease.token).unwrap();
+        assert!(runner.acquire(request.clone(), None).unwrap().is_none());
+
+        // A full Sonnet meter must not move the earliest Opus reset to the back.
+        runner
+            .transport
+            .upsert_account(login("claude:a", "sonnet", now + 3_600))
+            .unwrap();
+        runner
+            .transport
+            .upsert_account(claude_account(
+                "claude:b",
+                home.path(),
+                AccountReadiness::Ready,
+            ))
+            .unwrap();
+        let lease = runner.acquire(request, None).unwrap().unwrap();
+        assert_eq!(lease.account_id.0, "claude:a");
+        runner.transport.release_lease(lease.token).unwrap();
+        assert!(runner.transport.snapshot().unwrap().leases.is_empty());
     }
 
     #[test]
