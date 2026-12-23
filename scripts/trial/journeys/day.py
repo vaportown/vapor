@@ -142,7 +142,6 @@ def after_update(home):
     """The first evening with a new release. Four sessions of 0.7.85 share a login: two that the person started, one from Vapor's prompt,
     and one that `vapor sessions resume` opened. After the update each one is closed and opened again by its ID. Then their login's week
     is used up, and all four go on with the other one, as strong as before."""
-    home.set("reports", True)
     me = Person(home, clients=("claude",), week=7, week_resets=108, out_of_credits=True)
     half = [["work", 1], ["say", "Half of it is done."], ["wait"]]
     home.plan(**{words: half for words in ("Fix the upload", "Sort the photos", "Write the letter", "Test the door")},
