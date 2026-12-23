@@ -250,7 +250,7 @@ impl ApprovalRequest {
 pub fn read_approval_request(provider: ProviderKind, screen: &VtScreen) -> Option<ApprovalRequest> {
     if !screen.frame_complete()
         || !screen.drawn_since_resize()
-        || screen.stale_rows == screen.rows()
+        || screen.stale_rows() == screen.rows()
     {
         return None;
     }
@@ -269,10 +269,11 @@ pub fn read_visible_approval(
     if !screen.frame_complete() || !screen.drawn_since_resize() {
         return None;
     }
-    let fresh = lines.get(screen.stale_rows..)?;
+    let stale = screen.stale_rows();
+    let fresh = lines.get(stale..)?;
     let menu = read_approval_request_lines(provider, fresh, screen.cols())?;
     // A request that is taller than the terminal leaves no stale row above it.
-    if screen.stale_rows != 0
+    if stale != 0
         && (menu.only_its_end()
             || read_approval_request_lines(provider, lines, screen.cols())? != menu)
     {
@@ -3156,6 +3157,30 @@ mod tests {
         assert!(read(&screen).is_none());
         screen.feed(b"\x1b[?2026l");
         assert_eq!(read(&screen), Some(whole));
+    }
+
+    /// Claude Code erases its whole screen row by row after a resize.
+    #[test]
+    fn a_row_that_was_not_erased_keeps_a_resized_menu_unread() {
+        const ROWS: usize = 24;
+        let menu = crate::samples::CLAUDE_COMMAND_APPROVAL
+            .strip_prefix("\x1b[2J\x1b[H")
+            .unwrap();
+        for left in 0..=ROWS {
+            let mut screen = VtScreen::new(ROWS, 100, 0);
+            screen.feed(menu.as_bytes());
+            screen.resize(ROWS, 90);
+            screen.feed(b"\x1b[H");
+            for row in 0..ROWS {
+                if row != left {
+                    screen.feed(b"\x1b[2K");
+                }
+                screen.feed(b"\x1b[1B");
+            }
+            screen.feed(format!("\x1b[H{menu}").as_bytes());
+            let read = read_approval_request(ProviderKind::ClaudeCode, &screen);
+            assert_eq!(read.is_some(), left == ROWS, "without row {left}");
+        }
     }
 
     #[test]

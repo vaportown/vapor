@@ -6,7 +6,7 @@
 use vapor_proto::{ProviderKind, TaskRecord, TaskState};
 
 /// Set up a small local repository without polling for each command to finish.
-pub(super) fn git(at: &std::path::Path, args: &[&str]) -> String {
+pub(crate) fn git(at: &std::path::Path, args: &[&str]) -> String {
     let mut git = std::process::Command::new("git");
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
         git.env_remove(name);

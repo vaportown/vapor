@@ -349,9 +349,9 @@ pub fn apply(
 }
 
 /// Returns whether a `--settings` JSON string contains only what Vapor itself puts there: its
-/// `PermissionRequest` hook, Ultra on or off, or both (and optionally
-/// `skipWorkflowUsageWarning: true`). None of them changes what a launch is billed as or which
-/// conversation it opens, so such a launch counts as one without settings.
+/// `PermissionRequest` hook, Ultra on or off, the folder of the memory, or several of these
+/// (and optionally `skipWorkflowUsageWarning: true`). None of them changes what a launch is
+/// billed as or which conversation it opens, so such a launch counts as one without settings.
 pub fn is_vapor_claude_settings(raw: &str) -> bool {
     let Ok(obj) = serde_json::from_str::<Map<String, Value>>(raw) else {
         return false;
@@ -361,6 +361,8 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
         match k.as_str() {
             "skipWorkflowUsageWarning" if v == &Value::Bool(true) => {}
             "ultracode" if v.is_boolean() => from_vapor = true,
+            // Where the first login keeps the project's memory.
+            "autoMemoryDirectory" if v.is_string() => from_vapor = true,
             "hooks" => {
                 let Some(hooks_obj) = v.as_object() else {
                     return false;
@@ -517,6 +519,24 @@ mod tests {
             "{}",
         ] {
             assert!(!is_vapor_claude_settings(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_launch_with_the_shared_memory_still_counts_as_one_without_settings() {
+        for (settings, counts) in [
+            (r#"{"autoMemoryDirectory":"/a/memory"}"#, true),
+            (
+                r#"{"autoMemoryDirectory":"/a/memory","skipWorkflowUsageWarning":true}"#,
+                true,
+            ),
+            (r#"{"autoMemoryDirectory":["/a/memory"]}"#, false),
+            (
+                r#"{"autoMemoryDirectory":"/a/memory","apiKeyHelper":"key"}"#,
+                false,
+            ),
+        ] {
+            assert_eq!(is_vapor_claude_settings(settings), counts, "{settings}");
         }
     }
 
