@@ -1490,8 +1490,7 @@ mod tests {
     // [prompt.models]
     #[test]
     fn the_models_look_like_the_drawing_on_a_wide_pane() {
-        let want = "\
- ≋ Codex · Astra 6.3 · max                                     coa 18% ~25h
+        let want = " ≋ Codex · Astra 6.3 · max                                     coa 18% ~25h
  ❯ Fix the flaky upload test
  Models                               arrows · Enter start · Ctrl+S default
  Claude       Opus 5.6    Sonnet   Fable                       cla 62% lasts
@@ -1510,8 +1509,7 @@ mod tests {
 
     #[test]
     fn the_models_look_like_the_drawing_on_a_split_pane() {
-        let want = "\
- ≋ Codex · Astra 6.3 · max           coa 18% ~25h
+        let want = " ≋ Codex · Astra 6.3 · max           coa 18% ~25h
  ❯ Fix the flaky upload test
  Models             arrows · ↵ start · ⌃S default
  Claude  Opus 5.6   Sonnet  Fable    cla 62% lasts
@@ -1530,8 +1528,7 @@ mod tests {
 
     #[test]
     fn the_models_leave_room_for_a_thumb_on_a_phone() {
-        let want = "\
- ≋ Astra · max       coa 18% ~25h
+        let want = " ≋ Astra · max       coa 18% ~25h
  ❯ Fix the flaky upload test
  Models      ↵ start · ⌃S default
  Claude  Opus    Sonnet   Fable
@@ -1699,8 +1696,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.home.choices.folders.truncate(1);
         t.press("@s");
-        let want = "\
- ≋ Codex · Sol · max                                           coa 18% ~25h
+        let want = " ≋ Codex · Sol · max                                           coa 18% ~25h
  ❯ Fix the flaky upload test @s
  Names
 [Sol]         Codex
