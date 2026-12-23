@@ -45,8 +45,6 @@ pub(super) struct Facts {
     pub claims: bool,
     /// A mission is active, and its manager's reserve is held back.
     pub reserve: bool,
-    /// A session stays with its client at a limit.
-    pub same_client: bool,
 }
 
 impl Facts {
@@ -157,7 +155,6 @@ impl Facts {
             outlook: outlook(&meters, now, self.reserve),
             logins: grouped,
             curve: curves::all(&meters, now, self.reserve),
-            same_client: self.same_client,
         }
     }
 
