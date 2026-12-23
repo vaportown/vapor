@@ -268,11 +268,11 @@ fn each_mission_has_two_rows_where_all_of_them_can_have_two() {
     let mut home = home();
     let shown = |home: &Home, cx: &Cx| text(&Missions::default().lines(home, cx));
     // Until the manager has said something, the brief begins there.
-    let two = " ● Ship 0.8    working
+    let two = " ● Ship 0.8  working
    vap [100%] 118f · The parser is merged. One…
- ○ Docs    Thu 10a
+ ○ Docs  Thu 10a
    hlp [38%]  46f · Ship the new version.
- ○ Another     paused
+ ○ Another  paused
    vap · Ship the new version.";
     assert_eq!(shown(&home, &tall(48, 6)), two);
     assert_eq!(shown(&home, &tall(48, 30)), two);
@@ -280,11 +280,11 @@ fn each_mission_has_two_rows_where_all_of_them_can_have_two() {
     assert_eq!(shown(&home, &tall(48, 5)).lines().count(), 3);
     assert_eq!(
         shown(&home, &tall(76, 6)),
-        " ● Ship 0.8    working
+        " ● Ship 0.8  working
    vap [100%] 118 fuel · The parser is merged. One worker is fixing tw…
- ○ Docs    Thu 10a
+ ○ Docs  Thu 10a
    hlp [38%]  46 fuel · Ship the new version.
- ○ Another     paused
+ ○ Another  paused
    vap · Ship the new version."
     );
     // On a phone the words have the cells of the bar.
@@ -311,7 +311,7 @@ fn each_mission_has_two_rows_where_all_of_them_can_have_two() {
     }
     let words = shown(&home, &tall(48, 6));
     assert!(
-        words.starts_with(" ● Ship 0.8    working\n   The parser"),
+        words.starts_with(" ● Ship 0.8  working\n   The parser"),
         "{words}"
     );
 }
@@ -330,9 +330,17 @@ fn a_title_is_whole_before_the_state_beside_it_is() {
     let title = "Translate the help pages into nine languages";
     assert_eq!(row(67), format!("{title}  waits until Thu 10a"));
     assert_eq!(row(66), format!("{title}  until Thu 10a"));
-    assert_eq!(row(60), format!("{title}    Thu 10a"));
-    assert_eq!(row(57), format!("{title}    Thu 10a"));
-    assert_eq!(row(48), "Translate the help pages into nine…    Thu 10a");
+    assert_eq!(row(60), format!("{title}  Thu 10a"));
+    assert_eq!(row(57), format!("{title}  Thu 10a"));
+    assert_eq!(row(48), "Translate the help pages into nine l…  Thu 10a");
+
+    // It has every cell that these words leave.
+    let mut home = many(1);
+    home.missions[0].title = "Keep the test suite green".into();
+    home.missions[0].next_check = Some(NOW + 73 * 60);
+    let row = |width| Missions::default().lines(&home, &tall(width, 2))[0].text();
+    assert_eq!(row(34), "○ Keep the test suite green  7:13p");
+    assert_eq!(row(33), "○ Keep the test suite gre…  7:13p");
 }
 
 /// Right shows more of one mission, and no other row moves or comes for that.
@@ -372,7 +380,7 @@ fn the_details_take_the_words_and_leave_the_bar_where_it_is() {
     let before = text(&part.lines(&home, &cx));
     press_in(&mut part, &home, &cx, &[Code::Right]);
     let shown = text(&part.lines(&home, &cx));
-    let start = ">● Ship 0.8    working
+    let start = ">● Ship 0.8  working
    vap [100%] 118f
    The parser is merged. One worker is fixing two
    screen tests.
@@ -385,7 +393,7 @@ fn the_details_take_the_words_and_leave_the_bar_where_it_is() {
     press_in(&mut part, &home, &cx, &[Code::Right]);
     (home.missions[3].code, home.missions[3].fuel) = (String::new(), None);
     let shown = text(&part.lines(&home, &cx));
-    let start = ">● Ship 0.8    working\n   The parser is merged.";
+    let start = ">● Ship 0.8  working\n   The parser is merged.";
     assert!(shown.starts_with(start), "{shown}");
 }
 
@@ -891,11 +899,11 @@ fn the_bottom_row_leaves_out_a_title_that_the_highlighted_row_has_whole() {
     };
     let where_and_when = "/src/vapor · next check in 20m  ↵ open chat";
     assert_eq!(two(&part, &home, 48), where_and_when);
-    // This one is whole at 57 cells. Where it isn't, everything else gives way before a letter
+    // This one is whole at 55 cells. Where it isn't, everything else gives way before a letter
     // of it does.
     let title = "Translate the help pages into nine languages";
     home.missions[3].title = title.into();
-    assert_eq!(two(&part, &home, 57), where_and_when);
+    assert_eq!(two(&part, &home, 55), where_and_when);
     assert_eq!(foot(&part, &home, 57), format!("{title}  ↵ open chat"));
     assert_eq!(two(&part, &home, 48), format!("{title}  ↵"));
     assert_eq!(two(&part, &home, 33), "Translate the help pages into…  ↵");

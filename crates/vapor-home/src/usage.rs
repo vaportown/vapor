@@ -20,6 +20,7 @@ use crate::curve;
 use crate::fit::Token;
 use crate::forecast::{self, Lasts, about, until, when};
 use crate::layout::is_blank;
+use crate::picker::Hit;
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
 use crate::tiles;
@@ -1186,7 +1187,8 @@ impl Usage {
             Act::Add(client) => return self.ask(HomeRequest::AddLogin { client }),
             Act::Start => {
                 let id = self.chosen(home).map(|login| login.id.clone());
-                return id.map_or(Did::Done, |id| Did::And(Then::StartOn(id)));
+                let prompt = |id| Then::Tap(Which::Prompt, Tap(Hit::Login(id).tap()));
+                return id.map_or(Did::Done, |id| Did::And(prompt(id)));
             }
             Act::Do(act) => act,
             Act::Hold(until) => LoginAct::Hold {

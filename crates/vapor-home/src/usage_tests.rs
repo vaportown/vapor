@@ -1006,7 +1006,8 @@ fn a_session_starts_on_a_separate_login_from_its_page() {
     part.tap(&Tap("login claude-b".into()), &home, &cx(76));
     assert_eq!(pills(&part, &home, &cx(76))[0], ">New session");
     let start = press(&mut part, &home, &cx(76), &[Code::Enter]);
-    assert_eq!(start, Did::And(Then::StartOn("claude-b".into())));
+    let chosen = Tap(Hit::Login("claude-b".into()).tap());
+    assert_eq!(start, Did::And(Then::Tap(Which::Prompt, chosen)));
     // Vapor picks the other ones by itself, and this one is empty.
     let shown = |home: &Home, id: &str| {
         let mut part = Usage::default();
