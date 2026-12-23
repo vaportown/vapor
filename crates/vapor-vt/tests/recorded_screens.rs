@@ -16,14 +16,16 @@
 //! - `codex-folder-question-120x40.raw`, `codex-folder-question-moved-120x40.raw`: Codex
 //!   0.169 asks about the folder, and the same after Down moved its pointer.
 //! - `codex-folder-question-0.174.0-120x40.raw`: Codex adds the Control-C quit hint.
+//! - `codex-path-*.raw`: Codex 0.180.0 at its empty editor in a pane that is narrower than its
+//!   status row. The folder's path goes on in the next row, or in the next two.
 //! - `antigravity-command-approval-120x40.raw`: Antigravity 1.5.22 runs a turn and asks to
 //!   run a command.
 //! - `antigravity-conversation-120x40.raw`: Antigravity 1.5.22 asks about the folder, is
 //!   answered, runs a turn and returns to its empty composer.
 
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, CodexState, FolderQuestion, FolderStep, ProviderKind,
-    ScreenClassification, VtScreen, classify, read_folder_question,
+    AntigravityState, ClaudeCodeState, CodexEditor, CodexState, FolderQuestion, FolderStep,
+    ProviderKind, ScreenClassification, VtScreen, classify, codex_editor, read_folder_question,
 };
 
 const CLAUDE: &[u8] = include_bytes!("fixtures/claude-folder-question-120x40.raw");
@@ -155,6 +157,30 @@ fn codex_at_its_empty_editor_asks_nothing() {
         classify(ProviderKind::Codex, &screen),
         ScreenClassification::Codex(CodexState::EmptyInputBox)
     );
+}
+
+/// The client breaks its status row after any slash and any hyphen, as often as it has to.
+#[test]
+fn codex_is_at_its_empty_editor_wherever_the_folders_path_wraps() {
+    let slash = include_bytes!("fixtures/codex-path-after-a-slash-60x30.raw");
+    let hyphen = include_bytes!("fixtures/codex-path-after-a-hyphen-60x30.raw");
+    let twice = include_bytes!("fixtures/codex-path-in-three-rows-40x30.raw");
+    for (recording, cols, last) in [
+        (&slash[..], 60, "  names_and_words"),
+        (&hyphen[..], 60, "  long-names"),
+        (&twice[..], 40, "  list-of-tools"),
+    ] {
+        let mut screen = VtScreen::new(30, cols, 0);
+        screen.feed(recording);
+        let lines = screen.visible_lines();
+        assert!(lines.iter().any(|row| row == last), "{lines:#?}");
+        assert_eq!(codex_editor(&lines), Some(CodexEditor::Empty), "{last}");
+        assert_eq!(
+            classify(ProviderKind::Codex, &screen),
+            ScreenClassification::Codex(CodexState::EmptyInputBox),
+            "{last}"
+        );
+    }
 }
 
 #[test]
