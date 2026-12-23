@@ -127,14 +127,17 @@ pub fn known<'a>(program: &Path, settings: &[&'a str]) -> Vec<&'a str> {
         std::env::var_os("HOME").map(PathBuf::from)
     };
     let deadline = Instant::now() + Duration::from_secs(2);
-    checked(program, settings, home.as_deref(), deadline).unwrap_or_else(|| settings.to_vec())
+    checked(program, settings, home.as_deref(), || {
+        Instant::now() >= deadline
+    })
+    .unwrap_or_else(|| settings.to_vec())
 }
 
 fn checked<'a>(
     program: &Path,
     settings: &[&'a str],
     home: Option<&Path>,
-    deadline: Instant,
+    expired: impl FnMut() -> bool,
 ) -> Option<Vec<&'a str>> {
     let bin = executable(program.to_str()?)?;
     let id = identity(&bin)?;
@@ -159,7 +162,7 @@ fn checked<'a>(
     if !pending.is_empty() {
         // A slow probe must not hold up a start whose settings we already know.
         drop(cache);
-        let found = ask(&bin, pending, deadline)?;
+        let found = ask(&bin, pending, expired)?;
         if identity(&bin)? != id {
             return None;
         }
@@ -182,17 +185,21 @@ fn checked<'a>(
     )
 }
 
-fn ask(bin: &Path, mut pending: BTreeMap<&str, &str>, deadline: Instant) -> Option<Answers> {
+fn ask(
+    bin: &Path,
+    mut pending: BTreeMap<&str, &str>,
+    mut expired: impl FnMut() -> bool,
+) -> Option<Answers> {
     let dir = PrivateTempDir::create().ok()?;
     let mut answers = Answers::new();
     while !pending.is_empty() {
-        if Instant::now() >= deadline {
+        if expired() {
             return None;
         }
         let mut cmd = probe(bin, &dir);
         cmd.args(pending.values().flat_map(|&value| ["-c", value]))
             .args(["features", "list"]);
-        let out = capture(&mut cmd, 256 * 1024, || Instant::now() >= deadline).ok()?;
+        let out = capture(&mut cmd, 256 * 1024, &mut expired).ok()?;
         if out.status.success() {
             answers.extend(pending.keys().map(|&name| (name.to_owned(), true)));
             break;
@@ -219,4 +226,104 @@ fn identity(program: &Path) -> Option<String> {
     hash.update(path.as_os_str().as_encoded_bytes());
     hash.update(format!("{version:?}"));
     Some(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    // Change how the second request ends without changing the executable.
+    fn codex(home: &Path) -> PathBuf {
+        let bin = home.join("codex");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+case "$*" in
+    --version) echo 'codex-cli 0.181.0'; exit 0 ;;
+    *'features list') echo probe >> "$0.calls" ;;
+    *) exit 2 ;;
+esac
+refuse() {
+    printf 'Error: unknown configuration field `%s` for -c/--config. Use a dedicated flag.\n' "$1" >&2
+    exit 1
+}
+case "$*" in *'check_for_update_on_startup='*) refuse check_for_update_on_startup ;; esac
+if [ -f "$0.hang" ]; then
+    echo $$ > "$0.pid" || exit 2
+    kill -STOP "$$"
+fi
+if [ -f "$0.other" ]; then echo 'invalid value' >&2; exit 1; fi
+if [ -f "$0.unrelated" ]; then refuse unrelated; fi
+case "$*" in *'sandbox_mode='*) refuse sandbox_mode ;; esac
+exit 0
+"#,
+            0o700,
+        );
+        bin
+    }
+
+    const FIELDS: [&str; 3] = [
+        r#"sandbox_mode="workspace-write""#,
+        crate::codex::NO_UPDATE_QUESTION[1],
+        "notify=[]",
+    ];
+
+    #[test]
+    fn removes_each_named_field_once_and_reuses_the_answer_across_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex(dir.path());
+        assert_eq!(known(&bin, &FIELDS), ["notify=[]"]);
+        let mut args =
+            Vec::from(["-c", FIELDS[1], "-c", "sandbox_mode='read-only'"].map(String::from));
+        let before = args.clone();
+        let refusal = helper(&bin, &mut args).unwrap_err();
+        assert!(refusal.contains("sandbox_mode") && refusal.contains("0.181.0"));
+        assert!(refusal.contains("vapor update") && refusal.contains("older Codex"));
+        assert_eq!(args, before);
+        assert_eq!(
+            fs::read_to_string(bin.with_extension("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn an_unexpected_reply_discards_even_an_earlier_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex(dir.path());
+        for mode in ["other", "unrelated"] {
+            let flag = bin.with_extension(mode);
+            fs::write(&flag, "").unwrap();
+            assert_eq!(known(&bin, &FIELDS), FIELDS);
+            fs::remove_file(flag).unwrap();
+        }
+        assert_eq!(known(&bin, &FIELDS), ["notify=[]"]);
+    }
+
+    #[test]
+    fn a_stalled_retry_is_reaped_and_leaves_no_partial_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = codex(dir.path());
+        let flag = bin.with_extension("hang");
+        fs::write(&flag, "").unwrap();
+        let pid = bin.with_extension("pid");
+        // Expire the shared deadline when the second process signals that it is stuck.
+        let expired = || fs::read_to_string(&pid).is_ok_and(|s| s.ends_with('\n'));
+        assert_eq!(checked(&bin, &FIELDS, Some(dir.path()), expired), None);
+        let child = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        assert_eq!(vapor_os::process::is_alive(child), Some(false));
+        assert!(!dir.path().join(".cache").exists());
+        fs::remove_file(flag).unwrap();
+        assert_eq!(known(&bin, &FIELDS), ["notify=[]"]);
+        assert_eq!(
+            fs::read_to_string(bin.with_extension("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            5
+        );
+    }
 }
