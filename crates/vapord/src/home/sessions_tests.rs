@@ -606,6 +606,77 @@ fn withdrawn_text_is_gone_at_the_next_read() {
 
 // ---- Closed sessions ----
 
+// [sessions.reopen]
+#[test]
+fn closed_shortens_old_headlines_and_shows_an_interruption_only_once() {
+    let book = Book::new();
+    let mut old = task("old");
+    let summary = || matching(&book.state, "", false).0.remove(0).summary;
+    for (state, headline, expected) in [
+        (TaskState::Exited, "Exited with status 0", ""),
+        (
+            TaskState::Failed,
+            "Exited with status 130",
+            "Ended with an error",
+        ),
+        (
+            TaskState::Failed,
+            "Exited with status unknown",
+            "Exited with status unknown",
+        ),
+        (
+            TaskState::Failed,
+            "Interrupted: resume with `vapor sessions resume old`",
+            "Cut off",
+        ),
+    ] {
+        old.state = state;
+        old.headline = headline.into();
+        put(&book.state, &old);
+        assert_eq!(summary(), expected);
+    }
+    old.rex_block = Some("block".into());
+    old.facets
+        .insert(vapor_proto::LOST_FACET.into(), json!({"working": true}));
+    for headline in [old.headline.clone(), "Cut off".into()] {
+        old.headline = headline;
+        put(&book.state, &old);
+        let (rows, _) = matching(&book.state, "", false);
+        assert!(rows[0].cut_off);
+        assert!(rows[0].summary.is_empty());
+    }
+    let id = book.talk(&mut old, 1);
+    book.write(&id, 1, "Find the race", None);
+    assert_eq!(summary(), "Turn 1 ended.");
+}
+
+/// Second look at start-fixes. After a restart of Rex, "Cut off" tells the sessions that were at
+/// work from those that had finished, also when nobody wrote a summary.
+#[test]
+fn second_look_a_finished_session_does_not_read_cut_off_after_a_restart_of_rex() {
+    let book = Book::new();
+    for (id, state) in [("busy", TaskState::Working), ("idle", TaskState::Idle)] {
+        let mut own = task(id);
+        let session = SessionId(id.into());
+        own.state = state;
+        own.rex_block = Some(id.into());
+        own.session_id = Some(session.clone());
+        own.account_id = Some(AccountId("claude:a".into()));
+        put(&book.state, &own);
+        let mut tasks = book.state.hold_tasks();
+        let conversation = native(u32::from(id == "idle"));
+        let lost = tasks.lost_with_recovery(&session, 30, Some(&conversation));
+        assert_eq!(lost.unwrap().state, TaskState::Failed);
+    }
+    let (mut rows, _) = matching(&book.state, "", false);
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|r| (&*r.id, r.cut_off, &*r.summary))
+        .collect();
+    assert_eq!(rows, [("busy", true, ""), ("idle", false, "")]);
+}
+
 #[test]
 fn the_chapters_of_a_closed_session_can_be_read() {
     let book = Book::new();

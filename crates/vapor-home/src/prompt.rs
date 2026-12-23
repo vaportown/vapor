@@ -1524,6 +1524,42 @@ Claude A   1 session                    resets Mon 7pm   71%
         );
     }
 
+    /// Second look at start-fixes. Undo brings the whole request back, also what its session was
+    /// not allowed to do.
+    #[test]
+    fn second_look_an_undone_clearing_keeps_the_limits_of_the_closed_session() {
+        for clear in ["ctrl+c", "back back back"] {
+            let mut t = Try::empty();
+            let open = HomeRequest::Open {
+                session: "old".into(),
+                from: None,
+            };
+            let draft = HomeReply::Draft {
+                prompt: "Fix".into(),
+                choice: Choice {
+                    target: Target::Model(Family::Sol),
+                    effort: Some(Effort::High),
+                    folder: Some("/work".into()),
+                },
+            };
+            t.prompt.reply_to(&open, draft, &t.home, &t.cx);
+            t.press(clear);
+            assert_eq!(t.text(), "");
+            for _ in 0..3 {
+                if t.text() != "Fix" {
+                    t.press("ctrl+z");
+                }
+            }
+            assert_eq!(t.text(), "Fix");
+            t.press("enter");
+            assert!(
+                matches!(t.sent.as_slice(), [HomeRequest::Start { from: Some(id), .. }] if id == "old"),
+                "after {clear}: {:?}",
+                t.sent
+            );
+        }
+    }
+
     // [prompt.default]
     #[test]
     fn enter_starts_local_when_it_is_the_only_choice() {
