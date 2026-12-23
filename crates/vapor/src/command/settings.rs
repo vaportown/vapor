@@ -9,20 +9,22 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use std::time::Duration;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest};
-use vapor_proto::settings::{Row, Setting, Settings};
+use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
-const USAGE: &str = "Run `vapor settings` to list the settings or `vapor settings claim-resets` to read one.\nUse `vapor settings claim-resets off` to change it. Add `--json` for the whole list as JSON.";
+const USAGE: &str = "Run `vapor settings` to list the settings or `vapor settings claim-resets` to read one.\nUse `vapor settings claim-resets off` to change it. Add `--json` for the whole list as JSON.\nFor new sessions, use `vapor settings model-quality best` or `vapor settings model-quality balanced`.";
 const PERSON: &str =
     "Only you can change Vapor's settings from a terminal outside an agent session.";
 const START: &str = "Vapor can't reach the daemon. Run `vapor daemon start`.";
 const LOST: &str = "Vapor lost the reply. Run `vapor settings` to check the current values.";
-const OLD: &str = "This daemon can't show settings. Run `vapor daemon restart`.";
+const OLD: &str =
+    "Vapor's service is older than this command. Restart it with `vapor daemon restart`.";
 const WAIT: Duration = Duration::from_secs(30);
 
 enum Action {
     List,
     Show(Setting),
     Switch(Setting, bool),
+    Quality(Option<Quality>),
 }
 
 fn parse(args: &[String]) -> Result<(Action, bool), String> {
@@ -39,6 +41,10 @@ fn parse(args: &[String]) -> Result<(Action, bool), String> {
         |name: &str| Setting::named(name).ok_or("Run `vapor settings` to see the setting names.");
     let action = match words.as_slice() {
         [] => Action::List,
+        [Quality::NAME] => Action::Quality(None),
+        [Quality::NAME, value] => Action::Quality(Some(
+            Quality::named(value).ok_or("Use `best` or `balanced` for model-quality.")?,
+        )),
         [name] => Action::Show(named(name)?),
         [name, value] => switch(named(name)?, value)?,
         _ => return Err(USAGE.into()),
@@ -101,18 +107,59 @@ async fn read(daemon: &VaporClient, token: &str) -> Result<Settings, String> {
     Err(LOST.into())
 }
 
-fn show(row: &Row) -> String {
-    let value = if row.on { "on" } else { "off" };
-    let mut text = format!(
-        "{:<29}  {value:<3}  {}",
-        row.setting.label(),
-        row.setting.name()
-    );
-    if let Some(why) = &row.fixed {
-        text.push_str("\n  ");
-        text.push_str(&label(why));
+fn show(settings: &Settings, action: Action) -> Result<(), String> {
+    let width = if settings.quality.is_some() { 8 } else { 3 };
+    let line = |title: &str, value: &str, name: &str, fixed: Option<&str>| {
+        println!("{title:<29}  {value:<width$}  {name}");
+        if let Some(why) = fixed {
+            println!("  {}", label(why));
+        }
+    };
+    let switch = |row: &Row| {
+        let value = if row.on { "on" } else { "off" };
+        line(
+            row.setting.label(),
+            value,
+            row.setting.name(),
+            row.fixed.as_deref(),
+        );
+    };
+    let quality = |row: &QualityRow| {
+        line(
+            Quality::LABEL,
+            row.value.label(),
+            Quality::NAME,
+            row.fixed.as_deref(),
+        );
+    };
+    match action {
+        Action::List => {
+            if let Some(row) = &settings.quality {
+                quality(row);
+            }
+            for row in &settings.rows {
+                switch(row);
+            }
+        }
+        Action::Show(setting) | Action::Switch(setting, _) => {
+            switch(settings.row(setting).ok_or(OLD)?);
+            if matches!(action, Action::Show(_)) {
+                println!("{}", setting.says());
+            }
+        }
+        Action::Quality(requested) => {
+            let row = settings.quality.as_ref().ok_or(OLD)?;
+            quality(row);
+            if requested.is_none() {
+                println!("{}", row.value.says());
+                let means = row.means(row.value);
+                if !means.is_empty() {
+                    println!("{}", label(means));
+                }
+            }
+        }
     }
-    text
+    Ok(())
 }
 
 pub(super) async fn run(args: &[String]) -> Result<i32, String> {
@@ -124,10 +171,15 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     let (action, json) = parse(args)?;
     let token = client::local_actor_token(Some(PERSON))?;
     let daemon = VaporClient::local_from_env()?;
-    if let Action::Switch(setting, on) = action {
+    let change = match action {
+        Action::Switch(setting, on) => Some(([(setting, on)].into(), None)),
+        Action::Quality(Some(value)) => Some((Default::default(), Some(value))),
+        _ => None,
+    };
+    if let Some((to, quality)) = change {
         let change = HomeRequest::Set {
-            to: [(setting, on)].into(),
-            quality: None,
+            to,
+            quality,
             confirm: false,
         };
         let body = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
@@ -145,25 +197,20 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     let settings = tokio::time::timeout(WAIT, read(&daemon, &token))
         .await
         .map_err(|_| LOST)??;
+    // An earlier service can accept Set while ignoring the new field.
+    if let Action::Quality(requested) = action {
+        let row = settings.quality.as_ref().ok_or(OLD)?;
+        if requested.is_some_and(|value| value != row.value) {
+            return Err(OLD.into());
+        }
+    }
     if json {
         println!(
             "{}",
             serde_json::to_string(&settings).map_err(|e| e.to_string())?
         );
     } else {
-        match action {
-            Action::List => {
-                for row in &settings.rows {
-                    println!("{}", show(row));
-                }
-            }
-            Action::Show(setting) | Action::Switch(setting, _) => {
-                println!("{}", show(settings.row(setting).ok_or(OLD)?));
-                if matches!(action, Action::Show(_)) {
-                    println!("{}", setting.says());
-                }
-            }
-        }
+        show(&settings, action)?;
     }
     Ok(0)
 }
