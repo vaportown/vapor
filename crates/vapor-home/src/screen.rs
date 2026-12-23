@@ -381,7 +381,7 @@ impl Screen {
         parts
     }
 
-    fn paste_stopped(&self) -> bool {
+    pub(crate) fn paste_stopped(&self) -> bool {
         self.paste_notice.as_ref().is_some_and(|n| n.stopped)
     }
 

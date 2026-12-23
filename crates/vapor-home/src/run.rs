@@ -76,11 +76,10 @@ impl Default for Options {
 impl Options {
     pub fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).unwrap_or_default();
-        let block = var("REX_BLOCK");
         let (term, program) = (var("TERM"), var("TERM_PROGRAM"));
         let depth = if !var("NO_COLOR").is_empty() || term == "dumb" {
             Depth::None
-        } else if !block.is_empty() || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit") {
+        } else if program == "rex" || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit") {
             Depth::Full
         } else {
             Depth::Few
@@ -90,7 +89,7 @@ impl Options {
         let deaf = ["TMUX", "STY"].iter().any(|name| !var(name).is_empty());
         Self {
             saved: None,
-            block: Some(block).filter(|b| !b.is_empty()),
+            block: None,
             depth,
             pictures: depth == Depth::Full && !deaf && program != "Apple_Terminal",
             motion: var("VAPOR_REDUCE_MOTION").is_empty(),
@@ -511,7 +510,7 @@ fn drive_loop<'a>(
         let ms = clock.ms();
         if parser_due.is_some_and(|due| ms >= due) {
             parser_due = None;
-            parser.settle(&mut inputs);
+            parser.settle_after_pause(&mut inputs, screen.paste_stopped());
             let before = keeper.as_ref().map(|_| screen.saved_parts());
             for input in inputs {
                 keep_due = keep_due.or(Some(ms + KEEP));
@@ -1392,24 +1391,56 @@ mod tests {
     // [screen.letters]
     #[test]
     fn a_bracket_after_the_escape_key_shows_without_another_key() {
-        let day = |more: &[(u64, &str)]| {
+        let day = |prefix: &str, more: &[(u64, &str)]| {
             let home = HomeEvent::All(Box::new(sample::quiet()));
             let mut events = vec![
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
                 (500, Event::bytes(b"list\x1b")),
-                (600, Event::bytes(b"[")),
+                (600, Event::bytes(prefix)),
             ];
             events.extend(more.iter().map(|&(ms, text)| (ms, Event::bytes(text))));
             play(events, 700)
         };
-        let typed = day(&[]);
-        assert!(typed.shown.contains("list["), "{}", typed.shown);
-        // The same two bytes can begin a paste. Even a second pause cannot
-        // turn a carriage return inside it into Enter.
-        for at in [600 + ESC - 1, 600 + ESC + 1] {
-            let paste = day(&[(at, "200~one\rtwo\x1b[201~")]);
-            assert!(paste.requests.is_empty(), "{:?}", paste.requests);
-            assert!(paste.shown.contains("two"), "{}", paste.shown);
+        for prefix in ["[", "[2", "[20", "[200"] {
+            let typed = day(prefix, &[]);
+            assert!(
+                typed.shown.contains(&format!("list{prefix}")),
+                "{}",
+                typed.shown
+            );
+            // The same bytes can begin a paste. Even a second pause cannot
+            // turn a carriage return inside it into Enter.
+            for at in [600 + ESC - 1, 600 + ESC + 1] {
+                let rest = &"[200~one\rtwo\x1b[201~"[prefix.len()..];
+                let paste = day(prefix, &[(at, rest)]);
+                assert!(paste.requests.is_empty(), "{:?}", paste.requests);
+                assert!(paste.shown.contains("two"), "{}", paste.shown);
+            }
+        }
+    }
+
+    // [screen.letters]
+    #[test]
+    fn two_pauses_in_the_closing_marker_of_a_stopped_paste_leave_no_bracket() {
+        for pause in [500, PASTE + 1] {
+            for (rest, expected) in [("201~", "one"), ("two]", "one[two]")] {
+                let requests = sent(
+                    sample::quiet(),
+                    &[
+                        (500, "\x1b[200~one"),
+                        (11_500, "\x1b"),
+                        (12_000, "["),
+                        (12_000 + pause, rest),
+                        (12_500 + pause, "\r"),
+                    ],
+                );
+                assert!(
+                    matches!(requests.as_slice(),
+                        [HomeRequest::Start { prompt, .. }] if prompt == expected
+                    ),
+                    "{requests:?}"
+                );
+            }
         }
     }
 

@@ -943,7 +943,9 @@ fn said(task: &TaskRecord) -> &str {
                 .headline
                 .starts_with("Interrupted: resume with `vapor sessions resume ")
         {
-            return if crate::tasks::cut_off(task) {
+            // A lost Rex pane can have finished its work. The row's mark already
+            // distinguishes interrupted turns and requests from idle sessions.
+            return if actions::lost_pane(task).is_some() || crate::tasks::cut_off(task) {
                 ""
             } else {
                 "Cut off"

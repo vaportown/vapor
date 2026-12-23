@@ -699,16 +699,19 @@ mod tests {
             })
             .await;
             if let Err(reason) = selected {
-                assert!(matches!(
-                    summary_failure(reason),
-                    Some(SummaryResult::Unavailable)
-                ));
-                let expected = if second == Some(3) {
-                    automatic::QUOTE_EXCEEDED
+                if second == Some(3) {
+                    assert_eq!(reason, automatic::QUOTE_EXCEEDED);
+                    assert!(matches!(
+                        summary_failure(reason),
+                        Some(SummaryResult::EstimateLimit)
+                    ));
                 } else {
-                    automatic::QUOTE_UNAVAILABLE
-                };
-                assert_eq!(reason, expected);
+                    assert_eq!(reason, automatic::QUOTE_UNAVAILABLE);
+                    assert!(matches!(
+                        summary_failure(reason),
+                        Some(SummaryResult::EstimateMissing)
+                    ));
+                }
             }
             assert_eq!(
                 selected.ok().map(|p| p.request),
