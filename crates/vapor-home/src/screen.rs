@@ -20,7 +20,7 @@ use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use vapor_proto::home::{
     Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
-    SessionState,
+    SessionState, Target,
 };
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
@@ -104,6 +104,8 @@ struct Side {
     shown: Option<Item>,
     /// The same, but for the choice of a model, which has the column only while it is open.
     kept: Option<Item>,
+    /// The session started from the prompt, until the feed lists it or the person moves on.
+    start: Option<String>,
     scroll: Scroll,
 }
 
@@ -574,6 +576,9 @@ impl Screen {
         if std::mem::replace(&mut self.board, has_board) != has_board {
             // The board starts at its top, and what stands there without it does, too.
             self.scroll = Scroll::default();
+            if has_board {
+                self.side.start = None;
+            }
         }
         let open = only
             .as_ref()
@@ -779,6 +784,14 @@ impl Screen {
             self.side.shown = None;
             return;
         };
+        // Keep the previous preview until the new session has something to show.
+        if let Some(id) = self
+            .side
+            .start
+            .take_if(|id| self.home.session(id).is_some())
+        {
+            self.side.kept = Some((Which::Sessions, id));
+        }
         let first = self.home.needs.first();
         let newest = self
             .home
@@ -1002,6 +1015,7 @@ impl Screen {
         let new = row.region != Region::Side && self.side.pointed.as_ref() != Some(&item);
         // On the way from one item to the next, the preview stays.
         if new && self.more(item.clone()).is_some() {
+            self.side.start = None;
             self.side.pointed = Some(item);
             self.stale = true;
         }
@@ -1371,6 +1385,14 @@ impl Screen {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
+        if let HomeRequest::Start { key, .. } = &request
+            && self.side.start.as_ref() == Some(key)
+        {
+            self.side.start = match &reply {
+                HomeReply::Started { id } => Some(id.clone()),
+                _ => None,
+            };
+        }
         (self.by_daemon, self.stale) = (true, true);
         let draft = matches!(reply, HomeReply::Draft { .. });
         let part = if draft { Which::Prompt } else { part };
@@ -1412,7 +1434,13 @@ impl Screen {
             self.asked
                 .retain(|_, a| !(a.part == part && find(&a.request)));
         }
-        if matches!(request, HomeRequest::Start { .. }) {
+        if let HomeRequest::Start { key, choice, .. } = &request {
+            // The daemon uses the prompt's key as the session ID. The feed can arrive
+            // before the reply that names it.
+            let session = part == Which::Prompt
+                && self.focus == part
+                && matches!(choice.target, Target::Model(_));
+            self.side.start = session.then(|| key.clone());
             self.effects.push(Effect::Started);
         }
         self.asked_so_far += 1;
@@ -1436,6 +1464,7 @@ impl Screen {
         if which == self.focus {
             return;
         }
+        self.side.start = None;
         let order = self.order();
         let place = |which| order.iter().position(|w| *w == which);
         let from = if place(which) > place(self.focus) {

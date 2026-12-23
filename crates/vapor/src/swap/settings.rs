@@ -3,21 +3,23 @@
 
 //! The session keeps its launch choices. Only the files can change between decisions.
 
-use super::RunnerConfig;
+use super::{LivePty, POLL_INTERVAL, PtyEvent, RunnerConfig};
 use crate::approvals::{ApprovalMode, ApprovalSettings};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::oneshot;
 use vapor_os::private_file::{file_change_time, file_identity};
 use vapor_proto::settings::Saved;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionSettings {
     pub approvals: ApprovalSettings,
     pub approve_folder: bool,
     pub continue_turns: bool,
+    // The old retry flag still permits a recap. The saved setting forbids any handoff text.
+    pub handoff: bool,
     pub followup_turns: bool,
     pub copy_conversation: bool,
 }
@@ -25,7 +27,12 @@ pub(crate) struct SessionSettings {
 type Reply = (SessionSettings, Vec<String>);
 
 #[derive(Debug, Clone)]
-pub(crate) struct Reader(mpsc::Sender<oneshot::Sender<Reply>>);
+pub(crate) struct Reader(mpsc::Sender<Request>);
+
+struct Request {
+    reply: oneshot::Sender<Reply>,
+    wake: Option<mpsc::Sender<PtyEvent>>,
+}
 
 impl Reader {
     pub(crate) fn start(
@@ -54,7 +61,8 @@ impl Reader {
                 approvals.mode = mode;
             }
             let auto = approvals.mode == ApprovalMode::Auto;
-            let continue_turns = retries && (mission || saved.continue_turns.unwrap_or(true));
+            let handoff = mission || saved.continue_turns.unwrap_or(true);
+            let continue_turns = retries && handoff;
             // Once the person has seen the list, only a session opt-out still ties
             // follow-ups to approvals. The mission manager alone asks for more work.
             let followup_turns = continue_turns
@@ -67,13 +75,14 @@ impl Reader {
                 approvals,
                 approve_folder: folder && auto,
                 copy_conversation: folder && switch && saved.switch_logins.unwrap_or(true),
+                handoff,
                 continue_turns,
                 followup_turns,
             }
         };
 
         let paths = home.map(|home| (ApprovalSettings::path(&home), home.join(Saved::FILE)));
-        let (send, requests) = mpsc::channel::<oneshot::Sender<Reply>>();
+        let (send, requests) = mpsc::channel::<Request>();
         std::thread::Builder::new()
             .name("vapor-settings".into())
             .spawn(move || {
@@ -95,7 +104,14 @@ impl Reader {
                         });
                     }
                     let settings = decide(approvals.value.clone(), &saved.value);
-                    let _ = request.send((settings, std::mem::take(&mut problems)));
+                    if request
+                        .reply
+                        .send((settings, std::mem::take(&mut problems)))
+                        .is_ok()
+                        && let Some(wake) = request.wake
+                    {
+                        let _ = wake.send(PtyEvent::Wake);
+                    }
                 }
             })?;
         Ok(Self(send))
@@ -103,9 +119,155 @@ impl Reader {
 
     /// The terminal can poll the reply while it keeps taking keys and printing output.
     pub(crate) fn request(&self) -> oneshot::Receiver<Reply> {
-        let (send, reply) = oneshot::channel();
-        let _ = self.0.send(send);
-        reply
+        self.read(None)
+    }
+
+    fn read(&self, wake: Option<mpsc::Sender<PtyEvent>>) -> oneshot::Receiver<Reply> {
+        let (reply, receive) = oneshot::channel();
+        let _ = self.0.send(Request { reply, wake });
+        receive
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Turns {
+    pub retry: bool,
+    pub handoff: bool,
+    pub followups: u8,
+}
+
+impl RunnerConfig {
+    pub(super) fn turns(&self, settings: Option<&SessionSettings>, allow_followup: bool) -> Turns {
+        let retry = self.auto_continue && settings.is_none_or(|s| s.continue_turns);
+        let followups = if !retry || !self.auto_followup || !allow_followup {
+            0
+        } else if let Some(s) = settings {
+            if s.followup_turns {
+                s.approvals.max_auto_followups
+            } else {
+                0
+            }
+        } else if self.approvals.mode == ApprovalMode::Auto && self.approvals.auto_followup {
+            self.approvals.max_auto_followups
+        } else {
+            0
+        };
+        Turns {
+            retry,
+            followups,
+            handoff: settings.is_none_or(|s| s.handoff),
+        }
+    }
+}
+
+impl Turns {
+    pub(super) fn update(
+        &mut self,
+        next: Self,
+        continuation: &mut super::Continuation,
+        followup: &mut super::AutoFollowup,
+        now_ms: u64,
+    ) -> bool {
+        if self.retry != next.retry {
+            continuation.client_replaced(now_ms);
+        }
+        let changed = self.followups != next.followups;
+        if changed {
+            followup.set_limit(next.followups, now_ms);
+        }
+        *self = next;
+        changed
+    }
+}
+
+/// Observe changes during a wait, even when the client sends no output. A write
+/// always asks again. Keep at most one background sample outstanding.
+#[derive(Default)]
+pub(super) struct Watch {
+    pending: Option<oneshot::Receiver<Reply>>,
+    next: Option<Instant>,
+}
+
+impl Watch {
+    pub(super) fn poll(&mut self, reader: &Reader, now: Instant) -> Option<SessionSettings> {
+        let result = self.pending.as_mut().and_then(|rx| rx.try_recv().ok());
+        if result.is_some() {
+            self.pending = None;
+        }
+        if self.pending.is_none() && self.next.is_none_or(|next| now >= next) {
+            self.next = Some(now + Duration::from_millis(100));
+            self.pending = Some(reader.request());
+        }
+        result.map(|(settings, _)| settings)
+    }
+}
+
+impl LivePty {
+    /// While checking a proposed key, give any new output back to the main loop.
+    /// A late reply cannot approve another key or delay terminal output.
+    pub(super) fn allows(
+        &self,
+        pending: &mut Option<PtyEvent>,
+        permitted: impl FnOnce(&SessionSettings) -> bool,
+    ) -> bool {
+        let Some(reader) = &self.settings else {
+            return true;
+        };
+        if pending.is_some() {
+            return false;
+        }
+        let mut answer = reader.read(Some(self.wake_tx.clone()));
+        let deadline = Instant::now() + POLL_INTERVAL;
+        loop {
+            match answer.try_recv() {
+                Ok((settings, _)) => return permitted(&settings),
+                Err(oneshot::error::TryRecvError::Closed) => return false,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            match self.rx.recv_timeout(wait) {
+                Ok(PtyEvent::Wake) => {}
+                Ok(event) => {
+                    *pending = Some(event);
+                    return false;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// During a switch, keep forwarding redraws while the settings worker answers.
+    pub(super) fn handoff_allowed(
+        &mut self,
+        host: &mut impl std::io::Write,
+        answer_query: bool,
+    ) -> Result<bool, String> {
+        if self.skip_handoff {
+            return Ok(false);
+        }
+        let Some(reader) = &self.settings else {
+            return Ok(true);
+        };
+        let mut answer = reader.read(Some(self.wake_tx.clone()));
+        let frame = self.handoff_frame();
+        let mut allowed = false;
+        let wait = self.pump_while(
+            host,
+            answer_query,
+            Duration::from_secs(1),
+            |_| {
+                match answer.try_recv() {
+                    Ok((settings, _)) => allowed = settings.handoff,
+                    Err(oneshot::error::TryRecvError::Closed) => {}
+                    Err(oneshot::error::TryRecvError::Empty) => return false,
+                }
+                true
+            },
+            |pty| pty.handoff_frame() == frame,
+        )?;
+        Ok(wait == super::prompt::PromptWait::Ready && allowed)
     }
 }
 
@@ -190,6 +352,92 @@ mod tests {
 
     fn now(reader: &Reader) -> SessionSettings {
         reader.request().blocking_recv().unwrap().0
+    }
+
+    #[test]
+    fn a_disabled_retry_drops_its_wait_and_only_the_next_failure_counts() {
+        use crate::autopilot::{Continuation, ContinueAction, Observed, Pace, TermModes};
+        use crate::followup::AutoFollowup;
+        use vapor_providers::interrupted::{ContinuationPolicy, FailureKind, TurnFailure};
+
+        let home = home();
+        let saved = home.path().join(Saved::FILE);
+        let session = reader(home.path());
+        let config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        let mut turns = config.turns(Some(&now(&session)), true);
+        let pace = Pace {
+            idle_settle: Duration::ZERO,
+            idle_recheck: Duration::ZERO,
+            ..Pace::default()
+        };
+        let mut retry = Continuation::new(true, 1).with_timing(
+            ContinuationPolicy {
+                first_wait_ms: 100,
+                ..ContinuationPolicy::default()
+            },
+            pace,
+        );
+        let mut follow = AutoFollowup::new(true, turns.followups, 1, pace);
+        let start = Instant::now();
+        let tick = |retry: &mut Continuation, now_ms, at_ms| {
+            let seen = Observed {
+                now: start + Duration::from_millis(now_ms),
+                now_ms,
+                working: at_ms == 0,
+                at_empty_prompt: at_ms != 0,
+                last_typed_ms: None,
+                clear_to_submit: true,
+            };
+            retry.tick(seen, &TermModes::default(), &mut || {
+                Some(TurnFailure {
+                    id: format!("failure-{at_ms}"),
+                    kind: FailureKind::Transient,
+                    at_ms,
+                    summary: "Busy".into(),
+                    recent: 1,
+                })
+            })
+        };
+        tick(&mut retry, 10, 0);
+        assert_eq!(tick(&mut retry, 30, 20), ContinueAction::Nothing);
+        assert!(!retry.is_quiet());
+        for (time, text) in [(40, r#"{"continue-turns":false}"#), (150, "{}")] {
+            replace(&saved, text);
+            let next = config.turns(Some(&now(&session)), true);
+            assert!(turns.update(next, &mut retry, &mut follow, time));
+            assert!(retry.is_quiet());
+        }
+        tick(&mut retry, 160, 0);
+        assert_eq!(tick(&mut retry, 170, 100), ContinueAction::Nothing);
+        assert!(retry.is_quiet());
+        assert!(matches!(
+            tick(&mut retry, 300, 180),
+            ContinueAction::Type(_)
+        ));
+        replace(&saved, r#"{"continue-turns":false}"#);
+        turns.update(
+            config.turns(Some(&now(&session)), true),
+            &mut retry,
+            &mut follow,
+            310,
+        );
+        assert!(!retry.typing());
+    }
+
+    #[test]
+    fn a_retry_flag_allows_a_recap_but_the_saved_setting_stops_both() {
+        let home = home();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        config.auto_continue = false;
+        let session =
+            Reader::start(&config, None, false, Some(home.path().to_owned()), |_| None).unwrap();
+        let legacy = now(&session);
+        assert!(!legacy.continue_turns && legacy.handoff);
+        replace(
+            &home.path().join(Saved::FILE),
+            r#"{"continue-turns":false}"#,
+        );
+        assert!(!now(&session).handoff);
     }
 
     #[test]
