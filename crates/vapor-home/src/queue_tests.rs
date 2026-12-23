@@ -296,6 +296,22 @@ fn the_heading_says_how_many_wait_for_what() {
         assert_eq!(heading(&queue, &home, width), words);
     }
     assert!(Queue::default().head(&Home::empty(), &cx(WIDE)).is_none());
+
+    let mut many = home;
+    for (n, kind) in [NeedKind::Usage, NeedKind::Review, NeedKind::Review]
+        .into_iter()
+        .enumerate()
+    {
+        many.needs.push(Need {
+            id: format!("n{n}"),
+            kind,
+            ..login()
+        });
+    }
+    let all = "1 permission · 2 questions · 1 sign-in · 1 usage · 2 to look at";
+    assert!(heading(&queue, &many, 99).contains(all));
+    let some = "! Needs you · 7  1 perm · 2 asks · 4 more";
+    assert_eq!(heading(&queue, &many, 51), some);
 }
 
 #[test]

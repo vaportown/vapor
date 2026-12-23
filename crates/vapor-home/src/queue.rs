@@ -437,8 +437,9 @@ const fn called(need: &Need) -> &'static str {
     }
 }
 
-/// How many of each kind there are, such as `1 permission · 2 questions`.
-fn kinds(items: &[&Need], short: bool) -> String {
+/// How many of each kind there are, such as `1 permission · 2 questions`. After this many
+/// kinds, the others count together, such as `3 more`.
+fn kinds(items: &[&Need], short: bool, most: usize) -> String {
     let all = [
         NeedKind::Permission,
         NeedKind::Question,
@@ -446,13 +447,27 @@ fn kinds(items: &[&Need], short: bool) -> String {
         NeedKind::Usage,
         NeedKind::Review,
     ];
+    let mut rest = items.len();
     let counts = all.into_iter().filter_map(|kind| {
         let count = items.iter().filter(|need| need.kind == kind).count();
         let word = if short { name(kind).1 } else { name(kind).0 };
         let many = count > 1 && !matches!(kind, NeedKind::Usage | NeedKind::Review);
-        (count > 0).then(|| format!("{count} {word}{}", if many { "s" } else { "" }))
+        (count > 0).then(|| {
+            (
+                count,
+                format!("{count} {word}{}", if many { "s" } else { "" }),
+            )
+        })
     });
-    counts.collect::<Vec<_>>().join(" · ")
+    let counts = counts.take(most).map(|(count, words)| {
+        rest -= count;
+        words
+    });
+    let mut words: Vec<_> = counts.collect();
+    if rest > 0 {
+        words.push(format!("{rest} more"));
+    }
+    words.join(" · ")
 }
 
 fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
@@ -1113,9 +1128,14 @@ impl Part for Queue {
             return own.then_some(head);
         }
         let count = Token::new(Tone::Name, items.len().to_string());
-        let kinds = Token::new(Tone::Dim, kinds(&items, false)).or(1, kinds(&items, true));
+        let kinds = |short, most| kinds(&items, short, most);
+        let all = usize::MAX;
+        let kinds = Token::new(Tone::Dim, kinds(false, all))
+            .or(1, kinds(true, all))
+            .or(3, kinds(true, 2))
+            .or(4, "");
         let keys = Token::new(Tone::Dim, "←→ · ↵").or(2, "");
-        let head = head.left(vec![count]).right(vec![kinds.or(3, ""), keys]);
+        let head = head.left(vec![count]).right(vec![kinds, keys]);
         Some(head.tap(if ended { CLOSE_FINISHED } else { "rest" }))
     }
 
