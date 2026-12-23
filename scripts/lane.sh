@@ -3,14 +3,17 @@
 set -euo pipefail
 out="${RUNNER_TEMP:?}/result.txt" part=${1:-} failed=0
 
+# Cargo.toml optimizes these for their own tests. Where only others are tested, that takes longer than it saves.
+plain=(--config=profile.test.package.{vapor-core,vapor-home,vapor-providers,vapor-search}.opt-level=0)
+
 # Cargo's options for the packages that a part tests. The parts take about equally long.
 packages() { # part
   case "$1" in
-    test-vapor) echo --package={vapor,vapor-runtime,vapor-os} --features=vapor-os/sqlite-backup ;;
-    test-vapord) echo --package={vapord,vapor-store} ;;
+    test-vapor) echo --package={vapor,vapor-runtime,vapor-os} --features=vapor-os/sqlite-backup "${plain[@]}" ;;
+    test-vapord) echo --package={vapord,vapor-store} "${plain[@]}" ;;
     test-providers) echo --package={vapor-providers,vapor-core} ;;
     test-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-providers,vapor-core} ;;
-    mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} ;;
+    mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} "${plain[@]}" ;;
     mac-core) echo --package={vapor-core,vapor-proto,vapor-vt} ;;
     mac-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-core,vapor-proto,vapor-vt} ;;
     *) echo --workspace ;;

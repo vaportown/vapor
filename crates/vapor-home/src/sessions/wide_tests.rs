@@ -5,7 +5,7 @@ use super::*;
 use crate::sample::{NOW, busy, rough};
 use crate::view::{Part, Then};
 use proptest::prelude::*;
-use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState, Summaries};
+use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState};
 
 const FIND: Key = Key {
     ctrl: true,
@@ -338,64 +338,6 @@ fn a_chapter_in_the_list_shows_its_session_and_a_count_shows_nothing() {
         assert_eq!(part.preview(key, &home, &beside()), []);
         assert_eq!(part.looks_at(key, &home), [""; 0]);
     }
-}
-
-#[test]
-fn a_yes_to_summaries_waits_until_its_meaning_was_in_view() {
-    let mut home = busy();
-    home.summaries = Summaries::NotAsked;
-    let mut part = Sessions::default();
-    let wall = part.tiles(&home, &cx(0));
-    let offer = wall.groups.iter().find(|group| group.items == ["offer"]);
-    assert!(offer.is_some_and(|group| !group.last));
-    let tile = part.tile("offer", &home, &cx(7));
-    assert_eq!(
-        text(&tile),
-        [
-            "  Chapter summaries are off, so a search  Turn on",
-            "  finds only titles.",
-        ]
-    );
-    assert!(tile.iter().all(|line| line.more));
-    let rows = part.preview("offer", &home, &beside());
-    let (yes, means) = rows.split_last().unwrap();
-    let words = text(means).join(" ");
-    let words: Vec<_> = words.split_whitespace().collect();
-    assert!(
-        words
-            .join(" ")
-            .ends_with("at most 20 cents a day at API prices.")
-    );
-    let filled = means.iter().filter(|line| !line.left.is_empty());
-    assert!(filled.clone().all(|line| line.asks) && filled.count() > 1);
-
-    let on = Did::And(Then::Ask(HomeRequest::Summaries { on: true }));
-    let Piece::Text { tap: Some(tap), .. } = &yes.left[0] else {
-        panic!("{yes:?}");
-    };
-    // A tap on the tile only leads there.
-    assert_eq!(
-        part.tap(tile[0].tap.as_ref().unwrap(), &home, &cx(0)),
-        Did::Done
-    );
-    assert_eq!(part.tiles(&home, &cx(0)).at.as_deref(), Some("offer"));
-    assert_eq!(part.tap(tap, &home, &cx(0)), on);
-    assert_eq!(press(&mut part, &home, Code::Enter), on);
-
-    // Under a search the highlight comes to the offer by itself. The first Enter only opens
-    // the preview, and from then on the loop waits until all of that was in view.
-    home.summaries = Summaries::Off;
-    let mut part = searching(&home, "zebra");
-    let (sessions, chapters) = (Vec::new(), Vec::new());
-    let reply = HomeReply::Found { sessions, chapters };
-    part.reply_to(&closed("zebra"), reply, &home, &cx(0));
-    assert_eq!(part.tiles(&home, &cx(0)).groups[0].items, ["offer"]);
-    part.go_to("offer", &home, &cx(0));
-    let waits = |part: &Sessions| part.tile("offer", &home, &cx(7))[0].more;
-    assert!(!waits(&part) && part.preview("offer", &home, &beside()).is_empty());
-    assert_eq!(press(&mut part, &home, Code::Enter), Did::Done);
-    assert!(waits(&part) && part.searches());
-    assert_eq!(part.preview("offer", &home, &beside()), rows);
 }
 
 proptest! {

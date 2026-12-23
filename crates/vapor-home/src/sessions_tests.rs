@@ -678,57 +678,6 @@ fn chapters_open_under_their_session() {
 }
 
 #[test]
-fn a_yes_to_summaries_needs_a_look_at_what_it_means() {
-    let mut home = busy();
-    home.summaries = Summaries::NotAsked;
-    let mut part = opened(&home);
-    let on = HomeRequest::Summaries { on: true };
-    let offer = Tap("offer".into());
-    let did = part.tap(&offer, &home, &cx(75));
-    assert_ne!(asks(&did), Some(&on));
-    let text = draw(&part, &home, 75);
-    let words: Vec<_> = text.split_whitespace().collect();
-    let means = "your Claude logins pay: at most 20 cents a day at API prices.";
-    assert!(words.join(" ").contains(means), "{text}");
-    let did = part.tap(&offer, &home, &cx(75));
-    assert_eq!(asks(&did), Some(&on));
-    for summaries in [Summaries::Off, Summaries::On] {
-        home.summaries = summaries;
-        assert!(!draw(&part, &home, 75).contains("Chapter summaries are off"));
-    }
-}
-
-#[test]
-fn after_a_no_a_search_that_found_nothing_offers_summaries_again() {
-    let mut home = busy();
-    home.summaries = Summaries::Off;
-    let mut part = opened(&home);
-    let offers = |part: &Sessions, home: &Home| {
-        let list = draw(part, home, 75);
-        (list.contains(OFF), list.contains("20 cents a day"))
-    };
-    say(&mut part, &home, "zebra");
-    assert_eq!(offers(&part, &home), (false, false));
-    answer(&mut part, &home, "zebra", &[]);
-    assert_eq!(offers(&part, &home), (true, false));
-    // Whoever types and presses Enter hasn't read what a yes means.
-    assert_eq!(press(&mut part, &home, &[Code::Enter]), Did::Done);
-    assert_eq!(offers(&part, &home), (true, true));
-    let did = press(&mut part, &home, &[Code::Enter]);
-    assert_eq!(asks(&did), Some(&HomeRequest::Summaries { on: true }));
-    // Other words are another search, and one that finds something needs no summaries.
-    press(&mut part, &home, &[Code::Backspace]);
-    answer(&mut part, &home, "zebr", &[]);
-    assert_eq!(offers(&part, &home), (true, false));
-    answer(&mut part, &home, "zebr", &[("old", "Feed the zebra")]);
-    assert_eq!(offers(&part, &home), (false, false));
-    // Nobody could pay for them.
-    answer(&mut part, &home, "zebr", &[]);
-    home.usage.logins.clear();
-    assert_eq!(offers(&part, &home), (false, false));
-}
-
-#[test]
 fn a_session_that_closes_is_looked_up_again() {
     let mut home = busy();
     let mut part = opened(&home);

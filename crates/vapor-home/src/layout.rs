@@ -156,6 +156,12 @@ impl Row {
         (self.region, self.which, &self.key)
     }
 
+    /// It answers a question of setup, and some of that question lies beyond an edge. A switch
+    /// stands in the question itself, so it never waits.
+    pub fn is_unread(&self) -> bool {
+        self.which == Which::Setup && self.cut.missing && !self.asks
+    }
+
     /// The cells of the shade behind an item. It goes one cell beyond the words, as pills do.
     pub const fn around(&self) -> Range<u16> {
         let Margins { left, width, .. } = self.margins;
@@ -628,17 +634,7 @@ impl Stack {
         let low = self.parts.len().saturating_sub(self.low);
         let mut low_from = None;
         for (nth, (which, lines)) in self.parts.into_iter().enumerate() {
-            let mut lines = trim(lines);
-            // Space for a thumb between two rows of a question belongs to the same
-            // item. Otherwise the edge can hide the price without hiding a button.
-            if which == Which::Setup {
-                for i in 1..lines.len().saturating_sub(1) {
-                    let before = &lines[i - 1];
-                    if before.asks && before.key == lines[i + 1].key && is_blank(&lines[i]) {
-                        lines[i].key = before.key.clone();
-                    }
-                }
-            }
+            let lines = trim(lines);
             if !lines.is_empty() {
                 if nth >= low {
                     low_from = low_from.or(Some((list.len(), which)));
