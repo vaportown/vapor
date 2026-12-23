@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Client, Family, MissionAct};
+use vapor_proto::home::{Client, Family, MissionAct, MissionState};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, NATIVE_SESSION_FACET, ProviderKind,
@@ -1215,14 +1215,14 @@ fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
     let reason = mission_receipts::start_error(&error);
     for _ in 0..2 {
         let news = bed.desk.carry_out(&start, bed.clock());
-        assert!(matches!(&news, News::Pane { pane: Pane::Later(why), .. } if why == &reason));
+        assert!(matches!(&news, News::Pane { pane: Pane::Stuck(why), .. } if why == &reason));
         bed.desk.hear(news, bed.clock());
     }
     assert!(bed.panes().is_empty());
     assert_eq!(bed.worker(&id).failed, 0);
     assert_eq!(bed.log(&id, EntryKind::Problem).len(), 1);
     std::fs::remove_dir(receipt).unwrap();
-    bed.wait(30);
+    bed.wait(60);
     assert_eq!(bed.panes(), [start.key()]);
     assert_eq!(bed.worker(&id).stage, Stage::Open);
 }
@@ -1333,7 +1333,7 @@ fn repository(bed: &Bed) -> PathBuf {
 
 #[test]
 fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
-    let bed = Bed::new();
+    let mut bed = Bed::new();
     let owner = bed.works("Uploads");
     let neighbor = bed.start("Downloads");
     let folder = |id: &str| bed.desk.folder(&bed.mission(id).0, bed.clock());
@@ -1348,10 +1348,33 @@ fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
         session: None,
         key: None,
     };
-    let db = bed.db();
-    db.add_to_mission(&owner, &entry, bed.now()).unwrap();
-    assert!(db.managed_mission(&owner).is_err());
-    assert_eq!(folder(&neighbor), Folder::Shared { taken: true });
+    bed.db().add_to_mission(&owner, &entry, bed.now()).unwrap();
+    bed.restart();
+    assert!(bed.db().managed_mission(&owner).is_err());
+
+    // The other manager can plan work, but its worker must wait for the folder.
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
+    assert_eq!(bed.panes(), [format!("{owner}-w1")]);
+
+    let elsewhere = bed.home.path().join("downloads");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let edit = vapor_proto::missions::Edit {
+        folder: Some(elsewhere.to_string_lossy().into()),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&neighbor, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.run();
+    assert_eq!(
+        bed.panes(),
+        [format!("{owner}-w1"), format!("{neighbor}-w1")]
+    );
+    let session = bed.worker(&neighbor).session.unwrap();
+    let task = bed.desk.state.get_task(&session).unwrap();
+    assert_eq!(PathBuf::from(task.cwd), elsewhere);
 }
 
 #[test]
@@ -1366,13 +1389,22 @@ fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
     let saved = app.join(".git/saved");
     std::fs::rename(&head, &saved).unwrap();
     let news = bed.desk.carry_out(&start, bed.clock());
-    assert!(news.is_later());
+    assert!(
+        matches!(
+            &news,
+            News::Pane {
+                pane: Pane::Stuck(_),
+                ..
+            }
+        ),
+        "{news:?}"
+    );
     bed.desk.hear(news, bed.clock());
     assert!(bed.panes().is_empty());
 
     // Even without the first probe in memory, an unreadable repository must wait.
     bed.restart();
-    bed.wait(30);
+    bed.wait(60);
     assert!(bed.panes().is_empty());
     std::fs::rename(saved, head).unwrap();
     bed.wait(60);
@@ -1399,9 +1431,13 @@ fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
     let words = "w1 can't start yet: git rev-parse: fatal: not a git repository";
     assert!(said.len() == 1 && said[0].starts_with(words), "{said:?}");
     assert_eq!((bed.turns().len(), bed.panes().len()), (2, 0));
+    // The mission doesn't lack usage.
+    let (mission, manager) = bed.mission(&id);
+    let shown = vapor_core::missions::shown(&mission, &manager, false, |_| None);
+    assert_eq!(shown, MissionState::Resting);
 
     std::fs::rename(saved, head).unwrap();
-    bed.wait(30);
+    bed.wait(60);
     let session = bed.worker(&id).session.unwrap();
     let copy = PathBuf::from(bed.stand.state.get_task(&session).unwrap().cwd);
     assert!(copy != app && copy.join(".git").is_file());

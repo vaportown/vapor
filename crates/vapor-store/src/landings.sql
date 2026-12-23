@@ -15,12 +15,17 @@ CREATE TABLE IF NOT EXISTS landings (
     head_sha TEXT,
     -- The head commit a merge was last queued for.
     merge_sha TEXT,
+    -- The enable event returned by GitHub for this request.
+    merge_event TEXT DEFAULT NULL,
     -- What the landing reducer remembers between polls.
     state_json TEXT NOT NULL,
     created INTEGER NOT NULL,
     updated INTEGER NOT NULL,
     -- When to read the forge next, in seconds. NULL once the landing is over.
     next_poll INTEGER,
+    -- A person can wait without registering a session.
+    person_watch INTEGER NOT NULL DEFAULT 0,
+    person_merge INTEGER NOT NULL DEFAULT 0,
     UNIQUE(host, repo, pr)
 );
 CREATE INDEX IF NOT EXISTS landings_due ON landings(host, next_poll) WHERE next_poll IS NOT NULL;
@@ -31,6 +36,7 @@ CREATE TABLE IF NOT EXISTS landing_sessions (
     wrapper_session TEXT,
     registered INTEGER NOT NULL,
     muted INTEGER NOT NULL DEFAULT 0,
+    wants_merge INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(landing_id, session)
 ) WITHOUT ROWID;
 -- One row per message. The id is the sender's key: a message stored twice under
