@@ -179,6 +179,12 @@ impl Menus {
             }
             confirmed = Some((asked, took.pressed));
         }
+        // Nobody took this answer in, and the session shows a newer menu. It would only keep
+        // the person from answering that one.
+        if let Some(menu) = &report.menu {
+            let late = |asked: &mut Asked| asked.dispatch.is_some() && asked.answer.id < menu.id;
+            drop(known.asked.take_if(late));
+        }
         known.menu = report.menu;
         known.report = number;
         sessions.retain(|_, w| w.menu.is_some() || w.asked.is_some() || w.settles());
@@ -520,6 +526,30 @@ mod tests {
                 seen: next,
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_came_too_late_does_not_block_the_next_menu() {
+        let menus = Menus::default();
+        menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let began = Instant::now();
+        let seen = shown_id(&menus);
+        let late = menus.press("t", &seen, true);
+        let next = async {
+            tokio::task::yield_now().await;
+            let (number, _) = menus.take("t", 7, says(menu(2, "Run rm -rf ~"), None));
+            let seen = shown_id(&menus);
+            let wrapper = async {
+                tokio::task::yield_now().await;
+                let answer = menus.reply("t", number).unwrap().answer.unwrap();
+                assert_eq!((answer.id, answer.allow), (2, false));
+                menus.take("t", 7, says(None, Some((2, true))));
+            };
+            tokio::join!(menus.press("t", &seen, false), wrapper).0
+        };
+        let answers = tokio::join!(late, next);
+        assert_eq!(answers, (Delivery::NotPressed, Delivery::Pressed));
+        assert_eq!(began.elapsed(), Duration::ZERO);
     }
 
     // The person reads that nothing was pressed, so nothing may be pressed after that.
