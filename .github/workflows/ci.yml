@@ -108,7 +108,7 @@ jobs:
       - &long
         env:
           VAPOR_LONG_TEST_PACKAGES: --workspace
-        run: bash scripts/long-tests.sh pty daemon_api vapord_lib
+        run: bash scripts/long-tests.sh
       - name: Check idle inhibition and cleanup after process exit
         run: |
           cargo build --locked -p vapor-os --example qualify_keep_awake

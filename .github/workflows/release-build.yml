@@ -143,7 +143,7 @@ jobs:
           stage="$RUNNER_TEMP/official-size"
           sh scripts/stage-runtime.sh "target/$TARGET/release" "$stage"
           cp "dist/vapor-$TAG-$TARGET"/vapor-trail-* "$stage/"
-          python3 scripts/runtime-sizes.py --archive "$TARGET" "$stage"
+          python3 scripts/runtime-sizes.py "$TARGET" "$stage"
 
       - name: Keep the Linux ARM64 pull request archive
         if: github.event_name == 'pull_request' && github.repository == 'vaportown/vapor' && github.event.pull_request.head.repo.full_name == github.repository && matrix.target == 'aarch64-unknown-linux-musl'

@@ -28,7 +28,7 @@ test:
 
 # Run the terminal and daemon tests that wait on other processes.
 long-tests:
-    bash scripts/long-tests.sh pty daemon_api vapord_lib
+    bash scripts/long-tests.sh
 
 # Try a first start with a temporary home and daemon socket.
 onboarding *args:

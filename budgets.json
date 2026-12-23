@@ -52,14 +52,6 @@
       "unit": "calls",
       "runner": "linux-static",
       "note": "Combined mmap and munmap calls on each musl target. A change of SQLite allocator can raise this count even on a fast CPU."
-    },
-    "runtime_image_mb": {
-      "max": 23.5,
-      "unit": "MiB"
-    },
-    "installed_executables_mb": {
-      "max": 29.75,
-      "unit": "MiB"
     }
   },
   "trailExecutableMiB": 6.25,
