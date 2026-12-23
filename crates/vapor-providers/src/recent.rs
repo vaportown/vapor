@@ -138,7 +138,8 @@ impl Shelf {
         self.changed = true;
         self.entries.push_back(Entry {
             call: call.to_owned(),
-            open: false,
+            // A named edit call is a proposal until its result arrives.
+            open: kind == MomentKind::Edited && !call.is_empty(),
             moment: Moment {
                 at: self.now,
                 kind,
@@ -153,9 +154,12 @@ impl Shelf {
     }
 
     /// The moment whose result came.
-    fn result(&mut self, call: &str) -> Option<&mut Moment> {
+    fn result(&mut self, call: &str, finished: bool) -> Option<&mut Moment> {
         let its = |entry: &&mut Entry| !call.is_empty() && entry.call == call;
         let entry = self.entries.iter_mut().rev().find(its)?;
+        if entry.open && !finished {
+            return None;
+        }
         (self.changed, entry.open) = (true, false);
         Some(&mut entry.moment)
     }
@@ -222,6 +226,16 @@ fn printed(moment: &mut Moment, text: &str, code: i64) {
     if moment.lines.is_empty() {
         came_back(moment, &format!("Exit code {code}"), LineKind::Failed);
     }
+}
+
+/// The tool ran, but the file stayed as it was. Replace the proposed lines even
+/// when the client gave no reason.
+fn unsuccessful_edit(moment: &mut Moment, refused: bool) {
+    moment.kind = MomentKind::Used;
+    moment.text.insert_str(0, "Edit ");
+    (moment.added, moment.removed) = (None, None);
+    let outcome = if refused { "refused" } else { "failed" };
+    came_back(moment, outcome, LineKind::Failed);
 }
 
 /// Counts the lines that an edit changed, and puts the first ones under a moment.
