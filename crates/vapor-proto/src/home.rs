@@ -280,8 +280,6 @@ pub enum Place {
         tab: String,
         order: u32,
     },
-    /// Running in Rex, but in no tab.
-    Detached { group: String },
     /// Running in another terminal.
     Elsewhere,
     /// Not running. Opening it brings the conversation back.
@@ -737,6 +735,10 @@ pub struct Home {
     pub sessions: Vec<Session>,
     /// Every chapter of the sessions above.
     pub chapters: Vec<Chapter>,
+    /// Another number after each change to the closed sessions, or to what was written about
+    /// them. What [`HomeRequest::FindClosed`] found is out of date then.
+    #[serde(default)]
+    pub closed: u64,
     pub summaries: Summaries,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
@@ -769,6 +771,8 @@ pub struct HomeChange {
     /// New or changed chapters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub chapters: Vec<Chapter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summaries: Option<Summaries>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -807,6 +811,7 @@ impl Home {
             groups: Vec::new(),
             sessions: Vec::new(),
             chapters: Vec::new(),
+            closed: 0,
             summaries: Summaries::Off,
             needs: Vec::new(),
             missions: Vec::new(),
@@ -871,6 +876,7 @@ impl Home {
         }
         put(&mut self.rex, change.rex);
         put(&mut self.groups, change.groups);
+        put(&mut self.closed, change.closed);
         put(&mut self.summaries, change.summaries);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
@@ -917,6 +923,7 @@ impl Home {
                 .filter(|c| read.get(&(c.session.as_str(), c.number)) != Some(c))
                 .cloned()
                 .collect(),
+            closed: new(&self.closed, &next.closed),
             summaries: new(&self.summaries, &next.summaries),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
@@ -1148,6 +1155,7 @@ mod tests {
         old.chapters = vec![chapter("a", 1, "Start"), chapter("b", 1, "Start")];
         let mut next = old.clone();
         next.rex = Rex::Connected;
+        next.closed = 7;
         next.summaries = Summaries::On;
         next.sessions = vec![session("a", "Renamed"), session("c", "Three")];
         next.chapters = vec![chapter("a", 1, "Start"), chapter("a", 2, "More")];

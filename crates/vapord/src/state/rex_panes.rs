@@ -386,7 +386,7 @@ mod tests {
         let pane = |block: &str, named: Option<&str>| rex_link::Pane {
             block: block.into(),
             group: "s-1".into(),
-            tab: Some(block.into()),
+            tab: block.into(),
             order: 0,
             named: named.map(str::to_owned),
         };

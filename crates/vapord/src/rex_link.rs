@@ -50,8 +50,7 @@ pub(crate) struct Pane {
     pub(crate) block: String,
     /// The Rex session it belongs to, which is a [`Group::id`].
     pub(crate) group: String,
-    /// Absent when it runs outside every tab.
-    pub(crate) tab: Option<String>,
+    pub(crate) tab: String,
     /// Sorts the panes of a group: by tab, then top to bottom and left to right.
     pub(crate) order: u32,
     /// The label that a person gave the pane or its tab. Absent when Vapor or Rex wrote it.
@@ -725,7 +724,7 @@ fn arrange(
                 layout.panes.push(Pane {
                     block: pane.block.clone(),
                     group: group.id.clone(),
-                    tab: Some(tab.id.clone()),
+                    tab: tab.id.clone(),
                     order,
                     named: named(&pane.block),
                 });

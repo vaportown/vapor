@@ -236,7 +236,7 @@ async fn the_layout_is_in_memory_in_the_order_that_the_person_sees() {
         ("last", 4),
     ];
     assert_eq!(panes, expected);
-    assert_eq!(layout.pane("last").unwrap().tab.as_deref(), Some("w-3"));
+    assert_eq!(layout.pane("last").unwrap().tab, "w-3");
 }
 
 #[tokio::test]

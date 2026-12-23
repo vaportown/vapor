@@ -724,7 +724,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
     let reader = state.clone();
     db(state, move |db, _| {
         let needs = super::needs::read(&reader);
-        let (_, sessions, _) = super::sessions::read(&reader, &needs);
+        let (_, sessions, ..) = super::sessions::read(&reader, &needs);
         let missions = db
             .list_missions(id.as_deref(), log)?
             .into_iter()
