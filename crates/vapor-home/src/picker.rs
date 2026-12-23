@@ -895,7 +895,7 @@ pub(crate) mod tests {
         let me = Some("/Users/me");
         assert_eq!(short("/Users/me", me), "~");
         assert_eq!(short("/Users/me/src/api", me), "~/src/api");
-        assert_eq!(short("/Users/mean/api", me), "/Users/mean/api");
+        assert_eq!(short("/Users/mean", me), "/Users/mean");
         assert_eq!(
             tail("~/src/vapor/lanes/prompt", 24),
             "~/src/vapor/lanes/prompt"
