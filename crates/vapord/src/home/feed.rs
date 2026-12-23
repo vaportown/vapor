@@ -92,12 +92,19 @@ impl Feed {
     /// Waits until the screen differs from what was sent last.
     pub(super) async fn next(&mut self) -> Option<HomeEvent> {
         loop {
-            if self.sent.is_some() {
+            if let Some(sent) = &mut self.sent {
                 tokio::select! {
                     changed = self.wake.changed() => changed.ok()?,
-                    () = self.eyes.due() => match self.words().await {
-                        Some(change) => return Some(change),
-                        None => continue,
+                    recent = self.eyes.news() => {
+                        if recent.is_empty() {
+                            continue;
+                        }
+                        sent.version += 1;
+                        return Some(HomeEvent::Change(Box::new(HomeChange {
+                            version: sent.version,
+                            recent,
+                            ..HomeChange::default()
+                        })));
                     },
                 }
                 let settled = Instant::now() + SETTLE;
@@ -117,18 +124,6 @@ impl Feed {
                 return Some(event);
             }
         }
-    }
-
-    /// What the sessions in view did since the last look.
-    async fn words(&mut self) -> Option<HomeEvent> {
-        let recent = self.eyes.news().await;
-        let sent = self.sent.as_mut().filter(|_| !recent.is_empty())?;
-        sent.version += 1;
-        Some(HomeEvent::Change(Box::new(HomeChange {
-            version: sent.version,
-            recent,
-            ..HomeChange::default()
-        })))
     }
 }
 
@@ -299,6 +294,42 @@ mod tests {
         lines.next().await.unwrap().unwrap();
         state.event_log().close();
         assert!(lines.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_transcript_lets_requests_usage_and_sessions_through() {
+        let bed = Bed::new().await;
+        let state = &bed.state;
+        let mut feed = Feed::new(state.clone(), None);
+        feed.next().await.unwrap();
+        bed.look(None, &["a"]);
+        let release = feed.eyes.hold_read().await;
+
+        let notify = async {
+            let mut other = task("b");
+            other.attention = Some(vapor_proto::TaskAttention {
+                kind: vapor_proto::AttentionKind::Permission,
+                message: "Run the tests?".into(),
+                since_secs: 1,
+            });
+            state.hold_tasks().upsert(other.clone());
+            state.usage_notes().keep_same_client(true);
+            crate::notifications_v2::session_changed(state, &other);
+            touch(state);
+        };
+        // Poll the feed first so the request arrives while it waits for the file.
+        let next = tokio::time::timeout(Duration::from_secs(1), change(&mut feed));
+        let (update, ()) = tokio::join!(biased; next, notify);
+        let update = update.expect("the feed waited for the transcript");
+        assert_eq!(update.needs.unwrap()[0].session.as_deref(), Some("b"));
+        assert!(update.usage.unwrap().same_client);
+        assert_eq!(update.sessions[0].id, "b");
+        assert!(update.recent.is_empty());
+
+        release.send(()).unwrap();
+        let words = change(&mut feed).await;
+        assert_eq!(words.version, update.version + 1);
+        assert_eq!(words.recent[0].moments[0].text, "One");
     }
 
     #[tokio::test(start_paused = true)]

@@ -173,8 +173,6 @@ fn a_pane_with_rows_to_spare_shows_every_mission_under_the_count() {
     let mut home = home();
     let part = Missions::default();
     // The count, and three rows for each of the three missions that aren't archived.
-    let short = draw(&part, &home, 48);
-    assert_eq!(text(&part.lines(&home, &tall(48, 9))), short);
     assert_eq!(
         text(&part.lines(&home, &tall(48, 10))),
         ">2 missions active / 1 paused
@@ -195,6 +193,42 @@ fn a_pane_with_rows_to_spare_shows_every_mission_under_the_count() {
     let lines = part.lines(&home, &tall(56, 10));
     assert_eq!(lines.len(), 10);
     assert!(text(&lines).contains("Docs  needs you"));
+}
+
+#[test]
+fn with_fewer_rows_a_mission_loses_the_empty_one_and_then_its_last_word() {
+    let home = home();
+    let lines = |rows| text(&Missions::default().lines(&home, &tall(76, rows)));
+    let close = ">2 missions active / 1 paused
+
+ ● Ship 0.8  1 worker
+   The parser is merged. One worker is fixing two screen tests.  check in 20m
+ ○ Docs
+   Ship the new version.  check Thu 10am
+ ○ Another  paused
+   Ship the new version.";
+    let titles = ">2 missions active / 1 paused
+
+ ● Ship 0.8  1 worker  check in 20m
+ ○ Docs  check Thu 10am
+ ○ Another  paused";
+    assert_eq!([lines(9), lines(8)], [close, close]);
+    assert_eq!([lines(7), lines(5)], [titles, titles]);
+    assert_eq!(lines(4), ">2 missions active / 1 paused");
+    // Whatever the form, the highlight comes to every row that is there.
+    for (rows, stops) in [(10, 4), (8, 4), (5, 4), (4, 1)] {
+        let (pane, mut part) = (tall(76, rows), Missions::default());
+        let mut marked = Vec::new();
+        loop {
+            let lines = part.lines(&home, &pane).into_iter();
+            marked.extend(lines.filter(|line| line.marked).map(|line| line.key));
+            if part.key(Key::plain(Code::Down), &home, &pane) == Did::Pass {
+                break;
+            }
+        }
+        let all = ["missions", "ship", "docs", "old"];
+        assert_eq!(marked, all[..stops], "{rows}");
+    }
 }
 
 #[test]
