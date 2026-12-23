@@ -1432,6 +1432,105 @@ mod tests {
         ));
     }
 
+    /// What went out to the daemon after these reads of the terminal.
+    fn sent(home: Home, reads: &[(u64, &str)]) -> Vec<HomeRequest> {
+        let home = HomeEvent::All(Box::new(home));
+        let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+        events.extend(reads.iter().map(|&(ms, read)| (ms, Event::bytes(read))));
+        let played = play(events, reads.last().unwrap().0 + 500);
+        let mut requests = played.requests;
+        requests.retain(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }));
+        requests
+    }
+
+    // After a stall, a slow line brings the rest in pieces, each a round trip after the last.
+    // Nobody has pressed a key.
+    // [screen.letters] [prompt.start]
+    #[test]
+    fn the_rest_of_a_stalled_paste_starts_nothing_when_it_comes_in_two_pieces() {
+        let sent = sent(
+            sample::quiet(),
+            &[
+                (500, "\x1b[200~one"),
+                (11_500, "\rtwo"),
+                (12_000, "\rthree\rfour\rfive\x1b[201~"),
+            ],
+        );
+        let prompts = sent.iter().filter_map(|request| match request {
+            HomeRequest::Start { prompt, .. } => Some(prompt.as_str()),
+            _ => None,
+        });
+        assert_eq!(prompts.collect::<Vec<_>>(), [""; 0]);
+    }
+
+    /// Only a question that takes text is open, and the highlight goes there with Down.
+    fn a_question() -> Home {
+        let mut home = sample::busy();
+        home.needs
+            .retain(|need| need.reply == vapor_proto::home::Reply::Text);
+        home
+    }
+
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn the_rest_of_a_stalled_answer_is_not_sent_in_two_pieces() {
+        let sent = sent(
+            a_question(),
+            &[
+                (1_000, "\x1b[B"),
+                (2_000, "\x1b[200~first"),
+                (13_000, "\rsecond"),
+                (13_500, "\rthird\x1b[201~"),
+            ],
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    // Tab opens the models and then turns the choice, and `@sol` with a space chooses one.
+    // [screen.letters] [prompt.choice]
+    #[test]
+    fn a_tab_or_a_name_in_the_rest_of_a_stalled_paste_changes_no_choice() {
+        let start = |reads: &[(u64, &str)]| {
+            let mut sent = sent(sample::quiet(), reads);
+            let Some(HomeRequest::Start { prompt, choice, .. }) = sent.pop() else {
+                panic!("nothing started");
+            };
+            (prompt, choice)
+        };
+        let mut wrong = Vec::new();
+        for rest in ["\r\t\tb();\r}", "\rAsk @terra about it."] {
+            let whole = format!("\x1b[200~if a {{{rest}\x1b[201~");
+            let whole = start(&[(500, &whole), (13_000, "\r")]);
+            let rest = format!("{rest}\x1b[201~");
+            let halves = start(&[(500, "\x1b[200~if a {"), (11_500, &rest), (13_000, "\r")]);
+            if halves != whole {
+                wrong.push((halves, whole));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn a_tab_in_the_rest_of_a_stalled_answer_stays_in_the_answer() {
+        let mut sent = sent(
+            a_question(),
+            &[
+                (1_000, "\x1b[B"),
+                (2_000, "\x1b[200~first"),
+                (13_000, "\tsecond\rthird\x1b[201~"),
+                (14_000, "\r"),
+            ],
+        );
+        let last = sent.pop();
+        assert!(
+            matches!(&last, Some(HomeRequest::Answer { given, .. })
+                if *given == vapor_proto::home::Given::Text("first\tsecond\nthird".into())),
+            "{last:?}"
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
     // [screen.letters] [queue.person-answers]
     #[test]
     fn an_interrupted_paste_stays_in_the_folder_search_or_answer_field() {

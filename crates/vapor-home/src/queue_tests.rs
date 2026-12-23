@@ -1244,6 +1244,77 @@ fn an_empty_other_field_stays_when_the_choices_disappear() {
     assert!(!draw(&queue, &now, WIDE).contains("still here"));
 }
 
+// [queue.changed]
+#[test]
+fn an_answer_that_crosses_a_new_question_keeps_the_persons_words() {
+    let mut now = home([name()]);
+    let mut queue = entered(&now);
+    queue.paste("What the old site called it", &now, &cx(WIDE));
+    let Did::And(Then::Ask(to)) = press(&mut queue, &now, &[Code::Enter]) else {
+        panic!("no answer went out");
+    };
+    // The agent had asked something else a moment before.
+    now.needs[0].seen = "2".into();
+    now.needs[0].text = "What should the tab be called?".into();
+    queue.changed(&now, &cx(WIDE));
+    let refused = HomeReply::Refused {
+        why: Refusal::Changed,
+        say: "It changed. Read it again.".into(),
+    };
+    queue.reply_to(&to, refused, &now, &cx(WIDE));
+    let shown = draw(&queue, &now, WIDE);
+    assert!(shown.contains("What the old site called it"), "{shown}");
+}
+
+/// The person writes an answer, and its question goes away. A command waits after it.
+fn a_question_went_away(size: (u16, u16)) -> Screen {
+    let mut screen = at_the_queue(size, feed([name(), keys()]));
+    screen.input(pressed(Code::Char('a')), 2_100);
+    screen.daemon(feed([keys()]), 3_000);
+    let frame = screen.frame();
+    assert!(place(frame, "Name the new page").is_some());
+    assert!(place(frame, "Allow once").is_none());
+    screen
+}
+
+// A phone may have no Esc, and nothing else shows the requests that wait.
+// [screen.tap] [queue.first]
+#[test]
+fn a_question_that_went_away_closes_with_a_tap() {
+    let mut screen = a_question_went_away((40, 30));
+    let rows = screen.frame().rows.iter();
+    let rows = rows.filter(|row| row.which == Which::Queue);
+    let words = rows.flat_map(|row| row.spots.iter().map(move |spot| (spot.x, row.y)));
+    let words: Vec<_> = words.collect();
+    assert!(words.len() > 3);
+    for (nth, (col, row)) in (4..).zip(words) {
+        screen.input(Input::Tap { col, row }, nth * 1_000);
+        screen.frame();
+    }
+    assert!(place(screen.frame(), "Allow once").is_some());
+}
+
+// [queue.first]
+#[test]
+fn esc_closes_a_question_that_went_away_from_the_prompt_too() {
+    let mut screen = a_question_went_away((80, 30));
+    let mut rows = screen.frame().rows.iter();
+    let prompt = rows
+        .find(|row| row.which == Which::Prompt && !row.spots.is_empty())
+        .unwrap();
+    let (col, row) = (prompt.spots[0].x, prompt.y);
+    screen.input(Input::Tap { col, row }, 4_000);
+    let frame = screen.frame();
+    let writes = |row: &crate::layout::Row| row.which == Which::Prompt && row.cursor.is_some();
+    assert!(frame.rows.iter().any(writes));
+    assert!(
+        on_screen(frame).contains("Esc"),
+        "it says that Esc closes it"
+    );
+    screen.input(pressed(Code::Esc), 5_000);
+    assert!(place(screen.frame(), "Allow once").is_some());
+}
+
 // [screen.guard]
 #[test]
 fn a_new_item_ignores_enter_and_taps_for_a_moment() {
