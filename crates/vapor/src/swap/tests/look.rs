@@ -473,6 +473,8 @@ fn judged_after_a_look(words: [&str; 3], boxed: &[String]) -> (Vec<String>, Stri
     let mut session = Session::new(&recorded, ApprovalMode::Auto);
     session.waits(20);
     session.redraws(recorded.large, LARGE);
+    // The look stands a while when the client shows no request that is whole.
+    session.waits(200);
     session.redraws(recorded.small, SMALL);
     session.waits(1_000);
     let judged = std::mem::take(&mut session.judged);
@@ -574,4 +576,144 @@ fn no_part_of_a_drawing_reads_as_another_whole_request() {
         }
         assert!(reads > 0, "{:?}", recorded.provider);
     }
+}
+
+/// The rows of `drawn_by_claude`, each put in its place, as a client draws that clears nothing.
+fn drawn_row_by_row(boxed: &[String], (rows, cols): (u16, u16)) -> Vec<u8> {
+    let words = [
+        "Bash command",
+        "Remove every part",
+        "Do you want to proceed?",
+    ];
+    let mut screen = VtScreen::new(rows.into(), cols.into(), 0);
+    screen.feed(drawn_by_claude(words, boxed, (rows, cols)));
+    let lines = screen.visible_lines();
+    let rows = lines.iter().enumerate();
+    rows.map(|(at, line)| format!("\x1b[{};1H\x1b[K{line}", at + 1))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// A client with a long request asks its terminal before each drawing, notices a new size late,
+/// and pauses anywhere. The person types, and changes the size of their pane. Answers come and
+/// go. Once all of them are quiet, the client has the size of the pane, and the pane shows what
+/// the client drew for that size.
+#[test]
+fn whatever_happens_during_a_look_the_pane_ends_as_the_client_drew_it() {
+    const ASKS: &[u8] = b"\x1b[6n";
+    const PANES: [(u16, u16); 3] = [(24, 80), (30, 100), (18, 70)];
+    let boxed: Vec<String> = (1..=100)
+        .map(|n| format!("   rm -f build/part-{n:03}.o"))
+        .collect();
+    let small = drawn_row_by_row(&boxed, SMALL).leak();
+    let recorded = Recorded {
+        provider: ProviderKind::Claude,
+        small,
+        large: small,
+        ends: ["", ""],
+    };
+    let (mut looks, mut unseen) = (0, Vec::new());
+    for seed in 1..=60_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut chance = move |one_in: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % one_in == 0
+        };
+        let mut session = Session::new(&recorded, ApprovalMode::Off);
+        let mut pane = SMALL;
+        let mut terminal = VtScreen::new(pane.0.into(), pane.1.into(), 0);
+        terminal.feed(b"\x1b[?1049h");
+        terminal.feed(small);
+        let mut told = pane;
+        let mut drawing: Vec<u8> = Vec::new();
+        // The client waits for its terminal until then.
+        let mut waits: Option<u64> = None;
+        let mut typed = None;
+        let mut answering = false;
+        let mut largest = false;
+        while session.now < 12_000 {
+            session.now += 10;
+            let busy = session.now < 5_000;
+            let on = session.pty.looks.on();
+            // The client.
+            if waits.is_some_and(|until| session.now >= until) {
+                waits = None;
+            }
+            if waits.is_none() && !chance(4) {
+                let part = if chance(3) { 40 } else { 4_000 };
+                let part: Vec<u8> = drawing.drain(..part.min(drawing.len())).collect();
+                if !part.is_empty() {
+                    session.draws(&part);
+                }
+            }
+            let size = session.size();
+            if waits.is_none() && drawing.is_empty() && size != told && chance(2) {
+                told = size;
+                drawing = drawn_row_by_row(&boxed, size);
+                session.draws(ASKS);
+                waits = Some(session.now + 2_000);
+            }
+            // The person.
+            if busy && chance(if on { 12 } else { 200 }) {
+                typed = Some(session.now);
+            }
+            if busy && chance(if on { 25 } else { 200 }) {
+                pane = PANES[usize::from(chance(2)) + usize::from(chance(2))];
+                session.pty.look_ends(session.at());
+                session.pty.resize(TermSize {
+                    rows: pane.0,
+                    cols: pane.1,
+                });
+                terminal.feed(&std::mem::take(&mut session.host));
+                terminal.resize(pane.0.into(), pane.1.into());
+            }
+            answering = busy && answering != chance(20);
+            // The session loop.
+            if chance(2) {
+                continue;
+            }
+            let view = ScreenView::read(&session.pty);
+            let occasion = crate::swap::look::Occasion {
+                at: session.at(),
+                size: TermSize {
+                    rows: pane.0,
+                    cols: pane.1,
+                },
+                answering,
+                input: session.router.selection().generation,
+                typing: typed.is_some_and(|at| session.now < at + 1_000),
+                person: &session.router.input,
+            };
+            session
+                .pty
+                .look(&mut session.host, &view, occasion)
+                .unwrap();
+            looks += u32::from(session.size().0 == 500 && !largest);
+            largest = session.size().0 == 500;
+            let shown = std::mem::take(&mut session.host);
+            if shown.windows(ASKS.len()).any(|part| part == ASKS) {
+                waits = None;
+            }
+            terminal.feed(&shown);
+        }
+        assert!(!session.pty.looks.on(), "seed {seed}: a look goes on");
+        assert_eq!((session.size(), told), (pane, pane), "seed {seed}");
+        let mut right = VtScreen::new(pane.0.into(), pane.1.into(), 0);
+        right.feed(&drawn_row_by_row(&boxed, pane));
+        assert_eq!(
+            terminal.visible_lines(),
+            right.visible_lines(),
+            "seed {seed}"
+        );
+        if ScreenView::read(&session.pty).approval.is_none() {
+            unseen.push(seed);
+        }
+    }
+    assert!(looks > 60, "{looks}");
+    assert!(
+        unseen.is_empty(),
+        "after {looks} looks, Vapor doesn't see the request any more: {unseen:?}"
+    );
 }
