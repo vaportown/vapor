@@ -13,7 +13,7 @@ use crate::curve;
 use crate::forecast::{self, about, until, when};
 use crate::layout::is_blank;
 use crate::run::Event;
-use crate::settings::{self, Chosen, Item, Value};
+use crate::settings::{self, Chosen, Item, List};
 use crate::tiles;
 use crate::view::{
     CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
@@ -26,7 +26,7 @@ use vapor_proto::home::{
     Outlook, Refusal, Secs, Session, SessionState, Window,
 };
 use vapor_proto::pool_governor::LimitException;
-use vapor_proto::settings::{Setting, Settings};
+use vapor_proto::settings::Settings;
 use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowName};
 
 /// A curve needs this many cells to say more than a bar, and a bar needs this many.
@@ -1001,53 +1001,60 @@ impl Usage {
     }
 
     /// The settings with what the daemon has saved since.
-    fn items(&self, home: &Home) -> Vec<Item> {
+    fn list(&self, home: &Home) -> List {
         let none = Chosen::default();
         let saved = self.saved.as_ref().map_or(&none, |(_, saved)| saved);
-        settings::items(&settings::ALL, &home.settings, saved)
+        List::of(&settings::ALL, &home.settings, saved)
     }
 
     /// The highlighted item. One that went away leaves the highlight to the first.
     fn item(&self, items: &[Item]) -> usize {
-        let on = |item: &Item| item.value.name() == self.item;
+        let on = |item: &Item| item.what.name() == self.item;
         items.iter().position(on).unwrap_or(0)
     }
 
-    /// The settings, with space for a thumb or where there are rows to spare. A small pane shows
-    /// nothing else in its list.
+    /// The settings. Their heading says how they work, because there is no button under them.
     fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let mut top = Line::new("settings", vec![Piece::new(Tone::Title, "Settings")]);
-        top.stick = Stick::Top;
-        top.tap = Some(Tap("close".into()));
-        let mut lines = vec![top.right(vec![Piece::tap(Tone::Dim, " Close ", "close")])];
-
-        let items = self.items(home);
-        let rows = settings::lines(&items, cx.width);
-        let used = 1 + rows.len() + rows.iter().map(Vec::len).sum::<usize>();
-        let airy = cx.narrow() || used <= usize::from(cx.room.unwrap_or(cx.rows));
-        for (n, mut rows) in rows.into_iter().enumerate() {
-            let after = n.checked_sub(1).map(|n| items[n].value);
-            if airy || matches!(after, None | Some(Value::Quality(_))) {
-                lines.push(Line::blank());
-            }
-            rows[0].marked = cx.focused && n == self.item(&items);
-            if matches!(
-                items[n].value,
-                Value::Switch(Setting::SummarizeSessions, false)
-            ) {
-                for line in &mut rows {
-                    line.asks = true;
-                }
-            }
-            lines.extend(rows);
+        const NAME: &str = "Settings";
+        const NOW: &str = "Changes count at once.";
+        let list = self.list(home);
+        let close = if cx.narrow() {
+            " Close "
+        } else {
+            " Esc closes "
+        };
+        let at = list.beside(cx.width).unwrap_or(NAME.len() + 2);
+        let beside = at + NOW.len() + 1 + close.len() <= usize::from(cx.width);
+        let mut left = vec![Piece::new(Tone::Title, NAME)];
+        if beside {
+            let space = at - NAME.len();
+            left.push(Piece::new(Tone::Dim, format!("{:space$}{NOW}", "")));
         }
+        let top = Line {
+            stick: Stick::Top,
+            tap: Some(Tap("close".into())),
+            ..Line::new("settings", left)
+        };
+        let mut lines = vec![top.right(vec![Piece::tap(Tone::Dim, close, "close")])];
+        if !beside {
+            lines.push(Line::new("", vec![Piece::new(Tone::Dim, NOW)]));
+        }
+        lines.push(Line::blank());
+
+        let room = usize::from(cx.room.unwrap_or(cx.rows));
+        let mut rows = list.rows(cx, room.saturating_sub(lines.len()));
+        if let Some(at) = rows.at.get(self.item(&list.items)) {
+            rows.lines[*at].marked = cx.focused;
+        }
+        lines.extend(rows.lines);
         lines
     }
 
-    /// Asks for this value of the item. The row shows it when the daemon has it.
-    fn turn(&mut self, item: &Item, to: Value) -> Did {
+    /// Asks for the other value of a switch, or for this quality. The row shows it when the
+    /// daemon has it.
+    fn turn(&mut self, item: &Item) -> Did {
         let mut one = Chosen::default();
-        one.turn(item, to);
+        one.turn(item);
         if one == Chosen::default() {
             return Did::Done;
         }
@@ -1056,14 +1063,12 @@ impl Usage {
 
     /// Like the list of the first run, but nothing waits for a button here.
     fn key_in_settings(&mut self, code: Code, home: &Home) -> Did {
-        let items = self.items(home);
+        let items = self.list(home).items;
         let at = self.item(&items);
-        if let Some(item) = items.get(at)
-            && let Some(to) = item.pressed(code)
-        {
-            return self.turn(item, to);
-        }
         let to = match code {
+            Code::Enter | Code::Char(' ') => {
+                return items.get(at).map_or(Did::Done, |item| self.turn(item));
+            }
             Code::Esc => {
                 self.leave_settings();
                 return Did::Done;
@@ -1077,7 +1082,7 @@ impl Usage {
             _ => return Did::Pass,
         };
         if let Some(item) = items.get(to).or(items.last()) {
-            self.item = item.value.name();
+            self.item = item.what.name();
         }
         Did::Done
     }
@@ -1263,11 +1268,10 @@ impl Part for Usage {
                 return act.map_or(Did::Done, |act| self.carry_out(act, home, cx));
             }
             _ if self.step == Some(Step::Settings) => {
-                let items = self.items(home);
-                let tapped = |item| Some((item, Item::tapped(item, tap)?));
-                if let Some((item, to)) = items.iter().find_map(tapped) {
-                    self.item = item.value.name();
-                    return self.turn(item, to);
+                let items = self.list(home).items;
+                if let Some(item) = items.iter().find(|item| item.what.name() == what) {
+                    self.item = item.what.name();
+                    return self.turn(item);
                 }
             }
             _ => {}

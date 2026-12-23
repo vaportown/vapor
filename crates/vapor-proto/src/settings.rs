@@ -120,15 +120,15 @@ impl Setting {
         match self {
             Self::ClaimResets => "Free ones only, never paid ones.",
             Self::ApprovePermissions => {
-                "Including pushes and deploys. Money, secrets, and large deletions need you."
+                "Pushes and deploys go through. Money, secrets, and big deletions need you."
             }
             Self::ContinueTurns => {
                 "After an error, a limit, or an answer that leaves requested work undone."
             }
             Self::SwitchLogins => "The conversation goes along to another of your logins.",
-            Self::OtherClients => "When no login of the session's own client has room.",
+            Self::OtherClients => "When one client's logins are used up.",
             Self::RenewSignIns => {
-                "For Claude in Vapor Browser, at least a week before the latest end date."
+                "Signs in to Claude again before a sign-in ends, with Vapor Browser."
             }
             Self::SummarizeSessions => SummaryReaders::Claude.notice(),
             Self::SummarizeWithClaudeCodexAntigravity => {

@@ -154,26 +154,20 @@ fn arrows_leave_at_the_ends_and_a_tap_presses_a_row() {
 #[test]
 fn on_a_phone_everything_to_press_has_space_under_it() {
     let narrow = Cx { width: 27, ..WIDE };
-    // Both words of the quality set the same item, and a tap beside them gives it the other one.
-    // So a thumb that misses still does what it meant, and the item counts as one thing.
-    let thing = |tap: &Tap| match Quality::named(&tap.0) {
-        Some(_) => Tap(Quality::NAME.into()),
-        None => tap.clone(),
-    };
     let taps = |line: &Line| {
         let pills = line.left.iter().filter_map(|piece| match piece {
             Piece::Text { tap, .. } => tap.as_ref(),
             _ => None,
         });
-        let mut taps: Vec<_> = line.tap.iter().chain(pills).map(thing).collect();
+        let mut taps: Vec<_> = line.tap.iter().chain(pills).cloned().collect();
         taps.dedup();
         taps
     };
     for (home, things) in [
         // The button adds Claude Code, and so does the first row.
         (sample::first_run(), 3),
-        // The quality, five switches, and the button.
-        (sample::defaults(), 7),
+        // Two qualities, five switches, and the button.
+        (sample::defaults(), 8),
         (sample::quiet(), 2),
     ] {
         let mut part = FirstRun::without_key(here(SignedIn, SignedOut, NotInstalled));
@@ -551,7 +545,7 @@ fn second_look_the_words_about_lines_to_remove_by_hand_stay_on_the_screen() {
 }
 
 /// The last row of the list, with the highlight.
-const KEEPS: &str = "> Keep these   Enter keeps them.     Change them later in Settings.";
+const KEEPS: &str = "> Keep these   Enter keeps them.     Change them here, or later in Settings.";
 
 /// Somebody who has a login and nothing else to do.
 fn asked(home: &Home) -> FirstRun {
@@ -605,8 +599,6 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     let home = sample::defaults();
     let mut part = asked(&home);
     assert!(part.open());
-    let best = "New sessions start with Opus and Astra max, Neon xhigh. They use up your limits \
-                sooner.";
     let row = |setting: Setting| {
         let says = match setting {
             Setting::SwitchLogins => "The conversation goes along, also to another client.",
@@ -617,8 +609,10 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     };
     let mut all = vec![
         "Vapor defaults".to_owned(),
-        format!("Model quality  Best  Balanced      {best}"),
-        "Vapor does these by itself.".to_owned(),
+        "Model quality for new sessions     Best uses up your limits sooner.".to_owned(),
+        "(•) Best                           Opus and Astra max, Neon xhigh.".to_owned(),
+        "( ) Balanced                       Opus, Astra, and Neon at medium.".to_owned(),
+        "Vapor does these without asking.".to_owned(),
     ];
     all.extend(Setting::FIRST_RUN.map(row));
     all.push(KEEPS.to_owned());
@@ -633,8 +627,8 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     let codes = [Code::Enter, Code::Up, Code::Enter, Code::Down];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
     let shown = rows(&part, &home);
-    assert!(shown[7].starts_with("[✓] Summarize sessions"), "{shown:?}");
-    assert_eq!(shown[8], saving);
+    assert!(shown[9].starts_with("[✓] Summarize sessions"), "{shown:?}");
+    assert_eq!(shown[10], saving);
     // Its answer comes before its state, which can still be about something else.
     part.reply(HomeReply::Done, &home, &WIDE);
     part.changed(&home, &WIDE);
@@ -683,16 +677,20 @@ fn a_choice_waits_for_the_button() {
     // Space, Enter, and a tap turn a switch. The arrows leave it alone.
     let codes = [Code::Up, Code::Char(' '), Code::Left, Code::Right];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
-    assert_eq!(listed(&part, &home)[5], "> [ ] Summarize sessions");
-    // Enter is for that switch, so the words at the button go and leave their place empty.
-    let button = rows(&part, &home).pop().unwrap();
-    assert_eq!(button, format!("Keep these{:25}{LATER}", ""));
+    assert_eq!(listed(&part, &home)[6], "> [ ] Summarize sessions");
+    // Enter is for that switch, and the row of the button says what it does there.
+    let button = |part: &FirstRun| rows(part, &home).pop().unwrap();
+    assert_eq!(
+        button(&part),
+        format!("Keep these{:25}Enter turns it on.", "")
+    );
     let codes = [Code::Up, Code::Enter, Code::Up, Code::Enter, Code::Enter];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
     let tap = Tap(Setting::ClaimResets.name().into());
     assert_eq!(part.tap(&tap, &home, &WIDE), Did::Done);
     let all = [
-        "Model quality: Best",
+        "(•) Best",
+        "( ) Balanced",
         "> [ ] Claim usage resets",
         "[✓] Approve routine permissions",
         "[✓] Continue incomplete turns",
@@ -701,29 +699,23 @@ fn a_choice_waits_for_the_button() {
     ];
     assert_eq!(listed(&part, &home), all);
 
-    // The quality has two values and no off. An arrow chooses the word on its side.
-    let (best, balanced) = ("> Model quality: Best", "> Model quality: Balanced");
-    let codes = [Code::Up, Code::Left];
-    assert_eq!(press(&mut part, &home, &codes), Did::Done);
-    assert_eq!(listed(&part, &home)[0], best);
-    for code in [Code::Right, Code::Char(' '), Code::Enter] {
-        press(&mut part, &home, &[code]);
-        assert_eq!(listed(&part, &home)[0], balanced);
-        let row = &rows(&part, &home)[1];
-        let means = "with Opus, Astra, and Neon at medium. Your limits last longer.";
-        assert!(row.ends_with(means), "{row}");
-        press(&mut part, &home, &[Code::Left]);
-        assert_eq!(listed(&part, &home)[0], best);
+    // One of the qualities is always chosen. Another press on it changes nothing.
+    let qualities = |part: &FirstRun| listed(part, &home)[..2].to_vec();
+    press(&mut part, &home, &[Code::Up]);
+    assert_eq!(qualities(&part), ["(•) Best", "> ( ) Balanced"]);
+    assert!(button(&part).ends_with("Enter chooses it."));
+    for code in [Code::Enter, Code::Enter, Code::Char(' '), Code::Left] {
+        assert_eq!(press(&mut part, &home, &[code]), Did::Done);
+        assert_eq!(qualities(&part), ["( ) Best", "> (•) Balanced"]);
+        assert!(button(&part).ends_with(LATER));
     }
-    // So does a tap on the word, and one beside it is for the other.
     for (tap, then) in [
-        ("balanced", balanced),
-        ("best", best),
-        ("best", best),
-        (Quality::NAME, balanced),
+        ("best", ["> (•) Best", "( ) Balanced"]),
+        ("best", ["> (•) Best", "( ) Balanced"]),
+        ("balanced", ["( ) Best", "> (•) Balanced"]),
     ] {
         assert_eq!(part.tap(&Tap(tap.into()), &home, &WIDE), Did::Done);
-        assert_eq!(listed(&part, &home)[0], then);
+        assert_eq!(qualities(&part), then);
     }
 
     // Space never keeps the list, and the button sends all of it.
@@ -759,7 +751,7 @@ fn a_list_that_nobody_could_save_stays_as_it_is() {
         assert_eq!(did, Did::And(Then::Say(say.clone())));
         assert!(part.open());
         assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
-        assert_eq!(listed(&part, &home)[5], "[ ] Summarize sessions");
+        assert_eq!(listed(&part, &home)[6], "[ ] Summarize sessions");
     }
 }
 
@@ -772,10 +764,11 @@ fn the_list_keeps_its_highlight_until_somebody_goes_on_without_it() {
     assert_eq!(press(&mut part, &home, &[Code::Down]), Did::Done);
     assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
     assert_eq!(press(&mut part, &home, &[Code::Up; 9]), Did::Done);
-    assert_eq!(listed(&part, &home)[0], "> Model quality: Best");
-    press(&mut part, &home, &[Code::Tab, Code::Tab, Code::Enter]);
+    assert_eq!(listed(&part, &home)[0], "> (•) Best");
+    let tabs = [Code::Tab, Code::Tab, Code::Tab, Code::Enter];
+    press(&mut part, &home, &tabs);
     assert_eq!(press(&mut part, &home, &[Code::Home]), Did::Done);
-    assert_eq!(listed(&part, &home)[0], "> Model quality: Best");
+    assert_eq!(listed(&part, &home)[0], "> (•) Best");
     for code in [Code::Char('x'), Code::Esc] {
         assert_eq!(press(&mut part, &home, &[code]), Did::Pass);
     }
@@ -791,7 +784,7 @@ fn the_list_keeps_its_highlight_until_somebody_goes_on_without_it() {
     press(&mut part, &home, &[Code::Enter]);
     assert!(part.open());
     assert_eq!(rows(&part, &home).last().unwrap(), KEEPS);
-    assert_eq!(listed(&part, &home)[2], "[ ] Approve routine permissions");
+    assert_eq!(listed(&part, &home)[3], "[ ] Approve routine permissions");
 
     // Whoever leaves an earlier step hasn't seen the list.
     let mut part = FirstRun::showing(here(SignedIn, SignedIn, SignedIn));
@@ -812,14 +805,16 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
 
     // The person turns one off, and then the daemon changes the rows under them.
     let mut part = asked(&home);
-    press(&mut part, &home, &[Code::Home, Code::Down, Code::Enter]);
+    let claim = [Code::Home, Code::Down, Code::Down, Code::Enter];
+    press(&mut part, &home, &claim);
     row(&mut home, Setting::ApprovePermissions).on = false;
     let why = "Vapor's service turns this off.";
     let fixed = row(&mut home, Setting::ContinueTurns);
     (fixed.on, fixed.fixed) = (false, Some(why.into()));
     part.changed(&home, &WIDE);
     let mut all = [
-        "Model quality: Best",
+        "(•) Best",
+        "( ) Balanced",
         "> [ ] Claim usage resets",
         "[ ] Approve routine permissions",
         "[ ] Continue incomplete turns",
@@ -829,9 +824,10 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
     assert_eq!(listed(&part, &home), all);
     // Nobody can change that one, and the daemon would refuse the whole list because of it.
     press(&mut part, &home, &[Code::Down, Code::Down, Code::Enter]);
-    (all[1], all[3]) = ("[ ] Claim usage resets", "> [ ] Continue incomplete turns");
+    (all[2], all[4]) = ("[ ] Claim usage resets", "> [ ] Continue incomplete turns");
     assert_eq!(listed(&part, &home), all);
-    assert!(rows(&part, &home)[5].ends_with(why));
+    assert!(rows(&part, &home)[7].ends_with(why));
+    assert!(rows(&part, &home).pop().unwrap().ends_with(LATER));
     let to = |did| match did {
         Did::And(Then::Ask(HomeRequest::Set { to, .. })) => Vec::from_iter(to),
         other => panic!("{other:?}"),
@@ -843,7 +839,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
         (Setting::SummarizeSessions, false),
     ];
     let mut other = asked(&home);
-    press(&mut other, &home, &[Code::Home, Code::Down, Code::Enter]);
+    press(&mut other, &home, &claim);
     assert_eq!(
         to(press(&mut other, &home, &[Code::End, Code::Enter])),
         sent
@@ -863,7 +859,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
     home.settings.confirmed = false;
     row(&mut home, Setting::ClaimResets).on = true;
     part.changed(&home, &WIDE);
-    assert_eq!(listed(&part, &home)[1], "[✓] Claim usage resets");
+    assert_eq!(listed(&part, &home)[2], "[✓] Claim usage resets");
 }
 
 // [settings.first-run]
