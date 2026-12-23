@@ -17171,7 +17171,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 "codex:c: gpt-6.2-sol ultra",
                 "codex:b: gpt-6.2-sol high",
                 "codex:a: gpt-6.1-sol ultra",
-                "claude:d: its own its own",
+                "claude:d: opus max",
             ]
         );
     }
