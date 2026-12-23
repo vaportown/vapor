@@ -75,6 +75,20 @@ fn settings(rex: &Path) -> Result<PathBuf, String> {
     path.ok_or_else(|| "Rex didn't say where its settings are.".into())
 }
 
+struct SettingsLock(fs::File);
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can keep the file description open.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(file: fs::File) -> io::Result<SettingsLock> {
+    file.try_lock()?;
+    Ok(SettingsLock(file))
+}
+
 /// Adds the lines once. Keep the same file open through Rex's check and reload.
 fn append(
     file: &Path,
@@ -88,14 +102,15 @@ fn append(
     // Only exclusive creation gives us permission to remove an empty settings file.
     let mut options = OpenOptions::new();
     options.read(true).append(true);
-    let (mut open, created) = match options.create_new(true).open(file) {
+    let (open, created) = match options.create_new(true).open(file) {
         Ok(open) => (open, true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             (options.create_new(false).open(file).map_err(failed)?, false)
         }
         Err(error) => return Err(failed(error)),
     };
-    open.try_lock().map_err(|error| failed(error.into()))?;
+    let mut locked = lock(open).map_err(failed)?;
+    let open = &mut locked.0;
     let mut text = Vec::new();
     open.rewind().map_err(failed)?;
     open.read_to_end(&mut text).map_err(failed)?;
@@ -112,7 +127,7 @@ fn append(
         .map_err(failed)
         .and_then(|()| load())
         .map_err(|why| {
-            if undo(file, &mut open, created, added.as_bytes()).is_some() {
+            if undo(file, open, created, added.as_bytes()).is_some() {
                 return why;
             }
             format!(
@@ -250,6 +265,23 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("Cmd+J"), "{error}");
         assert_eq!(fs::read_to_string(&file).unwrap(), changed_key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_sharing_the_file_cannot_keep_the_settings_locked() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("init.lua");
+        let writer = lock(fs::File::create(&file).unwrap()).unwrap();
+        let inherited = writer.0.try_clone().unwrap();
+        let other = OpenOptions::new().append(true).open(&file).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(writer);
+        drop(lock(other).unwrap());
+        drop(inherited);
     }
 
     #[test]
