@@ -103,9 +103,9 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
         let question = "Claude work has its own instructions. Use those of Claude first?\n\
                         A session that moves there works by other rules. Claude work has its own \
                         CLAUDE.md and 2 skills. With “Use them”, Vapor puts these aside in the \
-                        folder before-sharing and deletes nothing. What Claude Code learned there \
-                        about your projects stays there too, and sessions use what it learned on \
-                        Claude first.";
+                        folder before-sharing and deletes nothing. What Claude learned there about \
+                        your projects stays there too, and sessions use what it learned on Claude \
+                        first.";
         assert_eq!(asked[0], question);
         assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
         assert_eq!(bed.uses("claude:work").await, "undecided");
