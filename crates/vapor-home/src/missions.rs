@@ -575,11 +575,15 @@ impl Missions {
     /// how many there are and never on what they say, so nothing moves by itself.
     fn shown(&self, missions: &[&Mission], cx: &Cx) -> (usize, Vec<usize>) {
         let all = missions.len();
-        // Without a number, an open list has the rows of all the other parts.
-        let rest = if self.open() { cx.rows } else { 0 };
-        let room = usize::from(cx.room.unwrap_or(rest));
+        // The open list can have the rows of all the other parts. The details of one mission
+        // leave the others as they are, unless nobody says how many rows there are.
+        let (open, room) = match cx.room {
+            Some(room) => (self.open, room),
+            None => (self.open(), 0),
+        };
+        let room = usize::from(if open { room.max(cx.rows) } else { room });
         let each = if 2 * all <= room { 2 } else { 1 };
-        if self.open() || all <= room {
+        if open || all <= room {
             return (each, (0..all).collect());
         }
         if room < 2 {

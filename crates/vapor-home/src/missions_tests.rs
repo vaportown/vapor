@@ -335,6 +335,35 @@ fn a_title_is_whole_before_the_state_beside_it_is() {
     assert_eq!(row(48), "Translate the help pages into nine…    Thu 10a");
 }
 
+/// Right shows more of one mission, and no other row moves or comes for that.
+#[test]
+fn the_details_leave_the_other_rows_as_they_are() {
+    for (home, rows) in [(home(), 3), (home(), 6), (many(30), 4)] {
+        let cx = tall(48, rows);
+        let mut part = entered(&home, &cx);
+        press_in(&mut part, &home, &cx, &[Code::Down]);
+        let before = part.lines(&home, &cx);
+        press_in(&mut part, &home, &cx, &[Code::Right]);
+        let after = part.lines(&home, &cx);
+        assert!(after.len() > before.len() && part.open());
+        let others = |lines: &[Line]| {
+            let at = at(&part, &home, &cx);
+            let lines = lines.iter().filter(|line| line.key != at);
+            lines.map(Line::text).collect::<Vec<_>>()
+        };
+        assert_eq!(others(&after), others(&before));
+        // Down goes on to the next row, as it does without the details.
+        press_in(&mut part, &home, &cx, &[Code::Down]);
+        assert!(!part.open());
+    }
+    // Where nobody says how many rows there are, all of them show.
+    let home = many(30);
+    let mut part = entered(&home, &tall(48, 4));
+    press_in(&mut part, &home, &tall(48, 4), &[Code::Right]);
+    let shown = part.lines(&home, &cx(48));
+    assert!(shown.iter().any(|line| line.key == "m29"));
+}
+
 #[test]
 fn the_details_take_the_words_and_leave_the_bar_where_it_is() {
     let mut home = home();
@@ -360,7 +389,7 @@ fn the_details_take_the_words_and_leave_the_bar_where_it_is() {
     assert!(shown.starts_with(start), "{shown}");
 }
 
-/// In a small pane, an open list gets the rows of all the other parts.
+/// It gets the rows of all the other parts when it needs them.
 #[test]
 fn an_open_list_has_two_rows_for_each_where_they_fit() {
     let home = home();
@@ -374,9 +403,10 @@ fn an_open_list_has_two_rows_for_each_where_they_fit() {
     assert_eq!(rows(&part, &cx), 6 + 2);
     cx.rows = 5;
     assert_eq!(rows(&part, &cx), 3 + 2);
-    // Where the closed list has a number, the open one keeps its form.
-    (cx.room, cx.rows) = (Some(3), 40);
-    assert_eq!(rows(&part, &cx), 3 + 2);
+    // The closed list has less room than that.
+    (cx.room, cx.rows) = (Some(3), 6);
+    assert_eq!(rows(&part, &cx), 6 + 2);
+    assert_eq!(rows(&Missions::default(), &cx), 3);
     // A page is as many missions as fit on one.
     let home = many(30);
     for (room, page) in [(30, 10), (60, 5)] {
@@ -825,6 +855,7 @@ fn the_bottom_row_leaves_out_a_title_that_the_highlighted_row_has_whole() {
     assert_eq!(two(&part, &home, 48), format!("{title}  ↵"));
     assert_eq!(two(&part, &home, 33), "Translate the help pages into…  ↵");
     // An archived mission has one row.
+    part.tap(&Tap("archived".into()), &home, &tall(48, 6));
     part.tap(&Tap("mission gone".into()), &home, &tall(48, 6));
     assert!(two(&part, &home, 60).starts_with("Last year · /src/vapor"));
 }
