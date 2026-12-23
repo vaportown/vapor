@@ -179,6 +179,13 @@ impl Menus {
             }
             confirmed = Some((asked, took.pressed));
         }
+        // The wrapper says what came of an answer before it shows another menu. One that is
+        // still open then never reached it, and must not keep the next answer out.
+        if let Some(menu) = &report.menu
+            && let Some(lost) = known.asked.take_if(|asked| asked.answer.id < menu.id)
+        {
+            let _ = lost.done.send(false);
+        }
         known.menu = report.menu;
         known.report = number;
         sessions.retain(|_, w| w.menu.is_some() || w.asked.is_some() || w.settles());
@@ -528,12 +535,12 @@ mod tests {
         for collected in [false, true] {
             let menus = Menus::default();
             let (number, _) = menus.take("t", 7, says(menu(1, "Run rm -rf build"), None));
-            let began = Instant::now();
-            let early = menus.press("t", &shown_id(&menus), true);
+            let (began, seen) = (Instant::now(), shown_id(&menus));
+            let early = menus.press("t", &seen, true);
             let late = async {
                 tokio::task::yield_now().await;
                 if collected {
-                    // It got lost on its way, so the wrapper never says what came of it.
+                    // It got lost on its way: the wrapper hung up when its menu changed.
                     assert!(answer(menus.reply("t", number)).is_some());
                 }
                 let (number, _) = menus.take("t", 7, says(menu(2, "Run rm -rf /srv"), None));
@@ -553,13 +560,9 @@ mod tests {
                 assert_eq!(delivered, Delivery::Pressed, "collected: {collected}");
             };
             let (early, ()) = tokio::join!(early, late);
-            if collected {
-                assert_eq!(early, Delivery::Unknown);
-            } else {
-                // Nobody waits for the refusal, and it can't come in the middle of the next one.
-                assert_eq!(early, Delivery::NotPressed);
-                assert_eq!(began.elapsed(), Duration::ZERO);
-            }
+            // The refusal comes at once, so that nobody takes it for one of the next answer.
+            assert_eq!(early, Delivery::NotPressed);
+            assert_eq!(began.elapsed(), Duration::ZERO);
         }
     }
 
