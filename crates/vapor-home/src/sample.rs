@@ -50,6 +50,34 @@ pub fn busy() -> Home {
     }
 }
 
+/// The busy day with this many sessions in Rex, each with what it did last.
+pub fn many(count: usize) -> Home {
+    let mut home = busy();
+    let own = |session: &&Session| {
+        session.mission.is_none() && matches!(session.place, Place::Rex { .. })
+    };
+    let own: Vec<Session> = home.sessions.iter().filter(own).cloned().collect();
+    for (n, from) in (own.len()..count).zip(own.iter().cycle()) {
+        let id = format!("more-{n}");
+        if let Some(recent) = home.recent(&from.id).cloned() {
+            home.recent.push(Recent {
+                session: id.clone(),
+                ..recent
+            });
+        }
+        let state = match from.state {
+            SessionState::NeedsYou => SessionState::Working,
+            state => state,
+        };
+        home.sessions.push(Session {
+            id,
+            state,
+            ..from.clone()
+        });
+    }
+    home
+}
+
 /// The busy day as it can be, too: titles and answers that don't fit, sessions that have said
 /// nothing yet, and letters that take two cells.
 pub fn rough() -> Home {
@@ -650,5 +678,8 @@ mod tests {
             assert!(home.recent(&session.id).is_some(), "{}", session.title);
         }
         assert_eq!(first_run().usage.outlook, Outlook::NotSetUp);
+        let more = many(40);
+        assert_eq!(more.sessions.len(), home.sessions.len() + 40 - 12);
+        assert_eq!(more.recent.len(), home.recent.len() + 40 - 12);
     }
 }
