@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use vapor_core::find::Text;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
-    Chapter, Home, LineKind, Moment, MomentKind, Need, NeedKind, Recent, Secs, Session,
+    Chapter, Family, Home, LineKind, Moment, MomentKind, Need, NeedKind, Recent, Secs, Session,
     SessionState,
 };
 
@@ -624,12 +624,19 @@ pub(crate) fn folder(path: &str) -> String {
 pub(crate) fn facts(session: &Session, home: &Home, width: usize) -> Vec<Line> {
     let mut logins = home.usage.logins.iter();
     let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
-    let login = login.map(|login| match login.windows.first() {
-        Some(window) => format!("{} {}% left", login.name, window.left),
+    let limit = |only: Option<Family>| {
+        let mut limits = login?.windows.iter();
+        limits.find(|limit| limit.only == only)
+    };
+    let name = login.map(|login| match limit(None) {
+        Some(limit) => format!("{} {}% left", login.name, limit.left),
         None => login.name.clone(),
     });
+    // A model can have a week of its own, and that can end before the login's does.
+    let own = session.family.and_then(|family| limit(Some(family)));
+    let own = own.map(|limit| format!("{} {}% left", limit.name, limit.left));
     let place = [Some(folder(&session.folder)), session.branch.clone()];
-    let facts = [Some(model(session)), login].into_iter().chain(place);
+    let facts = [Some(model(session)), name, own].into_iter().chain(place);
     in_rows(facts.flatten(), width)
 }
 

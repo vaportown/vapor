@@ -625,6 +625,16 @@ fn the_facts_name_the_login_and_what_it_has_left() {
         "fix-upload-lock",
     ];
     assert_eq!(rows(&home, 45), narrow);
+    // This model has a week of its own, and nothing of it is left.
+    let fable = Session {
+        family: Some(Family::Fable),
+        ..session.clone()
+    };
+    let own = [
+        "Fable high   Claude B 43% left   Fable week 0% left   /src/vapor",
+        "fix-upload-lock",
+    ];
+    assert_eq!(text(&facts(&fable, &home, 79)), own);
     // Nothing has read its usage yet.
     for login in &mut home.usage.logins {
         login.windows.clear();
