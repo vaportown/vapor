@@ -429,7 +429,7 @@ class Client:
         self.helpers, self.shell, self.held_back, self.whose, self.reports, self.reported = [], None, False, None, False, ""
         self.code, self.size = None, None
         self.hook, self.unheard, self.slow = None, [], 0
-        self.refusal, self.closed = "", 0
+        self.refusal, self.closed, self.drawn = "", 0, (None, 0)
         self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
         self.columns, self.moves, self.framed = [], True, False
         if NAME == "claude" and not self.old:
@@ -1218,6 +1218,8 @@ class Client:
                 chosen(answer)
             return
         if self.menu:
+            if NAME == "claude" and k == "enter" and time.time() < self.drawn[1] + 0.15:
+                return note("key too early", key=k)  # Claude Code 2.1.357 loses it. Nobody has measured the other keys yet.
             n = len(self.choices())
             if k in ("up", "down"):
                 self.pointer = (self.pointer + (1 if k == "down" else -1)) % n
@@ -1361,6 +1363,8 @@ class Client:
             while self.code is None:
                 self.tell()
                 self.draw()
+                if self.menu is not self.drawn[0]:
+                    self.drawn = self.menu, time.time()
                 if self.whole is not None and not asked:
                     asked = True
                     self.ask_terminal()

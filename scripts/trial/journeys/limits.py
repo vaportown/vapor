@@ -6,6 +6,8 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
+from pathlib import Path
 
 from home import comes, until
 from journeys import journey
@@ -162,6 +164,70 @@ def four_panes(home):
     me.picture("after")
     home.front("It is done.", picture="continued")
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
+
+
+@journey("limit.other-client", "limit.switch", "limit.safe", limit=300, new=True)
+def five_to_codex(home):
+    """Every login of Claude is used up, and three of Codex have little room. Five sessions reach the limit together. Nobody touches a key, and
+    each goes on in Codex once, with what it did. Then the login that most of them came to is used up, and those go on with another one."""
+    home.login("codex", week=93, week_resets=60)
+    claudes(home, "ben", "cem", week=95, week_resets=108, more={"week": 100, "week_resets": 107})
+    for name, week in (("dan", 88), ("eva", 90)):
+        folder = home.login("codex", f"{name}@example.com", f".codex-{name}", week=week, week_resets=60)
+        home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(folder), "--email", f"{name}@example.com")
+    names = ["Sort the photos", "Name the parts", "Test the door", "Fix the upload", "Draw the map"]
+    helps = {names[0]: [["helpers", [["Check part 1", 11], ["Check part 2", 14]], "sleep 600"]], names[1]: [["helpers", [], "sleep 600"]]}
+    home.plan(**{"handoff bundle": [["work", 900]], "ontinu": [["work", 3], ["say", "It is done."]],
+                 **{name: [["work", 1], ["say", f"{name}: the first half is done."], *helps.get(name, []), ["work", 900]] for name in names}})
+    me = home.screen()
+    for name in names:
+        home.start_session(name, "opus", "max")
+    until(lambda: len([r for r in home.calls("step") if r["step"] == "say"]) == 5, "not all five are at work")
+    time.sleep(3)
+    old = {c["session"]: c for c in home.clients()}
+    for name in names:
+        home.tell(name, "steps", steps=[["limit", "week", 108 * 3600]])
+    since = time.time()
+
+    def there(*without):
+        """The five sessions, when each has a client of Codex on a login with room that has heard what to do."""
+        told, now = {r["pid"] for r in home.calls("prompt")}, home.clients()
+        ready = [c for c in now if c["client"] == "codex" and c["login"] not in without and c["pid"] in told]
+        return {c["session"]: c for c in now} if len(now) == len(ready) == 5 else None
+
+    def stand():
+        return [(c["client"], c["login"], c["state"], (c["first"] or "")[:20]) for c in home.clients()]
+    new = until(there, lambda: f"not all five go on in Codex: {stand()}", 100)
+    home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in home.calls("prompt")[5:]), "with", *(c["login"] for c in new.values()))
+    home.check(new.keys() == old.keys(), "a session was lost, or a new one came")
+    for session, c in new.items():
+        name = old[session]["first"]
+        prompt = next(r["prompt"] for r in home.calls("prompt") if r["pid"] == c["pid"])
+        given = Path(re.search(r"/[^\s\"']+/handoffs/[\w-]+\.json", prompt)[0]).read_text()
+        home.check(f"{name}: the first half is done." in given, f"“{name}” goes on without its work")
+        home.check(not any(f"{other}: the" in given for other in names if other != name), f"“{name}” has the work of another session")
+        home.check(c["model"] == "gpt-6.2-astra" and "max" in " ".join(c["args"]), f"“{name}” is weaker: {c['model']} {c['args']}")
+    me.picture("in-codex")
+    home.check("NEEDS YOU" not in me.text(), "the person is asked for something")
+    me.tap(names[0])
+    home.front("Continued in Codex", picture="continued")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 10, 6), f"{len(home.calls('prompt')) - 5} texts for five sessions")
+
+    full = Counter(c["login"] for c in new.values()).most_common(1)[0][0]
+    gone = {session: c for session, c in new.items() if c["login"] == full}
+    for c in gone.values():
+        home.tell(c["pid"], "steps", steps=[["limit", "week", 60 * 3600]])
+    since = time.time()
+    last = until(lambda: there(full), lambda: f"{full} is used up, and not all go on with another login: {stand()}", 100)
+    home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in home.calls("prompt")[10:]), "with", *(last[session]["login"] for session in gone))
+    for session, c in new.items():
+        home.check(last[session]["id"] == c["id"], f"“{old[session]['first']}” goes on with another conversation")
+        if session not in gone:
+            home.check(last[session]["pid"] == c["pid"], f"“{old[session]['first']}” moved, although its login has room")
+            home.tell(c["pid"], "steps", steps=[["say", "It is done."]])
+    me.sees("5 done", within=60)
+    me.picture("after")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 10 + len(gone), 6), f"{len(home.calls('prompt')) - 10} texts for {len(gone)} sessions")
 
 
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True, classic=True)
