@@ -1198,7 +1198,7 @@ pub struct AttachTaskRequest {
     pub native_session_id: Option<String>,
 }
 
-/// Response payload for `POST /v1/tasks/{id}/focus`.
+/// Response payload for `POST /v1/tasks/{id}/focus-pane`.
 ///
 /// The daemon makes the task's tab the active one of its Rex session and focuses its block.
 /// Bringing the Rex app forward on that session is the caller's part whenever
@@ -1218,12 +1218,6 @@ pub struct FocusTaskResponse {
     /// The session's label in Rex, when the session was found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rex_session_label: Option<String>,
-}
-
-/// Response payload for `DELETE /v1/tasks/{id}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DismissTaskResponse {
-    pub dismissed: bool,
 }
 
 /// Known project directory discovered under `~/src` or active Rex sessions (`GET /v1/projects`).
