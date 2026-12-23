@@ -160,6 +160,7 @@ const MAX_MOVES: u32 = 4;
 const MOVE_FAILED: &str = "Vapor could not reach the approving choice.";
 const SESSION_DISABLED: &str = "Vapor Approve was switched off for this session.";
 const MENU_INPUT: &str = "You used this menu. Choose an answer in the terminal.";
+const PART_OFF_SCREEN: &str = "Part of the request is off the screen. Review it in the session.";
 
 /// Let a split redraw finish without applying the folder-trust menu's pacing to
 /// a permission request that has already been read and judged.
@@ -203,6 +204,13 @@ enum Phase {
     /// A person used the menu at this instant. Wait briefly for the
     /// client to move on before asking them to finish the choice.
     PersonTook(Instant),
+}
+
+impl Phase {
+    /// Vapor is still deciding, and has written no answer.
+    const fn reviewing(self) -> bool {
+        matches!(self, Self::Checking | Self::Judging | Self::Approving)
+    }
 }
 
 /// Only a different readable action or the client resuming its work
@@ -284,11 +292,17 @@ struct Pending {
     checking: Option<readings::Flight>,
     deferred: Option<DeferredPrompt>,
     confirmation: Confirmation,
+    /// What the person read about a request before more of it could be seen.
+    said: Option<&'static str>,
 }
 
 /// A clipped frame or a different set of choices cannot prove that the
-/// client moved on. Only a readable, distinct action can replace the menu.
+/// client moved on. Only a distinct action can replace the menu: a readable
+/// one, or one with rows that the other request doesn't have.
 fn shows_new_action(prior: &ApprovalRequest, shown: &ApprovalRequest) -> bool {
+    if prior.part.is_some() || shown.part.is_some() {
+        return !prior.could_be(shown);
+    }
     if shown.unclear.is_some() {
         return false;
     }
@@ -315,6 +329,11 @@ fn shows_new_action(prior: &ApprovalRequest, shown: &ApprovalRequest) -> bool {
                 .readings
                 .iter()
                 .all(|text| shown.readings.binary_search(text).is_err()))
+}
+
+/// Whether the client's next write can show more of this request.
+fn can_show_more(request: &ApprovalRequest) -> bool {
+    request.part.is_some() || request.display_limit().is_some()
 }
 
 /// What the terminal proves about the permission request on this pass.
@@ -712,10 +731,7 @@ impl Approver {
         now_secs: u64,
     ) -> Option<ApprovalRecord> {
         let pending = self.current.as_mut()?;
-        if !matches!(
-            pending.phase,
-            Phase::Checking | Phase::Judging | Phase::Approving | Phase::Replacing(_)
-        ) {
+        if !pending.phase.reviewing() && !matches!(pending.phase, Phase::Replacing(_)) {
             return None;
         }
         pending.stop_review();
@@ -1186,7 +1202,7 @@ impl Approver {
         // pointer or repainting the clip cannot postpone the handoff.
         let age = now.saturating_duration_since(since);
         let elapsed = match &frame {
-            Some(next) if next.request.display_limit().is_some() && request.unclear.is_some() => {
+            Some(next) if can_show_more(&next.request) && request.unclear.is_some() => {
                 age.max(visible_for)
             }
             _ => visible_for,
@@ -1198,14 +1214,31 @@ impl Approver {
             && age >= self.pace.answer_grace;
         let settling = !wait.is_zero() && !overdue;
         // Keep the input boundary through a clipped intermediate frame.
-        // With no pending request, a lasting clip needs its own handoff.
+        // With no pending request, or with another one, a lasting clip
+        // needs its own handoff.
         if let Some(next) = frame
             && request.unclear.is_some()
-            && (self.current.is_some() || settling)
+            && (settling
+                || self
+                    .current
+                    .as_ref()
+                    .is_some_and(|pending| !shows_new_action(&pending.request, request)))
         {
-            if self.current.is_none() {
+            if settling {
                 next.reread_at = Some(now + wait);
             }
+            step.records.extend(self.incomplete(now, now_secs));
+            return step;
+        }
+        // The end of a menu can be one write of its redraw. It stops the
+        // review only when it stays.
+        if settling
+            && request.part.is_some()
+            && let Some(pending) = self.current.as_mut()
+            && pending.phase.reviewing()
+            && pending.request.could_be(request)
+        {
+            pending.reread_at = Some(now + wait);
             step.records.extend(self.incomplete(now, now_secs));
             return step;
         }
@@ -1217,7 +1250,7 @@ impl Approver {
             // The first frame can show a display limit that the next write
             // removes. Give it the same short window as a replacement. Only
             // the complete request can start a review.
-            let first_clip = request.display_limit().is_some() && self.handles_requests();
+            let first_clip = can_show_more(request) && self.handles_requests();
             // A competing menu can be a single write of a larger redraw.
             // Retire any unsent verdict immediately, but keep evidence of an
             // earlier write until a replacement has stayed on screen.
@@ -1247,10 +1280,7 @@ impl Approver {
                     }
                 }
                 if let Some(pending) = self.current.as_mut()
-                    && matches!(
-                        pending.phase,
-                        Phase::Checking | Phase::Judging | Phase::Approving
-                    )
+                    && pending.phase.reviewing()
                 {
                     pending.stop_review();
                     pending.phase = Phase::Replacing(now);
@@ -1323,12 +1353,10 @@ impl Approver {
             ));
             return step;
         }
-        if matches!(
-            pending.phase,
-            Phase::Checking | Phase::Judging | Phase::Approving
-        ) && (pending.record.provider != provider
-            || &pending.record.account_id != account
-            || pending.record.cwd != facts.cwd)
+        if pending.phase.reviewing()
+            && (pending.record.provider != provider
+                || &pending.record.account_id != account
+                || pending.record.cwd != facts.cwd)
         {
             if let Some(record) = self.leave_to_person(
                 ReviewCause::Unreadable,
@@ -1349,10 +1377,9 @@ impl Approver {
             if pending.request.same_menu(request) {
                 pending.request = request.clone();
                 pending.reading_since = now;
-            } else if matches!(
-                pending.phase,
-                Phase::Checking | Phase::Judging | Phase::Approving
-            ) {
+            } else if pending.request.part.is_some() {
+                pending.show_more(request);
+            } else if pending.phase.reviewing() {
                 if let Some(record) = self.leave_to_person(
                     ReviewCause::Unreadable,
                     "The request or approving choice changed. Choose an answer in the terminal.",
@@ -1524,7 +1551,7 @@ impl Approver {
             provider,
             account_id: account.clone(),
             kind,
-            summary: redact_secrets(&request.summary),
+            summary: recorded(&request),
             client_reason: request.reason.as_deref().map(redact_secrets),
             cwd: facts.cwd.clone(),
             state: ApprovalState::Reviewing,
@@ -1617,6 +1644,7 @@ impl Approver {
             checking: None,
             deferred: None,
             confirmation: Confirmation::NotOffered,
+            said: None,
         };
         let mut judge = None;
         if phase == Phase::Checking && !readings::large(&pending.request) {
@@ -1689,6 +1717,21 @@ impl Approver {
 }
 
 impl Pending {
+    /// The pane shows more of a request that was cut off. The person has one item for it,
+    /// and that keeps its words.
+    fn show_more(&mut self, request: &ApprovalRequest) {
+        let seen =
+            |request: &ApprovalRequest| request.part.as_ref().map_or(usize::MAX, String::len);
+        if seen(request) <= seen(&self.request) {
+            return;
+        }
+        self.said = Some(self.notice());
+        self.request = request.clone();
+        self.record.kind = action_kind(request.kind);
+        self.record.summary = recorded(request);
+        self.record.client_reason = request.reason.as_deref().map(redact_secrets);
+    }
+
     /// What the person hears about a request that is left to them. Without a review there is
     /// nothing to say.
     fn asked(&self) -> answers::Asked<'_> {
@@ -1703,6 +1746,9 @@ impl Pending {
     }
 
     fn notice(&self) -> &'static str {
+        if let Some(said) = self.said {
+            return said;
+        }
         match self.cause {
             Some(ReviewCause::Unreadable) => match self.request.display_limit() {
                 Some(DisplayLimit::WrappedCommand) => {
@@ -1711,6 +1757,7 @@ impl Pending {
                 Some(DisplayLimit::HiddenLines) => {
                     "Codex hid part of the request. Review it in the session."
                 }
+                Some(DisplayLimit::OffScreen) => PART_OFF_SCREEN,
                 None => "Vapor could not verify the request. Review it in the session.",
             },
             Some(ReviewCause::JudgeTimeout) => "Review timed out. Decide in the session.",
@@ -1724,6 +1771,7 @@ impl Pending {
             }
             Some(ReviewCause::JudgeAsked) => "The reviewer asked you to decide. Check the session.",
             Some(ReviewCause::ReviewOnly) => "Review only. Decide in the session.",
+            _ if self.request.display_limit() == Some(DisplayLimit::OffScreen) => PART_OFF_SCREEN,
             _ if self.request.shortcut.is_some() => "Waiting for you to approve a subagent action",
             _ => match self.request.kind {
                 ApprovalKind::Command => "Waiting for you to approve a command",
@@ -1944,6 +1992,15 @@ fn settled(
     record
 }
 
+/// What the records say that the client asked for. The rows that can be seen of a request
+/// without its start stay out of them: they can hold a secret without its name.
+fn recorded(request: &ApprovalRequest) -> String {
+    if request.only_its_end() {
+        return "Part of the request was off the screen.".into();
+    }
+    redact_secrets(&request.summary)
+}
+
 const fn action_kind(kind: ApprovalKind) -> ApprovalActionKind {
     match kind {
         ApprovalKind::Command => ApprovalActionKind::Command,
@@ -2000,6 +2057,7 @@ mod tests {
             readings: Vec::new(),
             shortcut: None,
             shown: None,
+            part: None,
         }
     }
 
@@ -3730,6 +3788,155 @@ mod tests {
             assert!(held.judge.is_none() && held.keys.is_none());
             assert_eq!(held.records.last().unwrap().state, ApprovalState::Escalated);
             assert!(rig.approver.waiting_on_person().is_some());
+        }
+    }
+
+    const CLIENTS: [VtProvider; 3] = [
+        VtProvider::ClaudeCode,
+        VtProvider::Codex,
+        VtProvider::Antigravity,
+    ];
+
+    /// What a pane `rows` high shows of a request to delete `files` files.
+    fn tall(provider: VtProvider, files: usize, rows: usize) -> ApprovalRequest {
+        let mut screen = vapor_vt::VtScreen::new(rows, 80, 0);
+        screen.feed(vapor_vt::samples::command_request(provider, files).as_bytes());
+        vapor_vt::read_approval_request(provider, &screen).unwrap()
+    }
+
+    // Regression: Vapor read nothing of a request that didn't fit, so nobody learned that
+    // the session waited.
+    // [queue.unsure]
+    #[test]
+    fn a_request_taller_than_its_pane_is_one_item_while_the_pane_changes() {
+        for provider in CLIENTS {
+            let [part, more, whole] = [24, 40, 120].map(|rows| tall(provider, 80, rows));
+            for mode in [ApprovalMode::Auto, ApprovalMode::Off] {
+                let mut rig = Rig::new(mode);
+                let mut opened = rig.frame(0, Some(&part), 0);
+                if mode == ApprovalMode::Auto {
+                    // The client's next write can still show the rest.
+                    assert_eq!(opened, ApproverStep::default());
+                    assert_eq!(rig.approver.notice(), None);
+                    opened = rig.frame(15, Some(&part), 15);
+                }
+                assert!(opened.judge.is_none() && opened.keys.is_none());
+                let record = opened.records.last().unwrap();
+                assert_eq!(record.state, ApprovalState::Escalated);
+                // The rows that can be seen may hold a secret without its name.
+                assert_eq!(record.summary, "Part of the request was off the screen.");
+                let notice = rig.approver.notice();
+                assert_eq!(rig.approver.waiting_message(), Some(PART_OFF_SCREEN));
+
+                // One item with the same words. It has answers while the pane shows all.
+                for (ms, shown, answers) in [
+                    (1_000, &part, false),
+                    (2_000, &more, false),
+                    (3_000, &whole, true),
+                    (4_000, &part, false),
+                    (5_000, &whole, true),
+                ] {
+                    for quiet in [0, 15, 500] {
+                        let step = rig.frame(ms + quiet, Some(shown), quiet);
+                        assert_eq!(step, ApproverStep::default());
+                        let frame = ApprovalFrame::Visible(shown, Duration::from_millis(quiet));
+                        let key = rig.approver.person_key(|| Some(0), frame, true, &rig.modes);
+                        assert_eq!(key, None);
+                        assert_eq!(rig.approver.notice(), notice);
+                    }
+                    assert_eq!(rig.approver.offered_menu().is_some(), answers, "{ms} ms");
+                }
+
+                rig.prompt = true;
+                let done = rig.at(9_000, None, None).records;
+                assert_eq!(done.len(), 1);
+                assert_eq!(done[0].approval_id, record.approval_id);
+                assert_eq!(done[0].summary, whole.summary);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_with_only_the_end_of_a_menu_stops_a_review_when_it_stays() {
+        for provider in CLIENTS {
+            let [part, whole] = [24, 120].map(|rows| tall(provider, 30, rows));
+            for stays in [false, true] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                let id = rig.frame(0, Some(&whole), 0).judge.unwrap().0;
+                for (ms, quiet) in [(100, 0), (114, 14)] {
+                    let step = rig.frame(ms, Some(&part), quiet);
+                    assert_eq!(step, ApproverStep::default());
+                }
+                approve(&mut rig, &id);
+                if stays {
+                    let held = rig.frame(115, Some(&part), 15);
+                    assert!(held.keys.is_none());
+                    assert_eq!(held.records[0].state, ApprovalState::Escalated);
+                    let cause = rig.approver.review_cause(&id);
+                    assert_eq!(cause, Some(ReviewCause::Unreadable));
+                    assert!(rig.frame(200, Some(&whole), 85).keys.is_none());
+                } else {
+                    assert!(rig.frame(115, Some(&whole), 0).keys.is_none());
+                    assert_eq!(rig.frame(130, Some(&whole), 15).keys, Some(&b"\r"[..]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn another_request_with_only_its_end_in_view_gets_its_own_item() {
+        for provider in CLIENTS {
+            let next = tall(provider, 80, 24);
+            for answered in [false, true] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                let first = if answered {
+                    let menu = tall(provider, 30, 120);
+                    let id = rig.at(0, Some(&menu), None).judge.unwrap().0;
+                    approve(&mut rig, &id);
+                    assert!(rig.at(20, Some(&menu), None).keys.is_some());
+                    id
+                } else {
+                    let step = rig.at(0, Some(&tall(provider, 30, 24)), None);
+                    step.records[1].approval_id.clone()
+                };
+                let settling = rig.frame(100, Some(&next), 0);
+                assert_eq!(settling, ApproverStep::default());
+                let step = rig.frame(115, Some(&next), 15);
+                assert!(step.judge.is_none() && step.keys.is_none());
+                let [done, _, open] = &step.records[..] else {
+                    panic!("{:?}", step.records)
+                };
+                assert_eq!(done.approval_id, first);
+                let state = if answered {
+                    ApprovalState::Approved
+                } else {
+                    ApprovalState::Withdrawn
+                };
+                assert_eq!(done.state, state);
+                assert_ne!(open.approval_id, first);
+                assert_eq!(open.state, ApprovalState::Escalated);
+                assert_eq!(rig.approver.waiting_message(), Some(PART_OFF_SCREEN));
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_frame_without_the_whole_layout_gets_one_chance_to_finish() {
+        let menu = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL;
+        let rule = "╌".repeat(40);
+        let half = menu.replace(&format!("{rule}\r\n Do you"), " Do you");
+        let (half, whole) = (read_claude_command(&half), read_claude_command(menu));
+        assert!(half.part.is_some() && half.display_limit().is_none());
+        for stays in [false, true] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            assert_eq!(rig.frame(0, Some(&half), 0), ApproverStep::default());
+            if stays {
+                let held = rig.frame(15, Some(&half), 15);
+                assert_eq!(held.records[1].state, ApprovalState::Escalated);
+                assert!(rig.approver.waiting_message().is_some());
+            } else {
+                assert!(rig.frame(14, Some(&whole), 0).judge.is_some());
+            }
         }
     }
 
