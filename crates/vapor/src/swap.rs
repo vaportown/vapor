@@ -12902,7 +12902,7 @@ mod tests {
         [first, works_in]: [&Path; 2],
         root: Option<&Path>,
         said: &[(ProviderKind, &Path, bool)],
-    ) -> (bool, Option<LeftToPerson>) {
+    ) -> (bool, Option<crate::autopilot::LeftToPerson>) {
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let logins = tempfile::tempdir().unwrap();
         let store = LocalPoolStore::in_memory();
