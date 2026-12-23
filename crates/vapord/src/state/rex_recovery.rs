@@ -286,7 +286,7 @@ fn reopen(
     task.pid = Some(req.pid);
     task.attention = None;
     task.state = TaskState::Launching;
-    task.headline = "Reopening in Rex".into();
+    task.headline = crate::tasks::REOPENING.into();
     // Manual resume looks for an owner under this same lock. A fast claim
     // may precede the first native ID report or the sweep that records it.
     crate::tasks::note_conversation(task, task.provider, account, Some(conversation));

@@ -331,9 +331,9 @@ fn the_next_start_shows_the_last_screen_before_the_daemon_says_anything() {
     let folder = tempfile::tempdir().unwrap();
     let saved = folder.path().join("screen.json");
     let mut window = Window::open("busy", 80, 30, Some(&saved));
-    window.until_shown("missions active");
+    window.until_shown("5 active");
     window.press(b"@sol Fix the login");
-    window.until_shown("Codex  Sol");
+    window.until_shown("Codex · Sol");
     window.until_shown("Fix the login");
     // What Rex sends when the person closes the tab.
     window.signal("-HUP");
@@ -341,12 +341,11 @@ fn the_next_start_shows_the_last_screen_before_the_daemon_says_anything() {
     let mut window = Window::open("silent", 80, 30, Some(&saved));
     window.until("a frame", |w| w.frames() > 0);
     let shown = window.screen.visible_lines().join("\n");
-    let missions = "5 missions active";
     for words in [
         "Fix the login",
-        "Codex  Sol",
-        "9 working / 3 done",
-        missions,
+        "Codex · Sol",
+        "9 working · 3 done",
+        "5 active",
     ] {
         assert!(shown.contains(words), "{shown}");
     }
@@ -381,7 +380,7 @@ fn each_key_costs_one_small_frame_and_nothing_else_is_written() {
 /// Leave the same first picture for every start we time.
 fn keep_screen(role: &str, cols: u16, rows: u16, path: &Path) {
     let mut window = Window::open(role, cols, rows, Some(path));
-    window.until_shown("missions active");
+    window.until_shown("5 active");
     window.signal("-TERM");
     window.end();
 }
@@ -407,7 +406,7 @@ fn the_waiting_command_returns_after_the_terminal_questions_without_a_key() {
     screen.feed(first.as_bytes());
     let kept = screen.visible_lines().join("\n");
     assert!(
-        kept.contains("missions active") && !kept.contains(COMMAND),
+        kept.contains("5 active") && !kept.contains(COMMAND),
         "{kept}"
     );
     screen.feed(second.as_bytes());

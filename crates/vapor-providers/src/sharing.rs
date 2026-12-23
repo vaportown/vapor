@@ -107,7 +107,7 @@ pub struct Own {
     pub names: Vec<String>,
     /// Whether some of them tell the agent how to work, and not only which tools it has.
     pub instructions: bool,
-    /// Whether Claude Code wrote down what it learned in this login.
+    /// Whether Claude Code learned something here that the first login's notes lack.
     pub memory: bool,
 }
 
@@ -122,19 +122,11 @@ impl Own {
 ///
 /// `rows` are the logins on this computer without the one that asks.
 pub fn source(rows: &[AccountRecord], client: ProviderKind, home: &Path) -> Option<PathBuf> {
-    let usual = home.join(match client {
-        ProviderKind::Claude => ".claude",
-        ProviderKind::Codex => ".codex",
-        ProviderKind::Antigravity => return None,
-    });
-    let made_by_vapor = home.join(".config/vapor/profiles");
+    let usual = usual_folder(client, home)?;
     let rows = rows.iter().filter(|row| row.provider == client);
-    let rows = rows.map(|row| {
-        let folder = match row.config_dir.as_deref() {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => usual.clone(),
-        };
-        (row.sharing(), same_folder(&folder, &usual), folder)
+    let rows = rows.filter_map(|row| {
+        let folder = folder(row, home)?;
+        Some((row.sharing(), same_folder(&folder, &usual), folder))
     });
     let rows: Vec<_> = rows.collect();
     // The person's instructions stay there when they take the first login out of Vapor.
@@ -146,11 +138,36 @@ pub fn source(rows: &[AccountRecord], client: ProviderKind, home: &Path) -> Opti
             Sharing::Separate => None,
             _ if is_usual => Some((0, usual.clone())),
             Sharing::With(from) if Path::new(from).is_dir() => Some((1, from.into())),
-            _ if folder.starts_with(&made_by_vapor) => Some((4, folder)),
+            _ if made_by_vapor(&folder, home) => Some((4, folder)),
             _ => Some((2, folder)),
         });
     let first = together.chain(left).min_by_key(|(rank, _)| *rank);
     first.map(|(_, folder)| folder)
+}
+
+fn usual_folder(client: ProviderKind, home: &Path) -> Option<PathBuf> {
+    match client {
+        ProviderKind::Claude => Some(home.join(".claude")),
+        ProviderKind::Codex => Some(home.join(".codex")),
+        ProviderKind::Antigravity => None,
+    }
+}
+
+/// Where the client of this login keeps its files.
+pub fn folder(login: &AccountRecord, home: &Path) -> Option<PathBuf> {
+    let usual = usual_folder(login.provider, home)?;
+    let own = login.config_dir.as_deref().filter(|dir| !dir.is_empty());
+    Some(own.map_or(usual, PathBuf::from))
+}
+
+/// Whether Vapor made this folder for a login that it added.
+pub fn made_by_vapor(folder: &Path, home: &Path) -> bool {
+    folder.starts_with(home.join(".config/vapor/profiles"))
+}
+
+/// Whether the login in `folder` uses the files of another one.
+pub fn is_shared(folder: &Path) -> bool {
+    is_folder(&folder.join(BEFORE))
 }
 
 /// Makes the login in `folder` use the instructions and tools of the one in `from`. What it has
@@ -180,7 +197,7 @@ pub fn refresh(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<(
         return Ok(());
     }
     let _lock = login.lock()?;
-    match login.shares() {
+    match is_shared(login.folder) {
         true => login.link_all(false),
         false => Ok(()),
     }
@@ -209,7 +226,7 @@ pub fn own(client: ProviderKind, folder: &Path, from: &Path) -> Own {
     };
     for place in login.places() {
         if place.starts_with(PLUGINS)
-            || login.usable(&place) != Some(true)
+            || matches!(login.usable(&place), Ok(false))
             || login.leads_there(&place)
             || !login.is_own(&place)
         {
@@ -251,10 +268,6 @@ impl<'a> Login<'a> {
     /// Whether there is nothing to link.
     fn is_same(&self) -> bool {
         self.client == ProviderKind::Antigravity || same_folder(self.folder, self.from)
-    }
-
-    fn shares(&self) -> bool {
-        is_folder(&self.folder.join(BEFORE))
     }
 
     /// Two programs must not move the same files at once. The lock is on the login's folder, so
@@ -346,10 +359,10 @@ impl<'a> Login<'a> {
         if above.any(|above| self.folder.join(above).is_symlink() && above != Path::new("")) {
             return Ok(());
         }
-        let Some(usable) = self.usable(place) else {
-            let say = format!("{} can't be read", there.display());
-            let unread = io::Error::new(io::ErrorKind::InvalidData, say);
-            return if everything { Err(unread) } else { Ok(()) };
+        let usable = match self.usable(place) {
+            Ok(usable) => usable,
+            Err(_) if !everything => return Ok(()),
+            Err(unread) => return Err(unread),
         };
         let ours = self.is_ours(place);
         let taken = !ours && is_there(&here);
@@ -392,26 +405,34 @@ impl<'a> Login<'a> {
         }
     }
 
-    /// Whether another login can use what the first one has at `place`. Settings that name an
-    /// account, a key, or another service stay with their login. `None` when they can't be
+    /// Whether both logins can have one thing at `place`. Settings of either that name an
+    /// account, a key, or another service stay with their login. An error when they can't be
     /// read, because somebody writes them right now or made a mistake in them.
-    fn usable(&self, place: &Path) -> Option<bool> {
+    fn usable(&self, place: &Path) -> io::Result<bool> {
         if !is_settings(place) {
-            return Some(true);
+            return Ok(true);
         }
-        let text = match fs::read_to_string(self.from.join(place)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(true),
-            Err(_) => return None,
-        };
-        if text.trim().is_empty() {
-            return Some(true);
+        for folder in [self.from, self.folder] {
+            let file = folder.join(place);
+            let text = match fs::read_to_string(&file) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => None,
+            };
+            let names_account = text.and_then(|text| match self.client {
+                _ if text.trim().is_empty() => Some(false),
+                ProviderKind::Claude => claude_names_account(&text),
+                _ => codex_names_account(&text),
+            });
+            let Some(names_account) = names_account else {
+                let say = format!("{} can't be read", file.display());
+                return Err(io::Error::new(io::ErrorKind::InvalidData, say));
+            };
+            if names_account {
+                return Ok(false);
+            }
         }
-        match self.client {
-            ProviderKind::Claude => claude_names_account(&text),
-            _ => codex_names_account(&text),
-        }
-        .map(|names_account| !names_account)
+        Ok(true)
     }
 
     /// Whether `place` has the link that [`share`] makes.
@@ -438,14 +459,14 @@ impl<'a> Login<'a> {
                 && fs::read_to_string(&here).is_ok_and(|text| says_nothing(self.client, &text)))
     }
 
-    /// Whether this login has files that Claude Code wrote for itself in some project.
+    /// Whether this login has a note of Claude Code about some project that the first one lacks
+    /// or has in other words.
     fn has_memory(&self) -> bool {
-        names(&self.folder.join("projects"))
-            .into_iter()
-            .any(|project| {
-                let place = Path::new("projects").join(project).join("memory");
-                !names(&self.folder.join(&place)).is_empty() && !self.leads_there(&place)
-            })
+        let mut projects = names(&self.folder.join("projects")).into_iter();
+        projects.any(|project| {
+            let place = Path::new("projects").join(project).join("memory");
+            !is_covered(&self.folder.join(&place), &self.from.join(&place), DEEPEST)
+        })
     }
 
     /// Moves what is at `place` to the first free name, so that nothing is overwritten.
@@ -469,7 +490,7 @@ impl<'a> Login<'a> {
         self.unlink_below(Path::new(""))?;
         self.bring_back(Path::new(""))?;
         // The Finder's file can keep the folder there, which says that the login shares.
-        match self.shares() {
+        match is_shared(self.folder) {
             true => self.put_aside(Path::new(BEFORE), WHILE),
             false => Ok(()),
         }
@@ -642,7 +663,7 @@ fn claude_names_account(text: &str) -> Option<bool> {
 }
 
 /// The same for Codex, in what counts at its start: the settings themselves and the profile that
-/// they choose.
+/// they choose. Its record of conversations stays with a login, too.
 fn codex_names_account(text: &str) -> Option<bool> {
     let settings = Document::parse(text).ok()?;
     let profile = settings.get("profile").and_then(Item::as_str);
@@ -652,7 +673,8 @@ fn codex_names_account(text: &str) -> Option<bool> {
         "chatgpt_base_url"
         | "forced_chatgpt_workspace_id"
         | "forced_login_method"
-        | "openai_base_url" => true,
+        | "openai_base_url"
+        | "sqlite_home" => true,
         "cli_auth_credentials_store" => value.as_str() != Some("file"),
         "model_provider" => value.as_str() != Some("openai"),
         // Codex would look for the file beside the other login's folder.

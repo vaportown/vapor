@@ -833,9 +833,15 @@ impl Desk {
         let turn = known.manager.turn.clone().filter(|t| t.id == turn)?;
         let dir = folder_of(&self.state).join("turns");
         let dir = dir.join(format!("{mission}-{}", turn.id));
-        let outcome = self
-            .ready(&mut known, &turn, &dir, clock, stop)
-            .map(|call| call?.run(Duration::from_secs(vapor_core::missions::TURN), &stopped));
+        let call = self.ready(&mut known, &turn, &dir, clock, stop);
+        let outcome = call.map(|call| {
+            let call = call?;
+            let client = call.provider;
+            let ran = call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped);
+            let key = format!("{}/{}", turn.id, clock.now);
+            crate::home::used::add_turn(&self.state, mission, &key, client, ran.used.as_deref());
+            ran.outcome
+        });
         let _ = std::fs::remove_dir_all(&dir);
         match outcome {
             Ok(outcome) => outcome,

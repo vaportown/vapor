@@ -25,12 +25,12 @@ const HELP: &str = "Read and act on what needs you on this host.
   vapor notification answer <id> (--choose <option>... | --reply <text> | --action <id>) [--seen <updated>]
   vapor notification resolve <id> [--reason withdrawn | expired | superseded | cleared]
 
-ls lists open records, newest first; --all adds resolved ones. status prints how
-many need you. ack marks a record seen; it stays open and still counts. snooze puts
-it after everything else until the time given. The first answer wins. If another
-client answers first, look for already_resolved_elsewhere and the recorded answer in
-resolution. --seen refuses an answer if the open record changed after the version you
-read.
+ls lists open records, newest first; --all adds resolved ones. In a session, it lists
+only that session's own. status prints how many need you. ack marks a record seen; it
+stays open and still counts. snooze puts it after everything else until the time given.
+The first answer wins. If another client answers first, look for
+already_resolved_elsewhere and the recorded answer in resolution. --seen refuses an
+answer if the open record changed after the version you read.
 A session's own token cannot answer. Answers print as JSON.";
 
 const ASK_HELP: &str = "Ask the person a question and wait for the answer.
@@ -145,7 +145,8 @@ fn duration(text: &str) -> Result<u64, String> {
     }
 }
 
-fn notification(args: &[String]) -> Result<Plan, String> {
+/// `own` is the session that this command runs in.
+fn notification(args: &[String], own: Option<&str>) -> Result<Plan, String> {
     let Some((verb, rest)) = args.split_first() else {
         return Ok(Plan::Help(HELP));
     };
@@ -169,7 +170,8 @@ fn notification(args: &[String]) -> Result<Plan, String> {
             if value(&flags, "--all").is_some() {
                 query.push("all=true".to_owned());
             }
-            if let Some(session) = value(&flags, "--session") {
+            let own = own.filter(|own| !own.trim().is_empty());
+            if let Some(session) = value(&flags, "--session").or(own) {
                 if !session
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
@@ -367,6 +369,29 @@ async fn serves(client: &VaporClient) -> Result<(), String> {
     })
 }
 
+/// Reads for whoever runs this command, up to `wait` seconds for an answer. The daemon shows a
+/// question to the session that asked it, by where this runs, and to the person, by the token.
+async fn read(client: &VaporClient, path: &str, wait: u64) -> Result<(u16, Vec<u8>), String> {
+    let limit = Duration::from_secs(wait + 10);
+    if crate::client::in_a_session() {
+        return client.v2_get(path, limit).await;
+    }
+    let mut token = crate::shared::token(client).await;
+    loop {
+        let bearer = token.as_deref().ok();
+        let reply = client.v2_send("GET", path, None, bearer, limit).await?;
+        if !matches!(reply.0, 401 | 403) {
+            return Ok(reply);
+        }
+        // Each daemon writes a new token when it starts.
+        let newest = crate::shared::token(client).await;
+        if newest == token {
+            return token.map(|_| reply);
+        }
+        token = newest;
+    }
+}
+
 async fn send(client: &VaporClient, path: &str, body: &Value) -> Result<Value, String> {
     let body = body.to_string();
     let wait = Duration::from_secs(10);
@@ -430,11 +455,11 @@ async fn wait_for_question(
     updated: Option<Timestamp>,
     limit: Option<u64>,
 ) -> Result<Value, String> {
-    let read = |wait: u64| async move {
+    let poll = |wait: u64| async move {
         let path = format!("/v2/notifications/{id}/answer?wait={wait}");
-        client.v2_get(&path, Duration::from_secs(wait + 10)).await
+        read(client, &path, wait).await
     };
-    settle(id, updated, limit, read)
+    settle(id, updated, limit, poll)
         .await
         .map_err(|err| match updated {
             Some(at) => format!(
@@ -512,7 +537,7 @@ async fn execute(plan: Plan) -> Result<i32, String> {
     serves(&client).await?;
     match plan {
         Plan::Read(path) => {
-            let (status, reply) = client.v2_get(&path, Duration::from_secs(10)).await?;
+            let (status, reply) = read(&client, &path, 0).await?;
             println!("{}", answer(status, &reply)?);
             Ok(0)
         }
@@ -553,7 +578,8 @@ fn ask_exit(settled: &Value) -> i32 {
 
 /// Runs `vapor notification ...` and returns the exit code.
 pub async fn run(args: &[String]) -> Result<i32, String> {
-    execute(notification(args)?).await
+    let own = std::env::var(crate::swap::SESSION_ID_ENV).ok();
+    execute(notification(args, own.as_deref())?).await
 }
 
 /// Runs `vapor ask ...` and returns the exit code.
@@ -575,6 +601,10 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn notification(args: &[String]) -> Result<Plan, String> {
+        super::notification(args, None)
     }
 
     fn write(plan: Plan) -> (String, Value) {

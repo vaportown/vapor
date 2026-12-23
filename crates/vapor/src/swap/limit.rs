@@ -243,7 +243,7 @@ impl FailureReader {
 
     fn parse_session_failure(&self, tail: &str) -> Option<TurnFailure> {
         let session = match self.provider {
-            ProviderKind::Claude => Some(self.claude_session()?.0),
+            ProviderKind::Claude => Some(self.claude_session()?.id),
             _ => None,
         };
         let failure = session_failure(self.provider, tail, session.as_deref())?;
