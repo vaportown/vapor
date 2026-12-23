@@ -29,9 +29,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Vapor renews a sign-in that expires within this many seconds.
-pub const RENEW_WITHIN_SECS: u64 = 3 * 86_400;
+pub const RENEW_WITHIN_SECS: u64 = 7 * 86_400;
 /// Status lines mention a sign-in that expires within this many seconds.
-pub const SHOW_WITHIN_SECS: u64 = 7 * 86_400;
+pub const SHOW_WITHIN_SECS: u64 = RENEW_WITHIN_SECS;
 
 const URL_TIMEOUT: Duration = Duration::from_secs(20);
 const URL_POLL: Duration = Duration::from_millis(25);
@@ -62,6 +62,39 @@ pub fn expires_at(status: &Value) -> Option<u64> {
     }
 }
 
+/// Claude's reported end date stays distinct from the day to start renewing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expiry {
+    pub latest: u64,
+    pub earliest: Option<u64>,
+}
+
+impl From<u64> for Expiry {
+    fn from(latest: u64) -> Self {
+        Self {
+            latest,
+            earliest: None,
+        }
+    }
+}
+
+impl Expiry {
+    pub fn from_status(status: &Value) -> Option<Self> {
+        let latest = expires_at(status)?;
+        let earliest = status["loginExpiresAtEarliest"]
+            .as_str()
+            .and_then(crate::antigravity::parse_rfc3339_to_unix_secs)
+            .filter(|at| *at < latest);
+        Some(Self { latest, earliest })
+    }
+
+    pub fn renew_at(self) -> u64 {
+        let week_before = self.latest.saturating_sub(RENEW_WITHIN_SECS);
+        self.earliest
+            .map_or(week_before, |at| week_before.min(at.saturating_sub(86_400)))
+    }
+}
+
 /// "2d", "5h", "40m", or "expired": how long until `expires_at_secs`.
 pub fn remaining(expires_at_secs: u64, now_secs: u64) -> String {
     let left = expires_at_secs.saturating_sub(now_secs);
@@ -78,7 +111,7 @@ pub fn remaining(expires_at_secs: u64, now_secs: u64) -> String {
 pub struct Signer {
     pub email: String,
     pub org_id: Option<String>,
-    pub expires_at_secs: Option<u64>,
+    pub expiry: Option<Expiry>,
 }
 
 impl Signer {
@@ -102,13 +135,13 @@ impl Signer {
                 .get("orgId")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            expires_at_secs: expires_at(status),
+            expiry: Expiry::from_status(status),
         })
     }
 
     /// The new expiry when `after` is the same email and organization, signed in,
     /// with an expiry later than before and outside the renewal window at `now`.
-    pub fn renewed_by(&self, after: Option<&Value>, now_secs: u64) -> Result<u64, String> {
+    pub fn renewed_by(&self, after: Option<&Value>, now_secs: u64) -> Result<Expiry, String> {
         let Some(next) = after.and_then(Self::from_status) else {
             return Err(
                 "Claude Code reports no sign-in after the renewal. Run /login in a Claude Code session on this harness."
@@ -124,12 +157,12 @@ impl Signer {
         if next.org_id != self.org_id {
             return Err(ORG_CHANGED.into());
         }
-        let new = match (next.expires_at_secs, self.expires_at_secs) {
-            (Some(new), Some(old)) if new > old => new,
+        let new = match (next.expiry, self.expiry) {
+            (Some(new), Some(old)) if new.latest > old.latest => new,
             (Some(new), None) => new,
             _ => return Err("The sign-in expiry did not move after the renewal.".into()),
         };
-        if new <= now_secs.saturating_add(RENEW_WITHIN_SECS) {
+        if now_secs >= new.renew_at() {
             return Err(SHORT_SIGN_IN.into());
         }
         Ok(new)
@@ -510,7 +543,7 @@ pub fn sign_in_message(email: &str) -> String {
 pub const WRONG_ACCOUNT: &str = "This browser profile is signed in to a different Claude account.";
 /// Claude chooses the organization on its own; the authorize page offers no choice.
 pub const ORG_CHANGED: &str = "Claude Code reports a different organization after the renewal, so this harness may now be signed in to a different organization. Run /login in a Claude Code session on this harness to fix it.";
-pub const SHORT_SIGN_IN: &str = "Claude issued a sign-in that expires within 3 days.";
+pub const SHORT_SIGN_IN: &str = "The new Claude sign-in is already due for renewal.";
 pub const NOT_RUNNING: &str = "Vapor Browser is not running. Open it and try again.";
 pub const NOT_OPENED: &str = "Vapor Browser could not open the sign-in page.";
 pub const NOT_SHOWN: &str = "Vapor Browser could not show the sign-in window.";
@@ -721,6 +754,25 @@ mod tests {
     }
 
     #[test]
+    fn renew_a_week_before_the_latest_end_or_a_day_before_the_earliest() {
+        const DAY: u64 = 86_400;
+        let mut status = json!({"loggedIn": true, "loginExpiresAt": "2026-12-12T08:34:15Z"});
+        let latest = 1_797_064_455;
+        for (earlier, days) in [
+            ("soon", 7),
+            ("2026-12-09T08:34:15Z", 7),
+            ("2026-12-02T08:34:15Z", 11),
+        ] {
+            status["loginExpiresAtEarliest"] = earlier.into();
+            let expiry = Expiry::from_status(&status).unwrap();
+            assert_eq!(expiry.latest, latest);
+            assert_eq!(expiry.renew_at(), latest - days * DAY);
+        }
+        status["loggedIn"] = false.into();
+        assert!(Expiry::from_status(&status).is_none());
+    }
+
+    #[test]
     fn a_renewal_counts_only_for_the_same_account_with_a_later_expiry() {
         let before = Signer::from_status(&json!({
             "loggedIn": true, "email": "Builder@Example.org", "orgId": "org-1",
@@ -732,13 +784,19 @@ mod tests {
         let now = 1_797_000_000;
         assert_eq!(
             before.renewed_by(Some(&after(EMAIL, "org-1", "2027-01-09T08:34:15Z")), now),
-            Ok(1_799_483_655)
+            Ok(Expiry::from(1_799_483_655))
+        );
+        let mut range = after(EMAIL, "org-1", "2027-01-09T08:34:15Z");
+        range["loginExpiresAtEarliest"] = "2026-12-12T08:34:15Z".into();
+        assert_eq!(
+            before.renewed_by(Some(&range), now),
+            Err(SHORT_SIGN_IN.into())
         );
         // A sign-in that lands inside the window again would renew on every pass.
         assert_eq!(
             before.renewed_by(
                 Some(&after(EMAIL, "org-1", "2027-01-09T08:34:15Z")),
-                1_799_483_655 - 86_400
+                1_799_483_655 - 7 * 86_400
             ),
             Err(SHORT_SIGN_IN.into())
         );
