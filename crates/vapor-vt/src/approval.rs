@@ -854,11 +854,12 @@ const CLAUDE_TITLES: [&str; 12] = [
 /// trusting or adding a folder, a scheduled task, computer use, Claude in Chrome, or
 /// stopping agents. Matched, ignoring case, in the title and the question. Such a dialog is
 /// never read as a request, whatever its layout.
-const CLAUDE_REFUSED: [&str; 14] = [
+const CLAUDE_REFUSED: [&str; 15] = [
     "ready to code",
     "plan mode",
     "api key",
     "trust this folder",
+    "trust this repository",
     "trust the files",
     "accessing workspace",
     "add directory",
