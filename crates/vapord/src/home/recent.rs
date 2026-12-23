@@ -181,12 +181,12 @@ impl Eyes {
 
     /// The feed can stop waiting at any await and come back to the same read.
     pub(super) async fn news(&mut self) -> Vec<Recent> {
-        let cleared = self.clear_moved();
-        if !cleared.is_empty() {
-            return cleared;
-        }
         if self.reading.is_none() {
             self.due().await;
+            let cleared = self.clear_moved();
+            if !cleared.is_empty() {
+                return cleared;
+            }
             self.reading = Some(self.start());
         }
         let read = self.reading.as_mut().unwrap().await;

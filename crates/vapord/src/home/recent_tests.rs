@@ -16,8 +16,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
-use vapor_proto::TaskState;
 use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
+use vapor_proto::{TaskRecord, TaskState};
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
 const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
@@ -276,17 +276,20 @@ async fn a_new_request_cannot_use_the_previous_conversations_reason() {
         message: "Run tests?".into(),
         since_secs: 1,
     });
-    bed.put(next.clone());
-    bed.asks(TALK, "Late");
-    assert!(screen.next().await);
+    // Let the feed start waiting, then wake it before the next transcript poll.
+    let start = Instant::now();
+    let request = async {
+        bed.put(next.clone());
+        bed.asks(TALK, "Late");
+        crate::notifications_v2::session_changed(&bed.state, &next);
+    };
+    let (delivered, ()) = tokio::join!(biased; screen.next(), request);
+    assert!(delivered && start.elapsed() < PACE);
+    assert_eq!(screen.home.needs[0].session.as_deref(), Some("a"));
+    assert!(screen.home.needs[0].detail.is_none());
     let empty = screen.home.recent("a").unwrap();
     assert!(empty.moments.is_empty() && !empty.more && empty.seq > seq);
     let seq = empty.seq;
-    crate::notifications_v2::session_changed(&bed.state, &next);
-    touch(&bed.state);
-    assert!(screen.next().await);
-    assert!(screen.home.needs[0].detail.is_none());
-    assert!(screen.words("a").is_empty());
     assert!(!screen.next().await);
 
     bed.asks_codex(OTHER, "Two");
@@ -445,6 +448,26 @@ async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
     assert!(eyes.all().is_empty());
     // A closed session still in view gets a fresh look.
     assert_eq!(eyes.news().await[0].moments.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_a_session_without_a_conversation_leaves_no_recent_entry() {
+    let bed = Bed::new().await;
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One"]);
+
+    let close = async {
+        let mut closed = task("a");
+        closed.state = TaskState::Exited;
+        bed.put(closed);
+        touch(&bed.state);
+    };
+    let (delivered, ()) = tokio::join!(biased; screen.next(), close);
+    assert!(delivered);
+    assert!(screen.home.session("a").is_none());
+    assert!(screen.home.recent("a").is_none());
 }
 
 #[tokio::test(start_paused = true)]
