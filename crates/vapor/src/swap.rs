@@ -3842,7 +3842,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The host's own resize makes the client redraw; no nudge is owed.
                     active.redraw_restore = None;
                     approver.withdraw_offer();
-                    active.look_ends();
+                    active.look_ends(last_resize_check);
                     active.resize(size);
                     if let Some(rep) = pending_pty.as_mut() {
                         rep.resize(size);
@@ -4119,9 +4119,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             // A request that the pane has no room for is read on a larger screen.
+            let at = Instant::now();
             let occasion = look::Occasion {
+                at,
                 size: self.size.get(),
-                answering: approver.answering(Instant::now()),
+                answering: approver.answering(at),
                 input: router.selection().generation,
                 typing: router
                     .since_last_typed()
@@ -6578,6 +6580,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // on. The request on its last screen is settled by what that screen shows, when all
         // of the client's output arrived and the screen is whole.
         host_tty::wait_if_ending();
+        active.look_over(&mut host_out);
         if let Some(recorder) = recovery {
             recorder.finish(&mut host_out);
         }
@@ -11259,6 +11262,7 @@ mod tests {
     mod continuity;
     mod inbox;
     mod limit_record;
+    mod look;
     mod renderer;
     mod reopen;
     mod replies;

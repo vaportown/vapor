@@ -116,7 +116,7 @@ impl LivePty {
         let due = self.redraw_restore.is_some_and(|at| Instant::now() >= at);
         if due {
             self.redraw_restore = None;
-            self.look_ends();
+            self.look_ends(Instant::now());
             self.resize(size);
         }
         due

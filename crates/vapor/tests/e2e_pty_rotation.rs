@@ -7229,6 +7229,78 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         assert!(captured.contains(&said), "captured:\n{captured}");
     }
 
+    /// The client draws its request again for every size of its terminal, and says how many
+    /// rows it had when the key came. The person's terminal never shows the large drawing.
+    // [queue.show-all] [queue.unsure]
+    fn real_pty_a_long_request_is_read_and_approved_on_a_larger_screen() {
+        let dir = unique_temp_dir("approval-look");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let recorded =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../vapor-vt/tests/fixtures/look");
+        let script = dir.join("client.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -0777 -MIO::Select -e '
+    use strict;
+    $| = 1;
+    my ($small, $large) = <>;
+    my $input = IO::Select->new(\*STDIN);
+    my ($resized, $key) = (1, "");
+    $SIG{{WINCH}} = sub {{ $resized = 1 }};
+    my $rows = sub {{ (split " ", `stty size`)[0] }};
+    print "\033[?1049h";
+    while (!length $key) {{
+        if ($resized) {{
+            $resized = 0;
+            print $rows->() > 100 ? $large : $small;
+        }}
+        sysread(STDIN, $key, 1) if $input->can_read(0.1);
+    }}
+    printf "\033[?1049lDONE key=%s rows=%s\r\n", unpack("H*", $key), $rows->();
+' '{small}' '{large}'
+"#,
+                small = recorded.join("claude-80x24.raw").display(),
+                large = recorded.join("claude-240x500.raw").display(),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy());
+        config.cols = 80;
+        config.pace = fast_pace();
+        config.pace.answer_grace = Duration::from_secs(3);
+        config.approvals.mode = ApprovalMode::Auto;
+        let program = script.to_string_lossy().into_owned();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let judged = Arc::clone(&asked);
+        let host = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec
+            })
+            .with_judge(move |prompt| {
+                judged.lock().unwrap().push(prompt.to_owned());
+                Ok(approve_marker())
+            })
+            .run_with_writer(host.clone(), None)
+            .unwrap();
+        let shown = host.as_string();
+        assert_eq!(outcome.exit_code, 0, "{shown}");
+        assert!(shown.contains("DONE key=0d rows=500"), "{shown}");
+        assert!(!shown.contains("LONG:"), "only the large drawing has it");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].contains("part-5.json"), "{asked:?}");
+    }
+
     /// Claude Code's question about a conversation another account started, or its
     /// confirmation, with the pointer on choice `pointer`, under the end of a conversation a
     /// limit stopped. That end carries the client's offer of usage credits, as it did live.
@@ -15002,6 +15074,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_rotation_records_a_placement_it_keeps,
         real_pty_escalates_a_hard_floor_command_without_a_key,
         real_pty_a_request_taller_than_its_pane_needs_the_person,
+        real_pty_a_long_request_is_read_and_approved_on_a_larger_screen,
         real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_a_move_below_the_root_answers_for_the_repository,

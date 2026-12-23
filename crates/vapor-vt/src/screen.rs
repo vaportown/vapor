@@ -257,7 +257,9 @@ impl VtScreen {
             } else {
                 let scrolled = self.grid.remove(0);
                 self.states.remove(0);
-                self.push_scrollback(scrolled);
+                if self.hidden.is_none() {
+                    self.push_scrollback(scrolled);
+                }
                 self.cursor_row = self.cursor_row.saturating_sub(1);
             }
         }

@@ -46,6 +46,10 @@ impl Undrawn {
 
     fn next(&mut self, byte: u8, out: &mut Vec<u8>) {
         use At::{Charset, Csi, Dropped, DroppedEscape, Escape, Left, Passed, PassedEscape, Text};
+        // Whatever cuts a string short, its terminal must not wait for the rest.
+        if matches!((self.at, byte), (PassedEscape, _) | (Passed, 0x18 | 0x1a)) {
+            out.extend(b"\x1b\\");
+        }
         self.at = match (self.at, byte) {
             (Left, _) => {
                 out.push(byte);
@@ -56,11 +60,7 @@ impl Undrawn {
                 self.begun.clear();
                 Text
             }
-            (PassedEscape, b'\\') => {
-                out.extend(b"\x1b\\");
-                Text
-            }
-            (DroppedEscape, b'\\') => Text,
+            (PassedEscape | DroppedEscape, b'\\') => Text,
             (Passed, 0x1b) => PassedEscape,
             (Dropped, 0x1b) => DroppedEscape,
             (Passed, _) => {

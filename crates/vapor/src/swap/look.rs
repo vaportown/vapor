@@ -30,6 +30,8 @@ const MOST_HELD: usize = 1 << 20;
 #[derive(Default)]
 pub(super) struct Looks {
     on: Option<Look>,
+    /// The menu in the pane that the look is for, until an answer was pressed.
+    of: Option<ApprovalRequest>,
     /// The approver waits for a look, so that nobody hears of half a request.
     awaited: bool,
     /// The menu in the pane that had its look, and all of it if the look showed that.
@@ -40,12 +42,8 @@ pub(super) struct Looks {
 }
 
 enum Look {
-    /// The client draws for [`SIZE`]. `None` once an answer was pressed.
-    Large {
-        until: Instant,
-        undrawn: Undrawn,
-        of: Option<ApprovalRequest>,
-    },
+    /// The client draws for [`SIZE`].
+    Large { until: Instant, undrawn: Undrawn },
     /// The client has the size of the pane again. Its first whole screen goes out in one piece.
     Back { until: Instant, held: Vec<u8> },
 }
@@ -73,13 +71,12 @@ impl Looks {
         Some(whole)
     }
 
-    /// The client took an answer. The next menu needs a look of its own, however much of it
-    /// looks the same.
+    /// The client took an answer. The next menu gets a look of its own at once, also when it
+    /// ends in the same rows.
     pub(super) fn answered(&mut self) {
         self.read = None;
-        if let Some(Look::Large { of, .. }) = &mut self.on {
-            *of = None;
-        }
+        self.of = None;
+        self.last = None;
     }
 
     fn wants(&self, view: &ScreenView, answering: bool) -> bool {
@@ -112,6 +109,7 @@ impl Looks {
 /// What the session loop knows when it asks for a look.
 #[derive(Clone, Copy)]
 pub(super) struct Occasion {
+    pub(super) at: Instant,
     /// The size of the person's terminal.
     pub(super) size: TermSize,
     /// An answer waits for the whole menu.
@@ -140,7 +138,7 @@ impl LivePty {
         view: &ScreenView,
         now: Occasion,
     ) -> io::Result<bool> {
-        let at = Instant::now();
+        let at = now.at;
         let whole_frame = self.screen.frame_complete() && self.output_current();
         let stood = at.saturating_duration_since(self.last_change);
         match &mut self.looks.on {
@@ -163,17 +161,17 @@ impl LivePty {
                 }
                 let again = self.looks.last.map_or(APART, |(_, apart)| apart * 2);
                 self.looks.last = Some((at, again));
+                self.looks.of.clone_from(&view.approval);
                 self.looks.on = Some(Look::Large {
                     until: at + LIMIT,
                     undrawn: Undrawn::default(),
-                    of: view.approval.clone(),
                 });
                 self.resize(TermSize {
                     rows: now.size.rows.max(SIZE.rows),
                     cols: now.size.cols.max(SIZE.cols),
                 });
             }
-            Some(Look::Large { until, of, .. }) => {
+            Some(Look::Large { until, .. }) => {
                 let drawn = whole_frame && self.screen.redrawn();
                 let shown = view.approval.as_ref().filter(|_| drawn);
                 let whole = shown.filter(|menu| menu.unclear.is_none());
@@ -181,7 +179,7 @@ impl LivePty {
                 let enough = match whole {
                     Some(_) => !now.answering && stood >= APPROVAL_REDRAW_SETTLE,
                     // The client went on with the answer that it got.
-                    None if of.is_none() => drawn,
+                    None if self.looks.of.is_none() => drawn,
                     None => drawn && stood >= STANDS,
                 };
                 let enough = enough || at >= *until;
@@ -190,13 +188,21 @@ impl LivePty {
                 }
                 // A look that was broken off showed nothing.
                 let whole = whole.cloned();
-                self.looks.read = of.take().filter(|_| enough).map(|part| (part, whole));
-                self.look_ends();
+                let of = self.looks.of.take().filter(|_| enough);
+                self.looks.read = of.map(|part| (part, whole));
+                self.look_ends(at);
                 self.resize(now.size);
             }
             Some(Look::Back { until, held }) => {
-                let drawn = whole_frame && self.screen.redrawn();
-                if !drawn && at < *until && held.len() < MOST_HELD {
+                // Antigravity draws the rows of the last size once more, and only then its own.
+                let same = match (&self.looks.read, &view.approval) {
+                    (Some((part, _)), Some(menu)) => view.remembered || part.same_menu(menu),
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                let drawn = whole_frame && self.screen.redrawn() && (same || stood >= STANDS);
+                let left = !self.screen.alternate() || held.len() >= MOST_HELD;
+                if !drawn && !left && at < *until {
                     return Ok(false);
                 }
                 host.write_all(held).and_then(|()| host.flush())?;
@@ -216,10 +222,10 @@ impl LivePty {
     }
 
     /// The caller gives the client the size of the pane.
-    pub(super) fn look_ends(&mut self) {
+    pub(super) fn look_ends(&mut self, now: Instant) {
         if matches!(self.looks.on, Some(Look::Large { .. })) {
             self.looks.on = Some(Look::Back {
-                until: Instant::now() + LIMIT,
+                until: now + LIMIT,
                 held: Vec::new(),
             });
             self.looks.awaited = true;

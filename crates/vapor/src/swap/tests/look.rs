@@ -1,0 +1,350 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A request that is longer than its pane, read on a larger screen.
+
+use super::*;
+use crate::approvals::{ApprovalMode, ApproverStep, answers::Answers};
+use vapor_notify::menu::{Answer, Menu};
+use vapor_vt::VtScreen;
+
+const PANE: TermSize = TermSize { rows: 24, cols: 80 };
+const SMALL: (u16, u16) = (24, 80);
+const LARGE: (u16, u16) = (500, 240);
+
+struct Recorded {
+    provider: ProviderKind,
+    /// What the client drew after its terminal got the size of the pane, and the large one.
+    small: &'static [u8],
+    large: &'static [u8],
+    /// The first and the last words of the command.
+    ends: [&'static str; 2],
+}
+
+macro_rules! recording {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../../../../vapor-vt/tests/fixtures/look/",
+            $name,
+            ".raw"
+        ))
+    };
+}
+
+/// Claude Code 2.1.357, Codex 0.180.0, and Antigravity 1.6.3, each with a long command.
+const RECORDED: [Recorded; 3] = [
+    Recorded {
+        provider: ProviderKind::Claude,
+        small: recording!("claude-80x24"),
+        large: recording!("claude-240x500"),
+        ends: ["python3", "Step 56 sorts the menu"],
+    },
+    Recorded {
+        provider: ProviderKind::Codex,
+        small: recording!("codex-80x24"),
+        large: recording!("codex-240x500"),
+        ends: ["menu = open('menu.txt')", "print('done')"],
+    },
+    Recorded {
+        provider: ProviderKind::Antigravity,
+        small: recording!("antigravity-80x24"),
+        large: recording!("antigravity-240x500"),
+        ends: ["wc -w menu/part-1.txt", "menu/part-59.txt > made-up.txt"],
+    },
+];
+
+/// One session loop over a made-up clock. The client draws what the test gives it.
+struct Session {
+    pty: LivePty,
+    _reader: ScriptedReader,
+    written: BufWriter,
+    approver: Approver,
+    answers: Answers,
+    host: Vec<u8>,
+    start: Instant,
+    now: u64,
+    typing: bool,
+    judged: Vec<(String, String)>,
+}
+
+impl Session {
+    /// The request is on the screen, and nothing has read it yet.
+    fn new(recorded: &Recorded, mode: ApprovalMode) -> Self {
+        let (mut pty, reader, written, pace) = idle_handoff_client();
+        pty.provider = recorded.provider;
+        pty.resize(PANE);
+        let answers = Answers::default();
+        let approver =
+            Approver::new(mode, SessionId("s".into()), pace).with_answers(answers.clone());
+        let mut session = Self {
+            pty,
+            _reader: reader,
+            written,
+            approver,
+            answers,
+            host: Vec::new(),
+            start: Instant::now(),
+            now: 0,
+            typing: false,
+            judged: Vec::new(),
+        };
+        session.draws(b"\x1b[?1049h");
+        session.draws(recorded.small);
+        assert_eq!(session.host.len(), 8 + recorded.small.len());
+        session.host.clear();
+        session
+    }
+
+    fn at(&self) -> Instant {
+        self.start + Duration::from_millis(self.now)
+    }
+
+    fn draws(&mut self, bytes: &[u8]) {
+        self.pty.reads.fetch_add(1, Ordering::Release);
+        self.pty.show(&mut self.host, bytes).unwrap();
+        LimitTurns::default().absorb_output(&mut self.pty, bytes, false, &mut self.approver);
+        self.pty.last_change = self.at();
+    }
+
+    /// The loop looks at the screen every 20 ms.
+    fn waits(&mut self, ms: u64) {
+        for _ in 0..ms / 20 {
+            self.now += 20;
+            let step = self.pass();
+            self.judged.extend(step.judge);
+        }
+    }
+
+    fn pass(&mut self) -> ApproverStep {
+        let (at, now) = (self.at(), self.now);
+        let mut view = ScreenView::read(&self.pty);
+        let occasion = look::Occasion {
+            at,
+            size: PANE,
+            answering: self.approver.answering(at),
+            input: 0,
+            typing: self.typing,
+        };
+        if self.pty.look(&mut self.host, &view, occasion).unwrap() {
+            view = ScreenView::read(&self.pty);
+        }
+        let frame = self.pty.approval_frame(&view, at);
+        let step = self.approver.observe_before_input(
+            at,
+            1_000,
+            frame,
+            None,
+            self.pty.provider,
+            &self.pty.account.id,
+            &SessionFacts::default(),
+            || self.pty.screen.tail_text(40),
+            &self.pty.modes,
+        );
+        let ready = self.approver.menu_takes_keys(at) && !view.remembered;
+        if let Some(key) = step.keys {
+            if ready {
+                self.pty.send_approval_key(key, || true, &mut self.approver);
+                if self.approver.written_answer().is_some() {
+                    self.pty.looks.answered();
+                }
+            } else {
+                self.approver.key_deferred_for_output();
+            }
+        }
+        if let Some(key) = self
+            .approver
+            .person_key(|| Some(now), frame, true, &self.pty.modes)
+        {
+            let written = self.pty.send_keys_if(key, || ready);
+            if self.approver.person_key_written(written) {
+                self.pty.looks.answered();
+            }
+        }
+        step
+    }
+
+    /// The size of the client's terminal.
+    fn size(&self) -> (u16, u16) {
+        let size = self.pty.master.get_size().unwrap();
+        (size.rows, size.cols)
+    }
+
+    fn keys(&self) -> String {
+        self.written.text()
+    }
+
+    fn offered(&self) -> Option<Menu> {
+        self.answers.subscribe().borrow().menu.clone()
+    }
+
+    fn pressed(&self) -> Option<bool> {
+        let answers = self.answers.subscribe();
+        let took = answers.borrow().took;
+        took.map(|took| took.pressed)
+    }
+
+    /// The client reads its new size, and the loop reads the client.
+    fn redraws(&mut self, bytes: &[u8], size: (u16, u16)) {
+        assert_eq!(self.size(), size, "at {} ms", self.now);
+        self.draws(bytes);
+        self.waits(40);
+    }
+}
+
+fn has_all(text: &str, ends: [&str; 2]) -> bool {
+    let words = |text: &str| -> String { text.split_whitespace().collect() };
+    ends.iter().all(|end| words(text).contains(&words(end)))
+}
+
+/// What the person's terminal shows after `more`.
+fn picture(first: &[u8], more: &[u8]) -> Vec<String> {
+    let mut screen = VtScreen::new(24, 80, 0);
+    screen.feed(b"\x1b[?1049h");
+    screen.feed(first);
+    screen.feed(more);
+    screen.visible_lines()
+}
+
+// [queue.show-all]
+#[test]
+fn a_request_longer_than_its_pane_is_read_and_answered_as_a_whole() {
+    for recorded in &RECORDED {
+        let mut session = Session::new(recorded, ApprovalMode::Off);
+        session.waits(20);
+        assert_eq!(session.offered(), None, "nobody hears of half a request");
+        session.redraws(recorded.large, LARGE);
+        let shown = picture(recorded.small, &session.host);
+        assert_eq!(shown, picture(recorded.small, b""), "the picture stands");
+        session.host.clear();
+        session.redraws(recorded.small, SMALL);
+        assert_eq!(session.host, recorded.small, "in one piece");
+        let menu = session.offered().expect("the person can answer it");
+        assert!(has_all(&menu.text, recorded.ends), "{}", menu.text);
+        // Once is enough.
+        session.waits(3_000);
+        assert_eq!(session.size(), SMALL);
+        assert_eq!(session.offered().as_ref(), Some(&menu));
+
+        // A key needs the whole menu on the client's screen.
+        let answer = Answer::new(menu.id, true, session.now);
+        session.answers.give(answer);
+        session.waits(40);
+        assert_eq!((session.keys().as_str(), session.pressed()), ("", None));
+        session.redraws(recorded.large, LARGE);
+        assert_eq!(session.keys(), "\r");
+        assert_eq!(session.pressed(), Some(true));
+        session.waits(200);
+        assert_eq!(session.size(), SMALL);
+    }
+}
+
+// [queue.unsure]
+#[test]
+fn a_judge_reads_all_of_a_long_request_and_its_key_waits_for_the_whole_menu() {
+    for recorded in &RECORDED {
+        let mut session = Session::new(recorded, ApprovalMode::Auto);
+        session.waits(20);
+        session.redraws(recorded.large, LARGE);
+        session.redraws(recorded.small, SMALL);
+        session.waits(1_000);
+        let [(id, prompt)] = session.judged.as_slice() else {
+            panic!("{:?}: {:?}", recorded.provider, session.judged);
+        };
+        assert!(has_all(prompt, recorded.ends), "{prompt}");
+        let verdict = session.approver.judged(id, approves(prompt), 1_000);
+        assert!(verdict.is_none());
+        session.waits(400);
+        assert_eq!((session.size(), session.keys().as_str()), (LARGE, ""));
+        session.redraws(recorded.large, LARGE);
+        session.waits(400);
+        assert_eq!(session.keys(), "\r");
+    }
+}
+
+// [queue.unsure]
+#[test]
+fn a_request_that_is_longer_than_any_screen_stays_with_the_person() {
+    for recorded in &RECORDED {
+        let mut session = Session::new(recorded, ApprovalMode::Auto);
+        session.waits(20);
+        // The larger terminal shows no more of it.
+        session.redraws(recorded.small, LARGE);
+        session.waits(200);
+        session.redraws(recorded.small, SMALL);
+        session.waits(3_000);
+        assert_eq!(session.size(), SMALL, "one look is enough");
+        assert_eq!(session.offered(), None);
+        assert!(session.judged.is_empty() && session.keys().is_empty());
+        assert!(session.approver.waiting_message().is_some());
+    }
+}
+
+#[test]
+fn a_look_ends_when_the_person_uses_the_terminal() {
+    let [recorded, ..] = &RECORDED;
+    let mut session = Session::new(recorded, ApprovalMode::Off);
+    session.waits(20);
+    assert_eq!(session.size(), LARGE);
+    session.typing = true;
+    session.waits(20);
+    assert_eq!(session.size(), SMALL);
+    session.draws(recorded.small);
+    session.waits(3_000);
+    assert_eq!(
+        session.size(),
+        SMALL,
+        "their picture and their keys come first"
+    );
+    session.typing = false;
+    session.waits(20);
+    assert_eq!(session.size(), LARGE);
+    // Their terminal gets another size meanwhile.
+    session.pty.look_ends(session.at());
+    session.pty.resize(PANE);
+    session.redraws(recorded.small, SMALL);
+    assert!(session.host.ends_with(recorded.small));
+}
+
+#[test]
+fn the_last_words_of_a_client_reach_the_terminal() {
+    let [recorded, ..] = &RECORDED;
+    for large in [true, false] {
+        let mut session = Session::new(recorded, ApprovalMode::Off);
+        session.waits(20);
+        if !large {
+            session.redraws(recorded.large, LARGE);
+        }
+        session.host.clear();
+        session.draws(b"\x1b[?1049l\r\nResume this session with claude --resume\r\n");
+        session.pty.look_over(&mut session.host);
+        let shown = String::from_utf8(session.host).unwrap();
+        assert!(shown.contains("Resume this session"), "{shown:?}");
+    }
+}
+
+#[test]
+fn every_long_request_gets_a_look_of_its_own() {
+    let [recorded, ..] = &RECORDED;
+    let mut session = Session::new(recorded, ApprovalMode::Off);
+    for _ in 0..2 {
+        session.waits(40);
+        session.redraws(recorded.large, LARGE);
+        session.redraws(recorded.small, SMALL);
+        let menu = session.offered().unwrap();
+        session.waits(1_000);
+        session
+            .answers
+            .give(Answer::new(menu.id, true, session.now));
+        session.waits(40);
+        session.redraws(recorded.large, LARGE);
+        assert_eq!(
+            std::mem::take(&mut *session.written.0.lock().unwrap()),
+            b"\r"
+        );
+        // The client goes on, and asks for something that ends in the same rows.
+        session.waits(20);
+        session.redraws(vapor_vt::samples::CLAUDE_WORKING.as_bytes(), SMALL);
+        session.waits(1_000);
+        session.draws(recorded.small);
+    }
+}
