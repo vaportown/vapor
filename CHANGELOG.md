@@ -8,9 +8,9 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 
 ### Fixed since 0.8.1
 
-- After a passing error of the provider, such as an overloaded service, a session in Claude Code 2.1.357 stood still until you typed. The client shows new words in its empty editor, and Vapor took them for a draft. The session tries again by itself.
+- After a passing error of the provider, such as an overloaded service, a session in Claude Code 2.1.357 stood still until you typed. The client shows new words in its empty editor then, and Vapor took them for a draft. The session tries again by itself.
+- For the same reason, a session whose sign-in had ended stayed on that login and didn't say why. It moves to another login, or tells you what it needs. A session whose request was too large stayed on “working” in the list. It counts as finished.
 - A session that waits for its next try forgot it when Vapor's service restarted in between. It goes on once the service is back.
-- When the sign-in of a login had ended, a session in Claude Code 2.1.357 stayed on it and didn't say why. It moves to another login, or tells you what it needs.
 - If you spoke an answer, chose another one, and pressed Enter while your last words still came in, Vapor sent the words. It sends the answer that is highlighted.
 - If you spoke in the prompt and pressed Enter in an open list before your last words had come, the prompt started. Enter chooses from the list.
 - A login that is billed per token could get a session by itself: at a limit, after a restart, or when you named no login. It gets one only when you, the mission, or the conversation names it, or when no other login can take it.
