@@ -711,9 +711,12 @@ fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
     if let Some(notice) = codex_hold(error) {
         return Some((FailureKind::AccountHeld, notice));
     }
-    // Codex passes on the answer of the service as it is.
-    let body = error["message"].as_str().and_then(response_body);
-    if body.is_some_and(|body| body["error"]["code"] == "invalid_encrypted_content") {
+    // Codex passes on the answer of the service as it is. When it couldn't shorten a long
+    // conversation before the turn, it says that first.
+    let answer = error["message"]
+        .as_str()
+        .and_then(|words| response_body(&words[words.find('{')?..]));
+    if answer.is_some_and(|body| body["error"]["code"] == "invalid_encrypted_content") {
         return Some((
             FailureKind::ConversationRefused,
             CODEX_CONVERSATION_REFUSED.to_owned(),

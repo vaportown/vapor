@@ -750,15 +750,23 @@ mod tests {
         assert_eq!(read(&b), read(&a));
     }
 
+    /// The person went on with it in the other login, and that file can't be opened now.
+    #[cfg(unix)]
     #[test]
     fn a_conversation_that_cannot_be_read_in_the_other_login_stays_as_it_is_there() {
+        use std::os::unix::fs::PermissionsExt;
         let (_root, a, b) = logins();
-        let had = b.join(DAY).join(name(".jsonl"));
-        fs::create_dir_all(had.parent().unwrap()).unwrap();
-        // No system opens a link that leads to itself.
-        vapor_os::update::symlink(&had, &had).unwrap();
+        let file = Path::new(DAY).join(name(".jsonl"));
+        let begun = fs::read_to_string(a.join(&file)).unwrap();
+        let newer = format!("{begun}{{\"role\":\"user\"}}\n");
+        let had = b.join(&file);
+        write(&had, &newer, 500);
+        let allow = |mode| fs::set_permissions(&had, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
         assert!(place_conversation(&a, &b, ID, 5).is_err());
-        assert_eq!(fs::read_link(&had).unwrap(), had);
+        allow(0o600);
+        assert_eq!(fs::read_to_string(&had).unwrap(), newer);
+        assert_eq!(files(&b, "sessions", |_| true), Some(vec![file]));
     }
 
     // [limit.switch]

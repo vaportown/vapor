@@ -31,7 +31,8 @@ fn lines(rows: &[Value]) -> String {
         .collect()
 }
 
-/// The two forms in which Codex 0.180 passes on this answer: over HTTP, and over its socket.
+/// Codex 0.180 passes on this answer in two forms, over HTTP and over its socket, for a turn and
+/// for the request before it that shortens a long conversation.
 #[test]
 fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error() {
     let answer = |code: &str| {
@@ -50,9 +51,11 @@ fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error(
         json!({"error":answer(code)}),
         json!({"type":"error","status":400,"error":answer(code)}),
     ] {
+        let pretty = serde_json::to_string_pretty(&body).unwrap();
         for message in [
             body.to_string(),
-            serde_json::to_string_pretty(&body).unwrap(),
+            format!("Error running remote compact task: {pretty}"),
+            pretty,
         ] {
             let row = row(message);
             let failure = read(std::slice::from_ref(&row)).unwrap();
