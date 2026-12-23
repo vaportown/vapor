@@ -686,8 +686,7 @@ impl Usage {
         let mut logins = home.usage.logins.iter();
         let first = logins.next().map(|login| login.client);
         let several = logins.any(|login| Some(login.client) != first);
-        let limit = Act::SameClient(!home.usage.same_client);
-        let limit = Some(limit).filter(|_| several);
+        let limit = several.then_some(Act::SameClient(!home.usage.same_client));
         [Act::Show(Step::Add)].into_iter().chain(limit).collect()
     }
 
@@ -769,7 +768,7 @@ impl Usage {
             Row::Login(id) => login == Some(id.as_str()),
             Row::Last => login.is_none(),
         };
-        let on = Some(self.on(acts)).filter(|_| cx.focused && here);
+        let on = (cx.focused && here).then(|| self.on(acts));
         let login = login.unwrap_or_default();
         let pill = |(n, act)| {
             let tone = if on == Some(n) { Tone::On } else { tone };
@@ -829,8 +828,11 @@ impl Usage {
         lines[0].marked = cx.focused && here;
         let offer = offer(login, cx);
         let offer = offer.map(|offer| Line::new("", vec![Piece::new(Tone::Text, offer)]));
-        let under = Some(login).filter(|_| unfolds);
-        let under = under.map_or_else(Vec::new, |login| self.under(login, name, home, cx));
+        let under = if unfolds {
+            self.under(login, name, home, cx)
+        } else {
+            Vec::new()
+        };
         let under = offer.into_iter().chain(under);
         lines.extend(under.map(|line| Line { indent: 2, ..line }));
         for line in &mut lines {

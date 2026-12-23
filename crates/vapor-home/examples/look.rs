@@ -443,12 +443,12 @@ fn in_color(canvas: &Canvas) -> String {
 }
 
 /// The picture as a page can hold it. Packing one takes a while, and most frames have the same.
-fn png(picture: Picture) -> String {
+fn png(picture: &Picture) -> String {
     thread_local! {
         static KNOWN: RefCell<HashMap<Picture, String>> = RefCell::default();
     }
     let pack = || STANDARD.encode(picture.draw((34, 72)).png());
-    KNOWN.with_borrow_mut(|known| known.entry(picture).or_insert_with(pack).clone())
+    KNOWN.with_borrow_mut(|known| known.entry(picture.clone()).or_insert_with(pack).clone())
 }
 
 /// A cell, in the units of the drawing. The letters of the font are 0.602 em wide.
@@ -500,7 +500,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
              preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>",
             f32::from(shown.picture.cells()) * CELL.0,
             CELL.1,
-            png(shown.picture),
+            png(&shown.picture),
         );
     }
     for run in &runs {
