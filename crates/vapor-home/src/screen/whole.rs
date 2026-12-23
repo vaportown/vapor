@@ -981,7 +981,9 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     };
     assert!(!requests(&before).is_empty());
     assert_eq!(requests(after), requests(&before));
-    assert_eq!(after.rows[after.target().unwrap()].y, mission.y);
+    // No login gives its row away, so the mission may go up into the empty rows.
+    let moved = mission.y - after.rows[after.target().unwrap()].y;
+    assert!(moved <= 1, "it moved by {moved} rows");
     assert!(
         after
             .rows
@@ -992,6 +994,35 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     let text = Canvas::new(after, 60, &Theme::default()).grid.text();
     for words in ["Pause", "Archive", " clb "] {
         assert!(text.contains(words), "{words} missing\n{text}");
+    }
+}
+
+// [screen.rows] [usage.login]
+#[test]
+fn an_open_mission_goes_up_into_empty_rows_before_a_login_loses_its_row() {
+    for (cols, rows) in [(54, 36), (80, 34), (99, 60), (156, 60)] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        home.sessions.truncate(1);
+        home.missions.truncate(1);
+        home.usage.logins.truncate(2);
+        let ids: Vec<_> = home.usage.logins.iter().map(|l| l.id.clone()).collect();
+        let mut screen = opened(home, true, cols, rows);
+        let logins = |screen: &mut Screen| {
+            let rows = filled(screen.frame()).filter(|row| row.region == Region::Main);
+            let keys: HashSet<_> = rows.map(|row| row.key.clone()).collect();
+            ids.iter().filter(|id| keys.contains(*id)).count()
+        };
+        assert_eq!(logins(&mut screen), 2, "{cols}x{rows}");
+        for ms in (1_000..).step_by(1_000).take(9) {
+            if screen.focus != Which::Missions {
+                press(&mut screen, Code::Down, ms);
+            }
+        }
+        press(&mut screen, Code::Right, 20_000);
+        let shown = text(&mut screen);
+        assert!(shown.contains("Pause"), "{cols}x{rows}\n{shown}");
+        assert_eq!(logins(&mut screen), 2, "{cols}x{rows}\n{shown}");
     }
 }
 

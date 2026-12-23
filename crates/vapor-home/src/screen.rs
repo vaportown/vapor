@@ -736,7 +736,8 @@ impl Screen {
         &self.frame
     }
 
-    /// Use shorter forms below the list before moving it up into the spare rows.
+    /// Use shorter forms below the list before moving it up into the spare rows. Rows without
+    /// an item, such as a curve, give way for that. An item goes only when the pane is full.
     fn fits(&mut self, stack: &mut Stack, which: Which) -> bool {
         let rows = usize::from(self.high());
         let mut used = stack.measure(which, self.list_at);
@@ -751,13 +752,15 @@ impl Screen {
             } else {
                 0
             };
-            let over = (used + spare).saturating_sub(rows);
-            if over == 0 {
+            let moves = (used + spare).saturating_sub(rows);
+            if moves == 0 {
                 break;
             }
             let lines = &mut stack.parts[i].1;
             let room = &mut self.rooms[part as usize];
-            if room.is_some() {
+            let extra = lines.iter().filter(|line| line.key.is_empty()).count();
+            let over = used.saturating_sub(rows).max(moves.min(extra));
+            if room.is_some() && over > 0 {
                 let own = lines.len() - heading(lines);
                 *room = u16::try_from(own.saturating_sub(over)).ok();
                 *lines = self.lines(part);
