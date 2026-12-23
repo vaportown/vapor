@@ -21,14 +21,12 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Prompt
 
-- Enter uses the client, model, effort, and folder shown below the prompt, and running `vapor` in a project sets the folder only for an empty prompt. `[prompt.choice]`
-- Enter starts a session in the background, and the next prompt has the same folder and the default model and effort. `[prompt.start]`
-- One Enter starts one session, even when the reply is lost. `[prompt.start-once]`
+- Enter uses the client, model, effort, and folder shown below the prompt. Vapor never chooses a model from the words in the prompt. Running `vapor` in a project sets the folder only for an empty prompt. `[prompt.choice]`
+- One Enter starts one session in the background, even if the reply is lost. The next prompt keeps the folder and restores the default model and effort. `[prompt.start]`
 - Tab opens a board of every client, model, and effort level, and a wide window shows beside it what the chosen model has left. `[prompt.board]`
 - A known name after `@` selects a client, model, effort, folder, or mission, and unknown names stay in the prompt. `[prompt.names]`
 - A model's name means its newest release. Vapor tries logins with that release and the chosen effort first, and tells you if it starts with an older release or lower effort. `[prompt.newest]`
 - Until you save a default, Vapor prefers Claude's Opus or the preferred model of your first available client. If the preferred model is missing, Vapor selects the first model on that row. `[prompt.default]`
-- Vapor runs the model you picked, and never chooses one from the words in the prompt. `[prompt.your-model]`
 - Enter on a model that is used up says when it returns and starts nothing. `[prompt.used-up]`
 - A prompt can start a mission, and its text becomes the brief. `[prompt.mission]`
 

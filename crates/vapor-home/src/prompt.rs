@@ -635,7 +635,7 @@ impl Part for Prompt {
             if let Under::Folders(folders, _) = &self.under {
                 // The screen puts everything after the choice in the scrollable list.
                 lines.extend(
-                    self.news(cx)
+                    self.news(home, cx)
                         .unwrap_or_else(|| vec![Line::new(CHOICE, vec![])]),
                 );
                 lines.push(Line::blank());
@@ -1689,7 +1689,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.text(), "b", "the one that was refused");
     }
 
-    // [prompt.start-once]
+    // [prompt.start]
     #[test]
     fn a_restart_loses_no_prompt_and_starts_none_twice() {
         let mut t = Try::new();
@@ -2098,7 +2098,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     }
 
     proptest! {
-        // [prompt.choice] [prompt.your-model]
+        // [prompt.choice]
         #[test]
         fn enter_starts_what_the_choice_line_said(
             pressed in proptest::collection::vec((any_key(), any::<bool>()), 0..60),
