@@ -1118,7 +1118,8 @@ impl<'a> Work<'a> {
             return;
         }
         worker.reported = Some(turn.clone());
-        worker.owes = false;
+        // Text that was typed since then is more work.
+        worker.owes = worker.tell.as_ref().is_some_and(|tell| tell.at.is_some());
         worker.failed = 0;
         let id = worker.session.clone();
         // A result that the worker wrote itself is enough.

@@ -11,7 +11,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vapor_core::missions::{
     Do, Doing, Folder, How, Login, Manager, Outcome, Pane, Room, Seen, SeenSession, Stage, Step,
-    Tell, View, group,
+    Tell, View, Worker, group,
 };
 use vapor_proto::AccountId;
 use vapor_proto::home::{Client, Family, Secs};
@@ -263,7 +263,7 @@ impl Week {
 
     fn note(&mut self, what: impl FnOnce() -> String) {
         if let Some(trace) = &mut self.trace {
-            if trace.len() == 100 {
+            if trace.len() == 40 {
                 trace.pop_front();
             }
             trace.push_back(format!("{} {}", clock(self.now), what()));
@@ -1061,7 +1061,8 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeMap<&'static str, u32
         let left = week.missions.iter().filter(|_| week.trace.is_some());
         let left = left.flat_map(|m| {
             let status = format!("{} {:?}", m.record.id, m.record.status);
-            let workers = m.manager.workers.iter().map(|w| {
+            let live = |w: &&Worker| w.holds_place() || w.stage == Stage::Queued;
+            let workers = m.manager.workers.iter().filter(live).map(|w| {
                 let doing = w.session.as_ref().and_then(|id| week.sessions.get(id));
                 let doing = doing.map(|s| (&s.doing, s.alive));
                 format!(
@@ -1114,7 +1115,7 @@ fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
         let again = week(*seed, true, true).expect_err("the same failure");
         let all: Vec<_> = failed.iter().map(|(_, why)| why.as_str()).collect();
         let took = began.elapsed();
-        panic!("\n{}\nerror: {took:?}\n{again}", all.join("\n"));
+        panic!("\n{again}\nerror: {took:?}\n{}", all.join("\n"));
     }
     println!("{counts:#?}");
     let expected = [

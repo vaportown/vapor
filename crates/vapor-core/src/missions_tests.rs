@@ -873,6 +873,22 @@ fn typed_text_that_starts_a_turn_is_done() {
 }
 
 #[test]
+fn text_that_was_typed_right_after_a_turn_keeps_the_folder() {
+    let mut bed = Bed::checked();
+    bed.seen.folder = Folder::Shared { taken: false };
+    bed.hire();
+    bed.act(Author::Chat, tell("w1", "Now the next page."))
+        .unwrap();
+    bed.act(Author::Chat, start("Second.")).unwrap();
+    bed.finishes(W1, "t1", "Done.");
+    bed.look();
+    assert!(matches!(bed.todo()[..], [Do::Type { .. }]));
+    bed.wait(20);
+    assert_eq!(bed.count(EntryKind::Result), 1);
+    assert_eq!(bed.worker("w2").stage, Stage::Queued);
+}
+
+#[test]
 fn text_that_cant_be_typed_opens_the_conversation_again_at_once() {
     for text in ["Look at @docs/install.md.", &"a".repeat(600)] {
         let mut bed = Bed::checked();

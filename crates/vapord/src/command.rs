@@ -230,8 +230,13 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is required for stable host identity".to_string())?;
-    let profile = vapor_os::private_file::profile::acquire(&home, cfg.state.as_deref())
-        .map_err(|err| format!("cannot open a private, unlocked Vapor profile: {err}"))?;
+    let profile =
+        vapor_os::private_file::profile::acquire(&home, cfg.state.as_deref()).map_err(|err| {
+            match err.kind() {
+                std::io::ErrorKind::ResourceBusy => err.to_string(),
+                _ => format!("cannot open a private, unlocked Vapor profile: {err}"),
+            }
+        })?;
     let host_id = load_or_create_host_id(&home)
         .map_err(|err| format!("failed to initialize host identity: {err}"))?;
     let listen_addr = match (cfg.listen, &cfg.socket) {
@@ -254,15 +259,11 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         return Err("non-loopback listeners require VAPOR_AUTH_TOKEN or --auth-token".to_string());
     }
 
-    let mut state =
-        DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
-            .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
-    state.find_claude_folder().await;
-    state.local_health(vapor_store::local_health::Development::local());
-
     // Before anything is bound or served: see `shutdown`.
     let stop = shutdown::signals();
 
+    // Up to 0.7.84, a daemon doesn't take the lock on its database. While one runs at this
+    // address, the start ends here, before it opens that database.
     let tcp_bound = if let Some(addr) = listen_addr {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
@@ -321,6 +322,21 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         (local_addr.to_string() != DEFAULT_LISTEN).then(|| format!("http://{local_addr}"))
     });
 
+    let address = custom_daemon_url.clone();
+    let runs = format!(
+        "Vapor {VERSION} already runs at {} as process {}.",
+        address.unwrap_or_else(|| format!("http://{DEFAULT_LISTEN}")),
+        std::process::id()
+    );
+    if let Err(err) = profile.announce(&runs) {
+        eprintln!("vapord: failed to write what runs into the lock file: {err}");
+    }
+
+    let mut state =
+        DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
+            .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+    state.find_claude_folder().await;
+    state.local_health(vapor_store::local_health::Development::local());
     if let Some(url) = custom_daemon_url {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
     }
