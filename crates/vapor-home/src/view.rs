@@ -151,8 +151,8 @@ pub enum Piece {
     Bar {
         left: u8,
         cells: u16,
-        /// Marks the percentage that an even pace would leave, for a limit that has a reset.
-        pace: Option<u8>,
+        /// The color of what is left.
+        tone: Tone,
     },
     /// One row of a curve, which `curve.rs` makes.
     Curve(Slice),
