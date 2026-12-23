@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::missions::bench::task;
+use crate::tasks::note_conversation;
 use serde_json::{Value, json};
 use std::io::Write as _;
 use vapor_proto::home::Role;
@@ -137,7 +138,7 @@ impl Bed {
         (session.created_at_secs, session.updated_at_secs) = (NOON, NOON + HOUR);
         let mission = facet(&self.mission.id, Role::Worker);
         session.facets.insert(FACET.into(), mission);
-        let native = json!({"id": conversation, "account_id": login});
+        let native = json!({"provider": provider, "id": conversation, "account_id": login});
         session.facets.insert(NATIVE_SESSION_FACET.into(), native);
         self.db().upsert_task(&session).unwrap();
     }
@@ -322,6 +323,51 @@ fn a_conversation_on_another_login_adds_only_what_is_new() {
     bed.write(&helper("two", "y"), &copied);
     bed.session("chat", ProviderKind::Claude, "two", &id(1));
     assert_eq!(bed.fuel(), exactly(ALL + 30));
+}
+
+// [missions.limit] Until everything is read, the mission may be at its limit.
+#[test]
+fn there_is_no_week_before_everything_was_read_once() {
+    let mut bed = Bed::new();
+    bed.session("w1", ProviderKind::Claude, "one", &id(1));
+    let long = json!({"type": "user", "content": "x".repeat(1 << 20)});
+    let mut rows = vec![long; 17];
+    rows.push(claude("a", NOON + 60, WORK));
+    bed.write(&chat("one"), &rows);
+    let week = |bed: &Bed| bed.books.shown[&bed.mission.id].week;
+    assert!(bed.look(), "one look doesn't read all of it");
+    assert_eq!(week(&bed), None);
+    assert_eq!(bed.fuel(), exactly(20));
+    assert_eq!(week(&bed).map(|week| week.fuel()), Some(20));
+}
+
+// [missions.fuel] A session can go on with another client before anybody looks.
+#[test]
+fn a_session_counts_with_every_conversation_it_had() {
+    let mut bed = Bed::new();
+    bed.session("w1", ProviderKind::Claude, "one", &id(1));
+    bed.write(&chat("one"), &[claude("a", NOON + 60, WORK)]);
+    let mut session = bed
+        .db()
+        .mission_sessions(&bed.mission.id)
+        .unwrap()
+        .remove(0);
+    let next = AccountId("codex".into());
+    session.provider = ProviderKind::Codex;
+    session.account_id = Some(next.clone());
+    note_conversation(&mut session, ProviderKind::Codex, &next, Some(&id(2)));
+    bed.db().upsert_task(&session).unwrap();
+    let answer = codex(&id(2), "d", NOON + 120, "gpt-6.3-astra", OTHER);
+    bed.write(&rollout(2), &[codex_head(&id(2), None), answer]);
+    assert_eq!(bed.fuel(), exactly(36));
+    // It goes back to the first one, and nothing counts twice.
+    let before = AccountId("one".into());
+    session.provider = ProviderKind::Claude;
+    session.account_id = Some(before.clone());
+    note_conversation(&mut session, ProviderKind::Claude, &before, Some(&id(1)));
+    bed.db().upsert_task(&session).unwrap();
+    bed.write(&chat("one"), &[claude("b", NOON + 180, WORK)]);
+    assert_eq!(bed.fuel(), exactly(56));
 }
 
 // [missions.fuel]
@@ -555,17 +601,22 @@ fn a_mission_without_any_use_has_no_number() {
 #[test]
 fn prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again() {
     let mut bed = Bed::whole();
+    let week = |bed: &Bed| bed.books.shown[&bed.mission.id].week;
     bed.silent = true;
     assert_eq!(bed.fuel(), at_least(0));
     assert_eq!(bed.asked, 1, "Trail doesn't answer, so the rest waits");
+    // Nobody knows yet whether the mission is at its limit, so what held it before still does.
+    assert!(week(&bed).unwrap().unsure);
     bed.silent = false;
     assert_eq!(bed.fuel(), exactly(ALL));
+    assert_eq!(week(&bed).map(|week| week.fuel()), Some(ALL));
     let asked = bed.asked;
     assert_eq!(bed.fuel(), exactly(ALL));
     assert_eq!(bed.asked, asked);
     // Yesterday's prices are better than none.
     (bed.now, bed.silent) = (bed.now + DAY + 1, true);
     assert_eq!(bed.fuel(), exactly(ALL));
+    assert_eq!(week(&bed).map(|week| week.fuel()), Some(ALL));
 }
 
 #[test]

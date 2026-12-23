@@ -78,14 +78,15 @@ pub fn left_at(account: &AccountRecord, at_secs: u64) -> Option<u16> {
 /// The accounts that hold the reserve for a mission manager: signed in, with at least a
 /// tenth left. A parked Antigravity login counts, because Vapor switches to it once the
 /// active one is empty. Without it, work would stop at a tenth of the active one and the
-/// switch would never come.
+/// switch would never come. A login that the person keeps separate holds none, because
+/// missions leave it alone.
 pub fn reserve_holders<'a>(
     accounts: impl IntoIterator<Item = &'a AccountRecord>,
     now_secs: u64,
 ) -> Vec<AccountId> {
     accounts
         .into_iter()
-        .filter(|account| account.readiness == AccountReadiness::Ready)
+        .filter(|account| account.readiness == AccountReadiness::Ready && !account.is_separate())
         .filter(|account| left_at(account, now_secs).is_some_and(|left| left >= RESERVE.0))
         .map(|account| account.id.clone())
         .collect()
@@ -94,7 +95,9 @@ pub fn reserve_holders<'a>(
 /// Whether work may start or go on with this account. It may when more than a tenth is left,
 /// when the account resets within the hour, and when another account holds the reserve.
 pub fn leaves_reserve(account: &AccountRecord, holders: &[AccountId], now_secs: u64) -> bool {
-    left_at(account, now_secs.saturating_add(RESERVE_ENDS_SECS)).is_none_or(|left| left > RESERVE.0)
+    account.is_separate()
+        || left_at(account, now_secs.saturating_add(RESERVE_ENDS_SECS))
+            .is_none_or(|left| left > RESERVE.0)
         || holders.iter().any(|id| id != &account.id)
 }
 
@@ -304,6 +307,37 @@ pub(crate) fn admits(
             .as_ref()
             .is_none_or(|pin| pin == host_id)
         && (account.supports_images || !has_queued_images)
+}
+
+/// Whether the person keeps a login apart from a session. `own` is the login where the session
+/// runs or its conversation is, `None` for a new session. That one goes to a separate login when
+/// it can't go to any other of its client.
+pub fn kept_apart<'a, L: IntoIterator<Item = &'a AccountRecord>>(
+    logins: L,
+    own: Option<&'a AccountRecord>,
+    client: ProviderKind,
+    host_id: &HostId,
+    exclude: &[AccountId],
+) -> impl Fn(&AccountRecord) -> bool + use<'a, L> {
+    let is_choice = |login: &AccountRecord| {
+        login.provider == client
+            && login.takes_session_from(None)
+            && admits(login, host_id, exclude, false)
+    };
+    let is_alone = own.is_none() && !logins.into_iter().any(is_choice);
+    move |login| !(login.takes_session_from(own) || is_alone && login.provider == client)
+}
+
+/// This computer's logins for work that belongs to none of them, such as a new session or a
+/// mission. A separate login stands in only while its client has no other.
+pub fn for_new_work<'a>(
+    logins: impl IntoIterator<Item = &'a AccountRecord>,
+) -> Vec<&'a AccountRecord> {
+    let mut logins: Vec<_> = logins.into_iter().collect();
+    let shared = logins.iter().filter(|login| !login.is_separate());
+    let shared: Vec<_> = shared.map(|login| login.provider).collect();
+    logins.retain(|login| !login.is_separate() || !shared.contains(&login.provider));
+    logins
 }
 
 #[cfg(test)]
@@ -688,6 +722,35 @@ mod tests {
         let five_hour = both.usage.as_mut().unwrap().five_hour.as_mut().unwrap();
         five_hour.resets_at_secs = Some(now + 60);
         assert!(may_use(&both, &[]));
+
+        // No mission runs on a separate login, so its last tenth is there for its sessions.
+        let mut separate = week("c", 9_000, far);
+        separate.set_sharing(vapor_proto::Sharing::Separate);
+        assert!(may_use(&separate, &[]));
+        assert!(!may_use(
+            &week("a", 9_000, far),
+            std::slice::from_ref(&separate)
+        ));
+    }
+
+    #[test]
+    fn new_work_uses_a_separate_login_only_where_its_client_has_no_other() {
+        let login = |(id, client, separate)| {
+            let mut login = make_account(id, client);
+            if separate {
+                login.set_sharing(vapor_proto::Sharing::Separate);
+            }
+            login
+        };
+        let logins = [
+            ("a", ProviderKind::Claude, true),
+            ("b", ProviderKind::Codex, true),
+            ("c", ProviderKind::Claude, false),
+            ("d", ProviderKind::Codex, true),
+        ]
+        .map(login);
+        let ids = for_new_work(&logins).into_iter().map(|login| &*login.id.0);
+        assert_eq!(ids.collect::<Vec<_>>(), ["b", "c", "d"]);
     }
 
     #[test]
@@ -733,6 +796,30 @@ mod tests {
         let ranked = rank_accounts(&accounts, now);
         assert_eq!(ranked[0].id, AccountId("claude:fresh".into()));
         assert_eq!(ranked[1].id, AccountId("claude:stale".into()));
+    }
+
+    #[test]
+    fn a_new_session_goes_to_a_separate_login_only_when_nothing_else_is_there() {
+        let host = HostId("host-1".into());
+        let mut work = make_account("a", ProviderKind::Claude);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let home = make_account("b", ProviderKind::Claude);
+        let mut elsewhere = make_account("c", ProviderKind::Claude);
+        elsewhere.pinned_host = Some(HostId("host-2".into()));
+        let codex = make_account("d", ProviderKind::Codex);
+        let logins = [work, home, elsewhere, codex];
+        let apart = |own: Option<usize>, exclude: &[usize]| {
+            let exclude: Vec<_> = exclude.iter().map(|at| logins[*at].id.clone()).collect();
+            let own = own.map(|at| &logins[at]);
+            let is_apart = kept_apart(&logins, own, ProviderKind::Claude, &host, &exclude);
+            let apart = logins.iter().filter(|login| is_apart(login));
+            apart.map(|login| login.label.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(apart(None, &[]), ["a"]);
+        assert!(apart(None, &[1]).is_empty());
+        assert_eq!(apart(Some(0), &[]), ["b", "c", "d"]);
+        assert_eq!(apart(Some(1), &[1]), ["a"]);
+        assert_eq!(apart(Some(3), &[1]), ["a"]);
     }
 
     #[test]

@@ -27,10 +27,10 @@ use vapor_core::followup::{
     is_vapor_automated_prompt,
 };
 use vapor_proto::{ProviderKind, PublicTurn};
-use vapor_providers::completed_turn::CompletedTurn;
+use vapor_providers::completed_turn::{CompletedTurn, can_follow};
 use vapor_providers::judge::FollowupReviewResult;
 
-use crate::autopilot::{Observed, Pace, TermModes};
+use crate::autopilot::{Observed, Pace, TermModes, enter_pause};
 use crate::session_approval::Policy;
 
 /// How many evaluated turn IDs are remembered so a settled turn is never judged twice.
@@ -174,7 +174,19 @@ enum PasteStep {
         until: Option<Instant>,
         sent_ms: u64,
         check_at: Instant,
+        /// From then on, a client that has left the words in its editor gets another Enter.
+        again: Instant,
     },
+}
+
+/// Words that Vapor typed, and since when all of them have stood in the editor.
+struct Typed {
+    line: String,
+    /// The person has pressed a key since when this isn't the newest number.
+    selection_generation: u64,
+    since: Option<Instant>,
+    /// Whether the client has drawn them at all.
+    drawn: bool,
 }
 
 struct PendingPaste {
@@ -184,7 +196,9 @@ struct PendingPaste {
     policy: Policy,
     paste_epoch: u64,
     enter_due: Instant,
-    enter_by: Instant,
+    /// Until then the words have to be in the editor.
+    shown_by: Instant,
+    enters: usize,
     step: PasteStep,
 }
 
@@ -211,9 +225,27 @@ pub(crate) struct AutoFollowup {
     retry: Option<(String, Instant)>,
     recap: Option<Recap>,
     pending_paste: Option<PendingPaste>,
+    typed: Option<Typed>,
 }
 
 impl AutoFollowup {
+    /// Vapor typed `line`, and it still needs its Enter.
+    pub(crate) fn watch(&mut self, line: &str, selection_generation: u64) {
+        self.typed = Some(Typed {
+            line: line.to_owned(),
+            selection_generation,
+            since: None,
+            drawn: false,
+        });
+    }
+
+    /// Whether all of the words that Vapor typed have waited in the editor for a while.
+    pub(crate) fn text_waits(&self, now: Instant) -> bool {
+        (self.typed.as_ref())
+            .and_then(|typed| typed.since)
+            .is_some_and(|since| now.saturating_duration_since(since) >= self.pace.text_waits)
+    }
+
     /// Whether no review, retry, recap, or typed follow-up is under way.
     pub(crate) fn is_quiet(&self) -> bool {
         self.pending_judge.is_none()
@@ -254,6 +286,7 @@ impl AutoFollowup {
             retry: None,
             recap: None,
             pending_paste: None,
+            typed: None,
         }
     }
 
@@ -335,6 +368,7 @@ impl AutoFollowup {
         self.next_check = None;
         self.pending_judge = None;
         self.pending_paste = None;
+        self.typed = None;
     }
 
     pub(crate) fn expect_recap(&mut self, prompt: String, source: Option<CompletedTurn>) {
@@ -385,16 +419,21 @@ impl AutoFollowup {
     }
 
     /// What became of the last write. A refused one put nothing in, so the next look tries it
-    /// again until the draft's time is over.
+    /// again.
     pub(crate) fn written(&mut self, sent: Option<std::io::Result<bool>>) {
         match sent {
             Some(Ok(true)) => {}
             Some(Ok(false)) => {
                 if let Some(paste) = &mut self.pending_paste {
-                    paste.step = match paste.step {
-                        PasteStep::Started { .. } => PasteStep::Enter,
-                        PasteStep::Draft | PasteStep::Enter => PasteStep::Draft,
-                    };
+                    match &mut paste.step {
+                        // The client can still take an earlier Enter.
+                        PasteStep::Started {
+                            again, check_at, ..
+                        } if paste.enters > 1 => *again = *check_at,
+                        PasteStep::Started { .. } => paste.step = PasteStep::Enter,
+                        PasteStep::Draft | PasteStep::Enter => paste.step = PasteStep::Draft,
+                    }
+                    paste.enters = paste.enters.saturating_sub(1);
                 }
             }
             // The settings changed, or a part of the text can be in the editor.
@@ -497,6 +536,27 @@ impl AutoFollowup {
             screen_epoch,
         } = frame;
 
+        // The screen says whether the client has taken the words, whoever typed them and whatever
+        // became of that. A person who types has seen them.
+        self.typed
+            .take_if(|typed| typed.selection_generation != selection_generation);
+        if let Some(typed) = &mut self.typed {
+            if seen.working {
+                typed.since = None;
+            } else if screen_settled && draft_shown(&typed.line) {
+                typed.since.get_or_insert(seen.now);
+                typed.drawn = true;
+            } else if screen_settled {
+                typed.since = None;
+                if seen.at_empty_prompt && typed.drawn {
+                    self.typed = None;
+                }
+            }
+        }
+        let stands = screen_settled
+            && (self.typed.as_ref().zip(self.pending_paste.as_ref()))
+                .is_some_and(|(typed, paste)| typed.since.is_some() && typed.line == paste.line);
+
         if !self.enabled {
             return FollowupAction::Nothing;
         }
@@ -566,7 +626,7 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
-        // Phase 2. Verify the pasted draft before sending its only Enter.
+        // Phase 2. Verify the pasted draft before each Enter.
         if let Some(paste) = &mut self.pending_paste {
             let still_valid = !blocked
                 && policy == paste.policy
@@ -575,9 +635,10 @@ impl AutoFollowup {
             let pasted = paste.step != PasteStep::Draft;
             match &mut paste.step {
                 PasteStep::Draft | PasteStep::Enter => {
+                    // Once all of the words stand in the editor, no time is over.
                     if !still_valid
                         || !seen.clear_to_submit
-                        || seen.now >= paste.enter_by
+                        || seen.now >= paste.shown_by && !(pasted && (stands || !screen_settled))
                         || !pasted && screen_settled && !seen.at_empty_prompt
                     {
                         self.withheld();
@@ -587,7 +648,7 @@ impl AutoFollowup {
                         || pasted
                             && (seen.now < paste.enter_due
                                 || screen_epoch == paste.paste_epoch
-                                || !draft_shown(&paste.line))
+                                || !stands)
                     {
                         return FollowupAction::Nothing;
                     }
@@ -616,17 +677,22 @@ impl AutoFollowup {
                         return FollowupAction::Paste { bytes, line };
                     }
                     self.turn_seen = false;
+                    // If this one is refused, the next look that tries it comes later.
+                    paste.enter_due = seen.now + self.pace.enter_delay;
                     paste.step = PasteStep::Started {
                         until: Some(seen.now + self.pace.answer_grace),
                         sent_ms: seen.now_ms,
                         check_at: seen.now + self.pace.enter_delay,
+                        again: seen.now + enter_pause(paste.enters),
                     };
+                    paste.enters += 1;
                     return FollowupAction::Enter;
                 }
                 PasteStep::Started {
                     until,
                     sent_ms,
                     check_at,
+                    again,
                 } => {
                     // A short answer might finish between frames. The exact
                     // submitted line in a fresh transcript can prove it.
@@ -634,6 +700,29 @@ impl AutoFollowup {
                     if !still_valid || (!seen.clear_to_submit && !seen.working) {
                         self.withheld();
                         return FollowupAction::Nothing;
+                    }
+                    // The words still stand there, so the client didn't take the last Enter.
+                    // Its log says when it did, and when another turn has ended since.
+                    if stands && !seen.working && seen.now >= *again {
+                        *again = seen.now + enter_pause(paste.enters);
+                        let read = paste.transcript.map(|before| (before, read_turn()));
+                        let same = match read {
+                            None => true,
+                            Some((_, TurnRead::Pending)) => {
+                                *again = seen.now + self.pace.enter_delay;
+                                false
+                            }
+                            Some((before, TurnRead::Ready(turn))) => {
+                                !turn.has_active_background && turn.evidence() == before
+                            }
+                            Some((_, TurnRead::None)) => false,
+                        };
+                        if same {
+                            *until = Some(seen.now + self.pace.answer_grace);
+                            *check_at = seen.now + self.pace.enter_delay;
+                            paste.enters += 1;
+                            return FollowupAction::Enter;
+                        }
                     }
                     // Past the grace period, work alone cannot identify the
                     // request. Wait for an exact match at the next idle prompt.
@@ -653,7 +742,7 @@ impl AutoFollowup {
                             };
                         if let TurnRead::Ready(turn) = result
                             && !turn.from_screen_tail
-                            && turn.at_ms >= *sent_ms
+                            && can_follow(turn.at_ms, *sent_ms)
                             && turn.earlier_requests.is_empty()
                             && turn.user_prompt.as_ref() == Some(&paste.line)
                             && !turn.assistant_response.trim().is_empty()
@@ -749,6 +838,7 @@ impl AutoFollowup {
             self.consecutive = self.consecutive.saturating_add(1);
             self.last_followup_ms = Some(seen.now_ms);
             self.human_typed_idle = false;
+            self.watch(&line, selection_generation);
             self.pending_paste = Some(PendingPaste {
                 line: line.clone(),
                 transcript,
@@ -756,7 +846,8 @@ impl AutoFollowup {
                 policy,
                 paste_epoch: screen_epoch,
                 enter_due: seen.now + self.pace.enter_delay,
-                enter_by: seen.now + self.pace.enter_delay + self.pace.answer_grace * 2,
+                shown_by: seen.now + self.pace.enter_delay + self.pace.answer_grace * 2,
+                enters: 0,
                 step: PasteStep::Enter,
             });
             return FollowupAction::Paste { bytes, line };
@@ -1895,6 +1986,7 @@ mod tests {
     fn a_slow_followup_receipt_releases_the_editor_and_can_resume_only_its_own_turn() {
         for case in [
             "exact",
+            "whole second",
             "other",
             "stale",
             "input",
@@ -1942,6 +2034,8 @@ mod tests {
             match case {
                 "extra request" => reply.earlier_requests.push("Stop here.".into()),
                 "other" | "late spinner" => reply.user_prompt = Some("Another request.".into()),
+                // Antigravity's time for an answer that came right after the request.
+                "whole second" => reply.at_ms = sent_ms - sent_ms % 1000,
                 "stale" => reply.at_ms = sent_ms - 1,
                 "input" => f.selection_generation += 1,
                 "policy" => af.policy_changed(sent_ms + 35),
@@ -1957,7 +2051,7 @@ mod tests {
                 let action = tick(&mut af, f, reply.clone());
                 assert_eq!(
                     matches!(action, FollowupAction::StartJudge { .. }),
-                    matches!(case, "exact" | "late work") && elapsed == 150,
+                    matches!(case, "exact" | "whole second" | "late work") && elapsed == 150,
                     "{case} {elapsed} ms"
                 );
                 assert!(matches!(
@@ -2058,16 +2152,82 @@ mod tests {
         for _ in 0..3 {
             af.written(refused());
             assert!(af.typing() && !af.submitted());
+            assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
+            f.seen.now += fast_pace().enter_delay;
             assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Enter);
         }
+        // No time is over for words that stand in the editor, only for words that never came.
         af.written(refused());
         f.seen.now += time_is_over;
-        assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
+        assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Enter);
+        af.written(refused());
+        assert_eq!(look(&mut af, f, &turn, "gone"), FollowupAction::Nothing);
         assert!(!af.typing());
     }
 
     #[test]
-    fn a_slow_client_never_gets_another_enter_for_the_same_followup() {
+    fn enter_goes_in_again_while_exactly_the_typed_words_stand_in_the_editor() {
+        for case in ["taken", "answered", "changed", "touched", "newer", "off"] {
+            let (mut af, mut f, mut turn, line) = first_followup_enter();
+            let (sent, sent_ms) = (f.seen.now, f.seen.now_ms);
+            let look = |af: &mut AutoFollowup, f: &mut FollowupFrame, ms, turn: &_, shown: &str| {
+                f.seen.now = sent + Duration::from_millis(ms);
+                f.seen.now_ms = sent_ms + ms;
+                let (facts, modes) = (sample_facts(), TermModes::default());
+                let turn = TurnRead::Ready(TurnSnapshot::clone(turn));
+                tick_turn(af, *f, &facts, &modes, turn, &mut |text| text == shown)
+            };
+            let mut enters = Vec::new();
+            for at in 0..=164 {
+                match look(&mut af, &mut f, at * 1000, &turn, &line) {
+                    FollowupAction::Enter => enters.push(at),
+                    action => assert_eq!(action, FollowupAction::Nothing, "{at}"),
+                }
+                assert_eq!(af.text_waits(f.seen.now), at >= 60, "{case} {at}");
+            }
+            assert_eq!(enters, [1, 4, 14, 44, 104, 164], "{case}");
+            assert_eq!(af.consecutive_sent(), 1);
+
+            let mut shown = line.clone();
+            match case {
+                // The client works right after the last Enter, and then its editor is empty.
+                "taken" => {
+                    f.seen.working = true;
+                    let action = look(&mut af, &mut f, 164_010, &turn, "");
+                    assert_eq!(action, FollowupAction::Nothing);
+                    f.seen.working = false;
+                    f.seen.at_empty_prompt = true;
+                    shown.clear();
+                }
+                // Nobody saw it work. Its log has the answer to an earlier Enter.
+                "answered" => {
+                    turn = sample_turn("late", sent_ms + 50, Some(&line), "Tests passed.");
+                    f.seen.at_empty_prompt = true;
+                    shown.clear();
+                }
+                // The person changed a letter, or moved the cursor.
+                "changed" => shown.push('s'),
+                "touched" => f.selection_generation += 1,
+                // Another turn has ended since, so the words can be out of date.
+                "newer" => turn.id = "another".into(),
+                _ => f.policy.enabled = false,
+            }
+            let mut judged = false;
+            for at in 165..=400 {
+                let action = look(&mut af, &mut f, at * 1000, &turn, &shown);
+                assert_ne!(action, FollowupAction::Enter, "{case} {at}");
+                judged |= matches!(action, FollowupAction::StartJudge { .. });
+            }
+            assert_eq!(judged, case == "answered", "{case}");
+            // Vapor doesn't send the words then, and they still wait there.
+            let waits = matches!(case, "newer" | "off");
+            assert_eq!(af.text_waits(f.seen.now), waits, "{case}");
+        }
+    }
+
+    /// A slow client can accept the key and leave the words on the screen for a moment.
+    #[test]
+    fn a_followup_gets_no_second_enter_within_a_second() {
         for repaint in [false, true] {
             let (mut af, mut f, turn, line) = first_followup_enter();
             let sent = f.seen.now;

@@ -346,6 +346,79 @@ async fn a_waiting_session_names_the_first_reset_it_can_use() {
 }
 
 #[tokio::test]
+async fn a_session_on_a_separate_login_waits_there_and_no_other_session_does() {
+    use vapor_proto::home::SessionState::WaitingForUsage;
+    use vapor_proto::{AttentionKind, Sharing, TaskAttention};
+
+    let place = Place::new();
+    let state = &place.1;
+    let now = DaemonState::now_secs();
+    place.answers(&[
+        ("claude:work", "opus", "claude-opus-5-6"),
+        ("claude:home", "opus", "claude-opus-5-6"),
+    ]);
+    let shown = |login: &str| {
+        let mut waiting = task("waiting");
+        waiting.account_id = Some(AccountId(login.into()));
+        waiting.attention = Some(TaskAttention {
+            kind: AttentionKind::Limit,
+            message: String::new(),
+            since_secs: now,
+        });
+        state.hold_tasks().upsert(waiting);
+        crate::home::sessions::read(state, &[]).1[0].state
+    };
+    for (work, home) in [(now + 600, now + 3_600), (now + 3_600, now + 600)] {
+        place.week("claude:work", BasisPoints::FULL, work).await;
+        place.week("claude:home", BasisPoints::FULL, home).await;
+        let id = AccountId("claude:work".into());
+        state.set_sharing(&id, Sharing::Separate).await.unwrap();
+        for (login, back) in [("claude:work", work), ("claude:home", home)] {
+            assert_eq!(shown(login), WaitingForUsage { until: Some(back) });
+        }
+    }
+    // Nobody knows when the person lifts a hold, whatever the other login says.
+    let held = AccountReadiness::Held {
+        reason: "travel".into(),
+    };
+    place.login("claude:work", ProviderKind::Claude, held).await;
+    assert_eq!(shown("claude:work"), WaitingForUsage { until: None });
+}
+
+#[tokio::test]
+async fn a_start_gets_a_separate_login_only_by_its_name() {
+    let place = Place::new();
+    let ready = AccountReadiness::Ready;
+    for id in ["claude:home", "claude:work"] {
+        place.login(id, ProviderKind::Claude, ready.clone()).await;
+    }
+    place.answers(&[
+        ("claude:home", "opus", "claude-opus-5-5"),
+        ("claude:work", "opus", "claude-opus-5-6"),
+        ("claude:work", "fable", "claude-fable-5-2"),
+    ]);
+    let work = AccountId("claude:work".into());
+    let separate = vapor_proto::Sharing::Separate;
+    place.1.set_sharing(&work, separate).await.unwrap();
+    assert_eq!(
+        place.board(),
+        ["Claude: Fable claude-fable-5-2 NoLogin, Opus claude-opus-5-5 Ready"]
+    );
+    let order = |family| Shelf::read(&place.1).model(family).unwrap().order;
+    assert_eq!(order(Family::Opus), ["claude:home"]);
+    // The board says where the model is, and a start that names the login gets it.
+    assert_eq!(order(Family::Fable), ["claude:work"]);
+    let start = |login| launch(&place.1, Family::Fable, login);
+    assert_eq!(start(None).unwrap_err().0, Refusal::SignedOut);
+    assert_eq!(start(Some("claude:work")), Ok(()));
+
+    // It is the only one of its client.
+    let home = AccountId("claude:home".into());
+    place.1.remove_account(&home, true).await.unwrap();
+    assert_eq!(start(None), Ok(()));
+}
+
+#[tokio::test]
 async fn a_used_up_model_says_when_the_first_login_returns() {
     let place = Place::new();
     let now = DaemonState::now_secs();
@@ -446,6 +519,12 @@ async fn a_worker_leaves_a_login_billed_per_token_to_the_person() {
     place.week("claude:plan", BasisPoints::ZERO, soon).await;
     let on_plan = (Room::Ready, vec!["claude:plan".to_owned()]);
     assert_eq!(opus(&[]), on_plan);
+
+    // No worker runs on a separate login, so that one can't take the work.
+    let plan = AccountId("claude:plan".into());
+    let separate = vapor_proto::Sharing::Separate;
+    place.1.set_sharing(&plan, separate).await.unwrap();
+    assert_eq!(opus(&[Family::Opus]), on_paid);
 }
 
 #[tokio::test]
@@ -576,6 +655,126 @@ async fn the_default_follows_the_logins_until_the_person_sets_one() {
         ..astra
     };
     assert_eq!(default(&again), want);
+}
+
+// [prompt.default]
+#[tokio::test]
+async fn another_model_stands_in_while_the_default_has_no_room() {
+    let place = Place::new();
+    let state = &place.1;
+    let now = DaemonState::now_secs();
+    let (soon, late) = (now + 3 * 3_600, now + 90 * 3_600);
+    let clock = |at| clock(at, now, vapor_os::terminal::utc_offset(at).unwrap_or(0));
+    let half = BasisPoints(5_000);
+    place.answers(&[
+        ("claude:a", "fable", "claude-fable-5-2"),
+        ("claude:a", "opus", "claude-opus-5-6"),
+        ("codex:late", "astra", "gpt-6.3-astra"),
+        ("codex:soon", "astra", "gpt-6.3-astra"),
+        ("codex:paid", "astra", "gpt-6.3-astra"),
+    ]);
+    // What stands in, the login that would take it, and why.
+    let instead = || {
+        let Instead { choice, why } = board(state).1.instead?;
+        assert_eq!((choice.effort, &choice.folder), (Some(Effort::Max), &None));
+        let Target::Model(family) = choice.target else {
+            panic!("{choice:?}")
+        };
+        Some((family.name(), choice.login.unwrap(), why))
+    };
+    let some = |model, login: &str, why: String| Some((model, login.to_owned(), why));
+    let codex = ProviderKind::Codex;
+    place.week("claude:a", half, late).await;
+    place.week_for("codex:late", codex, half, late).await;
+    place.week_for("codex:soon", codex, half, soon).await;
+    assert_eq!(instead(), None, "the default has room");
+
+    // The next client's first model, on the login whose limit resets first.
+    place.week("claude:a", BasisPoints::FULL, late).await;
+    let full = format!("Claude is full until {}", clock(late));
+    let astra = some("Astra", "codex:soon", full);
+    assert_eq!(instead(), astra);
+    let on = |setting: &str, on: bool| {
+        let file = ".config/vapor/settings.json";
+        place.write(file, &json!({ setting: on }));
+    };
+    on("switch-logins", false);
+    assert_eq!(instead(), None);
+    on("switch-logins", true);
+    state.usage_notes().keep_same_client(true);
+    assert_eq!(instead(), None);
+    state.usage_notes().keep_same_client(false);
+    assert_eq!(instead(), astra);
+    let out = AccountReadiness::SignedOut;
+    place.login("claude:a", ProviderKind::Claude, out).await;
+    let why = "Claude is signed out".to_owned();
+    assert_eq!(instead(), some("Astra", "codex:soon", why));
+
+    // Fable has a week of its own beside the one of all models.
+    let fable = choice(Family::Fable, Effort::Max, "/src/api");
+    set_default(state, fable).await.unwrap();
+    let mut login = Place::account("claude:a", ProviderKind::Claude, AccountReadiness::Ready);
+    let week = |used| QuotaWindow {
+        used,
+        resets_at_secs: Some(late),
+        window_secs: 604_800,
+    };
+    login.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        weekly: Some(week(half)),
+        groups: vec![vapor_proto::QuotaGroup {
+            name: "fable".into(),
+            models: vec!["fable".into()],
+            five_hour: None,
+            weekly: Some(week(BasisPoints::FULL)),
+        }],
+        ..Default::default()
+    });
+    state.upsert_account(login).await.unwrap();
+    state.usage_notes().keep_same_client(true);
+    let why = format!("Fable is full until {}", clock(late));
+    assert_eq!(instead(), some("Opus", "claude:a", why));
+    state.usage_notes().keep_same_client(false);
+    place.week("claude:a", BasisPoints::FULL, late).await;
+    assert_eq!(instead(), astra);
+
+    // Every token costs money there, and nobody chose it.
+    place
+        .login("codex:paid", codex, AccountReadiness::Ready)
+        .await;
+    for id in ["codex:late", "codex:soon"] {
+        place.week_for(id, codex, BasisPoints::FULL, late).await;
+    }
+    assert_eq!(instead(), None);
+}
+
+// [prompt.default] [usage.same-files]
+#[tokio::test]
+async fn a_separate_login_never_stands_in_for_the_default() {
+    let place = Place::new();
+    let state = &place.1;
+    let now = DaemonState::now_secs();
+    place.answers(&[
+        ("claude:a", "opus", "claude-opus-5-6"),
+        ("codex:home", "astra", "gpt-6.3-astra"),
+        ("codex:work", "astra", "gpt-6.3-astra"),
+    ]);
+    let late = now + 90 * 3_600;
+    place.week("claude:a", BasisPoints::FULL, late).await;
+    let (codex, half) = (ProviderKind::Codex, BasisPoints(5_000));
+    place.week_for("codex:home", codex, half, late).await;
+    place
+        .week_for("codex:work", codex, half, now + 3 * 3_600)
+        .await;
+    let takes_it = || board(state).1.instead?.choice.login;
+    assert_eq!(takes_it().as_deref(), Some("codex:work"));
+    // Nobody chose Codex, so it doesn't matter that it has no other login in the end.
+    for (id, next) in [("codex:work", Some("codex:home")), ("codex:home", None)] {
+        let id = AccountId(id.into());
+        let separate = vapor_proto::Sharing::Separate;
+        state.set_sharing(&id, separate).await.unwrap();
+        assert_eq!(takes_it().as_deref(), next);
+    }
 }
 
 // [prompt.default]

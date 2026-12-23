@@ -16,17 +16,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
+use vapor_core::order::{self, Offered, Step};
 use vapor_core::ranking::{
-    RESERVE, RESERVE_ENDS_SECS, leaves_reserve, lifts_at, limit_is_a_guess, per_token, rank_key,
+    RESERVE, RESERVE_ENDS_SECS, for_new_work, kept_apart, leaves_reserve, lifts_at,
+    limit_is_a_guess, per_token, rank_key,
 };
-use vapor_core::strength;
+use vapor_core::strength::{self, Fit};
+use vapor_core::usage_outlook::clock;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
-    Choice, Choices, Client, Cost, Effort, Family, Home, HomeReply, Model, ModelRow, Refusal, Role,
-    Room, Secs, Target, TypedIn,
+    Choice, Choices, Client, Cost, Effort, Family, Home, HomeReply, Instead, Model, ModelRow,
+    Refusal, Role, Room, Secs, Target, TypedIn,
 };
 use vapor_proto::missions::mission_of;
+use vapor_proto::settings::{Quality, Setting};
 use vapor_proto::{AccountId, AccountRecord};
+use vapor_providers::at_limit::describe;
 use vapor_providers::mission_routing::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
 use vapor_providers::opencode::routing::REVIEWED;
@@ -44,6 +49,42 @@ pub(crate) fn read(state: &DaemonState) -> Vec<ModelRow> {
     Shelf::read(state).rows()
 }
 
+/// The rows, and the choices with what stands in for the default while that has no room.
+pub(super) fn board(state: &DaemonState) -> (Vec<ModelRow>, Choices) {
+    let shelf = Shelf::read(state);
+    let rows = shelf.rows();
+    let mut choices = choices_for(state, &rows);
+    choices.instead = shelf.instead(state, &choices.default);
+    (rows, choices)
+}
+
+/// The login on which `shown` may start in place of the default. Nothing starts that the person
+/// didn't see before Enter.
+pub(super) fn stands_in(
+    state: &DaemonState,
+    default: &Choice,
+    shown: &Choice,
+) -> Result<AccountId, No> {
+    let changed = |say| No::new(Refusal::Changed, say);
+    let shelf = Shelf::read(state);
+    let wish = wish(default).ok_or_else(|| changed("The default has changed.".into()))?;
+    let name = wish.family.name();
+    if !shelf.lacks_room(&wish) {
+        return Err(changed(format!(
+            "{name} has room again. Press Enter to start it."
+        )));
+    }
+    let found = shelf.counterpart(state, &wish, Some(shown.target));
+    let found = found.filter(|(runs, _)| {
+        shown.effort == runs.effort && shown.ultra == (runs.ultra == Some(true))
+    });
+    found.map(|(_, login)| login).ok_or_else(|| {
+        changed(format!(
+            "What stands in for {name} has changed. Check it before you press Enter."
+        ))
+    })
+}
+
 /// The same for a worker of a mission that may use these models, or any when it names none.
 /// Nobody presses Enter for a worker. So it costs money only where the person has no other login
 /// that could run the mission, not even one that is full or signed out.
@@ -54,7 +95,8 @@ pub(crate) fn for_worker(state: &DaemonState, allowed: &[Family]) -> Vec<ModelRo
         let mut families = Family::ALL.into_iter().filter(may);
         families.any(|family| shelf.lists.offer(&login.id, family).is_some())
     };
-    shelf.included_only = !shelf.logins.iter().filter(could).all(per_token);
+    let open = for_new_work(&shelf.logins).into_iter();
+    shelf.included_only = !open.filter(could).all(per_token);
     shelf.rows()
 }
 
@@ -67,7 +109,8 @@ pub(super) struct Reset {
 
 /// The board combines logins, but a waiting session may be tied to just one.
 /// Keep the login with each offer and read its meters once for all waiting sessions.
-pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
+/// The second list names the separate logins.
+pub(super) fn resets(state: &DaemonState) -> (Vec<Reset>, Vec<AccountId>) {
     let shelf = Shelf::read(state);
     let mut offers = Vec::new();
     for login in &shelf.logins {
@@ -92,7 +135,9 @@ pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
             });
         }
     }
-    offers
+    let separate = shelf.logins.iter().filter(|login| login.is_separate());
+    let separate = separate.map(|login| login.id.clone()).collect();
+    (offers, separate)
 }
 
 /// Whether some login can start this model at once, or the one login that the person chose. If
@@ -128,7 +173,7 @@ pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) ->
 /// What this machine's logins offer.
 struct Shelf {
     lists: Lists,
-    /// In the order in which sessions take them.
+    /// In the order in which sessions take them, the separate ones too.
     logins: Vec<AccountRecord>,
     choices: Choices,
     opencode: Vec<Offer>,
@@ -195,6 +240,94 @@ impl Shelf {
         room
     }
 
+    fn lacks_room(&self, wish: &Started) -> bool {
+        let model = self.model(wish.family);
+        model.is_some_and(|model| model.room != Room::Ready)
+    }
+
+    /// What the default runs as on a login with room, as for a session at its limit: the first
+    /// model of its own client, else of another one, at the same level. `only` is the one that
+    /// the person saw. Nobody chose it, so it never costs money.
+    fn counterpart(
+        &self,
+        state: &DaemonState,
+        wish: &Started,
+        only: Option<Target>,
+    ) -> Option<(Started, AccountId)> {
+        let may =
+            |family| family != wish.family && only.is_none_or(|only| only == Target::Model(family));
+        let runs = |login: &AccountRecord| {
+            let listed = |family| {
+                let offer = self.lists.offer(&login.id, family);
+                offer.filter(|_| may(family)).map(|offer| offer.efforts)
+            };
+            let client = model_cache::client(login.provider);
+            let found = strength::counterpart(wish, client, Quality::Best, listed)?;
+            let fits = found.fit == Fit::Equal
+                && self.room(login, found.runs.family) == Room::Ready
+                && !per_token(login);
+            fits.then_some(found.runs)
+        };
+        let mut kinds = self.logins.iter().map(|login| login.provider);
+        let home = kinds.find(|kind| model_cache::client(*kind) == wish.family.client())?;
+        let is_apart = kept_apart(&self.logins, None, home, state.host_id(), &[]);
+        let able = self.logins.iter().filter(|login| !is_apart(login));
+        let able: Vec<_> = able.filter_map(|l| Some((l, runs(l)?))).collect();
+        let logins = able.iter();
+        let logins = logins.map(|(login, runs)| describe(login, Some(runs.family), self.now));
+        let logins: Vec<_> = logins.collect();
+        let session = order::Session {
+            login: AccountId(String::new()),
+            client: home,
+            home,
+            opus: false,
+            switch_logins: crate::settings::is_on(state, Setting::SwitchLogins),
+            other_clients: crate::settings::is_on(state, Setting::OtherClients),
+            // The prompt waits for the person, who can claim one themself.
+            claim_resets: false,
+        };
+        let answer = order::at_limit(&session, &logins, |_| Offered::Same, self.now);
+        let Step::Move(to) = answer.step else {
+            return None;
+        };
+        let taken = able.into_iter().find(|(login, _)| login.id == to);
+        taken.map(|(login, runs)| (runs, login.id.clone()))
+    }
+
+    fn instead(&self, state: &DaemonState, default: &Choice) -> Option<Instead> {
+        let wish = wish(default).filter(|wish| self.lacks_room(wish))?;
+        let (runs, login) = self.counterpart(state, &wish, None)?;
+        Some(Instead {
+            choice: Choice {
+                target: Target::Model(runs.family),
+                effort: runs.effort,
+                ultra: runs.ultra == Some(true),
+                folder: None,
+                login: Some(login.0),
+            },
+            why: self.why_not(wish.family)?,
+        })
+    }
+
+    /// Why the family can't start, without a full stop: `Claude is full until 9:48pm`.
+    fn why_not(&self, family: Family) -> Option<String> {
+        let client = family.client();
+        let models = self.row(client)?.models;
+        let room = models.iter().find(|model| model.family == family)?.room;
+        // The limit of this model alone leaves room for the others.
+        let alone = models.iter().any(|model| model.room == Room::Ready);
+        let who = if alone { family.name() } else { client.name() };
+        Some(match room {
+            Room::NoLogin => format!("{} is signed out", client.name()),
+            Room::UsedUp { until: Some(at) } => {
+                let offset = vapor_os::terminal::utc_offset(at).unwrap_or(0);
+                format!("{who} is full until {}", clock(at, self.now, offset))
+            }
+            // Also on hold, or refused by the client while no meter is full.
+            Room::UsedUp { until: None } | Room::Ready => format!("{who} has no room"),
+        })
+    }
+
     fn starts_on(&self, id: &str, family: Family) -> Result<(), No> {
         let client = family.client();
         let named = |login: &&AccountRecord| {
@@ -223,7 +356,8 @@ impl Shelf {
     /// level that one of them offers for it.
     fn model(&self, family: Family) -> Option<Model> {
         let mine = |login: &&AccountRecord| model_cache::client(login.provider) == family.client();
-        let logins = self.logins.iter().filter(mine);
+        let open = for_new_work(&self.logins);
+        let logins = open.iter().copied().filter(mine);
         let offer = |login: &AccountRecord| {
             let offer = self.lists.offer(&login.id, family)?;
             Some((self.room(login, family), offer))
@@ -231,6 +365,19 @@ impl Shelf {
         let mut offers: Vec<_> = logins.clone().filter_map(offer).collect();
         if let Some(offer) = self.opencode.iter().find(|o| o.family == family) {
             offers.push((Room::Ready, offer.clone()));
+        }
+        // Where only separate logins have the model, a start has to name one of them.
+        let mut by_name = Vec::new();
+        if offers.is_empty() {
+            for login in self.logins.iter().filter(mine) {
+                let Some((room, offer)) = offer(login) else {
+                    continue;
+                };
+                if room != Room::NoLogin {
+                    by_name.push(login.id.0.clone());
+                }
+                offers.push((Room::NoLogin, offer));
+            }
         }
         offers.sort_by_key(|(room, offer)| (back(*room), Reverse(version(offer))));
 
@@ -262,7 +409,7 @@ impl Shelf {
                 .collect::<Vec<_>>()
         };
         let usual = choice::fit(&efforts, choice::usual(&self.choices, family));
-        let order = ranked(usual);
+        let mut order = ranked(usual);
         let mut by_effort = Vec::new();
         if order.len() > 1 {
             // The switches of Codex stand among its levels, and a login may lack them too.
@@ -275,6 +422,7 @@ impl Shelf {
                 }
             }
         }
+        order.extend(by_name);
         // Claude Code has it as a setting beside the level, for every model with this one.
         if family.client() == Client::Claude && efforts.contains(&Effort::Xhigh) {
             efforts.push(Effort::Ultra);
@@ -296,6 +444,17 @@ impl Shelf {
             },
         })
     }
+}
+
+/// What the default asks for, if it is a model on any login.
+fn wish(default: &Choice) -> Option<Started> {
+    let Target::Model(family) = default.target else {
+        return None;
+    };
+    default.login.is_none().then(|| Started {
+        ultra: Some(default.ultra),
+        ..Started::new(family, default.effort)
+    })
 }
 
 fn display_name(offer: &Offer) -> String {

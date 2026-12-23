@@ -18,14 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use vapor_core::missions::manager_model;
 use vapor_core::ranking::{
-    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, per_token, rank_key,
-    reserve_holders,
+    account_limit_until, for_new_work, leaves_reserve, lifts_at, limit_is_a_guess, per_token,
+    rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{
-    Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage,
+    Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage, Uses,
 };
 use vapor_proto::missions::Status;
+use vapor_proto::settings::Setting;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
     ProviderKind, UsageSnapshot,
@@ -46,6 +47,8 @@ pub(crate) struct Notes {
     mission_changes: Mutex<()>,
     /// One look at the logins' files at a time, and none between an answer and its record.
     files: tokio::sync::Mutex<()>,
+    /// What the last look found.
+    uses: Mutex<BTreeMap<AccountId, Uses>>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
     /// Since when each claim that is under way runs.
     claims: Mutex<BTreeMap<AccountId, Secs>>,
@@ -118,6 +121,14 @@ impl Notes {
         if let Some(banked) = lock(&self.banked).get_mut(id) {
             banked.by_vapor = false;
         }
+    }
+
+    /// Returns whether the logins' pages say something else than before.
+    fn note_uses(&self, uses: BTreeMap<AccountId, Uses>) -> bool {
+        let mut before = lock(&self.uses);
+        let is_new = *before != uses;
+        *before = uses;
+        is_new
     }
 
     /// The event log has another change of a login.
@@ -194,6 +205,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             .keys()
             .map(|id| (id.clone(), state.auto_claim_after(id)))
             .collect();
+        let switches = crate::settings::is_on(state, Setting::SwitchLogins);
         Facts {
             trouble: state.login_trouble(&rows),
             rows,
@@ -201,8 +213,10 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             banked,
             journal,
             changed: changes(state),
+            uses: lock(&notes.uses).clone(),
             claims: state.claims_resets(),
-            switches: crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins),
+            switches,
+            crosses: switches && crate::settings::is_on(state, Setting::OtherClients),
             reserve: crate::missions::any_active(state),
         }
     });
@@ -222,6 +236,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
                 let said = before.find(|old| old.client == new.client);
                 new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
             }
+            facts.end_together(&mut usage);
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {
@@ -363,11 +378,13 @@ pub(crate) enum ManagerRoom {
 }
 
 /// Finds a login for a manager's turn from what the daemon knows, without asking a provider.
-/// A login in `avoid`, whose last turn failed, comes after every other one.
+/// A login in `avoid`, whose last turn failed, comes after every other one, and the one that
+/// failed last comes last.
 pub(crate) async fn manager_room(
     state: &DaemonState,
     clients: &[ProviderKind],
     avoid: &[AccountId],
+    may_use_reserve: bool,
     repairs: u32,
 ) -> ManagerRoom {
     let now = DaemonState::now_secs();
@@ -375,24 +392,27 @@ pub(crate) async fn manager_room(
     rows.retain(|row| {
         clients.contains(&row.provider) && crate::trail::local_enrollment(row, state.host_id())
     });
-    room_for_manager(&rows, state.host_id(), avoid, repairs, now)
+    room_for_manager(&rows, state.host_id(), avoid, may_use_reserve, repairs, now)
 }
 
 fn room_for_manager(
     rows: &[AccountRecord],
     host: &HostId,
     avoid: &[AccountId],
+    may_use_reserve: bool,
     repairs: u32,
     now: u64,
 ) -> ManagerRoom {
+    // A mission reads what its sessions did, and none of them runs on a separate login.
+    let rows = for_new_work(rows);
     let runs = |row: &&AccountRecord| {
         let client = model_cache::client(row.provider);
         crate::trail::local_enrollment(row, host) && manager_model(client, repairs).is_some()
     };
     // Nobody presses Enter for a manager's turn. So it costs money only where the person has
     // no other login for it, not even one that is signed out.
-    let only = rows.iter().filter(runs).all(per_token);
-    let rows = || rows.iter().filter(|row| only || !per_token(row));
+    let only = rows.iter().copied().filter(runs).all(per_token);
+    let rows = || rows.iter().copied().filter(|row| only || !per_token(row));
     let room = |row: &AccountRecord| {
         let client = model_cache::client(row.provider);
         manager_model(client, repairs)
@@ -401,7 +421,17 @@ fn room_for_manager(
     let spare = |row: &AccountRecord| leaves_reserve(row, &[], now);
     let first = rows()
         .filter(|row| crate::trail::local_ready(row, host, now) && room(row) == Room::Ready)
-        .min_by_key(|row| (avoid.contains(&row.id), !spare(row), rank_key(row, now)));
+        .min_by_key(|row| {
+            let failed = avoid.iter().position(|id| *id == row.id);
+            let last = !spare(row);
+            let closed = last && !may_use_reserve;
+            (
+                closed,
+                failed.map_or(0, |at| at + 1),
+                last,
+                rank_key(row, now),
+            )
+        });
     match first {
         Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
         Some(row) => ManagerRoom::Reserve(row.id.clone()),
@@ -485,7 +515,7 @@ mod tests {
 
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
-        room_for_manager(rows, &HostId("here".into()), &avoid, 0, NOW)
+        room_for_manager(rows, &HostId("here".into()), &avoid, true, 0, NOW)
     }
 
     // Finding 2. [usage.forecast]
@@ -615,9 +645,28 @@ mod tests {
         // A login whose last turn failed waits until even the reserve is gone.
         assert_eq!(room(&all, &["sooner", "later"]), reserve("tenth"));
         assert_eq!(room(&all, &["sooner", "later", "tenth"]), free("sooner"));
+        // Each has failed. The one that failed last may still be broken, so it comes last.
+        assert_eq!(room(&all, &["later", "tenth", "sooner"]), free("later"));
+        assert_eq!(room(&all, &["tenth", "later", "sooner"]), reserve("tenth"));
+        // Without the reserve, the same order holds among the others.
+        let host = HostId("here".into());
+        let failed = ["tenth", "later", "sooner"].map(|id| AccountId(id.into()));
+        let next = |failed: &[_]| room_for_manager(&all, &host, failed, false, 0, NOW);
+        assert_eq!(next(&failed), free("later"));
+        assert_eq!(next(&[]), free("sooner"));
         assert_eq!(room(&all[..1], &[]), reserve("tenth"));
         // What is left in the last hour before a reset would expire.
         assert_eq!(room(&[login("soon", 200, 3_600)], &[]), free("soon"));
+    }
+
+    #[test]
+    fn a_mission_runs_on_a_separate_login_only_where_its_client_has_no_other() {
+        let mut work = login("work", 9_000, 90_000);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let free = |id: &str| ManagerRoom::Free(AccountId(id.into()));
+        let home = login("home", 5_000, 300_000);
+        assert_eq!(room(&[work.clone(), home], &[]), free("home"));
+        assert_eq!(room(&[work], &[]), free("work"));
     }
 
     // [missions.wait] The client has just refused a turn on this login, whatever its last
@@ -648,7 +697,7 @@ mod tests {
             state.upsert_account(row).await.unwrap();
         }
         let room =
-            async |repairs| manager_room(&state, &[ProviderKind::Claude], &[], repairs).await;
+            async |repairs| manager_room(&state, &[ProviderKind::Claude], &[], true, repairs).await;
         // Fable's limit doesn't affect either kind of turn on Opus.
         assert_eq!(room(2).await, room(0).await);
         let ManagerRoom::Free(refused) = room(0).await else {
@@ -691,11 +740,11 @@ mod tests {
             state.upsert_account(row).await.unwrap();
             manager_limit(&state, &id, model).await;
             assert_eq!(
-                manager_room(&state, &[provider], &[], 2).await,
+                manager_room(&state, &[provider], &[], true, 2).await,
                 ManagerRoom::Empty { until: None }
             );
             assert_eq!(
-                manager_room(&state, &[provider], &[], 0).await,
+                manager_room(&state, &[provider], &[], true, 0).await,
                 ManagerRoom::Empty { until: None }
             );
         }

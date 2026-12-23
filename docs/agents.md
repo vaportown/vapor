@@ -15,11 +15,13 @@ Suppose a test prints a line that begins with `Vapor:`. The primer tells the age
 
 [Continue incomplete turns](settings.md) lets Vapor retry after an error or a usage limit. A model can also check a finished answer for work the agent missed. A follow-up asks the agent to finish your request without granting any new permission.
 
+A client can leave the text that Vapor typed in its editor. Vapor then presses Enter again, first after a few seconds and later once a minute. It stops when you press a key. After the first minute, the session says in **Needs you** that the text waits there.
+
 Run `vapor settings continue-turns off` outside the session to stop both retries and follow-ups. To keep retries for a new session and skip follow-ups, run `vapor codex --no-auto-followup`. The primer has its own switch.
 
 ## How each client gets it
 
-The primer travels in each client's own channel for instructions, so your prompt stays yours and a session started with no prompt gets it too. Vapor writes nothing into your project or your client settings.
+The primer travels in each client's own channel for instructions, so your prompt stays yours and a session started with no prompt gets it too. Vapor doesn't write it into your project or your client settings.
 
 | Client | Channel | When you set your own |
 | --- | --- | --- |

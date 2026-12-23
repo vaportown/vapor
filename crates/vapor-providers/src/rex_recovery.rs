@@ -339,6 +339,15 @@ impl Recovery {
             .filter(|s| uuid(&s.generation))
     }
 
+    /// The person turned recovery off since, so a record of this generation can't be used any
+    /// more. A setting that can't be read says nothing about that.
+    pub fn revoked(&self, generation: &str) -> bool {
+        match self.settings() {
+            Some(settings) => settings.generation != generation,
+            None => matches!(self.0.join("enabled").try_exists(), Ok(false)),
+        }
+    }
+
     pub fn configure(&self, enable: Option<bool>) -> io::Result<()> {
         private_file::create_dir(&self.0, true)?;
         self.directory()?;
@@ -640,9 +649,12 @@ mod tests {
         files.configure(Some(false)).unwrap();
         assert!(!files.settings().unwrap().continue_work);
         assert_eq!(files.get(&id), Some(item.clone()));
+        assert!(!files.revoked(&item.generation));
         files.configure(None).unwrap();
         assert!(files.get(&id).is_none());
+        assert!(files.revoked(&item.generation));
         files.configure(Some(true)).unwrap();
+        assert!(files.revoked(&item.generation));
         assert!(files.save(&item).is_err());
         assert!(files.get(&id).is_none());
         assert!(files.consume(&item).is_err());

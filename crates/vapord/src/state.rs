@@ -1191,6 +1191,12 @@ impl DaemonState {
         self.inner.tasks.write().unwrap()
     }
 
+    /// Whether somebody may read the session table now. Nobody may while a change waits for it.
+    #[cfg(test)]
+    pub(crate) fn tasks_can_be_read(&self) -> bool {
+        self.inner.tasks.try_read().is_ok()
+    }
+
     fn publish_order(&self) -> std::sync::MutexGuard<'_, ()> {
         self.event_log()
             .order
@@ -4242,6 +4248,8 @@ impl DaemonState {
             self.probe_before_cross_provider(&req).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
+        let closed = crate::missions::closed_to(self, &req.session_id).await;
+        req.exclude_accounts.extend(closed);
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
@@ -4367,11 +4375,20 @@ impl DaemonState {
 
     /// Releases a live lease by fencing token, persisting and broadcasting on success.
     pub async fn release_lease(&self, token: LeaseToken) -> io::Result<bool> {
-        let released = {
+        let (released, shares) = {
             let mut ledger = self.inner.ledger.write().await;
             self.local_leases().forget(token);
-            ledger.release(token)
+            let released = ledger.release(token);
+            let login = released.as_ref();
+            let login = login.and_then(|lease| ledger.get_account(&lease.account_id));
+            let shares = login
+                .is_some_and(|login| login.active_sessions == 0 && login.shared_with().is_some());
+            (released, shares)
         };
+        // The change of a login's files can have waited for this session.
+        if shares {
+            crate::home::usage::items::refresh(self);
+        }
 
         if let Some(lease) = released {
             self.inner.runtime.trail_leases.write().await.remove(&token);

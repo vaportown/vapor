@@ -49,8 +49,6 @@ pub const LEFT_STANDING: Duration = vapor_providers::judge::REVIEW_LIMIT;
 
 /// Most arrow keys sent toward the approving choice before the request is left alone.
 const MAX_MOVES: u32 = 4;
-/// How often Enter goes to the menu of one request.
-const PRESSES: u8 = 3;
 const MOVE_FAILED: &str = "Vapor could not reach the approving choice.";
 const SESSION_DISABLED: &str = "Vapor Approve was switched off for this session.";
 const MENU_INPUT: &str = "You used this menu. Choose an answer in the terminal.";
@@ -763,10 +761,13 @@ impl Approver {
         }
     }
 
-    /// Enter once more, for a client that passed over the last one: it went on drawing, and the
-    /// same menu still stands there, with the pointer on the same answer. `drawn` is when the
-    /// client last wrote something. One that writes nothing may have yet to read the key, and
-    /// another one would then go to whatever follows the menu.
+    /// Enter once more, and only for Claude Code. It drops the keys of a menu's first moment,
+    /// so a menu that follows is safe from this one. Codex and Antigravity take a key at once,
+    /// and theirs would answer whatever comes next, so their menu is left to the person.
+    ///
+    /// Claude Code passed over the first Enter if it went on drawing, and the same menu still
+    /// stands there, with the pointer on the same answer. `drawn` is when it last wrote
+    /// something. When it writes nothing, it may have yet to read the key.
     pub(crate) fn press_again(
         &mut self,
         now: Instant,
@@ -783,7 +784,10 @@ impl Approver {
         else {
             return None;
         };
-        if pending.request != *menu || visible_for < now.saturating_duration_since(first) {
+        if pending.request != *menu
+            || menu.provider != vapor_vt::ProviderKind::ClaudeCode
+            || visible_for < now.saturating_duration_since(first)
+        {
             return None;
         }
         let presses = pending.presses.as_mut()?;
@@ -793,9 +797,7 @@ impl Approver {
         let passed_over = presses
             .drew
             .is_some_and(|at| now.saturating_duration_since(at) >= acts);
-        (passed_over
-            && presses.times < PRESSES
-            && now.saturating_duration_since(presses.last) >= pause)
+        (passed_over && presses.times == 1 && now.saturating_duration_since(presses.last) >= pause)
             .then(|| {
                 menu.shortcut
                     .unwrap_or_else(|| modes.key_for(FolderStep::Confirm))
@@ -2107,8 +2109,30 @@ mod tests {
         menu
     }
 
+    /// A second request can wait behind the first, and nobody has looked at that one.
     #[test]
-    fn only_a_client_that_passed_over_enter_gets_it_again() {
+    fn codex_and_antigravity_never_get_enter_again() {
+        for provider in [VtProvider::Codex, VtProvider::Antigravity] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.approver = rig.approver.with_fast_allow(true);
+            let mut menu = request("cargo test -p vapor-vt", 0);
+            menu.provider = provider;
+            rig.at(0, Some(&menu), None);
+            assert!(rig.at(400, Some(&menu), None).keys.is_some());
+            // It draws a counter and is slow with the key.
+            for ms in (500..3400).step_by(50) {
+                let frame = ApprovalFrame::Visible(&menu, Duration::from_millis(ms));
+                let now = rig.start + Duration::from_millis(ms);
+                let drawn = now - Duration::from_millis(10);
+                let modes = TermModes::default();
+                let key = rig.approver.press_again(now, frame, drawn, &modes);
+                assert_eq!(key, None, "{provider:?} after {ms} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_code_gets_enter_once_more_when_it_passed_over_the_first() {
         let mut rig = Rig::new(ApprovalMode::Auto);
         rig.approver = rig.approver.with_fast_allow(true);
         let menu = request("cargo test -p vapor-vt", 0);
@@ -2137,12 +2161,10 @@ mod tests {
         assert_eq!(again(1800, &moved, 1800, 1790), None);
         assert_eq!(again(1800, &menu, 1300, 1790), None);
         assert_eq!(again(1800, &menu, 1800, 1790), enter);
-        assert_eq!(again(2000, &menu, 2000, 1990), None);
-        assert_eq!(again(2290, &menu, 2290, 2280), None);
-        assert_eq!(again(2300, &menu, 2300, 2290), enter);
-        // Three are enough.
-        assert_eq!(again(2600, &menu, 2600, 2590), None);
-        assert_eq!(again(3000, &menu, 3000, 2990), None);
+        // Two are enough. If the menu stays, it is the person's.
+        for ms in (1850..3400).step_by(50) {
+            assert_eq!(again(ms, &menu, ms, ms - 10), None, "{ms}");
+        }
     }
 
     #[test]

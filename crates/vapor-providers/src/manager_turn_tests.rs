@@ -245,6 +245,7 @@ impl Bench {
             claim_by: None,
             claims_itself: false,
             sign_in_expires: None,
+            uses: None,
             changed: None,
             week: None,
             day: None,
@@ -371,6 +372,7 @@ fn the_manager_knows_the_limit_and_what_waits_for_it() {
     bench.seen.week = Some(vapor_core::missions::Week {
         days,
         at_least: true,
+        unsure: false,
         utc_offset: 0,
     });
     shows(

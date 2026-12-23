@@ -160,6 +160,104 @@ fn a_session_opens_again_although_no_login_has_room() {
     }
 }
 
+/// The person keeps one login apart, such as the one for work. A session from there opens
+/// nowhere else, although another login has room, and no other session opens there.
+#[test]
+fn a_session_opens_on_its_own_side_of_a_separate_login() {
+    let dir = unique_temp_dir("reopened-beside-a-separate-login");
+    let cwd = dir.to_string_lossy().into_owned();
+    for client in [ProviderKind::Codex, ProviderKind::Claude] {
+        for (separate, by) in [("full", "Vapor"), ("full", "Rex"), ("free", "Vapor")] {
+            let mut logins = full_and_free(client, &dir);
+            let one = logins.iter_mut().find(|login| login.id.0 == separate);
+            one.unwrap().set_sharing(vapor_proto::Sharing::Separate);
+            let (config, restore) = reopened(by, &logins[0], &cwd, Path::new(""));
+            let request = asks(&config);
+            let runner = PtySessionRunner::new(config, pool(&logins))
+                .with_claude_auth_check(|_| Some(true))
+                .with_rex_recovery(true, restore, None);
+            let lease = runner.acquire(request, None).unwrap();
+            let login = lease.map(|lease| lease.account_id.0);
+            let case = format!("{client:?}, {separate} is separate, opened by {by}");
+            assert_eq!(login.as_deref(), Some("full"), "{case}");
+        }
+    }
+}
+
+/// The same for a conversation that the person names, as in `claude --resume <id>`. If they also
+/// name the separate login, the conversation comes there.
+#[test]
+fn a_named_conversation_opens_on_its_own_side_of_a_separate_login() {
+    use ProviderKind::{Claude, Codex};
+    let dir = unique_temp_dir("named-beside-a-separate-login");
+    let cwd = dir.to_string_lossy().into_owned();
+    let file = |client| match client {
+        Claude => vapor_providers::claude::conversation_path(Path::new(""), &cwd, CONVERSATION),
+        _ => format!("sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl").into(),
+    };
+    let open = &["--resume", CONVERSATION][..];
+    let copy = &["--resume", CONVERSATION, "--fork-session"][..];
+    let codex_open = &["resume", CONVERSATION][..];
+    let codex_copy = &["fork", CONVERSATION][..];
+    // The pool takes equal logins in the order of their names.
+    for (client, holder, args, case, expected) in [
+        (Claude, "", open, "", Some("home")),
+        (Claude, "home", open, "", Some("home")),
+        (Claude, "home", open, "chosen", Some("a-work")),
+        (Claude, "a-work", open, "", Some("a-work")),
+        (Claude, "a-work", open, "held", None),
+        // Nobody chose a login that only stands in for a full client.
+        (Claude, "home", open, "stands in", Some("home")),
+        (Claude, "a-work", copy, "", Some("a-work")),
+        (Codex, "home", codex_open, "", Some("home")),
+        (Codex, "home", codex_open, "chosen", Some("a-work")),
+        (Codex, "a-work", codex_open, "", Some("a-work")),
+        (Codex, "a-work", codex_open, "held", None),
+        (Codex, "a-work", codex_copy, "", Some("a-work")),
+    ] {
+        let logins = ["a-work", "home"].map(|name| {
+            let there = dir.join(name).join(file(client));
+            let _ = fs::remove_file(&there);
+            if name == holder {
+                fs::create_dir_all(there.parent().unwrap()).unwrap();
+                fs::write(there, "{}\n").unwrap();
+            }
+            let mut login = codex_account(name, name, &dir.join(name), false);
+            login.provider = client;
+            if name == "a-work" && case != "stands in" {
+                login.set_sharing(vapor_proto::Sharing::Separate);
+                if case == "held" {
+                    let reason = "test".into();
+                    login.readiness = AccountReadiness::Held { reason };
+                }
+            }
+            login
+        });
+        let mut config = RunnerConfig::new(client, &cwd);
+        config.extra_args = args.iter().map(|&word| word.to_owned()).collect();
+        config.pin_initial_provider = case != "stands in";
+        let names_one = ["chosen", "stands in"].contains(&case);
+        config.first_login = names_one.then(|| logins[0].id.clone());
+        let request = asks(&config);
+        let runner =
+            PtySessionRunner::new(config, pool(&logins)).with_claude_auth_check(|_| Some(true));
+        runner.remember_what_it_resumes();
+        let lease = runner.acquire(request, None).unwrap();
+        let login = lease.map(|lease| lease.account_id.0);
+        assert_eq!(
+            login.as_deref(),
+            expected,
+            "in {holder:?}, {case}: {args:?}"
+        );
+        if case == "held" {
+            let client = client.as_str();
+            let why = format!("No eligible harness for `{client}` (1 held, 1 separate).");
+            let says = runner.no_login_to_start();
+            assert!(says.starts_with(&why), "{says}");
+        }
+    }
+}
+
 // [sessions.reopen] [limit.switch]
 /// The conversation goes along. The daemon hears at once where it goes on, so the next
 /// reopening takes it from there. One that can't be copied opens where it is, although that
@@ -328,6 +426,67 @@ fn a_restored_session_leaves_the_copy_of_another_session_alone() {
     }
 }
 
+// [sessions.reopen]
+/// Vapor ended in the middle of a turn, and Rex opens the session again. The daemon confirms
+/// that the turn may go on, and after a restart it can need longer than the client. Vapor types
+/// then what the client would have got at its start, unless the person has typed.
+#[test]
+fn an_interrupted_turn_goes_on_when_the_daemon_answers_late() {
+    for (typed, client_reads) in [
+        (None, r#"local $/ = "\r"; print scalar <STDIN>"#),
+        // It waits a moment for more than the person typed.
+        (
+            Some("x"),
+            "sysread(STDIN, $_, 9); print; system(q(stty min 0 time 5)); print <STDIN>",
+        ),
+    ] {
+        let dir = unique_temp_dir("reopened-before-the-daemon");
+        let cwd = dir.to_string_lossy().into_owned();
+        let logins = full_and_free(ProviderKind::Claude, &dir);
+        let file = vapor_providers::claude::conversation_path(Path::new(""), &cwd, CONVERSATION);
+        let conversation = dir.join("free").join(&file);
+        fs::create_dir_all(conversation.parent().unwrap()).unwrap();
+        fs::write(conversation, "{}\n").unwrap();
+        let program = dir.join("client");
+        fs::write(dir.join("frame"), vapor_vt::samples::CLAUDE_IDLE).unwrap();
+        write_script(
+            &program,
+            &format!(
+                "#!/bin/sh\nstty raw -echo\nprintf '%s' \"$*\" > '{cwd}/opened'\ncat '{cwd}/frame'\n\
+                 perl -e 'alarm 20; {client_reads}' > '{cwd}/received'\n"
+            ),
+        );
+        let (mut config, restore) = reopened("Rex", &logins[1], &cwd, &file);
+        config.auto_continue = true;
+        config.pace = Pace::default().faster(5);
+        config.pace.launch_word = Duration::ZERO;
+        let (daemon, word) = mpsc::sync_channel(1);
+        let (keys, person) = mpsc::channel();
+        if let Some(typed) = typed {
+            keys.send(typed.as_bytes().to_vec()).unwrap();
+        }
+        let runner = PtySessionRunner::new(config, pool(&logins))
+            .with_claude_auth_check(|_| Some(true))
+            .with_rex_recovery(true, restore, Some(word));
+        let policy = runner.approval_control.current();
+        runner
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.to_string_lossy().into_owned();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, _| daemon.try_send(policy).unwrap())
+            .run_with_writer(BufWriter::default(), Some(person))
+            .unwrap();
+        let [opened, received] =
+            ["opened", "received"].map(|name| fs::read_to_string(dir.join(name)).unwrap());
+        assert!(opened.contains(CONVERSATION) && !opened.contains(CONTINUE_PROMPT));
+        match typed {
+            Some(typed) => assert_eq!(received, typed),
+            None => assert!(received.contains(CONTINUE_PROMPT), "{received:?}"),
+        }
+    }
+}
+
 /// `/cd` and a worktree move a conversation of Claude Code to another folder, and only there it
 /// opens. Rex brings its pane back in the folder where the session started.
 #[test]
@@ -436,13 +595,17 @@ fn a_typed_id_from_before_a_move_leads_to_where_the_conversation_went_on() {
         let rows: Vec<_> = rows.iter().map(|row| format!("{row}\n")).collect();
         fs::write(path, rows.concat()).unwrap();
     };
-    let typed = |words: &[&str]| {
+    let beside = |open: &str, words: &[&str]| {
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.extra_args = words.iter().map(|word| word.to_string()).collect();
-        let mut runner = PtySessionRunner::new(config, pool(&logins));
+        let open = open.to_owned();
+        let mut runner = PtySessionRunner::new(config, pool(&logins))
+            .with_open_conversations(move |id| (id == open).then(|| "Fix the tests".into()));
         let told = runner.name_what_continues()?.is_some();
+        runner.opens_it_alone()?;
         Ok::<_, String>((told, runner.config.extra_args.join(" ")))
     };
+    let typed = |words: &[&str]| beside("", words);
     write(&logins[0], CONVERSATION, "one", None);
     write(&logins[1], copy, "two", Some("2026-12-23T12:00:00.000Z"));
     // The person made this one with `/branch`, and can go back to the original.
@@ -456,6 +619,12 @@ fn a_typed_id_from_before_a_move_leads_to_where_the_conversation_went_on() {
     for option in ["--print", "--fork-session"] {
         let words = [option, "--resume", CONVERSATION];
         assert_eq!(typed(&words), Ok((false, words.join(" "))));
+        assert_eq!(beside(CONVERSATION, &words), typed(&words));
+    }
+    // A second client would write into the file that a running session has open.
+    for words in [&["--resume", CONVERSATION][..], &["--resume", copy]] {
+        let refused = beside(copy, words).unwrap_err();
+        assert!(refused.contains("open: Fix the tests. "), "{refused}");
     }
     write(&logins[0], other, "three", Some("2026-12-23T16:00:00.000Z"));
     let ask = typed(&["--resume", CONVERSATION]).unwrap_err();

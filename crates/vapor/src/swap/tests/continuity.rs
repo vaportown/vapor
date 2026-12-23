@@ -933,14 +933,26 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
         (105, 5),
         (164, 5),
         (165, 6),
+        (660, 7),
+        (720, 8),
     ] {
         tick(&mut pty, at);
         assert_eq!(written.text(), "\r".repeat(count), "at {at}");
+        // After a minute in the editor the session asks for the person, and Vapor goes on.
+        let asks = pty.blocked_handoff.as_ref().map(|it| it.message.as_str());
+        let waits = crate::autopilot::TEXT_WAITS;
+        assert_eq!(asks, (at >= 121).then_some(waits), "at {at}");
     }
-    router.forward(b"x");
-    assert!(tick(&mut pty, 225) == keeper::Update::Notice);
+    pty.draw(CLAUDE_FOLDER_QUESTION.as_bytes());
+    tick(&mut pty, 721);
+    assert!(pty.blocked_handoff.is_none(), "the question comes first");
+    pty.draw(draft.as_bytes());
+    tick(&mut pty, 722);
     assert!(pty.blocked_handoff.is_some());
-    assert_eq!(written.text(), format!("{}x", "\r".repeat(6)));
+    router.forward(b"x");
+    assert!(tick(&mut pty, 780) == keeper::Update::Notice);
+    assert!(pty.blocked_handoff.is_some());
+    assert_eq!(written.text(), format!("{}x", "\r".repeat(8)));
     // The message behind that text still waits.
     assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
 }
@@ -2789,6 +2801,95 @@ fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
         };
         assert_eq!(asked, expected);
         assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+    }
+}
+
+/// Claude Code at its question about a project that imports files from outside. It draws what
+/// each key does.
+struct AsksAboutImports {
+    screen: ScriptedReader,
+    on_yes: bool,
+    keys: BufWriter,
+}
+
+impl AsksAboutImports {
+    fn draw(&self) {
+        let (no, yes) = if self.on_yes {
+            (' ', '❯')
+        } else {
+            ('❯', ' ')
+        };
+        let rows = format!(
+            "\x1b[2J\x1b[H  Allow external CLAUDE.md file imports?\r\n\r\n  \
+             {no} No, disable external imports\r\n  {yes} Yes, allow external imports\r\n\r\n  \
+             enter to confirm · esc to disable"
+        );
+        let sent = self.screen.send(PtyEvent::Output(rows.into_bytes()));
+        sent.unwrap();
+    }
+}
+
+impl Write for AsksAboutImports {
+    fn write(&mut self, key: &[u8]) -> io::Result<usize> {
+        if key == b"\r" {
+            let editor = vapor_vt::samples::CLAUDE_IDLE.as_bytes().to_vec();
+            self.screen.send(PtyEvent::Output(editor)).unwrap();
+        } else {
+            self.on_yes = key == b"\x1b[B";
+            self.draw();
+        }
+        self.keys.write(key)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Claude Code asks once on each login, and nobody sees the next client.
+#[test]
+fn a_hidden_claude_gets_the_answer_about_imports_from_the_login_before() {
+    let dir = unique_temp_dir("asks-about-imports");
+    let project = dir.canonicalize().unwrap().display().to_string();
+    let (allowed, asked) = (
+        "hasClaudeMdExternalIncludesApproved",
+        "hasClaudeMdExternalIncludesWarningShown",
+    );
+    for (said, keys) in [
+        (Some(true), Some("\x1b[B\r")),
+        (Some(false), Some("\r")),
+        (None, None),
+    ] {
+        let said = said.map(|said| serde_json::json!({allowed: said, asked: true}));
+        let record = serde_json::json!({"projects": {project.as_str(): said}});
+        fs::write(dir.join(".claude.json"), record.to_string()).unwrap();
+        let (mut pty, screen, written, pace) = idle_handoff_client();
+        pty.cwd = project.clone();
+        pty.leaves = Some(claude_account(
+            "claude:before",
+            &dir,
+            AccountReadiness::Ready,
+        ));
+        let client = AsksAboutImports {
+            screen,
+            on_yes: false,
+            keys: written.clone(),
+        };
+        client.draw();
+        pty.writer = Arc::new(Mutex::new(Box::new(client)));
+        let admission = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(5),
+            &SessionApproval::new(true),
+            FolderAnswerer::new(true, Vec::new(), Instant::now(), pace.faster(20)),
+            |_, _| true,
+        );
+        assert_eq!(written.text(), keys.unwrap_or_default(), "{record}");
+        assert!(match admission {
+            AdmissionResult::Admitted => keys.is_some(),
+            AdmissionResult::Asks(StartQuestion::Imports) => keys.is_none(),
+            _ => false,
+        });
     }
 }
 

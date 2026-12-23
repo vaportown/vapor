@@ -5,7 +5,7 @@
 //! work there, and the free reset that Vapor may claim or is claiming.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::order::{FreeReset, has_room};
@@ -72,8 +72,15 @@ impl DaemonState {
     ) -> Option<Lease> {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
         let at_work = self.at_work(&leases.cloned().collect::<Vec<_>>());
+        // Below, each place leaves out all other logins. The pool would take that for the
+        // person's choice of a separate login, so this looks at the request as it came.
+        let (apart, rows): (Vec<_>, Vec<_>) = {
+            let is_apart = ledger.kept_apart(req, now);
+            ledger.accounts().partition(|row| is_apart(row))
+        };
+        let apart: Vec<_> = apart.into_iter().map(|row| row.id.clone()).collect();
         let mut places = BTreeMap::<_, Vec<AccountId>>::new();
-        for row in ledger.accounts() {
+        for row in rows {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
             let limits = login.five_hour.iter().chain(&login.week);
@@ -87,23 +94,27 @@ impl DaemonState {
         places.values().find_map(|place| {
             let mut only = req.clone();
             let others = places.values().flatten().filter(|id| !place.contains(id));
-            only.exclude_accounts.extend(others.cloned());
+            only.exclude_accounts.extend(others.chain(&apart).cloned());
             ledger.acquire_with_selection(&only, now, self.policy(), selection)
         })
     }
 
     /// The sessions in a turn on each login. One that has just come hasn't said what it does
-    /// yet, and it came to work.
+    /// yet, and it came to work, also when it still waits at the limit of another login.
     fn at_work(&self, leases: &[Lease]) -> BTreeMap<AccountId, u32> {
         let resting = self.with_tasks(|tasks| {
             let rests = |state| matches!(state, TaskState::Waiting | TaskState::Idle);
             let tasks = tasks.records().filter(|task| rests(task.state));
-            let sessions = tasks.filter_map(|task| task.session_id.clone());
-            sessions.collect::<BTreeSet<_>>()
+            let on = tasks.filter_map(|t| Some((t.session_id.clone()?, t.account_id.clone())));
+            on.collect::<BTreeMap<_, _>>()
         });
         let resting = resting.unwrap_or_default();
+        let rests = |lease: &Lease| {
+            let on = resting.get(&lease.session_id);
+            on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
+        };
         let mut at_work = BTreeMap::new();
-        for lease in leases.iter().filter(|l| !resting.contains(&l.session_id)) {
+        for lease in leases.iter().filter(|lease| !rests(lease)) {
             *at_work.entry(lease.account_id.clone()).or_insert(0) += 1;
         }
         at_work
@@ -137,7 +148,7 @@ mod tests {
     use crate::missions::bench::task;
     use vapor_proto::{LeaseToken, ModelTier, SessionId};
 
-    // [limit.switch] [limit.other-client] Many sessions reach a limit at once.
+    // [limit.switch] [limit.other-client] [usage.order] Many sessions reach a limit at once.
     #[tokio::test]
     async fn a_session_goes_where_it_can_work_for_a_while() {
         let state = DaemonState::new(Default::default(), None, None);
@@ -207,6 +218,56 @@ mod tests {
         assert_eq!(go(1, &others).await, ["antigravity:local"]);
     }
 
+    // [usage.same-files]
+    #[tokio::test]
+    async fn a_new_session_stays_off_a_separate_login_that_has_more_room() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let login = |id: &str, left: u64| -> AccountRecord {
+            let login = serde_json::json!({
+                "id": id, "provider": id.split_once(':').unwrap().0, "label": id,
+                "readiness": "ready",
+                "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+                "usage": {
+                    "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                    "weekly": {
+                        "used": 10_000 - left * 100, "resets_at_secs": now + 216_000,
+                        "window_secs": 604_800,
+                    },
+                },
+            });
+            serde_json::from_value(login).unwrap()
+        };
+        let mut work = login("claude:work", 90);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        for login in [work, login("claude:home", 3), login("codex:home", 50)] {
+            state.ledger().write().await.upsert_account(login);
+        }
+        let goes = async |session: &str, out: &[&str]| {
+            let request = AcquireLeaseRequest {
+                session_id: SessionId(session.into()),
+                host_id: state.host_id().clone(),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                exclude_accounts: out.iter().map(|id| AccountId((*id).into())).collect(),
+                allow_model_fallback: false,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 600,
+            };
+            let lease = state.acquire_lease(request).await.unwrap().unwrap();
+            lease.account_id.0
+        };
+        assert_eq!(goes("new", &[]).await, "claude:home");
+        // Whoever leaves out all others means this one.
+        let others = ["claude:home", "codex:home"];
+        assert_eq!(goes("named", &others).await, "claude:work");
+        // Without room on the client's other login, the session goes to the next client.
+        let full = login("claude:home", 0);
+        state.ledger().write().await.upsert_account(full);
+        assert_eq!(goes("next", &[]).await, "codex:home");
+    }
+
     // [limit.switch] An idle session takes nothing from a login that has room for one more.
     #[tokio::test]
     async fn a_login_counts_the_sessions_that_work_there() {
@@ -218,10 +279,11 @@ mod tests {
         }))
         .unwrap();
         let sessions = [
-            ("works", Some(TaskState::Working)),
-            ("starts", Some(TaskState::Launching)),
-            ("rests", Some(TaskState::Idle)),
-            ("asks", Some(TaskState::Waiting)),
+            ("works", Some((TaskState::Working, "codex:a"))),
+            ("starts", Some((TaskState::Launching, "codex:a"))),
+            ("rests", Some((TaskState::Idle, "codex:a"))),
+            ("asks", Some((TaskState::Waiting, "codex:a"))),
+            ("waited-elsewhere", Some((TaskState::Waiting, "codex:b"))),
             ("has-just-come", None),
         ];
         let lease = |(at, (id, _)): (usize, &(&str, _))| Lease {
@@ -236,9 +298,10 @@ mod tests {
         };
         let leases = sessions.iter().enumerate().map(lease).collect();
         for (id, session) in sessions {
-            let Some(session) = session else { continue };
+            let Some((does, on)) = session else { continue };
             let mut task = task(id);
-            (task.state, task.session_id) = (session, Some(SessionId(id.into())));
+            (task.state, task.session_id) = (does, Some(SessionId(id.into())));
+            task.account_id = Some(AccountId(on.into()));
             state.hold_tasks().upsert(task);
         }
         {
@@ -247,7 +310,7 @@ mod tests {
             ledger.restore_leases(leases, now);
         }
         let row = state.local_snapshot().await.accounts.remove(0);
-        assert_eq!((row.active_sessions, Notes::of(&row).at_work), (5, 3));
+        assert_eq!((row.active_sessions, Notes::of(&row).at_work), (6, 4));
         // Another machine doesn't hear of it.
         let row = state.snapshot().await.accounts.remove(0);
         assert_eq!(Notes::of(&row), Notes::default());

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::sample::{NOW, busy};
+use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
+use vapor_proto::home::Uses;
 use vapor_proto::settings::{Quality, Setting};
 
 /// A pane with a row for each login of the busy day and one for the settings, and no more.
@@ -575,6 +576,89 @@ fn empty_logins_beside_each_other_share_a_row_until_enter_shows_each() {
     assert!(keys(&part, &home).ends_with("claude-c last"));
 }
 
+// [usage.login]
+#[test]
+fn a_login_with_two_empty_limits_is_back_after_the_later_reset() {
+    let mut home = drained();
+    let logins = &mut home.usage.logins;
+    // The week of the one resets first, and the five hours of the other.
+    for (login, hours) in logins[1..].iter_mut().zip([[1, 4], [3, 2]]) {
+        login.state = LoginState::Empty;
+        for (window, hours) in login.windows.iter_mut().zip(hours) {
+            (window.left, window.resets) = (0, Some(NOW + hours * HOUR));
+        }
+    }
+    let says = [1, 2].map(|n| summary(&home.usage.logins[n], &cx(76)));
+    assert_eq!(says, ["Empty until 7:20pm", "Empty until 6:20pm"]);
+    let (mut part, pane) = (Usage::default(), cx(76));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Down]);
+    let shown = text(&part.lines(&home, &pane));
+    let shared = shown.lines().find(|line| line.contains("2×0")).unwrap();
+    assert!(shared.contains(" 6:20pm "), "{shared}");
+    let both = "Claude A 7:20pm · Claude C 6:20pm  Enter show each";
+    assert_eq!(foot(&part, &home, 76), both);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    let shown = text(&part.lines(&home, &pane));
+    let own = shown.lines().find(|line| line.contains(" 7:20pm "));
+    assert!(own.is_some_and(|line| line.starts_with('>')), "{shown}");
+    let own = foot(&part, &home, 76);
+    assert!(own.contains(" · resets 7:20pm"), "{own}");
+}
+
+// [usage.login]
+#[test]
+fn the_five_hours_alone_are_never_taken_for_the_week() {
+    let home = one(|login| {
+        login.windows.remove(0);
+        (login.windows[0].left, login.state) = (0, LoginState::Empty);
+    });
+    let login = &home.usage.logins[0];
+    assert_eq!(summary(login, &cx(76)), "At its 5-hour limit until 5pm");
+    let row = Usage::default().lines(&home, &cx(76)).remove(0).text();
+    assert!(row.contains(" 0% ") && row.ends_with("5h limit"), "{row}");
+    // One with room shows them in its own row, once.
+    let home = one(|login| {
+        login.windows.remove(0);
+        login.windows[0].left = 5;
+        login.day = None;
+    });
+    let login = &home.usage.logins[0];
+    assert_eq!(summary(login, &cx(76)), "5% left, resets 5pm");
+    let shown = text(&Usage::default().lines(&home, &cx(76)));
+    assert_eq!(shown.matches(" 5% ").count(), 1, "{shown}");
+}
+
+// [usage.line] [usage.login]
+#[test]
+fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
+    let (part, home) = (Usage::default(), evening());
+    for (width, words) in [
+        (
+            95,
+            "Codex empty ~10pm · Antigravity empty ~Fri 6am · Claude back Mon 1pm",
+        ),
+        (
+            76,
+            "Codex ~10pm · Antigravity ~Fri 6am · Claude back Mon 1pm",
+        ),
+        (50, "Cdx ~10p · Agy ~Fri · Cld back Mon"),
+        (45, "Cdx ~10p · Agy ~Fri · Cld 0%"),
+    ] {
+        assert_eq!(heading(&part, &home, width), format!("◔ Usage  {words}"));
+    }
+    assert_eq!(
+        forecast::for_logins(&home.usage, NOW, 0).unwrap(),
+        "Depleted Fri 6am, resets Sun 5am"
+    );
+    let shown = text(&part.lines(&home, &cx(76)));
+    let row = shown.lines().find(|line| line.contains("3×0")).unwrap();
+    assert!(
+        row.contains(" Mon 1pm ") && row.ends_with("empty"),
+        "{shown}"
+    );
+}
+
 fn month() -> HarnessQuotaHistory {
     use vapor_proto::pool_governor::{LimitOutcome, SessionLimitSummary};
     use vapor_proto::{AccountId, HarnessQuotaMark, ProviderKind, QuotaResetCause};
@@ -641,7 +725,7 @@ fn only_login_weeks_with_a_reading_before_reset_count() {
     );
 }
 
-// [usage.history]
+// [usage.actions]
 #[test]
 fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
     let mut home = busy();
@@ -793,6 +877,25 @@ fn a_speed_says_only_what_has_been_measured() {
     check(30, None, "3%/h over 3h");
     check(0, Some(0), "none in 2 days");
     check(0, Some(20), "none over 3h, 2%/h over 2 days");
+}
+
+// [usage.login]
+#[test]
+fn what_a_login_says_breaks_at_a_comma_where_that_takes_no_more_rows() {
+    let home = one(|_| {});
+    let rows = facts(&home.usage.logins[0], &home, false, 33, &cx(33));
+    let rows: Vec<_> = rows.iter().map(Line::text).collect();
+    let speed = rows.iter().position(|row| row.starts_with("Speed"));
+    let speed = speed.map(|at| [rows[at].trim(), rows[at + 1].trim()]);
+    assert_eq!(
+        speed,
+        Some(["Speed       3%/h over 3h,", "2%/h over 2 days"])
+    );
+    let says = "one two three four, five six seven, eight nine ten";
+    assert_eq!(
+        phrases(says, 26),
+        ["one two three four, five", "six seven, eight nine ten"]
+    );
 }
 
 #[test]
@@ -1056,6 +1159,181 @@ fn a_claim_and_a_removal_ask_first() {
     assert_eq!(pills(&part, &home, &pane), [">Remove anyway", "Keep"]);
     let remove = press(&mut part, &home, &pane, &[Code::Enter]);
     assert_eq!(act(remove), LoginAct::Remove { anyway: true });
+}
+
+/// Three logins of Claude: A gives its files, and B and C have what `change` says.
+fn sharing(b: Files, c: Files) -> Home {
+    let mut home = busy();
+    home.usage
+        .logins
+        .retain(|login| login.client == Client::Claude);
+    for (id, files) in [("claude-a", Files::Own), ("claude-b", b), ("claude-c", c)] {
+        let login = home.usage.logins.iter_mut().find(|l| l.id == id).unwrap();
+        login.uses = Some(Uses {
+            files,
+            first: (id != "claude-a").then(|| "claude-a".into()),
+            waits: false,
+        });
+    }
+    home
+}
+
+fn the<'a>(home: &'a mut Home, id: &str) -> &'a mut Login {
+    let mut logins = home.usage.logins.iter_mut();
+    logins.find(|login| login.id == id).unwrap()
+}
+
+/// What the page of this login says beside “Uses”, in one line.
+fn row_about_files(id: &str, home: &Home, cx: &Cx) -> String {
+    let mut part = Usage::default();
+    part.tap(&Tap(format!("login {id}")), home, cx);
+    let page = text(&part.lines(home, cx));
+    let rows = page.lines().map(str::trim_start);
+    let rows = rows.skip_while(|row| !row.starts_with("Uses ")).enumerate();
+    let own = |(n, row): &(usize, &str)| *n == 0 || !row.is_empty() && !row.contains("  ");
+    let rows = rows
+        .take_while(own)
+        .map(|(_, row)| row.trim_start_matches("Uses ").trim());
+    rows.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn a_login_says_whose_instructions_and_tools_it_has() {
+    let mut home = sharing(Files::Shared, Files::Separate);
+    for width in [40, 80, 120] {
+        let says = |id: &str| row_about_files(id, &home, &cx(width));
+        assert_eq!(says("claude-a"), "its own instructions and tools");
+        assert_eq!(says("claude-b"), "the instructions and tools of Claude A");
+        let alone = "its own instructions and tools. No session moves here or away.";
+        assert_eq!(says("claude-c"), alone);
+    }
+    // Vapor doesn't have the first login any more, and this one waits for a session.
+    let uses = the(&mut home, "claude-b").uses.as_mut().unwrap();
+    (uses.first, uses.waits) = (Some("~/.claude".into()), true);
+    let says = "the instructions and tools of ~/.claude once no session runs here";
+    assert_eq!(row_about_files("claude-b", &home, &cx(80)), says);
+    the(&mut home, "claude-b").uses = None;
+    assert_eq!(row_about_files("claude-b", &home, &cx(80)), "");
+}
+
+#[test]
+fn keeping_a_login_separate_and_sharing_it_ask_first() {
+    let home = sharing(Files::Shared, Files::Separate);
+    let pane = cx(100);
+    let open = |id: &str| {
+        let mut part = Usage::default();
+        part.tap(&Tap(format!("login {id}")), &home, &pane);
+        part
+    };
+    let answer = |part: &mut Usage, pill: &str, question: &str, yes: &str| {
+        let at = pills(part, &home, &pane)
+            .iter()
+            .position(|p| p.trim_start_matches('>') == pill);
+        press(part, &home, &pane, &vec![Code::Right; at.unwrap()]);
+        press(part, &home, &pane, &[Code::Enter]);
+        let shown = part.lines(&home, &pane);
+        let asks = shown.iter().filter(|line| line.asks).map(Line::text);
+        let asks = asks.collect::<Vec<_>>().join(" ");
+        assert!(asks.starts_with(question), "{asks}");
+        assert_eq!(
+            pills(part, &home, &pane),
+            [format!(">{yes}"), "Not now".to_owned()]
+        );
+        self::asks(press(part, &home, &pane, &[Code::Enter]))
+    };
+    let ask = |id: &str, act| HomeRequest::Login { id: id.into(), act };
+
+    let mut part = open("claude-b");
+    let question = "Keep Claude B separate? No session moves here or away then, and it gets its \
+                    own instructions and tools back.";
+    let separate = answer(&mut part, "Keep separate…", question, "Keep separate");
+    assert_eq!(separate, ask("claude-b", LoginAct::KeepSeparate));
+    // Afterwards the page says what changed.
+    assert_eq!(
+        part.reply_to(&separate, HomeReply::Done, &home, &pane),
+        Did::Done
+    );
+    assert_eq!(part.step, Some(Step::Menu));
+
+    let question = "Keep Claude A separate? No session moves here or away then, and Claude B \
+                    gets its own instructions and tools back.";
+    answer(
+        &mut open("claude-a"),
+        "Keep separate…",
+        question,
+        "Keep separate",
+    );
+
+    let mut part = open("claude-c");
+    assert!(!pills(&part, &home, &pane).contains(&"Keep separate…".to_owned()));
+    let question = "Use the instructions and tools of Claude A? Vapor keeps what Claude C has of \
+                    its own in the folder before-sharing, and sessions can move here and away.";
+    let share = answer(&mut part, "Share…", question, "Share");
+    assert_eq!(share, ask("claude-c", LoginAct::Share));
+}
+
+#[test]
+fn a_new_login_says_what_it_shares_with_one_thing_to_press() {
+    let mut home = sharing(Files::Shared, Files::Shared);
+    home.usage.curve = None;
+    let added = |at| Change {
+        what: Changed::Added,
+        by: None,
+        at,
+    };
+    the(&mut home, "claude-b").changed = Some(added(NOW - HOUR));
+    the(&mut home, "claude-c").changed = Some(added(NOW - 25 * HOUR));
+    let list = |home: &Home, width| {
+        let shown = text(&Usage::default().lines(home, &cx(width)));
+        assert!(shown.matches("Keep separate").count() < 2, "{shown}");
+        let rows = shown.lines().map(str::to_owned);
+        let rows = rows.skip_while(|row| !row.contains(" clb ")).skip(1);
+        rows.take_while(|row| !row.contains(" cla "))
+            .collect::<Vec<_>>()
+    };
+    let long = "        ↳ Uses your instructions and tools  Keep separate";
+    assert_eq!(list(&home, 60), [long]);
+    // Beside the curve of all logins the rows are short, too.
+    for width in [48, 80, 120] {
+        let short = "     ↳ Uses your instructions  Keep separate";
+        assert_eq!(list(&home, width), [short]);
+    }
+    let phone = ["     ↳ Uses your instructions", "      Keep separate"];
+    assert_eq!(list(&home, 40), phone);
+    let mut part = Usage::default();
+    let tap = Tap("separate claude-b".into());
+    let request = asks(part.tap(&tap, &home, &cx(80)));
+    let act = LoginAct::KeepSeparate;
+    let id = "claude-b".to_owned();
+    assert_eq!(request, HomeRequest::Login { id, act });
+    the(&mut home, "claude-b").uses.as_mut().unwrap().files = Files::Separate;
+    assert!(list(&home, 80).is_empty());
+
+    // It went away while the person pressed, and another login has its row.
+    home.usage.logins.retain(|login| login.id != "claude-b");
+    let late = asks(Usage::default().tap(&tap, &home, &cx(80)));
+    assert_eq!(late, request);
+}
+
+#[test]
+fn a_session_starts_on_a_separate_login_from_its_page() {
+    let home = sharing(Files::Separate, Files::Own);
+    let mut part = Usage::default();
+    part.tap(&Tap("login claude-b".into()), &home, &cx(76));
+    assert_eq!(pills(&part, &home, &cx(76))[0], ">New session");
+    let start = press(&mut part, &home, &cx(76), &[Code::Enter]);
+    let chosen = Tap(Hit::Login("claude-b".into()).tap());
+    assert_eq!(start, Did::And(Then::Tap(Which::Prompt, chosen)));
+    // Vapor picks the other ones by itself, and this one is empty.
+    let shown = |home: &Home, id: &str| {
+        let mut part = Usage::default();
+        part.tap(&Tap(format!("login {id}")), home, &cx(76));
+        pills(&part, home, &cx(76)).join(", ")
+    };
+    assert!(!shown(&home, "claude-a").contains("New session"));
+    let mut empty = home.clone();
+    the(&mut empty, "claude-b").state = LoginState::Empty;
+    assert!(!shown(&empty, "claude-b").contains("New session"));
 }
 
 #[test]
@@ -1666,6 +1944,7 @@ fn days() -> impl Strategy<Value = Home> {
         "[a-z@: 鍵]{0,40}",
         proptest::option::of("[a-z ]{0,60}"),
         (0..2 * WEEK, any::<bool>()),
+        (0_u8..4, any::<bool>(), any::<bool>(), 0..2 * DAY),
     );
     let logins = proptest::collection::vec(login, 1..9);
     (logins, any::<bool>()).prop_map(|(logins, known)| {
@@ -1673,7 +1952,8 @@ fn days() -> impl Strategy<Value = Home> {
         home.usage.logins.truncate(logins.len());
         home.usage.curve = home.usage.curve.filter(|_| known);
         for (login, new) in home.usage.logins.iter_mut().zip(logins) {
-            let (state, (week, five, resets), speed, claims, name, trouble, (age, curves)) = new;
+            let (state, (week, five, resets), speed, claims, name, trouble, (age, curves), files) =
+                new;
             login.state = state;
             login.windows[0].left = week;
             login.windows[0].resets = Some(NOW + resets);
@@ -1685,6 +1965,18 @@ fn days() -> impl Strategy<Value = Home> {
             login.trouble = trouble;
             login.read = Some(NOW - age);
             login.week = login.week.take().filter(|_| curves);
+            let (files, is_first, waits, added) = files;
+            let all = [Files::Shared, Files::Own, Files::Separate];
+            login.uses = all.get(usize::from(files)).map(|files| Uses {
+                files: *files,
+                first: (!is_first).then(|| "claude-a".into()),
+                waits,
+            });
+            login.changed = waits.then_some(Change {
+                what: Changed::Added,
+                by: None,
+                at: NOW - added,
+            });
         }
         home
     })
