@@ -2,6 +2,17 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.1 (prerelease)
+
+23 December 2026. Vapor 0.7.85 stays the latest release. Sessions of 0.8.0 change to 0.8.1 by themselves when they rest.
+
+### Sessions at a limit
+
+- A Codex session goes on in the same conversation on its next login, as a Claude Code session does. Both stay in the folder or worktree where they work.
+- When a session has to start a new conversation, the client goes on with the work that was cut off. After a finished answer or an open question, it recaps instead.
+- A full five-hour limit alone never uses up a free reset. Vapor claims one when a full week stops work, or when the offer is about to expire.
+- When the screen of a client contradicts what Vapor read, Vapor has the client draw it again.
+
 ## 0.8.0 (prerelease)
 
 23 December 2026. Vapor 0.7.85 stays the latest release. A copy that follows the stable channel moves to 0.8.0 only when you ask for this version.
