@@ -862,7 +862,7 @@ async fn a_rerun_keeps_the_delivery_note_only_for_the_same_commit() {
 }
 
 #[tokio::test]
-async fn only_the_newest_live_session_is_messaged_and_none_is_started() {
+async fn each_live_session_gets_its_own_answer_and_none_is_started() {
     let mut world = World::new("sessions").await;
     let first = world.session("w1").await;
     world.land("w1").await;
@@ -871,7 +871,13 @@ async fn only_the_newest_live_session_is_messaged_and_none_is_started() {
 
     world.forge.head(SHA_A, Bucket::Fail);
     world.tick().await;
-    assert!(world.inbox(&first).is_empty());
+    assert_eq!(world.inbox(&first).len(), 1);
+    let (one, text) = world.claim("w1").await.unwrap();
+    world.settle("w1", &one, "sent").await;
+    let (two, other) = world.claim("w2").await.unwrap();
+    assert_ne!(one, two);
+    assert_eq!(text, other);
+    world.settle("w2", &two, "sent").await;
     assert_eq!(world.inbox(&second).len(), 1);
     // Both records show the landing.
     assert_eq!(world.phase(&first).0, LandingPhase::Failed);
@@ -881,7 +887,7 @@ async fn only_the_newest_live_session_is_messaged_and_none_is_started() {
     world.end_session("w2");
     world.forge.head(SHA_B, Bucket::Fail);
     world.tick().await;
-    assert_eq!(world.inbox(&first).len(), 1);
+    assert_eq!(world.inbox(&first).len(), 2);
     assert_eq!(world.inbox(&second).len(), 1);
 
     // No session is left: the detail says so, and no session is started for it.
@@ -896,7 +902,7 @@ async fn only_the_newest_live_session_is_messaged_and_none_is_started() {
     let list: Value = serde_json::from_str(&list).unwrap();
     assert_eq!(list[0]["phase"], "merged");
     assert_eq!(list[0]["detail"], "no live session to message");
-    assert_eq!(world.inbox(&first).len(), 1);
+    assert_eq!(world.inbox(&first).len(), 2);
     assert_eq!(world.inbox(&second).len(), 1);
     assert_eq!(world.state.list_tasks().len(), sessions);
 }
@@ -1554,8 +1560,7 @@ async fn a_landing_says_when_its_session_never_asked_for_a_line() {
     let second = world.session("w2").await;
     assert_eq!(land("w2", true).await.get("cannot_message"), None);
     // A third joins whose wrapper says nothing and never asked. It is told that
-    // it gets no line. A line goes to the newest session that reads its lines,
-    // so the landing as listed can be messaged.
+    // its wrapper might not read a queued line. The other wrappers still can.
     let third = world.session("w3").await;
     assert_eq!(land("w3", false).await["cannot_message"], true);
     assert_eq!(listed().await.get("cannot_message"), None);
@@ -1565,7 +1570,7 @@ async fn a_landing_says_when_its_session_never_asked_for_a_line() {
     world.forge.head(SHA_A, Bucket::Fail);
     world.state.landing_tick(world.now + 60).await.unwrap();
     assert_eq!(world.inbox(&second).len(), 1);
-    assert!(world.inbox(&third).is_empty());
+    assert_eq!(world.inbox(&third).len(), 1);
 
     // The readers end: the one left reads no line, and the landing says so.
     // With no session running there is nobody to read, and nothing is claimed
