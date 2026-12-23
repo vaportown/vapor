@@ -732,7 +732,8 @@ fn the_settings_take_the_place_of_the_logins() {
  Vapor does these without asking.
  [✓] Claim usage resets
  [✓] Approve routine permissions
-     Pushes and deploys go through.
+     Pushes and deploys go through. Money,
+     secrets, and big deletions need you.
  [✓] Continue incomplete turns
  [✓] Switch logins at usage limits
    [✓] Also switch to another client
@@ -751,21 +752,18 @@ fn the_settings_take_the_place_of_the_logins() {
         };
         crate::settings::tests::foot(words, Head::room(width) - 2)
     };
-    let words = "Settings · Changes count at once  Esc close";
+    let words = "Settings · Changes apply at once  Esc close";
     assert_eq!(heading(50), words);
     assert_eq!(heading(37), "Settings  Esc close");
     let foot = |part: &Usage, cx: &Cx| crate::settings::tests::foot(part.foot(&home, cx), cx.width);
-    assert_eq!(
-        foot(&part, &pane),
-        "The strongest models at their top level."
-    );
+    assert_eq!(foot(&part, &pane), "The models think as long as they can.");
     press(&mut part, &home, &pane, &[Code::Down, Code::Down]);
     assert_eq!(
         foot(&part, &pane),
         "Free ones only, never paid ones.  ↵ off"
     );
     // With more rows, the list has that sentence itself, and the last row goes on from there.
-    let more = Cx { rows: 21, ..pane };
+    let more = Cx { rows: 22, ..pane };
     assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
     let then = "Claimed at a limit, or before they expire.  ↵ off";
     assert_eq!(foot(&part, &more), then);
@@ -1010,17 +1008,17 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         (lines.len(), blank)
     };
     // One after the quality, one under the words above the switches, and one between them.
-    let (all, close, short) = ((28, 8), (21, 1), (15, 1));
+    let (all, close, short) = ((29, 8), (22, 1), (16, 1));
     let low = |rows: u16| Cx { rows, ..cx(48) };
     for (pane, shown) in [
         (low(60), all),
-        (low(28), all),
-        (low(27), close),
-        (low(21), close),
-        (low(20), short),
+        (low(29), all),
+        (low(28), close),
+        (low(22), close),
+        (low(21), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 28), all),
-        (tall(48, 27), close),
+        (tall(48, 29), all),
+        (tall(48, 28), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");

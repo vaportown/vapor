@@ -609,8 +609,8 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     let row = |setting: Setting| {
         let says = match setting {
             Setting::ClaimResets => "Free ones only, never paid ones.",
-            Setting::ApprovePermissions => "Pushes and deploys go through.",
-            Setting::ContinueTurns => "After errors, limits, or early stops.",
+            Setting::ApprovePermissions => setting.says(),
+            Setting::ContinueTurns => "After errors, limits, or missed work.",
             Setting::SwitchLogins => "The conversation can go to any client.",
             _ => Setting::SummarizeWithClaudeCodexAntigravity.says(),
         };
@@ -634,8 +634,8 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
         };
         crate::settings::tests::foot(words, width)
     };
-    assert_eq!(heading(76), "Vapor defaults  Esc close");
-    assert_eq!(heading(37), "Vapor defaults  Esc close");
+    assert_eq!(heading(76), "Vapor defaults  Esc later");
+    assert_eq!(heading(37), "Vapor defaults  Esc later");
     for (width, says) in [
         (
             76,
@@ -706,7 +706,7 @@ fn a_choice_waits_for_the_button() {
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
     assert_eq!(listed(&part, &home)[6], "> [ ] Summarize sessions");
     // Enter is for that switch, and the last row of the screen says what it does there.
-    let says = "For titles and chapters, within your plans.  Enter turn on";
+    let says = "Titles and chapters, covered by your plans.  Enter turn on";
     assert_eq!(foot(&part, &home, 76), says);
     let codes = [Code::Up, Code::Enter, Code::Up, Code::Enter, Code::Enter];
     assert_eq!(press(&mut part, &home, &codes), Did::Done);
@@ -727,7 +727,7 @@ fn a_choice_waits_for_the_button() {
     let qualities = |part: &FirstRun| listed(part, &home)[..2].to_vec();
     press(&mut part, &home, &[Code::Up]);
     assert_eq!(qualities(&part), ["(•) Best", "> ( ) Balanced"]);
-    let says = "Your limits last longer.";
+    let says = "The models think less. Limits last longer.";
     assert_eq!(foot(&part, &home, 50), format!("{says}  ↵ choose"));
     for code in [Code::Enter, Code::Enter, Code::Char(' '), Code::Left] {
         assert_eq!(press(&mut part, &home, &[code]), Did::Done);
@@ -905,14 +905,16 @@ fn the_whole_list_shows_at_once_from_54_by_24_on() {
         };
         part.lines(&home, &cx).len()
     };
-    // Terminals of 54 by 24 and of 80 by 24 leave 19 rows for it.
+    // Terminals of 54 by 24 and of 80 by 24 leave 19 rows for it. In the narrower one there is
+    // none for the space above the button.
     assert_eq!(shown(50, 19), 19);
-    assert_eq!(shown(76, 19), 13);
-    // The narrower one has space between the switches where there is room, and in a lower pane
-    // it scrolls. No sentence goes away.
-    assert_eq!(shown(50, 23), 19);
-    assert_eq!(shown(50, 24), 24);
-    assert_eq!(shown(50, 5), 19);
+    assert_eq!(shown(76, 19), 14);
+    // With more rows it has that, and at last space between the switches. In a lower pane it
+    // scrolls, and no sentence goes away.
+    assert_eq!(shown(50, 20), 20);
+    assert_eq!(shown(50, 24), 20);
+    assert_eq!(shown(50, 25), 25);
+    assert_eq!(shown(50, 5), 20);
 }
 
 // [settings.first-run] [screen.guard]
@@ -942,7 +944,7 @@ fn the_button_counts_with_the_price_and_an_item_without_it() {
             .to_owned();
         if width < 48 {
             // On a phone the last row of the screen has no room for this.
-            price += " For titles and chapters, within your plans.";
+            price += " Titles and chapters, covered by your plans.";
         }
         assert!(words.ends_with(&price), "{words}");
         // A tap on the item doesn't wait for the button, which can be out of view.
