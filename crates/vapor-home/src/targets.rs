@@ -200,7 +200,7 @@ fn words(row: &Row) -> String {
         .iter()
         .filter_map(|s| match &s.what {
             What::Words(text, tone) if *tone != Tone::Dim => Some(text.as_str()),
-            What::Words(..) | What::Bar { .. } | What::Mark(_) => None,
+            What::Words(..) | What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
         })
         .collect()
 }

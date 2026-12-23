@@ -31,6 +31,14 @@ inductive ModelTier where
   | Hydrogen
 deriving DecidableEq, Repr
 
+/-- Where a login stands that shares its host's one login slot, matching
+`vapor_proto::ExclusiveSlotState`. -/
+inductive SlotState where
+  | Active
+  | Parked
+  | Switching
+deriving DecidableEq, Repr
+
 /-- The five-hour and weekly windows of one quota pool. -/
 abbrev QuotaGroup := Option QuotaWindow × Option QuotaWindow
 
@@ -39,6 +47,7 @@ structure AccountEntry where
   id             : String
   provider       : ProviderKind := .Claude
   ready          : Bool := true
+  slot           : Option SlotState := none
   pinnedHost     : Option String := none
   supportsImages : Bool := true
   observedAtSecs : Nat := 0
@@ -197,6 +206,7 @@ def isAccountEligible (acc : AccountEntry) (hostId : String)
     (exclude : List String) (hasQueuedImages : Bool) (nowSecs : Nat) : Bool :=
   acc.ready &&
   !accountLimited acc nowSecs &&
+  acc.slot.all (· == .Active) &&
   !(exclude.contains acc.id) &&
   (match acc.pinnedHost with | none => true | some p => p == hostId) &&
   !(hasQueuedImages && !acc.supportsImages)
