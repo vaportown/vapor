@@ -523,6 +523,35 @@ mod tests {
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
     }
 
+    // [missions.wait]
+    #[test]
+    fn a_waiting_worker_does_not_wake_for_a_login_billed_per_token() {
+        let now = 1_800_000_000;
+        let mut full = account("codex:full");
+        full.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 300_000),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        });
+        let sample = Snapshot {
+            accounts: vec![full.clone(), account("codex:paid")],
+            at: now,
+            ..Default::default()
+        };
+        let mut runner = runner();
+        let ready = |runner: &PtySessionRunner<LocalPoolStore>| {
+            let (ready, _) = eligible(runner, &full, false, &sample, &[]);
+            ready.len()
+        };
+        assert_eq!(ready(&runner), 1);
+        runner.config.worker = true;
+        assert_eq!(ready(&runner), 0);
+    }
+
     // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.
     #[test]
     fn a_rested_login_without_a_date_is_back_after_its_reset() {

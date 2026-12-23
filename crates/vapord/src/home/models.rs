@@ -41,11 +41,12 @@ const LOOK: Duration = Duration::from_secs(60);
 // ---- The rows ----
 
 pub(crate) fn read(state: &DaemonState) -> Vec<ModelRow> {
-    let shelf = Shelf::read(state);
-    Client::ALL
-        .into_iter()
-        .filter_map(|client| shelf.row(client))
-        .collect()
+    Shelf::read(state).rows()
+}
+
+/// The same for a worker of a mission that may use these models, or any when it names none.
+pub(crate) fn for_worker(state: &DaemonState, _allowed: &[Family]) -> Vec<ModelRow> {
+    read(state)
 }
 
 pub(super) struct Reset {
@@ -141,6 +142,13 @@ impl Shelf {
             logins,
             now,
         }
+    }
+
+    fn rows(&self) -> Vec<ModelRow> {
+        let rows = Client::ALL
+            .into_iter()
+            .filter_map(|client| self.row(client));
+        rows.collect()
     }
 
     fn row(&self, client: Client) -> Option<ModelRow> {

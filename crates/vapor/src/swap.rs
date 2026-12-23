@@ -504,6 +504,8 @@ pub struct RunnerConfig {
     /// Start on this login, and never on another one in its place. Later swaps follow the
     /// usual policy.
     pub first_login: Option<AccountId>,
+    /// A worker of a mission. It leaves a login that is billed per token to the person.
+    pub worker: bool,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -587,6 +589,7 @@ impl RunnerConfig {
             allow_cross_provider: true,
             pin_initial_provider: false,
             first_login: None,
+            worker: false,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
@@ -11016,6 +11019,7 @@ mod tests {
     mod replies;
     mod second_look;
     mod wish;
+    mod worker;
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {

@@ -790,7 +790,7 @@ impl Desk {
         let choices = models::choices(&self.state);
         let wish = self.wish(mission, &choices);
         let wanted = worker_start(&wish, choices.quality, worker.model, worker.effort);
-        let rows = self.hands.worker_models();
+        let rows = self.hands.worker_models(&mission.models);
         let start = available_worker(&wish, choices.quality, &wanted, &rows, &mission.models);
         let title = title_from_intent(&worker.brief).unwrap_or_default();
         self.hands.begin(NewSession {
