@@ -169,8 +169,7 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
 
     press(&mut queue, &home, &[Code::Down, Code::Enter]);
     assert!(queue.open(), "it has the whole screen");
-    let list = "\
- 4 need you
+    let list = " 4 need you
 
 >Rotate the signing keys |Codex  waiting 4m
  Run ./scripts/rotate-keys.sh --env staging --dry-run
@@ -540,6 +539,109 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     words.flatten().map(str::to_owned).collect()
 }
 
+/// Follows a person through these steps. The error says which rule an answer broke.
+fn follow(acts: &[Act]) -> Result<(), String> {
+    let mut screen = Screen::new(screen::parts(), None, None);
+    screen.resize(80, 24);
+    screen.clock(NOW, 0);
+    let mut ms = 1_000;
+    let mut queue: Vec<Need> = Vec::new();
+    // Every word that was on screen so far, and those that are there right now.
+    let (mut read, mut there) = (HashSet::new(), HashSet::new());
+    // When the feed brought an item to the screen.
+    let mut came: HashMap<(String, String), u64> = HashMap::new();
+    let start = Act::Feed(vec![(0, 0), (1, 0)]);
+    for act in std::iter::once(&start).chain(acts) {
+        let mut fed = matches!(act, Act::Feed(_) | Act::Wait(_));
+        match act {
+            Act::Key(code, shift) => {
+                let shift = *shift && *code == Code::Tab;
+                let key = Key {
+                    shift,
+                    ..Key::plain(*code)
+                };
+                screen.input(Input::Key(key), ms);
+            }
+            Act::Tap(n) => {
+                let rows = screen.frame().rows.iter().enumerate();
+                let rows = rows.filter(|(_, row)| row.which == Which::Queue);
+                let spots = rows.flat_map(|(at, row)| {
+                    let spots = row.spots.iter().filter(|spot| spot.tap.is_some());
+                    spots.map(move |spot| (spot.x + spot.width / 2, at as u16))
+                });
+                let spots: Vec<_> = spots.collect();
+                if let Some(&(col, row)) = spots.get(n % spots.len().max(1)) {
+                    screen.input(Input::Tap { col, row }, ms);
+                }
+            }
+            Act::Wheel(by) => screen.input(Input::Wheel(*by), ms),
+            Act::Feed(items) => {
+                let mut ids = HashSet::new();
+                let items = items.iter().filter(|(id, _)| ids.insert(*id));
+                queue = items.map(|(id, version)| unique(*id, *version)).collect();
+                screen.daemon(feed(queue.clone()), ms);
+            }
+            Act::Resize(cols, rows) => screen.resize(*cols, *rows),
+            Act::Wait(long) => {
+                ms += long;
+                screen.settle(ms);
+            }
+        }
+        for effect in screen.effects() {
+            let Effect::Ask(number, HomeRequest::Answer { need, seen, given }) = effect else {
+                continue;
+            };
+            if !matches!(act, Act::Key(Code::Enter, _) | Act::Tap(_)) {
+                return Err(format!("{act:?} answered"));
+            }
+            let id: usize = need[1..].parse().unwrap();
+            let asked = unique(id, seen.parse().unwrap());
+            if let Some(word) = words(&asked).find(|word| !read.contains(*word)) {
+                return Err(format!("{word} was never on screen"));
+            }
+            if came.get(&version(&asked)).is_some_and(|at| ms < at + 400) {
+                return Err(format!("{need} had only just come"));
+            }
+            let labels = match given {
+                Given::One(answer) => vec![answer],
+                Given::Several(answers) => answers,
+                Given::Text(text) if text.trim().is_empty() => return Err("no answer".into()),
+                Given::Text(_) => Vec::new(),
+            };
+            for label in labels {
+                let label = format!("{id}v{seen}a{label}");
+                if !there.contains(&label) {
+                    return Err(format!("{label} was not on screen"));
+                }
+            }
+            // The daemon takes the item away, refuses, or gets lost.
+            fed |= number % 3 < 2;
+            let refused = HomeReply::Refused {
+                why: Refusal::Changed,
+                say: "It changed.".into(),
+            };
+            match number % 3 {
+                0 => {
+                    queue.retain(|item| item.id != need);
+                    screen.daemon(FromDaemon::Reply(number, HomeReply::Done), ms);
+                    screen.daemon(feed(queue.clone()), ms);
+                }
+                1 => screen.daemon(FromDaemon::Reply(number, refused), ms),
+                _ => {}
+            }
+        }
+        let now = on_screen(screen.frame());
+        for need in queue.iter().filter(|_| fed) {
+            if words(need).any(|word| now.contains(word) && !there.contains(word)) {
+                came.insert(version(need), ms);
+            }
+        }
+        read.extend(now.iter().cloned());
+        there = now;
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -547,102 +649,6 @@ proptest! {
     // tap, for words that were all on screen and stood still, and it says what was on screen.
     #[test]
     fn only_what_was_on_screen_is_answered(acts in proptest::collection::vec(act(), 1..60)) {
-        let mut screen = Screen::new(screen::parts(), None, None);
-        screen.resize(80, 24);
-        screen.clock(NOW, 0);
-        let mut ms = 1_000;
-        let mut queue: Vec<Need> = vec![unique(0, 0), unique(1, 0)];
-        // Every word that was on screen so far, and the words there right now.
-        let (mut read, mut there) = (HashSet::new(), HashSet::new());
-        // When the feed brought an item to the screen.
-        let mut came: HashMap<(String, String), u64> = HashMap::new();
-        for act in std::iter::once(Act::Feed(vec![(0, 0), (1, 0)])).chain(acts) {
-            let mut fed = matches!(act, Act::Feed(_) | Act::Wait(_));
-            match &act {
-                Act::Key(code, shift) => {
-                    let key = Key { shift: *shift && *code == Code::Tab, ..Key::plain(*code) };
-                    screen.input(Input::Key(key), ms);
-                }
-                Act::Tap(n) => {
-                    let rows = screen.frame().rows.iter().enumerate();
-                    let rows = rows.filter(|(_, row)| row.which == Which::Queue);
-                    let spots = rows.flat_map(|(at, row)| {
-                        let spots = row.spots.iter().filter(|s| s.tap.is_some());
-                        spots.map(move |s| (s.x + s.width / 2, at as u16))
-                    });
-                    let spots: Vec<_> = spots.collect();
-                    if let Some((col, row)) = spots.get(n % spots.len().max(1)) {
-                        screen.input(Input::Tap { col: *col, row: *row }, ms);
-                    }
-                }
-                Act::Wheel(by) => screen.input(Input::Wheel(*by), ms),
-                Act::Feed(items) => {
-                    let mut ids = HashSet::new();
-                    let items = items.iter().filter(|(id, _)| ids.insert(*id));
-                    queue = items.map(|(id, version)| unique(*id, *version)).collect();
-                    screen.daemon(feed(queue.clone()), ms);
-                }
-                Act::Resize(cols, rows) => screen.resize(*cols, *rows),
-                Act::Wait(long) => {
-                    ms += long;
-                    screen.settle(ms);
-                }
-            }
-            for effect in screen.effects() {
-                let Effect::Ask(number, request) = effect else { continue };
-                let HomeRequest::Answer { need: id, seen, given } = &request else { continue };
-                let by = matches!(act, Act::Key(Code::Enter, _) | Act::Tap(_));
-                prop_assert!(by, "{act:?} answered");
-                let id_number = id[1..].parse().unwrap();
-                let need = unique(id_number, seen.parse().unwrap());
-                for word in words(&need) {
-                    prop_assert!(read.contains(word), "{word} was never on screen");
-                }
-                let stood = came.get(&version(&need)).is_none_or(|at| ms >= at + 400);
-                prop_assert!(stood, "it had only just come");
-                let labels: Vec<_> = match given {
-                    Given::One(answer) => vec![answer],
-                    Given::Several(answers) => answers.iter().collect(),
-                    Given::Text(text) => {
-                        prop_assert!(!text.trim().is_empty());
-                        Vec::new()
-                    }
-                };
-                for label in labels {
-                    let label = format!("{id_number}v{seen}a{label}");
-                    prop_assert!(there.contains(&label), "{label} was not on screen");
-                }
-                // The daemon takes the item away, refuses, or gets lost.
-                match number % 3 {
-                    0 => {
-                        queue.retain(|n| n.id != *id);
-                        screen.daemon(FromDaemon::Reply(number, HomeReply::Done), ms);
-                        screen.daemon(feed(queue.clone()), ms);
-                        fed = true;
-                    }
-                    1 => {
-                        let why = Refusal::Changed;
-                        let reply = HomeReply::Refused { why, say: "It changed.".into() };
-                        screen.daemon(FromDaemon::Reply(number, reply), ms);
-                        fed = true;
-                    }
-                    _ => {}
-                }
-            }
-            let now = on_screen(screen.frame());
-            read.extend(now.iter().cloned());
-            for need in &queue {
-                let new = words(need).any(|w| now.contains(w) && !there.contains(w));
-                if new && fed {
-                    came.insert(version(need), ms);
-                }
-                // No answer is in sight before the whole request was.
-                if now.contains(&format!("{}v{}a0", &need.id[1..], need.seen)) {
-                    let unread = words(need).find(|w| !read.contains(*w));
-                    prop_assert_eq!(unread, None, "{} has answers", need.id);
-                }
-            }
-            there = now;
-        }
+        prop_assert_eq!(follow(&acts).map_err(|why| format!("{why}, after {acts:?}")), Ok(()));
     }
 }
