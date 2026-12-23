@@ -498,6 +498,22 @@ mod tests {
     }
 
     #[test]
+    fn a_named_pipe_never_keeps_its_writer_waiting() {
+        let root = temp("pipe");
+        let path = root.0.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let mut pipe = open_pipe(&path).unwrap();
+        // Nobody reads. A pipe holds a few pages at most.
+        let full = (0..1024).find_map(|_| pipe.write(&[0; 4096]).err());
+        assert_eq!(full.unwrap().kind(), io::ErrorKind::WouldBlock);
+        // It opens no link that somebody else left there.
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_pipe(&link).is_err());
+    }
+
+    #[test]
     fn a_replacement_folder_cannot_reuse_an_open_directory_identity() {
         let root = temp("directory-identity");
         let path = root.0.join("chosen");

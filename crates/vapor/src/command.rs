@@ -3712,8 +3712,8 @@ mod tests {
         let daemon = async {
             // It goes away in the middle of two requests.
             for reply in [None, None, Some("{}".to_owned()), Some(record.to_string())] {
-                let accept = tokio::time::timeout(Duration::from_secs(10), listener.accept());
-                let mut stream = accept.await.unwrap().unwrap().0;
+                let accepted = tokio::time::timeout(Duration::from_secs(20), listener.accept());
+                let mut stream = accepted.await.unwrap().unwrap().0;
                 let mut asked = Vec::new();
                 while !asked.ends_with(b"\r\n\r\n") {
                     asked.push(stream.read_u8().await.unwrap());

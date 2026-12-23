@@ -146,9 +146,12 @@ pub(crate) async fn ready(state: &DaemonState) -> Result<(), No> {
         let _ = hurry.try_send(());
     }
     let settled = rex.wait_for(|rex| *rex != Rex::Connecting);
-    let rex = match tokio::time::timeout(SOON, settled).await {
+    let rex = match time::timeout(SOON, settled).await {
         Ok(Ok(rex)) => *rex,
-        _ => Rex::Connecting,
+        _ => {
+            link.now().check();
+            Rex::Connecting
+        }
     };
     let say = match rex {
         Rex::Connected => return Ok(()),
@@ -306,29 +309,33 @@ pub(crate) async fn appears(state: &DaemonState, block: &str) {
     let _ = tokio::time::timeout(SOON, rex.wait_for(|_| there())).await;
 }
 
-/// Closes a pane that Vapor opened in `folder`, and Vapor's own group with its last pane. It
-/// stays when the person uses it. No means that Rex doesn't show such a pane.
-pub(crate) async fn close(state: &DaemonState, block: &str, folder: &str) -> Result<bool, No> {
+/// What came of closing a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closing {
+    Closed,
+    /// It stays. After a restart Rex has a shell in it, and the person may use that.
+    Shell,
+    /// Rex doesn't show such a pane.
+    Unknown,
+}
+
+/// Closes a pane that Vapor opened, and Vapor's own group with its last pane.
+pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<Closing, No> {
     ready(state).await?;
     let layout = layout(state).unwrap_or_default();
     let Some(pane) = layout.pane(block) else {
-        return Ok(false);
+        return Ok(Closing::Unknown);
     };
     // A group that the person renamed is theirs.
     let names = OurGroup::ALL.map(OurGroup::name);
     let mut groups = layout.groups.iter();
     let tidy = groups.any(|g| g.id == pane.group && g.ours && names.contains(&&*g.name));
     let ask = json!({"group": pane.group, "block": block, "tidy": tidy});
-    let link = state.rex_link();
-    let mut done = link.ask(JUMP, "close", ask.clone()).await;
-    if matches!(&done, Ok(done) if done["stays"] == true) {
-        clear_shell(state, block, folder).await;
-        done = link.ask(JUMP, "close", ask).await;
-    }
-    match done {
-        Ok(_) => Ok(true),
+    match state.rex_link().ask(JUMP, "close", ask).await {
+        Ok(done) if done["stays"] == true => Ok(Closing::Shell),
+        Ok(_) => Ok(Closing::Closed),
         // The person was faster.
-        Err(Miss::No(why)) if missing(&why) => Ok(true),
+        Err(Miss::No(why)) if missing(&why) => Ok(Closing::Closed),
         Err(Miss::No(why)) => {
             eprintln!("vapord: Rex didn't close a pane: {why}");
             Err(No::new(Refusal::Rex, "Rex couldn't close that pane."))
@@ -477,6 +484,7 @@ struct Now {
     /// The program that runs the script.
     program: Option<Arc<Mutex<Child>>>,
     asked: u64,
+    /// Zero stands for the first report.
     waiting: HashMap<u64, (time::Instant, oneshot::Sender<Result<Value, String>>)>,
     marks: Marks,
     /// The pane in which Vapor's screen runs.
@@ -500,8 +508,16 @@ impl Default for Link {
 }
 
 impl Now {
-    /// Ends a script that is stuck. The thread starts another, and nobody knows what came of
-    /// the commands whose answer is due.
+    /// Ends a script that has kept somebody waiting for too long.
+    fn check(&mut self) {
+        let now = time::Instant::now();
+        if self.waiting.values().any(|(until, _)| *until <= now) {
+            self.give_up();
+        }
+    }
+
+    /// Ends the script. The thread starts another, and nobody knows what came of the commands
+    /// whose answer is due.
     fn give_up(&mut self) {
         if self.commands.take().is_none() {
             return;
@@ -530,11 +546,9 @@ impl Link {
 
     /// Gives the script a command. It never waits, because others wait for the lock.
     fn send(&self, limit: Duration, run: &str, mut ask: Value) -> Result<Due, Miss> {
-        let (began, now) = (time::Instant::now(), &mut *self.now());
-        // Whoever asked may have stopped waiting.
-        if now.waiting.values().any(|(until, _)| *until < began) {
-            now.give_up();
-        }
+        let now = &mut *self.now();
+        // Whoever asked last may have stopped waiting.
+        now.check();
         let commands = now.commands.as_mut().ok_or(Miss::Unsent)?;
         now.asked += 1;
         ask["id"] = now.asked.into();
@@ -550,7 +564,7 @@ impl Link {
                 return Err(Miss::Unsent);
             }
         }
-        let until = began + limit;
+        let until = time::Instant::now() + limit;
         let (tell, answer) = oneshot::channel();
         now.waiting.insert(now.asked, (until, tell));
         Ok(Due { until, answer })
@@ -562,7 +576,7 @@ impl Link {
             // The connection ended.
             Ok(Err(_)) => Err(Miss::Lost),
             Err(_) => {
-                self.now().give_up();
+                self.now().check();
                 Err(Miss::Lost)
             }
         }
@@ -914,6 +928,9 @@ impl Pause {
 fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::Result<Ended> {
     let program = state.rex_client().program();
     let program = program.ok_or(io::ErrorKind::NotFound)?;
+    let (tell, _) = oneshot::channel();
+    let until = time::Instant::now() + OPEN;
+    state.rex_link().now().waiting.insert(0, (until, tell));
     let pipe = named_pipe(&state.effective_home_dir())?;
     let commands = private_file::open_pipe(&pipe)?;
     let (lines, out) = io::pipe()?;
@@ -994,6 +1011,7 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
         state.note_panes(before.as_deref(), &layout);
         {
             let mut now = link.now();
+            now.waiting.remove(&0);
             now.layout = Some(layout);
             now.shown = Arc::new(shown);
         }

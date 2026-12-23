@@ -11,7 +11,10 @@ use vapor_providers::claude::conversation_path;
 
 /// A daemon with this Rex, and a login of two clients.
 pub(crate) async fn daemon(fake: &FakeRex) -> DaemonState {
-    let state = fake.daemon();
+    with_logins(fake.daemon()).await
+}
+
+pub(crate) async fn with_logins(state: DaemonState) -> DaemonState {
     for provider in ["claude", "codex"] {
         let folder = state.effective_home_dir().join("logins").join(provider);
         let login = json!({
@@ -343,35 +346,57 @@ async fn a_session_whose_program_still_runs_isnt_opened_twice() {
     assert!(rex.lock().unwrap().is_empty());
 }
 
+/// What a program returns that ended on a hangup.
+#[cfg(unix)]
+const HANGUP: Option<i32> = Some(1);
+
+/// Starts a program that registers as the wrapper of this session. The thread waits for its
+/// end, and returns the signal that ended it.
+#[cfg(unix)]
+async fn wrapper(
+    state: &DaemonState,
+    task: &TaskRecord,
+) -> (u32, std::thread::JoinHandle<Option<i32>>) {
+    use std::os::unix::process::ExitStatusExt;
+    let mut program = std::process::Command::new("sleep");
+    let mut program = vapor_os::process::own_group(program.arg("60"))
+        .spawn()
+        .unwrap();
+    let (pid, id) = (program.id(), task.session_id.clone().unwrap());
+    let host = Some(state.host_id());
+    state.register_wrapper(&id, host, pid).await.unwrap();
+    let end = std::thread::spawn(move || program.wait().unwrap().signal());
+    (pid, end)
+}
+
+#[cfg(unix)]
+fn runs_still(pid: u32) -> bool {
+    vapor_os::process::is_alive(pid) != Some(false)
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_closed_session_comes_back_while_rex_still_keeps_its_program() {
-    use std::os::unix::process::ExitStatusExt;
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
     let mut task = working(&state);
-    let mut program = std::process::Command::new("sleep");
-    let program = vapor_os::process::own_group(program.arg("60")).spawn();
-    let mut program = program.unwrap();
-    let (pid, wrapper) = (program.id(), task.session_id.clone().unwrap());
-    let host = Some(state.host_id());
-    state.register_wrapper(&wrapper, host, pid).await.unwrap();
-    let runs = move || vapor_os::process::is_alive(pid) != Some(false);
+    let (pid, end) = wrapper(&state, &task).await;
     let rex = fake.serve(json!([groups()[1]]), move |ask| {
-        assert!(ask["run"] != "open" || !runs(), "two clients at once");
+        assert!(
+            ask["run"] != "open" || !runs_still(pid),
+            "two clients at once"
+        );
         willing(ask)
     });
     until(&state, Rex::Connected).await;
     // Nobody closed it, so nothing happens to it.
     reopen(&state, "one", "key-2", None).await.unwrap();
-    assert!(program.try_wait().unwrap().is_none());
+    assert!(runs_still(pid));
 
     task.facets.insert(ENDED.into(), json!(Ended::Closed));
     state.hold_tasks().upsert(task);
-    let end = std::thread::spawn(move || program.wait().unwrap());
     reopen(&state, "one", "key-2", None).await.unwrap();
-    let hangup = vapor_os::process::terminal_hangup_signal();
-    assert_eq!(end.join().unwrap().signal(), hangup);
+    assert_eq!(end.join().unwrap(), HANGUP);
     assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }
 
@@ -459,27 +484,48 @@ async fn a_session_asks_only_an_unused_shell_to_leave_its_pane() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn a_pane_that_the_person_uses_stays_when_its_session_closes() {
-    let fake = FakeRex::new();
-    let state = daemon(&fake).await;
-    working(&state);
-    let rex = fake.serve(groups(), |ask| {
-        // Rex restarted, and somebody ran something in the shell there.
-        Some(json!({"done": match ask["run"].as_str() {
-            Some("close") => json!({"stays": true}),
-            _ => json!({"shell": u32::MAX, "folder": "/", "text": "$ ls\nsrc\n$ ", "ready": true}),
-        }}))
-    });
-    until(&state, Rex::Connected).await;
-    close(&state, "one").await.unwrap();
-    assert_eq!(ended(&state.get_task("one").unwrap()), Some(Ended::Closed));
-    let asked = rex.lock().unwrap().clone();
-    let runs: Vec<_> = asked
-        .iter()
-        .map(|ask| ask["run"].as_str().unwrap())
-        .collect();
-    assert_eq!(runs, ["close", "look", "look", "close"]);
+async fn a_session_that_rex_brought_back_in_a_shell_closes_before_its_shell() {
+    for (used, expected) in [
+        (
+            false,
+            &["close", "look", "look", "leave", "look", "close"][..],
+        ),
+        (true, &["close", "look", "look", "close"]),
+    ] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut task = working(&state);
+        task.facets.insert(OPENING.into(), "one".into());
+        let (pid, end) = wrapper(&state, &task).await;
+        state.hold_tasks().upsert(task);
+        let mut shell = true;
+        let rex = fake.serve(groups(), move |ask| {
+            let text = if used { "$ ls\nsrc\n$ " } else { "$ " };
+            let done = match ask["run"].as_str().unwrap() {
+                "close" if shell => json!({"stays": true}),
+                "look" if shell => {
+                    assert!(!runs_still(pid), "the shell waits for the session");
+                    json!({"shell": u32::MAX, "folder": "/", "text": text, "ready": true})
+                }
+                "look" => json!({"ended": true}),
+                "leave" => {
+                    shell = false;
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            Some(json!({ "done": done }))
+        });
+        until(&state, Rex::Connected).await;
+        close(&state, "one").await.unwrap();
+        assert_eq!(end.join().unwrap(), HANGUP);
+        assert_eq!(ended(&state.get_task("one").unwrap()), Some(Ended::Closed));
+        let asked = rex.lock().unwrap().clone();
+        let runs = asked.iter().map(|ask| ask["run"].as_str().unwrap());
+        assert_eq!(runs.collect::<Vec<_>>(), expected);
+    }
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@
 //! Starts sessions and brings their panes forward.
 
 use super::{No, Reply, models};
-use crate::rex_link::{self, NewPane, Opened, OurGroup};
+use crate::rex_link::{self, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
 use crate::untracked;
@@ -476,7 +476,7 @@ pub(crate) async fn settle(state: &DaemonState, key: &str) -> Settled {
         && let Some(block) = &task.rex_block
     {
         rex_link::appears(state, block).await;
-        let _ = rex_link::close(state, block, &task.cwd).await;
+        let _ = close_pane(state, &task, block).await;
     }
     if ended(&task).is_none() {
         let never = |task: &mut TaskRecord| {
@@ -531,16 +531,8 @@ async fn allow(state: &DaemonState, id: &str, key: &str) -> Result<(), No> {
     }
 }
 
-/// Tells the wrapper of a closed session that its terminal is gone. Rex waits a minute or more
-/// with that, so that the person can take the close back in Rex.
+/// Tells the wrapper of a session that its terminal is gone.
 async fn hang_up(state: &DaemonState, id: &str) {
-    let closed = |task: TaskRecord| {
-        let ended = ended(&task);
-        matches!(ended, Some(Ended::Closed | Ended::GroupClosed))
-    };
-    if !state.get_task(id).is_some_and(closed) {
-        return;
-    }
     let (state, id) = (state.clone(), id.to_owned());
     let hang_up = move || {
         if let Some(wrapper) = crate::connections::wrapper(&state, &id)
@@ -552,13 +544,23 @@ async fn hang_up(state: &DaemonState, id: &str) {
     let _ = crate::blocking::run(hang_up).await;
 }
 
-/// Waits a moment for the wrapper of a session that ended, and names the pane that it leaves.
-async fn leaves(state: &DaemonState, id: &str) -> Option<String> {
+/// Waits a moment for a session's wrapper to end, while it is `wanted`.
+async fn ends(state: &DaemonState, id: &str, wanted: impl Fn() -> bool) {
     let since = Instant::now();
-    let closed = || state.get_task(id).filter(|task| ended(task).is_some());
-    while closed().is_some() && since.elapsed() < CLOSING && runs(state, id).await {
+    while wanted() && since.elapsed() < CLOSING && runs(state, id).await {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Waits for the wrapper of a session that ended, and names the pane that it leaves.
+async fn leaves(state: &DaemonState, id: &str) -> Option<String> {
+    let closed = || state.get_task(id).filter(|task| ended(task).is_some());
+    let how = closed().as_ref().and_then(ended);
+    if matches!(how, Some(Ended::Closed | Ended::GroupClosed)) {
+        // Rex waits a minute or more with this, so that the person can take the close back.
+        hang_up(state, id).await;
+    }
+    ends(state, id, || closed().is_some()).await;
     let task = closed()?;
     let block = task.rex_block.clone()?;
     // Where the person started the session, the shell is theirs.
@@ -579,7 +581,6 @@ pub(crate) async fn reopen(
 ) -> Result<String, No> {
     let (state, id, key) = (state.clone(), session.to_owned(), key.to_owned());
     let opened = crate::spawn_background(async move {
-        hang_up(&state, &id).await;
         let old = leaves(&state, &id).await;
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
@@ -718,6 +719,23 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     task.updated_at_secs = DaemonState::now_secs();
 }
 
+/// Closes the pane of a session. After a restart, Rex may have started it again inside a shell.
+/// That shell goes too, unless the person used it. No: Rex doesn't show the pane.
+async fn close_pane(state: &DaemonState, task: &TaskRecord, block: &str) -> Result<bool, No> {
+    match rex_link::close(state, block).await? {
+        Closing::Closed => return Ok(true),
+        Closing::Unknown => return Ok(false),
+        Closing::Shell => {}
+    }
+    hang_up(state, &task.id).await;
+    ends(state, &task.id, || true).await;
+    if opened_here(task) {
+        rex_link::clear_shell(state, block, &task.cwd).await;
+        rex_link::close(state, block).await?;
+    }
+    Ok(true)
+}
+
 /// Closes a session's pane, also while it works. An error means that its client may still run.
 pub(crate) async fn close(state: &DaemonState, session: &str) -> Result<(), No> {
     let _turn = state.session_turn().lock().await;
@@ -734,7 +752,7 @@ pub(crate) async fn close(state: &DaemonState, session: &str) -> Result<(), No> 
             // Rex may have opened it a moment ago.
             rex_link::appears(state, block).await;
         }
-        closed = rex_link::close(state, block, &task.cwd).await?;
+        closed = close_pane(state, &task, block).await?;
     }
     if !(had_ended || stopped || closed) {
         return Err(outside());

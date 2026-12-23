@@ -41,9 +41,14 @@ impl FakeRex {
 
     /// A daemon that has this Rex.
     pub(crate) fn daemon(&self) -> DaemonState {
+        self.give(DaemonState::new(Default::default(), None, None))
+    }
+
+    /// Gives this Rex to a daemon.
+    pub(crate) fn give(&self, state: DaemonState) -> DaemonState {
         let program = self.home.path().join("rex");
         let client = crate::rex_client::CliRexClient::with_binary(program);
-        let state = DaemonState::new(Default::default(), None, None)
+        let state = state
             .with_home_dir(self.home.path().to_owned())
             .with_rex_client(Arc::new(client));
         keep_open(&state);
@@ -351,6 +356,21 @@ async fn a_rex_that_stops_answering_makes_way_for_a_new_connection() {
     until(&state, Rex::Connected).await;
     focus(&state, "b-2", Some("b-1")).await.unwrap();
     drop(hold);
+}
+
+#[tokio::test]
+async fn a_rex_that_stays_silent_from_the_start_is_started_again() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let out = fake.out();
+    let starts = move || OpenOptions::new().write(true).open(out).unwrap();
+    let _silent = crate::blocking::run(starts).await.unwrap();
+    time::pause();
+    for _ in 0..=OPEN.as_secs() / SOON.as_secs() {
+        assert_eq!(ready(&state).await, Err(silent()));
+    }
+    time::resume();
+    until(&state, Rex::NotRunning).await;
 }
 
 #[tokio::test]

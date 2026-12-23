@@ -56,12 +56,12 @@ impl DaemonState {
             // Rex can wait for a connection or make a group before it gets the
             // request, and SQLite is free while Rex takes its time to answer.
             let wanted = |send: &mut dyn FnMut()| dispatch(&db, &mission, &key, send);
-            let send = |send: &mut dyn FnMut()| drop(wanted(send));
-            let opened = Handle::current().block_on(rex_link::open_if(&state, pane, send));
-            if wanted(&mut || ())?.is_none() {
+            let open = rex_link::open_if(&state, pane, |send| drop(wanted(send)));
+            let opened = Handle::current().block_on(open);
+            if matches!(wanted(&mut || ()), Ok(None)) {
                 // The request may have gone out before a pause. Stop its
-                // wrapper before it can take a turn. The pane is known, so
-                // whoever settles this opening closes it.
+                // wrapper before it can take a turn. The record gets the pane,
+                // so whoever settles this opening closes it.
                 let home = state.effective_home_dir();
                 vapor_providers::mission_receipts::fence(&home, &session);
             }

@@ -33,7 +33,8 @@ async fn claim(
     id: &str,
     report_failure: impl Future<Output = Result<(), String>>,
 ) -> Result<bool, String> {
-    match mission_receipts::try_claim(home, id, std::process::id()) {
+    let opening = mission_receipts::opening(id);
+    match mission_receipts::try_claim(home, id, &opening, std::process::id()) {
         Ok(claimed) => Ok(claimed),
         Err(error) => {
             if let Err(why) = report_failure.await {

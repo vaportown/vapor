@@ -197,7 +197,6 @@ pub fn kill_group(group: u32) -> io::Result<()> {
     }
 }
 
-
 /// Tells the program `pid` that its terminal is gone. The rest of its process group hears it
 /// too, unless that group is the caller's own.
 pub fn hang_up(pid: u32) -> io::Result<()> {
