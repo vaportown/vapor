@@ -29,8 +29,12 @@ def two(home):
 
 
 def reads(me, words):
-    """The words can go on in the next row."""
-    until(lambda: words in " ".join(me.text().split()), f"no “{words}” on the screen")
+    """The words can go on in the next row, also in the right half of a wide screen."""
+    def there():
+        rows = me.text().split("\n")
+        halves = (" ".join(" ".join(row[at:] for row in rows).split()) for at in (0, 54))
+        return any(words in half for half in halves)
+    until(there, f"no “{words}” on the screen")
 
 
 def keep_separate(me):

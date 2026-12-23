@@ -82,6 +82,9 @@ pub struct Pace {
     /// than a live message lasts. The daemon can offer a claimed message again at any
     /// time. The remembered ids keep it from being typed twice, not this wait.
     pub echo_wait: Duration,
+    /// How long text that Vapor typed may stand in the editor before the session asks for the
+    /// person.
+    pub text_waits: Duration,
     /// The least time between two reports of the client's window title to the daemon.
     pub title_report_pause: Duration,
     /// How often the profile is read for the conversation a copy made, after the client
@@ -102,6 +105,9 @@ pub struct Pace {
     /// After this long without a key, the person has left the pane. Until then a limit is
     /// theirs to answer, and their session waits for no other one.
     pub person_left: Duration,
+    /// How long the client of an interrupted turn waits for the daemon's word before it opens.
+    /// A word that comes later is typed.
+    pub launch_word: Duration,
 }
 
 impl Default for Pace {
@@ -120,6 +126,7 @@ impl Default for Pace {
             idle_recheck: Duration::from_secs(20),
             enter_delay: Duration::from_millis(150),
             echo_wait: Duration::from_secs(30),
+            text_waits: Duration::from_secs(60),
             title_report_pause: Duration::from_secs(2),
             copy_watch_every: Duration::from_millis(500),
             rewalk_floor: Duration::from_secs(60),
@@ -127,6 +134,7 @@ impl Default for Pace {
             rewalk_ceiling: Duration::from_secs(6 * 3600),
             limit_background_grace: Duration::from_secs(5),
             person_left: Duration::from_secs(60),
+            launch_word: Duration::from_secs(3),
         }
     }
 }
@@ -166,6 +174,8 @@ impl Pace {
             idle_recheck: self.idle_recheck / factor,
             enter_delay: self.enter_delay / factor,
             echo_wait: self.echo_wait / factor,
+            // The pauses between two Enters stay as they are, too.
+            text_waits: self.text_waits,
             title_report_pause: self.title_report_pause / factor,
             copy_watch_every: self.copy_watch_every / factor,
             rewalk_floor: self.rewalk_floor / factor,
@@ -173,9 +183,18 @@ impl Pace {
             rewalk_ceiling: self.rewalk_ceiling / factor,
             limit_background_grace: self.limit_background_grace / factor,
             person_left: self.person_left / factor,
+            launch_word: self.launch_word / factor,
         }
     }
 }
+
+/// The pause before the next Enter when the client has left the text in its editor.
+pub(crate) fn enter_pause(enters: usize) -> Duration {
+    Duration::from_secs([1, 3, 10, 30].get(enters).copied().unwrap_or(60))
+}
+
+pub(crate) const TEXT_WAITS: &str =
+    "Text that Vapor typed waits in the editor. Press Enter to send it.";
 
 // ---------------------------------------------------------------------------
 // Terminal modes the child has switched on
@@ -1305,6 +1324,19 @@ impl StatusTracker {
 
     pub(crate) fn notice(&mut self) -> &mut Option<Status> {
         &mut self.notice
+    }
+
+    /// Says that text of Vapor waits in the editor, or takes that back. Another notice stays.
+    pub(crate) fn text_waits(&mut self, waits: bool) {
+        if waits {
+            (self.notice)
+                .get_or_insert_with(|| Status::needs_you(AttentionKind::Error, TEXT_WAITS));
+        } else {
+            let says_so = |notice: &mut Status| {
+                (notice.attention.as_ref()).is_some_and(|(_, message)| message == TEXT_WAITS)
+            };
+            self.notice.take_if(says_so);
+        }
     }
 
     /// A full reset invalidated the observed screen. A wrapper-owned hold still applies.

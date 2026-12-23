@@ -209,12 +209,28 @@ fn address(login: &Login) -> String {
     }
 }
 
+/// The limit for the week, or for the month if that is what the plan has.
 fn week(login: &Login) -> Option<&Window> {
-    login.windows.first().filter(|window| window.only.is_none())
+    let mut windows = login.windows.iter();
+    windows.find(|window| window.only.is_none() && window.name != FIVE_HOURS)
 }
 
 fn five_hours(login: &Login) -> Option<&Window> {
     login.windows.iter().find(|w| w.name == FIVE_HOURS)
+}
+
+/// The limit in the login's row. Without a week it is the one for five hours.
+fn limit(login: &Login) -> Option<&Window> {
+    week(login).or_else(|| five_hours(login))
+}
+
+/// When that limit starts over. Where the five hours are empty as well, work goes on after the
+/// later one of the two.
+fn back(login: &Login) -> Option<Secs> {
+    let limit = limit(login)?;
+    let five = five_hours(login).filter(|five| five.left == 0 && limit.left == 0);
+    let also = five.and_then(|five| five.resets).unwrap_or(0);
+    limit.resets.map(|at| at.max(also))
 }
 
 /// The five-hour limit, when only that keeps the login from work.
@@ -284,24 +300,26 @@ fn offer(login: &Login, width: usize, cx: &Cx) -> Option<String> {
 fn summary(login: &Login, cx: &Cx) -> String {
     let when = |at| when(at, cx.now, cx.utc_offset);
     let until = |at| format!(" {}", until(at, cx.now, cx.utc_offset));
-    let week = week(login);
+    let (limit, week) = (limit(login), week(login));
     let late = late(login, cx.now);
-    let left = week.map(|week| {
+    let left = limit.map(|limit| {
         let ago = late.as_ref().map(|age| format!(" {age} ago"));
-        let resets = match week.resets {
+        let resets = match limit.resets {
             Some(at) => format!(", resets {}", when(at)),
-            None if week.left == 100 => ", and the week starts at its first use".into(),
+            None if limit.left == 100 && week.is_some() => {
+                ", and the week starts at its first use".into()
+            }
             None => String::new(),
         };
-        format!("{}% left{}{resets}", week.left, ago.unwrap_or_default())
+        format!("{}% left{}{resets}", limit.left, ago.unwrap_or_default())
     });
     let expires = || {
-        let week = week.filter(|week| week.left > 0)?;
-        Some(format!("{}% expires {}", week.left, when(week.resets?)))
+        let limit = limit.filter(|limit| limit.left > 0)?;
+        Some(format!("{}% expires {}", limit.left, when(limit.resets?)))
     };
     let says = match &login.state {
         LoginState::Ready => {
-            let empty = week.and_then(|week| match forecast::limit(login, week, cx.now).lasts {
+            let empty = limit.and_then(|limit| match forecast::limit(login, limit, cx.now).lasts {
                 Lasts::Until(at) if at > cx.now => Some(at),
                 _ => None,
             });
@@ -330,7 +348,7 @@ fn summary(login: &Login, cx: &Cx) -> String {
                 }
                 None if unread_limit(login) => [Some("A session reached a limit".into()), rest],
                 None => {
-                    let end = week.and_then(|week| week.resets).map(until);
+                    let end = back(login).map(until);
                     let read = late.as_ref().map(|age| format!("Read {age} ago"));
                     [Some(format!("Empty{}", end.unwrap_or_default())), read]
                 }
@@ -478,7 +496,7 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         age => format!("{age} ago"),
     };
     let mut facts: Vec<(&str, String)> = Vec::new();
-    let others = login.windows.iter().skip(week(login).is_some().into());
+    let others = login.windows.iter().skip(limit(login).is_some().into());
     for window in others.filter(|window| !(has_curve && window.name == FIVE_HOURS)) {
         let resets = window.resets.map(|at| format!(", resets {}", when(at)));
         let left = match window.left {
@@ -539,7 +557,7 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         facts.push((what, format!("{}, by {by}", ago(change.at))));
     }
     let rows = facts.into_iter().flat_map(|(label, says)| {
-        let rows = wrap(&says, width.saturating_sub(LABEL), 0).into_iter();
+        let rows = phrases(&says, width.saturating_sub(LABEL)).into_iter();
         let labels = std::iter::once(label.to_owned()).chain(std::iter::repeat(String::new()));
         labels.zip(rows).map(|(label, row)| {
             let label = Piece::new(Tone::Dim, format!("{label:<LABEL$}"));
@@ -677,9 +695,29 @@ fn in_rows(pills: Vec<Piece>, width: usize, thumbs: bool) -> Vec<Line> {
     rows.into_iter().flat_map(|(_, line)| above(line)).collect()
 }
 
+/// The text in rows that end at a comma, so a number stays beside what it says. Where that
+/// takes more rows, it breaks at any space.
+fn phrases(text: &str, width: usize) -> Vec<String> {
+    let rows = wrap(text, width, 0);
+    let mut parts: Vec<String> = Vec::new();
+    for part in text.split_inclusive(", ") {
+        match parts.last_mut() {
+            Some(row) if row.width() + part.trim_end().width() <= width => row.push_str(part),
+            _ => parts.push(part.into()),
+        }
+    }
+    let parts: Vec<_> = parts.iter().map(|row| row.trim_end().to_owned()).collect();
+    let fits = parts.iter().all(|row| row.width() <= width);
+    if fits && parts.len() == rows.len() && !text.contains('\n') {
+        parts
+    } else {
+        rows
+    }
+}
+
 /// Text in rows of their own.
 fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
-    let rows = wrap(text, width, 0).into_iter();
+    let rows = phrases(text, width).into_iter();
     let rows = rows.filter(|_| !text.is_empty());
     rows.map(|row| Line::new("", vec![Piece::new(tone, row)]))
         .collect()
