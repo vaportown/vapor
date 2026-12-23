@@ -426,15 +426,17 @@ fn time_the_first_frame_and_each_key() {
         times[times.len() * 95 / 100].as_secs_f64() * 1_000.0
     };
     let mut worst = (0.0_f64, 0.0_f64);
-    // A pane among others, one that has a laptop's display, and one that has a large one.
-    for (cols, rows) in [(80, 30), (220, 60), (360, 93)] {
-        let (program, first, keys) = times_at(cols, rows);
-        let (program, first, keys) = (p95(program), p95(first), p95(keys));
-        println!(
-            "The system needed {program:.2} ms to start the program. At {cols} by {rows}, the \
-             first frame was there after {first:.2} ms, and a key took {keys:.2} ms."
-        );
-        worst = (worst.0.max(first), worst.1.max(keys));
+    // Keep each set of 40 starts separate so a slow pass is visible in the results.
+    for pass in 1..=20 {
+        for (cols, rows) in [(80, 30), (220, 60), (360, 93)] {
+            let (program, first, keys) = times_at(cols, rows);
+            let (program, first, keys) = (p95(program), p95(first), p95(keys));
+            println!(
+                "The system needed {program:.2} ms to start the program. At {cols} by {rows}, the \
+                 first frame was there after {first:.2} ms, and a key took {keys:.2} ms. Pass {pass} of 20."
+            );
+            worst = (worst.0.max(first), worst.1.max(keys));
+        }
     }
     println!("PERF_METRIC home_first_frame_ms_p95={:.2}", worst.0);
     println!("PERF_METRIC home_key_to_frame_ms_p95={:.2}", worst.1);
