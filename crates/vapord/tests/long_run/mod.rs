@@ -20,7 +20,7 @@ const LONG_RUN: &[&str] = &[
 ];
 
 /// The command in `scripts/long-tests.sh` that runs them, as the whole line.
-const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --workspace --test daemon_api --quiet -- --ignored";
+const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" \"${tested[@]}\" --test daemon_api --quiet -- --ignored";
 
 /// The ignored tests of the running test binary, as libtest lists them.
 fn ignored_tests() -> BTreeSet<String> {

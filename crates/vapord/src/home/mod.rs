@@ -21,6 +21,8 @@ pub(crate) mod sessions;
 pub(crate) mod usage;
 pub(crate) mod used;
 
+pub(crate) use live::sight;
+
 use crate::events_v2::Guard;
 use crate::state::DaemonState;
 use axum::{
@@ -38,6 +40,7 @@ use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Tar
 pub(crate) struct Signal {
     wake: tokio::sync::watch::Sender<u64>,
     looks: recent::Looks,
+    sights: live::Sights,
 }
 
 impl Signal {
@@ -119,6 +122,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             prompt,
             choice,
             from,
+            instead_of: _,
         } => match choice.target {
             Target::Model(family) => actions::start(state, key, prompt, family, choice, from).await,
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,

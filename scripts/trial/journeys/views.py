@@ -31,11 +31,16 @@ def first_login(me):
     return "Claude ana" if "Claude ana" in me.text() else "Cld ana"
 
 
+def first(columns):
+    """The cells of the first column that every pane has, whatever stands beside it."""
+    return 54 if columns >= 92 else columns
+
+
 def still(me, columns):
     """The words above the usage, without what goes on by itself: the times, who waits, the
     release that the daemon finds out, and what the mission in the folder “work” used and says.
     Beside the first column stands a preview, and it follows the highlight."""
-    rows = [re.sub(r"(◆.*?)  .*|^ +wor\b.*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
+    rows = [re.sub(r"(◆.*?)  .*|^ +wor\b.*", r"\1", row[:first(columns)]) for row in me.rows()]
     above = re.split("USAGE|Claude ana|Cld ana", " ".join(rows))[0]
     return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p|f| fuel)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
 
@@ -59,7 +64,7 @@ def all_sizes(home):
         rest, at = still(me, size[0]), f"at {size[0]}x{size[1]}"
         me.picture("rest")
         home.check("NEEDS YOU · 2" in me.text(), f"no heading counts the request {at}")
-        missions = me.text(54 if size[0] >= 104 else size[0]).partition("MISSIONS")[2].partition("USAGE")[0]
+        missions = me.text(first(size[0])).partition("MISSIONS")[2].partition("USAGE")[0]
         home.check("Keep the test" in missions, f"the mission has no row {at}")
         for name, (open_it, words, more) in VIEWS.items():
             open_it(me)

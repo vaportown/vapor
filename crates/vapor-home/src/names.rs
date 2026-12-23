@@ -39,16 +39,18 @@ pub(crate) enum Command {
     Model,
     Effort,
     Mission,
+    Voice,
     Editor,
     Default,
     Resume,
     Clear,
 }
 
-const COMMANDS: [Command; 7] = [
+const COMMANDS: [Command; 8] = [
     Command::Model,
     Command::Effort,
     Command::Mission,
+    Command::Voice,
     Command::Editor,
     Command::Default,
     Command::Resume,
@@ -61,6 +63,7 @@ impl Command {
             Self::Model => "model",
             Self::Effort => "effort",
             Self::Mission => "mission",
+            Self::Voice => "voice",
             Self::Editor => "editor",
             Self::Default => "default",
             Self::Resume => "resume",
@@ -74,6 +77,7 @@ impl Command {
             Self::Model => ["choose a model", "choose a model"],
             Self::Effort => ["choose the effort", "choose the effort"],
             Self::Mission => ["start a mission with this prompt", "start a mission"],
+            Self::Voice => ["speak the prompt", "speak the prompt"],
             Self::Editor => ["write the prompt in your editor", "open your editor"],
             Self::Default => ["make this choice the default", "set the default"],
             Self::Resume => ["reopen a closed session", "reopen a session"],
@@ -86,6 +90,7 @@ impl Command {
         match self {
             Self::Model => Some(["Tab", "⇥"]),
             Self::Effort => Some(["Shift+Tab", "⇧⇥"]),
+            Self::Voice => Some(["F2", "F2"]),
             Self::Editor => Some(["Ctrl+G", "⌃G"]),
             Self::Default => Some(["Ctrl+S", "⌃S"]),
             Self::Clear => Some(["Ctrl+C", "⌃C"]),
