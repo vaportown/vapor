@@ -21,15 +21,13 @@ def second_claude(home, **more):
     return "harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com"
 
 
-# Hours until the first login has room again, rounded up to a whole minute: 185 to 245 seconds. The service reads each login 180 seconds
-# after its start, and the next time at 360. So these sessions only go on in time if it reads once more after the reset.
-SOON = 185 / 3600
-
-
-def five_end(folder):
-    """When the five hours of the login in this folder end, by the reading that Vapor has. The client's refusal names the same time, because
-    a limit never moves the end of its window."""
-    return json.loads((folder / "trial.json").read_text())["five_resets"]
+def third_claude(home):
+    """A login whose five hours are used up when the day begins, and when they end: after 185 to 245 seconds. The service reads each login
+    180 seconds after its start, and the next time at 360. So a session only goes on there in time if it reads once more after the reset. No
+    session starts there, because one whose own login is back within ten minutes stays and waits."""
+    carl = home.login("claude", "carl@example.com", ".claude-carl", week_resets=72, five=100, five_resets=185 / 3600)
+    end = json.loads((carl / "trial.json").read_text())["five_resets"]
+    return ("harness", "add", "--provider", "claude", "--config-dir", str(carl), "--email", "carl@example.com"), end
 
 
 def turn(step, *seconds):
@@ -39,12 +37,14 @@ def turn(step, *seconds):
 
 @journey("limit.switch", "limit.other-client", "limit.wait", "limit.safe", limit=420)
 def one_session(home):
-    """Two logins of Claude Code, then Codex, a wait until the first login has room again, and back to it."""
-    ana = home.login("claude", week_resets=24, five_resets=SOON)
+    """Two logins of Claude Code, then Codex, a wait until a third login of Claude Code has room again, and back to Claude Code there."""
+    home.login("claude", week_resets=24, five_resets=2)
     add = second_claude(home, week_resets=48)
+    third, back = third_claude(home)
     home.login("codex", week_resets=72)
     home.begin()
     home.vapor(*add)
+    home.vapor(*third)
     home.plan(**{"Fix the upload": [*turn(1), ["work", 900]], GOES_ON: turn(2, 7200)})
     me = home.screen()
     home.start_session("Fix the upload", "opus", "max")
@@ -69,15 +69,14 @@ def one_session(home):
         home.check(len(home.calls("prompt")) == step, f"Vapor typed more than one text before step {step}")
 
     until(lambda: any(r["step"] == "say" for r in home.calls("step")), "step 1 isn't done")
-    back = five_end(ana)
-    home.tell("Fix the upload", "steps", steps=[["limit", "five", back - time.time() - 1]])
+    home.tell("Fix the upload", "steps", steps=[["limit", "five", 7200]])
     goes_on(2, "claude", "ben@example.com", "Copied to ben@example.com", 7200)
     goes_on(3, "codex", "ana@example.com", "Continued in Codex, ana@example.com")
     until(lambda: here["pid"] in [c["pid"] for c in home.clients() if c["state"] == "limit"], "Codex reaches no limit", 30)
     home.front("No login has room", picture="waits")
     me.sees("Fix the upload", "limit")
     me.picture("waits")
-    goes_on(4, "claude", "ana@example.com", "You are continuing", within=300)
+    goes_on(4, "claude", "carl@example.com", "You are continuing", within=300)
     late = home.calls("prompt")[3]["at"] - back
     home.say(f"it went on {late:.0f} s after the reset")
     home.check(0 <= late < 45, f"it went on {late:.0f} s after the reset")
@@ -95,11 +94,13 @@ def one_session(home):
 @journey("limit.switch", "limit.wait", "limit.safe", limit=420)
 def four_sessions(home):
     """Four sessions share a login when it is used up, and each goes on once with the next one. That one is used up, too, so they
-    wait together. After the first login's reset each goes on once more."""
-    ana = home.login("claude", week_resets=24, five_resets=SOON)
+    wait together. After a third login's reset each goes on once more."""
+    home.login("claude", week_resets=24, five_resets=2)
     add = second_claude(home, week_resets=48)
+    third, _ = third_claude(home)
     home.begin()
     home.vapor(*add)
+    home.vapor(*third)
     names = ["Fix the upload", "Sort the photos", "Write the letter", "Test the door"]
     home.plan(**{name: [["work", 900]] for name in names}, **{GOES_ON: [["work", 900]]})
     me = home.screen()
@@ -113,11 +114,10 @@ def four_sessions(home):
 
     here = until(lambda: all_on("ana@example.com"), "not all four work on the first login", 60)
     sessions = {c["session"] for c in here}
-    for login, within in (("ben@example.com", 90), ("ana@example.com", 320)):
+    for login, within in (("ben@example.com", 90), ("carl@example.com", 320)):
         before = len(home.calls("prompt"))
-        seconds = five_end(ana) - time.time() - 1 if before == 4 else 7200
         for c in here:
-            home.tell(c["session"], "steps", steps=[["say", "Half of it is done."], ["limit", "five", seconds]])
+            home.tell(c["session"], "steps", steps=[["say", "Half of it is done."], ["limit", "five", 7200]])
         here = until(lambda: all_on(login), lambda: f"not all four go on with {login}: {[(c['login'], c['state']) for c in home.clients()]}", within)
         me.picture(login.split("@")[0])
         home.check({c["session"] for c in here} == sessions, "a session was lost, or a new one came")
@@ -130,11 +130,11 @@ def four_sessions(home):
 def claude_full(home):
     """Every login of Claude Code is used up until next week, three of Codex have a part of their week left, and Antigravity has nearly all of
     one that ends sooner. A long turn with agents and a shell in the background goes on in Codex, and so do two others. The login whose week
-    ends first takes as many as the rest of its week can carry, and the next one takes the others. A session that is done stays where it is
-    until the person writes to it. As one login of Codex after the other is used up, each session goes on with the next one in its own
-    conversation. Only then it goes on in Antigravity."""
+    ends first has room for two of them (2.5 points for each session at work, and a tenth stays free), so the next one takes the third. A
+    session that is done stays where it is until the person writes to it. As one login of Codex after the other is used up, each session
+    goes on with the next one in its own conversation. Only then it goes on in Antigravity."""
     home.login("claude", week=97, week_resets=116)
-    home.login("codex", week=83, week_resets=40)
+    home.login("codex", week=86, week_resets=40)
     home.login("agy", week=6, week_resets=30)
     more = [("claude", "ben", {"week": 100, "week_resets": 117, "out_of_credits": True}), ("claude", "carl", {"week": 100, "week_resets": 118, "out_of_credits": True}),
             ("codex", "ben", {"week": 70, "week_resets": 90}), ("codex", "carl", {"week": 76, "week_resets": 140})]
@@ -181,6 +181,8 @@ def claude_full(home):
         home.tell(name, "steps", steps=[["limit", "week"]])
     now = all_on("codex", old.keys() - {letter}, 3)
     me.picture("claude-full")
+    spread = sorted(c["login"].split("@")[0] for c in now.values())
+    home.check(spread == ["ana", "ana", "ben"], f"the three aren't spread over the logins as their weeks allow: {spread}")
     home.check([c["pid"] for c in home.clients() if c["client"] == "claude"] == [old[letter]["pid"]], "the session that is done didn't stay where it was")
     bundle = handed(now[upload])
     home.check("Fix the upload" in bundle["active_prompt"], f"the file names another request: {bundle['active_prompt']}")
@@ -198,7 +200,6 @@ def claude_full(home):
     home.app.key("enter")
     now = all_on("codex", old.keys(), 4)
     home.check("Shorten the letter" in handed(now[letter])["active_prompt"], "the message got lost on the way")
-    home.check(len({c["login"] for c in now.values()}) > 1, "all four crowd on the login with the least left")
 
     talks, texts = {s: c["id"] for s, c in now.items()}, 4
     for login in ("ana@example.com", "ben@example.com", "carl@example.com"):  # In the order in which their weeks end.
