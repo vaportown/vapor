@@ -35,9 +35,9 @@ const NEWEST: usize = 6;
 
 /// Cells of the bar, and in a narrow row.
 const BAR: [u16; 2] = [12, 6];
-/// Cells that a title leaves in the first of two rows: for the sign, two gaps, and the shortest
-/// words for what the mission does, such as `Thu 12:47a`.
-const DOES: usize = 14;
+/// Cells that a title leaves for a gap and the shortest words for what the mission does, such as
+/// `Thu 12:47a`.
+const DOES: usize = 12;
 /// Cells for what a mission does, enough for `needs you`. The column never gets narrower, so
 /// nothing beside it moves when a mission begins to wait.
 const STATE: usize = 9;
@@ -403,9 +403,9 @@ fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
 /// the title is cut. Nothing stands in columns here, so the title gets all the other cells.
 fn titled(mission: &Mission, cx: &Cx) -> Line {
     let title = one_line(&mission.title);
-    let least = title
-        .width()
-        .min(usize::from(cx.width).saturating_sub(DOES));
+    // The sign and the cell after it have theirs already.
+    let least = usize::from(cx.width).saturating_sub(2 + DOES);
+    let least = title.width().min(least);
     let title = Token::title(Tone::Title, title, least).gap(" ");
     let left = vec![Token::of(sign(mission.state)), title];
     fit::line(left, vec![state(mission, cx)], cx.width)
@@ -481,11 +481,9 @@ fn words_in(tone: Tone, rows: Vec<String>) -> impl Iterator<Item = Line> {
     rows.into_iter().map(words)
 }
 
-/// Its mark and its title, or as much of the title as fits in the first row.
-fn title(mission: &Mission, title: &str) -> Line {
-    let words = Piece::new(Tone::Title, title);
-    let left = vec![sign(mission.state), Piece::new(Tone::Text, " "), words];
-    Line::new(&*mission.id, left)
+/// The cells for a title in the heading above a preview of this width.
+fn headroom(width: u16) -> usize {
+    usize::from(Head::room(width)).saturating_sub(DOES)
 }
 
 /// The person finds their own words in a log.
@@ -1034,24 +1032,30 @@ impl Part for Missions {
         self.open || self.more
     }
 
+    /// The title, and what the mission does, as in its row.
+    fn preview_head(&self, key: &str, home: &Home, cx: &Cx) -> Option<Head> {
+        let mission = by_id(home, key)?;
+        let title = one_line(&mission.title);
+        let least = title.width().min(headroom(cx.width));
+        let title = Token::title(Tone::Title, title, least);
+        let head = Head::about(sign(mission.state), vec![title]).tap(format!("open {key}"));
+        Some(head.right(vec![state(mission, cx)]))
+    }
+
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         let Some(mission) = by_id(home, key) else {
             return Vec::new();
         };
         let width = usize::from(cx.width).saturating_sub(2);
         let workers = open_workers(mission, home);
-        let doing = doing(mission.state, workers.len(), cx.now, cx.utc_offset);
-        let next = doing.or_else(|| check(mission, cx));
-        let taken = next.as_ref().map_or(0, |next| next.width() + 2);
-        // In the list a long title is cut, so here is the place to read it.
-        let mut name = tiles::start(&mission.title, width.saturating_sub(taken), 3).into_iter();
-        let mut lines = vec![title(mission, &name.next().unwrap_or_default())];
-        lines[0].right = next
-            .map(|next| Piece::new(Tone::Dim, next))
-            .into_iter()
-            .collect();
-        lines[0].tap = Some(Tap(format!("open {key}")));
-        lines.extend(words_in(Tone::Title, name.collect()));
+        let mut lines = Vec::new();
+        // The list and the heading cut a long title, so here is the place to read it.
+        if one_line(&mission.title).width() > headroom(cx.width) {
+            lines.extend(words_in(
+                Tone::Title,
+                tiles::start(&mission.title, width, 3),
+            ));
+        }
         lines.extend(facts(mission, width, cx));
         lines.push(Line::blank());
         let brief = tiles::start(&brief(mission), width, usize::from(cx.rows / 3));
