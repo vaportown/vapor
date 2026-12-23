@@ -1294,9 +1294,12 @@ mod tests {
         let login = json!({
             "id": "codex:a", "label": "a", "provider": "codex", "readiness": "ready",
             "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
-            "usage": {"observed_at_secs": now, "weekly": {
-                "used": 9_500, "resets_at_secs": now + 90_000, "window_secs": 604_800,
-            }},
+            "usage": {
+                "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                "weekly": {
+                    "used": 9_500, "resets_at_secs": now + 90_000, "window_secs": 604_800,
+                },
+            },
         });
         let login = serde_json::from_value(login).unwrap();
         state.upsert_account(login).await.unwrap();
