@@ -8,6 +8,9 @@ use crate::grid::Safe;
 use crate::view::{Line, Piece, Stick, Tap, Tone, Which};
 use vapor_proto::home::Client;
 
+/// Beyond this width the eye loses the row on the way to a number at the right.
+const WIDEST: u16 = 100;
+
 /// The columns that words use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Margins {
@@ -26,7 +29,7 @@ impl Margins {
             width: if cols <= 50 {
                 cols.saturating_sub(3)
             } else {
-                (cols - 5).max(48)
+                (cols - 5).clamp(48, WIDEST)
             },
         }
     }
@@ -242,13 +245,16 @@ impl Stack {
         let rows = usize::from(rows);
         let mut top: Vec<Placed> = vec![(Which::Prompt, Line::blank())];
         top.extend(self.head.into_iter().map(|l| (Which::Prompt, l)));
-        let mut list: Vec<Placed> = Vec::new();
-        list.extend(self.board.into_iter().map(|l| (Which::Prompt, l)));
-        for (which, mut lines) in self.parts {
+        let trim = |mut lines: Vec<Line>| {
             while lines.last().is_some_and(is_blank) {
                 lines.pop();
             }
-            let lines: Vec<_> = lines.into_iter().skip_while(is_blank).collect();
+            lines
+        };
+        let mut list: Vec<Placed> = Vec::new();
+        list.extend(trim(self.board).into_iter().map(|l| (Which::Prompt, l)));
+        for (which, lines) in self.parts {
+            let lines: Vec<_> = trim(lines).into_iter().skip_while(is_blank).collect();
             if !lines.is_empty() {
                 list.push((which, Line::blank()));
                 list.extend(lines.into_iter().map(|l| (which, l)));
@@ -278,7 +284,9 @@ impl Stack {
             }
         }
 
-        top.truncate(rows);
+        // Whatever stands under the prompt, the highlight stays in view.
+        let kept = item(&list).map_or(0, |_| list.len().min(4));
+        top.truncate(rows.saturating_sub(kept).max(rows.min(2)));
         let room = rows - top.len();
         top.extend(view(list, room, self.open, scroll));
         Frame {
@@ -433,6 +441,7 @@ mod tests {
         }
         assert_eq!(Margins::of(50).width, 47);
         assert_eq!(Margins::of(80).width, 75);
+        assert_eq!(Margins::of(200).width, 100);
     }
 
     fn lines(key: &str, texts: &[&str]) -> Vec<Line> {
@@ -504,6 +513,17 @@ mod tests {
                 "prompt", "choice", "title", "request", "answers", "more", "missions", "outlook"
             ]
         );
+        // However many blank rows a part ends with, one stands before the next.
+        let gap = |ends: &[&str]| {
+            let stack = Stack {
+                head: lines("", &["prompt"]),
+                board: lines("", ends),
+                ..busy()
+            };
+            shown(&stack.place(80, 30, &mut Scroll::default()))[2..6].to_vec()
+        };
+        assert_eq!(gap(&["Folder", "", ""]), gap(&["Folder"]));
+        assert_eq!(gap(&["Folder"]), ["Folder", "", "title", "request"]);
         // A narrow pane keeps them for thumbs, and the end runs off the bottom.
         assert_eq!(
             rows(40, 12),

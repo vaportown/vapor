@@ -142,8 +142,8 @@ impl Part for FakePart {
     }
 
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
-        if let HomeRequest::Later { need } = to {
-            self.note(format!("about {need}"));
+        if let HomeRequest::Open { session, .. } = to {
+            self.note(format!("about {session}"));
         }
         self.reply(reply, home, cx)
     }
@@ -486,6 +486,26 @@ fn words_take_the_place_of_the_choice_line_until_the_next_key() {
 }
 
 #[test]
+fn long_words_never_push_the_highlight_out_of_view() {
+    let mut stage = Stage::new();
+    stage.parts[SESSIONS].show(&["s1", "s2"]);
+    let long = "The provider said no. ".repeat(40);
+    stage
+        .screen
+        .daemon(FromDaemon::Offline(long.clone()), 1_000);
+    stage.parts[SESSIONS].answer(Did::And(Then::Say(long)));
+    stage.ctrl('f', 2_000);
+    for (cols, rows) in [(20, 8), (30, 24), (80, 24), (160, 12)] {
+        stage.screen.resize(cols, rows);
+        let text = stage.text();
+        assert!(text.iter().any(|row| row.ends_with("s1")), "{text:#?}");
+    }
+    stage.screen.resize(80, 24);
+    let words = stage.text().into_iter().filter(|row| row.contains("said"));
+    assert_eq!(words.count(), 16, "a third of the rows each");
+}
+
+#[test]
 fn requests_say_which_block_asks_and_only_the_newest_search_counts() {
     let mut stage = Stage::new();
     let open = HomeRequest::Open {
@@ -532,9 +552,12 @@ fn requests_say_which_block_asks_and_only_the_newest_search_counts() {
 fn a_reply_says_what_it_answers() {
     let mut stage = Stage::new();
     let mut numbers = Vec::new();
-    for need in ["a", "b"] {
-        let request = HomeRequest::Later { need: need.into() };
-        stage.parts[PROMPT].answer(Did::And(Then::Ask(request)));
+    for session in ["a", "b"] {
+        let open = HomeRequest::Open {
+            session: session.into(),
+            from: None,
+        };
+        stage.parts[PROMPT].answer(Did::And(Then::Ask(open)));
         stage.press(Code::Tab, 1_000);
         if let Some(Effect::Ask(number, _)) = stage.screen.effects().pop() {
             numbers.push(number);
