@@ -322,6 +322,30 @@ fn a_look_ends_when_the_person_uses_the_terminal() {
     assert!(session.host.ends_with(recorded.small));
 }
 
+// Codex waits up to two seconds for the answer, and its pane would stand still for as long.
+#[test]
+fn a_question_to_the_terminal_does_not_wait_for_the_picture() {
+    let [_, codex, _] = &RECORDED;
+    let asks = codex.small.windows(4).position(|part| part == b"\x1b[6n");
+    let (question, drawing) = codex.small.split_at(asks.unwrap() + 4);
+    let (half, rest) = drawing.split_at(drawing.len() / 2);
+    let mut session = Session::new(codex, ApprovalMode::Off);
+    session.waits(20);
+    session.redraws(codex.large, LARGE);
+    session.host.clear();
+    session.draws(question);
+    session.waits(20);
+    assert_eq!(session.host, question);
+    // It can also ask in the middle of its drawing.
+    session.draws(half);
+    session.waits(20);
+    assert_eq!(session.host, [question, half].concat());
+    session.redraws(rest, SMALL);
+    assert_eq!(session.host, codex.small);
+    let (_, text) = session.offered().unwrap();
+    assert!(has_all(&text, codex.ends), "{text}");
+}
+
 // The person clicks on their picture, and the client would look for the place in its own.
 #[test]
 fn a_click_during_a_look_goes_nowhere() {
