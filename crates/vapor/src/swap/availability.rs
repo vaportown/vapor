@@ -1395,7 +1395,9 @@ mod tests {
             assert_eq!(waits.map(|_| retry.after(&misses(&late), pace)), waits);
         }
         let mut long_ago = StartupRetry::default();
-        (0..100).for_each(|_| drop(long_ago.after(&ended, pace)));
+        for _ in 0..100 {
+            long_ago.after(&ended, pace);
+        }
         assert_eq!(long_ago.after(&ended, pace), minutes(30));
     }
 
