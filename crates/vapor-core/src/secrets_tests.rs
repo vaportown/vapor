@@ -8,9 +8,10 @@ use proptest::prelude::*;
 const KEY: &str = "Kf8sQz2LmX9vTb4R";
 
 /// Texts that hold the password `hunter2`, which only its name or its place gives away.
-const PASSWORDS: [&str; 42] = [
+const PASSWORDS: [&str; 43] = [
     "API_TOKEN=hunter2",
     "DB_PASS=hunter2",
+    "PASS: hunter2",
     "APP_KEY=hunter2",
     "SECRET_KEY_BASE=hunter2",
     "db_password: hunter2",
@@ -162,7 +163,7 @@ const SHOWN: [(&str, &str); 14] = [
 ];
 
 /// Texts without a secret. A judge decides on them, so not one character may go.
-const READABLE: [&str; 76] = [
+const READABLE: [&str; 78] = [
     // Programs, flags, and numbers.
     "cargo test -p vapor-core --lib -- --nocapture",
     "find . -print",
@@ -222,6 +223,8 @@ const READABLE: [&str; 76] = [
     "token: null",
     "if token == other {",
     "test auth::login ... ok",
+    "--- PASS: TestParse (0.00s)",
+    "Tests pass: no",
     "ActivityLineBuilderRevision",
     "pip install sk-learn-contrib",
     "from huggingface_hub import hf_hub_download",

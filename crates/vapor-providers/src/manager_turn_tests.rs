@@ -522,7 +522,7 @@ fn a_manager_reads_no_password_that_a_worker_saw() {
             let chapter = Chapter {
                 session: "m-1-w1".into(),
                 number: 1,
-                title: "Set it up".into(),
+                title: SEEN.into(),
                 summary: SEEN.into(),
                 at: NOW,
             };

@@ -761,7 +761,7 @@ async fn show(
     // The person reads the log as it is, and a session gives it to its model.
     if *caller != Caller::Person {
         for entry in &mut mission.log {
-            entry.text = for_a_model(entry).into_owned();
+            entry.text = for_a_model(entry);
         }
     }
     Ok(wire::Reply::Mission {
