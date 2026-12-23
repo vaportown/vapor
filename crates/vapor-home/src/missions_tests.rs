@@ -42,6 +42,8 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         summary: String::new(),
         mission: None,
         role: Some(role),
+        login: None,
+        branch: None,
     }
 }
 
