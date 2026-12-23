@@ -13,7 +13,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use vapor_proto::{AccountId, AccountRecord, HostId, ProviderKind, SessionId};
@@ -21,16 +20,19 @@ use vapor_providers::rex_recovery::{Options, Replacement, Settings, reference};
 
 /// The record this wrapper owns, for the thread that runs while a signal ends it.
 static OWNED: OnceLock<(Recovery, SessionId)> = OnceLock::new();
-/// The signal that is ending this wrapper. Zero while none is.
-static ENDED: AtomicI32 = AtomicI32::new(0);
 
-/// Marks this wrapper's record while `signal` ends it. The recorder thread can
-/// save once more before the process exits, so that save carries the mark too.
+/// Marks this wrapper's record while `signal` ends it. The recorder thread can run
+/// once more before the process exits: its saves leave the mark alone, and [`clear`]
+/// keeps a marked record.
 fn ended_by(signal: i32) {
-    ENDED.store(signal, Ordering::Relaxed);
     if let Some((store, session)) = OWNED.get() {
         let _ = store.ended_by_signal(session, std::process::id(), signal);
     }
+}
+
+/// Removes this wrapper's record, unless a signal from elsewhere is ending the wrapper.
+fn clear(store: &Recovery, session: &SessionId) {
+    let _ = store.clear_own(session, std::process::id());
 }
 
 /// Rex Program Resume Protocol. Only the wrapper owns the record, even
@@ -254,7 +256,7 @@ fn record(
         match rx.recv_timeout(delay) {
             Ok(Change::Client(client_gen, client)) => {
                 if last.take().is_some() {
-                    let _ = store.clear(&owner.session);
+                    clear(&store, &owner.session);
                 }
                 generation = client_gen;
                 active = client;
@@ -295,7 +297,7 @@ fn record(
                 let _ = server(&owner.block, Some(&previous));
             }
         } else {
-            let _ = store.clear(&owner.session);
+            clear(&store, &owner.session);
         }
         let id = next.as_ref().map(|s| s.conversation.clone());
         if ready.send((generation, client.child, id)).is_err() {
@@ -303,7 +305,7 @@ fn record(
         }
         last = next;
     }
-    let _ = store.clear(&owner.session);
+    clear(&store, &owner.session);
 }
 
 fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpoint> {
@@ -356,7 +358,6 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
         relative_file: path.strip_prefix(&root).ok()?.to_owned(),
         working: state.working && owner.settings.continue_work && options.retries,
         earlier_terminal: owner.earlier_terminal.clone(),
-        ended_by_signal: Some(ENDED.load(Ordering::Relaxed)).filter(|signal| *signal != 0),
         options,
     };
     file_matches(&item, &root).then_some(item)
@@ -425,7 +426,6 @@ mod tests {
             relative_file: PathBuf::from(format!("projects/-work/{ID}.jsonl")),
             working: true,
             earlier_terminal: None,
-            ended_by_signal: None,
             options: Options::default(),
         };
         store.save(&item).unwrap();
@@ -434,10 +434,11 @@ mod tests {
             .ok()
             .unwrap();
         ended_by(15);
-        // A save by the recorder thread before the process exits carries the mark.
-        assert_eq!(ENDED.swap(0, Ordering::Relaxed), 15);
-        let saved = store.get(&reference(&item.session)).unwrap();
-        assert_eq!(saved.ended_by_signal, Some(15));
+        assert_eq!(store.signal_that_ended(&item), Some(15));
+        // The recorder thread clears its record when the client is gone. While a signal
+        // ends the wrapper, the record stays for the session that reopens it.
+        clear(&store, &item.session);
+        assert_eq!(store.get(&reference(&item.session)), Some(item));
     }
 
     #[test]

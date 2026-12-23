@@ -221,8 +221,8 @@ pub(super) fn pending(task: &TaskRecord) -> bool {
 }
 
 /// The wrapper recorded that a signal other than a hangup ended it.
-fn killed(item: &Checkpoint) -> bool {
-    item.ended_by_signal.is_some()
+fn killed(files: &Recovery, item: &Checkpoint) -> bool {
+    files.signal_that_ended(item).is_some()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -324,7 +324,8 @@ impl DaemonState {
                 if let Some(item) = item {
                     if check
                         && rex.recovery_view(block).is_some_and(|v| {
-                            action(item.server.as_ref(), killed(&item), &v, 0) == Action::Closed
+                            let killed = killed(&files, &item);
+                            action(item.server.as_ref(), killed, &v, 0) == Action::Closed
                         })
                     {
                         closed.insert(block.to_owned());
@@ -401,8 +402,8 @@ impl DaemonState {
                     {
                         return;
                     }
-                    let action =
-                        action(item.server.as_ref(), killed(&item), &view, Self::now_secs());
+                    let killed = killed(&files, &item);
+                    let action = action(item.server.as_ref(), killed, &view, Self::now_secs());
                     if action == Action::Wait {
                         return;
                     }

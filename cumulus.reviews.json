@@ -577,9 +577,9 @@
   },
   "rex.recovery": {
     "assessment": "supported",
-    "date": "2026-12-18",
-    "evidence": "With recorder.rs f479e872 the isolated recovery replay saved all three server identities after a dropped first reply. A wrapper crash moved the same conversation into a background tab. The old shell retained its draft and focus, and the recorder verified the label fingerprint before marking the move. Only working sessions received a continuation. A lost layout and interrupted launch recovered each session once. Explicit close, opt-out, and the upgrade replay from 0.7.35 passed.",
-    "fingerprint": "dc2d8987bfb3b8296a3182cb55f9c4ded67d467306c4c43b2d2cca487a0f9617"
+    "date": "2026-12-23",
+    "evidence": "With the working tree on 74ce5165 plus the sidecar mark (rex_recovery.rs, recorder.rs, and vapord state/rex_recovery.rs as committed with this review), scripts/test-rex-recovery.py ran against target/debug on an isolated Rex server and passed twice. Three server identities were saved after a dropped first reply. A wrapper crash moved the same conversation into a background tab with the old shell, draft, and focus kept. Only working sessions received a continuation. A lost layout and an interrupted launch recovered each session once. New case: with the service stopped, SIGTERM ended a wrapper, the wrapper wrote its mark, the pane was closed, and the returning service reopened the conversation once in a new block without a prompt and removed the mark. Explicit close, normal exit, and opt-out stayed closed. The upgrade replay from the 0.7.35 release binaries passed.",
+    "fingerprint": "3ae18a414a33706348f888543d4e70d36a820723c74f337ab1d9287be8bd6151"
   },
   "rotation.handoff": {
     "assessment": "supported",

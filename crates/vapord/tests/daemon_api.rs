@@ -2899,10 +2899,14 @@ async fn a_session_that_a_signal_ended_keeps_its_recovery_when_its_pane_is_gone(
                 relative_file: PathBuf::from(format!("projects/-work/{ID}.jsonl")),
                 working: true,
                 earlier_terminal: None,
-                ended_by_signal: signal,
                 options: Options::default(),
             })
             .unwrap();
+        if let Some(signal) = signal {
+            files
+                .ended_by_signal(&SessionId(session.into()), dead_pid, signal)
+                .unwrap();
+        }
         mock_rex.inner.lock().unwrap().recovery_views.insert(
             block.into(),
             serde_json::json!({

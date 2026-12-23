@@ -182,10 +182,6 @@ pub struct Checkpoint {
     /// An enrolled terminal on a service that discards its lost session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier_terminal: Option<String>,
-    /// A signal other than a hangup ended the wrapper. Rex closes a pane with a
-    /// hangup, so the pane's absence does not show that a person closed it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_by_signal: Option<i32>,
     pub options: Options,
 }
 
@@ -341,6 +337,22 @@ impl Checkpoint {
     }
 }
 
+/// What a wrapper leaves beside its record when a signal other than a hangup ends it.
+/// Rex closes a pane with a hangup, so after another signal the pane's absence does not
+/// show that a person closed it. The mark is a file of its own, so the record keeps the
+/// shape that every release reads.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ended {
+    wrapper: u32,
+    wrapper_birth: String,
+    signal: i32,
+}
+
+fn ended_name(id: &str) -> String {
+    format!("{id}.ended")
+}
+
 #[derive(Clone)]
 pub struct Recovery(PathBuf);
 
@@ -479,12 +491,26 @@ impl Recovery {
         self.directory()?;
         let _lock = private_file::lock(&self.0.join("lock"))?;
         let id = reference(session);
-        let mut item = self
+        let item = self
             .get(&id)
             .filter(|item| item.wrapper == wrapper)
             .ok_or(io::ErrorKind::NotFound)?;
-        item.ended_by_signal = Some(signal);
-        self.replace(&id, &item)
+        self.replace(
+            &ended_name(&id),
+            &Ended {
+                wrapper,
+                wrapper_birth: item.wrapper_birth,
+                signal,
+            },
+        )
+    }
+
+    /// The signal that ended the wrapper `item` names, if that wrapper recorded one.
+    /// A mark left by an earlier wrapper of the same session says nothing about this one.
+    pub fn signal_that_ended(&self, item: &Checkpoint) -> Option<i32> {
+        self.read::<Ended>(&ended_name(&reference(&item.session)))
+            .filter(|mark| mark.wrapper == item.wrapper && mark.wrapper_birth == item.wrapper_birth)
+            .map(|mark| mark.signal)
     }
 
     pub fn clear(&self, session: &SessionId) -> io::Result<()> {
@@ -493,8 +519,30 @@ impl Recovery {
         self.remove(session)
     }
 
+    /// Clears the record of a wrapper that is done with it. A wrapper that a signal is
+    /// ending keeps its record: the mark and this check share one lock, so the record
+    /// that brings the session back cannot be removed after the mark is written.
+    pub fn clear_own(&self, session: &SessionId, wrapper: u32) -> io::Result<()> {
+        self.directory()?;
+        let _lock = private_file::lock(&self.0.join("lock"))?;
+        if self
+            .get(&reference(session))
+            .is_some_and(|item| item.wrapper == wrapper && self.signal_that_ended(&item).is_some())
+        {
+            return Ok(());
+        }
+        self.remove(session)
+    }
+
     fn remove(&self, session: &SessionId) -> io::Result<()> {
-        fs::remove_file(self.0.join(reference(session)))?;
+        let id = reference(session);
+        // The mark goes first: a record without a mark is read as before, and a mark
+        // without a record would stay behind.
+        match fs::remove_file(self.0.join(ended_name(&id))) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        fs::remove_file(self.0.join(id))?;
         File::open(&self.0)?.sync_all()
     }
 
@@ -545,7 +593,6 @@ mod tests {
             relative_file: PathBuf::from(format!("projects/-work/{ID}.jsonl")),
             working: true,
             earlier_terminal: None,
-            ended_by_signal: None,
             options: Options::default(),
         }
     }
@@ -557,20 +604,57 @@ mod tests {
         let item = example(&files);
         files.save(&item).unwrap();
         let key = reference(&item.session);
-        // An unmarked record keeps the shape that earlier daemons read.
-        assert!(!serde_json::to_string(&item).unwrap().contains("ended"));
         assert!(files.ended_by_signal(&item.session, 9, 15).is_err());
-        assert_eq!(files.get(&key), Some(item.clone()));
+        assert_eq!(files.signal_that_ended(&item), None);
         files.ended_by_signal(&item.session, 1, 15).unwrap();
-        let marked = files.get(&key).unwrap();
-        assert_eq!(marked.ended_by_signal, Some(15));
+        assert_eq!(files.signal_that_ended(&item), Some(15));
+        // The record is byte for byte what a release without the mark reads.
+        assert_eq!(files.get(&key), Some(item.clone()));
         assert_eq!(
-            Checkpoint {
-                ended_by_signal: None,
-                ..marked
-            },
-            item
+            fs::read(dir.join(".local/state/vapor/rex-recovery").join(&key)).unwrap(),
+            serde_json::to_vec(&item).unwrap()
         );
+        // A later save by the same wrapper keeps the mark.
+        files.save(&item).unwrap();
+        assert_eq!(files.signal_that_ended(&item), Some(15));
+        // A wrapper started later for the same session is not the one that was ended.
+        let later = Checkpoint {
+            wrapper: 7,
+            wrapper_birth: "later".into(),
+            ..item.clone()
+        };
+        assert_eq!(files.signal_that_ended(&later), None);
+        let reused = Checkpoint {
+            wrapper_birth: "later".into(),
+            ..item.clone()
+        };
+        assert_eq!(files.signal_that_ended(&reused), None);
+    }
+
+    #[test]
+    fn a_wrapper_that_a_signal_is_ending_keeps_its_record_and_removal_takes_the_mark() {
+        let dir = test_dir();
+        let files = Recovery::new(&dir);
+        let item = example(&files);
+        let key = reference(&item.session);
+        let folder = dir.join(".local/state/vapor/rex-recovery");
+        // Without a mark the wrapper clears its record as before.
+        files.save(&item).unwrap();
+        files.clear_own(&item.session, 1).unwrap();
+        assert_eq!(files.get(&key), None);
+        // With one, the record stays, also for the wrapper's last clear on its way out.
+        files.save(&item).unwrap();
+        files.ended_by_signal(&item.session, 1, 15).unwrap();
+        files.clear_own(&item.session, 1).unwrap();
+        assert_eq!(files.get(&key), Some(item.clone()));
+        assert_eq!(files.signal_that_ended(&item), Some(15));
+        // The session that reopens it consumes the record, and the mark goes with it.
+        files.consume(&item).unwrap();
+        assert_eq!(files.get(&key), None);
+        assert!(!folder.join(format!("{key}.ended")).exists());
+        // A mark never outlives its record, so none is written without one.
+        assert!(files.ended_by_signal(&item.session, 1, 15).is_err());
+        assert!(!folder.join(format!("{key}.ended")).exists());
     }
 
     #[test]

@@ -206,6 +206,7 @@ mod imp {
         });
         let _ = wait.recv_timeout(std::time::Duration::from_millis(200));
         // A kill that takes the pane's shell too can arrive after the hangup it causes.
+        // Read the signals that arrived while the output drained. A later one is missed.
         later.for_each(note_end);
         let _ = signal_hook::low_level::emulate_default_handler(signal);
         std::process::exit(128 + signal);

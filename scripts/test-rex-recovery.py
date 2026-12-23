@@ -110,6 +110,14 @@ def stop(process, crash=False):
             raise
 
 
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 def exercise(root):
     home = root / ".config/vapor"
     home.mkdir(mode=0o700, parents=True)
@@ -376,6 +384,33 @@ exec """
         current = verify(13, same=False)
         print("A fresh layout recovered each conversation once, including an interrupted tab launch.")
 
+        # A signal from another program ends the service and then one wrapper, and
+        # the wrapper's pane goes with it. Rex closes a pane with a hangup, so the
+        # returning service must not read the missing pane as a close by the person.
+        # A wrapper cannot confirm the person's settings without the service, so its
+        # record stops claiming work, and the conversation reopens without a prompt.
+        old = current["claude"]
+        marks = root / ".local/state/vapor/rex-recovery"
+        stop(host)
+        wait_for(lambda: any(r["session"] == old["session"] and not r["working"] for r in records()),
+                 "the wrapper kept claiming work without the service")
+        os.kill(old["wrapper"], signal.SIGTERM)
+        wait_for(lambda: any(marks.glob("*.ended")), "the wrapper did not record the signal")
+        wait_for(lambda: gone(old["wrapper"]), "the signal did not end the wrapper")
+        rex("block", "close", old["block"])
+        start_host()
+        wait_for(lambda: len(visits()) >= 14, "the session that a signal ended was not reopened")
+        new = visits()[-1]
+        assert new["name"] == "claude" and new["id"] == old["id"] and new["resume"]
+        assert new["block"] != old["block"] and not new["prompts"] and not new["replayed"]
+        # The reopened session keeps the settings of that last record.
+        working = {"codex"}
+        wait_for(lambda: recorded([current["codex"], current["agy"], new]) and not any(marks.glob("*.ended")),
+                 "the reopened session did not replace the marked record")
+        assert len(visits()) == 14 and rows() == original
+        current["claude"] = new
+        print("A session whose wrapper a signal ended reopened after its pane was gone.")
+
         rex("block", "close", current["codex"]["block"])
         (root / "agy.state").write_text("exit")
         wait_for(lambda: "Closed in Rex" in cli("sessions") and len(records()) == 1,
@@ -384,7 +419,7 @@ exec """
         interrupt(current["claude"])
         wait_for(lambda: "working" not in cli("sessions") and "idle " not in cli("sessions"),
                  "service did not observe the last wrapper exit")
-        assert len(visits()) == 13
+        assert len(visits()) == 14
         print("Normal exit, pane close, and opt-out stayed closed.")
     finally:
         try:
