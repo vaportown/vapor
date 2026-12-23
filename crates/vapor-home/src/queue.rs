@@ -250,13 +250,34 @@ fn beside(width: u16, rows: u16, cx: &Cx) -> Cx {
     })
 }
 
-/// The choices, with Open at the right end. On a phone, a blank row above each row leaves room
-/// for the thumb. An answer is never cut, and one that takes several rows has them to itself.
+/// The choices, with Open at the right end. Many stand closer together when that saves a row,
+/// except on a phone, where a thumb needs the space.
 fn pills(
     need: &Need,
     choices: &[Choice],
     on: Option<usize>,
     ticked: &[usize],
+    cx: &Cx,
+) -> Vec<Line> {
+    let apart = |gap| spread(need, choices, on, ticked, gap, cx);
+    let rows = apart("  ");
+    if rows.len() > 1 && !thumbs(cx) {
+        let closer = apart(" ");
+        if closer.len() < rows.len() {
+            return closer;
+        }
+    }
+    rows
+}
+
+/// The choices, with this gap between them. On a phone, a blank row above each row leaves room
+/// for the thumb. An answer is never cut, and one that takes several rows has them to itself.
+fn spread(
+    need: &Need,
+    choices: &[Choice],
+    on: Option<usize>,
+    ticked: &[usize],
+    gap: &str,
     cx: &Cx,
 ) -> Vec<Line> {
     // The space before the first word and the one after the last stand in the margins.
@@ -270,7 +291,7 @@ fn pills(
         let parts = wrap(&words, width - 2, 2);
         for (part, words) in parts.iter().enumerate() {
             let pill = pill(choice, need, words, on == Some(n));
-            if used > 0 && (parts.len() > 1 || used + 2 + pill.width() > width) {
+            if used > 0 && (parts.len() > 1 || used + gap.len() + pill.width() > width) {
                 rows.push(std::mem::take(&mut row));
                 used = 0;
             }
@@ -282,8 +303,8 @@ fn pills(
                 continue;
             }
             if used > 0 {
-                row.left.push(Piece::new(Tone::Text, "  "));
-                used += 2;
+                row.left.push(Piece::new(Tone::Text, gap));
+                used += gap.len();
             }
             used += pill.width();
             if parts.len() > 1 {
@@ -789,6 +810,14 @@ impl Part for Queue {
             lines.extend([title(need, brief, cx), text]);
         }
         lines
+    }
+
+    /// What led to a request is in the session that asks.
+    fn looks_at(&self, name: &str, home: &Home) -> Vec<String> {
+        let need = home.needs.iter().find(|need| has(need, name));
+        need.and_then(|need| need.session.clone())
+            .into_iter()
+            .collect()
     }
 
     fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {
