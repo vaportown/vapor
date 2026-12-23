@@ -409,6 +409,11 @@ pub trait Part {
         Did::Pass
     }
 
+    /// A break in transmission can fall inside a word.
+    fn paste_fragment(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
+        self.paste(text, home, cx)
+    }
+
     /// The text that the person's editor saved, after [`Then::Edit`].
     fn edited(&mut self, _text: String, _home: &Home, _cx: &Cx) -> Did {
         Did::Done

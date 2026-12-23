@@ -14,9 +14,9 @@ pub enum Input {
     Key(Key),
     /// Pasted text, with `\n` between its lines and no other control characters but tabs.
     Paste(String),
-    /// Silence ended the paste before the terminal did.
+    /// Show what arrived during the paste and keep taking text until it ends.
     PasteStopped(String),
-    /// A closing marker arrived after the paste had already ended.
+    /// The closing marker arrived after a pause.
     PasteEnd,
     /// A click or a tap, in cells from the top left corner.
     Tap {

@@ -65,7 +65,9 @@ Only the person can run `vapor history chapters --query-stdin` and `vapor histor
 
 ## Text Vapor types into this session
 
-Only the person can run `vapor settings`, outside a session. With **Continue incomplete turns** off, Vapor sends no automatic retry, recap, or follow-up to a session the person started. A mission follows its manager.
+Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`.
+
+With **Continue incomplete turns** off, Vapor sends no automatic retry, recap, or follow-up to a session the person started. A mission follows its manager.
 
 Vapor waits for an empty prompt and for the person to finish typing. Only the person can expand the scope of your work.
 
