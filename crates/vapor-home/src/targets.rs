@@ -238,7 +238,7 @@ impl Targets {
 /// Titles and ages can change without changing the action. Button labels count
 /// everywhere, even when dim, as do the words of the offer to write summaries.
 fn words(row: &Row) -> String {
-    let offer = row.which == Which::Sessions && row.asks;
+    let offer = matches!(row.which, Which::Sessions | Which::Setup) && row.asks;
     row.spots
         .iter()
         .filter_map(|s| match &s.what {
@@ -648,6 +648,71 @@ mod tests {
                     "keep this draft"
                 );
             }
+        }
+    }
+
+    // [screen.guard] [usage.first-run]
+    #[test]
+    fn setup_waits_for_the_price_above_both_summary_buttons() {
+        use vapor_proto::home::Client;
+
+        let key = |code| Input::Key(Key::plain(code));
+        let offer = |payer: &str| {
+            let mut home = sample::quiet();
+            home.summaries = Summaries::NotAsked;
+            home.usage.logins.retain(|l| l.client == Client::Claude);
+            home.usage.logins.truncate(1);
+            home.usage.logins[0].name = payer.into();
+            FromDaemon::Event(HomeEvent::All(Box::new(home)))
+        };
+        for (cols, on) in [(40, true), (40, false), (60, true), (80, false)] {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(cols, 4);
+            screen.daemon(offer("Work"), 0);
+            screen.input(key(Code::Down), 100);
+            if !on {
+                screen.input(key(Code::Right), 200);
+            }
+            let button = |frame: &Frame| {
+                let row = &frame.rows[frame.target().unwrap()];
+                assert_eq!(row.which, Which::Setup);
+                let label = if on { "Write summaries" } else { "No" };
+                let spot = row.spots.iter().find(|s| {
+                    matches!(&s.what, What::Words(text, _) if text.as_str().trim() == label)
+                }).unwrap();
+                Input::Tap {
+                    col: spot.x,
+                    row: row.y,
+                }
+            };
+            let tap = button(screen.frame());
+            screen.effects();
+            screen.input(tap, 1_000);
+            assert!(screen.effects().is_empty());
+            screen.input(key(Code::Enter), 1_500);
+            assert!(screen.effects().is_empty());
+
+            screen.resize(cols, 24);
+            let tap = button(screen.prepare());
+            screen.shown(2_000);
+            screen.input_at(key(Code::Enter), 2_500, 2_399);
+            assert!(screen.effects().is_empty());
+
+            // Only the name of the login that pays changes. The buttons stay put.
+            screen.daemon(offer("Home"), 3_000);
+            assert_eq!(button(screen.frame()), tap);
+            screen.effects();
+            screen.input(tap, 3_399);
+            assert!(screen.effects().is_empty());
+            screen.input(key(Code::Enter), 3_399);
+            assert!(screen.effects().is_empty());
+            let tap = button(screen.frame());
+            screen.input(tap, 3_799);
+            assert!(matches!(
+                screen.effects().as_slice(),
+                [Effect::Ask(_, HomeRequest::Summaries { on: answer })] if *answer == on
+            ));
         }
     }
 
