@@ -2027,6 +2027,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 request.prompt =
                     String::from_utf8(bytes).map_err(|_| "The prompt must be UTF-8.")?;
             }
+            if start_here(
+                &request.cwd,
+                &request.project,
+                &request.host_id,
+                &request.prompt,
+            ) {
+                request.cwd = shell_folder();
+            }
             crate::client::dispatch_with_route(&request, json, person_prompt).await
         }
         Command::Dispatch {
@@ -2037,10 +2045,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             prompt,
         } => {
             let client = VaporClient::from_env()?;
+            let here = start_here(&cwd, &project, &host_id, &prompt);
             let req = DispatchRequest {
                 prompt,
                 project,
-                cwd,
+                cwd: if here { shell_folder() } else { cwd },
                 provider,
                 host_id,
             };
@@ -2097,8 +2106,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             for id in targets {
                 match client.resume_task(&id).await {
                     Ok(task) => {
-                        let said = format!("Resumed `{id}` as `{}` ({})", task.id, task.title);
-                        println!("{}", label(&said));
+                        // Only a conversation from outside Vapor gets a new ID.
+                        let new = (task.id != id).then(|| format!(" as `{}`", task.id));
+                        let new = new.unwrap_or_default();
+                        println!(
+                            "{}",
+                            label(&format!("Resumed `{id}`{new} ({})", task.title))
+                        );
                     }
                     Err(err) => {
                         failed += 1;
@@ -2143,6 +2157,23 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             .await
         }
     }
+}
+
+/// Whether `vapor dispatch` starts the session in the shell's own folder: nothing names another
+/// folder, a project, or another computer.
+fn start_here(
+    cwd: &Option<String>,
+    project: &Option<String>,
+    host: &Option<HostId>,
+    prompt: &str,
+) -> bool {
+    let mentioned = vapor_core::dispatch::extract_at_project(prompt).0.is_some();
+    cwd.is_none() && project.is_none() && host.is_none() && !mentioned
+}
+
+fn shell_folder() -> Option<String> {
+    let folder = std::env::current_dir().ok()?;
+    Some(folder.to_string_lossy().into_owned())
 }
 
 #[derive(PartialEq, Eq)]
@@ -4042,6 +4073,22 @@ mod tests {
         ] {
             assert!(parse_args(vec_s(&args)).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn a_dispatch_starts_in_the_shells_folder_unless_it_names_a_place() {
+        let some = |word: &str| Some(word.to_owned());
+        assert!(start_here(&None, &None, &None, "fix the tests"));
+        assert!(!start_here(
+            &some("/src/app"),
+            &None,
+            &None,
+            "fix the tests"
+        ));
+        assert!(!start_here(&None, &some("app"), &None, "fix the tests"));
+        assert!(!start_here(&None, &None, &None, "@app fix the tests"));
+        let host = Some(HostId("studio".into()));
+        assert!(!start_here(&None, &None, &host, "fix the tests"));
     }
 
     #[test]
