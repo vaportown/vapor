@@ -132,6 +132,8 @@ pub struct VtScreen {
     /// Whether a row can still contain part of a menu from a different size. Only an erase of
     /// the whole row, or scrolling, replaces it.
     stale: Vec<bool>,
+    /// The character drawn last, which a program can ask for again.
+    last_char: Option<char>,
     /// Monotonically incremented whenever the visible screen changes.
     pub screen_epoch: u64,
 }
@@ -165,6 +167,7 @@ impl VtScreen {
             synchronized_since: None,
             resize_epoch: None,
             stale: vec![false; rows],
+            last_char: None,
             screen_epoch: 0,
         }
     }
@@ -351,6 +354,7 @@ impl VtScreen {
                 let ch = char::from(byte);
                 changes += u64::from(*cell != ch);
                 *cell = ch;
+                self.last_char = Some(ch);
                 written += 1;
             }
             self.screen_epoch = self.screen_epoch.saturating_add(changes);
@@ -538,6 +542,15 @@ impl VtScreen {
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
             }
+            b'M' => {
+                self.wrap_pending = false;
+                if self.cursor_row == 0 {
+                    self.insert_rows(0, 1);
+                } else {
+                    self.cursor_row -= 1;
+                }
+                self.state = ParserState::Ground;
+            }
             _ => {
                 self.state = ParserState::Ground;
             }
@@ -566,7 +579,8 @@ impl VtScreen {
                 }
             }
             0x20..=0x2F => {
-                // Intermediate bytes; ignore cleanly.
+                // One of these names another sequence. None of those draws.
+                self.csi.private_prefix = Some(byte);
             }
             0x40..=0x7E => {
                 self.csi.finish();
@@ -660,53 +674,45 @@ impl VtScreen {
             return;
         }
 
+        let n = usize::from(self.csi.param(0).max(1));
         match final_byte {
             b'A' => {
-                let n = usize::from(self.csi.param(0).max(1));
                 self.cursor_row = self.cursor_row.saturating_sub(n);
                 self.wrap_pending = false;
             }
             b'B' => {
-                let n = usize::from(self.csi.param(0).max(1));
                 self.cursor_row = self.cursor_row.saturating_add(n).min(self.rows - 1);
                 self.wrap_pending = false;
             }
             b'C' => {
-                let n = usize::from(self.csi.param(0).max(1));
                 self.cursor_col = self.cursor_col.saturating_add(n).min(self.cols - 1);
                 self.wrap_pending = false;
             }
             b'D' => {
-                let n = usize::from(self.csi.param(0).max(1));
                 self.cursor_col = self.cursor_col.saturating_sub(n);
                 self.wrap_pending = false;
             }
             b'E' => {
-                let n = usize::from(self.csi.param(0).max(1));
                 self.cursor_row = self.cursor_row.saturating_add(n).min(self.rows - 1);
                 self.cursor_col = 0;
                 self.wrap_pending = false;
             }
             b'F' => {
-                let n = usize::from(self.csi.param(0).max(1));
                 self.cursor_row = self.cursor_row.saturating_sub(n);
                 self.cursor_col = 0;
                 self.wrap_pending = false;
             }
-            b'G' => {
-                let col = usize::from(self.csi.param(0).max(1)) - 1;
-                self.cursor_col = col.min(self.cols - 1);
+            b'G' | b'`' => {
+                self.cursor_col = (n - 1).min(self.cols - 1);
                 self.wrap_pending = false;
             }
             b'd' => {
-                let row = usize::from(self.csi.param(0).max(1)) - 1;
-                self.cursor_row = row.min(self.rows - 1);
+                self.cursor_row = (n - 1).min(self.rows - 1);
                 self.wrap_pending = false;
             }
             b'H' | b'f' => {
-                let row = usize::from(self.csi.param(0).max(1)) - 1;
                 let col = usize::from(self.csi.param(1).max(1)) - 1;
-                self.cursor_row = row.min(self.rows - 1);
+                self.cursor_row = (n - 1).min(self.rows - 1);
                 self.cursor_col = col.min(self.cols - 1);
                 self.wrap_pending = false;
             }
@@ -715,6 +721,26 @@ impl VtScreen {
             }
             b'K' => {
                 self.erase_in_line(self.csi.param(0));
+            }
+            b'X' | b'P' | b'@' => self.edit_row(final_byte, n),
+            b'L' => self.insert_rows(self.cursor_row, n),
+            b'M' => self.delete_rows(self.cursor_row, n),
+            b'S' => self.delete_rows(0, n),
+            b'T' => self.insert_rows(0, n),
+            b'I' => {
+                self.cursor_col = ((self.cursor_col / 8 + n) * 8).min(self.cols - 1);
+                self.wrap_pending = false;
+            }
+            b'Z' => {
+                self.cursor_col = self.cursor_col.div_ceil(8).saturating_sub(n) * 8;
+                self.wrap_pending = false;
+            }
+            b'b' => {
+                if let Some(ch) = self.last_char {
+                    for _ in 0..n.min(self.rows * self.cols) {
+                        self.put_char(ch);
+                    }
+                }
             }
             b'm' => {
                 // SGR attributes stripped cleanly.
@@ -823,7 +849,53 @@ impl VtScreen {
         }
     }
 
+    /// Erases (`X`), deletes (`P`), or inserts (`@`) characters at the cursor. The rest of
+    /// the row moves for the last two.
+    fn edit_row(&mut self, final_byte: u8, n: usize) {
+        self.wrap_pending = false;
+        let row = &mut self.grid[self.cursor_row][self.cursor_col..];
+        let n = n.min(row.len());
+        let blank = match final_byte {
+            b'P' => {
+                row.rotate_left(n);
+                row.len() - n..row.len()
+            }
+            b'@' => {
+                row.rotate_right(n);
+                0..n
+            }
+            _ => 0..n,
+        };
+        row[blank].fill(' ');
+        self.bump_epoch();
+    }
+
+    /// Puts `n` blank rows at `at`. The rows there move down and the last ones are lost.
+    fn insert_rows(&mut self, at: usize, n: usize) {
+        let n = n.min(self.rows - at);
+        self.grid[at..].rotate_right(n);
+        self.stale[at..].rotate_right(n);
+        self.blank_rows(at..at + n);
+    }
+
+    /// Takes `n` rows away at `at`. The rows below move up and blank ones follow them.
+    fn delete_rows(&mut self, at: usize, n: usize) {
+        let n = n.min(self.rows - at);
+        self.grid[at..].rotate_left(n);
+        self.stale[at..].rotate_left(n);
+        self.blank_rows(self.rows - n..self.rows);
+    }
+
+    fn blank_rows(&mut self, rows: std::ops::Range<usize>) {
+        self.stale[rows.clone()].fill(false);
+        for row in &mut self.grid[rows] {
+            row.fill(' ');
+        }
+        self.bump_epoch();
+    }
+
     fn put_char(&mut self, ch: char) {
+        self.last_char = Some(ch);
         if self.wrap_pending {
             self.wrap_pending = false;
             self.cursor_col = 0;
@@ -1047,6 +1119,65 @@ mod tests {
 
         s.feed(b"\x1b[2J");
         assert_eq!(s.visible_lines(), vec!["", "", ""]);
+    }
+
+    // Antigravity redraws with these. A row that one of them moves or erases would
+    // otherwise stay where it was, inside the next menu.
+    #[test]
+    fn characters_and_rows_move_the_way_a_terminal_moves_them() {
+        let before = ["abcdefghij", "second", "third"];
+        let after = |bytes: &str| {
+            let mut s = VtScreen::new(3, 10, 4);
+            s.feed(before.join("\r\n").as_bytes());
+            s.feed(bytes.as_bytes());
+            s
+        };
+        for (bytes, rows) in [
+            // Erase, delete, and insert characters.
+            ("\x1b[1;3H\x1b[2X", ["ab  efghij", "second", "third"]),
+            ("\x1b[1;3H\x1b[99X", ["ab", "second", "third"]),
+            ("\x1b[1;3H\x1b[2P", ["abefghij", "second", "third"]),
+            ("\x1b[1;3H\x1b[2@", ["ab  cdefgh", "second", "third"]),
+            // Insert and delete rows, and scroll all of them.
+            ("\x1b[2;3H\x1b[L", ["abcdefghij", "", "second"]),
+            ("\x1b[2;3H\x1b[M", ["abcdefghij", "third", ""]),
+            ("\x1b[2;3H\x1b[9M", ["abcdefghij", "", ""]),
+            ("\x1b[2;3H\x1b[S", ["second", "third", ""]),
+            ("\x1b[2;3H\x1b[T", ["", "abcdefghij", "second"]),
+            // One row up from the first one scrolls, and the last character comes again.
+            ("\x1b[1;3H\x1bM", ["", "abcdefghij", "second"]),
+            ("\x1b[2;3H-\x1b[3b", ["abcdefghij", "se----", "third"]),
+        ] {
+            assert_eq!(after(bytes).visible_lines(), rows, "{bytes:?}");
+        }
+        for (bytes, cursor) in [
+            ("\x1b[2;3H\x1bM", (0, 2)),
+            ("\x1b[1;10H\x1b[Z", (0, 8)),
+            ("\x1b[1;9H\x1b[2Z", (0, 0)),
+            ("\x1b[1;3H\x1b[I", (0, 8)),
+            ("\x1b[1;3H\x1b[6`", (0, 5)),
+            // The same last byte after a space or a mark belongs to another sequence.
+            ("\x1b[2;3H\x1b[2 @\x1b[#P", (1, 2)),
+        ] {
+            let s = after(bytes);
+            assert_eq!(s.visible_lines(), before, "{bytes:?}");
+            assert_eq!(s.cursor(), cursor, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_row_from_another_size_stays_marked_where_it_moves_to() {
+        let mut s = VtScreen::new(3, 10, 0);
+        s.feed(b"first\r\nsecond\r\nthird");
+        s.resize(3, 12);
+        s.feed(b"\x1b[2;1H\x1b[2K");
+        assert_eq!(s.stale, [true, false, true]);
+        s.feed(b"\x1b[1;1H\x1bM");
+        assert_eq!(s.stale, [false, true, false]);
+        s.feed(b"\x1b[M");
+        assert_eq!(s.stale, [true, false, false]);
+        s.feed(b"\x1b[S");
+        assert_eq!(s.stale_rows(), 0);
     }
 
     #[test]
