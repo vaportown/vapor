@@ -254,45 +254,9 @@ async fn exchange(
     vapor_os::secrets::fill_random(&mut random).map_err(|_| UNCONFIRMED)?;
     let nonce = format!("{:032x}", u128::from_be_bytes(random));
     let key = format!("session/{}/ask/{nonce}", owner.id);
-    // The whole call, the turn included, ends by this deadline, and so does the request.
-    let expires = Timestamp::from_millis(now()?.millis() + ask.seconds * 1000);
-    // Take the person's attention for the approval first, so only one agent
-    // interrupts at a time. Waiting for the turn uses at most half the time.
-    let turn = super::Turn::take(
-        client,
-        Some(ask.seconds / 2),
-        vapor_events::attention::Purpose::Approval,
-    )
-    .await;
-    let result = open_and_wait(
-        client,
-        wrapper,
-        owner,
-        ask,
-        &key,
-        &nonce,
-        expires,
-        turn.as_ref(),
-    )
-    .await;
-    if let Some(turn) = &turn {
-        turn.release(client).await;
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn open_and_wait(
-    client: &VaporClient,
-    wrapper: &str,
-    owner: &Subject,
-    ask: &Ask,
-    key: &str,
-    nonce: &str,
-    expires: Timestamp,
-    turn: Option<&super::Turn>,
-) -> Result<i32, &'static str> {
     let start = now()?;
+    // The whole call ends by this deadline, and so does the request.
+    let expires = Timestamp::from_millis(start.millis() + ask.seconds * 1000);
     let expected = ask.declaration(owner, expires);
     let body = json!({"request_id":nonce, "title":expected.title, "need":expected.need, "request":expected.request});
     let (status, bytes) = client
@@ -309,7 +273,7 @@ async fn open_and_wait(
     let first = opened.notification;
     if status != 200
         || !opened.opened
-        || !first.matches(key, &expected)
+        || !first.matches(&key, &expected)
         || first.opened < start
         || first.opened >= expires
         || first.state != State::Open
@@ -323,7 +287,7 @@ async fn open_and_wait(
         .millis()
         .saturating_sub(start.millis())
         .div_ceil(1000);
-    let poll = await_answer(client, &first.id, Some(left), turn).await;
+    let poll = await_answer(client, &first.id, Some(left)).await;
     let (status, bytes) = client
         .v2_get(&format!("/v2/notifications/{}", first.id), IO_TIMEOUT)
         .await
