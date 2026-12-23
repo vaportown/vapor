@@ -454,6 +454,88 @@ fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
     assert_eq!(reopened.check_at, Some(NOW + 60 + FIRST_CHECK_SECS));
 }
 
+// [missions.stop]
+#[test]
+fn a_pause_holds_only_the_missions_message_until_resume() {
+    use crate::landings::{InboxPut, Queued};
+
+    let db = store();
+    let mission = start(&db, "a");
+    let key = format!("mission/{}/1", mission.id);
+    let save = |key: &str| {
+        let mut pending = step(&db.mission_record(&mission.id).unwrap().unwrap());
+        pending.manager = serde_json::json!({
+            "workers": [{
+                "name": "w1", "session": "worker", "stage": "open", "owes": true,
+                "tell": {"key": key, "at": NOW, "text": "Check the download."}
+            }]
+        })
+        .to_string();
+        assert!(db.step_mission(HOST, &pending, NOW).unwrap());
+    };
+    save(&key);
+    let put = InboxPut {
+        id: &key,
+        session: "worker",
+        wrapper_session: "wrapper",
+        text: "Check the download.",
+        source: "mission",
+    };
+    let set = |act| db.set_mission(HOST, &mission.id, act, NOW).unwrap();
+    let claim = || db.inbox_claim("wrapper", NOW).unwrap();
+
+    // A pause before the insert leaves the key free for the manager's retry.
+    set(MissionAct::Pause);
+    assert_eq!(
+        db.inbox_put_checked(&put, None, None, NOW).unwrap(),
+        Queued::NoSession
+    );
+    set(MissionAct::Resume);
+    assert!(
+        !db.inbox_put(
+            &InboxPut {
+                session: "other",
+                ..put
+            },
+            NOW
+        )
+        .unwrap()
+    );
+    let next = format!("mission/{}/2", mission.id);
+    let later = InboxPut { id: &next, ..put };
+    assert!(!db.inbox_put(&later, NOW).unwrap());
+    assert!(db.inbox_put(&put, NOW).unwrap());
+
+    // A pause after the insert leaves the original line in the queue.
+    set(MissionAct::Pause);
+    for (source, id) in [("msg", "msg/1"), ("landing", "landing/1")] {
+        let other = InboxPut {
+            id,
+            source,
+            text: "News.",
+            ..put
+        };
+        assert!(db.inbox_put(&other, NOW).unwrap());
+        assert_eq!(claim(), Some((id.into(), "News.".into())));
+        assert!(db.inbox_settle("wrapper", id, "sent", NOW).unwrap());
+    }
+    assert_eq!(claim(), None);
+    set(MissionAct::Resume);
+    assert_eq!(claim(), Some((key.clone(), put.text.into())));
+    assert!(db.inbox_settle("wrapper", &key, "sent", NOW).unwrap());
+    assert_eq!(claim(), None);
+
+    // An archive can close the worker and move the words to its next prompt.
+    // Reopening must never deliver the old copy as well.
+    save(&next);
+    assert!(db.inbox_put(&later, NOW).unwrap());
+    let archived = set(MissionAct::Archive);
+    assert_eq!(claim(), None);
+    assert!(db.step_mission(HOST, &step(&archived), NOW).unwrap());
+    set(MissionAct::Reopen);
+    assert_eq!(claim(), None);
+}
+
 // Looking at an old mission must not start anything.
 #[test]
 fn a_mission_that_comes_back_from_the_archive_to_be_read_stays_paused() {

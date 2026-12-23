@@ -651,7 +651,7 @@ mod tests {
         }
     }
 
-    // [screen.guard]
+    // [screen.guard] [usage.first-run]
     #[test]
     fn shift_enter_waits_for_the_setup_offer_like_enter() {
         let mut home = sample::quiet();
