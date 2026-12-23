@@ -246,6 +246,34 @@ fn enter_opens_the_pane_of_a_tile() {
     assert_eq!(part.tap(tile[9].tap.as_ref().unwrap(), &home, &cx(0)), did);
 }
 
+/// Whatever took a session out of view, Enter doesn't open it.
+#[test]
+fn enter_opens_only_what_is_in_view() {
+    let mut home = busy();
+    home.sessions.truncate(1);
+    // The only one that works ends, under the filter for those.
+    let mut part = Sessions::default();
+    press(&mut part, &home, Code::Tab);
+    part.go_to("s0", &home, &cx(0));
+    home.sessions[0].state = SessionState::Done;
+    part.changed(&home, &cx(0));
+    assert_eq!(press(&mut part, &home, Code::Enter), Did::Done);
+    // Then its pane closes.
+    let mut part = Sessions::default();
+    part.go_to("s0", &home, &cx(0));
+    home.sessions.clear();
+    part.changed(&home, &cx(0));
+    assert_eq!(press(&mut part, &home, Code::Enter), Did::Done);
+
+    // The list folds the ones outside Rex, and a wide pane doesn't.
+    let home = busy();
+    let mut outside = home.sessions.iter().filter(|s| s.place == Place::Elsewhere);
+    let mut part = searching(&home, "");
+    part.go_to(&outside.next().unwrap().id, &home, &cx(0));
+    let did = part.key(Key::plain(Code::Enter), &home, &narrow());
+    assert_eq!(did, Did::Done);
+}
+
 #[test]
 fn the_closed_ones_are_asked_for_once_and_again_after_a_change() {
     let mut home = busy();
