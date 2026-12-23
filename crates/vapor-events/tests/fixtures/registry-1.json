@@ -597,7 +597,7 @@
         },
         {
           "class": "fact",
-          "emitted": true,
+          "emitted": false,
           "name": "notification.delivered"
         },
         {
