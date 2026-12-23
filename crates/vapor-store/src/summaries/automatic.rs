@@ -153,6 +153,8 @@ pub enum SummaryResult {
     Login,
     Price,
     Meter,
+    EstimateMissing,
+    EstimateLimit,
     Unavailable,
 }
 
@@ -339,10 +341,12 @@ impl VaporStore {
             return Ok((on, None));
         }
         // The allowance can stop the worker before it records an attempt.
-        let issue = if p.covers_turn() {
-            p.last_issue
-        } else {
+        let issue = if p.over_turn_limit {
+            "overrun".into()
+        } else if !p.covers_turn() {
             "budget".into()
+        } else {
+            p.last_issue
         };
         Ok((on, Some(issue)))
     }
@@ -466,6 +470,8 @@ impl VaporStore {
             SummaryResult::Login => "login",
             SummaryResult::Price => "price",
             SummaryResult::Meter => "meter",
+            SummaryResult::EstimateMissing => "estimate",
+            SummaryResult::EstimateLimit => "turn-limit",
             SummaryResult::Unavailable => "unavailable",
         };
         inner.conn.with_tx(|db| {
@@ -816,6 +822,12 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     assert_eq!(delay(8599), None);
     assert_eq!(delay(8600).as_deref(), Some("price"));
     let job = db.next_summary(host, 8600).unwrap().unwrap();
+    db.note_summary(&job, SummaryResult::EstimateMissing, 8600)
+        .unwrap();
+    assert_eq!(delay(8600).as_deref(), Some("estimate"));
+    db.note_summary(&job, SummaryResult::EstimateLimit, 8600)
+        .unwrap();
+    assert_eq!(delay(8600).as_deref(), Some("turn-limit"));
     db.note_summary(&job, SummaryResult::Published, 8601)
         .unwrap();
     db.note_summary(&job, SummaryResult::Meter, 8602).unwrap();
@@ -855,6 +867,11 @@ fn an_old_queue_keeps_its_wait_and_checks_the_allowance_again_at_midnight() {
     let issue = |now| db.summary_setting(host, now).unwrap().1;
     assert_eq!(issue(83599), None);
     assert_eq!(issue(83600).as_deref(), Some("budget"));
+    db.lock()
+        .conn
+        .exec_batch("UPDATE mission_digest_calls SET reserved=2000000,amount=2100000 WHERE identity='today'")
+        .unwrap();
+    assert_eq!(issue(83601).as_deref(), Some("overrun"));
     assert_eq!(issue(86400).as_deref(), Some("capacity"));
     assert!(db.next_summary(host, 86400).unwrap().is_some());
 }

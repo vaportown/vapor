@@ -40,6 +40,8 @@ pub enum Exit {
 pub struct Options {
     /// The file that keeps the last screen and the unsent prompt. Without one, nothing is kept.
     pub saved: Option<PathBuf>,
+    /// Only the process replacing this screen gets its private file name.
+    pub restart: Option<String>,
     /// The Rex block that shows this screen.
     pub block: Option<String>,
     pub depth: Depth,
@@ -61,6 +63,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             saved: None,
+            restart: None,
             block: None,
             depth: Depth::Full,
             terminal: String::new(),
@@ -76,11 +79,10 @@ impl Default for Options {
 impl Options {
     pub fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).unwrap_or_default();
-        let block = var("REX_BLOCK");
         let (term, program) = (var("TERM"), var("TERM_PROGRAM"));
         let depth = if !var("NO_COLOR").is_empty() || term == "dumb" {
             Depth::None
-        } else if !block.is_empty() || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit") {
+        } else if program == "rex" || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit") {
             Depth::Full
         } else {
             Depth::Few
@@ -90,7 +92,8 @@ impl Options {
         let deaf = ["TMUX", "STY"].iter().any(|name| !var(name).is_empty());
         Self {
             saved: None,
-            block: Some(block).filter(|b| !b.is_empty()),
+            restart: None,
+            block: None,
             depth,
             pictures: depth == Depth::Full && !deaf && program != "Apple_Terminal",
             motion: var("VAPOR_REDUCE_MOTION").is_empty(),
@@ -372,7 +375,13 @@ fn drive_loop<'a>(
         let (now, utc_offset) = clock.wall();
         screen.clock(now, utc_offset);
     };
-    let saved = options.saved.as_deref().and_then(Saved::read);
+    let saved = options.saved.as_deref().and_then(|path| {
+        options
+            .restart
+            .as_deref()
+            .and_then(|name| Saved::take_restart(path, name))
+            .or_else(|| Saved::read(path))
+    });
     let mut edits = Edits {
         at: saved.as_ref().map_or(0, |s| s.edited),
         active: false,
@@ -428,6 +437,7 @@ fn drive_loop<'a>(
     let mut starting = None;
 
     let mut restart = false;
+    let mut restart_due = None;
     let mut parser = Parser::default();
     let mut parser_due = None;
     let mut waiting_for_paste = false;
@@ -436,7 +446,7 @@ fn drive_loop<'a>(
     let mut keep_due: Option<u64> = None;
     let ended = 'ended: loop {
         let changes = clock.ms() + screen.changes_in() * 1_000;
-        let wake = [screen.wake_at(), parser_due, keep_due].into_iter();
+        let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
         let wake = wake.flatten().fold(changes, u64::min);
         let Ok(mut event) = clock.wait(&events, wake) else {
             break Ended::HungUp;
@@ -511,7 +521,7 @@ fn drive_loop<'a>(
         let ms = clock.ms();
         if parser_due.is_some_and(|due| ms >= due) {
             parser_due = None;
-            parser.settle(&mut inputs);
+            parser.settle_after_pause(&mut inputs, screen.paste_stopped());
             let before = keeper.as_ref().map(|_| screen.saved_parts());
             for input in inputs {
                 keep_due = keep_due.or(Some(ms + KEEP));
@@ -571,8 +581,13 @@ fn drive_loop<'a>(
         }
         // The parser holds the first part of a paste. After ten seconds
         // the field holds it instead, and the closing marker can still come.
-        if restart && !parser.waiting() && screen.can_restart() {
-            break Ended::Exit(Exit::Restart);
+        restart_due = None;
+        if restart && !parser.waiting() && !screen.paste_stopped() {
+            let due = screen.restart_at();
+            if ms >= due {
+                break Ended::Exit(Exit::Restart);
+            }
+            restart_due = Some(due);
         }
         if keep_due.is_some_and(|due| ms >= due) {
             keep_due = None;
@@ -600,7 +615,19 @@ fn drive_loop<'a>(
     }
     let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
-        let _ = into.send(edits.save(screen.save(own.look(options)), None));
+        let mut last = screen.save(own.look(options));
+        let handoff = if ended == Ended::Exit(Exit::Restart)
+            && let Some(path) = &options.saved
+        {
+            // The shared prompt may already belong to another screen. Hand
+            // off our own state even when the person only moved the cursor.
+            last.edited = edits.at;
+            last.write_restart(path)
+        } else {
+            Ok(())
+        };
+        let _ = into.send(edits.save(last, None));
+        handoff?;
     }
     Ok(ended)
 }
@@ -1392,24 +1419,56 @@ mod tests {
     // [screen.letters]
     #[test]
     fn a_bracket_after_the_escape_key_shows_without_another_key() {
-        let day = |more: &[(u64, &str)]| {
+        let day = |prefix: &str, more: &[(u64, &str)]| {
             let home = HomeEvent::All(Box::new(sample::quiet()));
             let mut events = vec![
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
                 (500, Event::bytes(b"list\x1b")),
-                (600, Event::bytes(b"[")),
+                (600, Event::bytes(prefix)),
             ];
             events.extend(more.iter().map(|&(ms, text)| (ms, Event::bytes(text))));
             play(events, 700)
         };
-        let typed = day(&[]);
-        assert!(typed.shown.contains("list["), "{}", typed.shown);
-        // The same two bytes can begin a paste. Even a second pause cannot
-        // turn a carriage return inside it into Enter.
-        for at in [600 + ESC - 1, 600 + ESC + 1] {
-            let paste = day(&[(at, "200~one\rtwo\x1b[201~")]);
-            assert!(paste.requests.is_empty(), "{:?}", paste.requests);
-            assert!(paste.shown.contains("two"), "{}", paste.shown);
+        for prefix in ["[", "[2", "[20", "[200"] {
+            let typed = day(prefix, &[]);
+            assert!(
+                typed.shown.contains(&format!("list{prefix}")),
+                "{}",
+                typed.shown
+            );
+            // The same bytes can begin a paste. Even a second pause cannot
+            // turn a carriage return inside it into Enter.
+            for at in [600 + ESC - 1, 600 + ESC + 1] {
+                let rest = &"[200~one\rtwo\x1b[201~"[prefix.len()..];
+                let paste = day(prefix, &[(at, rest)]);
+                assert!(paste.requests.is_empty(), "{:?}", paste.requests);
+                assert!(paste.shown.contains("two"), "{}", paste.shown);
+            }
+        }
+    }
+
+    // [screen.letters]
+    #[test]
+    fn two_pauses_in_the_closing_marker_of_a_stopped_paste_leave_no_bracket() {
+        for pause in [500, PASTE + 1] {
+            for (rest, expected) in [("201~", "one"), ("two]", "one[two]")] {
+                let requests = sent(
+                    sample::quiet(),
+                    &[
+                        (500, "\x1b[200~one"),
+                        (11_500, "\x1b"),
+                        (12_000, "["),
+                        (12_000 + pause, rest),
+                        (12_500 + pause, "\r"),
+                    ],
+                );
+                assert!(
+                    matches!(requests.as_slice(),
+                        [HomeRequest::Start { prompt, .. }] if prompt == expected
+                    ),
+                    "{requests:?}"
+                );
+            }
         }
     }
 
@@ -1653,7 +1712,7 @@ mod tests {
     // [screen.restart] [screen.letters]
     #[test]
     fn a_restart_waits_for_the_end_of_a_paste() {
-        for (restart, rest) in [(600, 1_500), (600, 13_000), (11_000, 24_000)] {
+        for (restart, rest) in [(600, 1_500), (600, 13_000), (11_000, 24_000), (600, 75_000)] {
             let folder = tempfile::tempdir().unwrap();
             let path = folder.path().join("screen.json");
             let options = Options {
@@ -1678,14 +1737,14 @@ mod tests {
     // [screen.restart] [screen.letters]
     #[test]
     fn the_restart_waits_for_the_person_to_leave_a_search_or_folder_field() {
-        for open in ["@folder\r", "\x06"] {
+        for open in ["@folder\rf", "\x06f"] {
             let run = |end| {
                 let home = HomeEvent::All(Box::new(sample::busy()));
                 let events = vec![
                     (100, Event::Daemon(1, FromDaemon::Event(home))),
                     (1_000, Event::bytes(open)),
                     (2_000, Event::Daemon(1, FromDaemon::Restart)),
-                    (3_000, Event::bytes(b"flaky")),
+                    (3_000, Event::bytes(b"laky")),
                     (4_000, Event::bytes(b"\x1b")),
                     (5_000, Event::bytes(b"\x1b")),
                 ];
@@ -1717,12 +1776,61 @@ mod tests {
         assert_eq!(ended, Ended::Exit(Exit::Restart), "{}", played.shown);
     }
 
+    // [screen.restart]
+    #[test]
+    fn an_empty_search_releases_a_restart_at_once() {
+        let run = |open: &str, end| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (1_000, Event::bytes(open)),
+                (1_100, Event::Daemon(1, FromDaemon::Restart)),
+                (2_000, Event::bytes(b"\x7f")),
+            ];
+            play_until(&Options::default(), events, end, &[]).0
+        };
+        assert_eq!(run("\x06", 1_100), Ended::Exit(Exit::Restart));
+        assert_eq!(run("\x06f", 1_999), Ended::HungUp);
+        assert_eq!(run("\x06f", 2_000), Ended::Exit(Exit::Restart));
+    }
+
+    // [screen.restart]
+    #[test]
+    fn a_restart_waits_one_minute_after_the_last_search_or_folder_key() {
+        for open in ["@folder\r", "\x06f"] {
+            let run = |end| {
+                let home = HomeEvent::All(Box::new(sample::busy()));
+                let away = FromDaemon::Offline {
+                    words: "Trying again.".into(),
+                    stuck: false,
+                };
+                let events = vec![
+                    (100, Event::Daemon(1, FromDaemon::Event(home))),
+                    (1_000, Event::bytes(open)),
+                    (2_000, Event::Daemon(1, away)),
+                    (6_000, Event::Daemon(1, FromDaemon::Restart)),
+                    (55_000, Event::bytes(b"l")),
+                    (90_000, Event::bytes(b"\x1b[O")),
+                ];
+                play_until(&Options::default(), events, end, &[])
+            };
+            let (ended, played) = run(114_999);
+            assert_eq!(ended, Ended::HungUp, "{open:?}");
+            assert!(!played.shown.contains("Trying again."), "{}", played.shown);
+            assert_eq!(run(115_000).0, Ended::Exit(Exit::Restart), "{open:?}");
+        }
+    }
+
     // Down shows the whole question. The person closes the screen without an answer, and the next
     // one that they open starts with a prompt.
     // [screen.letters] [queue.person-answers]
     #[test]
     fn a_new_start_has_the_text_cursor_in_the_prompt() {
-        for looks in [&["\x1b[B"][..], &["\x1b[B", "\x03", "\x03"]] {
+        for looks in [
+            &["\x1b[B"][..],
+            &["\x1b[B", "\x03", "\x03"],
+            &["\x1b[B", "Bec"],
+        ] {
             let folder = tempfile::tempdir().unwrap();
             let options = Options {
                 saved: Some(folder.path().join("screen.json")),
@@ -1736,6 +1844,10 @@ mod tests {
                 play_until(&options, events, 9_000, &[]).1
             };
             run(looks);
+            let bytes = std::fs::read(options.saved.as_ref().unwrap()).unwrap();
+            let shared: Saved = serde_json::from_slice(&bytes).unwrap();
+            assert!(!shared.parts.contains_key("focus"));
+            assert!(!shared.parts.contains_key("queue"));
             let next = run(&["Fix the login", "\r"]);
             let sent: Vec<_> = next
                 .requests
@@ -1782,7 +1894,16 @@ mod tests {
             (1_000, Event::bytes(b"ause it is clearer")),
             (2_000, Event::bytes(b"\r")),
         ];
-        let sent = play_with(&options, events, 3_000).requests;
+        let path = options.saved.as_deref().unwrap();
+        let draft = || Saved::read(path).unwrap().parts["prompt"]["field"]["text"].clone();
+        assert_eq!(draft(), "next");
+        let restarted = Options {
+            restart: Some(Saved::restart_name()),
+            ..options.clone()
+        };
+        let sent = play_with(&restarted, events, 3_000).requests;
+        assert_eq!(draft(), "next");
+        assert!(!sent.iter().any(|r| matches!(r, HomeRequest::Start { .. })));
         let answer = |r: &HomeRequest| {
             matches!(r, HomeRequest::Answer { given: Given::Text(text), .. }
                 if text == "Because it is clearer")

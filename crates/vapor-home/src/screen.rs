@@ -154,6 +154,7 @@ struct Look {
 /// Words in the place of the choice line.
 #[derive(Debug)]
 struct Said {
+    key: &'static str,
     words: String,
     /// The next key takes them away, but not before this time.
     until: u64,
@@ -201,6 +202,8 @@ pub struct Screen {
     tapped: Option<(u64, Hit)>,
     /// Until then, events of the daemon wait here.
     still_until: u64,
+    last_key: u64,
+    searching: bool,
     held: VecDeque<FromDaemon>,
     /// A change went missing. Later ones don't fit until the feed starts again.
     missed: bool,
@@ -283,6 +286,8 @@ impl Screen {
             pressed: None,
             tapped: None,
             still_until: 0,
+            last_key: 0,
+            searching: false,
             held: VecDeque::new(),
             missed: false,
             asked: HashMap::new(),
@@ -378,22 +383,22 @@ impl Screen {
         parts
     }
 
-    fn paste_stopped(&self) -> bool {
+    pub(crate) fn paste_stopped(&self) -> bool {
         self.paste_notice.as_ref().is_some_and(|n| n.stopped)
     }
 
-    /// The search and folder fields last only while they are open. Let the
-    /// person leave them before handing the terminal to the new program.
-    pub(crate) fn can_restart(&self) -> bool {
-        !self.paste_stopped()
-            && match self.focus {
-                Which::Sessions => !self.parts[Which::Sessions as usize].open(),
-                Which::Prompt if self.board => !self
-                    .lines(Which::Prompt)
-                    .iter()
-                    .any(|l| l.key == "folder" && l.cursor.is_some()),
-                _ => true,
-            }
+    /// A restart loses these fields. Allow a minute after the last key to
+    /// finish using them, since the old feed has already stopped.
+    pub(crate) fn restart_at(&self) -> u64 {
+        let editing = match self.focus {
+            Which::Sessions => self.searching && self.parts[Which::Sessions as usize].open(),
+            Which::Prompt if self.board => self
+                .lines(Which::Prompt)
+                .iter()
+                .any(|l| l.key == "folder" && l.cursor.is_some()),
+            _ => false,
+        };
+        if editing { self.last_key + 60_000 } else { 0 }
     }
 
     pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
@@ -569,8 +574,17 @@ impl Screen {
             self.scroll = Scroll::default();
         }
         let (mut stack, mut foot) = self.stack(None);
+        // A late refusal brings back the answer without taking rows from
+        // the prompt. A list the person opened still gets the whole column.
+        let returned = open == Some(Which::Queue)
+            && self.focus != Which::Queue
+            && stack.parts[Which::Queue as usize - 1]
+                .1
+                .first()
+                .is_some_and(|line| line.key == queue::FINISHED);
         self.alone = false;
         if let Some(which) = open
+            && !returned
             && !self.fits(&mut stack, which, foot)
         {
             let list = stack.parts.swap_remove(which as usize - 1);
@@ -675,6 +689,11 @@ impl Screen {
                 tap: (key == END_PASTE).then(|| crate::view::Tap(END_PASTE.into())),
                 ..Line::new(key, vec![Piece::new(tone, row)])
             }));
+            if key == queue::FINISHED
+                && let Some(last) = words.last_mut()
+            {
+                last.asks = true;
+            }
         };
         if let Some(notice) = &self.paste_notice {
             let words = if notice.stopped {
@@ -684,7 +703,7 @@ impl Screen {
             };
             say(END_PASTE, Tone::Text, words);
         } else if let Some(said) = &self.said {
-            say(CHOICE, Tone::Text, &said.words);
+            say(said.key, Tone::Text, &said.words);
         }
         // Before the daemon ever ran, setup says what to do about it.
         let setup = !self.known && !self.lines(Which::Setup).is_empty();
@@ -1060,6 +1079,9 @@ impl Screen {
         more: &mut std::iter::Peekable<impl Iterator<Item = Input>>,
     ) {
         self.ms = ms;
+        if matches!(input, Input::Key(_) | Input::Paste(_) | Input::Tap { .. }) {
+            self.last_key = arrived;
+        }
         self.tell_in_view(arrived);
         // Keys that arrive together each act on what the one before them did.
         self.prepare();
@@ -1178,7 +1200,7 @@ impl Screen {
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
-        let did = self.offer(which, key);
+        let did = self.offer(which, key, arrived);
         if did != Did::Pass {
             self.move_to(which);
             self.done(which, did);
@@ -1212,7 +1234,7 @@ impl Screen {
                 let search = self.has_tiles() && self.parts[Which::Sessions as usize].open();
                 let search = search.then_some(Which::Sessions);
                 if let Some(open) = self.open_part().or(search) {
-                    let did = self.offer(open, key);
+                    let did = self.offer(open, key, arrived);
                     self.done(open, did);
                 }
             }
@@ -1220,7 +1242,7 @@ impl Screen {
                 if self.focus != Which::Prompt && which == self.focus =>
             {
                 self.move_to(Which::Prompt);
-                let did = self.offer(Which::Prompt, key);
+                let did = self.offer(Which::Prompt, key, arrived);
                 self.done(Which::Prompt, did);
             }
             _ => {}
@@ -1296,12 +1318,42 @@ impl Screen {
         !(scrolled && row.cut.hides()) && self.targets.steady(arrived)
     }
 
-    fn offer(&mut self, which: Which, key: Key) -> Did {
+    fn offer(&mut self, which: Which, key: Key, arrived: u64) -> Did {
         if !(self.known || matches!(which, Which::Prompt | Which::Setup | Which::Queue)) {
             return Did::Pass;
         }
+        if which == Which::Queue && key == Key::plain(Code::Esc) && self.warn_before_close(arrived)
+        {
+            return Did::Done;
+        }
         let cx = self.cx(which);
         self.parts[which as usize].key(key, &self.home, &cx)
+    }
+
+    /// Esc drops the words. If the notice is out of view, repeat it
+    /// under the prompt before letting Esc close the field.
+    fn warn_before_close(&mut self, arrived: u64) -> bool {
+        let mut seen = self.targets.in_view(arrived);
+        if seen.any(|(_, key, _)| key == queue::FINISHED) {
+            return false;
+        }
+        let lines = self.lines(Which::Queue);
+        if lines.first().is_none_or(|row| row.key != queue::FINISHED) {
+            return false;
+        }
+        let mut rows = self
+            .frame
+            .rows
+            .iter()
+            .filter(|row| row.which == Which::Queue);
+        if !rows.any(|row| row.key == queue::FINISHED && row.asks) {
+            self.said = Some(Said {
+                key: queue::FINISHED,
+                words: queue::NOTICE.into(),
+                until: 0,
+            });
+        }
+        true
     }
 
     fn paste(&mut self, text: &str) {
@@ -1407,9 +1459,9 @@ impl Screen {
             // Moving the highlight alone leaves the list open. The first Esc can
             // clear a search or go back from a question about a login.
             let esc = Key::plain(Code::Esc);
-            self.offer(open, esc);
+            self.offer(open, esc, arrived);
             if self.parts[open as usize].open() {
-                self.offer(open, esc);
+                self.offer(open, esc, arrived);
             }
         }
         self.move_to(hit.which);
@@ -1436,11 +1488,11 @@ impl Screen {
     pub fn daemon(&mut self, from: FromDaemon, ms: u64) {
         self.ms = ms;
         match from {
-            FromDaemon::Reply(number, reply) => self.reply(number, reply),
-            other => {
-                self.held.push_back(other);
+            FromDaemon::Event(_) | FromDaemon::Offline { .. } => {
+                self.held.push_back(from);
                 self.settle(ms);
             }
+            other => self.receive(other, ms),
         }
     }
 
@@ -1464,31 +1516,43 @@ impl Screen {
             } else {
                 (self.by_daemon, self.stale) = (true, true);
             }
-            match event {
-                FromDaemon::Offline { words, stuck } => {
-                    let waits = match self.away.take() {
-                        Some(away) => away.say_at,
-                        None => Some(ms + PATIENCE),
-                    };
-                    let say_at = waits.filter(|_| !stuck);
-                    self.away = Some(Away {
-                        words,
-                        stuck,
-                        say_at,
-                    });
-                }
-                FromDaemon::Restart => self.effects.push(Effect::End(Exit::Restart)),
-                FromDaemon::Event(event) => {
-                    self.away = None;
-                    self.change(event);
-                }
-                FromDaemon::Reply(number, reply) => self.reply(number, reply),
-            }
+            self.receive(event, ms);
         }
         if let Some(away) = &mut self.away
             && away.say_at.take_if(|at| ms >= *at).is_some()
         {
             (self.by_daemon, self.stale) = (true, true);
+        }
+    }
+
+    fn receive(&mut self, event: FromDaemon, ms: u64) {
+        match event {
+            FromDaemon::Offline { words, stuck } => {
+                let waits = match self.away.take() {
+                    Some(away) => away.say_at,
+                    None => Some(ms + PATIENCE),
+                };
+                let say_at = waits.filter(|_| !stuck);
+                self.away = Some(Away {
+                    words,
+                    stuck,
+                    say_at,
+                });
+            }
+            FromDaemon::Restart => {
+                // The feed has stopped trying. Clear even a notice still waiting
+                // for the person to stop typing.
+                self.held
+                    .retain(|e| !matches!(e, FromDaemon::Offline { .. }));
+                self.away = None;
+                (self.by_daemon, self.stale) = (true, true);
+                self.effects.push(Effect::End(Exit::Restart));
+            }
+            FromDaemon::Event(event) => {
+                self.away = None;
+                self.change(event);
+            }
+            FromDaemon::Reply(number, reply) => self.reply(number, reply),
         }
     }
 
@@ -1585,11 +1649,13 @@ impl Screen {
         if let HomeRequest::Open { from, .. } = &mut request {
             *from = from.take().or_else(|| self.block.clone());
         }
-        let find = |r: &HomeRequest| matches!(r, HomeRequest::FindClosed { .. });
-        if find(&request) {
+        if let HomeRequest::FindClosed { words } = &request {
+            // Both the list and the wide search ask again when the field clears.
+            self.searching = !words.is_empty();
             // Only the newest search still matters.
-            self.asked
-                .retain(|_, a| !(a.part == part && find(&a.request)));
+            self.asked.retain(|_, a| {
+                !(a.part == part && matches!(a.request, HomeRequest::FindClosed { .. }))
+            });
         }
         if let HomeRequest::Start { key, choice, .. } = &request {
             // The daemon uses the prompt's key as the session ID. The feed can arrive
@@ -1610,7 +1676,11 @@ impl Screen {
     }
 
     fn say(&mut self, words: String, until: u64) {
-        self.said = Some(Said { words, until });
+        self.said = Some(Said {
+            key: CHOICE,
+            words,
+            until,
+        });
     }
 
     fn hush(&mut self) {
