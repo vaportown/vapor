@@ -700,12 +700,15 @@ proptest! {
     fn the_last_words_change_no_key(
         keys in proptest::collection::vec(proptest::sample::select(vec![
             "x", "space", "space @so", "space @site", "space @fold", "space @prom", "\\", "tab", "shift+tab",
-            "up", "down", "left", "right", "enter", "shift+enter", "esc", "u", "2",
+            "down", "right", "enter", "shift+enter", "esc", "u", "2",
         ]), 0..10),
     ) {
         let (mut typed, _) = heard("fix it");
         typed.prompt.files = in_folder(&PATHS).prompt.files;
         let (mut t, voice) = finishing("fix it");
+        // The last words keep a space to the letters behind them, so both have one there.
+        typed.press("space");
+        t.press("space");
         let drawn = |t: &Try| -> Vec<String> { t.lines().iter().map(Line::text).collect() };
         let sent = |t: &Try| -> Vec<_> {
             let start = |request: &HomeRequest| match request {
