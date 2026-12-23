@@ -53,14 +53,18 @@ impl Cluster {
                     | '\u{1f000}'..='\u{1faff}'
             )
         };
-        let own = ch.width().unwrap_or(1).min(2);
+        let own = match ch {
+            // The sign for bytes that are no text comes after a single byte, too.
+            '\0'..='\x7f' | '\u{fffd}' => 1,
+            _ => by_table(|| ch.width().unwrap_or(1)).min(2),
+        };
         let joined = std::mem::replace(&mut self.joiner, ch == '\u{200d}') && emoji(ch);
         let more = match self.base {
             // Joined emoji are drawn as one.
             Some(base) if joined && self.columns == 2 && emoji(base) => Some(0),
             // The selector makes an emoji of a sign, and a skin tone colors the emoji before it.
             Some(base) if matches!(ch, '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}') => {
-                let both = String::from_iter([base, ch]).width();
+                let both = by_table(|| String::from_iter([base, ch]).width());
                 (both <= 2).then(|| both.saturating_sub(self.columns))
             }
             Some(_) if own == 0 => Some(0),
@@ -83,6 +87,18 @@ impl Cluster {
     }
 }
 
+/// What Unicode's tables say about a width.
+#[cfg(not(kani))]
+fn by_table(width: impl FnOnce() -> usize) -> usize {
+    width()
+}
+
+/// The verifier can't follow the tables, and the proofs hold for any answer.
+#[cfg(kani)]
+fn by_table(_: impl FnOnce() -> usize) -> usize {
+    kani::any()
+}
+
 /// How many columns more or fewer than here a program can give to `ch`. It can have no width by
 /// itself, belong to a script whose letters and marks join in many ways, or be a newer emoji
 /// than some programs know.
@@ -91,15 +107,25 @@ const fn slack(ch: char) -> usize {
         0x2E3A..=0x2E3B | 0x302E..=0x302F | 0x3164 => 3,
         0x80..=0x9F
         | 0xAD
-        | 0x600..=0x605
-        | 0x61C
-        | 0x6DD
+        | 0x483..=0x489
+        | 0x591..=0x5C7
+        | 0x600..=0x61C
+        | 0x64B..=0x65F
+        | 0x670
+        | 0x6D6..=0x6ED
         | 0x70F
+        | 0x711
+        | 0x730..=0x74A
+        | 0x7A6..=0x7B0
+        | 0x7EB..=0x7F3
+        | 0x816..=0x85B
         | 0x870..=0xDFF
-        | 0xE33
-        | 0xEB3
+        | 0xE31..=0xE3A
+        | 0xE47..=0xE4E
+        | 0xEB1..=0xEBC
+        | 0xEC8..=0xECE
         | 0xF00..=0x109F
-        | 0x1160..=0x11FF
+        | 0x115F..=0x11FF
         | 0x1700..=0x1CFF
         | 0x2028..=0x202E
         | 0x2060..=0x206F
@@ -113,6 +139,7 @@ const fn slack(ch: char) -> usize {
         | 0xA800..=0xABFF
         | 0xD7B0..=0xD7FF
         | 0xE000..=0xF8FF
+        | 0xFDFD
         | 0xFE00..=0xFE0E
         | 0xFEFF
         | 0xFF9E..=0xFFA0
@@ -636,6 +663,9 @@ mod tests {
             ("\u{ad}", 0),
             ("\u{301}", 0),
             ("क\u{94d}ष", 2),
+            ("ก\u{e48}", 1),
+            ("ש\u{5c1}", 1),
+            ("س\u{651}", 1),
             ("❤\u{200d}🔥", 3),
             ("⌚\u{fe0e}", 2),
             ("\u{17d8}", 2),
