@@ -219,7 +219,7 @@ impl Prompt {
             return;
         }
         self.came_from = Some(shell.clone());
-        if self.field.is_empty() {
+        if self.field.is_empty() && !matches!(self.under, Under::Folders(..)) {
             // The choice line shows the folder, so nothing else may stand in its place.
             self.leave();
             self.pick.folder = Some(shell.folder.clone());
@@ -576,7 +576,9 @@ impl Prompt {
         match key.code {
             Code::Esc => self.under = Under::back_to(board.take()),
             Code::Enter | Code::Tab => {
-                if let Some(path) = folders.chosen(home, me) {
+                if ready(home)
+                    && let Some(path) = folders.chosen(home, me)
+                {
                     self.choose(&Word::Folder(path), home);
                 }
             }
@@ -614,8 +616,20 @@ impl Part for Prompt {
             ..*cx
         };
         let mut lines = self.field.lines("prompt", HINT, &field);
-        if !ready(home) && self.said.is_none() {
-            return lines;
+        if !ready(home) {
+            if let Under::Folders(folders, _) = &self.under {
+                // The screen puts everything after the choice in the scrollable list.
+                lines.extend(
+                    self.news(cx)
+                        .unwrap_or_else(|| vec![Line::new(CHOICE, vec![])]),
+                );
+                lines.push(Line::blank());
+                lines.extend(folders.field_lines(cx));
+                return lines;
+            }
+            if self.said.is_none() {
+                return lines;
+            }
         }
         // On a phone, the rows of the board need the space more.
         if !cx.narrow() || matches!(self.under, Under::Nothing) {
@@ -727,9 +741,12 @@ impl Part for Prompt {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
-        // Without a login only the text is drawn, and what nobody sees must not take the keys.
+        // The choices go away with the last login, but the person may still be typing a path.
         if !ready(home) {
-            self.under = Under::Nothing;
+            match &mut self.under {
+                Under::Folders(_, board) => *board = None,
+                _ => self.under = Under::Nothing,
+            }
         }
         if let Some(shell) = &home.choices.typed {
             self.come_from(shell);
@@ -1842,7 +1859,7 @@ Claude A   1 session                    resets Mon 7pm   71%
 
     #[test]
     fn nothing_takes_the_keys_unseen_once_the_last_login_is_gone() {
-        for open in ["tab", "@s", "@folder enter"] {
+        for open in ["tab", "@s"] {
             let mut t = Try::new();
             t.press(open);
             assert!(!matches!(t.prompt.under, Under::Nothing), "{open}");
@@ -1858,6 +1875,68 @@ Claude A   1 session                    resets Mon 7pm   71%
             assert!(t.text().ends_with(" @folder"), "{open}");
             let lines = t.prompt.lines(&t.home, &t.cx);
             assert!(lines.len() == 1 && lines[0].cursor.is_some(), "{open}");
+        }
+    }
+
+    // [screen.letters] [prompt.choice]
+    #[test]
+    fn an_open_folder_field_keeps_the_cursor_when_the_shell_or_logins_change() {
+        for before in ["", "/src"] {
+            let mut t = Try::empty();
+            if before.is_empty() {
+                t.press("@folder enter");
+            } else {
+                t.press("tab");
+                t.tap("Other…");
+            }
+            t.press(before);
+            t.typed_in(SITE, 1);
+            assert_eq!(folder(&t), API);
+            t.home = first_run();
+            t.prompt.changed(&t.home, &t.cx);
+            for late in [Hit::Board, Hit::Folders] {
+                t.prompt.tap(&Tap(late.tap()), &t.home, &t.cx);
+            }
+            let lines = t.prompt.lines(&t.home, &t.cx);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.key == "folder" && l.cursor.is_some())
+            );
+            t.paste("/example");
+            t.press("s enter");
+            let lines = t.prompt.lines(&t.home, &t.cx);
+            let field = lines.iter().find(|l| l.cursor.is_some()).unwrap();
+            assert_eq!(field.key, "folder");
+            assert_eq!(field.text(), format!("{before}/examples"));
+            assert_eq!(t.text(), "");
+            assert!(t.sent.is_empty());
+            t.press("esc");
+            assert!(t.prompt.free());
+        }
+    }
+
+    // [prompt.names] [prompt.mission]
+    #[test]
+    fn a_name_and_a_mission_brief_keep_their_text_across_setup() {
+        for (typed, before) in [
+            ("@s", "@s"),
+            ("@mission space", ""),
+            ("@mission space fix", "fix"),
+        ] {
+            let mut t = Try::empty();
+            t.press(typed);
+            t.home = first_run();
+            t.prompt.changed(&t.home, &t.cx);
+            assert!(t.prompt.lines(&t.home, &t.cx)[0].cursor.is_some());
+            t.paste("more");
+            t.home = sample();
+            t.prompt.changed(&t.home, &t.cx);
+            assert_eq!(t.text(), format!("{before}more"));
+            if typed.starts_with("@mission") {
+                assert!(t.line().starts_with("Mission"));
+            }
+            assert!(t.sent.is_empty());
         }
     }
 

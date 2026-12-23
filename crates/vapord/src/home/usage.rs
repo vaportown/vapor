@@ -147,7 +147,7 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
     let (writer, id, usage) = (state.clone(), id.clone(), usage.clone());
     let keep = move || {
         let db = writer.vapor_store().map_err(|e| e.to_string())?;
-        db.keep_usage_reading(&id, &usage)
+        db.keep_usage_reading(&id, &usage, DaemonState::now_secs())
     };
     if let Ok(Err(error)) = crate::blocking::run(keep).await {
         eprintln!("vapord: could not save a usage reading: {error}");
@@ -159,22 +159,42 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
 pub(crate) fn read(state: &DaemonState) -> Usage {
     let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
     let same_client = notes.same_client();
-    let facts = state.logins_now(now).map(|rows| Facts {
-        rows,
-        trouble: state.usage_trouble().all(),
-        banked: lock(&notes.banked).clone(),
-        changed: changes(state),
-        claims: state.auto_claim_flag().load(Ordering::Relaxed),
-        reserve: crate::missions::any_active(state),
-        same_client,
+    let facts = state.logins_now(now).map(|mut rows| {
+        let latest = vapor_store::usage_readings::latest_reading_time(now);
+        for row in &mut rows {
+            if row
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.observed_at_secs > latest)
+            {
+                row.usage = None;
+            }
+        }
+        let banked = lock(&notes.banked).clone();
+        let journal = state.state_path().filter(|_| !banked.is_empty()).map(|_| {
+            let path = state.state_dir().join("codex-resets.json");
+            let modified = path.metadata().and_then(|m| m.modified()).ok();
+            (path, modified)
+        });
+        Facts {
+            rows,
+            trouble: state.usage_trouble().all(),
+            banked,
+            journal,
+            changed: changes(state),
+            claims: state.auto_claim_flag().load(Ordering::Relaxed),
+            reserve: crate::missions::any_active(state),
+            same_client,
+        }
     });
     let minute = now / 60;
     let mut shown = lock(&notes.shown);
-    let last = match (shown.take(), facts) {
+    let previous = shown.take().filter(|last| last.minute <= minute);
+    let last = match (previous, facts) {
         (Some(last), Some(facts)) if last.facts == facts && last.minute == minute => last,
         (last, Some(facts)) => {
             let db = state.vapor_store().map_err(|e| e.to_string());
-            let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK)));
+            let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK), now));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
             let said = last.as_ref().map(|last| last.usage.outlook);
             usage.outlook = steady(said, usage.outlook, now);
@@ -418,6 +438,46 @@ mod tests {
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
         room_for_manager(rows, &HostId("here".into()), &avoid, NOW)
+    }
+
+    // Finding 2. [usage.forecast]
+    #[tokio::test]
+    async fn the_forecast_cannot_spend_a_second_reset_on_the_restored_week() {
+        let dir = crate::TempDir::new("vapord-usage-reset");
+        let state = start(&dir);
+        state.set_auto_claim_reset(true);
+        let noon = DaemonState::now_secs();
+        let tomorrow = noon + 86_400;
+        let mut row = login("codex:a", 0, 0);
+        let usage = row.usage.as_mut().unwrap();
+        usage.earned_reset_available = true;
+        usage.observed_at_secs = noon - 3 * 3_600;
+        let week = usage.weekly.as_mut().unwrap();
+        week.resets_at_secs = Some(tomorrow);
+        week.used = BasisPoints::from_percent(97);
+        keep_reading(&state, &row.id, usage).await;
+        usage.observed_at_secs = noon;
+        usage.weekly.as_mut().unwrap().used = BasisPoints::FULL;
+        state.usage_notes().bank(
+            &row.id,
+            Banked {
+                ends: vec![Some(tomorrow + 86_400)],
+                by_vapor: true,
+            },
+        );
+        let claim = noon - 7 * 3_600;
+        let journal = serde_json::json!({"entries": [{
+            "account_id": row.id.0, "credit_id": "first", "idempotency_key": "test",
+            "status": "restored", "outcome": "reset", "created_at_secs": claim,
+            "updated_at_secs": claim, "restored_until_secs": tomorrow
+        }]});
+        std::fs::write(dir.join("codex-resets.json"), journal.to_string()).unwrap();
+        state.upsert_account(row).await.unwrap();
+        let usage = read(&state);
+        assert_eq!(usage.logins[0].to_claim, 1);
+        assert!(!usage.logins[0].claims_itself);
+        assert!(matches!(usage.outlook, Outlook::Empty { resets: Some(at), .. } if at == tomorrow));
+        assert_eq!(usage.curve.unwrap().ahead[0], 0);
     }
 
     #[tokio::test]

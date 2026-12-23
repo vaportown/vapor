@@ -895,13 +895,18 @@ impl Folders {
         }
     }
 
-    pub(crate) fn lines(&self, home: &Home, cx: &Cx, me: Option<&str>) -> Vec<Line> {
+    pub(crate) fn field_lines(&self, cx: &Cx) -> Vec<Line> {
         let one = Cx { rows: 1, ..*cx };
         let mut lines = self.field.lines("folder", "Find or type a folder", &one);
         for line in &mut lines {
             // The prompt's field would take this tap for its own.
             line.tap = None;
         }
+        lines
+    }
+
+    pub(crate) fn lines(&self, home: &Home, cx: &Cx, me: Option<&str>) -> Vec<Line> {
+        let mut lines = self.field_lines(cx);
         lines.push(Line::blank());
         let all = self.matches(home, me);
         for i in shown(self.at, all.len(), cx) {
