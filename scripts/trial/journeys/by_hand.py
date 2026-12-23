@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""Sessions that somebody starts by hand, with `vapor claude` typed in a pane of their own."""
+"""Sessions that somebody starts by hand, with `vapor claude` typed in a pane or in another terminal."""
 import time
 
 from home import MAC, Miss, comes, until
@@ -203,6 +203,50 @@ def second_window(home):
     wrong.tries("in the list", until, lambda: None not in listed(me, "Garden", "Water the beds", "1 done"), lambda: f"{listed(me, 'Garden', 'Water the beds', '1 done')}")
     me.picture("list")
     opens(home, me, wrong, "Water the beds", place, "Done.")
+    home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
+
+
+@journey("sessions.count", "sessions.open", limit=200)
+def another_terminal(home):
+    """In a terminal that isn't Rex's, the same commands open in Rex. With `--here` they stay there."""
+    home.plan(**{"Sort the shelves": [["work", 1], ["say", "They are sorted."]], "Weigh the parcels": [["work", 1], ["say", "They are light."]]})
+    me, wrong = begin(home, "claude")
+    app = home.app
+    place = tab(home, "Books")
+    # An editor that was started from a pane hands Rex's variables to its own terminal, under another name.
+    elsewhere = "TERM_PROGRAM=vscode vapor"
+
+    types(home, f"""{elsewhere} claude --append-system-prompt "it's \\$HOME; all" 'Sort the shelves'""")
+    first = until(lambda: next(iter(home.clients()), None), lambda: f"it doesn't start: {app.text()[-300:]!r}")
+    home.say("runs", first["args"])
+    if "it's $HOME; all" not in first["args"]:
+        wrong.append(f"the client gets other words: {first['args']}")
+    wrong.tries("Rex shows it", home.front, "They are sorted.")
+    if app.front_tab() == place:
+        wrong.append("it runs in the terminal in which it was typed")
+    wrong.tries("in the list", until, lambda: None not in listed(me, "Sessions", "Sort the shelves", "1 done"),
+                lambda: f"{listed(me, 'Sessions', 'Sort the shelves', '1 done')}")
+    me.picture("list")
+    app.show(*place)
+    wrong.tries("one line", until, lambda: "in Rex" in app.text(), lambda: f"the terminal says {app.text()[-300:]!r}")
+    wrong.tries("its shell is back", ready, app)
+    home.picture("one-line", app.text())
+
+    types(home, elsewhere)
+    wrong.tries("Rex shows the screen", home.front, "Describe the work")
+    app.show(*place)
+    wrong.tries("its shell is back again", ready, app)
+
+    types(home, f"{elsewhere} claude --here 'Weigh the parcels'")
+    wrong.tries("it stays here", home.front, "They are light.")
+    if app.front_tab() != place:
+        wrong.append(f"with --here, {app.front_tab()} is in front and not {place}")
+    here = [c["args"] for c in home.clients() if "Weigh the parcels" in " ".join(c["args"])]
+    if len(here) != 1 or "--here" in here[0]:
+        wrong.append(f"the client gets {here}")
+    wrong.tries("outside Rex", until, lambda: "outside rex" in me.text().lower(), "the list doesn't name it")
+    me.picture("here")
+    tree(home)
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
 
