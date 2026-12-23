@@ -1003,7 +1003,8 @@ mod tests {
         (Voice::with(Some(Box::new(program)), wake, limits), looks)
     }
 
-    /// Nothing below waits this long, unless something is broken.
+    /// Nothing below waits this long, unless something is broken. Then a program that should
+    /// have ended by itself is still there, because nobody kills it.
     fn patient() -> Limits {
         let long = Duration::from_secs(20);
         Limits {
@@ -1011,7 +1012,7 @@ mod tests {
             speaks: long,
             finishes: long,
             silence: long,
-            ends: long,
+            ends: long * 100,
             leaves: long,
         }
     }
@@ -1077,8 +1078,8 @@ mod tests {
 
     #[test]
     fn no_program_stays_when_the_screen_closes_or_escape_comes() {
-        // It ends as the real one does, when its input closes.
-        let script = format!("{LISTENS}{NUMBER}exec cat >/dev/null");
+        // It ends as the real one does, when its input closes. Only then its output closes too.
+        let script = format!("{LISTENS}{NUMBER}exec cat");
         let (voice, looks) = stand_in(&script, patient());
         voice.start();
         let number = until(&voice, &looks, |now| !now.draft.is_empty()).draft;
@@ -1152,7 +1153,7 @@ mod tests {
             );
         }
         // Between rubbish, a line that means something still counts.
-        let long = format!("head -c 200000 /dev/zero; echo; {LISTENS}exec cat >/dev/null");
+        let long = format!("head -c 200000 /dev/zero; echo; {LISTENS}exec cat");
         let (voice, looks) = stand_in(&long, patient());
         voice.start();
         until(&voice, &looks, |now| now.state == State::Listening);
