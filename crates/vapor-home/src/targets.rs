@@ -967,7 +967,7 @@ mod tests {
     // [queue.show-all]
     #[test]
     fn an_answer_waits_until_the_preview_has_shown_the_whole_request() {
-        let beside = |rows| {
+        let beside = |rows: u16| {
             let mut short = answers();
             short[0].more = true;
             let mut frame = frame(60, short);
