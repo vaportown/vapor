@@ -30,8 +30,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use vapor_core::approval::{
     ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, OversightLevel, Verdict,
-    fast_allow_for_oversight, hard_floor_with, has_hidden_text, judge_prompt, oversight_for_model,
-    redact_secrets,
+    fast_allow_for_oversight, hard_floor_with, has_hidden_text, judge_prompt_with_branch,
+    oversight_for_model, redact_secrets,
 };
 use vapor_events::Trust;
 use vapor_proto::{
@@ -493,6 +493,12 @@ pub(crate) fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_owned())
 }
 
+// A hook may run in another checkout, even inside the session workspace.
+fn hook_prompt(context: &ApprovalContext<'_>, effective_cwd: &str) -> String {
+    let branch = checked_out_branch(std::path::Path::new(effective_cwd));
+    judge_prompt_with_branch(context, branch.as_deref())
+}
+
 fn ask_response(
     rationale: impl Into<String>,
     judge: Option<vapor_proto::ApprovalJudge>,
@@ -829,24 +835,16 @@ async fn review_hook(
         .saturating_mul(1_000_000)
         .saturating_add(HOOK_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000);
     let approval_id = format!("{wrapper_session}/{seq}");
-    let effective_branch = checked_out_branch(std::path::Path::new(&effective_cwd));
     let disk = vapor_providers::links::Disk::default();
     let effective_facts = FloorFacts {
         cwd: &effective_cwd,
         home: home_str,
-        branch: effective_branch.as_deref(),
+        branch: None,
         links: Some(&disk),
-    };
-    let task_branch = if effective_cwd == task_cwd {
-        effective_branch.clone()
-    } else {
-        checked_out_branch(std::path::Path::new(task_cwd))
     };
     let task_facts = FloorFacts {
         cwd: task_cwd,
-        home: home_str,
-        branch: task_branch.as_deref(),
-        links: Some(&disk),
+        ..effective_facts
     };
 
     // 1. Hard safety floor against both the authorized session workspace (`task_cwd`,
@@ -921,15 +919,18 @@ async fn review_hook(
         (None, Some(input)) => Some(input.to_owned()),
         (None, None) => None,
     };
-    let prompt = judge_prompt(&ApprovalContext {
-        client: req.provider.as_str(),
-        kind,
-        request: &effective_request,
-        client_reason: req.reason.as_deref(),
-        cwd: task_cwd,
-        task: task_desc.as_deref(),
-        screen_tail: "",
-    });
+    let prompt = hook_prompt(
+        &ApprovalContext {
+            client: req.provider.as_str(),
+            kind,
+            request: &effective_request,
+            client_reason: req.reason.as_deref(),
+            cwd: task_cwd,
+            task: task_desc.as_deref(),
+            screen_tail: "",
+        },
+        &effective_cwd,
+    );
     let accounts = state.accounts().await;
     let config = settings.judges.effective_for(oversight);
     let ticket = {
@@ -1001,6 +1002,30 @@ mod tests {
             requested_at_secs: n,
             decided_at_secs: None,
         }
+    }
+
+    #[test]
+    fn an_implicit_push_uses_the_checkout_where_the_hook_runs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let nested = workspace.path().join("nested");
+        for (dir, branch) in [(workspace.path(), "main"), (nested.as_path(), "topic")] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(".git/HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+        }
+        let context = ApprovalContext {
+            client: "antigravity",
+            kind: ApprovalActionKind::Command,
+            request: "git push",
+            client_reason: None,
+            cwd: workspace.path().to_str().unwrap(),
+            task: None,
+            screen_tail: "",
+        };
+        let prompt = hook_prompt(&context, nested.to_str().unwrap());
+        let data: serde_json::Value =
+            serde_json::from_str(prompt.split_once("DATA:\n").unwrap().1).unwrap();
+        assert_eq!(data["checked_out_branch"], "topic");
+        assert_eq!(data["cwd"], context.cwd);
     }
 
     #[test]

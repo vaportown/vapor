@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use vapor_core::approval::{
     ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, OversightLevel, ReadingDecision, Verdict,
-    check_reading, hard_floor_with, judge_prompt, redact_secrets,
+    check_reading, hard_floor_with, judge_prompt_with_branch, redact_secrets,
 };
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
@@ -369,8 +369,7 @@ pub struct SessionFacts {
 }
 
 /// The branch checked out in the repository holding `folder`, read from its `HEAD`. `None`
-/// outside a repository, on a detached `HEAD`, or when `HEAD` cannot be read: the floor
-/// then treats a force push with no branch named as aimed at a default branch.
+/// outside a repository, on a detached `HEAD`, or when `HEAD` cannot be read.
 pub fn checked_out_branch(folder: &Path) -> Option<String> {
     // The nearest `.git`, even a broken link: a repository Vapor cannot read is not its
     // parent's.
@@ -1823,18 +1822,21 @@ impl Pending {
                 self.phase = Phase::Approving;
                 return None;
             }
-            readings::Decision::Review => {
+            readings::Decision::Review(branch) => {
                 let tail = redact_secrets(&screen_tail());
                 let task = facts.task.as_deref().map(redact_secrets);
-                let prompt = judge_prompt(&ApprovalContext {
-                    client: record.provider.as_str(),
-                    kind: record.kind,
-                    request: &record.summary,
-                    client_reason: record.client_reason.as_deref(),
-                    cwd: &facts.cwd,
-                    task: task.as_deref(),
-                    screen_tail: &tail,
-                });
+                let prompt = judge_prompt_with_branch(
+                    &ApprovalContext {
+                        client: record.provider.as_str(),
+                        kind: record.kind,
+                        request: &record.summary,
+                        client_reason: record.client_reason.as_deref(),
+                        cwd: &facts.cwd,
+                        task: task.as_deref(),
+                        screen_tail: &tail,
+                    },
+                    branch.as_deref(),
+                );
                 self.phase = Phase::Judging;
                 return Some((record.approval_id.clone(), prompt));
             }
@@ -5240,6 +5242,48 @@ mod tests {
                 .unwrap()
                 .starts_with("No judge could decide")
         );
+    }
+
+    #[test]
+    fn only_ordinary_pushes_reach_the_judge_with_the_checked_out_branch() {
+        let repo = tempfile::tempdir().unwrap();
+        let dot_git = repo.path().join(".git");
+        std::fs::create_dir(&dot_git).unwrap();
+        for branch in ["feature/x", "main"] {
+            std::fs::write(dot_git.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+            for long in [false, true] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                rig.facts.cwd = repo.path().to_string_lossy().into_owned();
+                let mut menu = request("git push", 0);
+                let step = if long {
+                    menu.provider = VtProvider::Codex;
+                    menu.readings = vec![menu.summary.clone(); 65];
+                    assert!(rig.checked_at(0, Some(&menu), None).judge.is_none());
+                    rig.approver.checks.finish();
+                    rig.checked_at(30, Some(&menu), None)
+                } else {
+                    rig.at(0, Some(&menu), None)
+                };
+                let (_, prompt) = step.judge.unwrap();
+                let data: serde_json::Value =
+                    serde_json::from_str(prompt.split_once("DATA:\n").unwrap().1).unwrap();
+                assert_eq!(data["checked_out_branch"], branch);
+                assert_eq!(data["request"], "git push");
+            }
+        }
+        for line in [
+            "git push --force-with-lease origin topic",
+            "git push origin +topic",
+            "git push origin :refs/tags/v1",
+        ] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let menu = request(line, 0);
+            let first = rig.at(0, Some(&menu), None);
+            assert!(first.judge.is_none() && first.keys.is_none(), "{line}");
+            approve(&mut rig, &first.records[0].approval_id);
+            assert!(rig.at(100, Some(&menu), None).keys.is_none());
+            assert!(rig.approver.waiting_on_person().is_some());
+        }
     }
 
     #[test]
