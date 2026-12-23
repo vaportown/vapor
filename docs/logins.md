@@ -33,7 +33,7 @@ Vapor starts a session there only if you ask for it, or if the client has no oth
 CLAUDE_CONFIG_DIR=~/.claude-work vapor claude
 ```
 
-The session runs in the terminal where you type the command. For Codex, set `CODEX_HOME`. `vapor harness ls` shows the folder of each login.
+The session runs in the terminal where you type the command. For Codex, set `CODEX_HOME`. `vapor harness ls` shows the folder of each login and marks a separate one.
 
 ## What the logins share
 

@@ -2880,6 +2880,9 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
             notes.push(format!("same login as {}", peers.join(", ")));
         }
     }
+    if account.is_separate() {
+        notes.push("separate".into());
+    }
     notes.extend(sign_in_note(account, now));
     if notes.is_empty() {
         String::new()
@@ -4540,6 +4543,9 @@ mod tests {
         .unwrap();
         assert_eq!(row.display_name(), "Work");
         assert_eq!(harness_notes(&row, 10), "");
+        let mut alone = row.clone();
+        alone.set_sharing(vapor_proto::Sharing::Separate);
+        assert_eq!(harness_notes(&alone, 10), "  (separate)");
         row.facets.insert(
             vapor_proto::NATIVE_LOGIN.into(),
             serde_json::json!({
