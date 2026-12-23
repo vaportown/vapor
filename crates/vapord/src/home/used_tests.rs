@@ -513,6 +513,7 @@ fn a_limit_knows_when_each_of_the_seven_days_stops_counting() {
     // The first is over. The last is tomorrow, since somebody set the clock back.
     let days = [(7, 90), (6, 4), (5, 3), (0, 2), (-1, 1)].map(|(ago, fuel)| used(ago, fuel));
     let (sum, week) = fuel(&days, &at, &mut price);
+    let week = week.unwrap();
     assert_eq!(
         sum,
         Some(MissionFuel {
@@ -555,17 +556,22 @@ fn a_mission_without_any_use_has_no_number() {
 #[test]
 fn prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again() {
     let mut bed = Bed::whole();
+    let week = |bed: &Bed| bed.books.shown[&bed.mission.id].week;
     bed.silent = true;
     assert_eq!(bed.fuel(), at_least(0));
     assert_eq!(bed.asked, 1, "Trail doesn't answer, so the rest waits");
+    // Nobody knows yet whether the mission is at its limit, so what held it before still does.
+    assert_eq!(week(&bed), None);
     bed.silent = false;
     assert_eq!(bed.fuel(), exactly(ALL));
+    assert_eq!(week(&bed).map(|week| week.fuel()), Some(ALL));
     let asked = bed.asked;
     assert_eq!(bed.fuel(), exactly(ALL));
     assert_eq!(bed.asked, asked);
     // Yesterday's prices are better than none.
     (bed.now, bed.silent) = (bed.now + DAY + 1, true);
     assert_eq!(bed.fuel(), exactly(ALL));
+    assert_eq!(week(&bed).map(|week| week.fuel()), Some(ALL));
 }
 
 #[test]

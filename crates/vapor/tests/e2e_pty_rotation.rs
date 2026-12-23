@@ -520,6 +520,20 @@ mod unix_e2e {
         frame.replace(samples::FOLDER, &folder.to_string_lossy())
     }
 
+    /// Codex's question in `folder`, a worktree of the repository at `root` or a folder below
+    /// the root. Its answer is for the whole repository.
+    fn codex_repository_question(root: &Path, folder: &Path) -> String {
+        let named = format!("{}\r\n\r\n", folder.display());
+        let frame = codex_folder_question(folder);
+        assert_eq!(frame.matches(&named).count(), 1);
+        let note = "  Note: You’re in a subdirectory of a Git project. Trusting will apply to the \
+                    repository root:";
+        frame.replace(
+            &named,
+            &format!("{named}{note}\r\n  {}\r\n\r\n", root.display()),
+        )
+    }
+
     /// A mock Claude Code that asks `question` the way the real client does: the pointer
     /// starts on "No, exit" and moves only when an arrow key arrives. It records the exact
     /// keys it was sent, then runs `after`.
@@ -1596,6 +1610,10 @@ esac
         antigravity_quota_to_codex(AgyTurn::FullWriter, b"");
     }
 
+    fn real_pty_antigravity_quota_looks_again_at_a_file_it_cannot_read() {
+        antigravity_quota_to_codex(AgyTurn::Unreadable, b"");
+    }
+
     fn real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing() {
         antigravity_quota_to_codex(AgyTurn::LatePreview, b"");
     }
@@ -1703,6 +1721,7 @@ esac
         LongWork,
         RecapOnly,
         Completed,
+        Unreadable,
         ShortAnswer,
         QuotaAfterShortAnswer,
         FullAnswerFirst,
@@ -1793,6 +1812,7 @@ esac
             || matches!(
                 turn,
                 AgyTurn::Completed
+                    | AgyTurn::Unreadable
                     | AgyTurn::LongWork
                     | AgyTurn::SignInExpired
                     | AgyTurn::AccountHeld
@@ -1826,7 +1846,11 @@ esac
         } else {
             r#""private answer""#
         };
-        let quota = if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
+        let unreadable = matches!(turn, AgyTurn::Unreadable);
+        let transcript = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs/transcript.jsonl");
+        let quota = if unreadable {
+            format!("\nchmod 000 '{}'", transcript.display())
+        } else if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
             format!(
                 "\nprintf '{{\"step_index\":2,\"created_at\":\"%s\",\"type\":\"ERROR_MESSAGE\",\"source\":\"SYSTEM\",\"status\":\"DONE\",\"error\":\"quota exceeded\"}}\\n' \"$({STAMP})\" >&3"
             )
@@ -2042,16 +2066,30 @@ perl -MTime::HiRes=sleep -e '
             host: output.clone(),
             cues: [(cue, keys)].into(),
             tx,
-            signal: wait_for_preview.then(|| {
+            signal: (wait_for_preview || unreadable).then(|| {
+                let what = if unreadable {
+                    "conversation file"
+                } else {
+                    "preview"
+                };
                 (
                     vapor_vt::encode_osc_7501(
                         vapor_vt::ProgramStatus::Blocked,
-                        "Waiting for the Antigravity preview before switching",
+                        &format!("Waiting for the Antigravity {what} before switching"),
                     ),
                     signal_fifo(&dir.join("observed.fifo")),
                 )
             }),
         };
+        if unreadable {
+            // The file can be read again once Vapor has said what it waits for.
+            let said = fs::File::open(dir.join("observed.fifo")).unwrap();
+            std::thread::spawn(move || {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = io::BufRead::read_line(&mut io::BufReader::new(said), &mut String::new());
+                let _ = fs::set_permissions(transcript, fs::Permissions::from_mode(0o600));
+            });
+        }
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
@@ -2108,6 +2146,7 @@ perl -MTime::HiRes=sleep -e '
             AgyTurn::Interrupted
             | AgyTurn::RecapOnly
             | AgyTurn::Completed
+            | AgyTurn::Unreadable
             | AgyTurn::ShortAnswer
             | AgyTurn::QuotaAfterShortAnswer
             | AgyTurn::LateHistory => &[],
@@ -5549,7 +5588,12 @@ perl -0777 -MIO::Select -e '
     fn real_pty_answers_the_replacements_folder_question_with_arrow_then_enter() {
         let dir = unique_temp_dir("trust-dialog");
         let cwd = dir.to_string_lossy().into_owned();
-        answers_the_replacements_question(&dir, &cwd, &claude_folder_question(&cwd));
+        answers_the_replacements_question(
+            ProviderKind::Claude,
+            &dir,
+            &cwd,
+            &claude_folder_question(&cwd),
+        );
     }
 
     /// The same when the question is the last thing that the client reports.
@@ -5560,7 +5604,7 @@ perl -0777 -MIO::Select -e '
             "\x1b]7501;state=blocked:app=claude-code:kind=permission:msg=dHJ1c3QgdGhpcyBmb2xkZXI=\x07{}",
             claude_folder_question(&cwd)
         );
-        answers_the_replacements_question(&dir, &cwd, &question);
+        answers_the_replacements_question(ProviderKind::Claude, &dir, &cwd, &question);
     }
 
     /// Below a repository's root Claude Code asks about the repository and names its root.
@@ -5570,7 +5614,12 @@ perl -0777 -MIO::Select -e '
         let (root, below, _) = repository(&dir);
         trusts(&dir.join("cfg-a"), &root);
         let question = claude_repository_question(&root, None);
-        answers_the_replacements_question(&dir, &below.to_string_lossy(), &question);
+        answers_the_replacements_question(
+            ProviderKind::Claude,
+            &dir,
+            &below.to_string_lossy(),
+            &question,
+        );
     }
 
     /// In a worktree the question names the main repository's root, and the worktree too.
@@ -5579,7 +5628,27 @@ perl -0777 -MIO::Select -e '
         let (root, _, tree) = repository(&dir);
         trusts(&dir.join("cfg-a"), &root);
         let question = claude_repository_question(&root, Some(&tree));
-        answers_the_replacements_question(&dir, &tree.to_string_lossy(), &question);
+        answers_the_replacements_question(
+            ProviderKind::Claude,
+            &dir,
+            &tree.to_string_lossy(),
+            &question,
+        );
+    }
+
+    /// The person started Claude Code in a worktree and trusts the repository there. Codex has
+    /// no answer on record, and it asks about the same root.
+    fn real_pty_a_move_to_codex_takes_the_yes_that_claude_code_has() {
+        let dir = unique_temp_dir("trust-other-client");
+        let (root, _, tree) = repository(&dir);
+        trusts(&dir.join("cfg-a"), &root);
+        let question = codex_repository_question(&root, &tree);
+        answers_the_replacements_question(
+            ProviderKind::Codex,
+            &dir,
+            &tree.to_string_lossy(),
+            &question,
+        );
     }
 
     /// Work in the folder is no reason to answer for the repository around it. It can have
@@ -5709,7 +5778,13 @@ perl -0777 -MIO::Select -e '
         assert!(pressed.is_empty(), "{pressed:?}\n{screen}");
     }
 
-    fn answers_the_replacements_question(dir: &Path, cwd: &str, question: &str) {
+    /// A Claude Code session at its limit goes on in `client`, which asks `question` first.
+    fn answers_the_replacements_question(
+        client: ProviderKind,
+        dir: &Path,
+        cwd: &str,
+        question: &str,
+    ) {
         let cfg_a = dir.join("cfg-a");
         let cfg_b = dir.join("cfg-b");
         let handoff_dir = dir.join("handoffs");
@@ -5725,23 +5800,43 @@ perl -0777 -MIO::Select -e '
             ),
         );
 
-        let script_b = dir.join("mock_claude_b_trust.sh");
-        let after = format!(
-            "cat '{}'\n\
-             IFS= read -r line\n\
-             printf \"\\033[2J\\033[HKEYS=%s,%s RECEIVED_HANDOFF: %s\\r\\n\" \"$k1\" \"$k2\" \"$line\"\n\
-             exit 0",
-            frame_file(dir, "idle", samples::CLAUDE_IDLE)
-        );
-        write_executable_script(&script_b, &folder_question_script(dir, question, &after));
+        let script_b = dir.join("mock_client_b_trust.sh");
+        let (body, keys) = if client == ProviderKind::Codex {
+            // Its pointer opens on the yes, so Enter alone answers.
+            let idle = frame_file(dir, "idle", samples::CODEX_IDLE);
+            let body = format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+                 key=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n{}\n\
+                 printf \"\\033[2J\\033[HKEYS=%s RECEIVED_HANDOFF:\\r\\n\" \"$key\"\n\
+                 printf '\\033]7501;state=working:app=codex\\007'\nexit 0\n",
+                frame_file(dir, "question", question),
+                first_handoff_frame(&idle, "/dev/null", true)
+            );
+            (body, "KEYS=0d RECEIVED_HANDOFF:")
+        } else {
+            let after = format!(
+                "cat '{}'\n\
+                 IFS= read -r line\n\
+                 printf \"\\033[2J\\033[HKEYS=%s,%s RECEIVED_HANDOFF: %s\\r\\n\" \"$k1\" \"$k2\" \"$line\"\n\
+                 exit 0",
+                frame_file(dir, "idle", samples::CLAUDE_IDLE)
+            );
+            // Down arrow, then Enter (which the terminal delivers as a newline).
+            let body = folder_question_script(dir, question, &after);
+            (body, "KEYS=1b5b42,0a RECEIVED_HANDOFF:")
+        };
+        write_executable_script(&script_b, &body);
 
         let store = LocalPoolStore::in_memory();
         store
             .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
             .unwrap();
-        store
-            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
-            .unwrap();
+        let mut login = make_claude_account("claude:b", "Account B", &cfg_b);
+        if client != ProviderKind::Claude {
+            login.id = AccountId(format!("{}:b", client.as_str()));
+            login.provider = client;
+        }
+        store.upsert_account(login).unwrap();
 
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-trust-1".to_string());
@@ -5771,10 +5866,10 @@ perl -0777 -MIO::Select -e '
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
-        // Down arrow, then Enter (which the terminal delivers as a newline).
+        assert_eq!(outcome.active_provider, client);
         assert!(
-            captured.contains("KEYS=1b5b42,0a RECEIVED_HANDOFF:"),
-            "expected arrow then Enter, then the handoff:\n{captured}"
+            captured.contains(keys),
+            "expected {keys} and the handoff:\n{captured}"
         );
     }
 
@@ -15246,6 +15341,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_a_move_below_the_root_answers_for_the_repository,
         real_pty_a_move_in_a_worktree_answers_for_the_main_repository,
+        real_pty_a_move_to_codex_takes_the_yes_that_claude_code_has,
         real_pty_a_move_leaves_a_repository_that_no_login_trusts,
         real_pty_a_move_leaves_a_folder_declined_on_another_codex_login,
         real_pty_a_move_after_a_question_to_decline_leaves_the_next_one,
@@ -15299,6 +15395,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
         real_pty_antigravity_quota_sees_a_full_answer_before_the_preview,
         real_pty_antigravity_quota_finds_an_answer_with_only_the_full_writer_open,
+        real_pty_antigravity_quota_looks_again_at_a_file_it_cannot_read,
         real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing,
         real_pty_antigravity_quota_remembers_the_full_writer_until_the_preview_arrives,
         real_pty_antigravity_quota_progress_during_a_preview_wait_keeps_the_original,
