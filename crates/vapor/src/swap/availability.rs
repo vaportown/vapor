@@ -188,10 +188,9 @@ impl Snapshot {
                 && (other.provider == config.provider
                     || config.allow_cross_provider && !self.same_client)
         };
-        let paid = |login: &AccountRecord| {
-            ranking::per_token(login) && (config.worker || !ranking::unread(login))
-        };
-        paid(login) && !self.accounts.iter().filter(could).all(paid)
+        ranking::per_token(login)
+            && (config.worker || !ranking::unread(login))
+            && !self.accounts.iter().filter(could).all(ranking::per_token)
     }
 
     // Use the pool reading that prompted this decision, both while watching
