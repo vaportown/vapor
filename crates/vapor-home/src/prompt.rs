@@ -124,6 +124,8 @@ struct Started {
     /// A session or a mission.
     id: String,
     choice: Choice,
+    /// It took the place of the default.
+    stood_in: bool,
     /// Why it got less than usual.
     less: Option<String>,
 }
@@ -149,6 +151,9 @@ struct Start {
     key: String,
     prompt: String,
     choice: Choice,
+    /// The default, while another model stood in for it.
+    #[serde(default)]
+    instead_of: Option<Choice>,
     /// The text field as it was, with its folded pastes.
     field: Value,
     /// Why it gets less than usual.
@@ -157,6 +162,13 @@ struct Start {
 }
 
 impl Start {
+    /// The changes that ask for the same again. Something else may stand in for the default by
+    /// then, or nothing.
+    fn pick(&self) -> Pick {
+        let wanted = self.instead_of.as_ref().map(Pick::of_default);
+        wanted.unwrap_or_else(|| Pick::of(&self.choice))
+    }
+
     /// The daemon ends a missing-folder message with the path we sent. Shorten
     /// it only for display, keeping the absolute path for a retry.
     fn refusal(&self, say: String, me: Option<&str>) -> String {
@@ -207,7 +219,7 @@ impl Ask {
                 key: start.key.clone(),
                 prompt: start.prompt.clone(),
                 choice: start.choice.clone(),
-                instead_of: None,
+                instead_of: start.instead_of.clone(),
             },
             Self::Default(choice) => HomeRequest::SetDefault {
                 choice: choice.clone(),
@@ -274,7 +286,7 @@ fn runs(started: &Started, home: &Home) -> String {
         return wished;
     };
     let mut words = match &session.launch {
-        Some(ran) if ran.changed => {
+        Some(ran) if ends::changed(ran, &started.choice, started.stood_in) => {
             let family = choice::release(&ran.model).map(|(family, _)| family.name());
             let level = ends::level_in_words(ran.effort, false);
             format!("{}{level}, not {wished},", family.unwrap_or(&ran.model))
@@ -532,7 +544,7 @@ impl Prompt {
             Command::Voice => self.voice.speak(&self.field),
             Command::Editor => return Did::And(Then::Edit(self.field.text().into())),
             Command::Default if !self.pick.differs(home) => {
-                let words = format!("{} is the default.", named(&self.pick.choice(home)));
+                let words = format!("{} is the default.", named(&self.pick.wanted(home)));
                 self.say(Tone::Done, words, 0);
             }
             Command::Default => return self.make_default(home),
@@ -777,8 +789,13 @@ impl Prompt {
             return Did::Done;
         }
         let choice = self.pick.choice(home);
+        let instead = self.pick.instead(home).is_some();
+        let instead_of = instead.then(|| self.pick.wanted(home));
         let from = self.from.clone();
-        let same = |s: &Start| s.prompt == prompt && s.choice == choice && s.from == from;
+        let same = |s: &Start| {
+            (s.prompt == prompt && s.from == from)
+                && (s.choice == choice && s.instead_of == instead_of)
+        };
         let start = match self.again.take().filter(same) {
             Some(start) => start,
             None => Start {
@@ -787,6 +804,7 @@ impl Prompt {
                 prompt: prompt.into(),
                 less: picker::less(&self.pick, home),
                 choice,
+                instead_of,
                 field: self.field.save(),
             },
         };
@@ -818,7 +836,7 @@ impl Prompt {
         }
         let choice = Choice {
             folder: None,
-            ..self.pick.choice(home)
+            ..self.pick.wanted(home)
         };
         self.ask(Ask::Default(choice))
     }
@@ -833,7 +851,7 @@ impl Prompt {
         self.field.bring(start.field.clone());
         self.origins.redo.clear();
         self.history.edited();
-        self.pick = Pick::of(&start.choice);
+        self.pick = start.pick();
         self.from.clone_from(&start.from);
         self.again = Some(start);
         self.started = None;
@@ -1210,7 +1228,13 @@ impl Part for Prompt {
         if let Some(started) = self.started.as_ref()
             && self.news(home, cx).is_some_and(|news| news.opens)
         {
-            return ends::foot_of_started(&started.choice, &started.id, home, cx);
+            let Started {
+                id,
+                choice,
+                stood_in,
+                ..
+            } = started;
+            return ends::foot_of_started(choice, *stood_in, id, home, cx);
         }
         let pick = self.shown(home);
         match &self.under {
@@ -1473,8 +1497,12 @@ impl Part for Prompt {
                     self.history.started(&start.prompt);
                 }
                 if self.starting().is_none() && self.quiet_since(&start) {
-                    let Start { choice, less, .. } = start;
-                    self.started = Some(Started { id, choice, less });
+                    self.started = Some(Started {
+                        id,
+                        choice: start.choice,
+                        stood_in: start.instead_of.is_some(),
+                        less: start.less,
+                    });
                 }
             }
             (Some(Ask::Start(start)), reply) => {
@@ -1555,6 +1583,7 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
+    mod instead;
     mod limits;
     mod spoken;
 
@@ -3620,8 +3649,12 @@ Claude A   1 session                    resets Mon 7pm   71%
             pressed in proptest::collection::vec((any_key(), any::<bool>()), 0..60),
             cols in proptest::sample::select(vec![40, 60, 80]),
             away in any::<bool>(),
+            full in any::<bool>(),
         ) {
             let mut t = if away { drawing() } else { Try::new() };
+            if full {
+                t.home.choices.instead = instead::astra();
+            }
             t.cx.width = Margins::of(cols).width;
             for (key, works) in pressed {
                 let line = t.head();
@@ -3629,8 +3662,12 @@ Claude A   1 session                    resets Mon 7pm   71%
                 t.note(did);
                 t.cx.now += READ;
                 match t.sent.pop() {
-                    Some(HomeRequest::Start { prompt, choice, .. }) => {
+                    Some(HomeRequest::Start { prompt, choice, instead_of, .. }) => {
                         prop_assert!(!prompt.trim().is_empty());
+                        if let Some(wanted) = &instead_of {
+                            prop_assert_eq!(choice.target, Target::Model(Family::Astra));
+                            prop_assert_eq!(wanted.target, t.home.choices.default.target);
+                        }
                         let mut cx = t.cx;
                         cx.now -= READ;
                         let started = ends::head(&Pick::of(&choice), &t.home, &cx);
@@ -3642,7 +3679,8 @@ Claude A   1 session                    resets Mon 7pm   71%
                         );
                         prop_assert!(!away, "{line}");
                         if works {
-                            vapor_core::choice::remember(&mut t.home.choices, &choice);
+                            let wanted = instead_of.unwrap_or(choice);
+                            vapor_core::choice::remember(&mut t.home.choices, &wanted);
                             t.reply(HomeReply::Started { id: "s".into() });
                         } else {
                             t.refuse("No.");
@@ -3651,6 +3689,8 @@ Claude A   1 session                    resets Mon 7pm   71%
                     }
                     Some(HomeRequest::SetDefault { choice }) => {
                         vapor_core::choice::make_default(&mut t.home.choices, &choice);
+                        // The daemon looks again, and the new default has room.
+                        t.home.choices.instead = None;
                         t.reply(HomeReply::Done);
                         prop_assert!(!t.prompt.pick.differs(&t.home));
                     }

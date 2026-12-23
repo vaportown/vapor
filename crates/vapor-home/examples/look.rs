@@ -36,14 +36,14 @@ use vapor_home::view::{CellWidth, Code, Key, Which};
 use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
-    Answer, Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Need, NeedKind,
-    Outlook, Reply, Rex, SessionState,
+    Answer, Choice, Client, Effort, Family, Home, HomeEvent, HomeReply, HomeRequest, Instead,
+    LoginState, Need, NeedKind, Outlook, Reply, Rex, Room, SessionState, Target,
 };
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
      [--state careful|queue|needs|offline|prompt|started|uncounted]
-     [--state voice|voice-paused|voice-asks]
+     [--state voice|voice-paused|voice-asks|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -305,18 +305,25 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("prompt-names", "prompt", "", "@ s", ""),
         ("prompt-commands", "prompt", "", "/", ""),
         ("prompt-started", "started", "", "enter", ""),
+        ("prompt-used-up", "used-up", "", "", ""),
+        ("prompt-instead", "instead", "", "", ""),
+        ("prompt-instead-models", "instead", "", "tab", ""),
         ("prompt-voice", "voice", "", "", ""),
         ("prompt-voice-paused", "voice-paused", "", "", ""),
         ("prompt-voice-asks", "voice-asks", "", "", ""),
     ];
     let in_rex = [
+        (30, 24, false),
         (36, 40, false),
         (54, 40, false),
         (54, 24, false),
         (54, 40, true),
         (84, 40, false),
+        (99, 82, false),
         (104, 39, false),
         (156, 82, false),
+        (315, 87, true),
+        (360, 93, false),
     ];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
@@ -446,6 +453,8 @@ impl Shot {
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
             "uncounted" => (uncounted(), ""),
+            "used-up" => (full(None), ""),
+            "instead" => (full(Some(Family::Astra)), ""),
             "careful" => (sample::careful(), ""),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
@@ -640,6 +649,31 @@ fn people() -> Home {
             changed: false,
         });
     }
+    home
+}
+
+/// The same person while Claude, their default, is used up until 6pm. This model starts in its
+/// place.
+fn full(instead: Option<Family>) -> Home {
+    let mut home = people();
+    let until = Some(sample::NOW + 9_600);
+    for model in &mut home.models[0].models {
+        model.room = Room::UsedUp { until };
+    }
+    let logins = home.usage.logins.iter_mut();
+    for login in logins.filter(|login| login.client == Client::Claude) {
+        login.state = LoginState::Empty;
+        for window in &mut login.windows {
+            window.left = 0;
+        }
+    }
+    home.choices.instead = instead.map(|family| Instead {
+        choice: Choice {
+            target: Target::Model(family),
+            ..home.choices.default.clone()
+        },
+        why: "Claude is full until 6pm".into(),
+    });
     home
 }
 

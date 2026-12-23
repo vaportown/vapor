@@ -4,10 +4,13 @@
 //! The words around the prompt: above it what Enter starts and on which login, below it the
 //! folder and the keys, and at the bottom of the screen everything that had to be shortened.
 
-use crate::fit::{Token, table};
+use crate::fit::{self, Token, table};
 use crate::forecast;
+use crate::names::Word;
 use crate::picker::{self, Hit, Pick};
 use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, LIST, Line, Piece, Tone, Which};
+use vapor_core::choice;
+use vapor_proto::dispatch::{Launched, Started};
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState, Room, Target};
 
 /// From this width on, keys are words, such as `Shift+Tab`.
@@ -59,7 +62,7 @@ fn level(effort: Effort, ultra: bool, tone: Tone) -> Token {
 /// `Claude · Opus 5.6 · max`. A word that differs from the default stands out.
 fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
     let choice = pick.choice(home);
-    let usual = Pick::default().choice(home);
+    let usual = Pick::default().wanted(home);
     let tone = |same: bool| if same { Tone::Title } else { Tone::Changed };
     let Target::Model(family) = choice.target else {
         return vec![
@@ -236,9 +239,23 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
     pieces
 }
 
-/// What Enter would run into, or what else it would start.
-fn why(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
-    picker::refusal(pick, home, cx).or_else(|| picker::less(pick, home))
+/// Why Enter would start nothing.
+fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<Token> {
+    let why = picker::refusal(pick, home, cx)?;
+    Some(in_short(why, pick, home, cx))
+}
+
+/// Where the sentence doesn't fit, `Opus: back at 6pm`.
+fn in_short(why: impl Into<String>, pick: &Pick, home: &Home, cx: &Cx) -> Token {
+    let why = Token::new(Tone::Caution, why);
+    let wanted = pick.wanted(home).target;
+    match picker::away(wanted, home, cx) {
+        Some(back) => {
+            let name = Word::Target(wanted).text();
+            why.or(60, format!("{name}: {back}")).or(70, back)
+        }
+        None => why.or(70, ""),
+    }
 }
 
 /// The folder in this many cells. One that isn't the usual stands out.
@@ -278,10 +295,43 @@ pub(crate) fn place(
     words: &[(&str, Hit)],
     me: Option<&str>,
 ) -> Line {
-    let words = keys(words);
-    let room = usize::from(cx.width).saturating_sub(picker::width(&words) + 2);
-    let folder = folder(pick, home, room, me);
-    Line::new(CHOICE, folder.into_iter().collect()).right(words)
+    let Some(why) = picker::less(pick, home) else {
+        let words = keys(words);
+        let room = usize::from(cx.width).saturating_sub(picker::width(&words) + 2);
+        let folder = folder(pick, home, room, me);
+        return Line::new(CHOICE, folder.into_iter().collect()).right(words);
+    };
+    let left = folder_and_why(&why, pick, home, cx, 0, me);
+    Line {
+        key: CHOICE.into(),
+        ..fit::line(left, giving_way(words), cx.width)
+    }
+}
+
+/// The folder and why Enter starts something else than usual, beside this many other cells.
+fn folder_and_why(
+    why: &str,
+    pick: &Pick,
+    home: &Home,
+    cx: &Cx,
+    other: usize,
+    me: Option<&str>,
+) -> Vec<Token> {
+    let why = why.trim_end_matches('.');
+    let room = usize::from(cx.width).saturating_sub(why.width() + other + 5);
+    let folder = folder(pick, home, room.max(12), me);
+    let folder = folder.map(|name| Token::of(name).or(50, ""));
+    let why = in_short(why, pick, home, cx);
+    folder.into_iter().chain([why]).collect()
+}
+
+/// Keys that make room for more important words, the last one first.
+fn giving_way(words: &[(&str, Hit)]) -> Vec<Token> {
+    let key = |(i, (word, hit)): (usize, &(&str, Hit))| {
+        let word = Token::new(Tone::Dim, *word).tap(hit.tap());
+        word.or(20 - i as u8, "")
+    };
+    words.iter().enumerate().map(key).collect()
 }
 
 /// The same in the last row of a lower pane, or why Enter wouldn't start this.
@@ -292,11 +342,21 @@ pub(crate) fn low_foot(
     words: &[(&str, Hit)],
     me: Option<&str>,
 ) -> Foot {
-    if why(pick, home, cx).is_some() {
-        return foot(pick, home, cx, Enter::Start, false);
+    let right = keys_of(cx, Enter::Start, false);
+    if let Some(why) = refusal(pick, home, cx) {
+        return Foot {
+            left: vec![why],
+            right,
+        };
+    }
+    let end = "Enter start".len();
+    if let Some(why) = picker::less(pick, home) {
+        let mut left = folder_and_why(&why, pick, home, cx, end, me);
+        left.extend(giving_way(words));
+        return Foot { left, right };
     }
     let used: usize = words.iter().map(|(word, _)| word.width() + 3).sum();
-    let room = usize::from(cx.width).saturating_sub(used + "Enter start".len() + 2);
+    let room = usize::from(cx.width).saturating_sub(used + end + 2);
     let folder = folder(pick, home, room.max(12), me).map(Token::of);
     let words = words.iter().enumerate().map(|(i, (word, hit))| {
         let word = Token::new(Tone::Dim, *word).tap(hit.tap());
@@ -309,7 +369,7 @@ pub(crate) fn low_foot(
     });
     Foot {
         left: folder.into_iter().chain(words).collect(),
-        right: keys_of(cx, Enter::Start, false),
+        right,
     }
 }
 
@@ -375,8 +435,11 @@ pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
 
 /// The names that the screen shortens, written out: the release and the login.
 pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
-    let left = match why(pick, home, cx) {
-        Some(why) => vec![Token::title(Tone::Caution, why, 12)],
+    // In a tall pane it stands beside the folder.
+    let less = picker::less(pick, home).filter(|_| !cx.tall);
+    let less = less.map(|why| in_short(why, pick, home, cx));
+    let left = match refusal(pick, home, cx).or(less) {
+        Some(why) => vec![why],
         None => written_out(&pick.choice(home), home),
     };
     Foot {
@@ -419,15 +482,33 @@ fn whole(release: &str, effort: Option<Effort>, ultra: bool, login: Option<&Logi
     [words].into_iter().chain(name).collect()
 }
 
+/// Whether something else runs than the heading said. For a model that stood in for the default,
+/// the daemon always says that it isn't what the person wants.
+pub(crate) fn changed(ran: &Launched, choice: &Choice, stood_in: bool) -> bool {
+    let family = choice::release(&ran.model).map(|(family, _)| family);
+    let same = |family| {
+        let level = Started::new(family, ran.effort).effort;
+        choice.target == Target::Model(family) && choice.effort == level
+    };
+    ran.changed && !(stood_in && family.is_some_and(same))
+}
+
 /// What runs in the session that was started, or what will once the daemon knows it.
-pub(crate) fn foot_of_started(choice: &Choice, id: &str, home: &Home, cx: &Cx) -> Foot {
+pub(crate) fn foot_of_started(
+    choice: &Choice,
+    stood_in: bool,
+    id: &str,
+    home: &Home,
+    cx: &Cx,
+) -> Foot {
     let session = home.session(id);
     let ran = session.and_then(|session| Some((session, session.launch.as_ref()?)));
     let left = match ran {
         Some((session, ran)) => {
             let logins = &mut home.usage.logins.iter();
             let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
-            whole(&ran.model, ran.effort, choice.ultra && !ran.changed, login)
+            let ultra = choice.ultra && !changed(ran, choice, stood_in);
+            whole(&ran.model, ran.effort, ultra, login)
         }
         None => written_out(choice, home),
     };
