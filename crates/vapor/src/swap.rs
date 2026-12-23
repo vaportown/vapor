@@ -49,6 +49,7 @@ use vapor_core::contracts::{
 use vapor_core::rotation::InPlaceRotation;
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_os::process::{WriterScan, tree_writer_scan};
+use vapor_os::terminal::continuous_millis;
 use vapor_proto::home::Room;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
@@ -5538,11 +5539,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 // The person can answer from Vapor's own screen, also while automatic
                 // approvals are off.
-                if let Some(key) =
-                    approver.person_key(Instant::now(), frame, selection.current(), &active.modes)
-                {
+                if let Some(key) = approver.person_key(
+                    continuous_millis,
+                    frame,
+                    selection.current(),
+                    &active.modes,
+                ) {
                     let written = active.send_keys_if(key, || {
-                        selection.current() && approver.person_key_current(Instant::now)
+                        selection.current() && approver.person_key_current(continuous_millis)
                     });
                     approver.person_key_written(written);
                 }
@@ -12998,10 +13002,10 @@ mod tests {
                 terminal_step(approver, pty, at);
                 let view = ScreenView::read(pty);
                 let frame = pty.approval_frame(&view, at);
-                if let Some(key) = approver.person_key(at, frame, true, &pty.modes) {
+                if let Some(key) = approver.person_key(|| Some(ms), frame, true, &pty.modes) {
                     let sent = pty.send_keys_if(key, || {
                         assert!(pty.writer.try_lock().is_err());
-                        approver.person_key_current(|| at)
+                        approver.person_key_current(|| Some(ms))
                     });
                     approver.person_key_written(sent);
                 }
@@ -13009,10 +13013,7 @@ mod tests {
             pass(&mut pty, &mut approver, 0);
             pass(&mut pty, &mut approver, 50);
             let first = reports.borrow().menu.as_ref().unwrap().id;
-            answers.give(Answer {
-                id: first,
-                allow: true,
-            });
+            answers.give(Answer::new(first, true, 50));
             pty.reads.fetch_add(1, Ordering::Release);
             LimitTurns::default().absorb_output(&mut pty, chunk.as_bytes(), false, &mut approver);
             pass(&mut pty, &mut approver, 60);

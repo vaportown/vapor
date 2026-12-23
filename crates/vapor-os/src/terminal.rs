@@ -34,6 +34,47 @@ pub enum Heard {
     Stopped,
 }
 
+/// Milliseconds on a clock shared by processes on this boot. It advances
+/// during sleep and ignores changes to the time on the wall.
+pub fn continuous_millis() -> Option<u64> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        // Darwin's uptime clock stops during sleep. Its monotonic clock does not.
+        #[cfg(target_vendor = "apple")]
+        let clock = libc::CLOCK_MONOTONIC_RAW;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let clock = libc::CLOCK_BOOTTIME;
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: clock_gettime initializes the timespec on success.
+        let time = unsafe {
+            if libc::clock_gettime(clock, time.as_mut_ptr()) != 0 {
+                return None;
+            }
+            time.assume_init()
+        };
+        u64::try_from(time.tv_sec)
+            .ok()?
+            .checked_mul(1000)?
+            .checked_add(u64::try_from(time.tv_nsec).ok()? / 1_000_000)
+    }
+    #[cfg(windows)]
+    {
+        let mut ticks = 0;
+        // SAFETY: QueryInterruptTime writes one u64 in units of 100 ns.
+        unsafe { windows_sys::Win32::System::WindowsProgramming::QueryInterruptTime(&mut ticks) };
+        Some(ticks / 10_000)
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        windows
+    )))]
+    {
+        None
+    }
+}
+
 /// Seconds to add to this Unix time for the time on the wall here.
 pub fn utc_offset(at: u64) -> Option<i32> {
     #[cfg(unix)]
