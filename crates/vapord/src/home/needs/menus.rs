@@ -82,7 +82,17 @@ impl Wrapper {
 struct Asked {
     answer: Answer,
     at: Instant,
+    /// Taken when the daemon hands the answer to the wrapper.
+    dispatch: Option<oneshot::Sender<()>>,
     done: oneshot::Sender<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    NotPressed,
+    Pressed,
+    /// The daemon sent the answer, but the wrapper never confirmed the result.
+    Unknown,
 }
 
 /// What the person sees of a session's menu.
@@ -144,8 +154,11 @@ impl Menus {
                 pressed: None,
             });
         let mut changed = known.menu != report.menu;
+        // A confirmation before dispatch cancels the waiting answer. It cannot prove
+        // that the wrapper pressed the choice this person made.
         if let Some(took) = report.took
             && let Some(asked) = known.asked.take_if(|asked| asked.answer.id == took.id)
+            && known.last_sent == Some(took.id)
         {
             if took.pressed {
                 known.pressed = Some(Instant::now());
@@ -170,9 +183,11 @@ impl Menus {
             return Some(Reply::default());
         };
         let id = wrapper.unanswered()?.id;
-        let asked = wrapper.asked.as_ref().filter(|asked| {
-            asked.answer.id == id && asked.at.elapsed() < COLLECT && !asked.done.is_closed()
-        })?;
+        let asked = wrapper
+            .asked
+            .as_mut()
+            .filter(|asked| asked.answer.id == id && asked.at.elapsed() < COLLECT)?;
+        asked.dispatch.take()?.send(()).ok()?;
         wrapper.last_sent = Some(id);
         Some(Reply {
             answer: Some(asked.answer),
@@ -182,27 +197,45 @@ impl Menus {
     /// Passes an answer on, and returns whether a wrapper pressed it. It presses nothing when
     /// the menu isn't the one that the person saw, or has an answer already.
     pub(super) async fn press(&self, session: &str, seen: &str, allow: bool) -> bool {
-        let done = {
+        self.deliver(session, seen, allow).await == Delivery::Pressed
+    }
+
+    async fn deliver(&self, session: &str, seen: &str, allow: bool) -> Delivery {
+        let (mut dispatched, done) = {
             let mut sessions = self.lock();
             let Some(known) = sessions.get_mut(session) else {
-                return false;
+                return Delivery::NotPressed;
             };
             let Some((menu, current)) = known.offer() else {
-                return false;
+                return Delivery::NotPressed;
             };
             if current != seen || known.asked.as_ref().is_some_and(|a| a.at.elapsed() < PRESS) {
-                return false;
+                return Delivery::NotPressed;
             }
+            let (dispatch, dispatched) = oneshot::channel();
             let (done, hears) = oneshot::channel();
             known.asked = Some(Asked {
                 answer: Answer { id: menu.id, allow },
                 at: Instant::now(),
+                dispatch: Some(dispatch),
                 done,
             });
-            hears
+            (dispatched, hears)
         };
         self.moved();
-        matches!(tokio::time::timeout(PRESS, done).await, Ok(Ok(true)))
+        match tokio::time::timeout(PRESS, done).await {
+            Ok(Ok(true)) => Delivery::Pressed,
+            Ok(Ok(false)) => Delivery::NotPressed,
+            _ => {
+                // Close before checking so a racing reply either counts as sent or fails.
+                dispatched.close();
+                if dispatched.try_recv().is_ok() {
+                    Delivery::Unknown
+                } else {
+                    Delivery::NotPressed
+                }
+            }
+        }
     }
 
     pub(crate) fn forget(&self, session: &str) {
@@ -407,10 +440,42 @@ mod tests {
         let menus = Menus::default();
         menus.take("t", 7, says(menu(1, "Run ls"), None));
         let began = Instant::now();
-        assert!(!menus.press("t", &shown_id(&menus), true).await);
+        assert_eq!(
+            menus.deliver("t", &shown_id(&menus), true).await,
+            Delivery::NotPressed
+        );
         assert!(began.elapsed() >= PRESS);
         let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
         assert_eq!(menus.reply("t", number), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_before_dispatch_leaves_no_answer_for_the_wrapper() {
+        let menus = Menus::default();
+        let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let seen = shown_id(&menus);
+        tokio::select! {
+            biased;
+            _ = menus.press("t", &seen, true) => panic!("the wrapper has not replied"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(menus.reply("t", number), None);
+        assert_eq!(shown_id(&menus), seen);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmation_cannot_complete_an_answer_that_was_never_sent() {
+        let menus = Menus::default();
+        menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let seen = shown_id(&menus);
+        let person = menus.press("t", &seen, false);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            // A report from a previous exchange arrives before this daemon sends Reject.
+            menus.take("t", 7, says(None, Some((1, true))));
+        };
+        assert!(!tokio::join!(person, wrapper).0);
+        assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
     }
 
     #[tokio::test(start_paused = true)]
@@ -418,12 +483,12 @@ mod tests {
         let menus = Menus::default();
         let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
         let seen = shown_id(&menus);
-        let person = menus.press("t", &seen, true);
+        let person = menus.deliver("t", &seen, true);
         let wrapper = async {
             tokio::task::yield_now().await;
             assert!(answer(menus.reply("t", number)).unwrap().allow);
         };
-        tokio::join!(person, wrapper);
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::Unknown);
         assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
         let (next, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
         let retry = menus.press("t", &seen, true);

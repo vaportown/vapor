@@ -248,8 +248,14 @@ mod tests {
         for secret in [&key, &jwt, "Bearer abcdefghijklmnop"] {
             let (text, found) = scrub_text_secrets(&format!("use {secret} here"));
             assert_eq!(found, 1, "{secret}");
-            assert!(!text.contains(secret.trim_start_matches("Bearer ")), "{text}");
-            assert!(text.starts_with("use ") && text.ends_with(" here"), "{text}");
+            assert!(
+                !text.contains(secret.trim_start_matches("Bearer ")),
+                "{text}"
+            );
+            assert!(
+                text.starts_with("use ") && text.ends_with(" here"),
+                "{text}"
+            );
         }
         assert_eq!(scrub_text_secrets("-----BEGIN PRIVATE KEY-----\nabc").1, 1);
         for plain in ["The bearer of this letter", "sk-", "eyJust", "é ☃ task-1-2"] {

@@ -11,17 +11,18 @@ use serde_json::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vapor_events::Timestamp;
 use vapor_notify::{
-    Answer, AnswerKind, AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request,
-    RequestAction, Resolution, State, Urgency, form,
+    Answer, AnswerKind, AnswerPath, Content, DECISIONS_FEATURE, How, Kind, Need, Origin, Reason,
+    Refs, Request, RequestAction, Resolution, State, Urgency,
 };
 use vapor_proto::panel::{Panel, Subject};
-use vapor_store::notifications::paired::wire::DECISIONS_FEATURE;
 
 const USAGE: &str =
     "Use `vapor ask --permission \"Describe one action and its target\" [--wait 1..300]`.";
 const SESSION: &str = "Ask for permission from the original Vapor session on its host.";
 const UNCONFIRMED: &str = "Vapor could not confirm permission. Do not proceed. Check `vapor notification ls --all` before asking again.";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// No record is larger.
+const RECORD_LIMIT: usize = 96 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Ask {
@@ -120,7 +121,8 @@ struct Record {
 
 impl Record {
     fn matches(&self, key: &str, expected: &Content) -> bool {
-        form::record_id(&self.id)
+        self.id.starts_with("ntf_")
+            && super::record_id(&[&self.id]).is_ok()
             && self.key == key
             && self.count == 1
             && self.updated == self.opened
@@ -292,10 +294,7 @@ async fn exchange(
         .v2_get(&format!("/v2/notifications/{}", first.id), IO_TIMEOUT)
         .await
         .map_err(|_| UNCONFIRMED)?;
-    if status != 200
-        || bytes.len() > form::RECORD_LIMIT
-        || subject(client, wrapper).await? != *owner
-    {
+    if status != 200 || bytes.len() > RECORD_LIMIT || subject(client, wrapper).await? != *owner {
         return Err(UNCONFIRMED);
     }
     let record: Record = serde_json::from_slice(&bytes).map_err(|_| UNCONFIRMED)?;

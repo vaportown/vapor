@@ -613,13 +613,6 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     assert_eq!(listed["checks_passed"], 1);
     assert_eq!(listed["checks_total"], 1);
 
-    // The local explanation stays on the host. A paired reader gets the counts.
-    let task = world.state.get_task(&record).unwrap();
-    let mut sent = serde_json::to_value(task.landing().unwrap()).unwrap();
-    vapor_store::blank_session_facet(vapor_proto::LANDING_FACET, &mut sent);
-    assert_eq!(sent["detail"], "");
-    assert_eq!(sent["checks_passed"], 1);
-    assert_eq!(sent["checks_total"], 1);
     assert!(world.forge.merges().is_empty());
     assert_eq!(world.inbox(&record).len(), 1);
 

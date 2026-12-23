@@ -118,8 +118,7 @@ mod tests {
     #[test]
     fn a_copied_database_is_what_the_scripts_make_and_has_its_own_event_log() {
         let dir = TestDir::new("vapor-store-template");
-        let migrated =
-            VaporStore::from_conn(SqliteConn::open_in_memory().unwrap(), "h").unwrap();
+        let migrated = VaporStore::from_conn(SqliteConn::open_in_memory().unwrap(), "h").unwrap();
         let copied = VaporStore::open_in_memory("h").unwrap();
         assert!(contents(&migrated).len() > 50);
         assert_eq!(contents(&copied), contents(&migrated));

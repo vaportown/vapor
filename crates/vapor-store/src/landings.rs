@@ -6,7 +6,7 @@
 //! A landing is one pull request `vapord` watches until it merges: the row keeps
 //! the reducer's state as JSON and when to read the forge next. The inbox holds
 //! the one-line messages a session's wrapper claims, types at an empty prompt, and
-//! settles. Both are host-local: neither feeds the replication outbox.
+//! settles.
 
 use std::sync::{
     Arc,

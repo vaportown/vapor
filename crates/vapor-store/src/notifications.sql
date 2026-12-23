@@ -1,6 +1,4 @@
 -- Notification records, their deliveries, and the requests that changed them.
--- Host-local like the event log: nothing here feeds the replication outbox.
--- Additive only: an older daemon that opens this file ignores these tables.
 CREATE TABLE IF NOT EXISTS notifications (
     id TEXT PRIMARY KEY,
     key TEXT NOT NULL,

@@ -165,7 +165,7 @@ impl Theme {
         let plain = Look::default();
         match tone {
             Tone::Text | Tone::Title | Tone::Changed | Tone::Working => plain,
-            Tone::NeedsYou | Tone::Match => Look {
+            Tone::Match => Look {
                 bold: true,
                 ..plain
             },
@@ -186,7 +186,7 @@ impl Theme {
                     ..plain
                 },
             },
-            Tone::Low => match (self.shades(), self.depth) {
+            Tone::NeedsYou | Tone::Low => match (self.shades(), self.depth) {
                 (Some(c), _) => ink(c.alarm()),
                 (None, Depth::None) => Look {
                     bold: true,

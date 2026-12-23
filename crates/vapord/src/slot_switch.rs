@@ -545,7 +545,7 @@ impl DaemonState {
             });
         }
 
-        // As in snapshot_with_facets, use the registered slot email for a switch.
+        // A switch goes by the address that the slot was registered with.
         let target_row = target.clone();
         target.facets.remove(vapor_proto::NATIVE_LOGIN);
         let Some(expected_email) = ExclusiveSlotMeta::email_for(&target) else {

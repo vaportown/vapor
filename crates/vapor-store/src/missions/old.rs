@@ -8,14 +8,20 @@
 
 use super::*;
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use vapor_os::private_file;
+use vapor_proto::home::Family;
 
 const DAY: u64 = 86_400;
+/// The manager may rest this long. It takes a later check for the mistake of a wrong clock.
+const LATEST: u64 = 7 * DAY;
 const NO_DATE: &str =
     "It had no next date, so it waits for you. Resume it, and it goes on: vapor mission resume";
 const FORUM: &str = "Its brief names Vapor Forum, which is gone. Change the brief in its chat, \
                      then resume it: vapor mission resume";
+const DISPUTED: &str = "Your devices have different answers to its question. Answer it again, \
+                        then resume it: vapor mission resume";
 
 #[derive(Deserialize)]
 struct Ledger {
@@ -28,9 +34,11 @@ struct Old {
     status: Was,
     brief: Brief,
     goals: Vec<Goal>,
+    /// The pass that works, or whose usage wasn't counted so far.
+    active_run_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Was {
     Active,
@@ -41,6 +49,7 @@ enum Was {
 #[derive(Deserialize)]
 struct Brief {
     title: String,
+    project: String,
     cwd: String,
     instructions: String,
     wake: Wake,
@@ -83,7 +92,21 @@ struct Asked {
     question: String,
     /// Who ended it, and how.
     answer: Option<(Author, EntryKind, String)>,
+    /// It has answers, and the person's devices don't agree on one. So none of them counts.
+    disputed: bool,
     at: Secs,
+}
+
+/// A new database doesn't have them.
+fn has_old_tables(conn: &SqliteConn) -> Result<bool, String> {
+    let old = "SELECT 1 FROM sqlite_schema WHERE name='mission_records'";
+    Ok(!conn.query_cached(old, &[])?.is_empty())
+}
+
+/// Whether this is a Mission from before 0.8 that couldn't be moved. The next start tries again.
+pub(super) fn left_behind(conn: &SqliteConn, id: &str) -> Result<bool, String> {
+    let old = "SELECT 1 FROM mission_records WHERE id=?1";
+    Ok(has_old_tables(conn)? && !conn.query_cached(old, &[id.into()])?.is_empty())
 }
 
 impl VaporStore {
@@ -96,14 +119,15 @@ impl VaporStore {
         folder: Option<&Path>,
         now: Secs,
     ) -> Result<Vec<String>, String> {
+        if !self.read_missions(has_old_tables)? {
+            return Ok(Vec::new());
+        }
+        // Files take a while, and nobody else can write to the database during a transaction.
+        let files = match folder {
+            Some(folder) => self.read_missions(|conn| reports(conn, host, folder))?,
+            None => BTreeMap::new(),
+        };
         self.write_missions(|conn| {
-            // A new database has none of these tables.
-            let had = "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN (
-                'mission_records', 'mission_runs', 'mission_question_receipts',
-                'plugin_forum__questions', 'plugin_forum__threads', 'plugin_forum__posts')";
-            if conn.query(had, &[])?.first().map(|row| row.get_i64(0)) != Some(6) {
-                return Ok(Vec::new());
-            }
             let (mut waiting, mut unread) = (Vec::new(), Vec::new());
             for row in conn.query(
                 "SELECT id,data FROM mission_records o
@@ -111,8 +135,9 @@ impl VaporStore {
                  ORDER BY id",
                 &[host.into()],
             )? {
+                let files = files.get(row.text(0)).map_or(&[][..], Vec::as_slice);
                 match row.json::<Ledger>(1) {
-                    Ok(old) => waiting.extend(move_one(conn, &old.mission, folder, now)?),
+                    Ok(old) => waiting.extend(move_one(conn, host, &old.mission, files, now)?),
                     Err(e) => {
                         unread.push(format!("The Mission {} can't be read: {e}", row.text(0)))
                     }
@@ -130,12 +155,26 @@ impl VaporStore {
 /// Returns the name of a Mission that was active and comes over paused.
 fn move_one(
     conn: &SqliteConn,
+    host: &str,
     old: &Old,
-    folder: Option<&Path>,
+    files: &[String],
     now: Secs,
 ) -> Result<Option<String>, String> {
     let (id, brief) = (old.id.as_str(), &old.brief);
-    let asked = waits_for(conn, &brief.wake)?;
+    let runs = conn.query(
+        "SELECT id,started,json_extract(checkpoint,'$.result') FROM mission_runs
+         WHERE mission_id=?1 ORDER BY started,rowid",
+        &[id.into()],
+    )?;
+    let without_result = |id: &&str| {
+        let run = runs.iter().find(|run| run.text(0) == *id);
+        run.is_none_or(|run| run.get_opt_string(2).is_none())
+    };
+    let working = old.active_run_id.as_deref().filter(without_result);
+    let working = working.filter(|_| old.status != Was::Ended);
+
+    let asked = waits_for(conn, brief)?;
+    let disputed = asked.as_ref().filter(|asked| asked.disputed);
     let (every, run_at) = match brief.wake {
         Wake::Interval {
             every_secs,
@@ -145,9 +184,9 @@ fn move_one(
     };
     let next = match (&brief.wake, &asked) {
         (Wake::At { at_secs }, _) => Some(*at_secs),
-        (_, Some(asked)) if asked.answer.is_none() => Some(now + DAY),
-        (_, Some(_)) => Some(now),
-        _ => run_at,
+        (_, Some(asked)) if asked.answer.is_some() => Some(now),
+        (_, Some(_)) => Some(now + DAY),
+        _ => run_at.or(working.map(|_| now + DAY)),
     };
     let names_forum = ["Forum", "vapor forum"]
         .iter()
@@ -161,21 +200,25 @@ fn move_one(
             FORUM,
             Some(format!("{title}: its brief names Vapor Forum")),
         ),
+        Was::Active if disputed.is_some() => (
+            Status::Paused,
+            DISPUTED,
+            Some(format!(
+                "{title}: your devices have different answers to its question"
+            )),
+        ),
         Was::Active if next.is_none() => (Status::Paused, NO_DATE, Some(title.clone())),
         Was::Active => (Status::Active, "", None),
     };
+    let check = next.filter(|_| status == Status::Active);
+    let check = check.map(|at| at.min(now + LATEST));
 
-    let runs = conn.query(
-        "SELECT id,started,json_extract(checkpoint,'$.result') FROM mission_runs
-         WHERE mission_id=?1 ORDER BY started,rowid",
-        &[id.into()],
-    )?;
     let created = runs.first().map_or(now, |run| run.get_u64(1));
     let latest = runs.last().map_or(now, |run| run.get_u64(1));
     conn.execute(
         "INSERT INTO missions(id,title,brief,folder,status,status_line,check_at,every_secs,run_at,
-                              max_workers,created,updated)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+                              max_workers,manager,busy,created,updated)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
         &[
             id.into(),
             title.into(),
@@ -183,10 +226,12 @@ fn move_one(
             brief.cwd.as_str().into(),
             word(&status)?.into(),
             line.into(),
-            or_null(next.filter(|_| status == Status::Active)),
+            or_null(check),
             or_null(every),
             or_null(run_at),
             u64::from(MAX_WORKERS).into(),
+            manager(conn, old, working, check)?.into(),
+            working.is_some().into(),
             created.into(),
         ],
     )?;
@@ -203,8 +248,8 @@ fn move_one(
         append(conn, id, &new, at)
     };
     let vapor = |text, at| write(Author::Vapor, EntryKind::Note, text, None, None, at);
-    for report in reports(conn, id, folder)? {
-        vapor(report, created)?;
+    for file in files {
+        vapor(file.clone(), created)?;
     }
     let text = brief.instructions.clone();
     write(Author::Person, EntryKind::Brief, text, None, None, created)?;
@@ -235,6 +280,25 @@ fn move_one(
         now,
     )?;
 
+    if let Some(run) = working {
+        let text = "A session was at work when Vapor was updated. It goes on as w1.".into();
+        let session = Some(run.to_owned());
+        write(Author::Vapor, EntryKind::Note, text, session, None, now)?;
+    }
+    if let Wake::At { at_secs } = brief.wake
+        && at_secs > now
+        && status != Status::Archived
+    {
+        let at = Timestamp::from_millis(at_secs.saturating_mul(1000));
+        vapor(format!("It was to go on at {at}, and not before."), now)?;
+    }
+    if let Some(asked) = disputed.filter(|_| status != Status::Archived) {
+        let text = format!(
+            "{}\n\nYour devices have different answers to this, so none of them counts.",
+            asked.question
+        );
+        ask_again(conn, host, Some(id.into()), &asked.id, &text, asked.at)?;
+    }
     // What the person answered since the last pass, or while the Mission waited for it.
     let mut answers = answered(conn, id)?;
     if let Some(asked) = asked
@@ -255,14 +319,50 @@ fn move_one(
     Ok(waiting)
 }
 
+/// What the program that keeps missions going has to know, as its own
+/// `vapor_core::missions::Manager`. A pass that works goes on as the first worker, so nobody
+/// starts its work a second time, and its result reaches the log.
+fn manager(
+    conn: &SqliteConn,
+    old: &Old,
+    working: Option<&str>,
+    check: Option<Secs>,
+) -> Result<String, String> {
+    let mut manager = serde_json::json!({"look_at": check, "check_at": check});
+    if let Some(run) = working {
+        let client = "SELECT json_extract(record_json,'$.provider') FROM core_tasks WHERE id=?1";
+        let client = conn.query(client, &[run.into()])?;
+        // For the pane that it gets if this one fails.
+        let model = match client.first().map_or("", |row| row.text(0)) {
+            "codex" => Family::Sol,
+            "antigravity" => Family::Neon,
+            _ => Family::Opus,
+        };
+        manager["hired"] = 1.into();
+        manager["workers"] = serde_json::json!([{
+            "name": "w1",
+            "model": model,
+            "brief": old.brief.instructions,
+            "scheduled": matches!(old.brief.wake, Wake::Interval { .. }),
+            "stage": "open",
+            "panes": 1,
+            "session": run,
+            "ran": true,
+            "owes": true,
+        }]);
+    }
+    Ok(manager.to_string())
+}
+
 /// The question that a Mission waits for, unless nobody can answer it any more.
-fn waits_for(conn: &SqliteConn, wake: &Wake) -> Result<Option<Asked>, String> {
-    match wake {
+fn waits_for(conn: &SqliteConn, brief: &Brief) -> Result<Option<Asked>, String> {
+    match &brief.wake {
         Wake::Question { question_id } => {
             let rows = conn.query(
-                "SELECT id,question,answer,updated_at_secs FROM plugin_forum__questions
-                 WHERE id=?1 AND (answer IS NOT NULL OR audience='owner')",
-                &[question_id.as_str().into()],
+                "SELECT q.id,q.question,a.answer,q.updated_at_secs,q.answer IS NOT NULL
+                 FROM plugin_forum__questions q LEFT JOIN _vapor_mission_answers a ON a.id=q.id
+                 WHERE q.id=?1 AND q.project=?2 AND (a.id IS NOT NULL OR q.audience='owner')",
+                &[question_id.as_str().into(), brief.project.as_str().into()],
             )?;
             Ok(rows.first().map(in_forum))
         }
@@ -290,6 +390,7 @@ fn waits_for(conn: &SqliteConn, wake: &Wake) -> Result<Option<Asked>, String> {
                 id: row.get_string(0),
                 question: row.get_string(1),
                 answer,
+                disputed: false,
                 at: row.get_u64(3),
             }))
         }
@@ -297,74 +398,89 @@ fn waits_for(conn: &SqliteConn, wake: &Wake) -> Result<Option<Asked>, String> {
     }
 }
 
+/// The columns are the ID, the question, the answer that counts, its time, and whether there
+/// is any answer.
 fn in_forum(row: &SqlRow) -> Asked {
     let answer = row.get_opt_string(2);
     Asked {
         id: row.get_string(0),
         question: row.get_string(1),
+        disputed: answer.is_none() && row.get_i64(4) != 0,
         answer: answer.map(|a| (Author::Person, EntryKind::Answer, format!("Answer: {a}"))),
         at: row.get_u64(3),
     }
 }
 
-/// The answers in Forum that no pass has seen.
+/// The answers in Forum that no pass has seen. The view leaves out those that the person's
+/// devices don't agree on.
 fn answered(conn: &SqliteConn, id: &str) -> Result<Vec<Asked>, String> {
     let rows = conn.query(
-        "SELECT id,question,answer,updated_at_secs FROM plugin_forum__questions
-         WHERE answer IS NOT NULL
-           AND author IN (SELECT id FROM mission_runs WHERE mission_id=?1)
-           AND id NOT IN (SELECT question FROM mission_question_receipts WHERE mission_id=?1)
-           AND updated_at_secs>=(SELECT max(started) FROM mission_runs WHERE mission_id=?1)
-         ORDER BY updated_at_secs,id",
+        "SELECT q.id,q.question,a.answer,q.updated_at_secs,1 FROM plugin_forum__questions q
+         JOIN _vapor_mission_answers a ON a.id=q.id
+         WHERE q.author IN (SELECT id FROM mission_runs WHERE mission_id=?1)
+           AND q.id NOT IN (SELECT question FROM mission_question_receipts WHERE mission_id=?1)
+           AND q.updated_at_secs>=(SELECT max(started) FROM mission_runs WHERE mission_id=?1)
+         ORDER BY q.updated_at_secs,q.id",
         &[id.into()],
     )?;
     Ok(rows.iter().map(in_forum).collect())
 }
 
-/// Puts each open question to the person from Forum into Needs you. Its key has the old ID,
-/// so it is asked once.
+/// Puts each open question to the person from Forum into Needs you. The Mission that asked it
+/// and every Mission that waits for it get one of their own, because an answer goes to one.
 fn move_questions(conn: &SqliteConn, host: &str) -> Result<(), String> {
     for row in conn.query(
         "SELECT q.id,q.question,q.created_at_secs,m.id,m.status FROM plugin_forum__questions q
-         LEFT JOIN missions m ON m.id=coalesce(
-             (SELECT mission_id FROM mission_runs WHERE id=q.author),
-             (SELECT id FROM mission_records
-              WHERE json_extract(data,'$.mission.brief.wake.question_id')=q.id))
-         WHERE q.audience='owner' AND q.answer IS NULL ORDER BY q.created_at_secs,q.id",
+         LEFT JOIN missions m ON m.id IN (
+             SELECT mission_id FROM mission_runs WHERE id=q.author
+             UNION ALL SELECT id FROM mission_records WHERE project=q.project AND q.id=
+                 CASE WHEN json_valid(data)
+                 THEN json_extract(data,'$.mission.brief.wake.question_id') END)
+         WHERE q.audience='owner' AND q.answer IS NULL ORDER BY q.created_at_secs,q.id,m.id",
         &[],
     )? {
-        let old = format!("forum-{}", row.text(0));
-        let mission = row.get_opt_string(3);
-        let key = match &mission {
-            // Archiving a mission takes its questions back.
-            Some(_) if row.text(4) == "archived" => continue,
-            Some(mission) => question_key(mission, &old),
-            None => old.clone(),
-        };
-        let known = conn.query(
-            "SELECT 1 FROM notifications WHERE key=?1",
-            &[key.as_str().into()],
-        )?;
-        if !known.is_empty() {
-            continue;
+        // Archiving a mission takes its questions back.
+        if row.text(4) != "archived" {
+            let (mission, at) = (row.get_opt_string(3), row.get_u64(2));
+            ask_again(conn, host, mission, row.text(0), row.text(1), at)?;
         }
-        let new = NewQuestion {
-            key: old,
-            question: row
-                .text(1)
-                .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                .take(vapor_notify::record::MAX_BODY)
-                .collect(),
-            choices: Vec::new(),
-        };
-        let mut content = new.content("");
-        content.refs.mission = mission;
-        // One that can't be shown stays where it is, and so do its words.
-        if content.check().is_ok() {
-            let then = by_vapor(host, row.get_u64(2));
-            notifications::open_in(conn, &then, &notifications::fresh_id()?, &key, content)?;
-        }
+    }
+    Ok(())
+}
+
+/// Asks the person a question from Forum. Its key has the old ID, so that happens once.
+fn ask_again(
+    conn: &SqliteConn,
+    host: &str,
+    mission: Option<String>,
+    id: &str,
+    question: &str,
+    at: Secs,
+) -> Result<(), String> {
+    let old = format!("forum-{id}");
+    let key = match &mission {
+        Some(mission) => question_key(mission, &old),
+        None => old.clone(),
+    };
+    let known = "SELECT 1 FROM notifications WHERE key=?1";
+    if !conn.query(known, &[key.as_str().into()])?.is_empty() {
+        return Ok(());
+    }
+    let new = NewQuestion {
+        key: old,
+        question: question
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .take(vapor_notify::record::MAX_BODY)
+            .collect(),
+        choices: Vec::new(),
+    };
+    let mut content = new.content("");
+    content.refs.mission = mission;
+    // One that can't be shown stays where it is, and so do its words.
+    if content.check().is_ok() {
+        let id = notifications::fresh_id()?;
+        notifications::open_in(conn, &by_vapor(host, at), &id, &key, content)?;
     }
     Ok(())
 }
@@ -383,7 +499,7 @@ fn list_waiting(
     };
     let mut body = String::from(
         "An active mission goes on by itself until its brief is met. These had no next date, or \
-         their brief names something that is gone, so nothing starts before you say so:\n",
+         something has to change first, so nothing starts before you say so:\n",
     );
     for name in waiting.iter().take(NAMED) {
         body.push_str(&format!("\n- {name}"));
@@ -423,51 +539,76 @@ fn list_waiting(
     notifications::open_in(conn, &by_vapor(host, now), &id, "missions/moved", content).map(drop)
 }
 
-/// Writes each Forum thread that a result names to a file, and returns the lines that link
-/// them.
-fn reports(conn: &SqliteConn, id: &str, folder: Option<&Path>) -> Result<Vec<String>, String> {
-    let Some(folder) = folder else {
-        return Ok(Vec::new());
-    };
-    let threads = conn.query(
-        "SELECT id,title FROM plugin_forum__threads t WHERE EXISTS(
-             SELECT 1 FROM mission_runs WHERE mission_id=?1 AND instr(checkpoint,t.id))
-         ORDER BY created_at_secs,id",
-        &[id.into()],
-    )?;
-    let safe = |id: &str| -> String {
-        let plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-        id.chars().filter(plain).collect()
-    };
-    let folder = folder.join(safe(id));
-    let mut lines = Vec::new();
-    for thread in &threads {
-        let title = one_line(thread.text(1));
-        let mut text = format!("# {title}\n");
-        for post in conn.query(
-            "SELECT author,created_at_secs,body FROM plugin_forum__posts
-             WHERE thread_id=?1 ORDER BY created_at_secs,id",
-            &[thread.text(0).into()],
-        )? {
-            let at = Timestamp::from_millis(post.get_u64(1).saturating_mul(1000));
-            let (author, body) = (post.text(0), post.text(2));
-            text.push_str(&format!("\n---\n\n**{author}**, {at}\n\n{body}\n"));
+/// Writes each Forum thread that a result names to a file. Returns the log lines that link
+/// the files, for each Mission that isn't here yet.
+fn reports(
+    conn: &SqliteConn,
+    host: &str,
+    folder: &Path,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let (mut lines, mut seen) = (BTreeMap::<_, Vec<_>>::new(), BTreeSet::new());
+    for run in conn.query(
+        "SELECT mission_id,checkpoint FROM mission_runs r WHERE host=?1 AND checkpoint IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM missions m WHERE m.id=r.mission_id)
+         ORDER BY started,rowid",
+        &[host.into()],
+    )? {
+        let mission = run.get_string(0);
+        for thread in threads(run.text(1)) {
+            if seen.insert((mission.clone(), thread.to_owned()))
+                && let Some(line) = report(conn, &folder.join(safe(&mission)), thread)?
+            {
+                lines.entry(mission.clone()).or_default().push(line);
+            }
         }
-        let path = folder.join(format!("{}.md", safe(thread.text(0))));
-        // A move that was cut short leaves its files behind.
-        let _ = std::fs::remove_file(&path);
-        let saved = private_file::create_dir(&folder, true)
-            .and_then(|()| private_file::open(&path, private_file::Create::New))
-            .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
-        lines.push(match saved {
-            Ok(()) => format!(
-                "What it wrote in Vapor Forum: [{title}]({})",
-                path.display()
-            ),
-            Err(e) => format!("What it wrote in Vapor Forum, {title}, couldn't be saved: {e}"),
-        });
     }
     Ok(lines)
+}
+
+/// The Forum threads that a text names, such as `thr-1766448000000-0000-0123456789abcdef`.
+fn threads(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices("thr-").map(move |(at, _)| {
+        let id = &text[at..];
+        let end = id.find(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        id[..end.unwrap_or(id.len())].trim_end_matches('-')
+    })
+}
+
+fn report(conn: &SqliteConn, folder: &Path, thread: &str) -> Result<Option<String>, String> {
+    let title = "SELECT title FROM plugin_forum__threads WHERE id=?1";
+    let title = conn.query(title, &[thread.into()])?;
+    let Some(title) = title.first().map(|row| one_line(row.text(0))) else {
+        return Ok(None);
+    };
+    let mut text = format!("# {title}\n");
+    for post in conn.query(
+        "SELECT author,created_at_secs,body FROM plugin_forum__posts
+         WHERE thread_id=?1 ORDER BY created_at_secs,id",
+        &[thread.into()],
+    )? {
+        let at = Timestamp::from_millis(post.get_u64(1).saturating_mul(1000));
+        let (author, body) = (post.text(0), post.text(2));
+        text.push_str(&format!("\n---\n\n**{author}**, {at}\n\n{body}\n"));
+    }
+    let path = folder.join(format!("{thread}.md"));
+    // A move that was cut short leaves its files behind.
+    let _ = std::fs::remove_file(&path);
+    let saved = private_file::create_dir(folder, true)
+        .and_then(|()| private_file::open(&path, private_file::Create::New))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
+    Ok(Some(match saved {
+        Ok(()) => format!(
+            "What it wrote in Vapor Forum: [{title}]({})",
+            path.display()
+        ),
+        Err(e) => format!("What it wrote in Vapor Forum, {title}, couldn't be saved: {e}"),
+    }))
+}
+
+/// An ID as a file name that never leads out of its folder.
+fn safe(id: &str) -> String {
+    let plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    id.chars().filter(plain).collect()
 }
 
 /// The text as a title: one line, and not too long.

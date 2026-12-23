@@ -93,9 +93,13 @@ impl std::fmt::Debug for VaporStore {
 impl VaporStore {
     pub fn open_in_memory(device_id: &str) -> Result<Self, String> {
         #[cfg(any(test, feature = "test-template"))]
-        return template::in_memory(device_id);
-        #[allow(unreachable_code)]
-        Self::from_conn(SqliteConn::open_in_memory()?, device_id)
+        {
+            template::in_memory(device_id)
+        }
+        #[cfg(not(any(test, feature = "test-template")))]
+        {
+            Self::from_conn(SqliteConn::open_in_memory()?, device_id)
+        }
     }
 
     /// Opens the database at `path`. Makes it when there is none, and brings an older one to
@@ -201,7 +205,10 @@ impl VaporStore {
             &[],
         )?;
         // One row that can't be read doesn't hide the others.
-        let mut tasks: Vec<_> = rows.iter().filter_map(|row| decode_task(row).ok()).collect();
+        let mut tasks: Vec<_> = rows
+            .iter()
+            .filter_map(|row| decode_task(row).ok())
+            .collect();
         tasks.sort_by(|a, b| {
             b.updated_at_secs
                 .cmp(&a.updated_at_secs)
@@ -464,7 +471,8 @@ mod tests {
             .conn
             .exec_batch(concat!(
                 include_str!("old_tables.sql"),
-                "INSERT INTO _vapor_outbox VALUES('waiting');
+                "INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc)
+                     VALUES('core','core_tasks','waiting','upsert','');
                  INSERT INTO plugin_forum__threads VALUES('t','p','A','open','a','','{}',1,1);
                  INSERT INTO mission_records VALUES('m','host','p','{}',NULL,NULL,NULL);
                  INSERT INTO _vapor_meta VALUES('sync.session_facets','on');"
@@ -488,7 +496,9 @@ mod tests {
         let drops = "DROP TABLE plugin_forum__questions; DROP TABLE mission_question_receipts;
                      DROP TABLE mission_runs; DROP TABLE mission_records;";
         store.lock().conn.exec_batch(drops).unwrap();
-        store.upsert_task(&sample_task("task", "Newest", 3)).unwrap();
+        store
+            .upsert_task(&sample_task("task", "Newest", 3))
+            .unwrap();
         let row = "UPDATE notifications SET state=state";
         store.lock().conn.exec_batch(row).unwrap();
     }

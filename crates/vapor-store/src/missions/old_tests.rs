@@ -94,6 +94,17 @@ fn forum_question(db: &VaporStore, id: &str, to: &str, author: &str, answer: Opt
     );
 }
 
+/// Another device answered the question too, and nobody has compared the answers.
+fn other_answer(db: &VaporStore, question: &str) {
+    sql(
+        db,
+        "INSERT INTO plugin_forum__answer_revisions(id,project,question_id,answer_hlc,
+                                                    envelope_json)
+         VALUES('other-'||?1,'books',?1,'','{\"answer\":\"Postgres.\"}')",
+        &[question.into()],
+    );
+}
+
 fn moved(db: &VaporStore) {
     let unread = db.move_old_missions(HOST, None, NOW).unwrap();
     assert!(unread.is_empty(), "{unread:?}");
@@ -101,6 +112,13 @@ fn moved(db: &VaporStore) {
 
 fn get(db: &VaporStore, id: &str) -> Listed {
     db.list_missions(Some(id), 50).unwrap().pop().unwrap()
+}
+
+/// What the program that keeps missions going finds. A test in `vapord` reads it with that
+/// program's own type.
+fn manager(db: &VaporStore, id: &str) -> Value {
+    let managed = db.managed_mission(id).unwrap().unwrap();
+    serde_json::from_str(&managed.manager).unwrap()
 }
 
 fn open_items(db: &VaporStore) -> Vec<NotificationRow> {
@@ -123,9 +141,11 @@ fn manual() -> Value {
 fn each_old_mission_comes_over_in_its_state() {
     let db = before();
     let later = json!({"kind": "at", "at_secs": MORNING});
+    let far = json!({"kind": "at", "at_secs": NOW + 30 * DAY});
     let event = json!({"kind": "event", "key": "released"});
     mission(&db, "daily", "active", "Write the news.", daily());
     mission(&db, "once", "active", "Look once.", later);
+    mission(&db, "far", "active", "Look in February.", far);
     mission(&db, "parked", "active", "Tidy up.", manual());
     mission(&db, "event", "active", "Wait for it.", event);
     mission(&db, "forum", "active", "Post it to Forum.", daily());
@@ -141,6 +161,8 @@ fn each_old_mission_comes_over_in_its_state() {
     let morning = Some(MORNING);
     assert_eq!(state("daily"), (active, morning, morning, "".into()));
     assert_eq!(state("once"), (active, morning, None, "".into()));
+    let week = Some(NOW + 7 * DAY);
+    assert_eq!(state("far"), (active, week, None, "".into()));
     assert_eq!(state("parked"), (paused, None, None, NO_DATE.into()));
     assert_eq!(state("event"), (paused, None, None, NO_DATE.into()));
     assert_eq!(state("forum"), (paused, None, morning, FORUM.into()));
@@ -152,6 +174,12 @@ fn each_old_mission_comes_over_in_its_state() {
     assert_eq!(daily.brief, "Write the news.");
     assert_eq!(daily.folder, "/src/books");
     assert_eq!(daily.every_secs, Some(86_400));
+    // Without this, the program takes the moment of the update for the first check.
+    let checks = |at: u64| json!({"look_at": at, "check_at": at});
+    assert_eq!(manager(&db, "daily"), checks(MORNING));
+    assert_eq!(manager(&db, "far"), checks(NOW + 7 * DAY));
+    let date = "It was to go on at 2027-02-14T08:00:00.000Z, and not before.";
+    assert_eq!(get(&db, "far").log.last().unwrap().text, date);
 
     let items = open_items(&db);
     let [item] = items.as_slice() else {
@@ -268,6 +296,164 @@ fn an_open_question_is_asked_again_and_its_mission_goes_on() {
 }
 
 #[test]
+fn an_answer_that_devices_disagree_on_does_not_count() {
+    let db = before();
+    let wake = |id: &str| json!({"kind": "question", "question_id": id});
+    mission(&db, "db", "active", "Choose a database.", wake("q-1"));
+    mission(&db, "over", "ended", "Build the site.", wake("q-2"));
+    for (id, mission, n) in [("q-1", "db", 1), ("q-2", "over", 2)] {
+        let asker = pass(&db, mission, n, Some("Asked."));
+        forum_question(&db, id, "owner", &asker, Some("SQLite."));
+        other_answer(&db, id);
+    }
+    // An answer in another project never reached a Mission either.
+    mission(&db, "elsewhere", "active", "Ask them.", wake("q-3"));
+    forum_question(&db, "q-3", "owner", "somebody", Some("SQLite."));
+    let other = "UPDATE plugin_forum__questions SET project='songs' WHERE id='q-3'";
+    sql(&db, other, &[]);
+    moved(&db);
+
+    let state = |id| {
+        let m = get(&db, id).mission;
+        (m.status, m.check_at, m.status_line)
+    };
+    assert_eq!(state("db"), (Status::Paused, None, DISPUTED.into()));
+    assert_eq!(state("elsewhere"), (Status::Paused, None, NO_DATE.into()));
+    for id in ["db", "over", "elsewhere"] {
+        let log = get(&db, id).log;
+        assert!(log.iter().all(|e| !e.text.contains("SQLite.")), "{log:?}");
+    }
+    let items = open_items(&db);
+    let shown: Vec<_> = items
+        .iter()
+        .filter(|i| i.content.need == Some(Need::Question))
+        .map(|i| (i.content.refs.mission.as_deref(), i.content.body.as_deref()))
+        .collect();
+    let again = "Is q-1\nright?\n\nYour devices have different answers to this, so none of them \
+                 counts.";
+    assert_eq!(shown, [(Some("db"), Some(again))]);
+    let list = items.iter().find(|i| i.key == "missions/moved").unwrap();
+    let list = list.content.body.as_deref().unwrap();
+    let why = "\n- The db: your devices have different answers to its question\n";
+    assert!(list.contains(why), "{list}");
+}
+
+// In the old version one question could hold up several Missions.
+#[test]
+fn every_mission_that_waits_for_a_question_gets_an_answer() {
+    let db = before();
+    let wake = json!({"kind": "question", "question_id": "q-1"});
+    mission(&db, "one", "active", "Choose a database.", wake.clone());
+    mission(&db, "two", "active", "Write the schema.", wake);
+    let asker = pass(&db, "one", 1, Some("Asked."));
+    forum_question(&db, "q-1", "owner", &asker, None);
+    moved(&db);
+    moved(&db);
+
+    let items = open_items(&db);
+    assert_eq!(items.len(), 2);
+    for item in items {
+        let given = Given {
+            action: "reply".into(),
+            value: None,
+            text: Some(format!("For {}.", item.content.refs.mission.unwrap())),
+        };
+        let step = Step::Answer { given, seen: None };
+        db.notification_step(by_vapor(HOST, NOW), &item.id, &step)
+            .unwrap()
+            .unwrap();
+    }
+    for id in ["one", "two"] {
+        let unread = db.managed_mission(id).unwrap().unwrap().unread;
+        let texts: Vec<_> = unread.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, [format!("Is q-1\nright?\n\nAnswer: For {id}.")]);
+    }
+}
+
+#[test]
+fn a_pass_that_is_at_work_goes_on_as_the_first_worker() {
+    let db = before();
+    let at_work = |id: &str, status: &str, wake: Value, n: u64, result: Option<&str>| {
+        mission(&db, id, status, "Write the news.", wake);
+        let run = pass(&db, id, n, result);
+        sql(
+            &db,
+            "UPDATE mission_records SET data=json_set(data,'$.mission.active_run_id',?2)
+             WHERE id=?1",
+            &[id.into(), run.as_str().into()],
+        );
+        run
+    };
+    let daily = at_work("news", "active", daily(), 1, None);
+    let parked = at_work("parked", "active", manual(), 2, None);
+    at_work("ended", "ended", manual(), 3, None);
+    // This one has its result. Only its usage wasn't counted so far.
+    at_work("counted", "active", manual(), 4, Some("Done."));
+    let codex = "INSERT INTO core_tasks(id,record_json,hlc,updated_at_secs)
+                 VALUES(?1,'{\"provider\":\"codex\"}','',1)";
+    sql(&db, codex, &[parked.as_str().into()]);
+    moved(&db);
+
+    let check = |id| {
+        let m = get(&db, id).mission;
+        (m.status, m.check_at)
+    };
+    assert_eq!(check("news"), (Status::Active, Some(MORNING)));
+    assert_eq!(check("parked"), (Status::Active, Some(NOW + DAY)));
+    assert_eq!(check("counted"), (Status::Paused, None));
+    let worker = |id| manager(&db, id)["workers"][0].clone();
+    for (id, run, model, scheduled) in [
+        ("news", &daily, "opus", true),
+        ("parked", &parked, "sol", false),
+    ] {
+        let worker = worker(id);
+        assert_eq!(worker["session"], json!(run));
+        assert_eq!(worker["model"], model);
+        assert_eq!(worker["scheduled"], scheduled);
+    }
+    assert!(worker("ended").is_null() && worker("counted").is_null());
+    let unread = db.managed_mission("news").unwrap().unwrap().unread;
+    let [line] = unread.as_slice() else {
+        panic!("{unread:?}")
+    };
+    assert!(line.text.ends_with("It goes on as w1."));
+    assert_eq!(line.session.as_ref(), Some(&daily));
+}
+
+// When the move fails, the daemon goes on without it, and then closes what ended sessions left.
+#[test]
+fn a_question_waits_for_its_mission_to_move() {
+    let db = before();
+    let key = format!("{NEEDS_YOU}ntf_1.1800000000000");
+    let wake = json!({"kind": "event", "key": key});
+    mission(&db, "db", "active", "Choose a database.", wake);
+    let asker = pass(&db, "db", 1, Some("Asked."));
+    let new = NewQuestion {
+        key: "a".into(),
+        question: "Which one?".into(),
+        choices: Vec::new(),
+    };
+    let mut content = new.content("db");
+    content.refs.session = Some(asker.clone());
+    let key = format!("session/{asker}/ask/a");
+    db.open_notification(by_vapor(HOST, NOW), "ntf_1", &key, content)
+        .unwrap()
+        .unwrap();
+    let left = || {
+        db.sync_session_needs(by_vapor(HOST, NOW), &asker, None, true)
+            .unwrap();
+        open_items(&db).len()
+    };
+    assert_eq!(left(), 1);
+    moved(&db);
+    assert_eq!(left(), 1);
+    assert_eq!(get(&db, "db").mission.check_at, Some(NOW + DAY));
+    db.set_mission(HOST, "db", MissionAct::Archive, NOW)
+        .unwrap();
+    assert_eq!(left(), 0);
+}
+
+#[test]
 fn an_answer_that_no_pass_has_seen_comes_over_unread() {
     let db = before();
     let wake = json!({"kind": "question", "question_id": "q-1"});
@@ -349,8 +535,8 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
     // An ID never leads out of the folder.
     let id = "../news";
     mission(&db, id, "active", "Write the news.", daily());
-    pass(&db, id, 1, Some("Posted to t-1-a."));
-    for (id, title) in [("t-1-a", "News of\nthe day"), ("t-2-b", "Other")] {
+    pass(&db, id, 1, Some("Posted to thr-1-a."));
+    for (id, title) in [("thr-1-a", "News of\nthe day"), ("thr-2-b", "Other")] {
         sql(
             &db,
             "INSERT INTO plugin_forum__threads(id,project,title,status,created_by,hlc,
@@ -375,7 +561,7 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
     }
     db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
 
-    let file = dir.join("news/t-1-a.md");
+    let file = dir.join("news/thr-1-a.md");
     let text = std::fs::read_to_string(&file).unwrap();
     assert_eq!(
         text,
@@ -391,7 +577,7 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
             file.display()
         )
     );
-    assert!(!dir.join("news/t-2-b.md").exists());
+    assert!(!dir.join("news/thr-2-b.md").exists());
 }
 
 #[test]
@@ -443,8 +629,11 @@ fn doing_it_again_changes_nothing() {
 fn one_that_cannot_be_read_stays_behind_alone() {
     let db = before();
     mission(&db, "good", "active", "Write the news.", daily());
+    forum_question(&db, "q-1", "owner", "somebody", None);
     let sent = "INSERT INTO mission_records(id,host,project,data) VALUES(?1,?2,'books',?3)";
-    sql(&db, sent, &["bad".into(), HOST.into(), "{}".into()]);
+    for (id, data) in [("bad", "{}"), ("worse", "oops")] {
+        sql(&db, sent, &[id.into(), HOST.into(), data.into()]);
+    }
     mission(&db, "elsewhere", "active", "Not here.", daily());
     sql(
         &db,
@@ -452,7 +641,7 @@ fn one_that_cannot_be_read_stays_behind_alone() {
         &[],
     );
     let unread = db.move_old_missions(HOST, None, NOW).unwrap();
-    assert_eq!(unread.len(), 1);
+    assert_eq!(unread.len(), 2);
     assert!(unread[0].starts_with("The Mission bad can't be read: "));
     let ids: Vec<_> = db.mission_records().unwrap();
     assert_eq!(
@@ -466,4 +655,8 @@ fn a_new_database_has_nothing_to_bring_over() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     moved(&db);
     assert!(db.list_missions(None, 50).unwrap().is_empty());
+    assert!(
+        !db.read_missions(|conn| keeps_questions(conn, "news"))
+            .unwrap()
+    );
 }
