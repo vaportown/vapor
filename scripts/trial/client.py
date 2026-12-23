@@ -16,7 +16,7 @@ without one it works for three seconds and says "Done.".
   ["helpers", [["words", seconds], …], "command"]  Claude's agents in the background, and a shell that runs on
 `Home.tell` replaces the steps while it runs.
 
-Who is signed in and how much is used comes from trial.json in the login's own folder."""
+Who is signed in and how much is used comes from trial.json in the login's own folder. There, `free` is when a free reset ends."""
 import base64, codecs, contextlib, datetime, fcntl, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
@@ -279,6 +279,16 @@ def codex_server():
                      "rateLimitReachedType": "rate_limit_reached" if full else None}
             a["result"] = {"rateLimits": meter, "rateLimitsByLimitId": {"codex": meter}, "ordinaryUsageAllowed": not full,
                            "rateLimitReachedType": meter["rateLimitReachedType"]}
+            if LOGIN.get("free"):
+                credit = {"creditId": "free-week", "resetType": "codexRateLimits", "status": "available", "expiresAt": LOGIN["free"]}
+                a["result"]["rateLimitResetCredits"] = {"availableCount": 1, "credits": [credit]}
+        elif way == "account/rateLimitResetCredit/consume":
+            note("reset claimed", login=LOGIN["email"])
+            a["result"] = {"outcome": "reset" if LOGIN.get("free") else "noCredit"}
+            if LOGIN.get("free"):  # Codex begins a new week. Claude keeps the end of the old one.
+                now = int(time.time())
+                LOGIN.update(free=None, five=0, five_resets=now + 18000, week=0, week_resets=now + 604800)
+                save(LOGIN, f"{CFG}/trial.json")
         elif way == "model/list":
             a["result"] = {"data": [{"id": m, "model": m, "displayName": m, "hidden": False, "defaultReasoningEffort": "medium",
                                      "supportedReasoningEfforts": [{"reasoningEffort": e, "description": e} for e in LEVELS["codex"]]}

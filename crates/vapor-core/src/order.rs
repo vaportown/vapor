@@ -9,9 +9,8 @@
 //! 3. Another login of its client with room. When only the limit of its own model is full, and
 //!    no other login has room for that model: Opus on its own login.
 //! 4. Claim the free reset of a login of its client, if a seventh of a week comes back.
-//! 5. Another client: the one that the session began in, then Claude Code and Codex, then
-//!    Antigravity.
-//! 6. A login with little left.
+//! 5. Another client: the one that the session began in, then Claude Code and Codex.
+//! 6. A login with little left, then Antigravity.
 //! 7. Any free reset that gives back five points.
 //! 8. Wait for the login that has room first.
 //!
@@ -167,6 +166,50 @@ pub fn has_room(login: &Login, now: u64) -> bool {
     list.has_room(login)
 }
 
+/// When the daemon looks whether to claim the free reset of a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claims {
+    /// A session at its limit asks. The list has weighed the other logins.
+    Asked,
+    /// No session asks.
+    Unasked,
+    /// No session asks, and the Mac may be asleep later until the offer ends.
+    LastCall,
+}
+
+/// Whether so little is left that the next turns use it up.
+pub fn as_good_as_full(week: &QuotaWindow, sessions: u32, now: u64) -> bool {
+    left(week, now) <= nothing_left(sessions > 1)
+}
+
+/// Whether the daemon claims the free reset of a login, by its newest reading of the week. In
+/// the last hour of an offer there is nothing left to keep it for, so any share that comes back
+/// is enough.
+pub fn pays(
+    client: ProviderKind,
+    week: &QuotaWindow,
+    claims: Claims,
+    ends: Option<u64>,
+    sessions: u32,
+    now: u64,
+) -> bool {
+    let (left, full) = (left(week, now), as_good_as_full(week, sessions, now));
+    let back = comes_back(client, if full { ALL } else { ALL - left }, week, now);
+    let goes_on = |ahead| week.resets_at_secs.is_none_or(|at| at > now + ahead);
+    let ends_within = |ahead| ends.is_some_and(|at| at <= now + ahead);
+    if ends_within(HOUR) {
+        return back > 0;
+    }
+    match claims {
+        // A full five-hour limit alone never uses one up.
+        Claims::Asked => {
+            back >= FIVE_POINTS && goes_on(HOUR) && (left <= TENTH || ends_within(DAY))
+        }
+        Claims::Unasked => back >= THIRD && goes_on(DAY) && full,
+        Claims::LastCall => back >= THIRD && goes_on(HOUR),
+    }
+}
+
 macro_rules! rules {
     ($($rule:ident)*) => {
         /// What the list goes by. A test turns off each one alone, and some case has to notice.
@@ -202,6 +245,53 @@ fn limits(login: &Login) -> impl Iterator<Item = (&QuotaWindow, u64)> {
     five_hour.chain(weeks.map(|limit| (limit, HOUR_OF_WEEK)))
 }
 
+/// What is left of a limit. All of it, once its reset has passed.
+fn left(limit: &QuotaWindow, now: u64) -> u64 {
+    match limit.resets_at_secs {
+        Some(at) if at <= now => ALL,
+        _ => limit.used.remaining().into(),
+    }
+}
+
+/// How little of a limit counts as nothing.
+fn nothing(login: &Login, on: impl Fn(Rule) -> bool) -> u64 {
+    match login.at_work {
+        1.. if on(Rule::SeveralTurns) => nothing_left(true),
+        _ if on(Rule::OneTurn) => nothing_left(false),
+        _ => 0,
+    }
+}
+
+fn nothing_left(several_sessions: bool) -> u64 {
+    if several_sessions {
+        SEVERAL_TURNS
+    } else {
+        ONE_TURN
+    }
+}
+
+/// What a claim gives back of a limit, as a share of all of it. Claude keeps the day of its
+/// reset. Codex starts anew, so what is left until its own reset is lost.
+fn comes_back(client: ProviderKind, used: u64, limit: &QuotaWindow, now: u64) -> u64 {
+    match client {
+        ProviderKind::Claude => used,
+        ProviderKind::Codex => {
+            // Some plans have one limit for the month.
+            let length = limit.window_secs.max(WEEK);
+            let ahead = limit.resets_at_secs.unwrap_or(0).saturating_sub(now);
+            (used + ahead.min(length) * ALL / length).saturating_sub(ALL)
+        }
+        ProviderKind::Antigravity => 0,
+    }
+}
+
+impl Login {
+    /// Whether its limits leave a turn. Its door can be closed all the same.
+    pub fn has_turns(&self, now: u64) -> bool {
+        limits(self).all(|(limit, _)| left(limit, now) > nothing(self, |_| true))
+    }
+}
+
 fn offer_ends(login: &Login) -> Option<u64> {
     login.reset.and_then(|reset| reset.ends)
 }
@@ -211,21 +301,12 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         self.off != Some(rule)
     }
 
-    /// What is left of a limit. All of it, once its reset has passed.
     fn left(&self, limit: &QuotaWindow) -> u64 {
-        match limit.resets_at_secs {
-            Some(at) if at <= self.now => ALL,
-            _ => limit.used.remaining().into(),
-        }
+        left(limit, self.now)
     }
 
     fn is_full(&self, login: &Login, limit: &QuotaWindow) -> bool {
-        let nothing = match login.at_work {
-            1.. if self.on(Rule::SeveralTurns) => SEVERAL_TURNS,
-            _ if self.on(Rule::OneTurn) => ONE_TURN,
-            _ => 0,
-        };
-        self.left(limit) <= nothing
+        self.left(limit) <= nothing(login, |rule| self.on(rule))
     }
 
     /// From when the login takes turns. `None` when nobody knows.
@@ -275,8 +356,6 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             })
     }
 
-    /// What a claim gives back, as a share of a week. Claude keeps the day of its reset. Codex
-    /// starts a new week, so what is left of the old one is lost.
     fn worth(&self, login: &Login, week: &QuotaWindow) -> u64 {
         let used = if self.is_full(login, week) {
             ALL
@@ -284,12 +363,8 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             ALL - self.left(week)
         };
         match login.client {
-            ProviderKind::Antigravity => 0,
-            ProviderKind::Codex if self.on(Rule::CodexWeek) => {
-                let ahead = week.resets_at_secs.unwrap_or(0).saturating_sub(self.now);
-                (used + ahead.min(WEEK) * ALL / WEEK).saturating_sub(ALL)
-            }
-            ProviderKind::Claude | ProviderKind::Codex => used,
+            ProviderKind::Codex if !self.on(Rule::CodexWeek) => used,
+            client => comes_back(client, used, week, self.now),
         }
     }
 
@@ -373,14 +448,20 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         logins.collect()
     }
 
-    /// The clients in their order: the session's own, the one it began in, and Antigravity
-    /// last, because one login serves all of its sessions.
-    fn place(&self, login: &Login) -> (bool, bool, bool) {
+    /// The clients in their order: the session's own, then the one it began in.
+    fn place(&self, login: &Login) -> (bool, bool) {
         (
             login.client != self.session.client,
             login.client != self.session.home && self.on(Rule::HomeFirst),
-            login.client == ProviderKind::Antigravity && self.on(Rule::AntigravityLast),
         )
+    }
+
+    /// One login of Antigravity serves all of its sessions, so it comes after what little the
+    /// others have left, unless the session began there.
+    fn comes_last(&self, login: &Login) -> bool {
+        login.client == ProviderKind::Antigravity
+            && login.client != self.session.home
+            && self.on(Rule::AntigravityLast)
     }
 
     /// What expires first goes first. Without a date nothing expires.
@@ -472,17 +553,24 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         {
             return say(4, step);
         }
-        if self.on(Rule::OtherClient) {
-            let elsewhere = others.iter().copied().filter(|login| !same_client(login));
+        // The sessions that work there share what is left.
+        let share = |login: &Login| {
+            let sessions = u64::from(login.at_work) * u64::from(self.on(Rule::AtWork)) + 1;
+            let left = limits(login).map(|(limit, _)| self.left(limit)).min();
+            left.map(|left| left / sessions)
+        };
+        let most = |login: &Login| Reverse(share(login).filter(|_| self.on(Rule::MostLeft)));
+        for (line, last) in [(5, false), (6, true)] {
+            let group = || {
+                let others = others.iter().copied();
+                others.filter(move |login| self.comes_last(login) == last)
+            };
+            let elsewhere =
+                group().filter(|login| !same_client(login) && self.on(Rule::OtherClient));
             if let Some(step) = self.best_move(elsewhere) {
-                return say(5, step);
+                return say(line, step);
             }
-        }
-        if self.on(Rule::LittleLeft) {
-            let left = |login: &Login| limits(login).map(|(limit, _)| self.left(limit)).min();
-            let most = |login: &Login| Reverse(left(login).filter(|_| self.on(Rule::MostLeft)));
-            let little = others.iter().copied();
-            let little = little.filter(|login| self.takes_turns(login));
+            let little = group().filter(|l| self.takes_turns(l) && self.on(Rule::LittleLeft));
             if let Some(login) =
                 little.min_by_key(|l| (self.place(l), (self.offers)(l), most(l), &l.id))
             {

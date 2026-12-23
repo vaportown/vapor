@@ -171,6 +171,7 @@ fn change<T>(
             folder: Folder::Own,
             usual: crate::home::missions::mission_choice(state, &found.mission).family,
             week: state.used().of(mission).week,
+            count_fails: state.used().fails(),
         };
         let view = View {
             mission: &found.mission,
@@ -350,6 +351,7 @@ fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
             folder: Folder::Own,
             usual: Family::Opus,
             week: None,
+            count_fails: false,
         };
         let view = View {
             mission: &found.mission,

@@ -315,6 +315,7 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
                 folder: Folder::Own,
                 usual: Family::Opus,
                 week: None,
+                count_fails: false,
             },
             now,
         };
@@ -899,6 +900,7 @@ fn a_daemon_brings_the_old_missions_over_when_it_opens_the_database() {
         folder: Folder::Own,
         usual: Family::Opus,
         week: None,
+        count_fails: false,
     };
     let db = state.vapor_store().unwrap();
     for id in ["news", "site"] {

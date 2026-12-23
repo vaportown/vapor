@@ -1439,6 +1439,28 @@ pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bo
     }))
 }
 
+/// Whether this session works for a mission that is paused or at its limit. The chat never waits,
+/// and neither does a session that the mission is done with.
+pub(crate) fn rests(conn: &SqliteConn, session: &str) -> Result<bool, String> {
+    let Some(id) = of_session(conn, session)? else {
+        return Ok(false);
+    };
+    let rows = conn.query_cached(
+        "SELECT CAST(manager AS BLOB),status='paused' FROM missions WHERE id=?1",
+        &[id.into()],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let manager: serde_json::Value = serde_json::from_str(manager_text(row, 0)).unwrap_or_default();
+    let works = |worker: &serde_json::Value| {
+        worker["session"] == session && worker["stage"].get("ended").is_none()
+    };
+    let workers = manager["workers"].as_array();
+    Ok(workers.is_some_and(|all| all.iter().any(works))
+        && (row.get_i64(1) != 0 || manager["limit"]["full"].is_object()))
+}
+
 /// The mission that a session's own record names.
 pub(crate) fn of_session(conn: &SqliteConn, session: &str) -> Result<Option<String>, String> {
     let rows = conn.query_cached(

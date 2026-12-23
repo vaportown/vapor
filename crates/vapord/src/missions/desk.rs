@@ -429,6 +429,7 @@ impl Desk {
             folder,
             usual: missions::mission_choice(&self.state, mission).family,
             week: self.state.used().of(&mission.id).week,
+            count_fails: self.state.used().fails(),
         };
         // Settle a paused opening like a lost reply. Even after a restart,
         // a fence tells us it was cancelled and costs no worker retry.
