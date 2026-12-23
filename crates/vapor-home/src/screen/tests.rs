@@ -692,8 +692,8 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     for part in [SESSIONS, MISSIONS, USAGE] {
         stage.parts[part].show(&["one"]);
     }
-    let offline = FromDaemon::Offline("The daemon isn't installed.".into());
-    stage.screen.daemon(offline, 5);
+    let away = away("The daemon isn't installed.", true);
+    stage.screen.daemon(away, 5);
     let words = "▎ text   Claude  Opus   The daemon isn't installed.";
     assert_eq!(stage.text().concat().trim(), words);
 
