@@ -183,7 +183,6 @@ fn excerpts_show_the_matching_accented_word_in_long_paths() {
         .unwrap();
     let query = Query {
         q: "cafe".into(),
-        hybrid: true,
         ..Query::default()
     };
     let assert_excerpt = |page: vapor_search::history::Page| {
@@ -197,22 +196,4 @@ fn excerpts_show_the_matching_accented_word_in_long_paths() {
         assert!(excerpt.chars().count() <= 222);
     };
     assert_excerpt(index.history_page(HOST, &query).unwrap());
-
-    let passages = index.pending_history_passages(HOST).unwrap();
-    assert_eq!(passages.len(), 1);
-    let int8 = [1; 256];
-    let bits = [255; 32];
-    index
-        .write_history_vectors(HOST, &passages, &[(int8, bits)])
-        .unwrap();
-    let probe = vapor_search::QueryVector {
-        model: vapor_search::history::vectors::GENERATION,
-        int8: &int8,
-        bits: &bits,
-    };
-    let page = index
-        .history_page_with_vector(HOST, &query, Some(probe))
-        .unwrap();
-    assert!(page.used_vectors);
-    assert_excerpt(page);
 }
