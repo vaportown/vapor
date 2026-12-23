@@ -55,8 +55,6 @@ pub fn sqlite_files_current(
     Ok(true)
 }
 
-#[cfg(feature = "paired-browser")]
-pub mod browser_channel;
 #[cfg(feature = "local-reply")]
 pub mod codex;
 pub mod command_output;
@@ -73,8 +71,6 @@ pub mod local_reply;
 pub mod object_dir;
 pub mod paths;
 pub mod peer;
-#[cfg(feature = "presence")]
-pub mod presence;
 pub mod private_file;
 pub mod process;
 #[cfg(feature = "pty-handover")]

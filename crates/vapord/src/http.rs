@@ -24,13 +24,12 @@ use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetResponse, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
     FocusTaskResponse, HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
-    PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse,
-    TaskRecord, TaskState,
+    PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
+    TaskState,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
 
 use crate::events_v2::HostRule;
-pub use crate::state::RoutingStatus;
 use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -196,28 +195,18 @@ fn scoped_router(
                 post(probe_usage)
             },
         )
-        .route("/v1/plugins", get(list_plugins))
-        .route("/v1/plugins/reload", post(reload_plugins))
-        .route("/v1/plugins/{name}/test", post(test_plugin))
-        .route("/v1/routing", get(routing_status))
         .route(
             "/v1/dispatch",
-            post(dispatch_http)
-                .layer::<_, std::convert::Infallible>(axum::Extension((
-                    rule,
-                    crate::events_v2::Guard::new(state.clone(), rule, auth_token.clone()),
-                )))
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    // Each decoded ASCII byte can be written as a six-byte JSON
-                    // escape. Allow space for the other DispatchRequest fields.
-                    6 * vapor_core::dispatch::MAX_WRITING_BYTES + 64 * 1024,
-                )),
+            post(dispatch_task).layer(axum::extract::DefaultBodyLimit::max(
+                // Each decoded ASCII byte can be written as a six-byte JSON
+                // escape. Allow space for the other DispatchRequest fields.
+                6 * vapor_core::dispatch::MAX_WRITING_BYTES + 64 * 1024,
+            )),
         )
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
         .merge(person_actions)
-        .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
         .route(
@@ -227,10 +216,6 @@ fn scoped_router(
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
-        .route(
-            "/v1/tasks/{id}/focus-confirmed",
-            post(focus_confirmed).layer(axum::extract::DefaultBodyLimit::max(8192)),
-        )
         .route("/v1/tasks/{id}/close", post(close_task))
         .route("/v1/tasks/{id}/archive", post(archive_selected))
         .route("/v1/tasks/{id}/resume", post(resume_task))
@@ -252,7 +237,6 @@ fn scoped_router(
                     .merge(crate::home::missions::routes())
                     .merge(crate::routing_preview::review_routes())
                     .merge(crate::state::rex_panes::routes())
-                    .merge(crate::panel::routes())
                     .merge(crate::forum_quotes::routes(state.clone()))
                     .merge(crate::forum_claims::routes(state.clone())),
                 state.clone(),
@@ -307,13 +291,6 @@ fn scoped_router(
                 auth_token.clone(),
             ));
     }
-    // These two exact local routes authenticate a restricted view reader themselves.
-    // Never put the broad configured host bearer onto a restricted client.
-    let public = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        public.merge(crate::session_views::readers(rule).with_state(state.clone()))
-    } else {
-        public
-    };
     let mut protected = protected
         .with_state(state)
         .layer(middleware::from_fn(refuse_view_reader));
@@ -974,39 +951,6 @@ async fn activate_account_slot(
         .map_err(internal_error)
 }
 
-async fn list_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
-    Json(state.list_plugins())
-}
-
-async fn reload_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
-    let plugins = crate::blocking::run(move || state.reload_plugins())
-        .await
-        .unwrap_or_default();
-    Json(plugins)
-}
-
-async fn routing_status(State(state): State<DaemonState>) -> Json<RoutingStatus> {
-    Json(state.routing_status())
-}
-
-async fn test_plugin(
-    State(state): State<DaemonState>,
-    Path(name): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    state
-        .test_plugin(&name)
-        .await
-        .map(|output| Json(serde_json::json!({ "output": output })))
-        .map_err(|err| {
-            let status = if err.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, err)
-        })
-}
-
 async fn emit_event(
     State(state): State<DaemonState>,
     Json(req): Json<EmitEventRequest>,
@@ -1024,50 +968,10 @@ async fn emit_event(
     StatusCode::NO_CONTENT
 }
 
-async fn dispatch_http(
-    state: State<DaemonState>,
-    axum::Extension((rule, guard)): axum::Extension<(HostRule, Arc<crate::events_v2::Guard>)>,
-    peer: Option<axum::Extension<axum::extract::ConnectInfo<Peer>>>,
-    headers: axum::http::HeaderMap,
-    query: RawQuery,
-    PrivateJson(req): PrivateJson<DispatchRequest>,
-) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
-    // Legacy dispatch is also used by automation. A marker alone is never authority.
-    let mut person = false;
-    if crate::writing_links::attributed(
-        &state.0,
-        req.host_id.as_ref(),
-        query.0.as_deref(),
-        &headers,
-    ) && crate::events_v2::check_page_headers(rule, &axum::http::Method::POST, &headers).is_ok()
-    {
-        person = match rule {
-            HostRule::Relay => true,
-            HostRule::Socket | HostRule::Loopback(_) => {
-                let caller = state.0.clone();
-                matches!(
-                    crate::blocking::run(move || local_person_refusal(
-                        &caller,
-                        &guard,
-                        &headers,
-                        peer.map(|p| p.0.0)
-                    )
-                    .is_none())
-                    .await,
-                    Ok(true)
-                )
-            }
-            HostRule::Remote => false,
-        }
-    }
-    dispatch_task(state, query, req, person).await
-}
-
 async fn dispatch_task(
     State(state): State<DaemonState>,
     RawQuery(query): RawQuery,
-    req: DispatchRequest,
-    person: bool,
+    PrivateJson(req): PrivateJson<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
     if req.prompt.len() > vapor_core::dispatch::MAX_WRITING_BYTES {
         return Err((
@@ -1082,20 +986,17 @@ async fn dispatch_task(
     // seconds): after the session record was written and before its pane opened, or the
     // other way round.
     crate::spawn_background(async move {
-        let writing = crate::writing_links::prompt(&state, &req.prompt, person).await;
-        let result = if let Some(panel) = query.as_deref().and_then(|q| q.strip_prefix("beside=")) {
+        let response = if let Some(panel) = query.as_deref().and_then(|q| q.strip_prefix("beside="))
+        {
+            // The released terminal adds this mark to a prompt that a person wrote.
             let panel = panel.strip_suffix("&prompt_author=person").unwrap_or(panel);
             if !vapor_core::dispatch::panel::valid_block(panel) {
                 return Err(DispatchError::BadRequest("Invalid Rex pane ID.".into()));
             }
-            state.dispatch_beside(req, panel).await
+            state.dispatch_beside(req, panel).await?
         } else {
-            state.dispatch_task(req).await
+            state.dispatch_task(req).await?
         };
-        let response = result?;
-        if let Some(writing) = writing {
-            writing.confirm(&state, &response.task).await;
-        }
         Ok(state.presented_dispatch(response))
     })
     .await
@@ -1244,28 +1145,6 @@ async fn focus_task(
     Path(id): Path<String>,
 ) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
     focus_selected(state, id, None).await
-}
-
-// A distinct path makes older hosts fail closed. The ordinary focus
-// action intentionally allows selecting a tab when a pane is gone.
-async fn focus_confirmed(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    Json(receipt): Json<crate::state::ConfirmedFocus>,
-) -> Result<Json<FocusTaskResponse>, (StatusCode, &'static str)> {
-    match state.focus_confirmed(&id, receipt).await {
-        Ok(response) => Ok(Json(response)),
-        Err(FocusError::Superseded) => {
-            Err((StatusCode::CONFLICT, "A later focus request took priority."))
-        }
-        Err(FocusError::Changed) => Err((
-            StatusCode::PRECONDITION_FAILED,
-            "The selected chat changed.",
-        )),
-        Err(FocusError::Failed(_)) => {
-            Err((StatusCode::BAD_GATEWAY, "Could not show this chat in Rex."))
-        }
-    }
 }
 
 async fn focus_selected(
@@ -2218,8 +2097,7 @@ mod tests {
         let mut waiting = Box::pin(dispatch_task(
             State(state.clone()),
             RawQuery(None),
-            request,
-            false,
+            PrivateJson(request),
         ));
         let listing_started = tokio::task::spawn_blocking(move || {
             listing_started.recv_timeout(Duration::from_secs(10))
@@ -2427,9 +2305,10 @@ mod tests {
             provider: Some(ProviderKind::Claude),
             host_id: None,
         };
-        let (status, why) = dispatch_task(State(state.clone()), RawQuery(None), request, false)
-            .await
-            .expect_err("the dispatch fails");
+        let (status, why) =
+            dispatch_task(State(state.clone()), RawQuery(None), PrivateJson(request))
+                .await
+                .expect_err("the dispatch fails");
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(why.contains("nothing was opened"), "{why}");
         assert!(opened_task.try_recv().is_err());
