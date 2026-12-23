@@ -5,7 +5,7 @@
 //! tap always lands on the word that was drawn there.
 
 use crate::grid::Safe;
-use crate::view::{Line, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Ground, Line, Piece, Stick, Tap, Tone, Which};
 use std::ops::Range;
 use vapor_proto::home::Client;
 
@@ -372,6 +372,7 @@ pub fn is_blank(line: &Line) -> bool {
         && line.edge.is_none()
         && line.cursor.is_none()
         && line.tap.is_none()
+        && line.ground == Ground::None
         && !line.marked
 }
 

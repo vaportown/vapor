@@ -23,6 +23,9 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        room: None,
+        tiles: false,
+        beside: None,
     }
 }
 

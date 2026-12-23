@@ -792,6 +792,9 @@ mod tests {
                     focused: true,
                     now: NOW,
                     utc_offset: 0,
+                    room: None,
+                    tiles: false,
+                    beside: None,
                 },
                 sent: Vec::new(),
             }

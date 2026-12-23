@@ -43,6 +43,27 @@ pub enum Tone {
     Done,
     /// The same red for words, such as those of a refused prompt or a signed-out login.
     Low,
+    /// The words of a conversation in a tile. Where many tiles stand together, the titles
+    /// come first.
+    Quiet,
+    /// A line that an edit added.
+    Added,
+    /// A line that an edit removed, or that a command printed when it failed. It asks for
+    /// nothing, so its red is softer than that of `NeedsYou`.
+    Removed,
+}
+
+/// What lies behind a whole row, also behind one without words.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Ground {
+    /// The terminal's own background.
+    #[default]
+    None,
+    /// A soft shade. The words of a conversation stand on it, so that nobody takes them for
+    /// words of Vapor.
+    Soft,
+    /// The same with a little red, for what waits for an answer.
+    Alarm,
 }
 
 /// Names something to click or tap. Only the part that made it reads it.
@@ -147,10 +168,17 @@ pub struct Line {
     /// An answer is about the words on this row. Enter and taps on its item wait until the
     /// words have been on screen for a moment.
     pub asks: bool,
+    /// The words that an answer is about go on in the preview, such as after "23 more lines".
+    /// Enter and the answers of this item count once the preview has shown all of them for a
+    /// moment. Before that, a tap on an answer counts as a tap on its row.
+    pub more: bool,
     pub stick: Stick,
     /// Drawn in the margin where the mark goes, such as the bracket that joins sessions in
     /// one tab. The mark covers it.
     pub edge: Option<char>,
+    /// In the preview it begins two cells before words with an indent of 2, and in a tile one
+    /// cell before them. It ends at the right margin.
+    pub ground: Ground,
 }
 
 impl Line {
@@ -202,6 +230,14 @@ pub struct Cx {
     /// Rows on screen for this part, which is also how far Page Down goes. The prompt keeps
     /// its text within them. Any other part may return more rows, and the loop scrolls.
     pub rows: u16,
+    /// Rows that this part may take while it is closed, when the pane has more of them than
+    /// the short form needs. The part returns its fullest form that fits. A small screen has
+    /// no such number, and then every part is as short as it can be.
+    pub room: Option<u16>,
+    /// The sessions stand beside the preview, in columns of their own. See [`Part::tiles`].
+    pub tiles: bool,
+    /// The width and the rows of the preview, or nothing while there is none.
+    pub beside: Option<(u16, u16)>,
     /// This part has the highlight or the text cursor.
     pub focused: bool,
     pub now: Secs,
@@ -292,8 +328,9 @@ pub enum Then {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Did {
     /// This part has no use for the key. The loop tries the next owner. Up and Down move the
-    /// highlight to the part above or below. Everything else goes to the prompt: letters,
-    /// pasted text, Tab, and Shift+Tab. Esc moves the highlight there.
+    /// highlight to the part above or below, and in a wide pane, Right moves it to the tiles.
+    /// Everything else goes to the prompt: letters, pasted text, Tab, and Shift+Tab. Esc moves
+    /// the highlight there.
     ///
     /// Two keys always go to the same part first: Ctrl+F to the sessions, which open their
     /// search, and Ctrl+C to the prompt. When an empty prompt passes on Ctrl+C, the loop asks
@@ -301,6 +338,32 @@ pub enum Did {
     Pass,
     Done,
     And(Then),
+}
+
+/// What a part shows in columns of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tiles {
+    /// Rows above the tiles, such as the count and the search. They never scroll, and there
+    /// is room for two of them.
+    pub head: Vec<Line>,
+    pub groups: Vec<Group>,
+    /// The key of the item with the highlight. The loop marks its tile while this part has the
+    /// highlight.
+    pub at: Option<String>,
+}
+
+/// Items that stand together under a name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Group {
+    /// Stands above the first item.
+    pub name: Option<Line>,
+    /// The key of each item, in order. [`Part::tile`] returns its rows.
+    pub items: Vec<String>,
+    /// The items take one row each and stand under each other, such as closed sessions.
+    pub list: bool,
+    /// The others matter more. While there is no room for all of this group, only its name is
+    /// there, as an item of its own.
+    pub last: bool,
 }
 
 /// Which way the highlight came in.
@@ -358,6 +421,24 @@ pub trait Part {
     fn preview(&self, _key: &str, _home: &Home, _cx: &Cx) -> Vec<Line> {
         Vec::new()
     }
+
+    /// What the part shows beside the preview in a wide pane. Its [`Part::lines`] aren't on
+    /// screen then. The loop decides how many tiles stand side by side, how high they are, and
+    /// what scrolls. Only sessions have tiles.
+    fn tiles(&self, _home: &Home, _cx: &Cx) -> Tiles {
+        Tiles::default()
+    }
+
+    /// The rows of one tile: at most `cx.rows` of them, each `cx.width` cells wide. There are
+    /// 2, 3, or 7 to 15, and with 7 there is room for what the session did last.
+    fn tile(&self, _key: &str, _home: &Home, _cx: &Cx) -> Vec<Line> {
+        Vec::new()
+    }
+
+    /// An arrow key led to this tile, or to the name of a group. Only the loop knows what
+    /// stands beside what, so it takes these keys: the arrows, Page Up, Page Down, Home, and
+    /// End.
+    fn go_to(&mut self, _key: &str, _home: &Home, _cx: &Cx) {}
 
     /// The next time after `now` at which the rows change by themselves. Every full minute
     /// draws them again, so ages don't count.
