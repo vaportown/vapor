@@ -3318,8 +3318,9 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 "#!/bin/sh\n{WATCHDOG}\nexec 3>>'{}'\ncat '{refusal}'\n\
                  IFS= read -r ack < reset.fifo || exit 2\n\
                  head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.1\n\
+                 IFS= read -r continued || exit 5\ncase \"$continued\" in Continue*) ;; *) exit 6 ;; esac\n\
                  cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line || exit 3\ncat '{refusal}'\n\
-                 IFS= read -r ack < reset.fifo || exit 4\n\
+                 IFS= read -r ack < reset.fifo || exit 4\nIFS= read -r continued || exit 7\n\
                  printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n",
                 rollout.display()
             ),
@@ -6930,6 +6931,79 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert_eq!(person.join().unwrap(), ids);
     }
 
+    /// `vapor sessions resume`, "Open" on a closed session, and `vapor rex restore` all start
+    /// the client with `--resume`. When Vapor doesn't know the login, the person answers whether
+    /// to copy the conversation, and Claude Code goes on in a new one.
+    fn real_pty_a_resumed_session_follows_the_copy_that_the_person_allowed() {
+        let dir = unique_temp_dir("copy-by-hand");
+        let cwd = dir.to_string_lossy().into_owned();
+        let login = make_claude_account("claude:a", "A", &dir.join("a"));
+        let projects = dir.join("a/projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(dir.join("a/sessions")).unwrap();
+        fs::create_dir_all(&projects).unwrap();
+        let ids = ["1", "2"].map(|n| format!("0f8e6c1a-aaaa-4bbb-8ccc-00000000000{n}"));
+        fs::write(projects.join(format!("{}.jsonl", ids[0])), "{}\n").unwrap();
+        let frames = [
+            account_copy_frame(false, 2),
+            samples::CLAUDE_IDLE.to_string(),
+        ];
+        let opens = [0, 1].map(|n| {
+            format!(
+                "printf '{{\"pid\":%s,\"cwd\":\"{cwd}\",\"sessionId\":\"{}\",\"status\":\"idle\"}}' $$ \
+                 > \"$CLAUDE_CONFIG_DIR/sessions/$$.json\"\ncat '{}'\nIFS= read -r line\n",
+                ids[n],
+                frame_file(&dir, &format!("frame-{n}"), &frames[n])
+            )
+        });
+        let client = dir.join("client.sh");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = 'auth status --json' ] && exit 1\n{WATCHDOG}\n\
+                 case \" $* \" in *\" --resume {} \"*) ;; *) exit 6;; esac\nstty -echo\n\
+                 {}[ -z \"$line\" ] || exit 4\n{}[ \"$line\" = bye ] || exit 5\n",
+                ids[0], opens[0], opens[1]
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.resume = Some(vapor::swap::ResumeConversation {
+            id: ids[0].clone(),
+            account: AccountId("claude:a".into()),
+        });
+        config.pace = fast_pace();
+        config.cols = 200;
+        config.handoff_dir = dir.join("handoffs");
+        let (tx, typed) = mpsc::channel();
+        let (tell, told) = mpsc::channel::<Option<String>>();
+        let screen = SharedBuf::default();
+        let shown = screen.clone();
+        let person = std::thread::spawn(move || {
+            let mut told = told.iter().flatten();
+            let first = told.next().expect("no conversation");
+            while !shown.as_string().contains("belongs to another account") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(b"\r".to_vec()).unwrap();
+            let copy = told.find(|id| *id != first).expect("no copy");
+            tx.send(b"bye\r".to_vec()).unwrap();
+            [first, copy]
+        });
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, native| {
+                let _ = tell.send(native.map(str::to_owned));
+            })
+            .run_with_writer(screen.clone(), Some(typed))
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
+        assert_eq!(person.join().unwrap(), ids);
+    }
+
     // [limit.wait]
     /// With every harness at its limit, the session answers Claude's menu with its choice
     /// to wait here (never the paid one), waits, and walks the pool again when a limit it
@@ -10076,6 +10150,7 @@ perl -0777 -e '
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
         real_pty_a_digit_that_answers_claude_does_not_hold_the_session_at_a_limit,
         real_pty_a_session_follows_the_conversation_that_claude_names,
+        real_pty_a_resumed_session_follows_the_copy_that_the_person_allowed,
         real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
         real_pty_a_missing_folder_keeps_the_original_client_in_charge,

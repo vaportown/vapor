@@ -1,0 +1,665 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The model, effort, and ultracode setting a Claude Code conversation last ran with.
+//!
+//! A person changes these inside a session with `/model`, `/effort`, and
+//! `/effort ultracode`, or with the effort picker. Claude Code keeps the effort and
+//! ultracode choices in the running client, so a client started again for the same
+//! conversation falls back to its profile's defaults, and a client started under another
+//! profile falls back to that profile's model. The transcript is the one record of those
+//! choices that outlives the client. A caller that moves or resumes a session reads them
+//! here and gives them to the client it starts.
+
+use crate::trail;
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
+use std::fmt;
+use std::fs;
+use std::io::{self, BufRead, BufReader};
+use std::path::Path;
+
+/// What the transcript says a conversation last ran with.
+///
+/// `None` means the transcript does not say. A conversation that began as the
+/// continuation of another one says nothing about ultracode until the person sets it
+/// again, so a caller keeps the value it started that client with.
+///
+/// `model` passes [`trail::model_id`] and `effort` is a short lowercase word, so neither
+/// can be read as another option on a command line. The effort is the word Claude Code
+/// wrote. It is not compared with the levels a client version accepts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Running {
+    /// The model id of the last reply in the main thread, such as `claude-opus-5-6`, or
+    /// of a turn that started after it.
+    pub model: Option<String>,
+    /// The effort of that reply, or the effort a later `/effort` command set.
+    pub effort: Option<String>,
+    /// Whether ultracode was last turned on: by the record Claude Code writes when a turn
+    /// starts with it or it ends, or by a later command's output.
+    pub ultracode: Option<bool>,
+}
+
+/// The longest transcript line that is parsed. A reply or a command's output is far
+/// smaller, and a longer line is a pasted file or an image.
+const LONGEST_LINE: usize = 8 * 1024 * 1024;
+
+const OUTPUT: &str = "<local-command-stdout>";
+/// Claude Code writes an attachment row of type `ultra_effort_enter` when a turn starts
+/// with ultracode on, and one of type `ultra_effort_exit` when ultracode ends.
+const ULTRACODE_ROW: &str = "\"ultra_effort_";
+/// Claude Code writes an attachment row of type `model` when a turn starts. It names the
+/// model when the turn's reply is missing or is one Claude Code wrote itself, as at a
+/// usage limit.
+const MODEL_ROW: &str = "\"modelId\"";
+const EFFORT_SET: &str = "Set effort level to ";
+
+/// A JSON string, or nothing for any other value. Another value is passed over without
+/// being built, so a long reply costs one pass over its bytes and its nesting has no
+/// limit.
+#[derive(Default)]
+struct Text(Option<String>);
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Seen;
+        impl<'de> Visitor<'de> for Seen {
+            type Value = Text;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_str<E>(self, text: &str) -> Result<Text, E> {
+                Ok(Text(Some(text.to_owned())))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Text, E> {
+                Ok(Text(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Text, E> {
+                Ok(Text(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Text, E> {
+                Ok(Text(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Text, E> {
+                Ok(Text(None))
+            }
+            fn visit_unit<E>(self) -> Result<Text, E> {
+                Ok(Text(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Text, A::Error> {
+                while items.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Text(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Text, A::Error> {
+                while entries.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Text(None))
+            }
+        }
+        from.deserialize_any(Seen)
+    }
+}
+
+#[derive(Deserialize)]
+struct Row {
+    #[serde(default, rename = "type")]
+    kind: Text,
+    #[serde(default)]
+    subtype: Text,
+    #[serde(default, rename = "isSidechain")]
+    sidechain: Value,
+    #[serde(default, rename = "agentId")]
+    agent: Value,
+    #[serde(default, rename = "isApiErrorMessage")]
+    api_error: Value,
+    #[serde(default)]
+    effort: Text,
+    /// The output of a command in a `system` row.
+    #[serde(default)]
+    content: Text,
+    #[serde(default)]
+    message: Option<Message>,
+    #[serde(default)]
+    attachment: Option<Attachment>,
+}
+
+#[derive(Deserialize)]
+struct Attachment {
+    #[serde(default, rename = "type")]
+    kind: Text,
+    #[serde(default)]
+    identity: Option<Identity>,
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    #[serde(default, rename = "modelId")]
+    model: Text,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    #[serde(default)]
+    model: Text,
+    #[serde(default)]
+    content: Text,
+}
+
+fn effort_word(text: &str) -> bool {
+    (1..=16).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// The last statement about ultracode in a command's output, if it makes one.
+///
+/// Claude Code writes `Ultracode on (this session only): ...`, `Ultracode off. Effort
+/// stays max`, and appends `· Ultracode on` or `· Ultracode off for this model` to the
+/// output of `/effort` and `/model`.
+fn ultracode_said(output: &str) -> Option<bool> {
+    let said = |words: &str| {
+        output.rmatch_indices(words).map(|(at, _)| at).find(|at| {
+            !output[at + words.len()..].starts_with(|next: char| next.is_ascii_alphanumeric())
+        })
+    };
+    match (said("Ultracode on"), said("Ultracode off")) {
+        (Some(on), Some(off)) => Some(on > off),
+        (Some(_), None) => Some(true),
+        (None, Some(_)) => Some(false),
+        (None, None) => None,
+    }
+}
+
+impl Running {
+    /// Takes one transcript line into account. A later line replaces what an earlier one
+    /// said. A line that is not a whole JSON row, or says nothing about these settings,
+    /// changes nothing.
+    pub fn note(&mut self, line: &str) {
+        if line.len() > LONGEST_LINE {
+            return;
+        }
+        let said = ["\"assistant\"", OUTPUT, ULTRACODE_ROW, MODEL_ROW];
+        if !said.iter().any(|mark| line.contains(mark)) {
+            return;
+        }
+        let Ok(row) = serde_json::from_str::<Row>(line) else {
+            return;
+        };
+        // Rows written by a subagent report the subagent's model, not the session's.
+        if row.sidechain == true || !row.agent.is_null() {
+            return;
+        }
+        match (row.kind.0.as_deref(), row.subtype.0.as_deref()) {
+            (Some("attachment"), _) => {
+                let Some(attachment) = row.attachment else {
+                    return;
+                };
+                match attachment.kind.0.as_deref() {
+                    Some("ultra_effort_enter") => self.ultracode = Some(true),
+                    Some("ultra_effort_exit") => self.ultracode = Some(false),
+                    Some("model") => {
+                        let named = attachment.identity.and_then(|identity| identity.model.0);
+                        if let Some(model) = named.filter(|id| trail::model_id(id)) {
+                            self.model = Some(model);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (Some("assistant"), _) => {
+                if row.api_error == true {
+                    return;
+                }
+                // A reply Claude Code wrote itself names the model `<synthetic>`.
+                let named = row.message.and_then(|message| message.model.0);
+                let Some(model) = named.filter(|id| trail::model_id(id)) else {
+                    return;
+                };
+                self.model = Some(model);
+                if let Some(effort) = row.effort.0.filter(|word| effort_word(word)) {
+                    self.effort = Some(effort);
+                }
+            }
+            // Claude Code records a command's output as the string content of a `user`
+            // row, or as the content of a `system` row.
+            (Some("user"), _) => {
+                if let Some(text) = row.message.and_then(|message| message.content.0) {
+                    self.command_said(&text);
+                }
+            }
+            (Some("system"), Some("local_command")) => {
+                if let Some(text) = row.content.0 {
+                    self.command_said(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn command_said(&mut self, content: &str) {
+        let Some(text) = content.trim_start().strip_prefix(OUTPUT) else {
+            return;
+        };
+        if let Some(effort) = text
+            .split_once(EFFORT_SET)
+            .and_then(|(_, rest)| rest.split([' ', ':', '(', '<', '.']).next())
+            .filter(|word| effort_word(word))
+        {
+            self.effort = Some(effort.to_owned());
+        }
+        if let Some(on) = ultracode_said(text) {
+            self.ultracode = Some(on);
+        }
+    }
+}
+
+/// Reads what the conversation in `transcript` last ran with.
+///
+/// The whole file is read once, a line at a time, because a statement about ultracode
+/// can sit anywhere in it. Only lines that could say something about these settings are
+/// parsed. Only a regular file is read, and a link is not followed. A last line that the
+/// client has not finished writing is skipped.
+pub fn running(transcript: &Path) -> io::Result<Running> {
+    if !fs::symlink_metadata(transcript)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "transcript is not a regular file",
+        ));
+    }
+    let mut file = BufReader::with_capacity(1024 * 1024, fs::File::open(transcript)?);
+    let mut running = Running::default();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // Read at most one byte past the longest parsed line, then skip the rest of it.
+        let limit = LONGEST_LINE as u64 + 1;
+        let read = io::Read::take(&mut file, limit).read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(running);
+        }
+        if line.last() != Some(&b'\n') {
+            if read as u64 == limit {
+                file.skip_until(b'\n')?;
+            }
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(&line) {
+            running.note(text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn remove(path: &Path) {
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    fn temp_file(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-claude-running-test-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir.join("transcript.jsonl")
+    }
+
+    fn reply(model: &str, effort: Option<&str>) -> String {
+        let mut row = serde_json::json!({
+            "parentUuid": "p", "isSidechain": false, "type": "assistant", "sessionId": "s",
+            "message": {"model": model, "role": "assistant",
+                "content": [{"type": "text", "text": "Done."}]},
+        });
+        if let Some(effort) = effort {
+            row["effort"] = effort.into();
+            row["perTurnEffort"] = effort.into();
+        }
+        row.to_string()
+    }
+
+    fn output(text: &str) -> String {
+        serde_json::json!({
+            "parentUuid": "p", "isSidechain": false, "type": "user", "rowSource": "local",
+            "sessionId": "s",
+            "message": {"role": "user",
+                "content": format!("<local-command-stdout>{text}</local-command-stdout>")},
+        })
+        .to_string()
+    }
+
+    fn read(lines: &[String]) -> Running {
+        let mut running = Running::default();
+        for line in lines {
+            running.note(line);
+        }
+        running
+    }
+
+    const MAX: &str = "Set effort level to max (this session only): Maximum capability with \
+        deepest reasoning. May use excessive tokens.";
+
+    #[test]
+    fn the_last_reply_in_the_main_thread_names_the_model_and_effort() {
+        let said = read(&[
+            reply("claude-fable-5-2", Some("high")),
+            reply("claude-opus-5-6", Some("medium")),
+            reply("claude-opus-5-6", Some("max")),
+        ]);
+        assert_eq!(said.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(said.effort.as_deref(), Some("max"));
+        assert_eq!(said.ultracode, None);
+    }
+
+    #[test]
+    fn subagent_rows_synthetic_replies_and_api_errors_are_not_the_sessions_model() {
+        let mut subagent: Value =
+            serde_json::from_str(&reply("claude-haiku-5-5", Some("low"))).unwrap();
+        subagent["isSidechain"] = true.into();
+        let mut named: Value =
+            serde_json::from_str(&reply("claude-haiku-5-5", Some("low"))).unwrap();
+        named["agentId"] = "a1b2".into();
+        let mut failed: Value =
+            serde_json::from_str(&reply("claude-sonnet-5-6", Some("low"))).unwrap();
+        failed["isApiErrorMessage"] = true.into();
+        let said = read(&[
+            reply("claude-opus-5-6", Some("max")),
+            subagent.to_string(),
+            named.to_string(),
+            failed.to_string(),
+            reply("<synthetic>", None),
+        ]);
+        assert_eq!(said.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(said.effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn an_effort_command_after_the_last_reply_sets_the_effort() {
+        let said = read(&[reply("claude-opus-5-6", Some("medium")), output(MAX)]);
+        assert_eq!(said.effort.as_deref(), Some("max"));
+        // A reply after the command reports what the client used.
+        let said = read(&[
+            reply("claude-opus-5-6", Some("medium")),
+            output("Set effort level to high (saved as your default for new sessions): More."),
+            reply("claude-opus-5-6", Some("xhigh")),
+        ]);
+        assert_eq!(said.effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn a_reply_without_an_effort_keeps_the_effort_known_before_it() {
+        let said = read(&[
+            reply("claude-opus-5-6", Some("max")),
+            reply("claude-opus-5-6", None),
+        ]);
+        assert_eq!(said.effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn the_last_statement_about_ultracode_wins() {
+        let on = "Ultracode on (this session only): dynamic workflows on every task. Effort \
+            stays max.";
+        assert_eq!(read(&[output(on)]).ultracode, Some(true));
+        assert_eq!(
+            read(&[output(on), output("Ultracode off. Effort stays max")]).ultracode,
+            Some(false)
+        );
+        assert_eq!(
+            read(&[output(&format!("{MAX} · Ultracode on"))]).ultracode,
+            Some(true)
+        );
+        let switched = "Set model to `Sonnet 5.6` and saved as your default for new sessions \
+            · Ultracode off for this model";
+        assert_eq!(read(&[output(on), output(switched)]).ultracode, Some(false));
+        // Output that says nothing about it leaves the earlier statement in place.
+        assert_eq!(read(&[output(on), output(MAX)]).ultracode, Some(true));
+        assert_eq!(
+            read(&[output("Ultracode isn't available on Haiku 5.5")]).ultracode,
+            None
+        );
+        assert_eq!(
+            read(&[output("Ultracode only helps on long tasks")]).ultracode,
+            None
+        );
+    }
+
+    fn ultracode_row(kind: &str) -> String {
+        serde_json::json!({
+            "parentUuid": "p", "isSidechain": false, "type": "attachment", "sessionId": "s",
+            "attachment": {"type": kind, "reminderType": "carried"},
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_record_of_a_turn_with_ultracode_and_of_its_end_is_read() {
+        let enter = ultracode_row("ultra_effort_enter");
+        let exit = ultracode_row("ultra_effort_exit");
+        assert_eq!(read(std::slice::from_ref(&enter)).ultracode, Some(true));
+        assert_eq!(read(&[enter.clone(), exit.clone()]).ultracode, Some(false));
+        // A command typed after the record is the later word, and the other way round.
+        assert_eq!(
+            read(&[exit.clone(), output("Ultracode on (this session only): x")]).ultracode,
+            Some(true)
+        );
+        assert_eq!(
+            read(&[output("Ultracode on (this session only): x"), exit]).ultracode,
+            Some(false)
+        );
+        // Other attachments, and a subagent's, say nothing.
+        let mut subagent: Value = serde_json::from_str(&enter).unwrap();
+        subagent["isSidechain"] = true.into();
+        let other = serde_json::json!({
+            "isSidechain": false, "type": "attachment",
+            "attachment": {"type": "prompt_snapshot", "text": "\"ultra_effort_enter\""},
+        });
+        assert_eq!(
+            read(&[
+                subagent.to_string(),
+                other.to_string(),
+                reply("claude-opus-5-6", Some("max"))
+            ])
+            .ultracode,
+            None
+        );
+    }
+
+    #[test]
+    fn text_that_quotes_a_command_is_not_a_command() {
+        // A reply and a tool result that quote the words, and a prompt that is not
+        // command output, change nothing.
+        let quoting = serde_json::json!({
+            "isSidechain": false, "type": "user",
+            "message": {"role": "user", "content": [{"type": "tool_result",
+                "content": "<local-command-stdout>Ultracode on</local-command-stdout>"}]},
+        });
+        let prompt = serde_json::json!({
+            "isSidechain": false, "type": "user",
+            "message": {"role": "user",
+                "content": "Why did <local-command-stdout>Ultracode on show up?"},
+        });
+        let mut subagent: Value = serde_json::from_str(&output("Ultracode on")).unwrap();
+        subagent["isSidechain"] = true.into();
+        let said = read(&[
+            quoting.to_string(),
+            prompt.to_string(),
+            subagent.to_string(),
+            output("Set effort level to MAX; rm -rf"),
+        ]);
+        assert_eq!(said, Running::default());
+    }
+
+    #[test]
+    fn command_output_in_a_system_row_is_read() {
+        let system = |text: &str| {
+            serde_json::json!({
+                "parentUuid": "p", "isSidechain": false, "type": "system",
+                "subtype": "local_command", "level": "info", "isMeta": false,
+                "content": format!("<local-command-stdout>{text}</local-command-stdout>"),
+            })
+            .to_string()
+        };
+        let said = read(&[
+            reply("claude-opus-5-6", Some("medium")),
+            system(&format!("{MAX} · Ultracode on")),
+        ]);
+        assert_eq!(said.effort.as_deref(), Some("max"));
+        assert_eq!(said.ultracode, Some(true));
+        let switched = "Set model to `Sonnet 5.6` · Ultracode off for this model";
+        assert_eq!(
+            read(&[output("Ultracode on"), system(switched)]).ultracode,
+            Some(false)
+        );
+        // A system row of another kind that quotes the words changes nothing.
+        let mut other: Value = serde_json::from_str(&system("Ultracode on")).unwrap();
+        other["subtype"] = "informational".into();
+        assert_eq!(read(&[other.to_string()]), Running::default());
+    }
+
+    fn model_row(id: &str) -> String {
+        serde_json::json!({
+            "parentUuid": "p", "isSidechain": false, "type": "attachment", "sessionId": "s",
+            "attachment": {"type": "model", "text": "You are powered by a model.",
+                "identity": {"modelId": id, "marketingName": "A model"}},
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_model_a_turn_started_with_is_read_when_its_reply_names_none() {
+        // A turn that a usage limit ended has a reply Claude Code wrote itself.
+        let said = read(&[
+            reply("claude-fable-5-2", Some("high")),
+            model_row("claude-opus-5-6"),
+            reply("<synthetic>", None),
+        ]);
+        assert_eq!(said.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(said.effort.as_deref(), Some("high"));
+        // An id that is no option value, and a subagent's row, change nothing.
+        let mut subagent: Value = serde_json::from_str(&model_row("claude-haiku-5-5")).unwrap();
+        subagent["agentId"] = "a1b2".into();
+        let said = read(&[
+            reply("claude-fable-5-2", Some("high")),
+            model_row("--dangerous"),
+            model_row("claude opus"),
+            subagent.to_string(),
+        ]);
+        assert_eq!(said.model.as_deref(), Some("claude-fable-5-2"));
+    }
+
+    #[test]
+    fn a_reply_of_any_depth_and_shape_is_read() {
+        // Content nested deeper than a JSON parser's usual limit, and scalar fields of
+        // unexpected types, do not hide the row's model.
+        let deep = format!("{}1{}", "[".repeat(600), "]".repeat(600));
+        let row = format!(
+            "{{\"type\":\"assistant\",\"isSidechain\":false,\"effort\":7,\"subtype\":[1],\
+             \"content\":{{\"a\":null}},\
+             \"message\":{{\"model\":\"claude-opus-5-6\",\"content\":{deep}}}}}"
+        );
+        let said = read(&[reply("claude-fable-5-2", Some("high")), row]);
+        assert_eq!(said.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(said.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn a_transcript_file_is_read_to_its_last_whole_line() {
+        let path = temp_file("file");
+        let mut file = fs::File::create(&path).unwrap();
+        writeln!(file, "{}", reply("claude-fable-5-2", Some("high"))).unwrap();
+        writeln!(file, "not json \"assistant\"").unwrap();
+        file.write_all(b"\xff\xfe \"assistant\" not utf-8\n")
+            .unwrap();
+        writeln!(file, "{}", output("Ultracode on (this session only): x")).unwrap();
+        writeln!(file, "{}", reply("claude-opus-5-6", Some("max"))).unwrap();
+        // A line longer than any reply is skipped whole. This one is a row that would be
+        // read at any shorter length, and so would the part of it past the limit.
+        let pad = " ".repeat(LONGEST_LINE + 1);
+        writeln!(file, "{pad}{}", reply("claude-sonnet-5-6", Some("low"))).unwrap();
+        // The client has written its last row but not the end of the line.
+        write!(file, "{}", reply("claude-haiku-5-5", Some("low"))).unwrap();
+        drop(file);
+        assert_eq!(
+            running(&path).unwrap(),
+            Running {
+                model: Some("claude-opus-5-6".into()),
+                effort: Some("max".into()),
+                ultracode: Some(true),
+            }
+        );
+        // With the end of the line written, the last row counts.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file).unwrap();
+        drop(file);
+        assert_eq!(
+            running(&path).unwrap().model.as_deref(),
+            Some("claude-haiku-5-5")
+        );
+        remove(&path);
+    }
+
+    #[test]
+    fn an_empty_transcript_says_nothing_and_a_missing_one_is_an_error() {
+        let path = temp_file("empty");
+        fs::write(&path, "").unwrap();
+        assert_eq!(running(&path).unwrap(), Running::default());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(running(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            running(path.parent().unwrap()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        remove(&path);
+    }
+
+    proptest! {
+        /// A reply's model and effort are read exactly when they are safe as option
+        /// values: a value that begins with a dash, holds a space, or is empty is
+        /// never returned, and a safe one is never dropped.
+        #[test]
+        fn a_reply_yields_its_model_and_effort_only_when_they_are_safe(
+            model in prop_oneof!["[a-z0-9][a-z0-9.:/_-]{0,20}", ".{0,24}"],
+            effort in prop_oneof!["[a-z]{1,16}", ".{0,24}"],
+            junk in ".{0,80}",
+        ) {
+            let said = read(&[junk, reply(&model, Some(&effort))]);
+            let safe = trail::model_id(&model);
+            prop_assert_eq!(said.model.as_deref(), safe.then_some(model.as_str()));
+            let word = safe && effort_word(&effort);
+            prop_assert_eq!(said.effort.as_deref(), word.then_some(effort.as_str()));
+            for value in said.model.iter().chain(&said.effort) {
+                prop_assert!(!value.is_empty() && !value.starts_with('-'));
+                prop_assert!(!value.contains(|c: char| c.is_whitespace() || c.is_control()));
+            }
+        }
+
+        /// A command's output sets the effort only to a short lowercase word, whatever
+        /// follows `Set effort level to`, and sets ultracode only when it says so.
+        #[test]
+        fn command_output_yields_only_a_short_lowercase_effort(
+            said in ".{0,40}",
+            state in proptest::option::of(any::<bool>()),
+        ) {
+            let quiet = said.replace("Ultracode", "");
+            let mut text = format!("Set effort level to {quiet}");
+            match state {
+                Some(true) => text.push_str(" · Ultracode on"),
+                Some(false) => text.push_str(" · Ultracode off for this model"),
+                None => {}
+            }
+            let read = read(&[output(&text)]);
+            prop_assert_eq!(read.ultracode, state);
+            prop_assert_eq!(read.model, None);
+            if let Some(effort) = read.effort {
+                prop_assert!(effort_word(&effort));
+                prop_assert!(quiet.starts_with(&effort));
+            }
+        }
+    }
+}

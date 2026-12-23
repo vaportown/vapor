@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use super::{Input, ModelRoute, exchange::Helper, reply};
+use super::{Input, ModelRoute, exchange::Helper, forget, reply};
 use crate::claude_usage::PrivateTempDir;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -132,6 +132,10 @@ fn fixture(home: &Path, change: impl FnOnce(&mut Value), before: &str, after: &s
         r#"#!/bin/sh
 set -eu
 test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+if [ "$1" = conversations ]; then
+    printf '%s\n' "$*" >> "$HOME/removed"
+    exit 0
+fi
 test "$5" = '{}'
 test "$7" = '{}'
 test -f ".agents/agents/$5.md"
@@ -191,6 +195,111 @@ printf '%s\n' '{result}'"#
     let mut rest = reply.as_bytes();
     assert!(reply::parse(&mut rest, ID, &INPUT).is_none());
     assert_eq!(rest, &reply.as_bytes()[prefix.len()..]);
+}
+
+const OWN: &str = "00000000-0000-4000-8000-000000000001";
+const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+
+fn saved_turn(home: &Path, after: &str) -> Helper {
+    let helper = fixture(
+        home,
+        |init| init["conversation_id"] = json!(OWN),
+        &format!(
+            r#"mkdir -p "$HOME/.gemini/antigravity-cli/brain/{OWN}" "$HOME/.gemini/antigravity-cli/brain/{OTHER}""#
+        ),
+        after,
+    );
+    fs::write(
+        home.join("reply"),
+        encode(&frames(&sample())).replace(ID, OWN),
+    )
+    .unwrap();
+    helper
+}
+
+#[test]
+fn successful_and_failed_summaries_return_while_cleanup_waits_in_one_queue() {
+    use std::sync::mpsc;
+    let (release, wait) = mpsc::channel();
+    let (began, started) = mpsc::channel();
+    forget::enqueue(move || {
+        began.send(std::thread::current().id()).unwrap();
+        let _ = wait.recv();
+    });
+    let worker = started.recv().unwrap();
+    assert_ne!(worker, std::thread::current().id());
+
+    let success = PrivateTempDir::create().unwrap();
+    let failure = PrivateTempDir::create().unwrap();
+    let mismatched = PrivateTempDir::create().unwrap();
+    let good = saved_turn(success.path(), "");
+    assert!(
+        good.execute(Some(&INPUT), || true)
+            .unwrap()
+            .unwrap()
+            .digest
+            .is_some()
+    );
+    let bad = saved_turn(failure.path(), "exit 12");
+    assert!(bad.execute(Some(&INPUT), || true).is_none());
+    let changed = saved_turn(mismatched.path(), "");
+    fs::write(
+        mismatched.path().join("reply"),
+        encode(&frames(&sample())).replace(ID, OTHER),
+    )
+    .unwrap();
+    assert!(changed.execute(Some(&INPUT), || true).is_none());
+
+    let replaced = PrivateTempDir::create().unwrap();
+    let moved = saved_turn(replaced.path(), "");
+    assert!(moved.execute(Some(&INPUT), || true).is_some());
+    let original = replaced
+        .path()
+        .join(".gemini/antigravity-cli/brain")
+        .join(OWN);
+    fs::rename(&original, replaced.path().join("moved")).unwrap();
+    fs::create_dir(&original).unwrap();
+
+    let homes = [success.path(), failure.path(), mismatched.path()];
+    for home in homes {
+        assert!(!home.join("removed").exists());
+        assert!(
+            home.join(".gemini/antigravity-cli/brain")
+                .join(OWN)
+                .exists()
+        );
+    }
+    release.send(()).unwrap();
+    let (done, finished) = mpsc::channel();
+    forget::enqueue(move || done.send(std::thread::current().id()).unwrap());
+    assert_eq!(finished.recv().unwrap(), worker);
+    assert!(original.is_dir());
+    assert!(!replaced.path().join("removed").exists());
+    for home in homes {
+        let brain = home.join(".gemini/antigravity-cli/brain");
+        assert!(!brain.join(OWN).exists());
+        assert!(brain.join(OTHER).is_dir());
+        assert_eq!(
+            fs::read_to_string(home.join("removed")).unwrap(),
+            format!("conversations clean --yes {OWN}\n")
+        );
+    }
+}
+
+#[test]
+fn a_conversation_older_than_the_summary_stays_in_the_list_and_on_disk() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let _helper = saved_turn(home, "");
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    let old = brain.join(OWN);
+    fs::create_dir_all(&old).unwrap();
+    let began = old.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(60);
+    let mut command = super::exchange::command(home, &home.join("agy"), home);
+    command.args(["conversations", "clean", "--yes"]);
+    forget::run(command, &brain, OWN, began);
+    assert!(old.is_dir());
+    assert!(!home.join("removed").exists());
 }
 
 #[test]
