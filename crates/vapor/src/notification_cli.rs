@@ -1,9 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! `vapor notification`, `vapor ask`, and `vapor report`: read and act on this
-//! host's notification records, ask the person a question from a session, and
-//! leave a report.
+//! `vapor notification` and `vapor ask`: read and act on this host's notification
+//! records, and ask the person a question from a session.
 //!
 //! The daemon checks every request and answers in JSON; the CLI builds one request,
 //! prints the answer, and leaves the checking to the daemon.
@@ -59,13 +58,6 @@ target. The person can allow or reject it once. The request expires after 300
 seconds or the --wait interval of 1 to 300 seconds. Only Allow once exits 0.
 Reject exits 6. Stop on any other result. Vapor never performs the action or
 changes an approval setting.";
-
-const REPORT_HELP: &str = "Leave the person a report or a problem.
-
-  vapor report <title...> [--body <text>] [--problem]
-
-`vapor notification ls` lists it, and it never interrupts. --problem names something
-that went wrong.";
 
 const USE: &str = "Run `vapor notification --help` for the commands.";
 
@@ -346,29 +338,7 @@ fn ask(args: &[String]) -> Result<Plan, String> {
     Ok(Plan::Ask(body, wait))
 }
 
-fn report(args: &[String]) -> Result<Plan, String> {
-    if args.is_empty() || help_asked(args) {
-        return Ok(Plan::Help(REPORT_HELP));
-    }
-    let (words, flags) = split(args, &["--problem"])?;
-    only(&flags, &["--body", "--problem"], "vapor report")?;
-    let title = words.join(" ");
-    if title.trim().is_empty() {
-        return Err("Write the report's title after `vapor report`.".into());
-    }
-    let kind = if value(&flags, "--problem").is_some() {
-        "problem"
-    } else {
-        "report"
-    };
-    let mut body = json!({"request_id": request_id(), "kind": kind, "title": title});
-    if let Some(text) = value(&flags, "--body") {
-        body["body"] = json!(text);
-    }
-    Ok(Plan::Write("/v2/notifications".into(), body))
-}
-
-/// Names the session an ask or a report comes from when the session has no token of
+/// Names the session a question comes from when the session has no token of
 /// its own: the wrapper's session id, which the daemon resolves on this host.
 fn with_session(mut body: Value) -> Value {
     if crate::client::session_token_from_env().is_none()
@@ -545,11 +515,6 @@ async fn execute(plan: Plan) -> Result<i32, String> {
             Ok(0)
         }
         Plan::Write(path, body) => {
-            let body = if path == "/v2/notifications" {
-                with_session(body)
-            } else {
-                body
-            };
             println!("{}", pretty(&send(&client, &path, &body).await?));
             Ok(0)
         }
@@ -600,11 +565,6 @@ pub async fn run_ask(args: &[String]) -> Result<i32, String> {
         return permission::run(&permission::Ask::parse(args)?).await;
     }
     execute(ask(args)?).await
-}
-
-/// Runs `vapor report ...` and returns the exit code.
-pub async fn run_report(args: &[String]) -> Result<i32, String> {
-    execute(report(args)?).await
 }
 
 #[cfg(test)]
@@ -885,13 +845,6 @@ mod tests {
         assert_eq!((&body["title"], wait), (&json!("Is it done?"), Some(0)));
         assert!(ask(&args("Pick --choice one")).is_err());
         assert!(ask(&args("Pick --wait 3 --no-wait")).is_err());
-        let (path, body) = write(report(&args("Tests pass --problem --body all")).unwrap());
-        assert_eq!(path, "/v2/notifications");
-        assert_eq!(
-            (body["kind"].as_str(), body["body"].as_str()),
-            (Some("problem"), Some("all"))
-        );
-        assert_eq!(write(report(&args("Done")).unwrap()).1["kind"], "report");
     }
 
     #[test]
