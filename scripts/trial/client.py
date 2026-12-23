@@ -428,7 +428,7 @@ class Client:
         self.menu, self.pointer, self.limited, self.child, self.question, self.title = None, 0, None, None, None, ""
         self.helpers, self.shell, self.held_back, self.whose, self.reports, self.reported = [], None, False, None, False, ""
         self.code, self.size = None, None
-        self.hook, self.slow = None, 0
+        self.hook, self.unheard, self.slow = None, [], 0
         self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
         self.columns, self.moves, self.framed = [], False, False
         if NAME == "claude" and not self.old:
@@ -1182,8 +1182,12 @@ class Client:
                 self.go("menu")
 
     def answer(self, choice):
-        self.drop_hook()
         last = len(self.choices()) - 1
+        if NAME == "claude" and self.hook and choice < last:
+            # Claude Code 2.1.357 ends its hook after a no. After a yes the hook runs on, and nobody hears it.
+            self.unheard.append(self.hook)
+            self.hook = None
+        self.drop_hook()
         command = self.menu["command"]
         note("answered", command=command, choice=self.choices()[choice], ms_on_screen=round((time.time() - self.since) * 1000))
         self.said.append(("agent", f"Ran {command.splitlines()[0]}" if choice < last else "I won't run it."))
@@ -1376,6 +1380,9 @@ class Client:
                         f.write(json.dumps(self.told(json.loads(f.readline()))).encode() + b"\n")
                 if self.hook and self.hook.stdout in ready:
                     self.hook_said()
+                for hook in [h for h in self.unheard if h.poll() is not None]:
+                    self.unheard.remove(hook)
+                    note("hook unheard", ms=round((time.time() - hook.at) * 1000), command=hook.asked["command"])
                 if self.child and self.child.stdout in ready:
                     text = self.child.stdout.read().decode(errors="replace").strip()
                     code, self.child = self.child.wait(), None
@@ -1390,8 +1397,9 @@ class Client:
                     note("goes on by itself")
                     self.next()
         finally:
-            if self.shell:
-                self.shell.terminate()
+            for left in [self.shell, *self.unheard]:
+                if left:
+                    left.terminate()
             os.unlink(door)
             if self.marked:
                 time.sleep(0.3)  # Right after its start it needs that long to end, and only then the mark is gone.
