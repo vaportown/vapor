@@ -300,6 +300,16 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     )
 }
 
+/// Nothing starts in a folder that isn't there.
+pub(super) fn exists(folder: &str) -> Result<&Path, No> {
+    let path = Path::new(folder);
+    if path.is_absolute() && path.is_dir() {
+        return Ok(path);
+    }
+    let say = format!("There is no folder {folder}.");
+    Err(No::new(Refusal::Failed, say))
+}
+
 fn blank(
     state: &DaemonState,
     id: String,
@@ -309,11 +319,7 @@ fn blank(
     title: Option<String>,
     mut facets: BTreeMap<String, Value>,
 ) -> Result<TaskRecord, No> {
-    let path = Path::new(&folder);
-    if !path.is_absolute() || !path.is_dir() {
-        let say = format!("There is no folder {folder}.");
-        return Err(No::new(Refusal::Failed, say));
-    }
+    let path = exists(&folder)?;
     let project = path.file_name().unwrap_or(path.as_os_str());
     let project = project.to_string_lossy().into_owned();
     facets.insert(ONE_CLIENT.into(), true.into());

@@ -4,6 +4,7 @@
 use super::*;
 use axum::body::{Body, to_bytes};
 use axum::http::StatusCode;
+use serde_json::json;
 use tower::ServiceExt;
 use vapor_proto::missions::{Edit, FACET, Reply as Said, Request, facet};
 use vapor_proto::{
@@ -19,9 +20,14 @@ fn state() -> (tempfile::TempDir, DaemonState) {
     (home, state)
 }
 
+/// A folder that is there.
+fn folder(state: &DaemonState) -> String {
+    state.effective_home_dir().to_str().unwrap().into()
+}
+
 async fn new_mission(state: &DaemonState, key: &str) -> String {
     let prompt = "\n## Ship 0.8\nShip it on Friday.".into();
-    match start(state, key.into(), prompt, Some("/src/vapor".into())).await {
+    match start(state, key.into(), prompt, Some(folder(state))).await {
         Ok(HomeReply::Started { id }) => id,
         other => panic!("{other:?}"),
     }
@@ -90,9 +96,50 @@ async fn the_same_key_starts_one_mission_also_when_its_chat_cannot_open() {
     assert_eq!(mission.title, "Ship 0.8");
     assert_eq!(mission.state, MissionState::Resting);
     assert!(mission.next_check.is_some());
-    // There is no Rex here to open it in.
+    // There is no login here to open it with.
     let kinds: Vec<_> = mission.log.iter().map(|l| l.kind).collect();
     assert_eq!(kinds, [LogKind::Problem, LogKind::Brief]);
+}
+
+#[tokio::test]
+async fn a_mission_needs_a_folder_that_is_there() {
+    let (_home, state) = state();
+    let gone = "/no/such/folder";
+    let prompt = || "Ship it.".to_owned();
+    let no = start(&state, "k".into(), prompt(), Some(gone.into())).await;
+    let words = "There is no folder /no/such/folder.";
+    assert_eq!(no.unwrap_err(), No::new(Refusal::Failed, words));
+    assert!(read(&state, &[], &[]).is_empty());
+
+    let id = new_mission(&state, "k").await;
+    let edit = |folder: &str| Request::Edit {
+        mission: Some(id.clone()),
+        edit: Edit {
+            folder: Some(folder.into()),
+            ..Edit::default()
+        },
+    };
+    let said = ask(&state, "person", &edit(gone)).await;
+    assert_eq!(said, Said::Refused { say: words.into() });
+    assert_eq!(read(&state, &[], &[])[0].folder, folder(&state));
+    assert!(!refused(&ask(&state, "person", &edit("/")).await));
+    assert_eq!(read(&state, &[], &[])[0].folder, "/");
+}
+
+#[tokio::test]
+async fn a_chat_takes_the_new_title_of_its_mission() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let (chat, token) = session(&state, "talk", Some((&id, Role::Chat))).await;
+    let edit = Request::Edit {
+        mission: None,
+        edit: Edit {
+            title: Some("Release on Friday".into()),
+            ..Edit::default()
+        },
+    };
+    assert!(!refused(&ask(&state, &token, &edit).await));
+    assert_eq!(state.get_task(&chat).unwrap().title, "Release on Friday");
 }
 
 #[tokio::test]
@@ -110,7 +157,7 @@ async fn looking_at_an_archived_mission_starts_nothing() {
         assert_eq!(chat(&state, open.clone()).await.unwrap(), own);
         let now = shown();
         assert_eq!((now.state, now.next_check), (MissionState::Paused, None));
-        assert!(now.status.contains("vapor mission resume"), "{now:?}");
+        assert!(now.status.contains("so it is paused"), "{now:?}");
     }
     assert_eq!(chat(&state, "other".into()).await.unwrap(), "other");
 }
@@ -287,6 +334,37 @@ async fn the_log_knows_who_wrote_to_it() {
             (Author::Person, EntryKind::Message, "Go on.".into(), false),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_command_without_a_mission_says_how_to_name_one() {
+    let (_home, state) = state();
+    new_mission(&state, "k").await;
+    // This is how somebody asks for the log of a mission, whose ID is the text here.
+    let log = Request::Log {
+        to: None,
+        kind: EntryKind::Note,
+        text: "m-0a1b2c3d".into(),
+        key: "a".into(),
+    };
+    let stop = Request::StopWorker {
+        mission: None,
+        worker: "w1".into(),
+    };
+    let show = Request::Show {
+        mission: None,
+        log: 0,
+    };
+    for (request, how) in [
+        (log, "with --to. `vapor mission show`"),
+        (stop, "with --mission. `vapor mission list`"),
+        (show, "the mission. `vapor mission list`"),
+    ] {
+        let Said::Refused { say } = ask(&state, "person", &request).await else {
+            panic!("{request:?}");
+        };
+        assert!(say.contains(how), "{say}");
+    }
 }
 
 #[tokio::test]
@@ -521,7 +599,7 @@ async fn a_mission_without_a_folder_starts_in_the_one_used_last() {
         .await
         .unwrap();
     let missions = state.vapor_store().unwrap().mission_records().unwrap();
-    assert!(missions.iter().all(|m| m.folder == "/src/vapor"));
+    assert!(missions.iter().all(|m| m.folder == folder(&state)));
     assert_eq!(missions.len(), 2);
     assert_eq!(models::choices(&state).recent[0].target, Target::Mission);
 }
@@ -544,6 +622,11 @@ async fn the_person_and_the_chat_start_and_stop_workers() {
     assert_eq!(ask(&state, &chat, &tests).await, named("w1"));
     let docs = begin("Write the docs.", None);
     assert_eq!(ask(&state, "person", &docs).await, named("w2"));
+    // Nothing opens a pane in this test.
+    assert_eq!(
+        read(&state, &[], &[])[0].waiting,
+        ["w1 waits: Write the tests.", "w2 waits: Write the docs."]
+    );
     assert!(refused(&ask(&state, &chat, &begin(" ", None)).await));
 
     let tell = |worker: &str| Request::TellWorker {
@@ -571,4 +654,61 @@ async fn the_person_and_the_chat_start_and_stop_workers() {
         (Author::Chat, "Stopped w1."),
     ];
     assert_eq!(written, expected.map(|(who, text)| (who, text.to_owned())));
+}
+
+#[tokio::test]
+async fn a_worker_that_isnt_open_says_what_it_waits_for() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let mission = state.vapor_store().unwrap().mission_record(&id);
+    let mission = mission.unwrap().unwrap();
+    // As the manager keeps it. Its session has the same name here.
+    let worker = |name: &str, stage: Stage| -> Hired {
+        let kept = json!({
+            "name": name, "session": name, "stage": stage, "model": "sol", "brief": "Test it.",
+        });
+        serde_json::from_value(kept).unwrap()
+    };
+    // What `w2` says beside an open `w1`, whose session is in the state `other`.
+    let says = |stage: Stage, own: SessionState, other: SessionState, most, status| {
+        let mission = MissionRecord {
+            max_workers: most,
+            status,
+            ..mission.clone()
+        };
+        let manager = Manager {
+            workers: vec![worker("w1", Stage::Open), worker("w2", stage)],
+            ..Manager::default()
+        };
+        let state = |id: &str| Some(if id == "w1" { other } else { own });
+        waits(&manager.workers[1], &mission, &manager, state).unwrap_or_default()
+    };
+    let (works, rests, closed) = (
+        SessionState::Working,
+        SessionState::Done,
+        SessionState::Closed,
+    );
+    let on = Status::Active;
+    assert_eq!(says(Stage::Queued, closed, works, 4, on), "waits for w1");
+    assert_eq!(
+        says(Stage::Queued, closed, works, 1, on),
+        "waits for a place"
+    );
+    assert_eq!(says(Stage::Queued, closed, rests, 4, on), "waits");
+    let paused = says(Stage::Queued, closed, works, 4, Status::Paused);
+    assert_eq!(paused, "waits");
+
+    let opening = Stage::Opening {
+        since: 1,
+        asked: true,
+    };
+    assert_eq!(says(opening.clone(), closed, rests, 4, on), "starts");
+    // The list has its session.
+    assert_eq!(says(opening, works, rests, 4, on), "");
+    assert_eq!(says(Stage::Open, works, rests, 4, on), "");
+    let ended = Stage::Ended {
+        why: vapor_core::missions::Why::Stopped,
+        closing: false,
+    };
+    assert_eq!(says(ended, closed, rests, 4, on), "");
 }

@@ -174,6 +174,7 @@ impl Bench {
             next_check: None,
             chat: None,
             workers: Vec::new(),
+            waiting: Vec::new(),
             log: Vec::new(),
             updated: 0,
         };
