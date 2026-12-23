@@ -10,7 +10,8 @@
 //!
 //! - It draws the heading of each part from its [`Head`], and one last row for the whole
 //!   screen from the [`Foot`] of the part with the highlight.
-//! - It puts one blank row between parts, and takes blank rows out when a wide pane is short.
+//! - It puts one blank row between parts where headings take three rows, and none where they
+//!   take one.
 //! - It draws the margins, the highlight's mark, the pills, and everything that moves.
 //! - It scrolls. A part returns every row it has, and the loop keeps the marked one in view.
 //! - It sends a tap to the part that owns the row, after giving that part the highlight.
@@ -29,6 +30,8 @@ pub enum Tone {
     Text,
     /// The title of a row.
     Title,
+    /// The name in a heading. The painter makes its capitals.
+    Name,
     /// Labels, ages, and anything that can wait.
     Dim,
     /// A word in the choice line that differs from the default.
@@ -111,6 +114,21 @@ impl Card {
             Self::Top | Self::Rule | Self::End => width - 3,
         }
     }
+}
+
+/// How the screen draws a row that it makes itself. A part returns a [`Head`] and a [`Foot`]
+/// and never needs to know it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Form {
+    /// A row of a part.
+    #[default]
+    Row,
+    /// A line from one end of the column to the other, with the words on it.
+    Rule,
+    /// The words of a heading between two lines. The sign stands where a row has its mark.
+    Title,
+    /// The words at the foot of the screen.
+    Foot,
 }
 
 /// Names something to click or tap. Only the part that made it reads it.
@@ -247,8 +265,9 @@ pub struct Line {
     /// cell before them. It ends at the right margin.
     pub ground: Ground,
     pub card: Card,
-    /// A thin line runs through the row, with the words on it. See [`Line::heading`].
-    pub rule: bool,
+    pub form: Form,
+    /// The heading belongs to the part with the highlight.
+    pub lit: bool,
 }
 
 impl Line {
@@ -264,8 +283,8 @@ impl Line {
     /// pane and has no sign. The heading of the part itself is a [`Head`].
     pub fn heading(key: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
-            rule: true,
-            ..Self::new(key, vec![Piece::new(Tone::Title, name)])
+            form: Form::Rule,
+            ..Self::new(key, vec![Piece::new(Tone::Name, name)])
         }
     }
 
@@ -376,18 +395,30 @@ impl Head {
         self
     }
 
-    /// Its words in the forms that fit.
-    pub(crate) fn line(self, width: u16) -> Line {
-        let name = (!self.name.is_empty()).then(|| Token::new(Tone::Title, self.name));
+    /// Its rows in a column of this width: a line, the words, and another line, or all of it
+    /// in one row. `lit` says that its part has the highlight.
+    pub(crate) fn rows(self, width: u16, tall: bool, lit: bool) -> Vec<Line> {
+        let name = (!self.name.is_empty()).then(|| Token::new(Tone::Name, self.name));
         let left = name.into_iter().chain(self.left).collect();
-        let mut line = fit::line(left, self.right, Self::room(width));
-        line.left
-            .splice(0..0, [self.sign, Piece::new(Tone::Dim, " ")]);
-        Line {
+        let mut words = fit::line(left, self.right, Self::room(width));
+        let space = Piece::new(Tone::Dim, if tall { "  " } else { " " });
+        words.left.splice(0..0, [self.sign, space]);
+        let row = |form, lit, words| Line {
+            form,
+            lit,
             key: HEAD.into(),
-            tap: self.tap,
+            tap: self.tap.clone(),
             stick: Stick::Top,
-            ..line
+            ..words
+        };
+        if tall {
+            vec![
+                row(Form::Rule, lit, Line::blank()),
+                row(Form::Title, lit, words),
+                row(Form::Rule, false, Line::blank()),
+            ]
+        } else {
+            vec![row(Form::Rule, lit, words)]
         }
     }
 }
@@ -853,7 +884,11 @@ mod tests {
                 word("1 done", 5, "").tap("done"),
             ];
             let head = Head::of(Which::Sessions).left(left);
-            head.right(vec![word("/ find", 1, "")]).line(width).text()
+            let rows = head
+                .right(vec![word("/ find", 1, "")])
+                .rows(width, false, true);
+            assert_eq!(rows.len(), 1);
+            rows[0].text()
         };
         assert_eq!(head(60), "◎ Sessions · 5 working · 1 done  / find");
         assert_eq!(head(40), "◎ Sessions · 5 working · 1 done");
