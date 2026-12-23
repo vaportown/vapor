@@ -396,7 +396,7 @@ fn a_chapter_in_the_list_shows_its_session_and_a_count_shows_nothing() {
     }
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn the_heading_above_the_preview_has_the_title_and_a_long_one_follows_in_full() {
     let mut home = busy();

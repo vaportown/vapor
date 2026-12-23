@@ -174,7 +174,8 @@ def judged(home):
     for client in ("claude", "codex"):
         home.start_session(f"Run the tests with {client}", MODELS[client])
         until(lambda: (client, "say") in [(r["client"], r["step"]) for r in home.calls("step")], f"nobody allows {client} to run the tests", 40)
-    home.check("make check" not in me.text(), "it asks the person about the tests")
+    # The preview says "Ran make check", which is right.
+    home.check("Allow once" not in me.text(), "it asks the person about the tests")
     me.sees("2 done")
     me.picture("tests-allowed")
     for client in ("claude", "codex"):
