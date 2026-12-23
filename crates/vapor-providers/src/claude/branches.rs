@@ -122,10 +122,11 @@ pub fn goes_on(
     let mut at = 0;
     while let Some(&(from, _)) = chain.get(at) {
         for (copy, origin) in &origins {
-            let same = owner(from).is_some() && owner(from) == origin.owner.as_deref();
+            // Claude Code asks for a copy only when the original names another account.
+            let owners = owner(from).zip(origin.owner.as_deref());
             if origin.from.as_deref() == Some(from)
                 && chain.iter().all(|(known, _)| known != copy)
-                && follow(copy, !same)
+                && follow(copy, owners.is_some_and(|(from, copy)| from != copy))
             {
                 chain.push((copy, at));
             }

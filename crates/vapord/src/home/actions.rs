@@ -882,6 +882,14 @@ async fn reopen_inner(
         }
         let old = leaves(&state, &id).await;
         let program = session_program(&state).await;
+        let claude = |task: &TaskRecord| task.provider == ProviderKind::Claude;
+        let known = state.get_task(&id);
+        let known = known.filter(|task| claude(task) && ended(task).is_some());
+        let known = known.and_then(|task| Some(conversation(&task)?.0.to_owned()));
+        let live = match (live, known) {
+            (None, Some(known)) => goes_on(&state, &known, false).await,
+            (live, _) => live,
+        };
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
         let again = task.facets.get(OPENING).is_some_and(|last| *last == *key);
@@ -898,13 +906,9 @@ async fn reopen_inner(
                 "The session changed. Open it again from Closed.",
             ));
         }
+        // The session can have got another conversation since.
         let recorded = conversation(&task).map(|(id, _)| id.to_owned());
-        let live = match (live, &recorded) {
-            (None, Some(id)) if task.provider == ProviderKind::Claude => {
-                goes_on(&state, id, false).await
-            }
-            (live, _) => live,
-        };
+        let live = live.filter(|live| recorded.as_ref().is_some_and(|id| live.ids.contains(id)));
         let holders = live.iter().flat_map(|live| live.ids.iter().rev());
         let mut holders = holders.filter_map(|id| holder(&state, id));
         if let Some(other) = holders.find(|other| other.id != id && ended(other).is_none()) {
@@ -981,9 +985,12 @@ async fn goes_on(state: &DaemonState, id: &str, typed: bool) -> Option<Live> {
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
 /// outside Vapor. None: nobody knows it.
 pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
-    let live = match is_conversation_id(id) {
-        true => goes_on(state, id, true).await,
-        false => None,
+    let held = holder(state, id);
+    let live = match &held {
+        // It has this conversation open.
+        Some(task) if ended(task).is_none() => None,
+        _ if is_conversation_id(id) => goes_on(state, id, held.is_none()).await,
+        _ => None,
     };
     let ids = live.as_ref().map(|live| live.ids.clone());
     let ids = ids.unwrap_or_else(|| vec![id.to_owned()]);
