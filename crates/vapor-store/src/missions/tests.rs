@@ -426,6 +426,29 @@ fn a_schedule_keeps_its_rhythm_through_checks_and_pauses() {
 }
 
 #[test]
+fn closing_panes_and_late_reports_do_not_restart_the_archive_week() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = &mission.id;
+    let archived = db
+        .set_mission(HOST, id, MissionAct::Archive, NOW + 60)
+        .unwrap();
+    assert_eq!(archived.updated, NOW + 60);
+    assert!(db.step_mission(HOST, &step(&archived), NOW + 90).unwrap());
+    let report = line(Author::Worker, EntryKind::Result, "Finished.");
+    db.add_to_mission(id, &report, NOW + 120).unwrap();
+    let after = db.mission_record(id).unwrap().unwrap();
+    assert_eq!(after.updated, archived.updated);
+    assert!(after.revision > archived.revision);
+    db.set_mission(HOST, id, MissionAct::Pause, NOW + 150)
+        .unwrap();
+    let again = db
+        .set_mission(HOST, id, MissionAct::Archive, NOW + 180)
+        .unwrap();
+    assert_eq!(again.updated, NOW + 180);
+}
+
+#[test]
 fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
     let db = store();
     let mission = start(&db, "a");

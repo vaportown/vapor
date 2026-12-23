@@ -141,22 +141,28 @@ fn form(home: &Home, cx: &Cx) -> Option<usize> {
     FORMS.into_iter().find(|each| rows(*each) <= room)
 }
 
-/// `5 missions active / 2 paused`, or none when there is nothing to open.
-fn count(home: &Home) -> Option<String> {
-    let missions = home.missions.iter().map(|m| m.state);
-    let missions: Vec<_> = missions.filter(|s| *s != MissionState::Archived).collect();
-    let paused = missions
-        .iter()
-        .filter(|s| **s == MissionState::Paused)
-        .count();
-    let active = missions.len() - paused;
-    let noun = |n| if n == 1 { "mission" } else { "missions" };
-    match (active, paused) {
-        (0, 0) => None,
-        (0, n) => Some(format!("{n} {} paused", noun(n))),
-        (n, 0) => Some(format!("{n} {} active", noun(n))),
-        (n, paused) => Some(format!("{n} {} active / {paused} paused", noun(n))),
+/// For a week after the last archive, the count still opens the list.
+fn count(home: &Home, now: Secs) -> Option<Piece> {
+    let (mut active, mut paused) = (0, 0);
+    let mut recent = false;
+    for mission in &home.missions {
+        match mission.state {
+            MissionState::Archived => recent |= now.saturating_sub(mission.updated) < 7 * 86_400,
+            MissionState::Paused => paused += 1,
+            _ => active += 1,
+        }
     }
+    let noun = |n| if n == 1 { "mission" } else { "missions" };
+    let text = match (active, paused) {
+        (0, 0) => {
+            let n = home.missions.len();
+            return recent.then(|| Piece::new(Tone::Dim, format!("{n} {} archived", noun(n))));
+        }
+        (0, n) => format!("{n} {} paused", noun(n)),
+        (n, 0) => format!("{n} {} active", noun(n)),
+        (n, paused) => format!("{n} {} active / {paused} paused", noun(n)),
+    };
+    Some(Piece::new(Tone::Text, text))
 }
 
 /// The mark of a session in the same state.
@@ -317,6 +323,20 @@ fn open_session(id: &str) -> Did {
 }
 
 impl Missions {
+    /// Only put archives under a separate heading when there are other missions.
+    fn sections<'a>(&self, home: &'a Home) -> (Vec<&'a Mission>, Vec<&'a Mission>) {
+        let current = in_order(home, false);
+        if !self.open {
+            return (current, Vec::new());
+        }
+        let archived = in_order(home, true);
+        if current.is_empty() {
+            (archived, Vec::new())
+        } else {
+            (current, archived)
+        }
+    }
+
     /// Every row that can have the highlight, from top to bottom.
     fn rows(&self, home: &Home, cx: &Cx) -> Vec<Row> {
         if !self.open {
@@ -327,9 +347,7 @@ impl Missions {
             }
             return rows;
         }
-        let archived = in_order(home, true);
-        let shown = archived.iter().filter(|_| self.archived);
-        let heading = (!archived.is_empty()).then_some(Row::Archived);
+        let (first, archived) = self.sections(home);
         let mission = |m: &&Mission| {
             let workers = open_workers(m, home)
                 .into_iter()
@@ -339,9 +357,13 @@ impl Missions {
                 .chain(workers)
                 .collect::<Vec<_>>()
         };
-        let mut rows: Vec<_> = in_order(home, false).iter().flat_map(mission).collect();
-        rows.extend(heading);
-        rows.extend(shown.flat_map(mission));
+        let mut rows: Vec<_> = first.iter().flat_map(mission).collect();
+        if !archived.is_empty() {
+            rows.push(Row::Archived);
+            if self.archived {
+                rows.extend(archived.iter().flat_map(mission));
+            }
+        }
         if rows.is_empty() {
             rows.push(Row::Count);
         }
@@ -529,11 +551,11 @@ impl Missions {
 
 impl Part for Missions {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let Some(count) = count(home) else {
+        let Some(count) = count(home, cx.now) else {
             return Vec::new();
         };
         let each = if self.open { Some(2) } else { form(home, cx) };
-        let mut top = Line::new("missions", vec![Piece::new(Tone::Text, count)]);
+        let mut top = Line::new("missions", vec![count]);
         top.stick = Stick::Top;
         top.marked = cx.focused && (each.is_none() || self.at == Row::Count);
         top.tap = Some(Tap("count".into()));
@@ -541,10 +563,13 @@ impl Part for Missions {
         let Some(each) = each else {
             return lines;
         };
+        let (first, archived) = self.sections(home);
+        if first.is_empty() {
+            return lines;
+        }
         lines.push(Line::blank());
-        lines.extend(self.items(&in_order(home, false), each, home, cx));
-        let archived = in_order(home, true);
-        if !self.open || archived.is_empty() {
+        lines.extend(self.items(&first, each, home, cx));
+        if archived.is_empty() {
             return lines;
         }
         lines.push(Line::blank());
@@ -561,7 +586,7 @@ impl Part for Missions {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        if key.ctrl || key.alt || count(home).is_none() {
+        if key.ctrl || key.alt || count(home, cx.now).is_none() {
             return Did::Pass;
         }
         // The pane may have another size since the last key.
@@ -610,6 +635,9 @@ impl Part for Missions {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if count(home, cx.now).is_none() {
+            return Did::Pass;
+        }
         match tap.0.split_once(' ').unwrap_or((&tap.0, "")) {
             ("count", _) => self.turn(!self.open, home, cx),
             ("archived", _) => {
@@ -722,7 +750,7 @@ impl Part for Missions {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
-        if count(home).is_none() {
+        if count(home, cx.now).is_none() {
             *self = Self::default();
             return;
         }
