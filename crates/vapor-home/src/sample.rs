@@ -689,6 +689,7 @@ fn needs() -> Vec<Need> {
                 detail: None,
                 held: None,
                 care: false,
+                unchecked: false,
                 failed: false,
                 reply,
                 since: session.updated,
