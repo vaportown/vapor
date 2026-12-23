@@ -1642,7 +1642,7 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
     press(&mut screen, Code::Enter, 2_000);
     let session = |screen: &mut Screen| {
         let rows = screen.frame().rows.iter();
-        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s3");
+        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s0");
         rows.next().map(|row| (row.margins.left + 4, row.y))
     };
     assert!(text(&mut screen).contains("✓ All clear"));
@@ -1656,12 +1656,12 @@ fn a_tap_counts_although_a_new_second_moves_its_row_away() {
         })
     };
     screen.clock(sample::NOW + 2, 0);
-    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s3"));
+    assert_eq!(opens(&mut screen, 4_000).as_deref(), Some("s0"));
     assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
     // The second half of a double-click hits a row that nobody aimed at.
     assert_eq!(opens(&mut screen, 4_150), None);
     let other = opens(&mut screen, 5_000);
-    assert!(other.is_some_and(|other| other != "s3"));
+    assert!(other.is_some_and(|other| other != "s0"));
 }
 
 // [screen.tap] [screen.letters]
