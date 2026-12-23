@@ -8,7 +8,8 @@ Vapor started this session. At a usage limit, it looks for another eligible harn
 
 - `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer. With `--many`, the options that they chose come first, each on its own line.
 - The exit code says what happened: 0 answered, 2 the wait ran out, 3 the question expired, 4 it was withdrawn or replaced, and 5 the person dismissed it.
-- A shell tool may stop a long wait. Add `--key <key>` so that asking again finds the open question, or `--no-wait` to return at once.
+- A shell tool may stop a long wait. Use `--key <key>` to find the same open question when you ask again. Changing it creates a new ID and tells the earlier caller that the question was replaced.
+- Use `--no-wait` to return at once. Add `--expires-at <UTC timestamp>` to keep the question open after the session ends until the person answers or the deadline passes.
 - Say what you did, and what went wrong, in your last message. Put a long report into a Markdown file in the project, and name the file there.
 - The person answers under **Needs you**. `vapor notification ls` lists what waits there.
 - Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission to do that once. Only **Allow once** exits 0. Stop on any other result. The command changes nothing by itself.
@@ -19,7 +20,7 @@ Interrupt only for what blocks your work: a sign-in, a decision, or an approval.
 
 - `vapor msg send <session-id> "<text>" --expect-reply` asks another session on this host. `vapor sessions` lists them.
 - The default `--mode btw` uses the client's side question when it has one. `--mode main` waits until the current turn ends. Keep `--mode urgent` for a blocker. Every mode waits while the person types or decides on an approval. A queued message isn't a delivered one.
-- `vapor msg reply <correlation-id> "<answer>"` answers the session that asked.
+- Only the receiving session can run `vapor msg reply <correlation-id> "<answer>"`. Vapor identifies you by your session key. If you use `--from`, name your own session.
 
 ## Start another session
 
