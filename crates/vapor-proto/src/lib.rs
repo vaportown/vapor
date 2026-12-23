@@ -533,8 +533,6 @@ pub struct ApprovalRecord {
     pub decided_at_secs: Option<u64>,
 }
 
-impl ApprovalRecord {}
-
 /// Lifecycle state of a dispatched Rex task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -892,18 +890,6 @@ pub enum MergeRecall {
     Merged,
     /// The forge could not be asked, or refused. The merge may still be queued.
     Failed,
-}
-
-impl MergeRecall {
-    /// The wire name.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Recalled => "recalled",
-            Self::Merged => "merged",
-            Self::Failed => "failed",
-        }
-    }
 }
 
 /// One landing as `vapord` lists it.
