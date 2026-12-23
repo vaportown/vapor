@@ -322,6 +322,7 @@ fn need(id: &str, text: &str) -> vapor_proto::home::Need {
         detail: None,
         held: None,
         care: false,
+        unchecked: false,
         failed: false,
         reply: Reply::Pane,
         since: 0,
