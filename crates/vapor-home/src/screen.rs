@@ -8,7 +8,7 @@
 
 use crate::columns::{Columns, HIGH, Height, Wall};
 use crate::keys::Input;
-use crate::layout::{self, Frame, Region, Scroll, Stack};
+use crate::layout::{self, Frame, Region, Row, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
@@ -50,7 +50,7 @@ const WORDS: u64 = 250;
 const GLANCE: u64 = 2_000;
 /// The daemon hears which sessions are in view once that has stayed the same for so long.
 const LOOK: u64 = 100;
-/// From this height on, an open list leaves the last row to what it hides.
+/// From this height on, an open list or the board leaves the last row to what it hides.
 const FOOT: u16 = 12;
 
 /// The parts that ship.
@@ -476,27 +476,33 @@ impl Screen {
         let width = usize::from(self.cx(Which::Prompt).width);
         // A provider's error can be any length.
         let most = (rows / 3).max(3);
+        let mut words = Vec::new();
+        let mut say = |key: &str, tone, text: &str| {
+            let rows = few(text, width, most).into_iter();
+            words.extend(rows.map(|row| Line::new(key, vec![Piece::new(tone, row)])));
+        };
         if let Some(said) = &self.said {
-            speak(&mut head, few(&said.words, width, most));
+            say(CHOICE, Tone::Text, &said.words);
         }
         // Before the daemon ever ran, setup says what to do about it.
         let setup = !self.known && !self.lines(Which::Setup).is_empty();
         let away = self.away.as_ref().filter(|_| !setup);
         if let Some(away) = away.filter(|away| away.say_at.is_none()) {
             let tone = if away.stuck { Tone::Low } else { Tone::Dim };
-            let line = |row| Line::new("offline", vec![Piece::new(tone, row)]);
-            head.extend(few(&away.words, width, most).into_iter().map(line));
+            say("offline", tone, &away.words);
         }
+        speak(&mut head, words);
 
+        let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
+        let large = large && self.open.is_none() && !self.first_run();
         // The row stays free without a request, too, so that nothing moves when one comes.
-        let foot = self.rows >= FOOT && open.is_some_and(|open| open != Which::Queue);
+        let covers = has_board || open.is_some_and(|open| open != Which::Queue);
+        let foot = covers && !large && self.rows >= FOOT;
         let high = self.rows - u16::from(foot);
         let used = 2 + head.len();
         let room = usize::from(high).saturating_sub(used);
         self.room = u16::try_from(room).unwrap_or(1).max(1);
         let board = if has_board { board } else { Vec::new() };
-        let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
-        let large = large && self.open.is_none() && !self.first_run();
         let roomy = large && self.share((head.len() + board.len()).saturating_sub(2));
         let parts = ALL[1..]
             .iter()
@@ -527,9 +533,13 @@ impl Screen {
         &self.frame
     }
 
-    /// An open list has a small pane to itself, also while something needs the person. The last
-    /// row says so.
+    /// An open list and the board can fill a small pane, also while something needs the person.
+    /// The last row says so.
     fn count_hidden(&mut self) {
+        let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
+        if self.frame.rows.iter().any(asks) {
+            return;
+        }
         let Some(first) = self.lines(Which::Queue).into_iter().next() else {
             return;
         };
@@ -1364,16 +1374,22 @@ fn few(words: &str, width: usize, most: usize) -> Vec<String> {
     rows
 }
 
-/// Puts words in the place of the choice line, or under the prompt when that is hidden.
-fn speak(head: &mut Vec<Line>, rows: Vec<String>) {
-    let rows = rows
-        .into_iter()
-        .map(|row| Line::new(CHOICE, vec![Piece::new(Tone::Text, row)]));
+/// Puts words in the place of the choice line, or under the prompt when that is hidden. When
+/// they need one more row, they take the empty one above, so that nothing below them moves.
+fn speak(head: &mut Vec<Line>, words: Vec<Line>) {
+    if words.is_empty() {
+        return;
+    }
+    let high = head.len();
     match head.iter().position(|l| l.key == CHOICE) {
         Some(at) => {
-            head.splice(at..=at, rows);
+            head.splice(at..=at, words);
         }
-        None => head.extend(rows),
+        None => head.extend(words),
+    }
+    let empty = head.iter().rposition(layout::is_blank);
+    if let Some(empty) = empty.filter(|_| head.len() > high) {
+        head.remove(empty);
     }
 }
 

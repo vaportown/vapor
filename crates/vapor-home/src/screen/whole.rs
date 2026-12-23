@@ -538,39 +538,54 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
 }
 
 #[test]
-fn an_open_list_says_that_something_needs_the_person() {
-    let mut home = sample::busy();
-    let needs = std::mem::take(&mut home.needs);
-    let mut screen = Screen::new(parts(), None, None);
-    screen.clock(sample::NOW, 3_600);
-    screen.resize(80, 24);
-    let mut ask = |screen: &mut Screen, count: usize, ms| {
-        home.version += 1;
-        home.needs = needs[..count].to_vec();
-        let all = HomeEvent::All(Box::new(home.clone()));
-        screen.daemon(FromDaemon::Event(all), ms);
-        let grid = Canvas::new(screen.frame(), 24, &Theme::default()).grid;
-        grid.text().lines().map(String::from).collect::<Vec<_>>()
-    };
-    ask(&mut screen, 0, 0);
+fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     let find = Key {
         ctrl: true,
         ..Key::plain(Code::Char('f'))
     };
-    screen.input(Input::Key(find), 1_000);
-    let list = ask(&mut screen, 0, 2_000);
-    assert_ne!(list[22], "", "the list goes on below");
-    assert_eq!(list[23], "");
-    for (count, words) in [(1, "   ◆ 1 needs you"), (3, "   ◆ 3 need you")] {
-        let now = ask(&mut screen, count, 3_000);
-        assert_eq!((&now[..23], now[23].as_str()), (&list[..23], words));
+    // The open list of sessions, and the board.
+    for (key, rows) in [(find, 24), (Key::plain(Code::Tab), 12)] {
+        let mut home = sample::busy();
+        let mut needs = std::mem::take(&mut home.needs);
+        // The row of a session says what it asks, and that would change here, too.
+        needs.iter_mut().for_each(|need| need.session = None);
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(80, rows);
+        let mut ask = |screen: &mut Screen, count: usize, ms| {
+            home.version += 1;
+            home.needs = needs[..count].to_vec();
+            let all = HomeEvent::All(Box::new(home.clone()));
+            screen.daemon(FromDaemon::Event(all), ms);
+            let text = Canvas::new(screen.frame(), rows, &Theme::default())
+                .grid
+                .text();
+            // The line at the edge says how long the list is.
+            text.lines()
+                .map(|row| row.trim_end_matches([' ', '▕']).to_owned())
+                .collect::<Vec<_>>()
+        };
+        ask(&mut screen, 0, 0);
+        screen.input(Input::Key(key), 1_000);
+        let before = ask(&mut screen, 0, 2_000);
+        let last = usize::from(rows) - 1;
+        assert_ne!(before[last - 1], "", "it fills the pane");
+        assert_eq!(before[last], "");
+        for (count, words) in [(1, "   ◆ 1 needs you"), (3, "   ◆ 3 need you")] {
+            let now = ask(&mut screen, count, 3_000);
+            assert_eq!((&now[..last], &*now[last]), (&before[..last], words));
+        }
+        // It leads to the first one.
+        let tap = Input::Tap {
+            col: 6,
+            row: rows - 1,
+        };
+        screen.input(tap, 4_000);
+        let frame = screen.frame();
+        let target = &frame.rows[frame.target().unwrap()];
+        let first = (Which::Queue, queue::key(&needs[0]));
+        assert_eq!((target.which, target.key.clone()), first);
     }
-    // It leads to the first one.
-    screen.input(Input::Tap { col: 6, row: 23 }, 4_000);
-    let frame = screen.frame();
-    let target = &frame.rows[frame.target().unwrap()];
-    let first = (Which::Queue, queue::key(&needs[0]));
-    assert_eq!((target.which, target.key.clone()), first);
 }
 
 #[test]

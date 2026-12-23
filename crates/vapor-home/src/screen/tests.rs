@@ -288,7 +288,7 @@ fn home() -> Home {
 fn need(id: &str, text: &str) -> vapor_proto::home::Need {
     vapor_proto::home::Need {
         id: id.into(),
-        kind: NeedKind::Permission,
+        kind: NeedKind::Question,
         from: "Rotate the keys".into(),
         client: None,
         session: None,
@@ -981,9 +981,24 @@ fn a_daemon_that_restarts_moves_nothing_and_one_that_stays_away_is_missed() {
     assert_eq!(stage.text(), before);
     stage.screen.settle(8_300);
     assert_eq!(stage.screen.wake_at(), None);
-    assert_eq!(stage.row(lost), stage.row("Claude  Opus") + 1);
+    assert!(stage.text().concat().contains(lost));
     stage.needs(3, Vec::new(), 9_000);
     assert_eq!(stage.text(), before);
+}
+
+#[test]
+fn words_about_the_daemon_move_nothing_that_stands_below() {
+    for cols in [40, 48, 80] {
+        let mut stage = Stage::new();
+        stage.screen.resize(cols, 24);
+        let (before, choice) = (stage.text(), usize::from(stage.row("Claude  Opus")));
+        let words = "The daemon isn't running. Run `vapor daemon start`.";
+        stage.screen.daemon(away(words, true), 1_000);
+        let now = stage.text();
+        // One row or two, they end where the choice was.
+        assert!(now[choice].ends_with("start`."), "{now:#?}");
+        assert_eq!(now[choice + 1..], before[choice + 1..]);
+    }
 }
 
 #[test]
