@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use vapor_core::missions::{Doing, How, SeenSession};
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Client, Secs};
+use vapor_proto::home::{Client, Role, Secs};
+use vapor_proto::missions::mission_of;
 use vapor_proto::{
     AccountId, AccountRecord, AttentionKind, LandingPhase, NATIVE_SESSION_FACET, ProviderKind,
     TaskRecord, TaskState,
@@ -137,7 +138,7 @@ impl Eyes {
             (noted.sign, noted.alive) = (sign, clock.awake);
         }
         let silent = clock.awake.saturating_sub(noted.alive);
-        let mut doing = doing(task, noted.since);
+        let mut doing = doing(task, noted.since, opencode);
         let ended = matches!(doing, Doing::Closed(_));
         let over = ended || matches!(doing, Doing::Idle { .. });
         let unheard = doing == Doing::Working && silent >= UNHEARD;
@@ -219,11 +220,20 @@ fn opencode(task: &TaskRecord) -> bool {
     Started::of(task).is_some_and(|started| started.family.client() == Client::OpenCode)
 }
 
-fn doing(task: &TaskRecord, since: Secs) -> Doing {
+fn doing(task: &TaskRecord, since: Secs, opencode: bool) -> Doing {
     let how = match (ended(task), task.state) {
         (Some(Ended::Closed), _) => How::Person,
         (Some(Ended::GroupClosed), _) => How::Group,
         (Some(Ended::Lost), _) => How::Lost,
+        // TaskStore keeps the exit status in the headline. OpenCode reports an interrupt
+        // when the person cancels setup. Leave the worker closed, but don't archive a
+        // mission just because its chat didn't start.
+        (_, TaskState::Failed) if opencode && task.headline == "Exited with status 130" => {
+            match mission_of(task) {
+                Some((_, Role::Chat)) => How::Quit,
+                _ => How::Person,
+            }
+        }
         (_, TaskState::Failed) => {
             let why = task.headline.trim().trim_end_matches('.');
             How::Crashed(match why {
@@ -273,6 +283,103 @@ mod tests {
     use std::fs;
     use vapor_proto::AccountReadiness;
     use vapor_providers::claude::slug_for_cwd;
+
+    #[test]
+    fn canceling_opencode_setup_stops_the_worker_without_credit_or_retry() {
+        use crate::tasks::TaskStore;
+        use vapor_core::missions::{Folder, Manager, Room, Seen, Stage, View, Why};
+        use vapor_proto::home::Family;
+        use vapor_proto::missions::{Author, EntryKind, FACET, Status, facet};
+        use vapor_proto::{PoolEvent, SessionId};
+        use vapor_store::VaporStore;
+        use vapor_store::missions::NewMission;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut eyes = Eyes::default();
+        let mut tasks = TaskStore::new();
+        let session = SessionId("wrapper".into());
+        let mut worker = task("worker");
+        worker.session_id = Some(session.clone());
+        let mut exit = |family: Family, role: Role, exit_code| {
+            worker
+                .facets
+                .insert(Started::FACET.into(), json!({"family": family}));
+            worker.facets.insert(FACET.into(), facet("mission", role));
+            tasks.upsert(worker.clone());
+            let event = PoolEvent::SessionEnded {
+                session_id: session.clone(),
+                account_id: AccountId("opencode".into()),
+                provider: ProviderKind::Claude,
+                cwd: worker.cwd.clone(),
+                exit_code,
+                transcript_path: None,
+                duration_secs: 1,
+            };
+            let record = tasks.apply_pool_event(&event, 1).unwrap();
+            eyes.session(
+                &record,
+                home.path(),
+                |_| None,
+                Clock {
+                    now: 1,
+                    awake: Duration::ZERO,
+                },
+            )
+        };
+        assert!(exit(Family::Local, Role::Worker, 0).turn.is_some());
+        let canceled = exit(Family::Local, Role::Worker, 130);
+        assert_eq!(canceled.turn, None);
+        assert_eq!(canceled.doing, Doing::Closed(How::Person));
+        let chat = exit(Family::Kimi, Role::Chat, 130);
+        assert_eq!(chat.turn, None);
+        assert_eq!(chat.doing, Doing::Closed(How::Quit));
+        for (family, code) in [(Family::Local, 1), (Family::Opus, 130)] {
+            let failed = exit(family, Role::Worker, code);
+            assert!(matches!(failed.doing, Doing::Closed(How::Crashed(_))));
+        }
+
+        let db = VaporStore::open_in_memory("here").unwrap();
+        let new = NewMission {
+            key: "one".into(),
+            title: "Docs".into(),
+            brief: "Check examples.".into(),
+            folder: "/work/app".into(),
+            by: Author::Person,
+        };
+        let (mut mission, _) = db.create_mission(&new, 1).unwrap();
+        mission.chat = Some("chat".into());
+        let manager: Manager = serde_json::from_value(json!({"workers": [{
+            "name":"w1", "model":"local", "brief":"Check examples.",
+            "stage":"open", "session":"worker", "owes":true
+        }]}))
+        .unwrap();
+        let seen = Seen {
+            sessions: [("worker".into(), canceled), ("chat".into(), chat)].into(),
+            turn: None,
+            room: Room::Empty { until: None },
+            rex: true,
+            folder: Folder::Own,
+            usual: Family::Local,
+        };
+        let view = View {
+            mission: &mission,
+            manager: &manager,
+            unread: &[],
+            seen: &seen,
+            now: 2,
+        };
+        let step = view.look().unwrap();
+        assert_eq!(step.status, Status::Active);
+        assert!(step.manager.chat.opening.is_none());
+        assert!(matches!(
+            step.manager.workers[0].stage,
+            Stage::Ended {
+                why: Why::Closed,
+                closing: false
+            }
+        ));
+        assert!(step.lines.iter().all(|line| line.kind != EntryKind::Result));
+    }
 
     #[test]
     fn a_worker_reports_the_answer_from_its_current_copy() {
