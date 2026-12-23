@@ -8,9 +8,14 @@
 //! lie anywhere. Both clients read Git's own files to find it, and so does this module: it
 //! starts no program, so it has nothing to wait for.
 
-use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
+use toml_edit::{Document, Item};
 use vapor_proto::ProviderKind;
+
+/// Folders that a client asked about, and whether the person trusts each.
+type Said = BTreeMap<String, bool>;
 
 /// A client's record keeps every project's history too. More than this is not one.
 const RECORD: u64 = 64 * 1024 * 1024;
@@ -59,100 +64,130 @@ fn main_repository(top: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Those of `roots` that the person trusts, as one login's client keeps it. `folder` is the
-/// login's own. Without one the client keeps its record in `home`.
+/// Those of `roots` that the person trusts on one of these logins, as the client itself keeps
+/// it. `None` if they said no on any of them, to one of `roots` or to the session's `own`
+/// folder, or if nobody can tell. A login is given as its folder. Without one the client keeps
+/// its record in `home`.
 pub fn trusted(
     provider: ProviderKind,
-    folder: Option<&Path>,
+    logins: &[Option<PathBuf>],
     home: Option<&Path>,
+    own: &[String],
     roots: &[String],
-) -> Vec<String> {
-    let record = match (provider, folder) {
-        (ProviderKind::Claude, Some(folder)) => Some(crate::claude_auth::settings_file(folder)),
-        (ProviderKind::Claude, None) => home.map(|home| home.join(".claude.json")),
-        (ProviderKind::Codex, Some(folder)) => Some(folder.join("config.toml")),
-        (ProviderKind::Codex, None) => home.map(|home| home.join(".codex/config.toml")),
-        (ProviderKind::Antigravity, _) => None,
-    };
-    let Some(text) = record.and_then(|record| text_of(&record, RECORD)) else {
-        return Vec::new();
-    };
-    let trusts = if provider == ProviderKind::Claude {
-        claude_trusts
-    } else {
-        codex_trusts
-    };
-    roots
-        .iter()
-        .filter(|root| trusts(&text, root))
-        .cloned()
-        .collect()
+) -> Option<Vec<String>> {
+    let mut trusted = Vec::new();
+    for login in logins {
+        let said = match provider {
+            ProviderKind::Claude => claude_said(login.as_deref(), home),
+            ProviderKind::Codex => codex_said(login.as_deref(), home)?,
+            ProviderKind::Antigravity => Said::new(),
+        };
+        let mut places = own.iter().chain(roots);
+        if places.any(|place| said.get(place) == Some(&false)) {
+            return None;
+        }
+        let trusts = |root: &&String| said.get(*root) == Some(&true);
+        trusted.extend(roots.iter().filter(trusts).cloned());
+    }
+    Some(trusted)
 }
 
 /// What the person said on the login in `folder` when Claude Code asked whether the project of
 /// `cwd` may import files from another folder. `None` if it never asked there.
 pub fn imports(folder: &Path, cwd: &Path) -> Option<bool> {
-    let settings = text_of(&crate::claude_auth::settings_file(folder), RECORD)?;
-    let project = claude_project(&settings, project(cwd)?.to_str()?)?;
-    let allowed = is_set(&project, "hasClaudeMdExternalIncludesApproved");
-    let asked = is_set(&project, "hasClaudeMdExternalIncludesWarningShown");
+    let mut projects = claude_projects(&crate::claude_auth::settings_file(folder));
+    let said = projects.remove(project(cwd)?.to_str()?)?;
+    let is_set = |answer: &str| said[answer].as_bool() == Some(true);
+    let allowed = is_set("hasClaudeMdExternalIncludesApproved");
+    let asked = is_set("hasClaudeMdExternalIncludesWarningShown");
     (allowed || asked).then_some(allowed)
 }
 
-fn claude_trusts(settings: &str, root: &str) -> bool {
-    claude_project(settings, root).is_some_and(|project| is_set(&project, "hasTrustDialogAccepted"))
+/// Claude Code sets `projects[root].hasTrustDialogAccepted` in its settings file. It keeps no
+/// no: `false` can also mean that nobody was asked.
+fn claude_said(login: Option<&Path>, home: Option<&Path>) -> Said {
+    let file = match login {
+        Some(folder) => Some(crate::claude_auth::settings_file(folder)),
+        None => home.map(|home| home.join(".claude.json")),
+    };
+    let projects = file.map(|file| claude_projects(&file)).unwrap_or_default();
+    projects
+        .into_iter()
+        .filter(|(_, project)| project["hasTrustDialogAccepted"].as_bool() == Some(true))
+        .map(|(root, _)| (root, true))
+        .collect()
 }
 
-/// Claude Code keeps its answers about a project as `projects[root]` in its settings file.
-fn claude_project(settings: &str, root: &str) -> Option<Value> {
-    #[derive(serde::Deserialize)]
+/// What Claude Code keeps about each project, by its root.
+fn claude_projects(file: &Path) -> BTreeMap<String, serde_json::Value> {
+    #[derive(Default, serde::Deserialize)]
     struct Settings {
         #[serde(default)]
-        projects: serde_json::Map<String, Value>,
+        projects: BTreeMap<String, serde_json::Value>,
     }
-    let settings: Settings = serde_json::from_str(settings).ok()?;
-    settings.projects.get(root).cloned()
+    let text = text_of(file, RECORD).unwrap_or_default();
+    let settings: Settings = serde_json::from_str(&text).unwrap_or_default();
+    settings.projects
 }
 
-fn is_set(project: &Value, answer: &str) -> bool {
-    project.get(answer).and_then(Value::as_bool) == Some(true)
+/// Codex keeps yes and no, and only where the person said it: another login asks again.
+/// `None` if its settings can't be read, because they can hold a no.
+fn codex_said(login: Option<&Path>, home: Option<&Path>) -> Option<Said> {
+    let folder = match login {
+        Some(folder) => folder.to_path_buf(),
+        None => home?.join(".codex"),
+    };
+    let mut said = codex_settings(&folder)?;
+    // A login that shares the settings of another one has its own ones put aside. Codex doesn't
+    // read them there, but the no in them is the person's.
+    let before = codex_settings(&folder.join(crate::sharing::BEFORE))?;
+    said.extend(before.into_iter().filter(|(_, trusted)| !trusted));
+    Some(said)
 }
 
 /// Codex writes a table for each project: `[projects."/src/app"]`, and in it
-/// `trust_level = "trusted"`.
-fn codex_trusts(config: &str, root: &str) -> bool {
-    // A name with one of these is written in another way. It counts as unknown.
-    if root.contains(['"', '\\']) || root.chars().any(char::is_control) {
-        return false;
-    }
-    let table = format!("[projects.\"{root}\"]");
-    let mut rows = config.lines().map(str::trim);
-    rows.any(|row| row == table)
-        && rows.take_while(|row| !row.starts_with('[')).any(|row| {
-            row.split_once('=').is_some_and(|(key, value)| {
-                key.trim() == "trust_level" && value.trim() == "\"trusted\""
-            })
-        })
+/// `trust_level = "trusted"`. Every other level is a no.
+fn codex_settings(folder: &Path) -> Option<Said> {
+    let text = match text_of(&folder.join("config.toml"), RECORD) {
+        Ok(text) => text,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some(Said::new());
+        }
+        Err(_) => return None,
+    };
+    let settings = Document::parse(text).ok()?;
+    let projects = settings.get("projects").and_then(Item::as_table_like);
+    let projects = projects.into_iter().flat_map(|projects| projects.iter());
+    let levels = projects.filter_map(|(folder, project)| {
+        let level = project.as_table_like()?.get("trust_level")?;
+        Some((folder.to_owned(), level.as_str() == Some("trusted")))
+    });
+    Some(levels.collect())
 }
 
 /// The path a small file of Git's names in its first row.
 fn path_in(file: &Path) -> Option<String> {
-    let text = text_of(file, POINTER)?;
+    let text = text_of(file, POINTER).ok()?;
     let row = text.lines().next()?.trim();
     (!row.is_empty()).then(|| row.to_owned())
 }
 
 /// A regular file's text, unless it has more than `most` bytes.
-fn text_of(file: &Path, most: u64) -> Option<String> {
+fn text_of(file: &Path, most: u64) -> io::Result<String> {
     use std::io::Read;
-    let meta = std::fs::metadata(file).ok()?;
+    let meta = std::fs::metadata(file)?;
     if !meta.is_file() || meta.len() > most {
-        return None;
+        return Err(io::ErrorKind::InvalidData.into());
     }
     let mut text = String::new();
-    let opened = std::fs::File::open(file).ok()?;
-    opened.take(most).read_to_string(&mut text).ok()?;
-    Some(text)
+    let opened = std::fs::File::open(file)?;
+    opened.take(most).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -274,35 +309,95 @@ mod tests {
         .unwrap();
         fs::write(
             at.join("config.toml"),
-            "[projects.\"/src/app/sub\"]\ntrust_level = \"untrusted\"\n\n\
-             [projects.\"/src/app\"]\ntrust_level = \"trusted\"\n\n\
+            "[projects.\"/src/app\"]\ntrust_level = \"trusted\"\n\n\
              [projects.\"/src\"]\n[other]\ntrust_level = \"trusted\"\n",
         )
         .unwrap();
+        let read = |provider, login: Option<&Path>, home| {
+            trusted(provider, &[login.map(Path::to_owned)], home, &[], &roots)
+        };
+        let app = Some(vec!["/src/app".to_owned()]);
         for provider in [ProviderKind::Claude, ProviderKind::Codex] {
-            let read = trusted(provider, Some(&at), None, &roots);
-            assert_eq!(read, ["/src/app"], "{provider:?}");
+            assert_eq!(read(provider, Some(&at), None), app, "{provider:?}");
         }
-        assert_eq!(
-            trusted(ProviderKind::Claude, None, Some(&at), &roots),
-            ["/src/app"]
-        );
+        assert_eq!(read(ProviderKind::Claude, None, Some(&at)), app);
         // No record, one that is damaged, and a client that has none.
+        let nothing = Some(Vec::new());
         for (provider, folder) in [
             (ProviderKind::Claude, at.join("none")),
             (ProviderKind::Codex, at.join("none")),
             (ProviderKind::Antigravity, at.clone()),
         ] {
-            let read = trusted(provider, Some(&folder), None, &roots);
-            assert_eq!(read, Vec::<String>::new(), "{provider:?}");
+            assert_eq!(read(provider, Some(&folder), None), nothing, "{provider:?}");
         }
         fs::write(at.join(".claude.json"), "{\"projects\": {\"/src/app\": {").unwrap();
-        let read = trusted(ProviderKind::Claude, Some(&at), None, &roots);
-        assert_eq!(read, Vec::<String>::new());
-        assert!(!codex_trusts(
-            "[projects.\"/a\\\"b\"]\ntrust_level = \"trusted\"",
-            "/a\\\"b"
-        ));
+        assert_eq!(read(ProviderKind::Claude, Some(&at), None), nothing);
+    }
+
+    /// The login that a session moves to knows nothing of what the person said on another.
+    #[test]
+    fn a_no_on_one_codex_login_counts_on_all() {
+        let (_dir, at) = place("no");
+        let (app, sub) = ("/src/app".to_owned(), "/src/app/sub".to_owned());
+        let logins = [Some(at.join("own")), None, Some(at.join("missing"))];
+        let (own, usual) = ("own/config.toml", ".codex/config.toml");
+        let write = |file: &str, text: &str| {
+            let file = at.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        let level = |folder: &str, level: &str| {
+            format!("[projects.\"{folder}\"]\ntrust_level = \"{level}\"\n")
+        };
+        let ask = || {
+            let (codex, home) = (ProviderKind::Codex, Some(at.as_path()));
+            trusted(codex, &logins, home, from_ref(&sub), from_ref(&app))
+        };
+        let yes = level(&app, "trusted");
+        for no in [
+            level(&app, "untrusted"),
+            // To the session's own folder.
+            level(&sub, "untrusted"),
+            // The other ways to write it.
+            format!("projects.'{app}'.trust_level = 'untrusted'"),
+            format!("[projects]\n\"{app}\" = {{ trust_level = \"untrusted\" }}"),
+            // A level that Codex doesn't have today.
+            level(&app, "later"),
+            // Whoever can't read the settings can't say that there is no no.
+            format!("[projects.\"{app}\"\n"),
+        ] {
+            for (one, other) in [(own, usual), (usual, own)] {
+                write(one, &no);
+                write(other, &yes);
+                assert_eq!(ask(), None, "{one}: {no}");
+            }
+        }
+        let trusts = Some(vec![app.clone()]);
+        for other in [
+            String::new(),
+            level("/src", "untrusted"),
+            level("/src/app/sub2", "untrusted"),
+            format!("[other.\"{app}\"]\ntrust_level = \"untrusted\"\n"),
+            format!(
+                "notes = \"\"\"\n{}\"\"\"\n",
+                level(&app, "untrusted").replace('"', "'")
+            ),
+        ] {
+            write(own, &yes);
+            write(usual, &other);
+            assert_eq!(ask(), trusts, "{other}");
+        }
+        // The login shares another one's settings since. Codex no longer reads its own yes.
+        write(own, "");
+        write("own/before-sharing/config.toml", &yes);
+        assert_eq!(ask(), Some(Vec::new()));
+        write("own/before-sharing/config.toml", &level(&app, "untrusted"));
+        assert_eq!(ask(), None);
+        // A folder in the place of the settings.
+        fs::remove_dir_all(at.join("own")).unwrap();
+        assert_eq!(ask(), Some(Vec::new()));
+        fs::create_dir_all(at.join(own)).unwrap();
+        assert_eq!(ask(), None);
     }
 
     /// Claude Code asks once on each login, and all worktrees of a repository have one answer.

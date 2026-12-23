@@ -749,21 +749,32 @@ pub struct Mission {
 pub struct MissionFuel {
     /// In the last seven days.
     pub week: u32,
-    /// Since the mission began, or since `since`.
+    /// Since the mission began.
     pub all: u32,
-    /// When Vapor began to count, for a mission that is older.
+    /// Where something is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<Secs>,
-    /// Some of the use in these seven days has no price, so `week` is the least it can be.
-    /// With 0, nobody knows.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub week_at_least: bool,
-    /// The same for `all`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub all_at_least: bool,
-    /// Its part of what Vapor saw all sessions use in these seven days, in percent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share: Option<u8>,
+    pub gap: Option<Gap>,
+}
+
+/// Some of the use has no price, or was never counted, so a number is the least it can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gap {
+    /// In the last seven days, and so in both numbers.
+    Week,
+    /// Only before that.
+    All,
+}
+
+impl MissionFuel {
+    /// With a `week` of 0, nobody knows.
+    pub fn week_at_least(&self) -> bool {
+        self.gap == Some(Gap::Week)
+    }
+
+    pub fn all_at_least(&self) -> bool {
+        self.gap.is_some()
+    }
 }
 
 // ---- Usage ----
@@ -1837,6 +1848,11 @@ mod tests {
         let added = r#","code":"api","fuel":{"week":1840,"all":12690}"#;
         assert_eq!(line.len(), earlier.len() + added.len());
         assert!(line.contains(added), "{line}");
+        assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
+        mission.fuel.as_mut().unwrap().gap = Some(Gap::Week);
+        let line = serde_json::to_string(&mission).unwrap();
+        assert!(line.contains(r#","gap":"week"}"#), "{line}");
+        assert!(line.len() <= earlier.len() + 60, "{line}");
         assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
     }
 

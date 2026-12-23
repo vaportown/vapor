@@ -479,6 +479,54 @@ async fn the_last_tenth_is_no_room_while_a_mission_is_active() {
     assert_eq!(opus(&shelf), ready);
 }
 
+// [missions.wait]
+/// Nobody presses Enter for a worker, so it costs money only where no other login could run its
+/// mission.
+#[tokio::test]
+async fn a_worker_leaves_a_login_billed_per_token_to_the_person() {
+    let place = Place::new();
+    // Claude Code says that such a login has no limits.
+    let paid = "claude:paid";
+    place
+        .login(paid, ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    let opus = |allowed: &[Family]| {
+        let rows = for_worker(&place.1, allowed);
+        let mut models = rows.into_iter().flat_map(|row| row.models);
+        let opus = models.find(|model| model.family == Family::Opus).unwrap();
+        (opus.room, opus.order)
+    };
+    let on_paid = (Room::Ready, vec![paid.to_owned()]);
+    assert_eq!(opus(&[]), on_paid, "it is the only one");
+
+    // The other one is full, and it could do the work later.
+    let soon = DaemonState::now_secs() + 90_000;
+    let full = BasisPoints::FULL;
+    place
+        .week_for("codex:plan", ProviderKind::Codex, full, soon)
+        .await;
+    assert_eq!(opus(&[]), (Room::UsedUp { until: None }, vec![]));
+    assert_eq!(opus(&[Family::Opus, Family::Astra]).0, opus(&[]).0);
+    // This mission may not use the models of the other client.
+    assert_eq!(opus(&[Family::Opus]), on_paid);
+
+    // The person starts what they want.
+    assert_eq!(launch(&place.1, Family::Opus, None), Ok(()));
+
+    place.week("claude:plan", full, soon).await;
+    let until = Some(soon);
+    assert_eq!(opus(&[Family::Opus]), (Room::UsedUp { until }, vec![]));
+    place.week("claude:plan", BasisPoints::ZERO, soon).await;
+    let on_plan = (Room::Ready, vec!["claude:plan".to_owned()]);
+    assert_eq!(opus(&[]), on_plan);
+
+    // No worker runs on a separate login, so that one can't take the work.
+    let plan = AccountId("claude:plan".into());
+    let separate = vapor_proto::Sharing::Separate;
+    place.1.set_sharing(&plan, separate).await.unwrap();
+    assert_eq!(opus(&[Family::Opus]), on_paid);
+}
+
 #[tokio::test]
 async fn a_signed_out_login_keeps_its_row_and_starts_nothing() {
     let place = Place::new();

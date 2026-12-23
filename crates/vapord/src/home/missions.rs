@@ -27,7 +27,8 @@ use vapor_proto::home::{
     Refusal, Role, Secs, Session, SessionState, Target,
 };
 use vapor_proto::missions::{
-    self as wire, Act, Author, Entry, EntryKind, MissionRecord, Shown, Status, Worker, mission_of,
+    self as wire, Act, Author, Entry, EntryKind, Limit, MissionRecord, Shown, Status, Worker,
+    mission_of,
 };
 use vapor_store::VaporStore;
 use vapor_store::missions::{Listed, NewEntry, NewMission};
@@ -126,15 +127,17 @@ fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager
             mission.check_at = None;
         }
         mission.status_line = problem.text;
-    } else if mission.status == Status::Active
-        && let Some(why) = manager
-            .workers
-            .iter()
-            .filter(|w| w.holds_place())
-            .find_map(|w| w.weaker.as_ref())
-    {
-        let line = format!("{why} {}", mission.status_line);
-        mission.to_mut().status_line = line.trim_end().into();
+    } else if mission.status == Status::Active {
+        let mut workers = manager.workers.iter().filter(|w| w.holds_place());
+        let weaker = workers.find_map(|w| w.weaker.clone());
+        let full = manager.limit.full.map(|full| {
+            let now = DaemonState::now_secs();
+            full.words(now, vapor_os::terminal::utc_offset(now).unwrap_or(0))
+        });
+        for why in weaker.into_iter().chain(full) {
+            let line = format!("{why} {}", mission.status_line);
+            mission.to_mut().status_line = line.trim_end().into();
+        }
     }
     (mission, manager)
 }
@@ -184,7 +187,7 @@ fn on_the_screen(
         updated: mission.updated,
         code: String::new(),
         fuel: None,
-        limit: None,
+        limit: mission.limit,
         models: mission.models.clone(),
         every: mission.every_secs,
     }
@@ -214,6 +217,7 @@ fn waits(
     match worker.stage {
         Stage::Open | Stage::Ended { .. } => None,
         Stage::Queued if mission.status != Status::Active => Some("waits".into()),
+        Stage::Queued if manager.limit.full.is_some() => Some("waits for the limit".into()),
         // The log says why.
         Stage::Queued | Stage::Opening { asked: false, .. } if worker.silent => {
             Some("can't start yet".into())
@@ -506,6 +510,7 @@ These commands act on this mission:
     vapor mission edit --title \"TITLE\"
     vapor mission edit --brief-stdin < FILE
     vapor mission edit --every 1d --next 2026-12-24T09:00:00-04:00
+    vapor mission edit --limit 500
     vapor mission worker start \"BRIEF\"
     vapor mission worker tell w2 \"TEXT\"
     vapor mission worker stop w2
@@ -513,8 +518,10 @@ These commands act on this mission:
     vapor mission pause
 
 `vapor mission --help` has the rest. Results go in the mission's log, long reports go in a file \
-that the log names, and questions to the person go through `vapor ask`. Vapor Forum and \
-checkpoints are gone, also when a brief names them.\n\n";
+that the log names, and questions to the person go through `vapor ask`. Set a limit only when \
+the person names one. It is the most fuel that the mission may use in seven days, and one fuel \
+is one US cent at the price of the API. Vapor asks the person before a limit goes up. Vapor \
+Forum and checkpoints are gone, also when a brief names them.\n\n";
 
 fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
     // A log begins with the brief, which comes last here.
@@ -706,8 +713,15 @@ async fn answer(
             Ok(wire::Reply::Logged { seq })
         }
         Request::Edit { mission, edit } => {
-            let id = find(state, caller, mission, NAME).await?.id;
+            let mission = find(state, caller, mission, NAME).await?;
+            let id = mission.id;
             caller.may_change(&id)?;
+            if let Some(limit) = edit.limit
+                && limit.raises(mission.limit)
+                && *caller != Caller::Person
+            {
+                return Err(ask_for_more(state, id, limit).await);
+            }
             edit.folder.as_deref().map(actions::exists).transpose()?;
             let (at, by, session) = (id.clone(), caller.author(), caller.session());
             let mission = db(state, move |db, now| {
@@ -762,6 +776,22 @@ async fn answer(
             work(state, caller, id, Act::Stop { session }).await
         }
     }
+}
+
+/// A session may set a limit or lower it. Whether there is more to use is up to the person.
+async fn ask_for_more(state: &DaemonState, mission: String, limit: Limit) -> No {
+    let state = state.clone();
+    let asked = crate::blocking::run(move || crate::missions::wish(&state, &mission, limit));
+    let asked = asked.await.map_err(|e| e.to_string()).and_then(|done| done);
+    let say = asked.map_or_else(
+        |why| why,
+        |()| {
+            "Only the person can raise the limit or take it away, so Vapor asks them now. This \
+         command changed nothing. Their answer will be in the mission's log."
+                .into()
+        },
+    );
+    No::new(Refusal::Failed, say)
 }
 
 /// The chat's tab in Rex has the title of its mission, unless the person named the tab.
@@ -860,6 +890,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 });
                 Shown {
                     state,
+                    fuel: reader.used().of(&mission.id).fuel,
                     workers: workers.collect(),
                     mission: mission.into_owned(),
                     log: listed.log,

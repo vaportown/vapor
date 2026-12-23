@@ -18,7 +18,7 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 
 mod branches;
 mod inbox;
-pub use branches::{GoesOn, copied_for_login, goes_on};
+pub use branches::{Place, copied_for_login, goes_on, which_one};
 pub(crate) use inbox::{Inbox, arrived};
 pub use inbox::{WAITED, Waiting};
 
@@ -168,6 +168,14 @@ pub fn opens_conversation(args: &[String]) -> bool {
             "-c" | "--continue" | "-r" | "--resume" | "--from-pr" | "--teleport"
         )
     })
+}
+
+/// Whether a Claude command line answers without a screen, as a script wants it.
+pub fn prints(args: &[String]) -> bool {
+    let options = options(args).iter();
+    options
+        .map(String::as_str)
+        .any(|arg| matches!(arg, "-p" | "--print"))
 }
 
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or

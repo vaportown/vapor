@@ -36,7 +36,7 @@ pub(crate) use launch::{added_words, is_added};
 pub use servers::only_in as own_servers;
 
 /// Has what the login had before it shared.
-const BEFORE: &str = "before-sharing";
+pub(crate) const BEFORE: &str = "before-sharing";
 /// Has what appeared in the login while it shared and stood in the way.
 const WHILE: &str = "while-sharing";
 const SKILLS: &str = "skills";

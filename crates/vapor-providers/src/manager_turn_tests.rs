@@ -7,7 +7,7 @@ use super::*;
 use crate::claude_usage::test_dir;
 use std::{collections::BTreeMap, time::SystemTime};
 use vapor_core::missions::{
-    Doing, Folder, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
+    Doing, FUEL, Folder, Full, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
 };
 use vapor_proto::home::{
     Chapter, Client, Family, Login, LoginState, Mission, MissionState, ModelRow,
@@ -66,6 +66,7 @@ impl Bench {
             chat: None,
             max_workers: 4,
             models: Vec::new(),
+            limit: None,
             read_to: 2,
             last_line: 3,
             revision: 9,
@@ -108,6 +109,7 @@ impl Bench {
             rex: true,
             folder: Folder::Own,
             usual: Family::Opus,
+            week: None,
         };
         let entry = |seq, author, kind, text: &str, session: Option<&str>| Entry {
             seq,
@@ -352,6 +354,43 @@ fn a_refused_answer_and_a_schedule_change_the_prompt() {
     ] {
         assert!(prompt.contains(words), "{words:?} is missing in:\n{prompt}");
     }
+}
+
+// [missions.limit]
+#[test]
+fn the_manager_knows_the_limit_and_what_waits_for_it() {
+    let mut bench = Bench::new();
+    let shows = |bench: &Bench, words: &str| {
+        let prompt = bench.prompt();
+        assert!(prompt.contains(words), "{words:?} is missing in:\n{prompt}");
+    };
+    assert!(!bench.prompt().contains("in seven days"));
+    bench.mission.limit = Some(1_500);
+    let mut days = [(0, NOW + 500); 7];
+    days[3].0 = 1_380 * FUEL;
+    bench.seen.week = Some(vapor_core::missions::Week {
+        days,
+        at_least: true,
+        utc_offset: 0,
+    });
+    shows(
+        &bench,
+        "- This mission may use 1,500 fuel in seven days, and it used at least 1,380.",
+    );
+    let until = NOW + 500;
+    bench.manager.limit.full = Some(Full {
+        limit: 1_500,
+        until,
+    });
+    bench.manager.workers[1].stage = Stage::Queued;
+    shows(
+        &bench,
+        "- This mission is at its limit of 1,500 fuel in seven days. No worker starts or gets \
+         more work before T1000500",
+    );
+    shows(&bench, "Say in `status` what is left to do.");
+    shows(&bench, "## w2, Sol at high effort: waits for the limit");
+    assert!(!bench.prompt().contains("may use 1,500 fuel"));
 }
 
 /// Claude Code can open a file that is cut off in its prompt. The others can't open any.
