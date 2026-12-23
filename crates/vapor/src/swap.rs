@@ -9385,8 +9385,8 @@ impl BeforeSwap {
         // that attempt and stage from the live writer on the next
         // observation, before sending the replacement any text.
         let writer_changed = active.provider == ProviderKind::Codex
-            && evidence.source.path.is_none()
-            && evidence.reader.current_writer().is_some();
+            && (evidence.reader.current_writer())
+                .is_some_and(|now| evidence.source.path != Some(now.as_path()));
         let transcript_confirmed = evidence
             .failure_id
             .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
