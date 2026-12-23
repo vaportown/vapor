@@ -216,3 +216,8 @@ opt-level = 2
 
 [profile.release.package.vapor-vt]
 opt-level = "s"
+
+# With "z", a key in a full prompt took 5.6 to 8.1 ms in the static builds, and with "s" 3.7
+# to 5.0 ms. The programs grow by 0.23 to 0.38 MiB.
+[profile.release.package.vapor-home]
+opt-level = "s"
